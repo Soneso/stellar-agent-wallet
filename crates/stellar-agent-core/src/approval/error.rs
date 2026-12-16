@@ -110,8 +110,9 @@ pub enum ApprovalError {
 
     /// The platform UID derivation failed.
     ///
-    /// On Unix, this means both `/proc/self` stat (Linux) and the ephemeral
-    /// `tempfile` UID strategy (macOS/BSD) failed.  The `"0"` silent fallback
+    /// On Unix, this means both `/proc/self` stat and its `tempfile` fallback
+    /// failed on Linux, or the `tempfile` strategy failed on other Unix
+    /// targets. The `"0"` silent fallback
     /// is deliberately absent: `0` collides with root's UID and would create a
     /// cross-root-replay vector.
     ///
@@ -133,23 +134,20 @@ pub enum ApprovalError {
         detail: String,
     },
 
-    /// A kind-guarded operation was called on an entry of the wrong
-    /// [`super::store::ApprovalKind`].
+    /// A store method that operates on particular [`super::store::ApprovalKind`]
+    /// variants was called on an entry holding another kind.
     ///
-    /// `record_attestation` requires `PaymentSimulated`; `record_passkey_assertion`
-    /// requires `SignWithPasskey`. Calling either method on the other kind returns
-    /// this error.
-    ///
-    /// Wire codes carried in `expected` and `actual` are one of:
-    /// `"PaymentSimulated"` or `"SignWithPasskey"`.
+    /// `expected` names the kind or kinds the method accepts, and `actual` is the
+    /// entry's [`super::store::ApprovalKind::kind_name`].
     #[error(
         "approval kind mismatch: expected {expected}, actual {actual} \
          (approval.wrong_kind)"
     )]
     WrongKind {
-        /// The kind that the called method operates on.
+        /// The kind or kinds that the called method accepts.
         expected: &'static str,
-        /// The kind that the entry actually holds.
+        /// The kind that the entry actually holds, from
+        /// [`super::store::ApprovalKind::kind_name`].
         actual: &'static str,
     },
 
@@ -195,14 +193,14 @@ pub enum ApprovalError {
     },
 
     /// A WebAuthn sign-counter update presented a counter that did not
-    /// advance past the stored counter, for a credential where both are
-    /// non-zero.
+    /// strictly exceed the stored counter, where at least one of them is
+    /// nonzero.
     ///
     /// Per WebAuthn Level 2, a non-advancing counter across two verified
     /// assertions from the same credential is a cloned-authenticator signal:
     /// the presented value is refused and the stored counter is left
-    /// unchanged.  A presented or stored counter of `0` means the
-    /// authenticator does not report counters and is exempt from this check.
+    /// unchanged. Only a zero-to-zero pair is exempt; resetting from a
+    /// positive stored counter to `0` is refused.
     #[error(
         "sign counter did not advance for {credential_id_redacted}: presented {presented}, \
          stored {stored} (possible cloned authenticator)"
@@ -217,11 +215,12 @@ pub enum ApprovalError {
         stored: u32,
     },
 
-    /// A stored record names a payment destination that is not a canonical
-    /// G account or M address, so this use of it refuses.
+    /// A stored record names a payment destination that
+    /// [`super::verify_stored_destination`] does not admit for its record kind,
+    /// so this use of it refuses.
     ///
-    /// The record stays stored unchanged. [`super::attest::record_error`]
-    /// maps this to `approval.entry_inconsistent`.
+    /// The record stays stored unchanged. [`super::attest::record_error`] maps
+    /// this to `approval.entry_inconsistent`.
     #[error(
         "approval record {nonce_redacted} names a payment destination that is not a canonical \
          G account or M address"
@@ -237,18 +236,11 @@ pub enum ApprovalError {
 ///
 /// A missing start or a start outside a character boundary gives the fixed
 /// diagnostic `TOML parse error`.
-pub(crate) fn toml_error_position(body: &str, start: Option<usize>) -> String {
-    let Some(prefix) = start.and_then(|start| body.get(..start)) else {
-        return "TOML parse error".to_owned();
-    };
-    let line = prefix.matches('\n').count() + 1;
-    let column = prefix
-        .rsplit_once('\n')
-        .map_or(prefix, |(_, tail)| tail)
-        .chars()
-        .count()
-        + 1;
-    format!("TOML parse error at line {line}, column {column}")
+pub(super) fn toml_error_position(body: &str, start: Option<usize>) -> String {
+    match crate::profile::toml_diagnostic::toml_error_coordinates(body, start) {
+        Some((line, column)) => format!("TOML parse error at line {line}, column {column}"),
+        None => "TOML parse error".to_owned(),
+    }
 }
 
 impl ApprovalError {
@@ -259,13 +251,13 @@ impl ApprovalError {
         clippy::needless_pass_by_value,
         reason = "taken by value to serve as `map_err(ApprovalError::from_io)` function pointer"
     )]
-    pub(crate) fn from_io(e: std::io::Error) -> Self {
+    pub(super) fn from_io(e: std::io::Error) -> Self {
         let kind = e.kind();
         Self::Io { kind, source: e }
     }
 
     /// Constructs an [`ApprovalError::Io`] for synthetic I/O-shaped failures.
-    pub(crate) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
+    pub(super) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
         Self::Io {
             kind,
             source: std::io::Error::new(kind, detail.into()),
@@ -274,22 +266,23 @@ impl ApprovalError {
 
     /// Constructs a [`ApprovalError::DuplicateNonce`] with the nonce redacted.
     ///
-    /// Redaction rule: if `nonce.len() > 10`, keeps first 5 and last 5
-    /// characters separated by `"..."`.  Otherwise uses the full nonce.
-    pub(crate) fn duplicate_nonce(nonce: &str) -> Self {
+    /// Redaction rule: if `nonce.chars().count() > 10` (more than ten Unicode
+    /// scalar values), keeps the first 5 and last 5 characters separated by
+    /// `"..."`. Otherwise uses the full nonce.
+    pub(super) fn duplicate_nonce(nonce: &str) -> Self {
         Self::DuplicateNonce {
             approval_nonce_redacted: redact_nonce(nonce),
         }
     }
 
     /// Constructs an [`ApprovalError::PendingStoreFull`] with the cap value.
-    pub(crate) fn pending_store_full(max: usize) -> Self {
+    pub(super) fn pending_store_full(max: usize) -> Self {
         Self::PendingStoreFull { max }
     }
 
     /// Constructs a [`ApprovalError::DuplicateCredentialId`] with the
     /// credential ID redacted.
-    pub(crate) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
+    pub(super) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
         Self::DuplicateCredentialId {
             credential_id_redacted: redact_nonce(credential_id_b64url),
         }
@@ -297,7 +290,7 @@ impl ApprovalError {
 
     /// Constructs an [`ApprovalError::DestinationRefused`] with the nonce
     /// redacted.
-    pub(crate) fn destination_refused(nonce: &str) -> Self {
+    pub(super) fn destination_refused(nonce: &str) -> Self {
         Self::DestinationRefused {
             nonce_redacted: redact_nonce(nonce),
         }
@@ -305,7 +298,7 @@ impl ApprovalError {
 
     /// Constructs a [`ApprovalError::SignCounterRegression`] with the
     /// credential ID redacted.
-    pub(crate) fn sign_counter_regression(
+    pub(super) fn sign_counter_regression(
         credential_id_b64url: &str,
         presented: u32,
         stored: u32,
@@ -334,11 +327,8 @@ impl ApprovalError {
 /// assert_eq!(redact_nonce("abcdefghijk"), "abcde...ghijk");
 /// ```
 pub fn redact_nonce(nonce: &str) -> String {
-    let count = nonce.chars().count();
-    if count > 10 {
-        let head: String = nonce.chars().take(5).collect();
-        let tail: String = nonce.chars().skip(count - 5).collect();
-        format!("{head}...{tail}")
+    if nonce.chars().count() > 10 {
+        crate::redact_first5_last5(nonce)
     } else {
         nonce.to_owned()
     }
@@ -406,7 +396,7 @@ mod tests {
 
     #[test]
     fn redact_nonce_22_chars() {
-        let nonce = "AAAAAAAAAAAABBBBBBBBBBBB"; // typical 22-char nonce
+        let nonce = "AAAAAAAAAAABBBBBBBBBBB"; // typical 22-char nonce
         let redacted = redact_nonce(nonce);
         assert!(redacted.contains("..."));
         assert_eq!(&redacted[..5], "AAAAA");

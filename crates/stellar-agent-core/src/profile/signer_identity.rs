@@ -19,6 +19,9 @@ pub const SIGNER_IDENTITY_VERSION: u32 = 2;
 /// The identity record's supported signing role.
 pub const SIGNER_IDENTITY_ROLE_AGENT: &str = "agent";
 
+// A version 1 record holds exactly the fields v, public_key, and role.
+const SIGNER_IDENTITY_V1_FIELD_COUNT: usize = 3;
+
 /// The profile and optional owner served by the enrolled signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerBinding {
@@ -186,7 +189,9 @@ impl SignerIdentityRecord {
         }
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(raw.trim()).map_err(|_| Error::Malformed)?;
-        if (wire.v == 1 && object.len() != 3) || object.values().any(serde_json::Value::is_null) {
+        if (wire.v == 1 && object.len() != SIGNER_IDENTITY_V1_FIELD_COUNT)
+            || object.values().any(serde_json::Value::is_null)
+        {
             return Err(Error::Malformed);
         }
         let public_key = stellar_strkey::ed25519::PublicKey::from_string(&wire.public_key)
@@ -543,32 +548,68 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_pin_refuses_before_signer_public_key() {
+        use super::super::{ProtectionSetting, caip2::Caip2};
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        for chain in [
-            super::super::caip2::Caip2::Mainnet,
-            super::super::caip2::Caip2::Testnet,
+        for (chain, explicit_protections) in [
+            (Caip2::Mainnet, None),
+            (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
+            (Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent)),
         ] {
             for (account, reason) in [
                 ("default".to_owned(), Some("placeholder")),
                 ("bad".to_owned(), Some("malformed")),
+                ("invalid".to_owned(), Some("malformed")),
                 (key(1), None),
             ] {
-                let mut p = Profile::builder_testnet_named("identity", "s", &account, "n", "a")
-                    .protections(super::super::ProtectionSetting::MainnetEquivalent)
-                    .build();
-                p.chain_id = chain;
+                let p = match explicit_protections {
+                    None => profile(&account),
+                    Some(setting) => {
+                        let mut p =
+                            Profile::builder_testnet_named("identity", "s", &account, "n", "a")
+                                .protections(setting)
+                                .build();
+                        p.chain_id = chain;
+                        p
+                    }
+                };
                 match reason {
-                    Some(reason) => assert!(
-                        matches!(enrolled_signer_pin("identity", &p), Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason)
-                    ),
+                    Some(reason) => {
+                        assert!(
+                            matches!(
+                                enrolled_signer_pin("identity", &p),
+                                Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason
+                            ),
+                            "{chain:?} {explicit_protections:?} {account}"
+                        );
+                        assert!(
+                            matches!(
+                                check_enrolled_signer("identity", &p, &key(1)),
+                                Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason
+                            ),
+                            "{chain:?} {explicit_protections:?} {account}"
+                        );
+                    }
                     None => {
-                        assert_eq!(enrolled_signer_pin("identity", &p).unwrap(), Some(account));
-                        assert!(check_enrolled_signer("identity", &p, &key(1)).is_ok());
-                        assert!(matches!(
-                            check_enrolled_signer("identity", &p, &key(2)),
-                            Err(AuthError::EnrolledSignerMismatch { .. })
-                        ));
+                        assert_eq!(
+                            enrolled_signer_pin("identity", &p).unwrap(),
+                            Some(account.clone())
+                        );
+                        assert!(check_enrolled_signer("identity", &p, &account).is_ok());
+                        let other = key(2);
+                        let result = check_enrolled_signer("identity", &p, &other);
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(AuthError::EnrolledSignerMismatch { enrolled, derived, .. })
+                                    if enrolled == &account && derived == &other
+                            ),
+                            "{chain:?} {explicit_protections:?}: {result:?}"
+                        );
+                        if let Err(error) = result {
+                            assert!(error.to_string().contains(&account));
+                            assert!(error.to_string().contains(&other));
+                        }
                     }
                 }
             }
@@ -584,54 +625,6 @@ mod tests {
         let p = Profile::builder_testnet_named("identity", "s", "default", "n", "a").build();
         assert!(matches!(enrolled_signer_pin("identity", &p), Ok(None)));
         assert!(check_enrolled_signer("identity", &p, "any key").is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_placeholder_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(matches!(
-            check_enrolled_signer("identity", &profile("default"), &key(1)),
-            Err(AuthError::EnrolledSignerUnpinned {
-                reason: "placeholder",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_malformed_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(matches!(
-            check_enrolled_signer("identity", &profile("invalid"), &key(1)),
-            Err(AuthError::EnrolledSignerUnpinned {
-                reason: "malformed",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_differing_key_refuses_with_both_keys() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let a = key(1);
-        let b = key(2);
-        let result = check_enrolled_signer("identity", &profile(&a), &b);
-        assert!(
-            matches!(&result, Err(AuthError::EnrolledSignerMismatch { enrolled, derived, .. }) if enrolled == &a && derived == &b)
-        );
-        if let Err(error) = result {
-            assert!(error.to_string().contains(&a));
-            assert!(error.to_string().contains(&b));
-        }
     }
 
     /// The record round-trips, and each malformed shape refuses with its own
@@ -665,15 +658,5 @@ mod tests {
         ] {
             assert_eq!(SignerIdentityRecord::parse(&raw), Err(expected), "{raw}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_equal_key_passes() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let a = key(1);
-        assert!(check_enrolled_signer("identity", &profile(&a), &a).is_ok());
     }
 }

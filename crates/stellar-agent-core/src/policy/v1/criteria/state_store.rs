@@ -6,10 +6,8 @@
 //! carrying a timestamp, amount, and pending status. Confirmed entries age out
 //! of their window; unresolved entries hold headroom until settlement.
 //!
-//! The store is in-process only; persistence across restarts is not provided.
-//! Every entry it holds is therefore reconstructed fresh at process start —
-//! there is no on-disk wire form or legacy-numeric-vs-string boundary for this
-//! store to migrate across.
+//! The store is in-process only; persistence across restarts is not provided,
+//! so every entry is populated fresh at process start.
 //!
 //! # Accumulator width
 //!
@@ -64,9 +62,10 @@ pub const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
 /// window_secs) where `bucket` is typically an asset identifier for per-period
 /// caps or the literal string `"rate_limit"` for rate-limit criteria.
 ///
-/// `scope_specificity` is the numeric specificity of the resolved
-/// [`crate::policy::v1::loader::ScopeId`] so that a narrower scope's window
-/// does not share state with a broader scope's window for the same profile.
+/// `scope_specificity` is a caller-supplied key component distinguishing
+/// buckets by [`crate::policy::v1::loader::ScopeId`] specificity. Current
+/// built-in criteria pass specificity `1` (`ScopeId::AllProfiles.specificity()`)
+/// so scopes share one per-profile window bucket.
 ///
 /// # Examples
 ///
@@ -498,10 +497,11 @@ pub fn compose_window_entries(
 /// In-memory sliding-window state store for per-period cap and rate-limit
 /// criteria.
 ///
-/// Each entry is a `(timestamp_ms, amount_or_count)` pair stored in a
-/// `VecDeque` keyed by [`StateKey`].  Entries are evicted when their
-/// `timestamp_ms` is older than `now_ms - window_ms` (where
-/// `window_ms = window_secs × 1_000`).
+/// Entries are stored in a `VecDeque` keyed by [`StateKey`]. Timestamp
+/// eviction removes ordinary confirmed entries with `timestamp_ms` older than
+/// `now_ms - window_ms` (`window_ms = window_secs * 1_000`). Pending,
+/// exposure, and epoch entries are retained: exposure accounting follows
+/// [`exposure_is_live`], and total-budget epoch entries never expire.
 ///
 /// Pending entries are dated by the host. A pending timestamp more than
 /// 30 seconds ahead of the host clock causes [`StateStoreError::ClockSkewExceeded`].
@@ -523,7 +523,7 @@ pub fn compose_window_entries(
 /// let store = PolicyStateStore::new();
 /// let key = StateKey::new("alice", 2, "native", 3_600);
 ///
-/// // No entries yet — query returns 0 / empty counts.
+/// // No entries yet; query returns 0 / empty counts.
 /// let now_ms = 1_000_000;
 /// let (sum, count) =
 ///     store.query_window(&key, now_ms).expect("query should succeed");
@@ -535,12 +535,11 @@ pub fn compose_window_entries(
 pub struct PolicyStateStore {
     /// Map from state key to entries in insertion order. Ledger close times
     /// need not follow that order. The amount is `i128`
-    /// (see the module-level "Accumulator width" section) — exact across the
+    /// (see the module-level "Accumulator width" section): exact across the
     /// full range a per-period stroop total can take.
     ///
-    /// `Mutex<HashMap<...>>` enables `Send + Sync` without `parking_lot`
-    /// (not yet a workspace dep; std Mutex is adequate here because this
-    /// store is never held across an await point).
+    /// `Mutex<HashMap<...>>` provides `Send + Sync`; the lock is never held
+    /// across an await point.
     inner: Mutex<HashMap<StateKey, VecDeque<StateEntry>>>,
 }
 
@@ -581,8 +580,9 @@ pub enum StateStoreError {
     /// Indicates excessive clock skew; the caller should surface a
     /// `PolicyError::CriterionEvaluationFailed` to the engine.
     #[error(
-        "host clock is {offset_ms} ms behind a pending reservation timestamp; maximum tolerated offset is 30000 ms (host={now_ms} ms, reservation={entry_ts_ms} ms)",
-        offset_ms = entry_ts_ms.saturating_sub(*now_ms)
+        "host clock is {offset_ms} ms behind a pending reservation timestamp; maximum tolerated offset is {max_ms} ms (host={now_ms} ms, reservation={entry_ts_ms} ms)",
+        offset_ms = entry_ts_ms.saturating_sub(*now_ms),
+        max_ms = CLOCK_SKEW_TOLERANCE_MS
     )]
     ClockSkewExceeded {
         /// The offending entry timestamp in unix-milliseconds.
@@ -591,8 +591,8 @@ pub enum StateStoreError {
         now_ms: u64,
     },
 
-    /// The amounts of one total-budget epoch, or of one unlisted-recipient
-    /// window, overflow their sum.
+    /// The checked sum of amounts in a window bucket (including retained
+    /// fallback totals) or a total-budget epoch overflows `i128`.
     #[error("the spending sum overflows")]
     SumOverflow,
 
@@ -673,8 +673,9 @@ impl PolicyStateStore {
     /// Queries the current window for a given key, evicting stale entries and
     /// returning `(sum_of_amounts, count_of_entries)` for the surviving window.
     ///
-    /// Eviction removes confirmed entries with `timestamp_ms < now_ms -
-    /// (window_secs * 1_000)`. Pending entries count regardless of age.
+    /// Eviction removes ordinary confirmed entries with `timestamp_ms < now_ms -
+    /// (window_secs * 1_000)`. Plain pending entries count regardless of age,
+    /// while exposure entries count only while [`exposure_is_live`] holds.
     ///
     /// Clock-skew check: a host-dated pending entry with
     /// `timestamp_ms > now_ms + 30_000` (30-second tolerance) causes
@@ -682,15 +683,17 @@ impl PolicyStateStore {
     ///
     /// # Errors
     ///
-    /// - [`StateStoreError::LockPoisoned`] — the mutex was poisoned by a
+    /// - [`StateStoreError::LockPoisoned`]: the mutex was poisoned by a
     ///   previous panic.
-    /// - [`StateStoreError::ClockSkewExceeded`] — a pending entry is more than 30
+    /// - [`StateStoreError::ClockSkewExceeded`]: a pending entry is more than 30
     ///   seconds in the future relative to `now_ms`.
     /// - [`StateStoreError::SumOverflow`]: the checked sum of a bucket's
     ///   amounts, including the retained fallback totals, overflows.
     /// - [`StateStoreError::NegativeAmount`]: an `unlisted:` bucket holds a
     ///   negative contributor.
     /// - [`StateStoreError::CountOverflow`]: the checked call count overflows `u32`.
+    /// - [`StateStoreError::HorizonOverflow`]: converting the window duration or
+    ///   computing an exposure horizon overflows `u64` milliseconds.
     ///
     /// # Examples
     ///
@@ -738,20 +741,14 @@ impl PolicyStateStore {
             })
             .collect();
         // Every bucket checks its sum; unlisted buckets also reject negative amounts.
-        let checked = key.bucket.starts_with("unlisted:");
+        let reject_negative = key.bucket.starts_with("unlisted:");
         let add = |total: i128, amount: i128| {
-            if checked {
-                if amount < 0 {
-                    return Err(StateStoreError::NegativeAmount);
-                }
-                total
-                    .checked_add(amount)
-                    .ok_or(StateStoreError::SumOverflow)
-            } else {
-                total
-                    .checked_add(amount)
-                    .ok_or(StateStoreError::SumOverflow)
+            if reject_negative && amount < 0 {
+                return Err(StateStoreError::NegativeAmount);
             }
+            total
+                .checked_add(amount)
+                .ok_or(StateStoreError::SumOverflow)
         };
         let mut fallback: HashMap<(&str, u64), (i128, u32)> = HashMap::new();
         let mut sum: i128 = 0;
@@ -1268,14 +1265,17 @@ mod tests {
         let store = PolicyStateStore::new();
         let k = key();
         let now_ms = 1_000_000u64;
-        // Entry is 31 seconds in the future — exceeds tolerance.
+        // Entry is 31 seconds in the future, exceeding tolerance.
         store.append_pending(&k, now_ms + 31_000, 1).unwrap();
         let err = store.query_window(&k, now_ms).unwrap_err();
         assert!(
             matches!(err, StateStoreError::ClockSkewExceeded { .. }),
             "expected ClockSkewExceeded, got {err:?}"
         );
-        assert!(err.to_string().contains("host clock is 31000 ms behind"));
+        assert_eq!(
+            err.to_string(),
+            "host clock is 31000 ms behind a pending reservation timestamp; maximum tolerated offset is 30000 ms (host=1000000 ms, reservation=1031000 ms)"
+        );
     }
 
     #[test]
@@ -1283,7 +1283,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let k = key();
         let now_ms = 1_000_000u64;
-        // Entry is exactly 30 seconds in the future — within tolerance.
+        // Entry is exactly 30 seconds in the future, within tolerance.
         store.append_pending(&k, now_ms + 30_000, 1).unwrap();
         let result = store.query_window(&k, now_ms);
         assert!(result.is_ok(), "30s future should be within tolerance");
@@ -1311,23 +1311,10 @@ mod tests {
     //
     // Every shape a window record can hold, written via the real `append` /
     // `query_window` API pair and read back exactly. This store has no
-    // on-disk form (see the module-level doc), so "round-trip" here means:
-    // write via one store handle, read via `query_window` — the only
-    // persistence boundary this store has.
+    // on-disk form (see the module-level doc), so "round-trip" here means
+    // writing through one store handle and reading through `query_window`.
 
-    /// Fresh: an empty store's query returns `(0, 0)` exactly.
-    #[test]
-    fn round_trip_fresh_store_reads_zero() {
-        let store = PolicyStateStore::new();
-        let k = key();
-        let (sum, count) = store.query_window(&k, 1_000_000).unwrap();
-        assert_eq!(sum, 0_i128);
-        assert_eq!(count, 0);
-    }
-
-    /// Accumulated, small (well within the old `i64` width): several entries
-    /// summing to a value any `i64`-backed store could also have held — pins
-    /// that ordinary sub-`i64::MAX` accounting is unaffected by the widening.
+    /// Several sub-`i64::MAX` entries sum accurately through `i128` accumulation.
     #[test]
     fn round_trip_accumulated_small_total_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1340,8 +1327,7 @@ mod tests {
         assert_eq!(count, 3);
     }
 
-    /// A single entry at exactly `i64::MAX` — the old accumulator's ceiling —
-    /// round-trips exactly under the widened `i128` type.
+    /// A single entry at `i64::MAX` round-trips exactly in `i128`.
     #[test]
     fn round_trip_single_entry_at_i64_max_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1353,9 +1339,8 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// A single entry strictly above `i64::MAX` round-trips exactly — the
-    /// core new capability: no truncation, wraparound, or saturation to
-    /// `i64::MAX`.
+    /// A single entry strictly above `i64::MAX` round-trips exactly without
+    /// truncation, wraparound, or saturation to `i64::MAX`.
     #[test]
     fn round_trip_single_entry_above_i64_max_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1370,9 +1355,8 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// Several entries whose SUM exceeds `i64::MAX`, though no single entry
-    /// does — proves the accumulation itself (not just a single stored value)
-    /// is exact across the boundary.
+    /// Several entries whose sum exceeds `i64::MAX` accumulate accurately
+    /// across the `i64::MAX` boundary even when each individual entry fits `i64`.
     #[test]
     fn round_trip_accumulated_sum_above_i64_max_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1571,8 +1555,10 @@ pub fn set_policy_clock_error_for_test() -> PolicyClockErrorGuard {
 /// criterion. A criterion never reads the clock itself, so one evaluation
 /// cannot observe two instants.
 ///
-/// Test builds honor `set_policy_clock_error_for_test` first and then
-/// `set_query_time_for_test` on the calling thread.
+/// Under `cfg(any(test, feature = "test-helpers"))`, checks
+/// `set_policy_clock_error_for_test` first, then `set_query_time_for_test`
+/// on the calling thread, and then the `STELLAR_AGENT_TEST_POLICY_NOW_MS`
+/// environment variable (parsed as `u64`).
 ///
 /// # Errors
 ///

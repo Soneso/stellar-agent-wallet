@@ -1,14 +1,14 @@
 //! `MlockRequired` configuration enum for the short-in-memory-unlock window.
 //!
-//! Provides [`MlockRequired`] — the typed form of the TOML profile field
+//! Provides [`MlockRequired`]: the typed form of the TOML profile field
 //! `wallet.mlock_required = true | false | "warn"`.  Platform defaults differ:
 //! Linux and macOS default to `True` (fail-closed); Windows defaults to `Warn`
 //! (degraded-but-operable) because `VirtualLock` semantics on Windows impose
 //! tighter per-process quotas that operators are less likely to have tuned.
 //!
-//! # TOML serialisation shape
+//! # TOML serialization shape
 //!
-//! The TOML field accepts three shapes:
+//! The TOML field accepts three postures:
 //!
 //! ```toml
 //! wallet.mlock_required = true      # → MlockRequired::True
@@ -16,9 +16,10 @@
 //! wallet.mlock_required = "warn"    # → MlockRequired::Warn
 //! ```
 //!
-//! The boolean forms (`true` / `false`) follow TOML native boolean syntax.
-//! The `"warn"` form is a TOML string.  The custom deserialiser
-//! `MlockRequiredVisitor` handles both shapes via `serde::de::Visitor`.
+//! Serialization emits native booleans (`true` / `false`) for `True` and
+//! `False`, and the string `"warn"` for `Warn`. The custom deserializer
+//! `MlockRequiredVisitor` accepts native booleans (`true` / `false`) as well
+//! as the strings `"true"`, `"false"`, and `"warn"`.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -54,7 +55,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 /// // The default on the current platform:
 /// let default_posture = MlockRequired::default();
 ///
-/// // Round-trip through TOML strings:
+/// // JSON serialization and deserialization:
 /// let as_json = serde_json::to_string(&MlockRequired::True).unwrap();
 /// assert_eq!(as_json, "true");
 ///
@@ -86,7 +87,7 @@ pub enum MlockRequired {
     /// `mlock` is not attempted at all (operator opt-out).
     ///
     /// Use only on platforms where memory locking is unavailable AND the
-    /// operator explicitly accepts the residual T6 swap-disclosure risk.
+    /// operator explicitly accepts the residual swap-disclosure risk.
     /// The posture is set in the profile file and is not overlayable.
     False,
 }
@@ -118,11 +119,8 @@ impl Default for MlockRequired {
 // as the string "warn".  serde's standard enum deserialiser does not handle
 // that mixed shape, so we implement a custom visitor.
 //
-// The Serialize impl above handles the reverse direction: True → true (JSON
-// boolean), Warn → "warn" (JSON string), False → false (JSON boolean).
-// However, `#[serde(rename = "true")]` on an enum variant only affects string
-// tag serialisation, not native boolean serialisation.  To emit proper JSON
-// booleans we implement Serialize manually below.
+// The Serialize implementation below emits native booleans for True and False,
+// and the string "warn" for Warn.
 
 impl Serialize for MlockRequired {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -146,8 +144,8 @@ impl<'de> Deserialize<'de> for MlockRequired {
     }
 }
 
-/// Visitor that accepts native booleans (`true`/`false`) or the string
-/// `"warn"` when deserialising [`MlockRequired`].
+/// Visitor that accepts native booleans (`true`/`false`) or the strings
+/// `"true"`, `"false"`, and `"warn"` when deserializing [`MlockRequired`].
 struct MlockRequiredVisitor;
 
 impl de::Visitor<'_> for MlockRequiredVisitor {
@@ -205,36 +203,28 @@ mod tests {
         assert_eq!(MlockRequired::default(), MlockRequired::True);
     }
 
+    #[derive(serde::Serialize, serde::Deserialize, Debug)]
+    struct Wrapper {
+        mlock_required: MlockRequired,
+    }
+
     // ── Serde round-trips ─────────────────────────────────────────────────────
 
     #[test]
-    fn serde_true_json() {
-        // Serialises to JSON boolean `true`.
-        let s = serde_json::to_string(&MlockRequired::True).unwrap();
-        assert_eq!(s, "true", "True must serialise to JSON boolean true");
-        let r: MlockRequired = serde_json::from_str("true").unwrap();
-        assert_eq!(r, MlockRequired::True);
-    }
-
-    #[test]
-    fn serde_false_json() {
-        // Serialises to JSON boolean `false`.
-        let s = serde_json::to_string(&MlockRequired::False).unwrap();
-        assert_eq!(s, "false", "False must serialise to JSON boolean false");
-        let r: MlockRequired = serde_json::from_str("false").unwrap();
-        assert_eq!(r, MlockRequired::False);
-    }
-
-    #[test]
-    fn serde_warn_json() {
-        // Serialises to the JSON string "warn".
-        let s = serde_json::to_string(&MlockRequired::Warn).unwrap();
-        assert_eq!(
-            s, r#""warn""#,
-            "Warn must serialise to JSON string \"warn\""
-        );
-        let r: MlockRequired = serde_json::from_str(r#""warn""#).unwrap();
-        assert_eq!(r, MlockRequired::Warn);
+    fn mlock_required_json_round_trip() {
+        for (value, expected_json) in [
+            (MlockRequired::True, "true"),
+            (MlockRequired::False, "false"),
+            (MlockRequired::Warn, r#""warn""#),
+        ] {
+            let s = serde_json::to_string(&value).unwrap();
+            assert_eq!(
+                s, expected_json,
+                "{value:?} must serialize to JSON {expected_json}"
+            );
+            let r: MlockRequired = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(r, value);
+        }
     }
 
     #[test]
@@ -255,60 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn toml_true_roundtrip() {
-        // TOML native boolean `true` must round-trip.
-        #[derive(serde::Serialize, serde::Deserialize, Debug)]
-        struct Wrapper {
-            mlock_required: MlockRequired,
+    fn mlock_required_toml_round_trip() {
+        for (toml_str, expected, expected_substring) in [
+            ("mlock_required = true\n", MlockRequired::True, "true"),
+            ("mlock_required = false\n", MlockRequired::False, "false"),
+            (r#"mlock_required = "warn""#, MlockRequired::Warn, "warn"),
+        ] {
+            let w: Wrapper = toml::from_str(toml_str).unwrap();
+            assert_eq!(w.mlock_required, expected);
+            let back = toml::to_string(&w).unwrap();
+            assert!(
+                back.contains(expected_substring),
+                "round-tripped TOML must contain '{expected_substring}': {back}"
+            );
         }
-        let toml_str = "mlock_required = true\n";
-        let w: Wrapper = toml::from_str(toml_str).unwrap();
-        assert_eq!(w.mlock_required, MlockRequired::True);
-        let back = toml::to_string(&w).unwrap();
-        assert!(
-            back.contains("true"),
-            "round-tripped TOML must contain 'true': {back}"
-        );
-    }
-
-    #[test]
-    fn toml_false_roundtrip() {
-        #[derive(serde::Serialize, serde::Deserialize, Debug)]
-        struct Wrapper {
-            mlock_required: MlockRequired,
-        }
-        let toml_str = "mlock_required = false\n";
-        let w: Wrapper = toml::from_str(toml_str).unwrap();
-        assert_eq!(w.mlock_required, MlockRequired::False);
-        let back = toml::to_string(&w).unwrap();
-        assert!(
-            back.contains("false"),
-            "round-tripped TOML must contain 'false': {back}"
-        );
-    }
-
-    #[test]
-    fn toml_warn_roundtrip() {
-        #[derive(serde::Serialize, serde::Deserialize, Debug)]
-        struct Wrapper {
-            mlock_required: MlockRequired,
-        }
-        let toml_str = r#"mlock_required = "warn""#;
-        let w: Wrapper = toml::from_str(toml_str).unwrap();
-        assert_eq!(w.mlock_required, MlockRequired::Warn);
-        let back = toml::to_string(&w).unwrap();
-        assert!(
-            back.contains("warn"),
-            "round-tripped TOML must contain 'warn': {back}"
-        );
     }
 
     #[test]
     fn toml_invalid_string_rejected() {
-        #[derive(serde::Serialize, serde::Deserialize, Debug)]
-        struct Wrapper {
-            mlock_required: MlockRequired,
-        }
         let toml_str = r#"mlock_required = "enabled""#;
         let err = toml::from_str::<Wrapper>(toml_str);
         assert!(

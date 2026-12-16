@@ -1,11 +1,14 @@
-//! Typed hex-codec helpers.
+//! Typed hex-codec and hex-redaction helpers.
 //!
-//! Centralises `encode` / `decode_hex32` for deployment, CLI, and test helpers,
-//! and `wasm_hash_first8_hex`, the first-8 rendering of a Wasm hash.
-//! No external `hex` crate is used; the implementation is self-contained to
-//! preserve the typed-error discipline and avoid an additional dependency.
+//! Centralizes lowercase hex encoding, 32-byte hex decoding, and
+//! fixed-length hex display and redaction helpers across workspace crates.
+//! The implementation uses no external `hex` crate, keeping typed errors
+//! and avoiding an extra dependency.
 
 use thiserror::Error;
+
+/// SHA-256 produces 256 bits (FIPS 180-4, section 6.2): 32 bytes, two hex characters each.
+pub const SHA256_HEX_LEN: usize = 64;
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
@@ -15,21 +18,21 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HexDecodeError {
-    /// Input length was not exactly `expected * 2` hex characters.
+    /// Input UTF-8 byte length was not `expected * 2` bytes.
     #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} chars", expected * 2)]
     InvalidLength {
-        /// Expected number of output bytes (not hex chars).
+        /// Expected number of decoded output bytes.
         expected: usize,
-        /// Actual number of input characters.
+        /// Actual input length in UTF-8 bytes (`str::len`).
         actual: usize,
     },
 
-    /// A character at `offset` is not a valid lowercase or uppercase hex digit.
+    /// The byte at `offset` is not a valid ASCII hexadecimal digit.
     ///
-    /// `offset` is the 0-based index into the hex string (not into the output).
+    /// `offset` is the 0-based UTF-8 byte offset into the input string.
     #[error("invalid hex digit at offset {offset}")]
     InvalidChar {
-        /// 0-based offset into the hex string.
+        /// 0-based UTF-8 byte offset into the input string.
         offset: usize,
     },
 }
@@ -59,14 +62,15 @@ pub fn encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Decodes a 64-char hex string into exactly 32 bytes.
+/// Decodes a 64-byte ASCII hex string into 32 bytes.
 ///
-/// Accepts both lowercase and uppercase hex digits.
+/// Accepts both lowercase and uppercase ASCII hex digits.
 ///
 /// # Errors
 ///
-/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64`.
-/// - [`HexDecodeError::InvalidChar`] if any character is not a valid hex digit.
+/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64` (in UTF-8 bytes).
+/// - [`HexDecodeError::InvalidChar`] if any byte is not an ASCII hex digit,
+///   reporting its 0-based UTF-8 byte offset.
 ///
 /// # Examples
 ///
@@ -80,7 +84,25 @@ pub fn encode(bytes: &[u8]) -> String {
 /// assert!(err.is_err());
 /// ```
 pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
-    if hex.len() != 64 {
+    decode_hex32_with(hex, char_to_nibble)
+}
+
+/// Decodes exactly 32 bytes from lowercase hexadecimal, rejecting uppercase.
+///
+/// # Errors
+///
+/// Returns the wrong input length or the first invalid byte's offset.
+pub(crate) fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
+    decode_hex32_with(hex, |b| {
+        char_to_nibble(b).filter(|_| !b.is_ascii_uppercase())
+    })
+}
+
+fn decode_hex32_with(
+    hex: &str,
+    nibble: impl Fn(u8) -> Option<u8>,
+) -> Result<[u8; 32], HexDecodeError> {
+    if hex.len() != SHA256_HEX_LEN {
         return Err(HexDecodeError::InvalidLength {
             expected: 32,
             actual: hex.len(),
@@ -88,13 +110,18 @@ pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     }
     let mut out = [0u8; 32];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let hi = char_to_nibble(chunk[0])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
-        let lo = char_to_nibble(chunk[1])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
+        let hi = nibble(chunk[0]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
+        let lo =
+            nibble(chunk[1]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+/// Returns `true` when `s` has byte length `len` and contains only lowercase ASCII hex digits.
+#[must_use]
+pub(crate) fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Renders the first 8 bytes of a 32-byte Wasm hash as 16 lowercase hex
@@ -121,17 +148,6 @@ pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
     encode(&hash[..8])
 }
 
-// ── Private helpers ───────────────────────────────────────────────────────────
-
-fn char_to_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Redacts a hex string to `"first8...last8"` form.
 ///
 /// Used for WASM hashes, transaction hashes, and salt values in audit-log
@@ -153,6 +169,17 @@ pub fn redact_hex_first8_last8(hex: &str) -> String {
         format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
     } else {
         "<short>".to_owned()
+    }
+}
+
+// ── Private helpers ───────────────────────────────────────────────────────────
+
+fn char_to_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -203,6 +230,60 @@ mod tests {
     fn decode_hex32_uppercase_accepted() {
         let hex = "FF".repeat(32);
         assert_eq!(decode_hex32(&hex).unwrap(), [0xff_u8; 32]);
+    }
+
+    #[test]
+    fn decode_lower_hex32_vectors() {
+        let valid = "ab".repeat(32);
+        let uppercase = "FF".repeat(32);
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = format!("00g{}", "0".repeat(61));
+        let plus = format!("+{}", "0".repeat(63));
+        for (label, input, expected) in [
+            ("valid", valid.as_str(), Ok([0xab_u8; 32])),
+            (
+                "uppercase",
+                uppercase.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+            (
+                "63 chars",
+                short.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 63,
+                }),
+            ),
+            (
+                "65 chars",
+                long.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 65,
+                }),
+            ),
+            (
+                "empty",
+                "",
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 0,
+                }),
+            ),
+            (
+                "non-hex g",
+                non_hex.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 2 }),
+            ),
+            (
+                "plus sign",
+                plus.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+        ] {
+            assert_eq!(decode_lower_hex32(input), expected, "{label}");
+        }
     }
 
     #[test]

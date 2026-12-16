@@ -64,8 +64,19 @@ pub use super::registration_input::{
 };
 
 /// The COSE algorithm a registration ceremony requests and the verifier
-/// accepts: ES256.
+/// accepts: ES256 (RFC 9053 section 2.1).
 pub const COSE_ALG_ES256: i64 = -7;
+
+// COSE_Key common and EC2 key-type labels and values (RFC 9052 section 7,
+// RFC 9053 section 7.1.1) and P-256 coordinate length in bytes.
+const COSE_KEY_LABEL_KTY: i64 = 1;
+const COSE_KEY_LABEL_ALG: i64 = 3;
+const COSE_KEY_LABEL_CRV: i64 = -1;
+const COSE_KEY_LABEL_X: i64 = -2;
+const COSE_KEY_LABEL_Y: i64 = -3;
+const COSE_KTY_EC2: i64 = 2;
+const COSE_CRV_P256: i64 = 1;
+const P256_COORD_BYTES: usize = 32;
 
 /// Maximum decoded `clientDataJSON` size in bytes.
 pub const MAX_CLIENT_DATA_JSON_BYTES: usize = 1024;
@@ -113,7 +124,7 @@ pub fn decode_b64url_capped(text: &str, max: usize) -> Option<Vec<u8>> {
 
 /// `bytes` as an uncompressed SEC1 point on P-256, or `None` when it is not
 /// 65 bytes, does not start with `0x04`, or is not on the curve.
-pub(crate) fn uncompressed_p256_point(
+pub(super) fn uncompressed_p256_point(
     bytes: &[u8],
 ) -> Option<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]> {
     let key: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] = bytes.try_into().ok()?;
@@ -429,11 +440,15 @@ fn parse_cose_es256(
     let (mut kty, mut alg, mut crv, mut x, mut y) = (false, false, false, None, None);
     for (label, value) in entries {
         match (label.as_integer(), value) {
-            (Some(1), value) => kty = value.as_integer() == Some(2),
-            (Some(3), value) => alg = value.as_integer() == Some(COSE_ALG_ES256),
-            (Some(-1), value) => crv = value.as_integer() == Some(1),
-            (Some(-2), Cbor::Bytes(bytes)) if bytes.len() == 32 => x = Some(*bytes),
-            (Some(-3), Cbor::Bytes(bytes)) if bytes.len() == 32 => y = Some(*bytes),
+            (Some(COSE_KEY_LABEL_KTY), value) => kty = value.as_integer() == Some(COSE_KTY_EC2),
+            (Some(COSE_KEY_LABEL_ALG), value) => alg = value.as_integer() == Some(COSE_ALG_ES256),
+            (Some(COSE_KEY_LABEL_CRV), value) => crv = value.as_integer() == Some(COSE_CRV_P256),
+            (Some(COSE_KEY_LABEL_X), Cbor::Bytes(bytes)) if bytes.len() == P256_COORD_BYTES => {
+                x = Some(*bytes);
+            }
+            (Some(COSE_KEY_LABEL_Y), Cbor::Bytes(bytes)) if bytes.len() == P256_COORD_BYTES => {
+                y = Some(*bytes);
+            }
             _ => return Err(Invalid),
         }
     }
@@ -442,8 +457,8 @@ fn parse_cose_es256(
     };
     let mut sec1 = [0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
     sec1[0] = 0x04;
-    sec1[1..33].copy_from_slice(x);
-    sec1[33..].copy_from_slice(y);
+    sec1[1..1 + P256_COORD_BYTES].copy_from_slice(x);
+    sec1[1 + P256_COORD_BYTES..].copy_from_slice(y);
     uncompressed_p256_point(&sec1).ok_or(Invalid)
 }
 

@@ -1,14 +1,14 @@
 //! Process-wide tracing subscriber stack and runtime redaction layer.
 //!
-//! This module provides two public entry-points:
+//! [`init_subscriber`] and [`init_subscriber_with`] install the process-wide
+//! tracing subscriber (environment filter, formatting layer, panic hook, and
+//! `log`-crate bridge) using [`SubscriberConfig`] and [`FormatChoice`].
 //!
-//! 1. [`init_subscriber`] — installs the process-wide tracing subscriber
-//!    (env-filter, fmt layer, panic hook, and `log`-crate bridge) once at binary
-//!    startup.
-//!
-//! 2. `RedactingLayer` — a [`tracing_subscriber::fmt::FormatFields`] wrapper and
-//!    companion JSON event formatter ([`RedactingJsonFormatter`]) that enforce the
-//!    runtime (belt-and-braces) half of the two-layer redaction strategy.
+//! Runtime redaction (Layer 2) runs inside the subscriber through the private
+//! `RedactingLayer` field formatter and the public [`RedactingJsonFormatter`]
+//! event formatter. The module also defines `pub` helpers for Layer 1 strkey
+//! redaction, home-path redaction, untrusted-text escaping, and loopback-URL
+//! checks.
 //!
 //! # Architecture: two integration points, one for each format
 //!
@@ -20,7 +20,7 @@
 //! `tracing-subscriber/src/fmt/format/mod.rs` lines 1045 and 1164, commit
 //! `54ede4d`).  Therefore, a custom [`FormatFields`] implementation passed via
 //! `Layer::fmt_fields` intercepts event fields **before** they are written.
-//! `RedactingLayer<DefaultFields>` takes this path.
+//! `RedactingLayer` takes this path.
 //!
 //! ## JSON format
 //!
@@ -36,8 +36,8 @@
 //! (The `fmt_fields` parameter is only used for *span* field storage in the JSON
 //! path.)
 //!
-//! Therefore, for JSON output, we use a custom [`FormatEvent`] implementation —
-//! [`RedactingJsonFormatter`] — that visits the event with a `FieldCollector` and
+//! Therefore, for JSON output, we use a custom [`FormatEvent`] implementation
+//! ([`RedactingJsonFormatter`]) that visits the event with a `FieldCollector` and
 //! writes the JSON `"fields"` object with already-redacted values.
 //!
 //! ## Call-order note
@@ -45,7 +45,7 @@
 //! `tracing_subscriber`'s layered dispatch calls the **inner** subscriber/layers
 //! first, then the outer layer (`layered.rs` lines 156–159, same commit).  A
 //! registry `Layer`'s `on_event` therefore fires *after* the fmt layer has
-//! already serialised the event — too late to redact.  The `FormatFields` /
+//! already serialised the event, too late to redact.  The `FormatFields` /
 //! `FormatEvent` integration points run *during* serialisation and are the correct
 //! hooks.
 //!
@@ -62,20 +62,27 @@
 //! Version bytes are defined by the Stellar strkey specification.
 //! Validation is delegated to [`stellar_strkey::Strkey::from_string`].
 //!
-//! `G`, `C`, `M`, `P`-prefixed keys (public keys, contract addresses, muxed
-//! accounts, signed payloads) are handled at Layer 1 (redacting newtypes) and
-//! are NOT caught by Layer 2 to preserve the Layer-1 first-5-last-5 rendering.
+//! Non-secret public strkey classes (handled by Layer 1 redacting newtypes and
+//! defined in `audit_log::redact::redact_account_strkeys_first5_last5`) are not
+//! intercepted by Layer 2 on event fields, preserving Layer-1 first-5-last-5
+//! rendering. On JSON span fields, [`RedactingJsonFormatter`] masks sensitive
+//! `S`, `T`, and `X` strkeys first and then shortens the remaining public
+//! strkey classes via `audit_log::redact::redact_account_strkeys_first5_last5`.
 //!
 //! # Invariants
 //!
-//! * [`init_subscriber`] must be called at most once per process; a second call
-//!   returns [`InitError::Init`].
-//! * The panic hook installed by [`init_subscriber`] deliberately does NOT invoke
-//!   the default Rust panic hook after routing the payload through
-//!   `tracing::error!`.  See `InitOptions::install_panic_hook` for the rationale.
-//! * `RedactingLayer` and [`RedactingJsonFormatter`] never re-inspect events with
-//!   the target `stellar_agent_core::observability::redaction_fired`, preventing
-//!   infinite recursion on the warning emitted when redaction fires.
+//! * [`init_subscriber`] installs process-global state at most once per process.
+//!   A repeated default call fails first with [`InitError::LogBridge`] because
+//!   the `log`-crate bridge installs first. [`InitError::Init`] is returned when
+//!   initialization reaches subscriber installation and a global tracing
+//!   subscriber is already installed.
+//! * The panic hook installed by [`init_subscriber`] does not invoke the default
+//!   Rust panic hook after routing the payload through `tracing::error!`. See
+//!   [`SubscriberConfig::install_panic_hook`] for the redaction rationale.
+//! * Neither `RedactingLayer` nor [`RedactingJsonFormatter`] skips events with
+//!   the target `stellar_agent_core::observability::redaction_fired`. The
+//!   emitted warning uses a static literal that matches no event-field redaction
+//!   rule, so `did_redact` stays `false` and the event formats normally.
 //! * Fields whose names start with `log.` (injected by the `tracing-log` bridge)
 //!   are silently skipped in `FieldCollector` so they do not appear in output.
 
@@ -96,10 +103,7 @@ use tracing::Level;
 
 use tracing_subscriber::{
     EnvFilter,
-    fmt::{
-        self, FmtContext, FormatEvent, FormatFields, FormattedFields,
-        format::{DefaultFields, Writer},
-    },
+    fmt::{self, FmtContext, FormatEvent, FormatFields, FormattedFields, format::Writer},
     layer::SubscriberExt,
     registry::LookupSpan,
     util::SubscriberInitExt,
@@ -107,8 +111,8 @@ use tracing_subscriber::{
 
 /// Target string used for the "Layer 2 fired" warning.
 ///
-/// Events with this target are not re-inspected by redacting formatters to
-/// prevent infinite recursion.
+/// Redacting formatters do not skip this target; the static warning message
+/// matches no event-field redaction rule, so `did_redact` stays `false`.
 const REDACTION_FIRED_TARGET: &str = "stellar_agent_core::observability::redaction_fired";
 
 /// Redacts a string to first-5-last-5 char form.
@@ -144,20 +148,14 @@ pub fn redact_first5_last5(s: &str) -> String {
 ///
 /// # Construction discipline
 ///
-/// The newtype has **no `From<&str>` / `From<String>` impls** to prevent a
-/// future caller from silently routing a raw `G…` / `C…` strkey through
-/// `.into()`. Every construction goes through one of two named constructors:
+/// The newtype has no `From<&str>` or `From<String>` implementation, so a
+/// caller cannot convert a raw strkey with `.into()`.
 ///
-/// - [`Self::from_full`] — the **preferred** path. Pass the raw strkey; the
-///   constructor applies [`redact_strkey_first5_last5`]. Use this everywhere
-///   the call site still has the original strkey in scope.
-/// - [`Self::from_already_redacted`] — for paths where the caller only carries
-///   the pre-redacted display string (e.g. a `let X_redacted = redact_…(&strkey);`
-///   binding reused across multiple constructions, or test fixtures that hard-code
-///   the redacted shape). The constructor performs no validation — the caller
-///   asserts the precondition by name.
-///
-/// Redaction discipline is enforced at the API boundary, not just by convention.
+/// [`Self::from_full`] applies [`redact_strkey_first5_last5`] and is the
+/// constructor to use when the raw strkey is in scope.
+/// [`Self::from_already_redacted`] and the transparent `Deserialize` accept any
+/// string without validation, so their source must supply already-redacted
+/// text. `Default` produces an empty string.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RedactedStrkey(String);
@@ -181,7 +179,7 @@ impl RedactedStrkey {
     /// paths). Prefer [`Self::from_full`] at every emission site that still
     /// has the raw strkey.
     ///
-    /// This constructor performs no shape validation — the caller asserts the
+    /// This constructor performs no shape validation; the caller asserts the
     /// precondition by name.
     #[must_use]
     pub fn from_already_redacted(redacted: impl Into<String>) -> Self {
@@ -326,7 +324,7 @@ pub enum FormatChoice {
 impl FormatChoice {
     /// Resolve the output format with the following precedence:
     ///
-    /// 1. `log_format_override` — typically the `--log-format` CLI flag (highest
+    /// 1. `log_format_override`: typically the `--log-format` CLI flag (highest
     ///    priority).
     /// 2. `STELLAR_AGENT_LOG_FORMAT` env var (`json` or `pretty`,
     ///    case-insensitive).
@@ -363,7 +361,7 @@ impl FormatChoice {
             return Self::parse_format_str(&val);
         }
 
-        // 3. TTY auto-detect (stable since Rust 1.70, well below MSRV 1.89).
+        // 3. TTY auto-detect.
         use std::io::IsTerminal as _;
         if std::io::stderr().is_terminal() {
             FormatChoice::Pretty
@@ -375,7 +373,7 @@ impl FormatChoice {
     /// Parse a string (`"json"` or `"pretty"`, case-insensitive).
     ///
     /// Anything not recognised maps to [`FormatChoice::Json`] as a safe default.
-    pub(crate) fn parse_format_str(s: &str) -> Self {
+    fn parse_format_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "pretty" => FormatChoice::Pretty,
             _ => FormatChoice::Json,
@@ -397,8 +395,8 @@ impl FormatChoice {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
-    /// The `STELLAR_AGENT_LOG` (or `RUST_LOG`) value could not be parsed as a
-    /// valid `EnvFilter` expression.
+    /// The `STELLAR_AGENT_LOG` value could not be parsed as a valid `EnvFilter`
+    /// expression and `RUST_LOG` is unset or also invalid.
     #[error("STELLAR_AGENT_LOG must be a valid log-filter expression")]
     Filter,
 
@@ -408,35 +406,35 @@ pub enum InitError {
     #[error("failed to install log-crate bridge: {0}")]
     LogBridge(#[source] tracing_log::log_tracer::SetLoggerError),
 
-    /// The tracing subscriber `try_init` call failed.
+    /// The tracing subscriber `try_init` call failed because a global tracing
+    /// subscriber is already installed.
     ///
-    /// Most commonly because a global subscriber was already installed by
-    /// the first successful [`init_subscriber`] call. On a second call by
-    /// the same process, [`Self::LogBridge`] is typically returned first
-    /// (the `log`-crate bridge is installed earlier in the init sequence),
-    /// so reaching `Init` requires a caller that installed a subscriber
-    /// through some other code path without going through
-    /// [`init_subscriber`].
+    /// Repeated default initialization fails earlier with [`Self::LogBridge`]
+    /// because the `log`-crate bridge installs first. Reaching `Init` requires
+    /// a global tracing subscriber installed without a `log`-crate logger, or
+    /// [`SubscriberConfig::install_log_bridge`] set to `false`.
     #[error("failed to install tracing subscriber: {0}")]
     Init(#[source] tracing_subscriber::util::TryInitError),
 }
 
 // ── Field collection ─────────────────────────────────────────────────────────
 
-/// Maximum bytes captured from a single `Debug` or `Error` field value.
+/// Maximum retained bytes for a single `Debug` or `Error` field value.
 ///
-/// Fields whose `Debug` rendering exceeds this limit are captured up to the
-/// limit and tagged `[TRUNCATED]`.  This bounds the per-event allocation cost
-/// on the hot-path to at most `MAX_FIELD_BYTES + overhead` per field, regardless
-/// of the payload size.
+/// Formatting first captures up to [`MAX_PRE_REDACT_BYTES`] (1 MiB) plus
+/// [`TRUNCATION_SUFFIX`] in [`LimitedWriter`] so strkey redaction runs before
+/// final truncation. After redaction, values longer than `MAX_FIELD_BYTES`
+/// (16 KiB) are truncated at a UTF-8 boundary and suffixed with
+/// `...[TRUNCATED]`.
 ///
-/// 16 KiB is generous for any structured log field; real wallet events are
-/// typically under 512 bytes.
-pub(crate) const MAX_FIELD_BYTES: usize = 16 * 1024;
+/// The retained field value is at most
+/// `MAX_FIELD_BYTES + TRUNCATION_SUFFIX.len()` bytes before output escaping;
+/// JSON and `Debug` escaping can make the emitted value longer.
+const MAX_FIELD_BYTES: usize = 16 * 1024;
 
 /// Collected by the internal `FieldCollector` visitor after all redaction checks
 /// have been applied.
-pub(crate) enum RedactedValue {
+enum RedactedValue {
     /// String value (from `record_str` or `record_debug`), possibly redacted.
     Str(String),
     /// Unsigned 64-bit integer, possibly redacted to `[REDACTED]`.
@@ -460,19 +458,35 @@ pub(crate) enum RedactedValue {
 /// `54ede4d`).  Surfacing them inline would clutter every bridged `log::*`
 /// event.
 #[derive(Default)]
-pub(crate) struct FieldCollector {
+struct FieldCollector {
     /// Collected fields after redaction.  Field names are `&'static str`
     /// because `tracing::field::Field::name()` returns `&'static str`.
-    pub(crate) fields: Vec<(&'static str, RedactedValue)>,
+    fields: Vec<(&'static str, RedactedValue)>,
     /// Set to `true` if any field was redacted during collection.
-    pub(crate) did_redact: bool,
+    did_redact: bool,
     /// Set to `true` if any `Debug` or `Error` field's rendering exceeded
     /// [`MAX_FIELD_BYTES`] and was truncated.  Emits `[TRUNCATED]` suffix.
     ///
     /// This flag is informational: the truncated output was still scanned
     /// for redactable patterns up to the captured length.  The truncated
     /// suffix is never itself a secret.
-    pub(crate) field_truncated_for_redaction: bool,
+    field_truncated_for_redaction: bool,
+}
+
+impl FieldCollector {
+    fn record_primitive(&mut self, field: &tracing::field::Field, value: RedactedValue) {
+        // Skip log.* bridge metadata fields.
+        if field.name().starts_with("log.") {
+            return;
+        }
+        if should_redact_by_name(field.name()) {
+            self.did_redact = true;
+            self.fields
+                .push((field.name(), RedactedValue::Str("[REDACTED]".to_owned())));
+        } else {
+            self.fields.push((field.name(), value));
+        }
+    }
 }
 
 impl tracing::field::Visit for FieldCollector {
@@ -507,63 +521,19 @@ impl tracing::field::Visit for FieldCollector {
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        // Skip log.* bridge metadata fields.
-        if field.name().starts_with("log.") {
-            return;
-        }
-        // Numeric fields with sensitive names must be redacted.
-        if should_redact_by_name(field.name()) {
-            self.did_redact = true;
-            self.fields
-                .push((field.name(), RedactedValue::Str("[REDACTED]".to_owned())));
-        } else {
-            self.fields.push((field.name(), RedactedValue::U64(value)));
-        }
+        self.record_primitive(field, RedactedValue::U64(value));
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        // Skip log.* bridge metadata fields.
-        if field.name().starts_with("log.") {
-            return;
-        }
-        // Numeric fields with sensitive names must be redacted.
-        if should_redact_by_name(field.name()) {
-            self.did_redact = true;
-            self.fields
-                .push((field.name(), RedactedValue::Str("[REDACTED]".to_owned())));
-        } else {
-            self.fields.push((field.name(), RedactedValue::I64(value)));
-        }
+        self.record_primitive(field, RedactedValue::I64(value));
     }
 
     fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-        // Skip log.* bridge metadata fields.
-        if field.name().starts_with("log.") {
-            return;
-        }
-        // Numeric fields with sensitive names must be redacted.
-        if should_redact_by_name(field.name()) {
-            self.did_redact = true;
-            self.fields
-                .push((field.name(), RedactedValue::Str("[REDACTED]".to_owned())));
-        } else {
-            self.fields.push((field.name(), RedactedValue::F64(value)));
-        }
+        self.record_primitive(field, RedactedValue::F64(value));
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        // Skip log.* bridge metadata fields.
-        if field.name().starts_with("log.") {
-            return;
-        }
-        // Boolean fields with sensitive names must be redacted.
-        if should_redact_by_name(field.name()) {
-            self.did_redact = true;
-            self.fields
-                .push((field.name(), RedactedValue::Str("[REDACTED]".to_owned())));
-        } else {
-            self.fields.push((field.name(), RedactedValue::Bool(value)));
-        }
+        self.record_primitive(field, RedactedValue::Bool(value));
     }
 
     fn record_error(
@@ -597,7 +567,7 @@ impl tracing::field::Visit for FieldCollector {
 /// [`fmt::Layer::fmt_fields`](tracing_subscriber::fmt::Layer::fmt_fields).  The
 /// `Full` and `Pretty` event formatters call `ctx.format_fields(writer, event)`
 /// (`tracing-subscriber/src/fmt/format/mod.rs` lines 1045 / 1164, commit
-/// `54ede4d`), which delegates to the `fmt_fields` parameter — our
+/// `54ede4d`), which delegates to the `fmt_fields` parameter: our
 /// `RedactingLayer`.
 ///
 /// **JSON path:** the `Format<Json>` event formatter does NOT call `format_fields`
@@ -608,42 +578,38 @@ impl tracing::field::Visit for FieldCollector {
 ///
 /// # Redaction rules (Layer 2)
 ///
-/// 1. **Validated S/T/X-strkey** — any `[STX][A-Z2-7]{55}` candidate that
+/// 1. **Validated S/T/X-strkey**: any `[STX][A-Z2-7]{55}` candidate that
 ///    parses as a `PrivateKeyEd25519` (`S`), `PreAuthTx` (`T`), or `HashX`
 ///    (`X`) strkey is replaced with `[REDACTED]`.  Validation covers version
 ///    byte, payload length, and CRC-16.
-/// 2. **Field-name exact match (case-insensitive)** — fields on the redact list
+/// 2. **Field-name exact match (case-insensitive)**: fields on the redact list
 ///    have their value replaced with `[REDACTED]`.  Fields on the pass-through
 ///    list are never touched; pass-through is checked first.
-/// 3. **BIP-39 mnemonic check** — 12–24 words in multiples of 3, separated by
+/// 3. **BIP-39 mnemonic check**: 12–24 words in multiples of 3, separated by
 ///    single spaces, where every word is in the English BIP-39 word list; no
 ///    checksum required (permissive mode; see [`is_bip39_mnemonic`] for
 ///    rationale).
 ///
 /// # Telemetry on redaction
 ///
-/// Every redaction emits a `tracing::warn!` on the dedicated target
-/// `stellar_agent_core::observability::redaction_fired`.
-#[derive(Debug, Clone)]
-pub(crate) struct RedactingLayer<N> {
-    _marker: std::marker::PhantomData<fn() -> N>,
-}
+/// Both `RedactingLayer` and [`RedactingJsonFormatter`] emit a `tracing::warn!`
+/// on target `stellar_agent_core::observability::redaction_fired` when
+/// `FieldCollector` sets `did_redact`. That flag is set by name-based redaction
+/// on any field and by S/T/X-strkey or BIP-39 redaction inside `redact_value`.
+/// Strkey and cap-boundary partial redactions performed earlier inside
+/// `format_capped` (for `Debug` and `Error` fields) do not set `did_redact` and
+/// emit no warning on neutral field names. [`RedactingJsonFormatter`] also
+/// emits the warning when its span-field strkey passes replace a strkey.
+#[derive(Debug, Clone, Default)]
+struct RedactingLayer;
 
-impl<N> Default for RedactingLayer<N> {
-    fn default() -> Self {
-        Self {
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl RedactingLayer<DefaultFields> {
+impl RedactingLayer {
     /// Create a new `RedactingLayer` for the pretty (default) field format.
     ///
     /// Use with [`fmt::layer().pretty()`](tracing_subscriber::fmt::layer).
     #[must_use]
-    pub(crate) fn new_pretty() -> Self {
-        Self::default()
+    fn new_pretty() -> Self {
+        Self
     }
 }
 
@@ -652,7 +618,7 @@ impl RedactingLayer<DefaultFields> {
 /// Writes `key=value` pairs separated by spaces, matching `DefaultVisitor`
 /// output (`tracing-subscriber/src/fmt/format/mod.rs` lines 1299–1340, commit
 /// `54ede4d`).
-impl<'writer> FormatFields<'writer> for RedactingLayer<DefaultFields> {
+impl<'writer> FormatFields<'writer> for RedactingLayer {
     fn format_fields<R: tracing_subscriber::field::RecordFields>(
         &self,
         mut writer: Writer<'writer>,
@@ -711,11 +677,12 @@ impl<'writer> FormatFields<'writer> for RedactingLayer<DefaultFields> {
 /// that need to distinguish truncated log lines from full ones should test
 /// for this key's presence.
 ///
-/// Span field values are run through `redact_strkeys` to catch any
-/// S/T/X strkeys embedded in pre-formatted field strings.  Per-field
-/// name-based redaction is not possible on pre-formatted strings (a
-/// known limitation of the `FormattedFields<N>` architecture); strkey
-/// pattern matching covers the most security-critical cases.
+/// Pre-formatted span field strings run two strkey passes. First,
+/// `redact_strkeys` masks sensitive `S`, `T`, and `X` strkeys to
+/// `[REDACTED]`. Next, `audit_log::redact::redact_account_strkeys_first5_last5`
+/// shortens every remaining public strkey class it supports to first-5-last-5
+/// form. Per-field name-based redaction is unavailable on pre-formatted
+/// `FormattedFields<N>` strings.
 ///
 /// # Construction
 ///
@@ -724,14 +691,12 @@ impl<'writer> FormatFields<'writer> for RedactingLayer<DefaultFields> {
 #[derive(Debug)]
 pub struct RedactingJsonFormatter {
     display_timestamp: bool,
-    display_target: bool,
 }
 
 impl Default for RedactingJsonFormatter {
     fn default() -> Self {
         Self {
             display_timestamp: true,
-            display_target: true,
         }
     }
 }
@@ -755,7 +720,6 @@ impl RedactingJsonFormatter {
     pub(crate) fn without_time() -> Self {
         Self {
             display_timestamp: false,
-            display_target: true,
         }
     }
 }
@@ -783,11 +747,10 @@ where
 
         // Collect span chain (innermost to outermost) for later emission.
         // Each entry is (span_name, redacted_fields_string).
-        // Span fields are stored as pre-formatted strings in FormattedFields<N>;
-        // redact_strkeys is applied as a belt-and-braces pass to catch any
-        // S/T/X strkeys that appeared in span field values.  Per-field
-        // name-based redaction is not available on pre-formatted strings — a
-        // known limitation of the FormattedFields<N> architecture.
+        // Span fields are stored as pre-formatted strings in FormattedFields<N>.
+        // Apply sensitive S/T/X masking first, then shorten remaining public
+        // strkey classes via redact_account_strkeys_first5_last5. Per-field
+        // name-based redaction is unavailable on pre-formatted strings.
         let span_chain: Vec<(String, String)> = ctx
             .parent_span()
             .map(|span| {
@@ -800,9 +763,9 @@ where
                             .map(|ff| {
                                 // Apply S/T/X strkey redaction.
                                 let (after_stx, stx_redacted) = redact_strkeys(ff.fields.as_str());
-                                // Also apply G/C account-ID redaction.
-                                // Span field strings are pre-formatted; we apply both
-                                // redaction passes to cover all strkey classes.
+                                // Also apply G/C/T/M/W/P strkey redaction.
+                                // Span field strings are pre-formatted; apply both
+                                // redaction passes.
                                 let (after_gc, gc_redacted) =
                                     redact_account_strkeys_first5_last5(&after_stx);
                                 if stx_redacted || gc_redacted {
@@ -855,14 +818,12 @@ where
         }
 
         // target
-        if self.display_target {
-            write!(writer, ",\"target\":")?;
-            write_json_str(&mut writer, event.metadata().target())?;
-        }
+        write!(writer, ",\"target\":")?;
+        write_json_str(&mut writer, event.metadata().target())?;
 
-        // span — the immediate (innermost) span, if any.
+        // span: the immediate (innermost) span, if any.
         // Emitted after "target" to keep the stable schema order:
-        // timestamp → level → fields → target → span → spans.
+        // timestamp → level → fields → truncated (when set) → target → span → spans.
         if !span_chain.is_empty() {
             // span_chain is innermost-first from scope(); innermost = index 0.
             let (ref name, ref fields) = span_chain[0];
@@ -873,7 +834,7 @@ where
             write_json_str(&mut writer, fields)?;
             write!(writer, "}}")?;
 
-            // spans — root-to-leaf order (matching tracing_subscriber JSON convention).
+            // spans: root-to-leaf order (matching tracing_subscriber JSON convention).
             write!(writer, ",\"spans\":[")?;
             for (i, (span_name, span_fields)) in span_chain.iter().rev().enumerate() {
                 if i > 0 {
@@ -903,7 +864,20 @@ const TRUNCATION_SUFFIX: &str = "...[TRUNCATED]";
 /// A custom [`LimitedWriter`] caps `fmt::Debug` / `fmt::Display` output at
 /// this size, bounding allocation before redaction fires.  1 MiB is generous
 /// for any realistic field value.
-pub(crate) const MAX_PRE_REDACT_BYTES: usize = 1024 * 1024;
+const MAX_PRE_REDACT_BYTES: usize = 1024 * 1024;
+
+/// Initial preallocation cap (64 KiB) for [`LimitedWriter`] buffers so
+/// ordinary fields do not eagerly allocate [`MAX_PRE_REDACT_BYTES`].
+const LIMITED_WRITER_INITIAL_CAP_BYTES: usize = 64 * 1024;
+
+/// Byte length of a 32-byte-payload Stellar strkey (`S`, `T`, or `X` prefix:
+/// 1 version byte + 32 payload bytes + 2 CRC-16 bytes, base32-encoded to 56).
+const SENSITIVE_STRKEY_LEN: usize = 56;
+
+/// Minimum base32 fragment length before the pre-redaction cap boundary needed
+/// to treat an `S`/`T`/`X`-bearing fragment as a truncated sensitive strkey
+/// rather than ordinary uppercase text.
+const MIN_PARTIAL_STRKEY_FRAGMENT_BYTES: usize = 16;
 
 // ── LimitedWriter ─────────────────────────────────────────────────────────────
 
@@ -938,7 +912,7 @@ struct LimitedWriter {
 impl LimitedWriter {
     fn new(limit: usize) -> Self {
         Self {
-            buf: String::with_capacity(limit.min(64 * 1024)),
+            buf: String::with_capacity(limit.min(LIMITED_WRITER_INITIAL_CAP_BYTES)),
             limit,
             overflowed: false,
         }
@@ -959,10 +933,7 @@ impl std::fmt::Write for LimitedWriter {
             self.buf.push_str(s);
         } else {
             // Write as much as fits at a UTF-8 boundary.
-            let mut end = remaining;
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = floor_char_boundary(s, remaining);
             self.buf.push_str(&s[..end]);
             // Invariant: buf.len() <= self.limit here because end <= remaining
             // = self.limit - self.buf.len() (before the push_str above).
@@ -976,6 +947,20 @@ impl std::fmt::Write for LimitedWriter {
         }
         Ok(())
     }
+}
+
+fn format_capped(args: std::fmt::Arguments<'_>, max_bytes: usize) -> (String, bool) {
+    use std::fmt::Write as _;
+    let mut writer = LimitedWriter::new(MAX_PRE_REDACT_BYTES);
+    // Ignore fmt::Error from the formatted type; LimitedWriter itself never fails.
+    let _ = writer.write_fmt(args);
+    let (raw, pre_truncated) = writer.into_string();
+    // Redact complete strkeys and cap-boundary fragments in the bounded rendering.
+    let raw = redact_partial_sensitive_strkey_at_cap_boundary(raw, pre_truncated);
+    let (redacted, _) = redact_strkeys(&raw);
+    // Final cap at max_bytes.
+    let (capped, cap_truncated) = cap_string(redacted, max_bytes);
+    (capped, pre_truncated || cap_truncated)
 }
 
 /// Format a `Debug` value with bounded pre-redaction allocation, then redact,
@@ -992,18 +977,8 @@ impl std::fmt::Write for LimitedWriter {
 ///    if needed.
 ///
 /// Returns `(formatted_string, truncated)`.
-pub(crate) fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize) -> (String, bool) {
-    use std::fmt::Write as _;
-    let mut writer = LimitedWriter::new(MAX_PRE_REDACT_BYTES);
-    // Infallible: LimitedWriter::write_str always returns Ok(()).
-    let _ = write!(writer, "{value:?}");
-    let (raw, pre_truncated) = writer.into_string();
-    // Redact complete strkeys and cap-boundary fragments in the bounded rendering.
-    let raw = redact_partial_sensitive_strkey_at_cap_boundary(raw, pre_truncated);
-    let (redacted, _) = redact_strkeys(&raw);
-    // Final cap at max_bytes.
-    let (capped, cap_truncated) = cap_string(redacted, max_bytes);
-    (capped, pre_truncated || cap_truncated)
+fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize) -> (String, bool) {
+    format_capped(format_args!("{value:?}"), max_bytes)
 }
 
 /// Format a `Display` value with bounded pre-redaction allocation, then
@@ -1012,27 +987,17 @@ pub(crate) fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize)
 /// See [`format_debug_capped`] for the full ordering rationale.
 ///
 /// Returns `(formatted_string, truncated)`.
-pub(crate) fn format_display_capped(
-    value: &dyn std::fmt::Display,
-    max_bytes: usize,
-) -> (String, bool) {
-    use std::fmt::Write as _;
-    let mut writer = LimitedWriter::new(MAX_PRE_REDACT_BYTES);
-    let _ = write!(writer, "{value}");
-    let (raw, pre_truncated) = writer.into_string();
-    let raw = redact_partial_sensitive_strkey_at_cap_boundary(raw, pre_truncated);
-    let (redacted, _) = redact_strkeys(&raw);
-    let (capped, cap_truncated) = cap_string(redacted, max_bytes);
-    (capped, pre_truncated || cap_truncated)
+fn format_display_capped(value: &dyn std::fmt::Display, max_bytes: usize) -> (String, bool) {
+    format_capped(format_args!("{value}"), max_bytes)
 }
 
 fn redact_partial_sensitive_strkey_at_cap_boundary(mut raw: String, pre_truncated: bool) -> String {
-    if !pre_truncated || !raw.ends_with(TRUNCATION_SUFFIX) {
+    if !pre_truncated {
         return raw;
     }
 
     let suffix_start = raw.len() - TRUNCATION_SUFFIX.len();
-    let scan_start = suffix_start.saturating_sub(56);
+    let scan_start = suffix_start.saturating_sub(SENSITIVE_STRKEY_LEN);
     let bytes = raw.as_bytes();
     let mut fragment_start = suffix_start;
 
@@ -1041,7 +1006,7 @@ fn redact_partial_sensitive_strkey_at_cap_boundary(mut raw: String, pre_truncate
     }
 
     let fragment = &raw[fragment_start..suffix_start];
-    if fragment.len() >= 16
+    if fragment.len() >= MIN_PARTIAL_STRKEY_FRAGMENT_BYTES
         && let Some(sensitive_offset) = fragment
             .as_bytes()
             .iter()
@@ -1060,6 +1025,15 @@ fn is_base32_byte(byte: u8) -> bool {
     matches!(byte, b'A'..=b'Z' | b'2'..=b'7')
 }
 
+/// Largest UTF-8 char boundary in `s` at or below `max_bytes`.
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 /// Cap `s` at `max_bytes`, appending [`TRUNCATION_SUFFIX`] if truncated.
 ///
 /// Truncation is at a UTF-8 char boundary to avoid invalid UTF-8.
@@ -1067,10 +1041,7 @@ fn cap_string(mut s: String, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
         return (s, false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = floor_char_boundary(&s, max_bytes);
     s.truncate(end);
     s.push_str(TRUNCATION_SUFFIX);
     (s, true)
@@ -1170,8 +1141,9 @@ fn write_json_str(writer: &mut Writer<'_>, s: &str) -> std::fmt::Result {
 
 /// Emit the Layer 2 "redaction fired" warning if `did_redact` is `true`.
 ///
-/// Uses a dedicated target (`REDACTION_FIRED_TARGET`) that the redacting
-/// formatters never re-inspect, preventing infinite recursion.
+/// Uses the dedicated [`REDACTION_FIRED_TARGET`] target. Redacting formatters
+/// do not guard on this target; the static message matches no event-field
+/// redaction rule, so `did_redact` stays `false`.
 fn emit_redaction_warning(did_redact: bool) {
     if did_redact {
         tracing::warn!(
@@ -1229,20 +1201,12 @@ const REDACT_NAMES: &[&str] = &[
     "auth_cred",
 ];
 
-/// Returns `true` if the field name (case-insensitive) is on the redact list
-/// AND not on the pass-through list.
+/// Returns `true` if the field name (case-insensitive) is on the redact list.
 ///
 /// Used by numeric/bool `record_*` handlers that cannot apply string-content
-/// checks.  Pass-through is checked first so that any overlap (there is none
-/// currently) would not accidentally suppress pass-through fields.
+/// checks. `PASS_THROUGH` and `REDACT_NAMES` are disjoint.
 fn should_redact_by_name(field_name: &str) -> bool {
-    let lower = field_name.to_ascii_lowercase();
-    let lower = lower.as_str();
-    // Pass-through list takes priority.
-    if PASS_THROUGH.contains(&lower) {
-        return false;
-    }
-    REDACT_NAMES.contains(&lower)
+    REDACT_NAMES.contains(&field_name.to_ascii_lowercase().as_str())
 }
 
 /// Apply all Layer 2 redaction checks to a single field value string.
@@ -1251,19 +1215,19 @@ fn should_redact_by_name(field_name: &str) -> bool {
 ///
 /// # Precedence
 ///
-/// 1. Pass-through list — if the field name matches, return `(value, false)`
+/// 1. Pass-through list: if the field name matches, return `(value, false)`
 ///    immediately.
-/// 2. Redact-name list — if the field name matches, return `("[REDACTED]", true)`.
-/// 3. S/T/X-strkey scan — scan the value for any valid sensitive strkey
+/// 2. Redact-name list: if the field name matches, return `("[REDACTED]", true)`.
+/// 3. S/T/X-strkey scan: scan the value for any valid sensitive strkey
 ///    (`PrivateKeyEd25519`, `PreAuthTx`, `HashX`) and replace matching
 ///    substrings with `[REDACTED]`.
-/// 4. BIP-39 mnemonic check — if the entire value looks like a mnemonic,
+/// 4. BIP-39 mnemonic check: if the entire value looks like a mnemonic,
 ///    replace it with `[REDACTED]`.
 fn redact_value(field_name: &str, value: &str) -> (String, bool) {
     let name_lower = field_name.to_ascii_lowercase();
     let name_lower = name_lower.as_str();
 
-    // 1. Pass-through list (exact match, case-insensitive) — checked first.
+    // 1. Pass-through list (exact match, case-insensitive), checked first.
     if PASS_THROUGH.contains(&name_lower) {
         return (value.to_owned(), false);
     }
@@ -1273,7 +1237,7 @@ fn redact_value(field_name: &str, value: &str) -> (String, bool) {
         return ("[REDACTED]".to_owned(), true);
     }
 
-    // 3. S-strkey substring scan.
+    // 3. S/T/X-strkey substring scan.
     let (after_strkey, strkey_redacted) = redact_strkeys(value);
 
     // 4. BIP-39 mnemonic heuristic (whole-value check).
@@ -1296,8 +1260,9 @@ fn redact_value(field_name: &str, value: &str) -> (String, bool) {
 /// | `T`    | `PreAuthTx` |
 /// | `X`    | `HashX` (sha256Hash) |
 ///
-/// `G`, `C`, `M`, `P` keys are handled by Layer 1 (redacting newtypes) and are
-/// deliberately NOT caught here, to preserve Layer 1's first-5-last-5 rendering.
+/// Non-secret public strkey classes (handled at Layer 1 and defined in
+/// `audit_log::redact::redact_account_strkeys_first5_last5`) are not caught
+/// here, preserving Layer-1 first-5-last-5 rendering.
 ///
 /// Validation is performed by [`stellar_strkey::Strkey::from_string`] which
 /// validates version byte, payload length, and CRC-16 in one call.
@@ -1316,7 +1281,7 @@ fn redact_value(field_name: &str, value: &str) -> (String, bool) {
 fn redact_strkeys(input: &str) -> (String, bool) {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    if len < 56 {
+    if len < SENSITIVE_STRKEY_LEN {
         return (input.to_owned(), false);
     }
 
@@ -1324,26 +1289,24 @@ fn redact_strkeys(input: &str) -> (String, bool) {
     let mut pos = 0usize;
     let mut did_replace = false;
 
-    while pos < len {
+    while let Some(ch) = input[pos..].chars().next() {
         // Candidate gate: first byte must be one of S / T / X.
         let first = bytes[pos];
-        if matches!(first, b'S' | b'T' | b'X') && pos + 56 <= len {
+        if matches!(first, b'S' | b'T' | b'X') && pos + SENSITIVE_STRKEY_LEN <= len {
             // Validate all 56 bytes are ASCII base32 BEFORE slicing as str.
             // This guarantees:
             // (a) No non-ASCII byte in the window → pos+56 is always on a char boundary.
-            // (b) The window is at least a base32 candidate — version+CRC validation follows.
-            let window = &bytes[pos..pos + 56];
+            // (b) The window is at least a base32 candidate; version+CRC validation follows.
+            let window = &bytes[pos..pos + SENSITIVE_STRKEY_LEN];
             // Every byte in `window` is ASCII (single-byte UTF-8), so
             // `from_utf8` is infallible when the base32 gate passes.  The
             // `Ok` pattern is used instead of `unwrap` to remain panic-free.
-            if window
-                .iter()
-                .all(|&b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+            if window.iter().all(|&b| is_base32_byte(b))
                 && let Ok(candidate) = std::str::from_utf8(window)
                 && is_valid_sensitive_strkey(candidate)
             {
                 output.push_str("[REDACTED]");
-                pos += 56;
+                pos += SENSITIVE_STRKEY_LEN;
                 did_replace = true;
                 continue;
             }
@@ -1351,12 +1314,8 @@ fn redact_strkeys(input: &str) -> (String, bool) {
         // Advance by one UTF-8 character to avoid splitting multi-byte sequences.
         // This branch handles the non-candidate case and windows that failed the
         // ASCII base32 gate or strkey validation.
-        if let Some(ch) = input[pos..].chars().next() {
-            output.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
+        output.push(ch);
+        pos += ch.len_utf8();
     }
 
     (output, did_replace)
@@ -1366,20 +1325,21 @@ fn redact_strkeys(input: &str) -> (String, bool) {
 /// redacted at Layer 2.
 ///
 /// Returns `true` if the candidate is a valid strkey of a sensitive type:
-/// - private-key seed — `S`-prefix, version byte `0x90` (`18 << 3`).
-/// - pre-authorized transaction hash — `T`-prefix, version byte `0x98` (`19 << 3`).
-/// - hash-x signer — `X`-prefix, version byte `0xB8` (`23 << 3`).
+/// - private-key seed: `S`-prefix, version byte `0x90` (`18 << 3`).
+/// - pre-authorized transaction hash: `T`-prefix, version byte `0x98` (`19 << 3`).
+/// - hash-x signer: `X`-prefix, version byte `0xB8` (`23 << 3`).
 ///
 /// Validation (version byte, payload length, CRC-16) is delegated to
 /// `stellar-strkey`. Its `Strkey` enum intentionally omits the private-key
 /// variant, so `S`-prefixed seeds are decoded through
 /// [`stellar_strkey::ed25519::PrivateKey::from_string`].
 ///
-/// `G`, `C`, `M`, `P` keys are public identifiers handled by Layer 1 and return
-/// `false` here so Layer-1 rendering is preserved.
+/// Non-secret public strkey classes (handled at Layer 1 and defined in
+/// `audit_log::redact::redact_account_strkeys_first5_last5`) return `false`
+/// here so Layer-1 rendering is preserved.
 ///
-/// Not public API — callers inside this crate use it via `redact_strkeys`.
-pub(crate) fn is_valid_sensitive_strkey(candidate: &str) -> bool {
+/// Private to this module; called by `redact_strkeys`.
+fn is_valid_sensitive_strkey(candidate: &str) -> bool {
     use stellar_strkey::{Strkey, ed25519};
     ed25519::PrivateKey::from_string(candidate).is_ok()
         || matches!(
@@ -1406,8 +1366,8 @@ pub(crate) fn is_valid_sensitive_strkey(candidate: &str) -> bool {
 /// scan so the two implementations remain independent: a bug in the `bip39`
 /// crate would still be caught by the hand-rolled oracle.
 ///
-/// Not public API — callers inside this crate use it via `redact_value`.
-pub(crate) fn is_bip39_mnemonic(input: &str) -> bool {
+/// Private to this module; called by `redact_value`.
+fn is_bip39_mnemonic(input: &str) -> bool {
     use bip39::{Language, Mnemonic};
     Mnemonic::parse_in_normalized_without_checksum_check(Language::English, input).is_ok()
 }
@@ -1428,13 +1388,10 @@ pub fn redact_path_in_message(msg: &str) -> String {
     let Ok(home) = std::env::var("HOME") else {
         return msg.to_owned();
     };
-    redact_path_in_message_with_home(msg, Some(home.as_str()))
+    redact_path_in_message_with_home(msg, home.as_str())
 }
 
-fn redact_path_in_message_with_home(msg: &str, home: Option<&str>) -> String {
-    let Some(home) = home else {
-        return msg.to_owned();
-    };
+fn redact_path_in_message_with_home(msg: &str, home: &str) -> String {
     if home.is_empty() {
         return msg.to_owned();
     }
@@ -1480,7 +1437,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FactoryMakeWriter {
 
 /// Configuration for [`init_subscriber_with`].
 ///
-/// Use [`SubscriberConfig::default`] for standard CLI / daemon behaviour —
+/// Use [`SubscriberConfig::default`] for standard CLI / daemon behavior:
 /// stderr writer, three-level env-filter fallback
 /// ([`env_var::LOG_LEVEL`] → [`env_var::RUST_LOG_FALLBACK`] → `"info"`),
 /// panic hook installed, log-crate bridge installed, format auto-detected
@@ -1503,7 +1460,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FactoryMakeWriter {
 /// public for direct mutation / pattern destructuring in tests.
 #[non_exhaustive]
 pub struct SubscriberConfig {
-    /// Explicit output-format choice.  Highest priority — overrides both the
+    /// Explicit output-format choice.  Highest priority; overrides both the
     /// [`env_var::LOG_FORMAT`] environment variable and TTY auto-detection.
     /// `None` means "resolve via the normal
     /// [`FormatChoice::from_env_and_tty`] rules".
@@ -1522,7 +1479,7 @@ pub struct SubscriberConfig {
     /// [`BoxedMakeWriterFn`] for the shape.
     pub writer_factory: Option<BoxedMakeWriterFn>,
 
-    /// Whether to install the panic hook.  Default `true` — panic messages
+    /// Whether to install the panic hook.  Default `true`; panic messages
     /// route through `tracing::error!` for redaction.  Tests that do not
     /// want to disturb the process-global panic hook can set this to `false`.
     ///
@@ -1535,7 +1492,7 @@ pub struct SubscriberConfig {
     pub install_panic_hook: bool,
 
     /// Whether to install the `log`-crate bridge
-    /// ([`tracing_log::LogTracer::init`]).  Default `true` — third-party
+    /// ([`tracing_log::LogTracer::init`]).  Default `true`; third-party
     /// `log::*` events traverse the subscriber pipeline.  Tests that have
     /// already installed a `log` logger, or that do not want to touch the
     /// global `log` bridge, can set this to `false`.
@@ -1633,7 +1590,7 @@ impl std::fmt::Debug for SubscriberConfig {
 ///   the set levels apply to the wallet's own events.
 /// - A fmt layer (pretty or JSON per `log_format_override` / env / TTY
 ///   detection) writing to `stderr`.  Layer 2 redaction is applied in both
-///   format paths — via `RedactingLayer<DefaultFields>` for pretty, and via
+///   format paths: via `RedactingLayer` for pretty, and via
 ///   [`RedactingJsonFormatter`] for JSON.
 /// - A `tracing_log::LogTracer` bridge so third-party `log`-crate events
 ///   traverse the same subscriber pipeline.
@@ -1651,10 +1608,11 @@ impl std::fmt::Debug for SubscriberConfig {
 /// # Errors
 ///
 /// - [`InitError::Filter`] if `STELLAR_AGENT_LOG` is set to an invalid filter
-///   expression and `RUST_LOG` is also set to an invalid expression.
-/// - [`InitError::LogBridge`] if `LogTracer::init()` fails.
-/// - [`InitError::Init`] if `try_init` fails (most commonly because a subscriber
-///   was already installed).
+///   expression and `RUST_LOG` is unset or also invalid.
+/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (including on a
+///   second call in the same process).
+/// - [`InitError::Init`] if `try_init` fails when a global tracing subscriber
+///   is already installed without a `log`-crate logger.
 ///
 /// # Examples
 ///
@@ -1689,12 +1647,13 @@ pub fn init_subscriber(log_format_override: Option<&str>) -> Result<(), InitErro
 /// Same variants as [`init_subscriber`]:
 ///
 /// - [`InitError::Filter`] if [`env_var::LOG_LEVEL`] is set to an invalid
-///   expression and [`env_var::RUST_LOG_FALLBACK`] is also invalid (only
-///   when [`SubscriberConfig::filter_override`] is `None`).
-/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (only when
-///   [`SubscriberConfig::install_log_bridge`] is `true`).
-/// - [`InitError::Init`] if `try_init` fails (most commonly because a
-///   subscriber was already installed).
+///   expression and [`env_var::RUST_LOG_FALLBACK`] is unset or also invalid
+///   (when [`SubscriberConfig::filter_override`] is `None`).
+/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (when
+///   [`SubscriberConfig::install_log_bridge`] is `true`, including on a
+///   repeated default call).
+/// - [`InitError::Init`] if `try_init` fails because a global tracing
+///   subscriber is already installed.
 ///
 /// # Examples
 ///
@@ -1875,14 +1834,14 @@ fn build_subscriber(
                     .pretty()
                     .with_writer(std::io::stderr)
                     .with_ansi(use_ansi)
-                    .fmt_fields(RedactingLayer::<DefaultFields>::new_pretty()),
+                    .fmt_fields(RedactingLayer::new_pretty()),
             ),
             (FormatChoice::Pretty, Some(factory)) => Box::new(
                 fmt::layer()
                     .pretty()
                     .with_writer(FactoryMakeWriter(factory))
                     .with_ansi(use_ansi)
-                    .fmt_fields(RedactingLayer::<DefaultFields>::new_pretty()),
+                    .fmt_fields(RedactingLayer::new_pretty()),
             ),
             (FormatChoice::Json, None) => Box::new(
                 fmt::layer()
@@ -1922,10 +1881,11 @@ fn build_env_filter() -> Result<EnvFilter, InitError> {
 ///
 /// 1. `stellar_agent_log` if set AND parseable → return it.
 /// 2. `stellar_agent_log` set but unparseable: try `rust_log` as fallback;
-///    if it parses, return it.  If both fail, return the primary error.
+///    if it parses, return it. If `rust_log` is unset or unparseable, return
+///    [`InitError::Filter`].
 /// 3. `stellar_agent_log` unset: try `rust_log`; if it parses, return it.
-/// 4. Neither set (or both unparseable when `stellar_agent_log` was unset):
-///    hard-coded default `"info"`.
+/// 4. Neither set, or `rust_log` unparseable when `stellar_agent_log` is
+///    unset: hard-coded default `"info"`.
 ///
 /// An unparseable `rust_log` by itself (when `stellar_agent_log` is unset)
 /// is ignored silently and the hard-coded default is used; this matches the
@@ -1979,14 +1939,14 @@ fn resolve_operator_filter(
 /// [`env_var::NO_COLOR`] to any value disables ANSI regardless of TTY state
 /// (<https://no-color.org> convention).
 ///
-/// Private helper exposed only to the sibling `tests` module.
+/// Private helper also called by the child `tests` module.
 fn resolve_ansi(is_tty: bool, no_color: bool) -> bool {
     is_tty && !no_color
 }
 
 /// Maximum byte length of the panic message the panic hook logs, excluding
 /// the `...[TRUNCATED]` marker appended to a longer message.
-pub(crate) const PANIC_MESSAGE_MAX_BYTES: usize = 256;
+const PANIC_MESSAGE_MAX_BYTES: usize = 256;
 
 /// The path component that places a panic in the `soroban-spec-tools` crate.
 const SPEC_TOOLS_SOURCE_DIR: &str = "soroban-spec-tools";
@@ -2002,12 +1962,14 @@ const SPEC_TOOLS_PANIC_MESSAGE: &str = "a contract argument does not match its s
 /// # Message bound
 ///
 /// The logged `panic_message` field is at most [`PANIC_MESSAGE_MAX_BYTES`]
-/// bytes plus the `...[TRUNCATED]` marker. The hook renders the payload
-/// through `format_display_capped`, which redacts S, T and X strkeys on the
-/// full payload before it cuts at the cap, so a secret strkey that straddles
-/// the cap is replaced whole and no fragment of it survives the cut. A cut
-/// message carries `panic_message_truncated = true` on the event; the field
-/// is absent when the message fits, as the layer's `truncated` flag is.
+/// bytes plus `...[TRUNCATED]`. The hook renders the payload through
+/// `format_display_capped`, which captures up to [`MAX_PRE_REDACT_BYTES`]
+/// (1 MiB) before redacting `S`, `T`, and `X` strkeys and cutting at
+/// [`PANIC_MESSAGE_MAX_BYTES`]. A sensitive strkey that straddles the
+/// 256-byte cap is therefore replaced whole before the cut. A cut message
+/// records `panic_message_truncated = true` on the event; when the message
+/// fits, `Option::None` omits the field, as the JSON formatter's `truncated`
+/// key is omitted.
 ///
 /// The default Rust panic hook is deliberately NOT invoked after
 /// `tracing::error!`.  The default hook writes the raw panic payload to stderr,
@@ -2068,6 +2030,5 @@ fn install_panic_hook() {
     }));
 }
 
-// Tests live in a sibling file (modules longer than ~400 lines move tests out).
 #[cfg(test)]
 mod tests;

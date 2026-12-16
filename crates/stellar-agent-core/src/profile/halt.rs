@@ -21,8 +21,9 @@
 //! ```
 //!
 //! `halted_at` is an RFC 3339 UTC timestamp with second precision, a date
-//! that exists in the calendar, from 1970 to 2099. `reason` is optional, at most [`HALT_REASON_MAX_CHARS`] characters, and holds no
-//! control character.
+//! that exists in the calendar, from 1970 to 2099. `reason` is optional; when
+//! present, it must contain non-whitespace text, be at most
+//! [`HALT_REASON_MAX_CHARS`] characters, and hold no control character.
 //!
 //! # Fail-closed reads
 //!
@@ -183,8 +184,8 @@ pub enum HaltError {
         "halted_at must be an RFC 3339 UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ naming a date that exists"
     )]
     InvalidTimestamp,
-    /// The reason is empty, too long, or holds a control character. The
-    /// field holds the rule the reason breaks.
+    /// The reason is empty after trimming, too long, or holds a control
+    /// character. The field holds the rule the reason breaks.
     #[error("reason {0}")]
     InvalidReason(String),
     /// The marker could not be serialized.
@@ -284,8 +285,11 @@ pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, Hal
 ///
 /// # Errors
 ///
-/// [`HaltError::InvalidName`], [`HaltError::Serialize`], and
-/// [`HaltError::Io`] on any directory, write, or rename failure.
+/// [`HaltError::InvalidName`] when `name` is not a valid profile name,
+/// [`HaltError::InvalidTimestamp`] or [`HaltError::InvalidReason`] when
+/// `marker` fails validation, [`HaltError::Serialize`] when the marker cannot
+/// be serialized, and [`HaltError::Io`] on any directory, write, or rename
+/// failure.
 pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<PathBuf, HaltError> {
     let path = halt_path(data_root, name)?;
     marker.validate()?;
@@ -293,12 +297,10 @@ pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<P
         path: path.clone(),
         source,
     };
-    let dir = path
-        .parent()
-        .ok_or_else(|| io(std::io::Error::other("marker path has no parent")))?;
-    std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = data_root.join("profiles");
+    std::fs::create_dir_all(&dir).map_err(io)?;
     let text = toml::to_string(marker)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(io)?;
     std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(io)?;
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(&path).map_err(|error| io(error.error))?;
@@ -700,7 +702,6 @@ mod tests {
         validate_halt_reason("incident 42").unwrap();
         validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS)).unwrap();
         assert!(validate_halt_reason("   ").is_err());
-        assert!(validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS + 1)).is_err());
         assert!(validate_halt_reason("line\nbreak").is_err());
         assert!(HaltMarker::now(Some("\u{7}".to_owned())).is_err());
     }

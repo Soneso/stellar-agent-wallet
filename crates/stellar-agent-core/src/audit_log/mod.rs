@@ -7,7 +7,7 @@
 //! ```text
 //! ┌──────────────────────┐
 //! │   AuditWriter        │  per-profile singleton (Arc<Mutex<AuditWriter>>)
-//! │   (writer.rs)        │  O_APPEND + sidecar File::lock() + per-line fsync
+//! │   (writer.rs)        │  O_APPEND + sidecar File::try_lock() + per-line fsync
 //! └────────┬─────────────┘
 //!          │ appends (data file itself is never locked)
 //!          ▼
@@ -32,10 +32,12 @@
 //! # Hash chain mechanism
 //!
 //! ```text
-//! current_entry_hash = SHA-256(canonical_json(entry \ previous_entry_hash
-//!                                                   \ entry_tag)
-//!                              || previous_entry_hash)
+//! current_entry_hash = SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))
 //! ```
+//!
+//! `canonical_json_body` serializes the entry with `previous_entry_hash` set to
+//! `""` and `entry_tag` omitted. `decode_hash` decodes the `sha256:<hex>`
+//! predecessor string into 32 raw bytes.
 //!
 //! A keyed writer also stores `entry_tag`, an HMAC-SHA256 over the entry's
 //! chain hash under a key derived from the profile's audit key (see
@@ -43,14 +45,16 @@
 //! The tag sits outside the hashed body, so entry hashes are the same with
 //! and without it. Once a log holds its `audit_entry_tags_started` row, keyed
 //! writers and `audit verify --profile` require a valid tag on every later
-//! entry.
+//! entry. `audit_entries_quarantined` rows and open-repair
+//! `audit_entry_tags_rekeyed` rows are the exceptions: they let covered prior
+//! untagged or non-verifying entries pass verification with warnings.
 //!
 //! # Canonical-form contract
 //!
-//! The `previous_entry_hash` field is set to `""` (empty string — NOT JSON
+//! The `previous_entry_hash` field is set to `""` (empty string, NOT JSON
 //! `null`) when computing the hash-input body.  Fields appear in
 //! struct-declaration order.  Strings are passed through as-is (no Unicode
-//! normalisation enforced; operators MUST NOT use mixed-form Unicode in
+//! normalization enforced; operators MUST NOT use mixed-form Unicode in
 //! tool/chain_id/decision_reason).  Numbers are JSON integers only.
 //!
 //! # First-entry-per-file rule
@@ -59,7 +63,7 @@
 //!   `previous_entry_hash = SHA-256([0u8; 32])` (the
 //!   [`crate::audit_log::chain::ZERO_BLOCK_HASH`]).
 //! - **Subsequent files'** first entries chain via the rotation handoff
-//!   entry's hash — NOT the zero-block hash.  The zero-block hash is only
+//!   entry's hash, NOT the zero-block hash.  The zero-block hash is only
 //!   used for the very first file in the chain.
 //!
 //! # Per-rotation hash-chain bridge
@@ -69,17 +73,20 @@
 //! **archive basename** that the outgoing file was renamed to (e.g.
 //! `audit.jsonl.20260429T123456789`).  The new file's first entry chains off
 //! the handoff entry's hash.  [`verify_log`] follows rotation
-//! boundaries by scanning the log directory for sibling files matching the
-//! strict `<stem>.<YYYYMMDDTHHMMSS[ms]>` pattern, then validates each handoff
-//! entry's `next_file_name` against the actual basename of the file being
-//! verified to detect substitution attacks.
+//! boundaries by scanning the log directory for rotated siblings (`<stem>.`
+//! and a second- or millisecond-precision timestamp, the latter with an
+//! optional `-<digits>` collision suffix), then validates each handoff entry's
+//! `next_file_name` against the actual basename of the file being verified to
+//! detect substitution attacks.
 //!
 //! # Per-file HMAC sidecar
 //!
-//! Each log file gets its own `<file>.root_hmac` sidecar, written on the first
-//! entry of that file.  On rotation the sidecar is renamed alongside the log
-//! file: `audit.jsonl.root_hmac` to `audit.jsonl.<ts>.root_hmac`. The sidecar
-//! covers that first entry only; the entry tags cover every later entry.
+//! Under keyed operation, each log file gets a `<file>.root_hmac` sidecar
+//! written on its first entry. Unkeyed writers write neither the sidecar nor
+//! entry tags; adoption signs an active file's root on the first keyed open.
+//! On rotation, a keyed writer renames the sidecar before the log file:
+//! `audit.jsonl.root_hmac` to `audit.jsonl.<ts>.root_hmac`. The sidecar
+//! covers that first entry only; entry tags cover every later entry.
 //! Retention writes `<log>.pruned` before deleting an archive. It holds the
 //! oldest retained file's seed, the outgoing file's seed, a file count, and an
 //! HMAC tag when the writer has a key.
@@ -89,8 +96,8 @@
 //! [`AuditWriter::open`] acquires an exclusive advisory lock via
 //! `std::fs::File::try_lock()` (stable Rust 1.89; exclusive by default) on a
 //! **sidecar** lock file (`<profile>.jsonl.lock`), never on the log file
-//! itself — see `audit_log::lock` and the "Single-writer invariant" section of
-//! `writer.rs` for why. A second process attempting to open the same profile
+//! itself (see `audit_log::lock` and the "Single-writer invariant" section of
+//! `writer.rs` for why). A second process attempting to open the same profile
 //! receives [`crate::audit_log::WriterError::FileLocked`]. Because the log
 //! file itself carries no OS lock, readers ([`crate::audit_log::reader::AuditReader`],
 //! [`crate::audit_log::verify::verify_log`]) can scan it freely while a writer is alive, on
@@ -98,17 +105,23 @@
 //!
 //! # Audit outbox
 //!
-//! A consent row that cannot take the writer because a draining writer in
-//! another process holds it is queued in `<audit_log_path>.outbox` instead
-//! ([`outbox`](crate::audit_log::outbox)). A draining writer is one opened with
-//! a tip-anchor store in `Check` mode, or for an outbox-loss acknowledgement.
-//! It holds `<audit_log_path>.drain.lock` for its life and drains the outbox
-//! at open, on every registry cache hit, and before each of its own rows; the
-//! acknowledgement writer defers the drain at open until it has recorded the
-//! loss. The repair writer has a tip-anchor store and does not drain at open.
-//! Delivery is at least once. Until they are drained, queued rows are
-//! committed in the same store as the tip anchor: their count and a chain
-//! head over them, which every append and every drain checks.
+//! Operator consent, halt, and resume rows that cannot take the writer because
+//! a draining writer in another process holds it queue in
+//! `<audit_log_path>.outbox` instead ([`outbox`](crate::audit_log::outbox)).
+//! Draining writers hold `<audit_log_path>.drain.lock` for their life. Checked
+//! anchored opens ([`AuditWriter::open_with_tip_anchor`]) and key-rotation
+//! opens ([`AuditWriter::open_for_key_rotation`]) drain the outbox at open, on
+//! every registry cache hit, and before each appended row. Outbox-loss
+//! acknowledgement ([`AuditWriter::open_for_outbox_acknowledgement`]), carrier
+//! binding ([`AuditWriter::open_for_carrier_binding`]), and anchor repair
+//! ([`AuditWriter::open_for_reanchor`]) take all three audit carriers and
+//! defer draining at open until their recovery step completes.
+//!
+//! Delivery is at least once. Unkeyed legacy appends commit their queued count
+//! and chain head in the tip-anchor store. Unreserved keyed appends write
+//! HMAC-tagged rows without reading or writing keyring commitments or owner
+//! state. Reservation-bearing consent appends bind exact `Queued` evidence
+//! under owner state, which draining anchored writers advance to `Delivered`.
 //!
 //! # Redaction discipline
 //!
@@ -127,13 +140,15 @@
 //! # Reserved event kinds
 //!
 //! `PluginInvoked` is declared in [`EventKind`] but not currently emitted by
-//! this crate; it is recognised by `audit verify` so future additions require
+//! this crate; it is recognized by `audit verify` so future additions require
 //! no retroactive schema change. `AuditRotationHandoff` is emitted at every
 //! rotation; see the "Per-rotation hash-chain bridge" section above.
 //! `WalletMlockFailed` is emitted by the CLI's secret-env signer ceremony
 //! (`stellar-agent-cli::common::signer_ceremony`) when `Wallet::unlock`
 //! degrades under `MlockRequired::Warn`.
-
+//!
+//! # Consent evidence
+//!
 //! Consent evidence uses a locked successor transaction with checked generation
 //! advancement. Key rotation fences the queue until the owner and both evidence
 //! copies are durable under the stored key. Records and the time floor survive.

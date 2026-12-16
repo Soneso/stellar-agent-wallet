@@ -12,7 +12,7 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::outbox::{outbox_path, sync_parent_dir};
+use super::outbox::{create_truncated_0600, outbox_path, sync_parent_dir};
 use super::writer::{WriterError, sidecar_path};
 
 /// Result of a carrier binding.
@@ -29,7 +29,7 @@ pub struct CarrierBindingReport {
 }
 
 /// The staged outbox file of `generation`, `<log>.outbox.g<generation>`.
-pub(crate) fn generation_path(log: &Path, generation: u64) -> PathBuf {
+pub(super) fn generation_path(log: &Path, generation: u64) -> PathBuf {
     sidecar_path(log, &format!(".outbox.g{generation}"))
 }
 
@@ -57,7 +57,7 @@ fn retired_path(log: &Path, generation: u64, collision: u64) -> PathBuf {
 ///
 /// [`WriterError::Io`] when the directory cannot be read, or of kind
 /// `AlreadyExists` when every collision suffix is taken.
-pub(crate) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>, WriterError> {
+pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>, WriterError> {
     if !outbox_path(log).try_exists()? {
         return Ok(None);
     }
@@ -80,7 +80,7 @@ pub(crate) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>
 ///
 /// [`WriterError::Io`] when the move fails for a reason other than an
 /// existing destination.
-pub(crate) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
+pub(super) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
     let outbox = outbox_path(log);
     if !outbox.try_exists()? {
         return Ok(true);
@@ -154,10 +154,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 ///
 /// The binding holds every carrier, the outbox lock included, so no wallet
 /// process creates the name between the check and the rename.
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "Windows renames without replacing")
-)]
+#[cfg(not(windows))]
 fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
     if entry_exists(to)? {
         return Err(io::Error::new(
@@ -212,7 +209,7 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 ///
 /// [`WriterError::Io`] when the directory cannot be read, or of kind
 /// `InvalidInput` when `log` has no file name or parent directory.
-pub(crate) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
+pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
     let prefix_path = sidecar_path(log, ".outbox.g");
     let prefix = prefix_path
         .file_name()
@@ -248,9 +245,9 @@ pub(crate) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
 ///
 /// [`WriterError::Io`] when the stage cannot be written or synced, or another
 /// stage cannot be removed.
-pub(crate) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(), WriterError> {
+pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(), WriterError> {
     let staged = generation_path(log, generation);
-    let mut file = open_stage_0600(&staged)?;
+    let mut file = create_truncated_0600(&staged)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     for stage in staged_files(log)? {
@@ -262,32 +259,22 @@ pub(crate) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Opens the stage at `path` for writing, created with permissions `0600` on
-/// POSIX, and truncated when it exists.
-fn open_stage_0600(path: &Path) -> io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
 /// Installs the staged file of `generation` as the outbox.
 ///
-/// Renames the current outbox to `retired` unless a directory entry of any
-/// kind already holds that name, a dangling link included. A rerun finds its
-/// own retired file there and skips the move. The move itself never replaces
-/// an entry: a name created after the check refuses it with `AlreadyExists`.
-/// Then the staged file takes the outbox's place, and the directory is
-/// synced. Each step is skipped or repeated safely, so a rerun converges.
+/// When `retired` is `Some`, renames the current outbox to `retired` if the
+/// outbox exists and no directory entry holds `retired`, including a dangling
+/// link. That rename never replaces an existing entry and fails with
+/// `AlreadyExists` if one appears concurrently. The staged file must exist:
+/// this function then unconditionally renames the staged generation file onto
+/// the outbox path and syncs the parent directory. Callers resuming a binding
+/// detect the staged file before calling `finish`, so a completed install is
+/// not re-entered without a stage.
 ///
 /// # Errors
 ///
-/// [`WriterError::Io`] when a rename or the directory sync fails.
-pub(crate) fn finish(
+/// [`WriterError::Io`] when a rename or the directory sync fails, including
+/// `NotFound` if the staged file is absent.
+pub(super) fn finish(
     log: &Path,
     generation: u64,
     retired: Option<&str>,

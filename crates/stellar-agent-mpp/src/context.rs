@@ -306,7 +306,7 @@ fn validate_content_digest(value: &str) -> Result<String, MppError> {
 }
 
 fn validate_hex_digest(value: &str) -> Result<String, MppError> {
-    if value.len() != 64
+    if value.len() != stellar_agent_core::hex::SHA256_HEX_LEN
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))

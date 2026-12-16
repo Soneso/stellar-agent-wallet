@@ -5,8 +5,15 @@
 //! validation, so prefix-only prose such as `"My account is on hold"` is not
 //! redacted.
 
-/// Replace public, contract, pre-auth-tx, muxed-account, and signed-payload
-/// strkeys with first-5 + `...` + last-5 redaction in `input`.
+// SEP-23 base32-encoded strkey lengths: 35 raw bytes (1 version + 32 payload + 2 CRC16)
+// encode to 56 chars for G, C, and T keys; 43 raw bytes (1 + 32 + 8 id + 2 CRC16) encode
+// to 69 chars for M and W keys.
+const STANDARD_STRKEY_LEN: usize = 56;
+const MUXED_STRKEY_LEN: usize = 69;
+
+/// Replaces each substring in `input` that `stellar_strkey` validates as one of
+/// the kinds this function's match accepts with its first five characters,
+/// `...`, and its last five.
 ///
 /// # Returns
 ///
@@ -17,7 +24,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
 
     let bytes = input.as_bytes();
     let len = bytes.len();
-    if len < 56 {
+    if len < STANDARD_STRKEY_LEN {
         return (input.to_owned(), false);
     }
 
@@ -25,7 +32,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
     let mut pos = 0usize;
     let mut did_redact = false;
 
-    'scan: while pos < len {
+    'scan: while let Some(ch) = input[pos..].chars().next() {
         let first = bytes[pos];
         if matches!(first, b'G' | b'C' | b'T' | b'M' | b'W' | b'P') {
             for &candidate_len in account_strkey_candidate_lengths(first) {
@@ -39,9 +46,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
                 {
                     continue;
                 }
-                let Ok(candidate) = std::str::from_utf8(window) else {
-                    continue;
-                };
+                let candidate = &input[pos..pos + candidate_len];
                 if matches!(
                     Strkey::from_string(candidate),
                     Ok(Strkey::PublicKeyEd25519(_)
@@ -60,27 +65,17 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
                 }
             }
         }
-        if let Some(ch) = input[pos..].chars().next() {
-            output.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
+        output.push(ch);
+        pos += ch.len_utf8();
     }
 
     (output, did_redact)
 }
 
-/// String-only convenience for callers that do not need the `did_redact` gate.
-#[inline]
-pub(crate) fn redact_account_strkeys_first5_last5_string(input: &str) -> String {
-    redact_account_strkeys_first5_last5(input).0
-}
-
 fn account_strkey_candidate_lengths(first: u8) -> &'static [usize] {
     match first {
-        b'G' | b'C' | b'T' => &[56],
-        b'M' | b'W' => &[69],
+        b'G' | b'C' | b'T' => &[STANDARD_STRKEY_LEN],
+        b'M' | b'W' => &[MUXED_STRKEY_LEN],
         // SignedPayloadEd25519 (`P`) is variable length in stellar-strkey.
         // The on-wire binary form is `1 + 32 + 4 + padded_payload + 2`
         // bytes, where `padded_payload ∈ {4, 8, ..., 64}` (inner payload
@@ -121,10 +116,10 @@ pub(crate) mod tests {
         );
     }
 
-    const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const MUXED_ACCOUNT: &str =
+    pub(crate) const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+    pub(crate) const MUXED_ACCOUNT: &str =
         "MA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAAAAAAAAAPCICBKU";
-    const SIGNED_PAYLOAD: &str =
+    pub(crate) const SIGNED_PAYLOAD: &str =
         "PA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAACAAAAAABNWS";
 
     pub(crate) fn pre_auth_tx_strkey() -> String {
@@ -139,36 +134,6 @@ pub(crate) mod tests {
             stellar_strkey::ed25519::SignedPayload::new([0xA5u8; 32], &[0x5Au8; 64]).unwrap(),
         );
         format!("{strkey}")
-    }
-
-    #[test]
-    fn account_strkey_redaction_keeps_first5_and_last5() {
-        let input = format!("destination={ACCOUNT}");
-
-        let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
-
-        assert!(did_redact);
-        assert_eq!(redacted, "destination=GA5ZS...4KZVN");
-    }
-
-    #[test]
-    fn muxed_account_strkey_redaction_keeps_first5_and_last5() {
-        let input = format!("source={MUXED_ACCOUNT}");
-
-        let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
-
-        assert!(did_redact);
-        assert_eq!(redacted, "source=MA3D5...ICBKU");
-    }
-
-    #[test]
-    fn signed_payload_strkey_redaction_keeps_first5_and_last5() {
-        let input = format!("signer={SIGNED_PAYLOAD}");
-
-        let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
-
-        assert!(did_redact);
-        assert_eq!(redacted, "signer=PA7QY...ABNWS");
     }
 
     /// Verifies that every canonical `SignedPayloadEd25519` encoded length is
@@ -240,21 +205,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pre_auth_tx_strkey_is_redacted() {
-        let pre_auth_tx = pre_auth_tx_strkey();
-        assert_eq!(pre_auth_tx.len(), 56);
-        let input = format!("signer={pre_auth_tx}");
-
-        let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
-
-        assert!(did_redact);
-        assert_eq!(
-            redacted,
-            format!("signer={}...{}", &pre_auth_tx[..5], &pre_auth_tx[51..])
-        );
-    }
-
-    #[test]
     fn muxed_account_false_positive_is_not_redacted() {
         let input = "My account is on hold";
 
@@ -287,18 +237,35 @@ pub(crate) mod tests {
     #[test]
     fn mixed_prefix_strkeys_are_redacted_together() {
         let pre_auth_tx = pre_auth_tx_strkey();
-        let input = format!("g={ACCOUNT} m={MUXED_ACCOUNT} p={SIGNED_PAYLOAD} t={pre_auth_tx}");
+        assert_eq!(pre_auth_tx.len(), 56);
+        let t_redacted = format!("{}...{}", &pre_auth_tx[..5], &pre_auth_tx[51..]);
+        let cases = [
+            (
+                format!("destination={ACCOUNT}"),
+                "destination=GA5ZS...4KZVN".to_owned(),
+            ),
+            (
+                format!("source={MUXED_ACCOUNT}"),
+                "source=MA3D5...ICBKU".to_owned(),
+            ),
+            (
+                format!("signer={SIGNED_PAYLOAD}"),
+                "signer=PA7QY...ABNWS".to_owned(),
+            ),
+            (
+                format!("signer={pre_auth_tx}"),
+                format!("signer={t_redacted}"),
+            ),
+            (
+                format!("g={ACCOUNT} m={MUXED_ACCOUNT} p={SIGNED_PAYLOAD} t={pre_auth_tx}"),
+                format!("g=GA5ZS...4KZVN m=MA3D5...ICBKU p=PA7QY...ABNWS t={t_redacted}"),
+            ),
+        ];
 
-        let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
-
-        assert!(did_redact);
-        assert_eq!(
-            redacted,
-            format!(
-                "g=GA5ZS...4KZVN m=MA3D5...ICBKU p=PA7QY...ABNWS t={}...{}",
-                &pre_auth_tx[..5],
-                &pre_auth_tx[51..]
-            )
-        );
+        for (input, expected) in cases {
+            let (redacted, did_redact) = redact_account_strkeys_first5_last5(&input);
+            assert!(did_redact, "expected redaction for {input}");
+            assert_eq!(redacted, expected);
+        }
     }
 }

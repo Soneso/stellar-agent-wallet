@@ -9,6 +9,30 @@ use sha2::{Digest as _, Sha256};
 /// Windows Credential Manager's 2560-byte limit.
 pub const MAX_SPENT_RULE_APPROVALS: usize = 16;
 
+/// Byte length of the big-endian `u64` time floor and per-record expiry in the
+/// `SpentSet` wire encoding.
+const FLOOR_BYTES: usize = 8;
+/// Byte length of one SHA-256 spent marker in the `SpentSet` wire encoding.
+const MARKER_BYTES: usize = 32;
+/// Byte length of one `(marker, expiry)` record in the `SpentSet` wire encoding.
+const RECORD_BYTES: usize = MARKER_BYTES + FLOOR_BYTES;
+
+/// Updates `hash` with the big-endian `u64` byte length of `value` followed by
+/// `value`.
+pub(super) fn update_u64_len_prefixed(hash: &mut Sha256, value: &[u8]) {
+    hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hash.update(value);
+}
+
+fn spent_marker(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        update_u64_len_prefixed(&mut hash, part);
+    }
+    hash.finalize().into()
+}
+
 /// Binds consumption to a profile, chain and approval nonce independently of
 /// the removable payload. The domain differs from proposal-bound markers.
 #[must_use]
@@ -17,13 +41,14 @@ pub fn approval_nonce_spent_marker(
     chain_id: &str,
     approval_nonce: &str,
 ) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"stellar-agent-approval-nonce-spent:v1\0");
-    for value in [profile, chain_id, approval_nonce] {
-        hash.update((value.len() as u64).to_be_bytes());
-        hash.update(value.as_bytes());
-    }
-    hash.finalize().into()
+    spent_marker(
+        b"stellar-agent-approval-nonce-spent:v1\0",
+        &[
+            profile.as_bytes(),
+            chain_id.as_bytes(),
+            approval_nonce.as_bytes(),
+        ],
+    )
 }
 
 /// Binds a spent approval to its profile, chain, nonce and proposal digest.
@@ -34,18 +59,15 @@ pub fn rule_approval_spent_marker(
     approval_nonce: &str,
     proposal_sha256: &[u8; 32],
 ) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"stellar-agent-rule-approval-spent:v1\0");
-    for value in [
-        profile.as_bytes(),
-        chain_id.as_bytes(),
-        approval_nonce.as_bytes(),
-        proposal_sha256,
-    ] {
-        hash.update((value.len() as u64).to_be_bytes());
-        hash.update(value);
-    }
-    hash.finalize().into()
+    spent_marker(
+        b"stellar-agent-rule-approval-spent:v1\0",
+        &[
+            profile.as_bytes(),
+            chain_id.as_bytes(),
+            approval_nonce.as_bytes(),
+            proposal_sha256,
+        ],
+    )
 }
 
 /// A spent record cannot be used or persisted. Diagnostics contain no stored value.
@@ -91,19 +113,19 @@ impl SpentSet {
             .decode(payload)
             .map_err(|_| SpentSetError::Malformed)?;
         let (floor, records) = bytes
-            .split_first_chunk::<8>()
+            .split_first_chunk::<FLOOR_BYTES>()
             .ok_or(SpentSetError::Malformed)?;
-        let (records, remainder) = records.as_chunks::<40>();
+        let (records, remainder) = records.as_chunks::<RECORD_BYTES>();
         if !remainder.is_empty() {
             return Err(SpentSetError::Malformed);
         }
         let records = records
             .iter()
             .map(|record| {
-                let mut marker = [0; 32];
-                marker.copy_from_slice(&record[..32]);
-                let mut expiry = [0; 8];
-                expiry.copy_from_slice(&record[32..]);
+                let mut marker = [0; MARKER_BYTES];
+                marker.copy_from_slice(&record[..MARKER_BYTES]);
+                let mut expiry = [0; FLOOR_BYTES];
+                expiry.copy_from_slice(&record[MARKER_BYTES..]);
                 (marker, u64::from_be_bytes(expiry))
             })
             .collect();
@@ -152,7 +174,7 @@ impl SpentSet {
     /// prefixed by `v1.`.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut bytes = Vec::with_capacity(8 + self.records.len() * 40);
+        let mut bytes = Vec::with_capacity(FLOOR_BYTES + self.records.len() * RECORD_BYTES);
         bytes.extend_from_slice(&self.floor_unix_ms.to_be_bytes());
         for (marker, expiry) in &self.records {
             bytes.extend_from_slice(marker);

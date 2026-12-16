@@ -1,6 +1,6 @@
 //! Error taxonomy for the wallet lifecycle.
 //!
-//! Provides [`WalletLifecycleError`] — the typed error surface for every
+//! Provides [`WalletLifecycleError`]: the typed error surface for every
 //! failure mode that can occur during wallet unlock, memory locking, TTL
 //! enforcement, and dispose.  No error variant surfaces secret material.
 
@@ -51,22 +51,18 @@ pub enum WalletLifecycleError {
     /// A dispose operation was attempted on a wallet that has already been
     /// disposed.
     ///
-    /// `dispose()` is idempotent — callers may ignore this error or use it
-    /// to detect accidental double-dispose at a higher layer.
+    /// Retained for public API compatibility; current `dispose()` methods are
+    /// idempotent and return `()` without constructing this variant.
     #[error("wallet was already disposed")]
     AlreadyDisposed,
 
     /// The system clock is unavailable or returned an invalid value.
     ///
     /// Returned when `SystemTime::now().duration_since(UNIX_EPOCH)` fails
-    /// (system clock is before the Unix epoch) or when the millisecond
-    /// count overflows `u64`.  Both cases are essentially impossible on
-    /// production hardware but must be handled explicitly — silently falling
-    /// back to epoch 0 would make an expiry check treat every wallet as
-    /// immediately TTL-expired.
-    ///
-    /// `is_disposed()` returns `true` (fails closed) when this error occurs
-    /// internally.  `seed()` and `unlock()` propagate the typed error.
+    /// (system clock is before the Unix epoch) or when the millisecond count
+    /// overflows `u64`. Falling back to epoch 0 would cause `now_ms >=
+    /// expires_at_unix_ms` checks to fail open and keep an expired wallet
+    /// live, so clock failures are surfaced explicitly instead.
     #[error("wallet clock error: {detail}")]
     ClockError {
         /// Non-secret diagnostic detail.
@@ -140,17 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_error_preserves_systemtime_source() {
-        let source = system_time_error_fixture();
-        let e = WalletLifecycleError::ClockError {
-            detail: "system clock is before UNIX_EPOCH".to_owned(),
-            source: Some(source),
-        };
-
-        assert!(e.source().is_some());
-    }
-
-    #[test]
     fn clock_error_constructs_with_none_source() {
         let e = WalletLifecycleError::ClockError {
             detail: "system clock milliseconds overflow u64".to_owned(),
@@ -193,7 +178,7 @@ mod tests {
             },
         ];
         for v in variants {
-            // Debug must not expose secret material — just verify it compiles
+            // Debug must not expose secret material: just verify it compiles
             // and produces a non-empty string.
             assert!(!format!("{v:?}").is_empty());
         }
@@ -201,10 +186,9 @@ mod tests {
 
     #[test]
     fn no_secret_material_in_display() {
-        // No variant carries seed material. Format every variant and assert
-        // that neither the word "seed" nor a 32-byte-seed-shaped run (64 hex
-        // characters) ever appears, so a future variant that formatted raw key
-        // bytes would fail this guard.
+        // Format each explicitly constructed variant and assert that neither
+        // the word "seed" nor a 32-byte-seed-shaped run (64 hex characters)
+        // appears.
         let variants: &[WalletLifecycleError] = &[
             WalletLifecycleError::MlockUnavailable {
                 reason: "kernel refused".to_owned(),

@@ -1,4 +1,4 @@
-//! [`AssertionInput`] — the byte bundle produced by a WebAuthn ceremony.
+//! [`AssertionInput`]: the byte bundle produced by a WebAuthn ceremony.
 //!
 //! Defined in `stellar-agent-core` so that
 //! `stellar-agent-core::approval::store::PendingApproval` can hold an
@@ -16,7 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalError;
 
-const P256_HALF_ORDER_BE: [u8; 32] = [
+/// Byte length of one P-256 scalar (`r` or `s`) in a compact ECDSA signature
+/// (FIPS 186-4 / SEC 1).
+const P256_SCALAR_BYTES: usize = 32;
+/// Byte length of a compact ECDSA P-256 signature (`r || s`, big-endian).
+const COMPACT_SIGNATURE_BYTES: usize = P256_SCALAR_BYTES * 2;
+
+const P256_HALF_ORDER_BE: [u8; P256_SCALAR_BYTES] = [
     0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
 ];
@@ -59,9 +65,9 @@ const P256_HALF_ORDER_BE: [u8; 32] = [
 ///
 /// # Future fields
 ///
-/// `#[non_exhaustive]` permits adding future WebAuthn assertion fields
-/// (`user_handle`, `extension_results`, `transports`) without breaking
-/// downstream struct-literal construction sites.
+/// `#[non_exhaustive]` blocks struct-literal construction outside this crate.
+/// External callers construct values through [`AssertionInput::new`], so future
+/// fields can be added without breaking those call sites.
 ///
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -117,8 +123,8 @@ impl AssertionInput {
     }
 }
 
-pub(crate) fn validate_signature_compact(signature_compact: &[u8]) -> Result<(), ApprovalError> {
-    if signature_compact.len() != 64 {
+pub(super) fn validate_signature_compact(signature_compact: &[u8]) -> Result<(), ApprovalError> {
+    if signature_compact.len() != COMPACT_SIGNATURE_BYTES {
         return Err(ApprovalError::Invalid {
             reason: format!(
                 "AssertionInput.signature_compact MUST be 64 bytes (r||s big-endian); got {}",
@@ -127,7 +133,7 @@ pub(crate) fn validate_signature_compact(signature_compact: &[u8]) -> Result<(),
         });
     }
 
-    if signature_compact[32..] > P256_HALF_ORDER_BE[..] {
+    if signature_compact[P256_SCALAR_BYTES..] > P256_HALF_ORDER_BE[..] {
         return Err(ApprovalError::Invalid {
             reason: "AssertionInput.signature_compact MUST be low-S normalised".to_owned(),
         });
@@ -224,24 +230,39 @@ mod tests {
 
     #[test]
     fn new_rejects_63_byte_signature_compact() {
-        let err = AssertionInput::new(vec![1], vec![2], vec![3], vec![4; 63])
-            .expect_err("63-byte compact signature must be rejected");
+        let err = AssertionInput::new(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4; COMPACT_SIGNATURE_BYTES - 1],
+        )
+        .expect_err("63-byte compact signature must be rejected");
 
         assert!(matches!(err, ApprovalError::Invalid { .. }));
     }
 
     #[test]
     fn new_rejects_65_byte_signature_compact() {
-        let err = AssertionInput::new(vec![1], vec![2], vec![3], vec![4; 65])
-            .expect_err("65-byte compact signature must be rejected");
+        let err = AssertionInput::new(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4; COMPACT_SIGNATURE_BYTES + 1],
+        )
+        .expect_err("65-byte compact signature must be rejected");
 
         assert!(matches!(err, ApprovalError::Invalid { .. }));
     }
 
     #[test]
     fn new_rejects_high_s_signature_compact() {
-        let err = AssertionInput::new(vec![1], vec![2], vec![3], vec![0xff; 64])
-            .expect_err("high-S compact signature must be rejected");
+        let err = AssertionInput::new(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![0xff; COMPACT_SIGNATURE_BYTES],
+        )
+        .expect_err("high-S compact signature must be rejected");
 
         assert!(matches!(err, ApprovalError::Invalid { .. }));
     }

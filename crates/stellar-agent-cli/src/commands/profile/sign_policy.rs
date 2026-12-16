@@ -4251,7 +4251,14 @@ pub(super) mod tests {
                     body = body.replace("[protections", "[mainnet");
                 }
                 let path = home.path().join("policy.toml");
-                let invalid = body.replace("ttl_secs = 3600", "ttl_secs = 86401");
+                let invalid = body.replace(
+                    "ttl_secs = 3600",
+                    &format!(
+                        "ttl_secs = {}",
+                        stellar_agent_core::policy::v1::mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS
+                            + 1
+                    ),
+                );
                 std::fs::write(&path, &invalid).unwrap();
                 {
                     let _trap = SecretTrapGuard::arm();

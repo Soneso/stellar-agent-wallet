@@ -31,7 +31,7 @@ use stellar_strkey::{
 };
 
 use crate::envelope_decode::ClassicMemo;
-use crate::hex::decode_hex32;
+use crate::hex::decode_lower_hex32;
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::value::{ValueGate, classify_value};
@@ -139,10 +139,7 @@ fn parse_memo_id(id: &str) -> Result<u64, &'static str> {
 /// has one spelling in the signed policy.
 fn parse_hash(hex: &str) -> Result<[u8; 32], &'static str> {
     const DETAIL: &str = "a hash or return `value` is 64 lowercase hex digits";
-    if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(DETAIL);
-    }
-    decode_hex32(hex).map_err(|_| DETAIL)
+    decode_lower_hex32(hex).map_err(|_| DETAIL)
 }
 
 /// One bound destination and the memo it requires.

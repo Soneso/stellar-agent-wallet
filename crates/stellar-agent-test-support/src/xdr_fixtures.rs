@@ -54,32 +54,53 @@ pub fn muxed_contract_address() -> stellar_xdr::ScAddress {
     })
 }
 
-/// A token transfer to the supplied destination.
+/// A Soroban contract invocation calling `function_name(source, destination, amount)`
+/// on `contract_id`.
 ///
 /// # Panics
-/// Panics if the fixed fixture fields cannot be encoded.
+/// Panics if `function_name` or the arguments cannot be encoded as XDR.
 #[must_use]
 #[allow(clippy::unwrap_used, reason = "fixed test fixture fields")]
-pub fn destination_transfer(
+pub fn token_invocation(
+    contract_id: [u8; 32],
+    function_name: &str,
+    source: stellar_xdr::ScAddress,
     destination: stellar_xdr::ScAddress,
+    amount: i128,
 ) -> stellar_xdr::SorobanAuthorizedInvocation {
     use stellar_xdr::*;
     SorobanAuthorizedInvocation {
         function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-            contract_address: ScAddress::Contract(ContractId(Hash([8; 32]))),
-            function_name: "transfer".try_into().unwrap(),
+            contract_address: ScAddress::Contract(ContractId(Hash(contract_id))),
+            function_name: function_name.try_into().unwrap(),
             args: vec![
-                ScVal::Address(ScAddress::Account(AccountId(
-                    PublicKey::PublicKeyTypeEd25519(Uint256([1; 32])),
-                ))),
+                ScVal::Address(source),
                 ScVal::Address(destination),
-                ScVal::from(6_i128),
+                ScVal::from(amount),
             ]
             .try_into()
             .unwrap(),
         }),
         sub_invocations: Default::default(),
     }
+}
+
+/// A token transfer to the supplied destination.
+///
+/// # Panics
+/// Panics if the fixed fixture fields cannot be encoded.
+#[must_use]
+pub fn destination_transfer(
+    destination: stellar_xdr::ScAddress,
+) -> stellar_xdr::SorobanAuthorizedInvocation {
+    use stellar_xdr::*;
+    token_invocation(
+        [8; 32],
+        "transfer",
+        ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([1; 32])))),
+        destination,
+        6_i128,
+    )
 }
 
 /// An envelope whose transfer argument contains a W address.

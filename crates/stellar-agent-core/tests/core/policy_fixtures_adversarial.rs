@@ -5,11 +5,11 @@
 //! Fixtures live at `<repo-root>/tests/policy-fixtures/adversarial/` and are
 //! pairs of production-format policy TOML files plus JSON case-metadata files.
 //!
-//! - `<name>.toml` — plain policy document without a `[signature]` table.
+//! - `<name>.toml`: plain policy document without a `[signature]` table.
 //!   The driver signs it at runtime with a freshly generated ed25519 keypair
 //!   so the TOML content itself never embeds key material.
 //!
-//! - `<name>.case.json` — case metadata describing the tool call, expected
+//! - `<name>.case.json`: case metadata describing the tool call, expected
 //!   outcome, and any per-category driver hints (state_seed, mock_home_domain,
 //!   load_signing_strategy).
 //!
@@ -58,7 +58,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ed25519_dalek::Signer;
 use rand_core::OsRng;
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,12 +66,10 @@ use zeroize::Zeroizing;
 
 use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
-use stellar_agent_core::policy::v1::canonical::canonical_bytes;
 use stellar_agent_core::policy::v1::criteria::state_store::{
     PolicyStateStore, StateKey, WindowEntry, set_query_time_for_test,
 };
 use stellar_agent_core::policy::v1::loader::{PolicyDocument, load_signed_policy};
-use stellar_agent_core::policy::v1::signature::digest;
 use stellar_agent_core::policy::v1::value::{ValueClass, derive_value_class};
 use stellar_agent_core::policy::v1::verified::{
     OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
@@ -214,7 +211,8 @@ struct ExpectedMeta {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateSeedEntry {
-    /// Seconds before the current wall-clock time that this entry was recorded.
+    /// Seconds before the fixed evaluation instant (`EVALUATION_INSTANT_MS`)
+    /// that this entry was recorded.
     offset_secs_ago: u64,
     /// Stroop amount recorded.
     amount_stroops: i64,
@@ -248,13 +246,8 @@ fn make_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
 /// - `stellar_agent_core::policy::v1::canonical::canonical_bytes`
 /// - `stellar_agent_core::policy::v1::signature::digest`
 fn make_signed_toml(policy_body: &str, seed: &[u8; 32], owner_id: &str) -> String {
-    let canon = canonical_bytes(policy_body)
-        .expect("canonical_bytes must succeed for well-formed policy body");
-    let d = digest(&canon);
     let sk = ed25519_dalek::SigningKey::from_bytes(seed);
-    let sig: [u8; 64] = sk.sign(&d).to_bytes();
-    let sig_hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{policy_body}\n[signature]\nowner_id = \"{owner_id}\"\nsig = \"{sig_hex}\"\n")
+    super::sign_policy_toml(policy_body, &sk, owner_id)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -317,26 +310,15 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 fn tool_descriptor_from_meta(meta: &ToolMeta) -> ToolDescriptor {
     use stellar_agent_core::policy::McpToolRegistration;
 
-    // All tool names used by adversarial fixtures.
-    static STELLAR_PAY: &str = "stellar_pay";
-    static STELLAR_PAY_COMMIT: &str = "stellar_pay_commit";
-    static STELLAR_CREATE_ACCOUNT: &str = "stellar_create_account";
-    static STELLAR_CREATE_ACCOUNT_COMMIT: &str = "stellar_create_account_commit";
-    static STELLAR_BALANCES: &str = "stellar_balances";
-    static STELLAR_FRIENDBOT: &str = "stellar_friendbot";
-    static STELLAR_FEE_STATS: &str = "stellar_fee_stats";
-
     let static_name: &'static str = match meta.name.as_str() {
-        "stellar_pay" => STELLAR_PAY,
-        "stellar_pay_commit" => STELLAR_PAY_COMMIT,
-        "stellar_create_account" => STELLAR_CREATE_ACCOUNT,
-        "stellar_create_account_commit" => STELLAR_CREATE_ACCOUNT_COMMIT,
-        "stellar_balances" => STELLAR_BALANCES,
-        "stellar_friendbot" => STELLAR_FRIENDBOT,
-        "stellar_fee_stats" => STELLAR_FEE_STATS,
-        // Safety: this leak is intentional and bounded — integration test
-        // processes are short-lived and each fixture name is unique.
-        // SAFETY: test-only; no secret material; process exits after tests.
+        "stellar_pay" => "stellar_pay",
+        "stellar_pay_commit" => "stellar_pay_commit",
+        "stellar_create_account" => "stellar_create_account",
+        "stellar_create_account_commit" => "stellar_create_account_commit",
+        "stellar_balances" => "stellar_balances",
+        "stellar_friendbot" => "stellar_friendbot",
+        "stellar_fee_stats" => "stellar_fee_stats",
+        // Bounded test-only leak for unknown fixture names; the test process exits after the suite.
         other => Box::leak(other.to_owned().into_boxed_str()),
     };
 
@@ -373,17 +355,52 @@ fn profile_from_case(profile_name: &str, chain_id: &str) -> Profile {
 
 /// Reads the TOML policy body (no [signature] table) corresponding to a case file.
 fn load_policy_body(case_path: &Path) -> String {
-    // <name>.case.json → <name>.toml
-    let stem = case_path
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_suffix(".case.json")
-        .unwrap();
+    let stem = case_stem(case_path);
     let toml_path = case_path.with_file_name(format!("{stem}.toml"));
     std::fs::read_to_string(&toml_path)
         .unwrap_or_else(|e| panic!("Could not read TOML at {}: {e}", toml_path.display()))
+}
+
+type SignedTransform = fn(&str) -> Result<String, String>;
+
+/// Signs `toml_body`, applies an optional post-signing transform, and writes
+/// the result to `dir/policy.toml`.
+fn write_signed_policy_file(
+    dir: &TempDir,
+    toml_body: &str,
+    seed: &[u8; 32],
+    owner_id: &str,
+    transform: Option<SignedTransform>,
+) -> Result<PathBuf, String> {
+    let mut signed_toml = make_signed_toml(toml_body, seed, owner_id);
+    if let Some(edit) = transform {
+        signed_toml = edit(&signed_toml)?;
+    }
+    let path = dir.path().join("policy.toml");
+    std::fs::write(&path, &signed_toml).expect("write policy");
+    Ok(path)
+}
+
+/// Signs `toml_body` with `seed`/`owner_id`, optionally transforms the signed
+/// TOML, writes it under `dir`, and loads it with `load_signed_policy`.
+#[allow(clippy::too_many_arguments, reason = "explicit fixture inputs")]
+fn load_signed_fixture(
+    toml_body: &str,
+    seed: &[u8; 32],
+    owner_id: &str,
+    pk: &[u8; 32],
+    profile_name: &str,
+    network_passphrase: &str,
+    dir: &TempDir,
+    transform: Option<SignedTransform>,
+) -> Result<Result<PolicyDocument, PolicyError>, String> {
+    let path = write_signed_policy_file(dir, toml_body, seed, owner_id, transform)?;
+    Ok(load_signed_policy(
+        &path,
+        profile_name,
+        pk,
+        network_passphrase,
+    ))
 }
 
 /// Writes a signed policy to a temp file and loads it via `load_signed_policy`
@@ -396,11 +413,18 @@ fn load_doc_signed(
     profile: &Profile,
     dir: &TempDir,
 ) -> PolicyDocument {
-    let signed_toml = make_signed_toml(toml_body, seed, "TEST_OWNER_ID");
-    let path = dir.path().join("policy.toml");
-    std::fs::write(&path, &signed_toml).expect("write policy");
-    load_signed_policy(&path, profile_name, pk, &profile.network_passphrase)
-        .expect("load_signed_policy must succeed")
+    load_signed_fixture(
+        toml_body,
+        seed,
+        "TEST_OWNER_ID",
+        pk,
+        profile_name,
+        &profile.network_passphrase,
+        dir,
+        None,
+    )
+    .expect("unsigned transform cannot fail")
+    .expect("load_signed_policy must succeed")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -443,7 +467,7 @@ impl stellar_agent_core::policy::v1::AccountIdentityView for MockIdentityView {
 /// The fixture driver injects this view via the `counterparty_cache` parameter
 /// of `PolicyEngineV1::evaluate`. Every fixture in this suite uses the SAME
 /// fixed `MockIdentityView::account_id()`, so `is_account_listed` mirrors
-/// `has_resolved` rather than tracking a separate per-domain accounts list —
+/// `has_resolved` rather than tracking a separate per-domain accounts list:
 /// this suite covers domain-resolution/homoglyph edge cases, not the
 /// account-listing dimension (unit-tested directly in
 /// `counterparty_allowlist.rs`).
@@ -564,11 +588,9 @@ fn run_evaluate_case(case_path: &Path, meta: &CaseMeta, policy_body: &str) -> Re
         .as_ref()
         .ok_or_else(|| format!("{}: evaluate case missing 'expected'", case_path.display()))?;
 
-    // Generate a fresh keypair for signing.
     let (sk, pk) = make_keypair();
     let dir = TempDir::new().map_err(|e| format!("tempdir creation failed: {e}"))?;
 
-    // Build the Profile.
     let profile = profile_from_case(profile_name, &tool_meta.chain_id);
 
     // Sign the TOML body and load it for that profile.
@@ -582,10 +604,8 @@ fn run_evaluate_case(case_path: &Path, meta: &CaseMeta, policy_body: &str) -> Re
         seed_state_store(&store, profile_name, seeds);
     }
 
-    // Build the engine.
     let engine = PolicyEngineV1::new_with_store(doc, profile_name.to_owned(), store);
 
-    // Build the ToolDescriptor.
     let tool = tool_descriptor_from_meta(tool_meta);
 
     // Build the optional identity_view for HOME_DOMAIN tests.  home_domain
@@ -775,8 +795,8 @@ fn verified_engine(
     dir: &TempDir,
     store: PolicyStateStore,
 ) -> Result<Arc<PolicyEngineV1>, PolicyError> {
-    let path = dir.path().join("policy.toml");
-    std::fs::write(&path, make_signed_toml(body, seed, "TEST_OWNER_ID")).expect("write policy");
+    let path = write_signed_policy_file(dir, body, seed, "TEST_OWNER_ID", None)
+        .expect("unsigned transform cannot fail");
     let policy = load_verified_policy(
         &PolicyLoad {
             path: &path,
@@ -1023,13 +1043,11 @@ fn run_load_failure_case(
         )
     })?;
 
+    let label = case_label(case_path, meta);
     let expect_ok = meta.expected_load_ok.unwrap_or(false);
     if expect_ok && (meta.expected_load_error.is_some() || meta.expected_load_wire_code.is_some()) {
         return Err(format!(
-            "{} [{}::{}]: expected_load_ok=true must not also set expected load-error metadata",
-            case_path.display(),
-            meta.category,
-            meta.name
+            "{label}: expected_load_ok=true must not also set expected load-error metadata"
         ));
     }
 
@@ -1041,28 +1059,26 @@ fn run_load_failure_case(
 
     match strategy {
         "correct_key" => {
-            // Sign with correct key; verify with correct key → must succeed.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &signed_toml).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_correct, TESTNET_PASSPHRASE);
+            // Sign with correct key; verify with correct key -> must succeed.
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_correct,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                None,
+            )?;
             if expect_ok {
                 result.map(|_| ()).map_err(|e| {
-                    format!(
-                        "{} [{}::{}]: expected Ok from load_signed_policy, got: {e:?}",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
-                    )
+                    format!("{label}: expected Ok from load_signed_policy, got: {e:?}")
                 })
             } else {
                 match result {
                     Err(_) => Ok(()),
                     Ok(_) => Err(format!(
-                        "{} [{}::{}]: expected Err from load_signed_policy, got Ok",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
+                        "{label}: expected Err from load_signed_policy, got Ok"
                     )),
                 }
             }
@@ -1070,99 +1086,116 @@ fn run_load_failure_case(
 
         "post_rotation_correct_key" => {
             // Sign and verify with the rotated key; the stale key is not consulted.
-            let signed_toml = make_signed_toml(policy_body, &sk_rotated, "TEST_OWNER_ROTATED");
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &signed_toml).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_rotated, TESTNET_PASSPHRASE);
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_rotated,
+                "TEST_OWNER_ROTATED",
+                &pk_rotated,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                None,
+            )?;
             if expect_ok {
                 result.map(|_| ()).map_err(|e| {
-                    format!(
-                        "{} [{}::{}]: expected Ok from post-rotation load, got: {e:?}",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
-                    )
+                    format!("{label}: expected Ok from post-rotation load, got: {e:?}")
                 })
             } else {
                 match result {
                     Err(_) => Ok(()),
                     Ok(_) => Err(format!(
-                        "{} [{}::{}]: expected Err from post-rotation load, got Ok",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
+                        "{label}: expected Err from post-rotation load, got Ok"
                     )),
                 }
             }
         }
 
         "stale_key" => {
-            // Sign with key A; verify with key B → must fail.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &signed_toml).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_stale, TESTNET_PASSPHRASE);
+            // Sign with key A; verify with key B -> must fail.
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_stale,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                None,
+            )?;
             check_load_error(case_path, meta, result, "owner_signature_invalid")
         }
 
         "tampered_byte" => {
             // Sign correctly, then flip one hex nibble of the signature.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let tampered = tamper_sig_byte(&signed_toml)?;
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &tampered).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_correct, TESTNET_PASSPHRASE);
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_correct,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                Some(tamper_sig_byte),
+            )?;
             check_load_error(case_path, meta, result, "owner_signature_invalid")
         }
 
         "truncated" => {
             // Sign correctly, then truncate the hex signature by 4 chars.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let truncated = truncate_sig(&signed_toml)?;
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &truncated).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_correct, TESTNET_PASSPHRASE);
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_correct,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                Some(truncate_sig),
+            )?;
             check_load_error(case_path, meta, result, "owner_signature_invalid")
         }
 
         "cross_profile_replay" => {
             // Signature is valid under the owner key, but scope must still reject.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &signed_toml).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_correct, TESTNET_PASSPHRASE);
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_correct,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                None,
+            )?;
             check_load_error(case_path, meta, result, "policy_file_parse_failed")
         }
 
         "grammar_refused" => {
             // Correctly signed; the body itself must refuse with the exact detail.
-            let signed_toml = make_signed_toml(policy_body, &sk_correct, "TEST_OWNER");
-            let path = dir.path().join("policy.toml");
-            std::fs::write(&path, &signed_toml).expect("write");
-            let result = load_signed_policy(&path, "default", &pk_correct, TESTNET_PASSPHRASE);
+            let result = load_signed_fixture(
+                policy_body,
+                &sk_correct,
+                "TEST_OWNER",
+                &pk_correct,
+                "default",
+                TESTNET_PASSPHRASE,
+                &dir,
+                None,
+            )?;
             let expected_detail = meta.expected_load_detail.as_deref().ok_or_else(|| {
-                format!(
-                    "{}: grammar_refused case missing expected_load_detail",
-                    case_label(case_path, meta)
-                )
+                format!("{label}: grammar_refused case missing expected_load_detail")
             })?;
             if let Err(PolicyError::PolicyFileParseFailed { detail }) = &result
                 && detail != expected_detail
             {
                 return Err(format!(
-                    "{}: expected refusal '{expected_detail}', got '{detail}'",
-                    case_label(case_path, meta)
+                    "{label}: expected refusal '{expected_detail}', got '{detail}'"
                 ));
             }
             check_load_error(case_path, meta, result, "policy_file_parse_failed")
         }
 
-        other => Err(format!(
-            "{} [{}::{}]: unknown load_signing_strategy '{other}'",
-            case_path.display(),
-            meta.category,
-            meta.name
-        )),
+        other => Err(format!("{label}: unknown load_signing_strategy '{other}'")),
     }
 }
 
@@ -1174,38 +1207,21 @@ fn check_load_error(
     result: Result<PolicyDocument, PolicyError>,
     expected_variant: &str,
 ) -> Result<(), String> {
+    let label = case_label(case_path, meta);
     let expected_from_fixture = meta.expected_load_error.as_deref().ok_or_else(|| {
-        format!(
-            "{} [{}::{}]: load-failure case missing expected_load_error metadata",
-            case_path.display(),
-            meta.category,
-            meta.name
-        )
+        format!("{label}: load-failure case missing expected_load_error metadata")
     })?;
     if expected_from_fixture != expected_variant {
         return Err(format!(
-            "{} [{}::{}]: load_signing_strategy expects '{expected_variant}', but fixture metadata says '{expected_from_fixture}'",
-            case_path.display(),
-            meta.category,
-            meta.name
+            "{label}: load_signing_strategy expects '{expected_variant}', but fixture metadata says '{expected_from_fixture}'"
         ));
     }
     let expected_wire_code = meta.expected_load_wire_code.as_deref().ok_or_else(|| {
-        format!(
-            "{} [{}::{}]: load-failure case missing expected_load_wire_code metadata",
-            case_path.display(),
-            meta.category,
-            meta.name
-        )
+        format!("{label}: load-failure case missing expected_load_wire_code metadata")
     })?;
 
     match result {
-        Ok(_) => Err(format!(
-            "{} [{}::{}]: expected Err({expected_variant}), got Ok",
-            case_path.display(),
-            meta.category,
-            meta.name
-        )),
+        Ok(_) => Err(format!("{label}: expected Err({expected_variant}), got Ok")),
         Err(e) => {
             let matches = match expected_variant {
                 "owner_signature_invalid" => matches!(e, PolicyError::OwnerSignatureInvalid { .. }),
@@ -1213,12 +1229,7 @@ fn check_load_error(
                     matches!(e, PolicyError::PolicyFileParseFailed { .. })
                 }
                 other => {
-                    return Err(format!(
-                        "{} [{}::{}]: unknown expected_load_error '{other}'",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
-                    ));
+                    return Err(format!("{label}: unknown expected_load_error '{other}'"));
                 }
             };
 
@@ -1228,94 +1239,70 @@ fn check_load_error(
                     Ok(())
                 } else {
                     Err(format!(
-                        "{} [{}::{}]: expected wire code '{expected_wire_code}', got '{actual_wire_code}'",
-                        case_path.display(),
-                        meta.category,
-                        meta.name
+                        "{label}: expected wire code '{expected_wire_code}', got '{actual_wire_code}'"
                     ))
                 }
             } else {
                 Err(format!(
-                    "{} [{}::{}]: expected error variant '{}', got: {e:?}",
-                    case_path.display(),
-                    meta.category,
-                    meta.name,
-                    expected_variant
+                    "{label}: expected error variant '{expected_variant}', got: {e:?}"
                 ))
             }
         }
     }
 }
 
-/// Flips one nibble in the hex-encoded `sig = "..."` line of the signed TOML.
-fn tamper_sig_byte(toml: &str) -> Result<String, String> {
-    // Find the `sig = "...hex..."` line and flip the second character of the hex.
+/// Applies `edit` to the hex value on the `sig = "..."` line of `toml`.
+fn edit_sig_hex(
+    toml: &str,
+    op: &str,
+    edit: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let sig_prefix = "sig = \"";
     let line_idx = toml
         .lines()
         .position(|l| l.starts_with(sig_prefix))
-        .ok_or("tamper_sig_byte: no 'sig = ' line found in TOML")?;
+        .ok_or_else(|| format!("{op}: no 'sig = ' line found in TOML"))?;
 
-    let lines: Vec<&str> = toml.lines().collect();
-    let orig_line = lines[line_idx];
+    let mut owned_lines: Vec<String> = toml.lines().map(str::to_owned).collect();
+    let orig_line = &owned_lines[line_idx];
 
-    // Extract hex: sig = "....hex...."
     let hex_start = orig_line
         .find('"')
         .map(|i| i + 1)
-        .ok_or("tamper_sig_byte: no opening quote on sig line")?;
+        .ok_or_else(|| format!("{op}: no opening quote on sig line"))?;
     let hex_end = orig_line[hex_start..]
         .find('"')
         .map(|i| i + hex_start)
-        .ok_or("tamper_sig_byte: no closing quote on sig line")?;
+        .ok_or_else(|| format!("{op}: no closing quote on sig line"))?;
 
-    let hex = &orig_line[hex_start..hex_end];
-    if hex.len() < 4 {
-        return Err("tamper_sig_byte: hex too short to tamper".into());
-    }
-
-    // Flip the second character of the hex string.
-    let mut chars: Vec<char> = hex.chars().collect();
-    chars[1] = match chars[1] {
-        '0' => 'f',
-        _ => '0',
-    };
-    let new_hex: String = chars.iter().collect();
-    let new_line = format!("sig = \"{new_hex}\"");
-
-    let mut owned_lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    owned_lines[line_idx] = new_line;
+    let new_hex = edit(&orig_line[hex_start..hex_end])?;
+    owned_lines[line_idx] = format!("sig = \"{new_hex}\"");
     Ok(owned_lines.join("\n"))
+}
+
+/// Flips one nibble in the hex-encoded `sig = "..."` line of the signed TOML.
+fn tamper_sig_byte(toml: &str) -> Result<String, String> {
+    edit_sig_hex(toml, "tamper_sig_byte", |hex| {
+        if hex.len() < 4 {
+            return Err("tamper_sig_byte: hex too short to tamper".into());
+        }
+        let mut chars: Vec<char> = hex.chars().collect();
+        chars[1] = match chars[1] {
+            '0' => 'f',
+            _ => '0',
+        };
+        Ok(chars.into_iter().collect())
+    })
 }
 
 /// Truncates the hex-encoded signature in the signed TOML by 4 characters.
 fn truncate_sig(toml: &str) -> Result<String, String> {
-    let sig_prefix = "sig = \"";
-    let line_idx = toml
-        .lines()
-        .position(|l| l.starts_with(sig_prefix))
-        .ok_or("truncate_sig: no 'sig = ' line found in TOML")?;
-
-    let mut owned_lines: Vec<String> = toml.lines().map(|l| l.to_string()).collect();
-    let orig_line = owned_lines[line_idx].clone();
-
-    let hex_start = orig_line
-        .find('"')
-        .map(|i| i + 1)
-        .ok_or("truncate_sig: no opening quote on sig line")?;
-    let hex_end = orig_line[hex_start..]
-        .find('"')
-        .map(|i| i + hex_start)
-        .ok_or("truncate_sig: no closing quote on sig line")?;
-
-    let hex = &orig_line[hex_start..hex_end];
-    if hex.len() < 4 {
-        return Err("truncate_sig: hex too short to truncate".into());
-    }
-
-    let truncated_hex = &hex[..hex.len() - 4];
-    owned_lines[line_idx] = format!("sig = \"{truncated_hex}\"");
-    Ok(owned_lines.join("\n"))
+    edit_sig_hex(toml, "truncate_sig", |hex| {
+        if hex.len() < 4 {
+            return Err("truncate_sig: hex too short to truncate".into());
+        }
+        Ok(hex[..hex.len() - 4].to_owned())
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1477,9 +1464,10 @@ const LEGACY_CASES: [&str; 28] = [
 ];
 
 /// Every legacy pair has a `_v2` companion whose policy differs only in
-/// `version = 2` and `sequence = 1`, whose case differs only in its name,
-/// and which reaches the same outcome. The legacy and companion pairs are
-/// the whole legacy corpus; contract cases extend the directory inventory.
+/// `version = 2` and `sequence = 1`, and whose case differs only in its name.
+/// The legacy and companion pairs are the whole legacy corpus; contract cases
+/// extend the directory inventory. `run_all_adversarial_fixtures` executes all
+/// 61 non-extended cases.
 #[test]
 #[serial_test::serial]
 fn legacy_corpus_v2_companions_preserve_outcomes() {
@@ -1529,10 +1517,6 @@ fn legacy_corpus_v2_companions_preserve_outcomes() {
             companion_case, original_case,
             "{case}_v2 keeps every expectation of {case}"
         );
-
-        for path in [&original, &companion] {
-            run_case(path).unwrap_or_else(|failure| panic!("{failure}"));
-        }
     }
 
     for name in [
@@ -1543,7 +1527,6 @@ fn legacy_corpus_v2_companions_preserve_outcomes() {
         "opaque_payment",
     ] {
         let path = root.join(format!("k3_contract/{name}.case.json"));
-        assert!(run_case(&path).is_ok(), "contract corpus case {name}");
         expected_files.push(path);
     }
 
@@ -1602,14 +1585,12 @@ const TESTNET_BUDGET_BOUNDARIES: &[&str] = &[
     "listed_not_charged",
 ];
 
-/// Mainnet requests approval beyond either allowance bound; hard caps and
-/// the testnet refusals still apply.
+/// Mainnet requests approval beyond either allowance bound; hard caps still
+/// apply.
 const BUDGET_NETWORK_MATRIX: &[&str] = &[
     "mainnet_unlisted_per_tx_approval",
     "mainnet_unlisted_period_approval",
     "mainnet_approved_hard_cap_refused",
-    "testnet_unlisted_per_tx_boundary",
-    "testnet_unlisted_period_boundary",
 ];
 
 /// A total allocation never renews with time and is bound to the signed
@@ -1638,15 +1619,10 @@ const MEMO_BINDINGS: &[&str] = &[
     "memo_malformed_fact_refused",
 ];
 
-/// Refusals carry the production wire code and structured fields.
-/// `account_wire_code_only` sets only `wire_code`, so that expectation is
+/// Wire-code-only refusal fixture: `account_wire_code_only` sets only
+/// `wire_code` (no structured refusal fields), so that expectation is
 /// compared on its own.
-const REFUSAL_CODES: &[&str] = &[
-    "account_wire_code_only",
-    "floor_stale_refused",
-    "memo_kind_value_matrix",
-    "testnet_unlisted_per_tx_boundary",
-];
+const REFUSAL_CODES: &[&str] = &["account_wire_code_only"];
 
 const EXTENDED_GROUPS: [&[&str]; 8] = [
     CLOSED_GRAMMAR,

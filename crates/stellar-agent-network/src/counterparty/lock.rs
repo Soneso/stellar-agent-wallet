@@ -74,7 +74,7 @@ impl CacheLock {
                 // Do not truncate so the post-lock check still observes any
                 // pre-planted content.
                 .truncate(false)
-                .mode(0o600)
+                .mode(stellar_agent_core::file_lock::OWNER_READ_WRITE_MODE)
                 .open(path)
                 .map_err(|e| CounterpartyError::Io { kind: e.kind() })?
         };
@@ -157,6 +157,15 @@ mod tests {
 
         let _lock = CacheLock::acquire(&lock_path).expect("first acquire must succeed");
         assert!(lock_path.exists(), "lock file must be created on acquire");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&lock_path)
+                .expect("lock metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

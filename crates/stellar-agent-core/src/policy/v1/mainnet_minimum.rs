@@ -46,6 +46,12 @@ pub const MAINNET_TRUSTLINE_TOOLS: &[&str] = &["stellar_trustline", "stellar_tru
 /// Registry tools that claim a claimable balance.
 pub const MAINNET_CLAIM_TOOLS: &[&str] = &["stellar_claim", "stellar_claim_commit"];
 
+/// Maximum authorization lifetime in seconds for protected profiles (2 minutes).
+const MAX_AUTHORIZATION_TTL_SECONDS: i64 = 120;
+
+/// Maximum `require_approval` rule TTL in seconds for protected profiles (24 hours).
+pub const MAX_PROTECTED_RULE_TTL_SECONDS: i64 = 86_400;
+
 /// Declares the requirement enum and the public name list from one table, so
 /// a requirement's discriminant is its index in [`REQUIREMENTS`].
 macro_rules! requirements {
@@ -136,25 +142,23 @@ impl Findings {
         Self(REQUIREMENTS.iter().map(|_| Finding::default()).collect())
     }
 
-    fn finding(&mut self, requirement: Requirement) -> Option<&mut Finding> {
-        self.0.get_mut(requirement as usize)
+    fn finding(&mut self, requirement: Requirement) -> &mut Finding {
+        &mut self.0[requirement as usize]
     }
 
     /// Records a body or table requirement, failing with `failure` when set.
     fn body(&mut self, requirement: Requirement, failure: Option<String>) {
-        if let Some(finding) = self.finding(requirement) {
-            finding.examined = true;
-            finding.detail = failure;
-        }
+        let finding = self.finding(requirement);
+        finding.examined = true;
+        finding.detail = failure;
     }
 
     /// Records the requirement for the rule at `index`.
     fn rule(&mut self, requirement: Requirement, index: usize, ok: bool) {
-        if let Some(finding) = self.finding(requirement) {
-            finding.examined = true;
-            if !ok {
-                finding.rules.push(index);
-            }
+        let finding = self.finding(requirement);
+        finding.examined = true;
+        if !ok {
+            finding.rules.push(index);
         }
     }
 
@@ -278,12 +282,17 @@ pub fn evaluate(
                     other => other.to_string(),
                 }),
             );
-            let ttl_ok = mainnet
-                .get("authorization_ttl_seconds")
-                .is_none_or(|ttl| ttl.as_integer().is_some_and(|ttl| (1..=120).contains(&ttl)));
+            let ttl_ok = mainnet.get("authorization_ttl_seconds").is_none_or(|ttl| {
+                ttl.as_integer()
+                    .is_some_and(|ttl| (1..=MAX_AUTHORIZATION_TTL_SECONDS).contains(&ttl))
+            });
             findings.body(
                 Requirement::Ttl,
-                (!ttl_ok).then(|| "authorization_ttl_seconds must be between 1 and 120".to_owned()),
+                (!ttl_ok).then(|| {
+                    format!(
+                        "authorization_ttl_seconds must be between 1 and {MAX_AUTHORIZATION_TTL_SECONDS}"
+                    )
+                }),
             );
             findings.body(
                 Requirement::ApprovalCredentials,
@@ -383,7 +392,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
             || rule
                 .get("ttl_secs")
                 .and_then(Item::as_integer)
-                .is_some_and(|ttl| (1..=86_400).contains(&ttl)),
+                .is_some_and(|ttl| (1..=MAX_PROTECTED_RULE_TTL_SECONDS).contains(&ttl)),
     );
     let criteria: Vec<&dyn TableLike> = super::schema::indexed_tables(rule.get("criteria"))
         .into_iter()

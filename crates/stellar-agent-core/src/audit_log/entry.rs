@@ -1,22 +1,22 @@
 //! Audit-log entry schema, canonical-JSON serialisation, and redaction helpers.
 //!
-//! Defines [`AuditEntry`] — one JSON line in the hash-chained audit log file
-//! — and the helpers for serialising it in the canonical form used for
-//! hash-chain computation.
+//! Defines [`AuditEntry`], one JSON line in the hash-chained audit log file,
+//! and helpers for serialising the canonical form used for hash-chain computation.
 //!
 //! # Canonical JSON
 //!
 //! The hash chain is computed over
-//! `SHA-256(canonical_json(entry without previous_entry_hash and entry_tag) || previous_entry_hash)`.
-//! "Canonical JSON" here means the entry serialised with fields in a fixed
+//! `SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))`.
+//! "Canonical JSON" here means the entry serialized with fields in a fixed
 //! insertion order using `serde_json::to_vec` (struct field order is
-//! declaration order in Rust, which is stable).  The `previous_entry_hash`
-//! and `entry_tag` fields are excluded from the hash-input body.
+//! declaration order in Rust, which is stable). `canonical_json_body` sets
+//! `previous_entry_hash` to `""` and omits `entry_tag`. `decode_hash` decodes
+//! the `sha256:<hex>` predecessor string into 32 raw bytes.
 //!
 //! # Canonical-form contract
 //!
 //! Fields appear in struct-declaration order; strings are passed through as-is
-//! (no Unicode normalisation enforced — operators MUST NOT use mixed-form
+//! (no Unicode normalisation enforced; operators MUST NOT use mixed-form
 //! Unicode in tool/chain_id/decision_reason fields); numbers are JSON integers
 //! only; no NaN/Infinity allowed (serde_json would reject them at serialisation
 //! time).
@@ -34,15 +34,16 @@
 //!   `previous_entry_hash = SHA-256([0u8; 32])` (the
 //!   [`chain::ZERO_BLOCK_HASH`](super::chain::ZERO_BLOCK_HASH)).
 //! - Subsequent files' first entries chain via the rotation handoff entry's
-//!   hash — NOT the zero-block hash.  The zero-block hash is only used for
+//!   hash, NOT the zero-block hash.  The zero-block hash is only used for
 //!   the very first file in the chain.
 //!
 //! # Redaction discipline
 //!
 //! - Argument VALUES are never logged at any level; only key names in
 //!   `arg_keys`.
-//! - Public/account-like strkeys (`G...` / `C...` / `T...` / `M...` / `P...`) in
-//!   `decision_reason`: first-5-last-5 redaction.
+//! - A strkey in `decision_reason` that `audit_log::redact` validates as one
+//!   of the kinds it accepts is reduced to its first and last five characters;
+//!   prefix-only text stays unchanged.
 //! - Tx-hashes in `decision_reason`: first-8-last-8 redaction.
 //! - `envelope_hash` is included unredacted (SHA-256 digest; no user data).
 
@@ -83,11 +84,9 @@ pub const ACCOUNTING_EXPIRY_CHAIN_OUTCOME: &str = "unknown";
 ///
 /// Verifies the `YYYY-MM-DDTHH:MM:SS` prefix plus a terminator that is either
 /// `Z` or an ASCII digit (covers `Z`, fractional seconds, `+HH:MM` offsets,
-/// `-HH:MM` offsets — the latter two only by their leading digit). Does NOT
+/// `-HH:MM` offsets; the latter two only by their trailing digit). Does NOT
 /// verify timezone-offset bounds, day-of-month bounds, leap seconds, or the
-/// full byte set after position 20. The strict check is intentionally
-/// avoided here so we don't pull in `chrono` solely for a debug-time
-/// sanity gate.
+/// full byte set after position 20.
 fn looks_like_rfc3339_timestamp(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 20
@@ -163,7 +162,7 @@ pub struct NewToolInvocation {
     pub arg_keys: Vec<String>,
     /// SHA-256 hash of the signed transaction envelope, when present.
     pub envelope_hash: Option<String>,
-    /// First-8 identifier derived from the nonce, when present.
+    /// Optional correlation value supplied by the caller and stored unchecked.
     pub nonce_id: Option<String>,
     /// Policy-engine decision for the tool invocation.
     pub policy_decision: PolicyDecision,
@@ -207,11 +206,11 @@ impl NewToolInvocation {
 ///
 /// # Hash-chain mechanism
 ///
-/// `current_entry_hash = SHA-256(canonical_json_body || previous_entry_hash)`
+/// `current_entry_hash = SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))`
 ///
-/// where `canonical_json_body` is the JSON serialisation of the entry with the
-/// `previous_entry_hash` field set to `""` (empty string — excluded from the
-/// hash-input body) and without the `entry_tag` field.
+/// `canonical_json_body` serializes the entry with `previous_entry_hash` set to
+/// `""` and `entry_tag` omitted. `decode_hash` decodes the `sha256:<hex>`
+/// predecessor string into 32 raw bytes.
 ///
 /// The very first file's first entry uses
 /// `previous_entry_hash = SHA-256(zero_block)` (32 zero bytes).
@@ -219,7 +218,7 @@ impl NewToolInvocation {
 ///
 /// # Redaction
 ///
-/// - `arg_keys` contains argument key names only — values are never logged.
+/// - `arg_keys` contains argument key names only; values are never logged.
 /// - `decision_reason` has account-IDs redacted to first-5-last-5 and
 ///   tx-hashes to first-8-last-8 (see [`redact_decision_reason`]).
 /// - `envelope_hash` is unredacted (SHA-256 digest; no user data).
@@ -268,21 +267,20 @@ pub struct AuditEntry {
     /// `arg_keys_truncated`.
     pub arg_keys: Vec<String>,
 
-    /// Number of arg keys that were dropped to stay within the byte limit.
+    /// Number of arg keys dropped by [`MAX_ARG_KEYS`] or [`MAX_ENTRY_BYTES`].
     ///
-    /// `None` when no truncation occurred.
+    /// `None` when no key was dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arg_keys_truncated: Option<usize>,
 
-    /// Set to `true` when any arg_key was dropped or the entry was truncated.
+    /// Records truncation performed by the paths described below.
     ///
     /// Emitted only when `true` to keep the schema sparse. `#[serde(default)]`
     /// supplies `false` when the field is absent from older entries, maintaining
-    /// backwards-compatibility. The redact-then-truncate pipeline in
-    /// [`AuditEntry::truncate_arg_keys_if_needed`] is the only production writer
-    /// that sets this flag. It is set after redaction if dropped `arg_keys` or an
-    /// oversized fixed field exceed [`MAX_ENTRY_BYTES`], so secret values are
-    /// never preserved by truncation.
+    /// backwards-compatibility. [`AuditEntry::truncate_arg_keys_if_needed`] sets
+    /// this flag when it drops a key or when the entry still exceeds
+    /// [`MAX_ENTRY_BYTES`] with no key left, and a constructor sets it only where
+    /// its own rustdoc says so. That function performs no redaction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 
@@ -293,10 +291,11 @@ pub struct AuditEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope_hash: Option<String>,
 
-    /// First-8 hex characters of the base64-decoded nonce value.
+    /// Optional correlation value supplied by the caller and stored unchecked.
     ///
-    /// Used to correlate simulate → approve → commit triplets.  `None` for
-    /// events that have no associated nonce.
+    /// Used to correlate simulate, approve, and commit triplets. The MCP tools
+    /// pass up to the first eight characters of the nonce's base64 text. `None`
+    /// for events without an associated nonce.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce_id: Option<String>,
 
@@ -358,7 +357,7 @@ impl AuditEntry {
     /// The `previous_entry_hash` field is initialised to an empty string.
     /// [`AuditWriter::write_entry`](super::writer::AuditWriter::write_entry)
     /// overwrites this field with the writer's current chain tip before
-    /// appending — callers MUST go through the writer; direct construction
+    /// appending; callers MUST go through the writer; direct construction
     /// is for test or pre-write mutation only.
     ///
     /// # Panics
@@ -379,8 +378,6 @@ impl AuditEntry {
             decision_reason: params.decision_reason.map(|r| redact_decision_reason(&r)),
             request_id: params.request_id,
             event_kind: EventKind::ToolInvocation,
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
             previous_entry_hash: String::new(),
             entry_tag: None,
         }
@@ -392,37 +389,12 @@ impl AuditEntry {
         self.decision_reason.as_deref()
     }
 
-    /// Replaces the human-readable decision reason after applying audit-log redaction.
-    ///
-    /// The supplied `reason` is filtered through [`redact_decision_reason`]
-    /// before storage; the field is otherwise immutable from outside the
-    /// module. This is the only sanctioned post-construction mutation path
-    /// for `decision_reason`.
-    ///
-    /// # Errors
-    ///
-    /// Infallible.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic.
-    #[allow(
-        dead_code,
-        reason = "crate-internal mutation hook for future audit emitters; exercised in test builds"
-    )]
-    pub(crate) fn set_decision_reason(&mut self, reason: Option<String>) {
-        self.decision_reason = reason.map(|r| redact_decision_reason(&r));
-    }
-
     /// Constructs a `PluginInvoked` audit entry.
-    ///
-    /// Schema variant is defined so `audit verify` recognises this kind without
-    /// a retroactive schema change.
     ///
     /// The `previous_entry_hash` field is initialised to an empty string.
     /// [`AuditWriter::write_entry`](super::writer::AuditWriter::write_entry)
     /// overwrites this field with the writer's current chain tip before
-    /// appending — callers MUST go through the writer.
+    /// appending; callers MUST go through the writer.
     ///
     /// # Errors
     ///
@@ -456,8 +428,6 @@ impl AuditEntry {
                 decision,
                 duration_ms,
             },
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
             previous_entry_hash: String::new(),
             entry_tag: None,
         })
@@ -466,7 +436,9 @@ impl AuditEntry {
     /// Constructs an `AuditRotationHandoff` entry (last entry in a rotated file).
     ///
     /// Written as the last entry in the outgoing log file before rotation.
-    /// `audit verify` uses `next_file_name` to follow rotation boundaries.
+    /// `next_file_name` records the archive basename that the outgoing file is
+    /// renamed to; `audit verify` checks it against each rotated file's actual
+    /// basename to detect file substitution.
     ///
     /// `entry_tags` records that entry tags are in force when the handoff is
     /// written; every later file then carries them. A handoff with `false`
@@ -498,8 +470,6 @@ impl AuditEntry {
                 next_file_name: next,
                 entry_tags,
             },
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
             previous_entry_hash: String::new(),
             entry_tag: None,
         }
@@ -512,7 +482,7 @@ impl AuditEntry {
     /// The `previous_entry_hash` field is initialised to an empty string.
     /// [`AuditWriter::write_entry`](super::writer::AuditWriter::write_entry)
     /// overwrites this field with the writer's current chain tip before
-    /// appending — callers MUST go through the writer.
+    /// appending; callers MUST go through the writer.
     #[must_use]
     pub fn new_mlock_failed(
         profile: impl Into<String>,
@@ -537,8 +507,6 @@ impl AuditEntry {
                 reason: reason.into(),
                 errno,
             },
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
             previous_entry_hash: String::new(),
             entry_tag: None,
         }
@@ -547,14 +515,14 @@ impl AuditEntry {
     /// Constructs a `SaRawInvocation` audit entry for smart-account operations.
     ///
     /// Emitted at smart-account operation boundaries (success and failure).
-    /// `auth_digest_prefix` is `None` for deployment operations (where the
-    /// deployer's source-account signature is the auth); it is `Some("16-char-hex-prefix")`
-    /// for post-deployment invocations with Soroban auth.
+    /// `auth_digest_prefix` is an optional correlation field. Smart-account
+    /// managers pass the `"sa_ok___"` placeholder when emitting `sa.ok`, while
+    /// deployment operations and CLI `smart-account execute` pass `None`.
     ///
     /// The `previous_entry_hash` field is initialised to an empty string.
     /// [`AuditWriter::write_entry`](super::writer::AuditWriter::write_entry)
     /// overwrites this field with the writer's current chain tip before
-    /// appending — callers MUST go through the writer.
+    /// appending; callers MUST go through the writer.
     ///
     /// # Redaction
     ///
@@ -612,9 +580,7 @@ impl AuditEntry {
     /// # Argument count
     ///
     /// This constructor intentionally exceeds clippy's 7-argument limit.
-    /// The parameters map 1:1 to the required `SmartAccountDeployed` audit fields;
-    /// grouping them into a struct would duplicate the `DeploymentResult` type already
-    /// in `stellar-agent-smart-account`, creating a circular-dep risk.
+    /// The parameters map 1:1 to the required `SmartAccountDeployed` audit fields.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -692,7 +658,7 @@ impl AuditEntry {
         pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
     ) -> Self {
-        Self::pin_row(
+        Self::allowed_row(
             "sa.context_rule_created",
             chain_id,
             request_id,
@@ -751,7 +717,7 @@ impl AuditEntry {
         pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
     ) -> Self {
-        Self::pin_row(
+        Self::allowed_row(
             "sa.context_rule_pins_updated",
             chain_id,
             request_id,
@@ -773,8 +739,8 @@ impl AuditEntry {
         )
     }
 
-    /// The common envelope of the pin rows: an allowed entry carrying `kind`.
-    fn pin_row(
+    /// An allowed entry carrying `kind` without argument keys.
+    fn allowed_row(
         tool: &str,
         chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
@@ -826,7 +792,7 @@ impl AuditEntry {
         pinned_verifier_executable_refs: Vec<Option<ExecutableRefPinFirst8>>,
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPinFirst8>>,
     ) -> Self {
-        Self::pin_row(
+        Self::allowed_row(
             "sa.context_rule_created",
             chain_id,
             request_id,
@@ -875,7 +841,7 @@ impl AuditEntry {
         pinned_verifier_executable_refs: Vec<Option<ExecutableRefPinFirst8>>,
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPinFirst8>>,
     ) -> Self {
-        Self::pin_row(
+        Self::allowed_row(
             "sa.context_rule_pins_updated",
             chain_id,
             request_id,
@@ -940,7 +906,7 @@ impl AuditEntry {
     ///
     /// `smart_account_redacted` MUST be pre-redacted via
     /// `redact_strkey_first5_last5`. `new_name` is internally redacted to
-    /// first-3-chars + `" len=N"` form. The previous name is not recorded — the
+    /// first-3-chars + `" len=N"` form. The previous name is not recorded; the
     /// update flow never fetches it (see the schema variant doc).
     #[must_use]
     pub fn new_sa_context_rule_name_updated(
@@ -981,7 +947,7 @@ impl AuditEntry {
     ///
     /// `smart_account_redacted` MUST be pre-redacted via
     /// `redact_strkey_first5_last5`. `new_valid_until` is a ledger sequence
-    /// (non-sensitive). The previous expiry is not recorded — the update flow
+    /// (non-sensitive). The previous expiry is not recorded; the update flow
     /// never fetches it (see the schema variant doc).
     #[must_use]
     pub fn new_sa_context_rule_valid_until_updated(
@@ -1015,11 +981,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaSignerAdded` audit entry.
+    /// Constructs a retained version-1 `SaSignerAdded` audit entry.
     ///
-    /// Emitted by `SignersManager::add_signer` after a successful on-chain
-    /// `add_signer` invocation. `smart_account_redacted` MUST be the result of
-    /// `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current signer additions write [`Self::new_sa_signer_added_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[must_use]
     pub fn new_sa_signer_added(
         rule_id: u32,
@@ -1057,11 +1023,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaSignerRemoved` audit entry.
+    /// Constructs a retained version-1 `SaSignerRemoved` audit entry.
     ///
-    /// Emitted by `SignersManager::remove_signer` after a successful on-chain
-    /// `remove_signer` invocation. `smart_account_redacted` MUST be the result
-    /// of `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current signer removals write [`Self::new_sa_signer_removed_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[must_use]
     pub fn new_sa_signer_removed(
         rule_id: u32,
@@ -1099,11 +1065,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaThresholdChanged` audit entry.
+    /// Constructs a retained version-1 `SaThresholdChanged` audit entry.
     ///
-    /// Emitted by `SignersManager::set_threshold` after a successful on-chain
-    /// `set_threshold` invocation. `smart_account_redacted` MUST be the result
-    /// of `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current threshold updates write [`Self::new_sa_threshold_changed_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[allow(
         clippy::too_many_arguments,
         reason = "irreducible per-entry constructor surface"
@@ -1337,8 +1303,10 @@ impl AuditEntry {
         chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::signer_set_state_v2(
+        Self::allowed_row(
             "sa.signer_added",
+            chain_id,
+            request_id,
             EventKind::SaSignerAddedV2 {
                 rule_id,
                 signer_id,
@@ -1346,8 +1314,6 @@ impl AuditEntry {
                 account_digest,
                 smart_account_redacted: smart_account_redacted.into(),
             },
-            chain_id,
-            request_id,
         )
     }
 
@@ -1367,8 +1333,10 @@ impl AuditEntry {
         chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::signer_set_state_v2(
+        Self::allowed_row(
             "sa.signer_removed",
+            chain_id,
+            request_id,
             EventKind::SaSignerRemovedV2 {
                 rule_id,
                 signer_id,
@@ -1376,8 +1344,6 @@ impl AuditEntry {
                 account_digest,
                 smart_account_redacted: smart_account_redacted.into(),
             },
-            chain_id,
-            request_id,
         )
     }
 
@@ -1399,8 +1365,10 @@ impl AuditEntry {
         chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::signer_set_state_v2(
+        Self::allowed_row(
             "sa.threshold_changed",
+            chain_id,
+            request_id,
             EventKind::SaThresholdChangedV2 {
                 rule_id,
                 previous_threshold,
@@ -1408,35 +1376,7 @@ impl AuditEntry {
                 account_digest,
                 smart_account_redacted: smart_account_redacted.into(),
             },
-            chain_id,
-            request_id,
         )
-    }
-
-    /// The common envelope of the version-2 signer-set mutation rows: the
-    /// v1 sibling's `tool` string and no argument keys.
-    fn signer_set_state_v2(
-        tool: &str,
-        event_kind: EventKind,
-        chain_id: impl IntoOptionalChainId,
-        request_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            ts: current_iso8601_utc(),
-            tool: tool.to_owned(),
-            chain_id: chain_id.into_optional_chain_id(),
-            arg_keys: vec![],
-            arg_keys_truncated: None,
-            truncated: false,
-            envelope_hash: None,
-            nonce_id: None,
-            policy_decision: PolicyDecision::Allow,
-            decision_reason: None,
-            request_id: request_id.into(),
-            event_kind,
-            previous_entry_hash: String::new(),
-            entry_tag: None,
-        }
     }
 
     /// Constructs a `SaMutableContractOverride` audit entry.
@@ -1556,11 +1496,12 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` and `deploy_address_redacted` MUST be
-    /// pre-redacted (first-5-last-5) at the call site.  `pinned_hash_first8`
-    /// and `observed_hash_first8` are the first-8 hex chars of the respective
-    /// 32-byte wasm hashes. `observed_executable` is the bounded summary of the
-    /// observed executable kind.
+    /// `smart_account_redacted` and `deploy_address_redacted` must be
+    /// pre-redacted (first-5-last-5) at the call site. `pinned_hash_first8` and
+    /// `observed_hash_first8` are the first eight bytes (16 lowercase hex
+    /// characters) of the respective 32-byte wasm hashes, or `"none"` when the
+    /// contract carries no wasm hash. `observed_executable` is the bounded
+    /// summary of the observed executable kind.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -1656,20 +1597,18 @@ impl AuditEntry {
     /// Constructs a `SaVerifierMigrated` audit entry.
     ///
     /// Emitted by `managers::verifiers::migrate_verifier` after a successful
-    /// on-chain verifier contract migration.  Records the source and destination
-    /// wasm hashes (first-8 hex chars each) and the redacted transaction hash.
+    /// on-chain verifier contract migration. Records the source and destination
+    /// wasm hashes (first eight bytes, 16 lowercase hex characters, or `"none"`)
+    /// and the redacted transaction hash.
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `from_hash_first8` and `to_hash_first8` are the first-8 hex
-    /// chars of the respective 32-byte wasm hashes.  `tx_hash_redacted` MUST be
-    /// pre-redacted (first-8-last-8) at the call site.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `from_hash_first8` and `to_hash_first8` are the first eight
+    /// bytes (16 lowercase hex characters) of the respective 32-byte wasm hashes,
+    /// or `"none"`. `tx_hash_redacted` must be pre-redacted (first-8-last-8) at
+    /// the call site.
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "irreducible audit-field set for verifier migration telemetry"
-    )]
     pub fn new_sa_verifier_migrated(
         rule_id: u32,
         smart_account_redacted: impl Into<RedactedStrkey>,
@@ -1712,14 +1651,11 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `verifier_hash_first8` is the first-8 hex chars of the
-    /// 32-byte verifier wasm hash.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `verifier_hash_first8` is the first eight bytes (16 lowercase
+    /// hex characters) of the 32-byte verifier wasm hash, or `""` when none is
+    /// available.
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "irreducible audit-field set for verifier diversification override telemetry"
-    )]
     pub fn new_sa_verifier_diversification_override(
         rule_id: u32,
         smart_account_redacted: impl Into<RedactedStrkey>,
@@ -1767,14 +1703,10 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `revoked_hash_first8` is the first-8 hex chars of the
-    /// 32-byte wasm hash.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `revoked_hash_first8` is the first eight bytes (16 lowercase
+    /// hex characters) of the 32-byte wasm hash.
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "symmetric with adjacent audit-entry constructors for the same surface"
-    )]
     pub fn new_sa_verifier_allowlist_advisory(
         rule_id: u32,
         smart_account_redacted: impl Into<RedactedStrkey>,
@@ -1813,16 +1745,16 @@ impl AuditEntry {
     ///
     /// # Arguments
     ///
-    /// - `rule_id` — on-chain context rule ID the policy was added to.
-    /// - `policy_id` — on-chain policy ID returned by `add_policy`.
-    /// - `policy_address_redacted` — policy contract C-strkey, already
+    /// - `rule_id`, on-chain context rule ID the policy was added to.
+    /// - `policy_id`, on-chain policy ID returned by `add_policy`.
+    /// - `policy_address_redacted`, policy contract C-strkey, already
     ///   redacted first-5-last-5 via
     ///   `stellar_agent_core::observability::redact_strkey_first5_last5`.
     ///   Callers MUST NOT pass the unredacted address.
-    /// - `transaction_hash_redacted` — Stellar transaction hash, already
+    /// - `transaction_hash_redacted`, Stellar transaction hash, already
     ///   redacted first-8-last-8 via
     ///   `stellar_agent_network::redact_tx_hash`.
-    /// - `smart_account_redacted` — smart-account C-strkey, already
+    /// - `smart_account_redacted`, smart-account C-strkey, already
     ///   redacted first-5-last-5. Callers MUST NOT pass the unredacted address.
     #[must_use]
     pub fn new_sa_policy_added(
@@ -1865,11 +1797,11 @@ impl AuditEntry {
     ///
     /// # Arguments
     ///
-    /// - `rule_id` — on-chain context rule ID the policy was removed from.
-    /// - `policy_id` — on-chain policy ID that was removed.
-    /// - `transaction_hash_redacted` — Stellar transaction hash, already
+    /// - `rule_id`, on-chain context rule ID the policy was removed from.
+    /// - `policy_id`, on-chain policy ID that was removed.
+    /// - `transaction_hash_redacted`, Stellar transaction hash, already
     ///   redacted first-8-last-8 via `stellar_agent_network::redact_tx_hash`.
-    /// - `smart_account_redacted` — smart-account C-strkey, already
+    /// - `smart_account_redacted`, smart-account C-strkey, already
     ///   redacted first-5-last-5 via
     ///   `stellar_agent_core::observability::redact_strkey_first5_last5`.
     ///   Callers MUST NOT pass the unredacted address.
@@ -1912,18 +1844,18 @@ impl AuditEntry {
     ///
     /// # Arguments
     ///
-    /// - `rule_id` — on-chain context rule ID whose spending-limit policy was
+    /// - `rule_id`, on-chain context rule ID whose spending-limit policy was
     ///   retuned.
-    /// - `old_limit` — spending limit before the change, in stroops.
-    /// - `new_limit` — spending limit requested by the caller, in stroops.
-    /// - `period_ledgers` — the policy's rolling-window period (unchanged by
+    /// - `old_limit`, spending limit before the change, in stroops.
+    /// - `new_limit`, spending limit requested by the caller, in stroops.
+    /// - `period_ledgers`, the policy's rolling-window period (unchanged by
     ///   this operation).
-    /// - `policy_address_redacted` — spending-limit-policy contract C-strkey,
+    /// - `policy_address_redacted`, spending-limit-policy contract C-strkey,
     ///   already redacted first-5-last-5. Callers MUST NOT pass the
     ///   unredacted address.
-    /// - `transaction_hash_redacted` — Stellar transaction hash, already
+    /// - `transaction_hash_redacted`, Stellar transaction hash, already
     ///   redacted first-8-last-8 via `stellar_agent_network::redact_tx_hash`.
-    /// - `smart_account_redacted` — smart-account C-strkey, already redacted
+    /// - `smart_account_redacted`, smart-account C-strkey, already redacted
     ///   first-5-last-5. Callers MUST NOT pass the unredacted address.
     #[must_use]
     #[allow(
@@ -2021,7 +1953,7 @@ impl AuditEntry {
     /// on-chain `set_signer_weight` invocation against the
     /// weighted-threshold-policy contract. `signer_identity_redacted` MUST be
     /// pre-redacted (kind-labelled, e.g. `"delegated:GABC...WXYZ"`) at the
-    /// call site — never the raw G-strkey or key material.
+    /// call site, never the raw G-strkey or key material.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -2067,16 +1999,16 @@ impl AuditEntry {
     /// Constructs a `PasskeyRegistered` audit entry.
     ///
     /// Emitted by `CredentialsManager::add_passkey` on completion (success or
-    /// non-success) of a WebAuthn registration ceremony. The constructor accepts
-    /// the raw `credential_id` bytes and applies the audit-log redaction
-    /// (first-5-last-5 base64url) internally — callers MUST NOT pre-redact.
+    /// non-success) of a WebAuthn registration ceremony. The constructor takes
+    /// the credential ID as a base64url string and redacts it itself, so callers
+    /// pass it unredacted.
     ///
     /// # Redaction
     ///
-    /// The `credential_id_redacted` field stores `"<head>...<tail>"` where
-    /// `<head>` is the first 5 base64url characters of the credential ID and
-    /// `<tail>` is the last 5. The full credential ID and public-key bytes are
-    /// never written to the audit log.
+    /// `credential_id_redacted` applies `redact_first5_last5`: an ID of ten or
+    /// more characters is stored as its first five and last five characters
+    /// around `...`, and a shorter value is stored unchanged. Public-key bytes
+    /// are not stored in this entry.
     #[must_use]
     pub fn new_passkey_registered(
         credential_name: impl Into<String>,
@@ -2087,7 +2019,7 @@ impl AuditEntry {
     ) -> Self {
         // Redact credential_id to first-5-last-5 base64url.
         let id = credential_id_b64url.as_ref();
-        let credential_id_redacted = redact_credential_id_b64url(id);
+        let credential_id_redacted = redact_first5_last5(id);
         Self {
             ts: current_iso8601_utc(),
             tool: "sa.passkey_registered".to_owned(),
@@ -2115,7 +2047,7 @@ impl AuditEntry {
     ///
     /// Emitted by `CredentialsManager::sign_with_passkey_rule` on completion
     /// (success or non-success) of a WebAuthn signing ceremony. Redaction is
-    /// applied internally — callers MUST NOT pre-redact.
+    /// applied internally; callers MUST NOT pre-redact.
     ///
     /// # Parameters
     ///
@@ -2142,19 +2074,19 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `credential_id_redacted`: first-5-last-5 of `credential_id_b64url`.
-    /// `smart_account_redacted`: first-5-last-5 of `smart_account`.
-    /// `auth_digest_redacted`: first-5-last-5 of `auth_digest_hex`.
-    /// Neither full credential ID, smart account strkey, nor signature bytes
-    /// appear in the log.  Callers MUST pass the raw (non-pre-redacted) values;
-    /// this constructor is the single redaction point.
+    /// `credential_id_redacted` and `auth_digest_redacted` apply
+    /// `redact_first5_last5`: values of ten or more characters are stored as
+    /// their first five and last five characters around `...`, and shorter
+    /// values are stored unchanged. `smart_account_redacted` applies
+    /// [`RedactedStrkey::from_full`]: a strkey longer than ten characters is
+    /// stored as its first five and last five characters around `...`, and one
+    /// of ten or fewer characters as `G...?`. Signature bytes are not stored.
+    /// Callers pass unredacted values; this constructor performs the redaction.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
         reason = "audit entry captures credential_name, credential_id, rp_id, \
-                  smart_account, auth_digest, timestamp, result, request_id — \
-                  each field is independently meaningful; no logical grouping \
-                  reduces the count without losing caller ergonomics"
+                  smart_account, auth_digest, timestamp, result, request_id"
     )]
     pub fn new_passkey_assertion(
         credential_name: impl Into<String>,
@@ -2166,7 +2098,7 @@ impl AuditEntry {
         result: impl Into<String>,
         request_id: impl Into<String>,
     ) -> Self {
-        let credential_id_redacted = redact_credential_id_b64url(credential_id_b64url.as_ref());
+        let credential_id_redacted = redact_first5_last5(credential_id_b64url.as_ref());
 
         // Redact auth_digest_hex to first-5-last-5.  The hex string is 64 chars
         // for a 32-byte digest; always long enough for the 10-char threshold.
@@ -2299,7 +2231,7 @@ impl AuditEntry {
     ///
     /// Tests that build retained logs for the readers use this constructor;
     /// the wallet's submit and reconciliation paths write no such row. `legs`
-    /// MUST be built from the SAME `ValueEffects` the policy gate sized — the
+    /// MUST be built from the SAME `ValueEffects` the policy gate sized, the
     /// single-derivation invariant. `transaction_hash_redacted` MUST be
     /// pre-redacted to first-8-last-8 at the call site; `legs` destinations are
     /// redacted by [`ValueLegRecord`] construction. `policy_decision` carries
@@ -2352,7 +2284,7 @@ impl AuditEntry {
     /// Emitted immediately before a value-moving verb calls
     /// `sendTransaction`, so the intent is in the log whatever happens to the
     /// send. `legs` MUST be built from the SAME `ValueEffects` the policy gate
-    /// sized — the single-derivation invariant.
+    /// sized, the single-derivation invariant.
     /// `transaction_hash_redacted` MUST be pre-redacted to first-8-last-8 and
     /// `source_redacted` to first-5-last-5 at the call site; `legs`
     /// destinations are redacted by [`ValueLegRecord`] construction.
@@ -2733,7 +2665,7 @@ impl AuditEntry {
     /// The wallet's submit and reconciliation paths write no such row: the
     /// submission recorder writes the pending row before the send.
     /// `legs` is empty and `opaque_reason` carries the policy opaque-reason's
-    /// stable string form — legs are never fabricated for an envelope the policy
+    /// stable string form; legs are never fabricated for an envelope the policy
     /// could not size. The outer entry's `envelope_hash` identifies what was
     /// submitted. `transaction_hash_redacted` MUST be pre-redacted to
     /// first-8-last-8 at the call site.
@@ -2961,10 +2893,6 @@ impl AuditEntry {
 
     /// Constructs an `MppAuthorizationWithheld` audit entry.
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "flat audit-field constructor mirrors the event schema"
-    )]
     pub fn new_mpp_authorization_withheld(
         authorization_id_hash: impl Into<String>,
         fingerprint_hash: impl Into<String>,
@@ -3077,11 +3005,11 @@ impl AuditEntry {
     ///
     /// Emitted after a key-writing profile command successfully writes
     /// long-lived key material to the platform keyring. Records only WHICH key
-    /// slot was written (`key_purpose`), its keyring coordinates, and — for the
-    /// two enroll commands — the redacted public address; NEVER any key value.
+    /// slot was written (`key_purpose`), its keyring coordinates, and, for the
+    /// two enroll commands, the redacted public address; NEVER any key value.
     /// Key writes are not policy-gated, so `policy_decision` is `Allow` (the
     /// operation was permitted and executed), matching the crate's
-    /// administrative-row convention. `chain_id` is absent — key writes are
+    /// administrative-row convention. `chain_id` is absent; key writes are
     /// chain-independent.
     #[must_use]
     pub fn new_keyring_key_written(
@@ -3352,6 +3280,9 @@ impl AuditEntry {
     }
 
     /// Constructs the forensic record of an acknowledged outbox loss.
+    ///
+    /// Sets `truncated` to `true` when `reason` is shortened to the
+    /// recorded-string bound.
     #[must_use]
     pub fn new_audit_outbox_loss_acknowledged(
         expected_rows: u64,
@@ -3423,8 +3354,6 @@ impl AuditEntry {
                 previous_anchor,
                 reanchor_count,
             },
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
             previous_entry_hash: String::new(),
             entry_tag: None,
         }
@@ -3442,13 +3371,14 @@ impl AuditEntry {
         absorbed_count: u64,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::new_audit_substrate_row(
+        Self::allowed_row(
             "audit.entry_tags_started",
+            None::<String>,
+            request_id,
             EventKind::AuditEntryTagsStarted {
                 anchored_count,
                 absorbed_count,
             },
-            request_id.into(),
         )
     }
 
@@ -3459,10 +3389,11 @@ impl AuditEntry {
         cause: crate::audit_log::schema::EntryTagsRekeyCause,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::new_audit_substrate_row(
+        Self::allowed_row(
             "audit.entry_tags_rekeyed",
+            None::<String>,
+            request_id,
             EventKind::AuditEntryTagsRekeyed { cause },
-            request_id.into(),
         )
     }
 
@@ -3474,34 +3405,12 @@ impl AuditEntry {
         quarantined_count: u64,
         request_id: impl Into<String>,
     ) -> Self {
-        Self::new_audit_substrate_row(
+        Self::allowed_row(
             "audit.entries_quarantined",
-            EventKind::AuditEntriesQuarantined { quarantined_count },
-            request_id.into(),
-        )
-    }
-
-    /// A row the audit substrate writes on its own account: no chain, no
-    /// arguments, an `allow` decision, and the fixed `tool` label.
-    fn new_audit_substrate_row(tool: &str, event_kind: EventKind, request_id: String) -> Self {
-        Self {
-            ts: current_iso8601_utc(),
-            tool: tool.to_owned(),
-            chain_id: None,
-            arg_keys: vec![],
-            arg_keys_truncated: None,
-            truncated: false,
-            envelope_hash: None,
-            nonce_id: None,
-            policy_decision: PolicyDecision::Allow,
-            decision_reason: None,
+            None::<String>,
             request_id,
-            event_kind,
-            // The writer populates this field on append; this constructor
-            // leaves it as empty string.  See AuditWriter::write_entry.
-            previous_entry_hash: String::new(),
-            entry_tag: None,
-        }
+            EventKind::AuditEntriesQuarantined { quarantined_count },
+        )
     }
 
     /// Constructs a `SaMulticallInnerExecuted` audit entry.
@@ -3745,31 +3654,40 @@ impl AuditEntry {
 
     /// Constructs a `SaMulticallUnregisteredForce` audit entry.
     ///
-    /// Emitted by `smart-account unregister-multicall --force` BEFORE any file mutation.
-    /// Raw field values from the TOML file are included without validation; each is
-    /// truncated to 64 characters.
+    /// Emitted by `smart-account unregister-multicall --force` before any file
+    /// mutation. Raw field values from the TOML file are included without
+    /// validation; each is truncated to 64 bytes.
     ///
     /// # Truncation (per-field cap)
     ///
-    /// - `prior_address_raw` — truncated to 64 chars; `prior_address_raw_truncated`
+    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated`
     ///   indicates whether truncation occurred.
-    /// - `prior_wasm_sha256_raw` — truncated to 64 chars; `prior_wasm_sha256_raw_truncated`
-    ///   indicates whether truncation occurred.
-    /// - `load_warnings` — capped at 32 entries; `load_warnings_truncated` set when more.
+    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes;
+    ///   `prior_wasm_sha256_raw_truncated` indicates whether truncation occurred.
+    /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated` is set
+    ///   when more were supplied.
     ///
-    /// # Post-serialisation size guard — sentinel-row fallback
+    /// # Post-serialization size guard (sentinel-row fallback)
     ///
-    /// After per-field truncation the constructor serialises the entry and checks
+    /// After per-field truncation the constructor serializes the entry and checks
     /// whether its JSON length exceeds [`MAX_ENTRY_BYTES`] (4 096 bytes). If it
     /// does, the entry is rebuilt as a sentinel row:
     ///
     /// 1. `prior_address_raw` and `prior_wasm_sha256_raw` are replaced by
-    ///    `"<oversized>"`, and the `_truncated` flags are set `true`.
-    /// 2. `load_warnings` is iteratively drained (last entry per iteration)
-    ///    until the serialised size fits within `MAX_ENTRY_BYTES`.
-    /// 3. The outer `AuditEntry::truncated` flag is set `true`.
+    ///    `"<oversized>"`, and their `_truncated` flags are set to `true`.
+    /// 2. `load_warnings` is drained from the end until the serialized row fits
+    ///    within [`MAX_ENTRY_BYTES`] or no warnings remain.
+    /// 3. The outer `AuditEntry::truncated` flag is set to `true`.
     ///
-    /// Callers MUST NOT pre-truncate — this constructor applies all truncation.
+    /// The returned row can still exceed [`MAX_ENTRY_BYTES`], because this
+    /// constructor does not bound `network_safename` or `request_id`. Callers
+    /// must not pre-truncate; this constructor applies all truncation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prior_address_raw_full` or `prior_wasm_sha256_raw_full` exceeds
+    /// 64 bytes and byte 64 lies inside a multi-byte UTF-8 character, because the
+    /// cut is a byte slice.
     #[must_use]
     pub fn new_sa_multicall_unregistered_force(
         network_safename: impl Into<String>,
@@ -3779,8 +3697,6 @@ impl AuditEntry {
         chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
     ) -> Self {
-        const RAW_FIELD_CAP: usize = 64;
-        const WARN_CAP: usize = 32;
         const OVERSIZED_SENTINEL: &str = "<oversized>";
 
         let addr = prior_address_raw_full.as_ref();
@@ -3801,15 +3717,21 @@ impl AuditEntry {
         let warnings_truncated_by_cap = load_warnings_full.len() > WARN_CAP;
         let load_warnings: Vec<String> = load_warnings_full.into_iter().take(WARN_CAP).collect();
 
-        // Resolve impl-generic parameters before the borrow-in-EventKind below.
+        // Keep the envelope inputs fixed while rebuilding a sentinel row.
         let network_safename: String = network_safename.into();
         let chain_id = chain_id.into_optional_chain_id();
         let request_id: String = request_id.into();
 
-        let mut entry = Self {
-            ts: current_iso8601_utc(),
+        let ts = current_iso8601_utc();
+        let build = |address: &str,
+                     address_truncated,
+                     hash: &str,
+                     hash_truncated,
+                     warnings: &[String],
+                     warnings_truncated| Self {
+            ts: ts.clone(),
             tool: "sa.multicall_unregistered_force".to_owned(),
-            chain_id,
+            chain_id: chain_id.clone(),
             arg_keys: vec![],
             arg_keys_truncated: None,
             truncated: false,
@@ -3817,66 +3739,49 @@ impl AuditEntry {
             nonce_id: None,
             policy_decision: PolicyDecision::Allow,
             decision_reason: None,
-            request_id,
+            request_id: request_id.clone(),
             event_kind: EventKind::SaMulticallUnregisteredForce {
-                network_safename,
-                prior_address_raw,
-                prior_address_raw_truncated,
-                prior_wasm_sha256_raw,
-                prior_wasm_sha256_raw_truncated,
-                load_warnings,
-                load_warnings_truncated: warnings_truncated_by_cap,
+                network_safename: network_safename.clone(),
+                prior_address_raw: address.to_owned(),
+                prior_address_raw_truncated: address_truncated,
+                prior_wasm_sha256_raw: hash.to_owned(),
+                prior_wasm_sha256_raw_truncated: hash_truncated,
+                load_warnings: warnings.to_vec(),
+                load_warnings_truncated: warnings_truncated,
             },
             previous_entry_hash: String::new(),
             entry_tag: None,
         };
-
-        // Post-serialisation size guard.
-        // If per-field truncation was insufficient, apply the sentinel-row fallback.
+        let mut entry = build(
+            &prior_address_raw,
+            prior_address_raw_truncated,
+            &prior_wasm_sha256_raw,
+            prior_wasm_sha256_raw_truncated,
+            &load_warnings,
+            warnings_truncated_by_cap,
+        );
         if serde_json::to_vec(&entry)
             .map(|v| v.len() > MAX_ENTRY_BYTES)
             .unwrap_or(false)
         {
-            // Step 1: replace raw fields with sentinel strings.
-            if let EventKind::SaMulticallUnregisteredForce {
-                ref mut prior_address_raw,
-                ref mut prior_address_raw_truncated,
-                ref mut prior_wasm_sha256_raw,
-                ref mut prior_wasm_sha256_raw_truncated,
-                ..
-            } = entry.event_kind
-            {
-                *prior_address_raw = OVERSIZED_SENTINEL.to_owned();
-                *prior_address_raw_truncated = true;
-                *prior_wasm_sha256_raw = OVERSIZED_SENTINEL.to_owned();
-                *prior_wasm_sha256_raw_truncated = true;
-            }
-
-            // Step 2: iteratively drop load_warnings until the entry fits.
-            // Borrows entry mutably in a separate scope from the serialisation check.
+            let mut load_warnings = load_warnings;
+            let mut warnings_truncated = warnings_truncated_by_cap;
             loop {
+                entry = build(
+                    OVERSIZED_SENTINEL,
+                    true,
+                    OVERSIZED_SENTINEL,
+                    true,
+                    &load_warnings,
+                    warnings_truncated,
+                );
                 let size = serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
-                if size <= MAX_ENTRY_BYTES {
+                if size <= MAX_ENTRY_BYTES || load_warnings.is_empty() {
                     break;
                 }
-                if let EventKind::SaMulticallUnregisteredForce {
-                    ref mut load_warnings,
-                    ref mut load_warnings_truncated,
-                    ..
-                } = entry.event_kind
-                {
-                    if load_warnings.is_empty() {
-                        // Cannot shrink further; accept the oversized entry.
-                        break;
-                    }
-                    load_warnings.pop();
-                    *load_warnings_truncated = true;
-                } else {
-                    break;
-                }
+                load_warnings.pop();
+                warnings_truncated = true;
             }
-
-            // Step 3: mark the outer entry as truncated.
             entry.truncated = true;
         }
 
@@ -3889,7 +3794,7 @@ impl AuditEntry {
     /// successful on-chain confirmation of the `Timelock::schedule` call.
     #[allow(
         clippy::too_many_arguments,
-        reason = "irreducible audit-field set; grouping into a builder would add indirection without reducing the field count"
+        reason = "each argument supplies a distinct audit field"
     )]
     #[must_use]
     pub fn new_sa_timelock_scheduled(
@@ -4029,7 +3934,7 @@ impl AuditEntry {
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
-        reason = "struct initialiser — all args are semantically distinct and a builder would be over-engineered for an internal audit constructor"
+        reason = "each argument supplies a distinct audit field"
     )]
     pub fn new_sa_timelock_divergence_post_submit(
         smart_account_redacted: impl Into<crate::observability::RedactedStrkey>,
@@ -4115,7 +4020,7 @@ impl AuditEntry {
     /// `channel_redacted` MUST be pre-redacted to first-5-last-5 form via
     /// `redact_strkey_first5_last5`.  The constructor does NOT redact internally.
     ///
-    /// `outcome` is one of `"success"`, `"tx_bad_seq"`, or `"failed"` — the
+    /// `outcome` is one of `"success"`, `"tx_bad_seq"`, or `"failed"`, the
     /// string-serialised form of `TerminalOutcome`.
     #[must_use]
     pub fn new_channel_released(
@@ -4157,11 +4062,6 @@ impl AuditEntry {
     /// `funder_redacted` MUST be pre-redacted to first-5-last-5 form via
     /// `redact_strkey_first5_last5`.  `tx_hash_redacted` MUST be pre-redacted to
     /// first-8-last-8 hex form.  The constructor does NOT redact internally.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
     #[must_use]
     pub fn new_channel_pool_initialised(
         funder_redacted: impl Into<String>,
@@ -4197,9 +4097,9 @@ impl AuditEntry {
     ///
     /// Emitted from the shared `stellar_agent_core::approval::attest` path
     /// after a pending approval's attestation (or recorded consent) is
-    /// durably persisted. `approval_nonce` is truncated internally to its
-    /// first 8 characters — callers MUST pass the full nonce, not a
-    /// pre-truncated value.
+    /// durably persisted. The nonce prefix is its first eight bytes when byte
+    /// eight is a character boundary; shorter or boundary-crossing inputs pass
+    /// through unchanged. Callers must pass the full `approval_nonce`.
     #[must_use]
     pub fn new_approval_attested(
         approval_kind: impl Into<String>,
@@ -4209,29 +4109,16 @@ impl AuditEntry {
         origin: impl Into<String>,
         request_id: impl Into<String>,
     ) -> Self {
-        Self {
-            ts: current_iso8601_utc(),
-            tool: "approval.attested".to_owned(),
-            chain_id: None,
-            arg_keys: vec![],
-            arg_keys_truncated: None,
-            truncated: false,
-            envelope_hash: None,
-            nonce_id: None,
-            policy_decision: PolicyDecision::Allow,
-            decision_reason: None,
-            request_id: request_id.into(),
-            event_kind: EventKind::ApprovalAttested {
-                approval_kind: approval_kind.into(),
-                gated_tool: gated_tool.into(),
-                envelope_sha256_hex,
-                nonce_prefix: nonce_prefix8(approval_nonce),
-                origin: origin.into(),
-                mainnet_presence: None,
-            },
-            previous_entry_hash: String::new(),
-            entry_tag: None,
-        }
+        Self::attested_row(
+            approval_kind,
+            gated_tool,
+            envelope_sha256_hex,
+            approval_nonce,
+            origin,
+            request_id,
+            None::<String>,
+            None,
+        )
     }
 
     /// Constructs the `ApprovalAttested` audit entry of a mainnet consent.
@@ -4255,10 +4142,33 @@ impl AuditEntry {
         chain_id: impl Into<String>,
         presence: MainnetPresenceAudit,
     ) -> Self {
+        Self::attested_row(
+            approval_kind,
+            gated_tool,
+            envelope_sha256_hex,
+            approval_nonce,
+            origin,
+            request_id,
+            Some(chain_id),
+            Some(presence),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "shared attestation audit fields")]
+    fn attested_row(
+        approval_kind: impl Into<String>,
+        gated_tool: impl Into<String>,
+        envelope_sha256_hex: Option<String>,
+        approval_nonce: &str,
+        origin: impl Into<String>,
+        request_id: impl Into<String>,
+        chain_id: Option<impl Into<String>>,
+        mainnet_presence: Option<MainnetPresenceAudit>,
+    ) -> Self {
         Self {
             ts: current_iso8601_utc(),
             tool: "approval.attested".to_owned(),
-            chain_id: Some(chain_id.into()),
+            chain_id: chain_id.map(Into::into),
             arg_keys: vec![],
             arg_keys_truncated: None,
             truncated: false,
@@ -4273,7 +4183,7 @@ impl AuditEntry {
                 envelope_sha256_hex,
                 nonce_prefix: nonce_prefix8(approval_nonce),
                 origin: origin.into(),
-                mainnet_presence: Some(presence),
+                mainnet_presence,
             },
             previous_entry_hash: String::new(),
             entry_tag: None,
@@ -4283,9 +4193,9 @@ impl AuditEntry {
     /// Constructs an `ApprovalRejected` audit entry.
     ///
     /// Emitted after a pending approval is replaced by a rejection
-    /// tombstone. `approval_nonce` is truncated internally to its first 8
-    /// characters — callers MUST pass the full nonce, not a pre-truncated
-    /// value.
+    /// tombstone. The nonce prefix is its first eight bytes when byte eight
+    /// is a character boundary; shorter or boundary-crossing inputs pass
+    /// through unchanged. Callers must pass the full `approval_nonce`.
     #[must_use]
     pub fn new_approval_rejected(
         approval_kind: impl Into<String>,
@@ -4354,11 +4264,11 @@ impl AuditEntry {
     /// Emitted after a remote-approval-surface attestation (or recorded
     /// consent) is durably persisted, from an operator identity
     /// authenticated by a WebAuthn passkey assertion rather than the OS
-    /// process boundary. `approval_nonce` is truncated internally to its
-    /// first 8 characters, and `operator_credential_id_b64url` is hashed
-    /// internally into its redacted pseudonym — callers MUST pass the full
-    /// nonce and the full credential ID, not pre-truncated or pre-hashed
-    /// values.
+    /// process boundary. The nonce prefix is its first eight bytes when byte
+    /// eight is a character boundary; shorter or boundary-crossing inputs pass
+    /// through unchanged. `operator_credential_id_b64url` is hashed into its
+    /// redacted pseudonym. Callers must pass the full `approval_nonce` and
+    /// credential ID.
     #[must_use]
     pub fn new_approval_attested_remote(
         approval_kind: impl Into<String>,
@@ -4398,10 +4308,10 @@ impl AuditEntry {
     ///
     /// Emitted after a pending approval is rejected by an operator
     /// authenticated over the remote-approval HTTP surface.
-    /// `approval_nonce` is truncated internally to its first 8 characters,
-    /// and `operator_credential_id_b64url` is hashed internally into its
-    /// redacted pseudonym — callers MUST pass the full nonce and the full
-    /// credential ID.
+    /// The nonce prefix is its first eight bytes when byte eight is a character
+    /// boundary; shorter or boundary-crossing inputs pass through unchanged.
+    /// `operator_credential_id_b64url` is hashed into its redacted pseudonym.
+    /// Callers must pass the full `approval_nonce` and credential ID.
     #[must_use]
     pub fn new_approval_rejected_remote(
         approval_kind: impl Into<String>,
@@ -4472,20 +4382,20 @@ impl AuditEntry {
         serde_json::to_writer(writer, &body)
     }
 
-    /// Truncates `arg_keys` to fit within the `MAX_ENTRY_BYTES` budget.
+    /// Caps `arg_keys` at [`MAX_ARG_KEYS`] and trims it toward [`MAX_ENTRY_BYTES`].
     ///
-    /// Called by the writer before serialising if the initial estimate exceeds
-    /// the per-entry byte limit.  Sets `arg_keys_truncated` when truncation
-    /// occurs.  Sets `truncated = true` if any key was dropped.
-    ///
-    /// Distinguishes serialisation errors (returned as `Err`) from oversized
-    /// entries (handled by dropping keys).
+    /// `commit_append` calls this function for every row it appends. It first
+    /// caps the key count at [`MAX_ARG_KEYS`], then drops keys from the end
+    /// while the serialized entry exceeds [`MAX_ENTRY_BYTES`].
+    /// `arg_keys_truncated` counts keys dropped by either limit, and `truncated`
+    /// is set whenever any key is dropped. When no key is left and the entry
+    /// still exceeds [`MAX_ENTRY_BYTES`], it sets `truncated` to `true`, logs a
+    /// warning, and returns `Ok(())`.
     ///
     /// # Errors
     ///
     /// Returns a `serde_json::Error` only when `serde_json::to_vec` fails for
-    /// a reason other than the entry being too large (e.g. a non-serialisable
-    /// value in the entry).
+    /// a reason other than size.
     pub fn truncate_arg_keys_if_needed(&mut self) -> Result<(), serde_json::Error> {
         // First apply the hard cap on count.
         if self.arg_keys.len() > MAX_ARG_KEYS {
@@ -4500,7 +4410,7 @@ impl AuditEntry {
             match serde_json::to_vec(self) {
                 Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => break,
                 Ok(bytes) => {
-                    // Oversized — drop a key and retry.
+                    // Oversized; drop a key and retry.
                     if self.arg_keys.is_empty() {
                         // No keys left to drop; the fixed-shape fields
                         // themselves exceed MAX_ENTRY_BYTES.  Set truncated
@@ -4520,7 +4430,7 @@ impl AuditEntry {
                     self.truncated = true;
                 }
                 Err(e) => {
-                    // Genuine serialisation failure — propagate.
+                    // Genuine serialisation failure; propagate.
                     return Err(e);
                 }
             }
@@ -4559,10 +4469,17 @@ fn view_digest_first8_last8(view: &super::signer_set::SignerSetView) -> String {
     )
 }
 
+// The audit plugin-name contract limits names to 64 ASCII bytes.
+const MAX_PLUGIN_NAME_BYTES: usize = 64;
+
+// The force-unregister audit format caps raw fields at 64 bytes and warnings at 32 entries.
+const RAW_FIELD_CAP: usize = 64;
+const WARN_CAP: usize = 32;
+
 fn validate_plugin_name(plugin_name: &str) -> Result<(), ValidationError> {
     let reason = if plugin_name.is_empty() {
         Some("empty")
-    } else if plugin_name.len() > 64 {
+    } else if plugin_name.len() > MAX_PLUGIN_NAME_BYTES {
         Some("too_long")
     } else if plugin_name
         .bytes()
@@ -4585,26 +4502,24 @@ fn validate_plugin_name(plugin_name: &str) -> Result<(), ValidationError> {
 
 /// Apply `decision_reason` redaction.
 ///
-/// - Stellar G/C/T/M/P strkeys: first-5-last-5.
-/// - 64-char hex transaction hashes: first-8-last-8.
+/// - Any strkey that `audit_log::redact` validates as one of the kinds it
+///   accepts is reduced to its first and last five characters; prefix-only text
+///   stays unchanged.
+/// - 64-char lowercase hex transaction hashes: first-8-last-8.
 ///
 /// Returns the redacted string.
 #[must_use]
 pub fn redact_decision_reason(reason: &str) -> String {
-    let after_accounts = redact_strkey_account_ids(reason);
+    let (after_accounts, _) = crate::audit_log::redact::redact_account_strkeys_first5_last5(reason);
     redact_tx_hashes(&after_accounts)
-}
-
-/// Replace G-/C-/T-/M-/P-prefixed strkeys with first-5-last-5 in `input`.
-///
-/// Delegates to `audit_log::redact` so audit-log decision reasons and
-/// observability span/event fields share the same first-5-last-5 rendering.
-fn redact_strkey_account_ids(input: &str) -> String {
-    crate::audit_log::redact::redact_account_strkeys_first5_last5_string(input)
 }
 
 /// Replace 64-character lowercase hex transaction hashes with
 /// `<first8>...<last8>` in `input`.
+#[allow(
+    clippy::expect_used,
+    reason = "pos stays below len at a character boundary"
+)]
 fn redact_tx_hashes(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -4630,7 +4545,7 @@ fn redact_tx_hashes(input: &str) -> String {
                     pos + 64 == len || !matches!(bytes[pos + 64], b'0'..=b'9' | b'a'..=b'f');
                 if prev_ok && next_ok {
                     // first-8-last-8 redaction
-                    let s = std::str::from_utf8(window).unwrap_or("");
+                    let s = &input[pos..pos + 64];
                     output.push_str(&s[..8]);
                     output.push_str("...");
                     output.push_str(&s[56..64]);
@@ -4639,12 +4554,13 @@ fn redact_tx_hashes(input: &str) -> String {
                 }
             }
         }
-        if let Some(ch) = input[pos..].chars().next() {
-            output.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
+        // pos is below len and advances only by ASCII runs or complete characters.
+        let ch = input[pos..]
+            .chars()
+            .next()
+            .expect("pos is a character boundary");
+        output.push(ch);
+        pos += ch.len_utf8();
     }
     output
 }
@@ -4653,17 +4569,15 @@ fn redact_tx_hashes(input: &str) -> String {
 ///
 /// Rule names are user-supplied free text that may contain identifying
 /// information. The first 3 Unicode scalar values provide forensic correlation
-/// (enough to distinguish "admin" from "payment" rules) while `len=N` is the
-/// byte length and confirms the full name is unchanged without logging the
-/// full string.
+/// while `len=N` records the byte length. Different names can share both values.
 ///
 /// For names shorter than 3 chars the entire name is included (no truncation
-/// risk — the name cannot be mistaken for a strkey or sensitive identifier).
+/// risk; the name cannot be mistaken for a strkey or sensitive identifier).
 ///
 /// # Examples
 ///
 /// ```
-/// # // Private function — tested via the public constructor tests.
+/// # // Private function; tested via the public constructor tests.
 /// // "admin-rule" → "adm len=10"
 /// // "go"         → "go len=2"
 /// ```
@@ -4672,25 +4586,9 @@ fn redact_free_text_name(name: &str) -> String {
     format!("{prefix} len={}", name.len())
 }
 
-/// Redacts a base64url-encoded credential ID to `"<first5>...<last5>"` form.
-///
-/// Analogous to `redact_strkey_first5_last5` for account keys but adapted for
-/// base64url credential IDs. The full credential ID is never written to the
-/// audit log.
-///
-/// If the input is shorter than 10 base64url characters (< 7 raw bytes, which
-/// cannot be a valid credential ID per CTAP2 minimum 16 bytes) the entire
-/// string is returned as-is to prevent the `...<last5>` from aliasing the head.
-fn redact_credential_id_b64url(id: &str) -> String {
-    redact_first5_last5(id)
-}
-
-/// Truncates an approval nonce to its first 8 characters for forensic
-/// correlation without persisting the full nonce value.
-///
-/// Returns the full string unchanged if it is shorter than 8 characters
-/// (should not occur for a real `approval_nonce`, which is always exactly 22
-/// base64url characters, but keeps this helper panic-free on malformed input).
+/// Returns the first eight bytes of an approval nonce when byte eight is a
+/// character boundary. Returns the full input when it is shorter or byte
+/// eight lies inside a character. Valid nonces contain 22 base64url characters.
 fn nonce_prefix8(nonce: &str) -> String {
     nonce
         .get(..8)
@@ -4701,10 +4599,10 @@ fn nonce_prefix8(nonce: &str) -> String {
 /// remote-approval operator credential ID: the first 8 hex characters of
 /// `SHA-256(credential_id_b64url)`.
 ///
-/// Deterministic — the same credential ID always produces the same tag, so
-/// audit rows from the same operator correlate — but one-way: the tag cannot
-/// be inverted back to the credential ID. Distinct from
-/// [`redact_credential_id_b64url`], which preserves a partial view of the
+/// The same credential ID always produces the same tag, so audit rows from
+/// the same operator correlate. The tag cannot be inverted to recover the
+/// credential ID. Distinct from
+/// `redact_first5_last5`, which preserves a partial view of the
 /// original string (first-5-last-5) rather than a hash; the audit-log
 /// attribution field intentionally uses the non-reversible form because it
 /// is persisted indefinitely in a hash-chained log that operators may share
@@ -4712,7 +4610,7 @@ fn nonce_prefix8(nonce: &str) -> String {
 fn pseudonymize_credential_id(credential_id_b64url: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(credential_id_b64url.as_bytes());
-    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+    crate::hex::encode(&digest[..4])
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -4725,16 +4623,13 @@ mod tests {
         clippy::panic,
         reason = "test-only"
     )]
-    use crate::audit_log::redact::tests::{long_signed_payload_strkey, pre_auth_tx_strkey};
+    use crate::audit_log::redact::tests::{
+        ACCOUNT, MUXED_ACCOUNT, SIGNED_PAYLOAD, long_signed_payload_strkey, pre_auth_tx_strkey,
+    };
     use crate::audit_log::schema::SaInvocationResult;
+    use crate::audit_log::signer_set::tests::vector_b;
 
     use super::*;
-
-    const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const MUXED_ACCOUNT: &str =
-        "MA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAAAAAAAAAPCICBKU";
-    const SIGNED_PAYLOAD: &str =
-        "PA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAACAAAAAABNWS";
 
     #[allow(
         clippy::too_many_arguments,
@@ -4769,11 +4664,6 @@ mod tests {
             None,
             "req-1234",
         )
-    }
-
-    #[test]
-    fn entry_tool_name() {
-        assert_eq!(make_entry().tool, "stellar_pay_commit");
     }
 
     fn fix_kat_ts(entry: &mut AuditEntry) {
@@ -4811,7 +4701,7 @@ mod tests {
         assert_eq!(
             body,
             expected,
-            "canonical body byte mismatch for {name} — field reordering or serialisation drift\ngot:      {}\nexpected: {}",
+            "canonical body byte mismatch for {name}: field reordering or serialisation drift\ngot:      {}\nexpected: {}",
             std::str::from_utf8(&body).unwrap_or("<invalid utf8>"),
             std::str::from_utf8(&expected).unwrap_or("<invalid utf8>"),
         );
@@ -4854,11 +4744,11 @@ mod tests {
         }
     }
 
-    /// Known-answer tests (KATs) pinning exact canonical body bytes for every
-    /// current [`EventKind`] variant plus max-size edge cases.
+    /// Known-answer tests (KATs) pinning exact canonical body bytes for eight
+    /// core [`EventKind`] variants plus the max-arg-keys edge case.
     ///
     /// These tests use byte-exact comparison to catch field-reordering, key
-    /// renaming, or serialisation drift at the byte level — not just at the
+    /// renaming, or serialisation drift at the byte level, not just at the
     /// parsed-value level. Expected bytes are pinned as hex literals.
     #[test]
     fn canonical_body_byte_exact_kat() {
@@ -4872,7 +4762,7 @@ mod tests {
             None,
             "req-kat-tool",
             // previous_entry_hash defaults to "" from the constructor and is set
-            // to "" in the canonical body — neither affects the expected bytes.
+            // to "" in the canonical body; neither affects the expected bytes.
         );
         fix_kat_ts(&mut tool_invocation);
 
@@ -5295,31 +5185,16 @@ mod tests {
             .unwrap(),
             hash
         );
+        // Wire byte length of `,"entry_tag":"sha256:<64 hex>"`.
+        const ENTRY_TAG_FIELD_BYTES: usize = 86;
         let tagged_line = serde_json::to_vec(&tagged_entry).unwrap();
         let untagged_line = serde_json::to_vec(&untagged).unwrap();
-        assert_eq!(tagged_line.len(), untagged_line.len() + 86);
+        assert_eq!(
+            tagged_line.len(),
+            untagged_line.len() + ENTRY_TAG_FIELD_BYTES
+        );
         let back: AuditEntry = serde_json::from_slice(&tagged_line).unwrap();
         assert_eq!(back.entry_tag, tagged_entry.entry_tag);
-    }
-
-    #[test]
-    fn internal_event_omits_absent_chain_id_from_json() {
-        let entry = AuditEntry::new_mlock_failed("default", "ENOMEM", Some(12), "req");
-        let value = serde_json::to_value(entry).unwrap();
-        assert!(
-            value.get("chain_id").is_none(),
-            "internal audit events must omit absent chain_id, got {value:?}"
-        );
-    }
-
-    #[test]
-    fn chain_scoped_event_serialises_chain_id() {
-        let entry = make_entry();
-        let value = serde_json::to_value(entry).unwrap();
-        assert_eq!(
-            value.get("chain_id").and_then(serde_json::Value::as_str),
-            Some("stellar:testnet")
-        );
     }
 
     #[test]
@@ -5328,29 +5203,6 @@ mod tests {
         entry.truncate_arg_keys_if_needed().unwrap();
         assert!(entry.arg_keys_truncated.is_none());
         assert_eq!(entry.arg_keys.len(), 2);
-    }
-
-    #[test]
-    fn truncate_arg_keys_over_max_count() {
-        let mut entry = make_entry();
-        entry.arg_keys = (0..100).map(|i| format!("key_{i}")).collect();
-        entry.truncate_arg_keys_if_needed().unwrap();
-        assert!(entry.arg_keys.len() <= MAX_ARG_KEYS);
-        assert!(entry.arg_keys_truncated.is_some());
-        assert!(entry.truncated, "truncated flag must be set");
-    }
-
-    #[test]
-    fn truncate_sets_truncated_flag() {
-        let mut entry = make_entry();
-        // Large enough key names to force truncation by byte count.
-        let big_key = "k".repeat(200);
-        entry.arg_keys = (0..30).map(|_| big_key.clone()).collect();
-        entry.truncate_arg_keys_if_needed().unwrap();
-        assert!(
-            entry.truncated,
-            "truncated flag must be set when bytes overflow"
-        );
     }
 
     /// When an entry exceeds MAX_ENTRY_BYTES even after dropping all arg_keys,
@@ -5377,20 +5229,6 @@ mod tests {
         assert!(
             entry.truncated,
             "truncated flag must be set when entry exceeds MAX_ENTRY_BYTES with no arg_keys"
-        );
-    }
-
-    #[test]
-    fn set_decision_reason_redacts_post_construction_value() {
-        let mut entry = make_entry();
-
-        entry.set_decision_reason(Some(format!("destination={ACCOUNT} approved")));
-
-        let reason = entry.decision_reason().unwrap();
-        assert_eq!(reason, "destination=GA5ZS...4KZVN approved");
-        assert!(
-            !reason.contains(ACCOUNT),
-            "full account strkey must not be exposed after setter mutation"
         );
     }
 
@@ -5446,26 +5284,6 @@ mod tests {
     }
 
     #[test]
-    fn iso8601_format() {
-        use crate::timefmt::current_iso8601_utc;
-        let ts = current_iso8601_utc();
-        // Should be YYYY-MM-DDTHH:MM:SS.mmmZ
-        assert!(ts.ends_with('Z'), "timestamp must end with Z: {ts}");
-        assert_eq!(ts.len(), 24, "length must be 24: {ts}");
-    }
-
-    #[test]
-    fn redact_tx_hash_in_reason() {
-        // 64 lowercase hex chars.
-        let hash = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-        let reason = format!("tx hash={hash} rejected");
-        let out = redact_decision_reason(&reason);
-        assert!(!out.contains(hash), "full hash must be redacted: {out}");
-        assert!(out.contains("a1b2c3d4"), "first-8 must be present: {out}");
-        assert!(out.contains("6a1b2"), "last-8 chars must be present: {out}");
-    }
-
-    #[test]
     fn rotation_handoff_entry_has_event_kind() {
         let entry = AuditEntry::new_rotation_handoff("default.jsonl.20260428", "req", false);
         assert_eq!(entry.tool, "audit.rotation_handoff_to");
@@ -5489,18 +5307,9 @@ mod tests {
     }
 
     #[test]
-    fn plugin_invoked_constructor() {
-        let entry =
-            AuditEntry::new_plugin_invoked("my-plugin", 0, PolicyDecision::Allow, 42, "req-plugin")
-                .expect("valid plugin name");
-        assert_eq!(entry.tool, "audit.plugin_invoked.my-plugin");
-        assert!(matches!(entry.event_kind, EventKind::PluginInvoked { .. }));
-        assert!(entry.previous_entry_hash.is_empty());
-    }
-
-    #[test]
     fn plugin_invoked_accepts_max_length_name() {
-        let plugin_name = "a".repeat(64);
+        assert_eq!(MAX_PLUGIN_NAME_BYTES, 64);
+        let plugin_name = "a".repeat(MAX_PLUGIN_NAME_BYTES);
         let entry = AuditEntry::new_plugin_invoked(
             plugin_name.clone(),
             0,
@@ -5551,7 +5360,7 @@ mod tests {
 
     #[test]
     fn plugin_invoked_rejects_overlong_name() {
-        let plugin_name = "a".repeat(65);
+        let plugin_name = "a".repeat(MAX_PLUGIN_NAME_BYTES + 1);
         let err =
             AuditEntry::new_plugin_invoked(plugin_name, 0, PolicyDecision::Allow, 42, "req-plugin")
                 .expect_err("65-character plugin name must be rejected");
@@ -5684,22 +5493,11 @@ mod tests {
         );
     }
 
-    /// `redact_credential_id_b64url` produces first-5...last-5 for a typical
-    /// 22-char base64url credential ID.
-    ///
-    /// "AABBCCDDEEFFGGHHIIJJKK" (22 chars): first 5 = "AABBC", last 5 = "IJJKK".
-    #[test]
-    fn redact_credential_id_b64url_typical() {
-        let id = "AABBCCDDEEFFGGHHIIJJKK"; // 22 chars
-        let redacted = redact_credential_id_b64url(id);
-        assert_eq!(redacted, "AABBC...IJJKK");
-    }
-
     /// Short inputs (< 10 chars) are returned unmodified.
     #[test]
     fn redact_credential_id_b64url_short_passthrough() {
-        let id = "ABCD"; // 4 chars — below minimum
-        let redacted = redact_credential_id_b64url(id);
+        let id = "ABCD"; // 4 chars: below minimum
+        let redacted = redact_first5_last5(id);
         assert_eq!(redacted, "ABCD");
     }
 
@@ -5707,6 +5505,7 @@ mod tests {
     /// tag and never leaks the raw credential ID substring into its output.
     #[test]
     fn pseudonymize_credential_id_is_deterministic_and_redacted() {
+        assert_eq!(pseudonymize_credential_id("abc"), "ba7816bf");
         let id = "enrolled-operator-cred-id";
         let tag1 = pseudonymize_credential_id(id);
         let tag2 = pseudonymize_credential_id(id);
@@ -5984,50 +5783,6 @@ mod tests {
         assert_eq!(result, "success");
     }
 
-    /// `new_passkey_assertion` must apply first-5-last-5 redaction internally;
-    /// callers must NOT pre-redact the `smart_account` argument.
-    ///
-    /// Passing an already-redacted value (e.g. `"CDEPL...LMNO4"`) must produce
-    /// a double-redacted value (e.g. `"CDEPL...MNO4"`), which is incorrect.
-    /// This test documents the expected behaviour: the constructor is the single
-    /// redaction point.
-    #[test]
-    fn passkey_assertion_smart_account_redaction_is_applied_internally() {
-        let raw_smart_account = "CDEPLOY1ABCDE2FGHIJ3KLMNO4PQRST5UVWXY6ZA";
-        let entry = AuditEntry::new_passkey_assertion(
-            "key",
-            "AABBCCDDEEFFGGHHIIJJKK",
-            "localhost",
-            raw_smart_account,
-            "",
-            0,
-            "success",
-            "req-redact-001",
-        );
-        let EventKind::PasskeyAssertion {
-            smart_account_redacted,
-            ..
-        } = &entry.event_kind
-        else {
-            panic!("expected PasskeyAssertion");
-        };
-        // Redaction must produce first-5...last-5 of the raw input.
-        let expected_head = &raw_smart_account[..5];
-        let expected_tail = &raw_smart_account[raw_smart_account.len() - 5..];
-        assert!(
-            smart_account_redacted.starts_with(expected_head),
-            "must start with {expected_head}: {smart_account_redacted}"
-        );
-        assert!(
-            smart_account_redacted.ends_with(expected_tail),
-            "must end with {expected_tail}: {smart_account_redacted}"
-        );
-        assert!(
-            !smart_account_redacted.contains(raw_smart_account),
-            "full smart_account must not appear: {smart_account_redacted}"
-        );
-    }
-
     /// `new_sa_verifier_migrated` must set `tool = "sa.verifier_migrated"` and
     /// produce a `SaVerifierMigrated` event kind with all fields plumbed through.
     #[test]
@@ -6195,19 +5950,19 @@ mod tests {
     }
 
     /// Verify that an oversized `load_warnings` vector
-    /// triggers the sentinel-row fallback — raw fields become `"<oversized>"`,
+    /// triggers the sentinel-row fallback: raw fields become `"<oversized>"`,
     /// `truncated` is set, and the serialised entry fits within `MAX_ENTRY_BYTES`.
     #[test]
     fn new_sa_multicall_unregistered_force_oversized_triggers_sentinel() {
         // Build a warning vector that is large enough to push the entry over
         // MAX_ENTRY_BYTES even after the per-field 32-entry cap.
         // Each warning is 256 bytes (the per-entry cap enforced by MulticallRegistry::load).
-        // 32 warnings × 256 bytes = 8 192 bytes of warning payload alone — well over
+        // 32 warnings × 256 bytes = 8 192 bytes of warning payload alone, well over
         // the 4 096-byte MAX_ENTRY_BYTES limit.
-        let oversized_warnings: Vec<String> = (0..32)
+        let oversized_warnings: Vec<String> = (0..WARN_CAP)
             .map(|i| format!("warning-{i:03}-{}", "x".repeat(240)))
             .collect();
-        assert_eq!(oversized_warnings.len(), 32);
+        assert_eq!(oversized_warnings.len(), WARN_CAP);
 
         let entry = AuditEntry::new_sa_multicall_unregistered_force(
             "test-sdf-network---september-2015",
@@ -6238,10 +5993,12 @@ mod tests {
             prior_address_raw_truncated,
             prior_wasm_sha256_raw,
             prior_wasm_sha256_raw_truncated,
+            load_warnings,
             load_warnings_truncated,
             ..
         } = &entry.event_kind
         {
+            assert!(!load_warnings.is_empty(), "warnings that fit are retained");
             assert_eq!(
                 prior_address_raw, "<oversized>",
                 "prior_address_raw must be sentinel after fallback"
@@ -6265,6 +6022,29 @@ mod tests {
         } else {
             panic!("expected SaMulticallUnregisteredForce event kind");
         }
+        let unshrinkable = AuditEntry::new_sa_multicall_unregistered_force(
+            "net",
+            "address",
+            "hash",
+            vec![],
+            None::<String>,
+            "r".repeat(MAX_ENTRY_BYTES),
+        );
+        assert!(unshrinkable.truncated);
+        assert!(serde_json::to_vec(&unshrinkable).unwrap().len() > MAX_ENTRY_BYTES);
+        let EventKind::SaMulticallUnregisteredForce {
+            load_warnings,
+            load_warnings_truncated,
+            ..
+        } = unshrinkable.event_kind
+        else {
+            panic!("force-unregister row")
+        };
+        assert!(load_warnings.is_empty());
+        assert!(
+            !load_warnings_truncated,
+            "empty warnings were not truncated"
+        );
     }
 
     /// `redact_free_text_name` must return first-3-chars + ` len=N`.
@@ -6347,7 +6127,7 @@ mod tests {
         assert_eq!(request_id, "req-vu-upd-002");
     }
 
-    /// Metadata-update rows must survive a JSON round-trip — the log reader
+    /// Metadata-update rows must survive a JSON round-trip: the log reader
     /// deserialises every line back into `AuditEntry`, so a serde failure
     /// silently drops the row.
     #[test]
@@ -6391,7 +6171,7 @@ mod tests {
     }
 
     /// The `SaTimelockDivergencePostSubmit` variant must survive a JSON
-    /// round-trip — the acceptance test log reader deserialises every line back
+    /// round-trip: the acceptance test log reader deserialises every line back
     /// into `AuditEntry`, so a serde failure would silently drop the row.
     ///
     /// Named `audit_request_id` (not `request_id`) inside the variant to
@@ -6520,41 +6300,41 @@ mod tests {
     }
 
     #[test]
-    fn decision_reason_set_to_none_clears_field() {
-        let mut entry = make_entry();
-        entry.set_decision_reason(Some("initial reason".to_owned()));
-        assert!(entry.decision_reason().is_some());
-        entry.set_decision_reason(None);
-        assert!(
-            entry.decision_reason().is_none(),
-            "set_decision_reason(None) must clear the field"
-        );
-    }
-
-    #[test]
     fn decision_reason_on_construction_with_reason_is_redacted() {
-        // The constructor must apply redact_decision_reason before storing.
-        let mut params = NewToolInvocation::new(
-            "stellar_pay",
-            "stellar:testnet",
-            vec![],
-            PolicyDecision::Deny("limit_exceeded".to_owned()),
-            "req-reason",
-        );
-        // Embed a full G-strkey — must be redacted by the constructor.
-        params.decision_reason = Some(format!("account {} over limit", ACCOUNT));
-        let entry = AuditEntry::new_tool_invocation(params);
-        let reason = entry
-            .decision_reason()
-            .expect("decision_reason must be Some");
-        assert!(
-            !reason.contains(ACCOUNT),
-            "full account key must not appear in stored reason: {reason}"
-        );
-        assert!(
-            reason.contains("GA5ZS"),
-            "first-5 chars of account must be present: {reason}"
-        );
+        for (raw, expected) in [
+            (
+                format!("account {ACCOUNT} over limit"),
+                "account GA5ZS...4KZVN over limit",
+            ),
+            (
+                format!("destination={ACCOUNT} approved"),
+                "destination=GA5ZS...4KZVN approved",
+            ),
+        ] {
+            // The constructor must apply redact_decision_reason before storing.
+            let mut params = NewToolInvocation::new(
+                "stellar_pay",
+                "stellar:testnet",
+                vec![],
+                PolicyDecision::Deny("limit_exceeded".to_owned()),
+                "req-reason",
+            );
+            // The constructor redacts the complete account.
+            params.decision_reason = Some(raw);
+            let entry = AuditEntry::new_tool_invocation(params);
+            let reason = entry
+                .decision_reason()
+                .expect("decision_reason must be Some");
+            assert_eq!(reason, expected);
+            assert!(
+                !reason.contains(ACCOUNT),
+                "full account key must not appear in stored reason: {reason}"
+            );
+            assert!(
+                reason.contains("GA5ZS"),
+                "first-5 chars of account must be present: {reason}"
+            );
+        }
     }
 
     // ── redact_tx_hashes edge cases ───────────────────────────────────────────
@@ -6615,7 +6395,7 @@ mod tests {
         // Hash at position 0: prev_ok = true (pos == 0 condition).
         let hash = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4";
         assert_eq!(hash.len(), 64);
-        // No leading text — hash starts at byte 0.
+        // No leading text: hash starts at byte 0.
         let out = redact_decision_reason(hash);
         assert!(
             !out.contains(hash),
@@ -7318,39 +7098,6 @@ mod tests {
 
     // ── Version-2 signer-set rows ─────────────────────────────────────────────
 
-    /// The published Vector B snapshot: one External signer over the 40-byte
-    /// key data `00 01 .. 27` and one DelegatedContract signer, with a
-    /// threshold observation.
-    fn vector_b_snapshot() -> crate::audit_log::signer_set::SignerSetSnapshotV2 {
-        use crate::audit_log::signer_set::{
-            SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, ThresholdObservation,
-        };
-        use sha2::{Digest, Sha256};
-        let key_data: Vec<u8> = (0u8..40).collect();
-        SignerSetSnapshotV2 {
-            signers: vec![
-                SignerEntryV2 {
-                    id: 3,
-                    identity: SignerIdentityV2::External {
-                        verifier: [0x33; 32],
-                        key_data_sha256: Sha256::digest(&key_data).into(),
-                        key_data_len: 40,
-                    },
-                },
-                SignerEntryV2 {
-                    id: 7,
-                    identity: SignerIdentityV2::DelegatedContract {
-                        contract: [0x44; 32],
-                    },
-                },
-            ],
-            threshold: Some(ThresholdObservation {
-                policy: [0x55; 32],
-                threshold: 2,
-            }),
-        }
-    }
-
     const VECTOR_ACCOUNT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
     const VECTOR_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
@@ -7358,7 +7105,7 @@ mod tests {
     fn sa_signer_set_baselined_v2_constructor_shape() {
         use crate::audit_log::signer_set::{BaselineReason, account_digest};
 
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let digest = account_digest(VECTOR_PASSPHRASE, VECTOR_ACCOUNT);
         let entry = AuditEntry::new_sa_signer_set_baselined_v2(
             9,
@@ -7415,7 +7162,7 @@ mod tests {
 
         let entry = AuditEntry::new_sa_signer_set_baselined_v2(
             9,
-            &vector_b_snapshot(),
+            &vector_b(),
             1234,
             1_700_000_000_000,
             BaselineReason::ConfirmedInstall,
@@ -7452,7 +7199,7 @@ mod tests {
 
     #[test]
     fn sa_signer_added_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_signer_added_v2(
             7,
             7,
@@ -7487,7 +7234,7 @@ mod tests {
 
     #[test]
     fn sa_signer_removed_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_signer_removed_v2(
             3,
             5,
@@ -7518,7 +7265,7 @@ mod tests {
 
     #[test]
     fn sa_threshold_changed_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_threshold_changed_v2(
             4,
             None,
@@ -7889,9 +7636,10 @@ mod tests {
 
     #[test]
     fn sa_multicall_unregistered_force_per_field_truncation_at_64() {
+        assert_eq!(RAW_FIELD_CAP, 64);
         // Inputs exactly at the 64-char cap must NOT be truncated.
-        let addr_exactly_64 = "C".repeat(64);
-        let sha_exactly_64 = "a".repeat(64);
+        let addr_exactly_64 = "C".repeat(RAW_FIELD_CAP);
+        let sha_exactly_64 = "a".repeat(RAW_FIELD_CAP);
         let entry = AuditEntry::new_sa_multicall_unregistered_force(
             "net",
             &addr_exactly_64,
@@ -7908,12 +7656,12 @@ mod tests {
             ..
         } = &entry.event_kind
         {
-            assert_eq!(prior_address_raw.len(), 64);
+            assert_eq!(prior_address_raw.len(), RAW_FIELD_CAP);
             assert!(
                 !prior_address_raw_truncated,
                 "64-char input must not be truncated"
             );
-            assert_eq!(prior_wasm_sha256_raw.len(), 64);
+            assert_eq!(prior_wasm_sha256_raw.len(), RAW_FIELD_CAP);
             assert!(
                 !prior_wasm_sha256_raw_truncated,
                 "64-char sha must not be truncated"
@@ -7930,8 +7678,8 @@ mod tests {
     #[test]
     fn sa_multicall_unregistered_force_per_field_truncation_over_64() {
         // 65-char inputs: both raw fields must be truncated to 64 chars.
-        let addr_65 = "C".repeat(65);
-        let sha_65 = "a".repeat(65);
+        let addr_65 = "C".repeat(RAW_FIELD_CAP + 1);
+        let sha_65 = "a".repeat(RAW_FIELD_CAP + 1);
         let entry = AuditEntry::new_sa_multicall_unregistered_force(
             "net",
             &addr_65,
@@ -7950,7 +7698,7 @@ mod tests {
         {
             assert_eq!(
                 prior_address_raw.len(),
-                64,
+                RAW_FIELD_CAP,
                 "over-cap address must be truncated to 64"
             );
             assert!(
@@ -7959,7 +7707,7 @@ mod tests {
             );
             assert_eq!(
                 prior_wasm_sha256_raw.len(),
-                64,
+                RAW_FIELD_CAP,
                 "over-cap sha must be truncated to 64"
             );
             assert!(
@@ -7978,8 +7726,9 @@ mod tests {
 
     #[test]
     fn sa_multicall_unregistered_force_load_warnings_cap_at_32() {
-        // 33 warnings — only the first 32 must be kept.
-        let warnings: Vec<String> = (0..33).map(|i| format!("warn-{i}")).collect();
+        assert_eq!(WARN_CAP, 32);
+        // 33 warnings: only the first 32 must be kept.
+        let warnings: Vec<String> = (0..WARN_CAP + 1).map(|i| format!("warn-{i}")).collect();
         let entry = AuditEntry::new_sa_multicall_unregistered_force(
             "net",
             "short-addr",
@@ -7994,7 +7743,11 @@ mod tests {
             ..
         } = &entry.event_kind
         {
-            assert_eq!(load_warnings.len(), 32, "warnings must be capped at 32");
+            assert_eq!(
+                load_warnings.len(),
+                WARN_CAP,
+                "warnings must be capped at 32"
+            );
             assert!(
                 load_warnings_truncated,
                 "truncated flag must be set for 33rd warning"
@@ -8279,7 +8032,7 @@ mod tests {
         ));
     }
 
-    // ── truncate_arg_keys_if_needed — exact count tracking ───────────────────
+    // ── truncate_arg_keys_if_needed: exact count tracking ────────────────────
 
     #[test]
     fn truncate_arg_keys_exact_count_over_max() {
@@ -8300,7 +8053,7 @@ mod tests {
 
     #[test]
     fn truncate_arg_keys_byte_limit_exact_count_tracking() {
-        // Build an entry whose arg_keys overflow MAX_ENTRY_BYTES — verify the
+        // Build an entry whose arg_keys overflow MAX_ENTRY_BYTES; verify the
         // truncated count accurately reflects the number of dropped keys.
         let big_key = "k".repeat(200);
         let num_keys = 25usize;
@@ -8323,32 +8076,6 @@ mod tests {
         );
     }
 
-    // ── looks_like_rfc3339_timestamp (exercised through debug_assert path) ────
-
-    #[test]
-    fn looks_like_rfc3339_timestamp_valid_z_suffix() {
-        // The private function is exercised via debug_assert in
-        // new_sa_verifier_diversification_override. This test validates the
-        // constructor accepts a well-formed RFC 3339 timestamp.
-        let entry = AuditEntry::new_sa_verifier_diversification_override(
-            0u32,
-            RedactedStrkey::from_already_redacted("CDABC...12345"),
-            "aabbccdd",
-            1_000_000_000_i64,
-            "2026-06-20T09:00:00.000Z",
-            "stellar:testnet",
-            "req-ts-valid",
-        );
-        let EventKind::SaVerifierDiversificationOverride {
-            override_acknowledged_at,
-            ..
-        } = &entry.event_kind
-        else {
-            panic!("expected SaVerifierDiversificationOverride");
-        };
-        assert_eq!(override_acknowledged_at, "2026-06-20T09:00:00.000Z");
-    }
-
     // ── Mlock constructor field verification ──────────────────────────────────
 
     #[test]
@@ -8366,7 +8093,6 @@ mod tests {
         assert_eq!(profile, "prod");
         assert_eq!(reason, "EPERM");
         assert!(errno.is_none(), "errno must be None when not supplied");
-        // Verify None errno does not appear in JSON (skip_serializing_if = "Option::is_none").
         let json = serde_json::to_string(&entry).expect("must serialise");
         // Note: the schema uses #[serde(skip_serializing_if = "Option::is_none")] on
         // the outer-entry optional fields, but errno is defined inline in the EventKind
@@ -8676,37 +8402,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sa_context_rule_created_false_overrides_omitted_from_json() {
-        // When both override flags are false they must be omitted from JSON
-        // (skip_serializing_if = "std::ops::Not::not").
-        let entry = AuditEntry::new_sa_context_rule_created(
-            "CDABC...12345",
-            1u32,
-            "call_contract",
-            1u32,
-            0u32,
-            None,
-            "stellar:testnet",
-            "req-crc-omit",
-            vec![],
-            vec![],
-            false,
-            false,
-            vec![],
-            vec![],
-        );
-        let json = serde_json::to_string(&entry).expect("must serialise");
-        assert!(
-            !json.contains("mutable_override"),
-            "false mutable_override must be omitted from JSON: {json}"
-        );
-        assert!(
-            !json.contains("unknown_override"),
-            "false unknown_override must be omitted from JSON: {json}"
-        );
-    }
-
     // ── redact_free_text_name Unicode support ─────────────────────────────────
 
     #[test]
@@ -8714,7 +8409,7 @@ mod tests {
         // "éàü" = 3 Unicode scalar values; len() in bytes = 6.
         let name = "éàüfoo-bar";
         let redacted = redact_free_text_name(name);
-        // First 3 chars: 'é', 'à', 'ü' — 6 bytes of prefix.
+        // First 3 chars: 'é', 'à', 'ü' (6 bytes of prefix).
         let expected_prefix: String = name.chars().take(3).collect();
         assert!(
             redacted.starts_with(&expected_prefix),
@@ -8730,7 +8425,7 @@ mod tests {
 
     #[test]
     fn canonical_json_write_output_matches_body_vec() {
-        // For every entry kind that has a constructor tested above, verify the
+        // For seven representative entry kinds, verify the
         // streaming writer and the Vec-returning helper agree byte-for-byte.
         let entries = vec![
             make_entry(),

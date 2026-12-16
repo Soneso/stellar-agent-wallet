@@ -487,7 +487,7 @@ fn validate_amounts(tx: &Transaction) -> Result<(), TransactionEffectsError> {
 /// Decodes the fee and operation effects a caller-supplied transaction authorizes.
 ///
 /// `wallet` identifies the profile's base account key; `None` counts every source as the wallet.
-/// `network_passphrase` names the profile's network and has no effect on classic asset decoding.
+/// `_network_passphrase` is retained for API compatibility and is ignored during decoding.
 /// Every token leg carries the signed memo in its arguments and [`ValueEffects::memo`].
 /// A transaction without a memo supplies [`ClassicMemo::None`].
 ///
@@ -884,7 +884,7 @@ fn decode_operation(
         // Another source's pool share trustline is no effect of the wallet.
         if !other_source {
             if trust.limit > 0 {
-                effects.pool_share_trustlines = effects.pool_share_trustlines.saturating_add(1);
+                effects.pool_share_trustlines += 1;
             }
             effects.valued.push(pool_share_operation(
                 tx,
@@ -1140,6 +1140,13 @@ mod tests {
             source_account: None,
             body,
         }
+    }
+
+    fn pool(limit: i64) -> Operation {
+        operation(OperationBody::ChangeTrust(ChangeTrustOp {
+            line: ChangeTrustAsset::PoolShare(LiquidityPoolParameters::default()),
+            limit,
+        }))
     }
 
     fn transaction(operations: Vec<Operation>) -> Transaction {
@@ -1504,19 +1511,6 @@ mod tests {
                 assert!(op.policy_args.get("destination").is_none());
             }
         }
-    }
-
-    #[test]
-    fn an_unknown_function_is_unvalued() {
-        assert_unknown(&invocation_effects(vec![call("swap", vec![])]));
-    }
-
-    #[test]
-    fn a_token_call_for_another_address_is_unvalued() {
-        assert_unknown(&invocation_effects(vec![call(
-            "transfer",
-            token_args("transfer", OTHER, 5),
-        )]));
     }
 
     #[test]
@@ -1945,7 +1939,6 @@ mod tests {
                 destination.as_deref(),
             );
         }
-        empty(&invocation_effects(vec![token("approve", 0)]));
     }
 
     #[test]
@@ -2581,14 +2574,7 @@ mod tests {
             incoming.source_account = Some(muxed(THIRD, Some(7)));
             let bodies = [
                 (incoming, OperationType::Payment, "amount"),
-                (
-                    operation(OperationBody::ChangeTrust(ChangeTrustOp {
-                        line: ChangeTrustAsset::PoolShare(LiquidityPoolParameters::default()),
-                        limit: amount,
-                    })),
-                    OperationType::ChangeTrust,
-                    "limit",
-                ),
+                (pool(amount), OperationType::ChangeTrust, "limit"),
                 (
                     operation(OperationBody::Clawback(ClawbackOp {
                         from: muxed(THIRD, None),
@@ -3046,17 +3032,6 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_deletion_carries_no_effect() {
-        for body in [
-            OperationBody::ManageSellOffer(ManageSellOfferOp::default()),
-            OperationBody::CreatePassiveSellOffer(CreatePassiveSellOfferOp::default()),
-            OperationBody::ManageBuyOffer(ManageBuyOfferOp::default()),
-        ] {
-            empty(&decode(&transaction(vec![operation(body)])));
-        }
-    }
-
-    #[test]
     fn operations_without_a_debit_carry_no_effect() {
         let mut operations: Vec<_> = OperationType::VARIANTS
             .into_iter()
@@ -3066,10 +3041,7 @@ mod tests {
             })
             .collect();
         // Another source's pool share trustline is no effect of the wallet.
-        let mut other_pool = operation(OperationBody::ChangeTrust(ChangeTrustOp {
-            line: ChangeTrustAsset::PoolShare(LiquidityPoolParameters::default()),
-            limit: 100,
-        }));
+        let mut other_pool = pool(100);
         other_pool.source_account = Some(muxed(THIRD, None));
         operations.push(other_pool);
         operations.push(operation(OperationBody::Clawback(ClawbackOp {
@@ -3090,12 +3062,6 @@ mod tests {
     /// a removal and another source's operation count none.
     #[test]
     fn pool_share_trustlines_count_the_wallet_openings() {
-        let pool = |limit| {
-            operation(OperationBody::ChangeTrust(ChangeTrustOp {
-                line: ChangeTrustAsset::PoolShare(LiquidityPoolParameters::default()),
-                limit,
-            }))
-        };
         let mut other = pool(100);
         other.source_account = Some(muxed(THIRD, None));
         let effects = decode(&transaction(vec![

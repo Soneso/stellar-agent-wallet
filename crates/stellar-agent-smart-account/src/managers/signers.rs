@@ -842,10 +842,7 @@ impl SignersManager {
             smart_account,
             rule_ids,
             request_id,
-            crate::managers::auth_entry::PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + self.timeout,
-                total: self.timeout,
-            },
+            crate::managers::auth_entry::PreSubmitBudget::new(self.timeout),
         )
         .await
     }
@@ -1697,10 +1694,7 @@ impl SignersManager {
     /// The budget a holder's lock wait runs under: the manager's timeout from
     /// now.
     fn lock_budget(&self) -> PreSubmitBudget {
-        PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + self.timeout,
-            total: self.timeout,
-        }
+        PreSubmitBudget::new(self.timeout)
     }
 
     // ── list_signers ──────────────────────────────────────────────────────────
@@ -11190,10 +11184,7 @@ pub(crate) mod tests {
     }
 
     fn lock_test_budget() -> PreSubmitBudget {
-        PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            total: std::time::Duration::from_secs(5),
-        }
+        PreSubmitBudget::new(std::time::Duration::from_secs(5))
     }
 
     /// A held-lock context that holds no guard for a rule the submission
@@ -11345,10 +11336,7 @@ pub(crate) mod tests {
             vec![1, 3]
         );
 
-        let short = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(50),
-            total: std::time::Duration::from_millis(50),
-        };
+        let short = PreSubmitBudget::new(std::time::Duration::from_millis(50));
         let err = manager
             .acquire_rule_locks(LOCK_TEST_ACCOUNT, [2, 3], short)
             .await

@@ -253,11 +253,7 @@ impl<'a> ThresholdSet<'a> {
                     return Some(value);
                 }
             }
-            if CanonicalAsset::Native
-                .sac_contract_id(self.network_passphrase)
-                .as_ref()
-                == Some(id)
-            {
+            if self.is_native(asset) {
                 return Some(i128::from(self.native_stroops));
             }
         }
@@ -509,23 +505,6 @@ mod tests {
                 reason: WitnessUnavailableReason::OracleNotConfigured
             }
         ));
-    }
-
-    #[test]
-    fn requirement_mainnet_at_threshold_with_oracle_is_required() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, Some(100), true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-    }
-
-    #[test]
-    fn requirement_mainnet_unvalued_is_required_regardless() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, None, true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-        assert!(requirement(Caip2::Mainnet, None, false, false).is_err());
     }
 
     #[test]

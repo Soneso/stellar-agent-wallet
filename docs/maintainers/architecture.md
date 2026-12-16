@@ -131,7 +131,7 @@ The acceptance member's dependencies activate through its test feature.
 ### Approval error taxonomy
 
 `WalletError::Approval(ApprovalFailure)` belongs to `ErrorCategory::Approval`.
-Each variant exposes an `approval.*` wire code and a plain diagnostic message.
+Each variant exposes an `approval.*` wire code and a plain diagnostic message, except `ApprovalFailure::RemoteTlsUnavailable`, which exposes `approve.remote_tls_unavailable`.
 The CLI and shared attestation API map store errors in their call-site context.
 `approval::error::ApprovalError` is the store error type.
 The UI classifies failures through `WalletError::code()`.

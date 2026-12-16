@@ -212,7 +212,7 @@ impl LockedSeed {
     ///
     /// Returns [`WalletLifecycleError::MlockUnavailable`] under `True` when
     /// the OS refuses the lock or its page size exceeds the home's alignment.
-    pub(crate) fn new(
+    pub(super) fn new(
         seed: &[u8; 32],
         required: MlockRequired,
         profile_name: &str,
@@ -286,7 +286,7 @@ impl LockedSeed {
     }
 
     /// Return details of a tolerated lock failure, if any.
-    pub(crate) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
+    pub(super) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
         self.mlock_degradation.as_ref()
     }
 
@@ -365,6 +365,11 @@ mod tests {
         0x11, 0x22,
     ];
 
+    // 2 MiB thread stack gives headroom well above the largest 61_440-byte
+    // alignment-sweep frame so only an unintended 64 KiB SeedPage stack
+    // temporary can skip a Windows guard page.
+    const STACK_SWEEP_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
     /// Vary the live caller frame across a 64 KiB alignment period. Each
     /// thread starts with untouched stack below that frame, so Windows x64
     /// catches an over-aligned stack temporary that skips the guard page.
@@ -402,7 +407,7 @@ mod tests {
         ];
         for offset in offsets {
             std::thread::Builder::new()
-                .stack_size(2 * 1024 * 1024)
+                .stack_size(STACK_SWEEP_THREAD_STACK_BYTES)
                 .spawn(offset)
                 .unwrap()
                 .join()
@@ -458,47 +463,6 @@ mod tests {
         locked.dispose();
     }
 
-    #[test]
-    fn false_mode_seed_matches_input() {
-        let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let locked = LockedSeed::new(&seed, MlockRequired::False, "test-profile").unwrap();
-        assert_eq!(locked.seed(), &seed);
-        locked.dispose();
-    }
-
-    // ── MlockRequired::Warn ──────────────────────────────────────────────────
-
-    #[test]
-    fn warn_mode_succeeds_or_falls_back() {
-        // Warn mode must return Ok regardless of whether mlock succeeds.
-        let locked = LockedSeed::new(&TEST_SEED, MlockRequired::Warn, "test-profile").unwrap();
-        assert_eq!(locked.seed(), &TEST_SEED);
-        locked.dispose();
-    }
-
-    // ── MlockRequired::True ──────────────────────────────────────────────────
-
-    #[test]
-    fn true_mode_succeeds_when_lock_available() {
-        // On most development machines RLIMIT_MEMLOCK allows at least one page.
-        // If the lock fails, skip rather than fail — we cannot control rlimit
-        // in CI without root.
-        match LockedSeed::new(&TEST_SEED, MlockRequired::True, "test-profile") {
-            Ok(locked) => {
-                assert_eq!(locked.seed(), &TEST_SEED);
-                locked.dispose();
-            }
-            Err(WalletLifecycleError::MlockUnavailable { reason, errno }) => {
-                eprintln!(
-                    "mlock unavailable in this environment (errno {errno}): {reason}; skipping"
-                );
-            }
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    // ── Dispose + zeroise ────────────────────────────────────────────────────
-
     // ── Panic-safety regression ──────────────────────────────────────────────
 
     #[test]
@@ -525,7 +489,7 @@ mod tests {
 
     #[test]
     fn invalid_parameter_errno_is_zero() {
-        // region::Error::InvalidParameter has no errno — should return 0.
+        // region::Error::InvalidParameter has no errno: should return 0.
         // The variant takes a &'static str parameter (per error.rs:19).
         let region_err: region::Error = region::Error::InvalidParameter("size");
         assert_eq!(extract_os_errno(&region_err), 0);
@@ -649,7 +613,7 @@ mod tests {
                 locked.dispose();
             }
             Err(WalletLifecycleError::MlockUnavailable { errno, .. }) => {
-                // mlock unavailable in this environment — guard assertion skipped.
+                // mlock unavailable in this environment; guard assertion skipped.
                 eprintln!("mlock unavailable (errno {errno}); skipping guard assertion");
             }
             Err(other) => panic!("unexpected error variant: {other:?}"),

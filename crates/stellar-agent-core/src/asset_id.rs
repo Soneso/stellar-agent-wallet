@@ -12,6 +12,58 @@ use stellar_xdr::{
 use crate::amount::StellarAmount;
 use crate::error::ValidationError;
 
+/// Maximum byte length of a short classic Stellar asset code (`stellar_xdr::AssetCode4`).
+pub(crate) const CLASSIC_ASSET_CODE_SHORT_MAX_LEN: usize = 4;
+
+/// Maximum byte length of a classic Stellar asset code (`stellar_xdr::AssetCode12`).
+pub(crate) const MAX_CLASSIC_ASSET_CODE_LEN: usize = 12;
+
+/// Packed classic alphanumeric XDR payload shared by `Asset` and `TrustLineAsset`.
+pub(crate) enum ClassicAssetPayload {
+    AlphaNum4(AlphaNum4),
+    AlphaNum12(AlphaNum12),
+}
+
+pub(crate) fn validate_classic_code(code: &str) -> Result<(), AssetIdError> {
+    if code.is_empty()
+        || code.len() > MAX_CLASSIC_ASSET_CODE_LEN
+        || !code.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(AssetIdError::Code);
+    }
+    Ok(())
+}
+
+fn parse_canonical_issuer(
+    issuer: &str,
+) -> Result<stellar_strkey::ed25519::PublicKey, AssetIdError> {
+    let key = stellar_strkey::ed25519::PublicKey::from_string(issuer)
+        .map_err(|_| AssetIdError::Issuer)?;
+    if key.to_string() != issuer {
+        return Err(AssetIdError::Issuer);
+    }
+    Ok(key)
+}
+
+/// Zero-pads a validated classic asset code into its `AlphaNum4` or `AlphaNum12` payload.
+pub(crate) fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload {
+    if code.len() <= CLASSIC_ASSET_CODE_SHORT_MAX_LEN {
+        let mut bytes = [0; CLASSIC_ASSET_CODE_SHORT_MAX_LEN];
+        bytes[..code.len()].copy_from_slice(code.as_bytes());
+        ClassicAssetPayload::AlphaNum4(AlphaNum4 {
+            asset_code: AssetCode4(bytes),
+            issuer,
+        })
+    } else {
+        let mut bytes = [0; MAX_CLASSIC_ASSET_CODE_LEN];
+        bytes[..code.len()].copy_from_slice(code.as_bytes());
+        ClassicAssetPayload::AlphaNum12(AlphaNum12 {
+            asset_code: AssetCode12(bytes),
+            issuer,
+        })
+    }
+}
+
 /// A native asset, classic asset, or token contract, preserving asset-code case.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CanonicalAsset {
@@ -74,14 +126,8 @@ impl CanonicalAsset {
     /// # Errors
     /// Returns a safe code or issuer defect.
     pub fn classic(code: &str, issuer: &str) -> Result<Self, AssetIdError> {
-        if code.is_empty() || code.len() > 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(AssetIdError::Code);
-        }
-        let key = stellar_strkey::ed25519::PublicKey::from_string(issuer)
-            .map_err(|_| AssetIdError::Issuer)?;
-        if key.to_string() != issuer {
-            return Err(AssetIdError::Issuer);
-        }
+        validate_classic_code(code)?;
+        parse_canonical_issuer(issuer)?;
         Ok(Self::Classic {
             code: code.to_owned(),
             issuer: issuer.to_owned(),
@@ -137,23 +183,12 @@ impl CanonicalAsset {
             Self::Native => Asset::Native,
             Self::Contract(_) => return None,
             Self::Classic { code, issuer } => {
-                Self::classic(code, issuer).ok()?;
-                let key = stellar_strkey::ed25519::PublicKey::from_string(issuer).ok()?;
+                validate_classic_code(code).ok()?;
+                let key = parse_canonical_issuer(issuer).ok()?;
                 let issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key.0)));
-                if code.len() <= 4 {
-                    let mut bytes = [0; 4];
-                    bytes[..code.len()].copy_from_slice(code.as_bytes());
-                    Asset::CreditAlphanum4(AlphaNum4 {
-                        asset_code: AssetCode4(bytes),
-                        issuer,
-                    })
-                } else {
-                    let mut bytes = [0; 12];
-                    bytes[..code.len()].copy_from_slice(code.as_bytes());
-                    Asset::CreditAlphanum12(AlphaNum12 {
-                        asset_code: AssetCode12(bytes),
-                        issuer,
-                    })
+                match pack_classic_asset(code, issuer) {
+                    ClassicAssetPayload::AlphaNum4(a) => Asset::CreditAlphanum4(a),
+                    ClassicAssetPayload::AlphaNum12(a) => Asset::CreditAlphanum12(a),
                 }
             }
         };

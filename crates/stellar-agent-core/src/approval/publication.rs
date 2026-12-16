@@ -20,10 +20,14 @@ use crate::error::{ApprovalFailure, WalletError};
 /// The MAC domain of a consent publication handoff.
 pub const CONSENT_PUBLICATION_DOMAIN: &[u8] = b"stellar-agent-consent-publication:v1";
 
+/// Subject-kind tag bytes of the publication MAC input defined by this module.
+const SUBJECT_KIND_TAG_ENVELOPE_TEXT: u8 = 1;
+const SUBJECT_KIND_TAG_INTENT_DIGEST: u8 = 2;
+
 /// The sink that accepted a strict consent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PublicationSink {
+enum PublicationSink {
     /// The direct writer anchored the row.
     DirectAnchored,
     /// The keyed outbox queued the row under the handoff's reference.
@@ -64,33 +68,31 @@ mod hex32 {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
         let text = String::deserialize(d)?;
-        if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(serde::de::Error::custom(
-                "a publication digest is 64 lowercase hex characters",
-            ));
-        }
-        crate::hex::decode_hex32(&text).map_err(serde::de::Error::custom)
+        crate::hex::decode_lower_hex32(&text).map_err(|_| {
+            serde::de::Error::custom("a publication digest is 64 lowercase hex characters")
+        })
     }
 }
 
 /// The signed entry facts a handoff binds, beside its sink.
-pub(crate) struct PublicationFacts<'a> {
-    pub(crate) binding: &'a AttestationBinding<'a>,
-    pub(crate) entry: &'a PendingApproval,
-    pub(crate) subject: [u8; 32],
-    pub(crate) attestation: [u8; 32],
-    pub(crate) receipt: [u8; 32],
+pub(super) struct PublicationFacts<'a> {
+    pub(super) binding: &'a AttestationBinding<'a>,
+    pub(super) entry: &'a PendingApproval,
+    pub(super) subject: [u8; 32],
+    pub(super) attestation: [u8; 32],
+    pub(super) receipt: [u8; 32],
 }
 
-/// The canonical MAC input: the domain, version 1, then the profile, chain,
-/// nonce, kind name and process UID each after a big-endian `u32` length.
-/// Fixed-width fields follow the signed entry order, and the sink ends it:
-/// byte 1 for a direct anchor, or byte 2 and the full queued reference.
-pub(crate) fn publication_input(
-    facts: &PublicationFacts<'_>,
-    sink: PublicationSink,
-    outbox_row: Option<&OutboxRowRef>,
-) -> Vec<u8> {
+/// The canonical MAC input, in exact encoded order.
+///
+/// Starts with the domain and version byte `1`, followed by length-prefixed
+/// (`u32` big-endian) profile, chain, nonce, and kind name. Next come the
+/// 1-byte `subject_kind` tag, 32-byte `subject`, and big-endian `u64`
+/// `created_at_unix_ms` and `expires_at_unix_ms`. Then the length-prefixed
+/// `process_uid`, the 32-byte `SHA-256(attestation)` and the 32-byte `receipt`
+/// digest. The sink ends it: byte `1` for a direct anchor, or byte `2` with
+/// big-endian `u64` generation, `u64` sequence, and 32-byte row digest.
+fn publication_input(facts: &PublicationFacts<'_>, outbox_row: Option<&OutboxRowRef>) -> Vec<u8> {
     let mut input = CONSENT_PUBLICATION_DOMAIN.to_vec();
     let prefixed = |input: &mut Vec<u8>, bytes: &[u8]| {
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -104,8 +106,8 @@ pub(crate) fn publication_input(
     prefixed(&mut input, entry.approval_nonce.as_bytes());
     prefixed(&mut input, entry.kind.kind_name().as_bytes());
     input.push(match entry.subject_kind {
-        SubjectKind::EnvelopeText => 1,
-        SubjectKind::IntentDigest => 2,
+        SubjectKind::EnvelopeText => SUBJECT_KIND_TAG_ENVELOPE_TEXT,
+        SubjectKind::IntentDigest => SUBJECT_KIND_TAG_INTENT_DIGEST,
     });
     input.extend_from_slice(&facts.subject);
     input.extend_from_slice(&entry.created_at_unix_ms.to_be_bytes());
@@ -113,14 +115,14 @@ pub(crate) fn publication_input(
     prefixed(&mut input, entry.process_uid.as_bytes());
     input.extend_from_slice(&Sha256::digest(facts.attestation));
     input.extend_from_slice(&facts.receipt);
-    match (sink, outbox_row) {
-        (PublicationSink::Queued, Some(row)) => {
+    match outbox_row {
+        Some(row) => {
             input.push(2);
             input.extend_from_slice(&row.generation().to_be_bytes());
             input.extend_from_slice(&row.sequence().to_be_bytes());
             input.extend_from_slice(row.digest());
         }
-        _ => input.push(1),
+        None => input.push(1),
     }
     input
 }
@@ -128,7 +130,7 @@ pub(crate) fn publication_input(
 fn publication_mac(key: &[u8; 32], input: &[u8]) -> Hmac<Sha256> {
     #[allow(
         clippy::expect_used,
-        reason = "new_from_slice fails only for zero-length keys; &[u8; 32] is always 32 bytes"
+        reason = "HMAC accepts keys of any length; Hmac<Sha256>::new_from_slice is infallible"
     )]
     let mut mac = <Hmac<Sha256> as hmac::digest::KeyInit>::new_from_slice(key)
         .expect("HmacSha256 key initialisation with 32-byte array is infallible");
@@ -137,14 +139,18 @@ fn publication_mac(key: &[u8; 32], input: &[u8]) -> Hmac<Sha256> {
 }
 
 impl ConsentPublicationV1 {
-    /// Seals `sink` and its queued reference over `facts`.
-    pub(crate) fn seal(
+    /// Seals the sink implied by `outbox_row` over `facts`.
+    pub(super) fn seal(
         key: &[u8; 32],
         facts: &PublicationFacts<'_>,
-        sink: PublicationSink,
         outbox_row: Option<OutboxRowRef>,
     ) -> Self {
-        let input = publication_input(facts, sink, outbox_row.as_ref());
+        let sink = if outbox_row.is_some() {
+            PublicationSink::Queued
+        } else {
+            PublicationSink::DirectAnchored
+        };
+        let input = publication_input(facts, outbox_row.as_ref());
         Self {
             v: 1,
             sink,
@@ -237,7 +243,7 @@ pub fn verify_consent_publication(
         attestation,
         receipt,
     };
-    let input = publication_input(&facts, publication.sink, publication.outbox_row.as_ref());
+    let input = publication_input(&facts, publication.outbox_row.as_ref());
     publication_mac(key, &input)
         .verify_slice(&publication.tag)
         .map_err(|_| invalid("the consent publication does not verify"))?;

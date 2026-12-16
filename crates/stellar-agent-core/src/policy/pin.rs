@@ -227,15 +227,7 @@ fn parse(raw: &str) -> Result<Pin, PinError> {
     if wire.v != POLICY_PIN_VERSION {
         return Err(malformed("the pin version is not 1"));
     }
-    if wire.digest.len() != 64
-        || !wire
-            .digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(malformed("the digest is not 64 lowercase hex characters"));
-    }
-    let digest = crate::hex::decode_hex32(&wire.digest)
+    let digest = crate::hex::decode_lower_hex32(&wire.digest)
         .map_err(|_| malformed("the digest is not 64 lowercase hex characters"))?;
     let owner = stellar_strkey::ed25519::PublicKey::from_string(&wire.owner)
         .map_err(|_| malformed("the owner is not a G-strkey"))?
@@ -327,7 +319,7 @@ pub fn entry_present(window_key: &KeyringEntryRef) -> Result<bool, PinError> {
 /// - [`PinError::WrongGuard`] when `lock` does not guard `scope`.
 /// - [`PinError::Keyring`] when the entry cannot be written.
 /// - [`PinError::InstallationKeyCoordinate`] for the reserved installation service.
-pub(crate) fn write(
+pub(super) fn write(
     lock: &WindowStoreLock,
     scope: &PinScope<'_>,
     pin: &Pin,
@@ -533,6 +525,10 @@ mod tests {
             format!(
                 "{{\"v\":1,\"sequence\":1,\"digest\":\"{}\",\"owner\":\"{owner}\"}}",
                 "AB".repeat(32)
+            ),
+            format!(
+                "{{\"v\":1,\"sequence\":1,\"digest\":\"{}\",\"owner\":\"{owner}\"}}",
+                "zz".repeat(32)
             ),
             format!("{{\"v\":1,\"sequence\":1,\"digest\":\"01\",\"owner\":\"{owner}\"}}"),
             format!("{{\"v\":1,\"sequence\":1,\"digest\":\"{digest}\",\"owner\":\"GBAD\"}}"),

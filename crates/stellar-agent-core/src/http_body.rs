@@ -129,9 +129,6 @@ mod tests {
 
     use super::*;
 
-    /// The limit of the callers in this workspace, 64 KiB.
-    const LIMIT: usize = 65_536;
-
     /// `len` bytes that differ from their neighbors, so a comparison of two
     /// buffers checks content and not only length.
     fn patterned(len: usize, seed: u8) -> Vec<u8> {
@@ -142,15 +139,23 @@ mod tests {
 
     #[test]
     fn append_capped_accepts_exactly_the_limit() {
-        let whole = patterned(LIMIT, 1);
+        assert_eq!(MAX_ANSWER_BYTES, 65_536);
+
+        let whole = patterned(MAX_ANSWER_BYTES, 1);
         let mut buf = Vec::new();
-        assert_eq!(append_capped(&mut buf, &whole, LIMIT), Ok(()));
+        assert_eq!(append_capped(&mut buf, &whole, MAX_ANSWER_BYTES), Ok(()));
         assert_eq!(buf, whole);
 
         let mut buf = Vec::new();
-        assert_eq!(append_capped(&mut buf, &whole[..LIMIT - 1], LIMIT), Ok(()));
-        assert_eq!(append_capped(&mut buf, &whole[LIMIT - 1..], LIMIT), Ok(()));
-        assert_eq!(buf.len(), LIMIT);
+        assert_eq!(
+            append_capped(&mut buf, &whole[..MAX_ANSWER_BYTES - 1], MAX_ANSWER_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            append_capped(&mut buf, &whole[MAX_ANSWER_BYTES - 1..], MAX_ANSWER_BYTES),
+            Ok(())
+        );
+        assert_eq!(buf.len(), MAX_ANSWER_BYTES);
         assert_eq!(buf, whole);
     }
 
@@ -158,20 +163,27 @@ mod tests {
     fn append_capped_refuses_one_chunk_over_the_limit() {
         let mut buf = Vec::new();
         assert_eq!(
-            append_capped(&mut buf, &patterned(LIMIT + 1, 2), LIMIT),
-            Err(LIMIT)
+            append_capped(
+                &mut buf,
+                &patterned(MAX_ANSWER_BYTES + 1, 2),
+                MAX_ANSWER_BYTES
+            ),
+            Err(MAX_ANSWER_BYTES)
         );
         assert!(buf.is_empty(), "a refused chunk must not be copied");
     }
 
     #[test]
     fn append_capped_refuses_a_crossing_chunk_without_appending() {
-        let first = patterned(LIMIT - 1, 3);
+        let first = patterned(MAX_ANSWER_BYTES - 1, 3);
         let mut buf = Vec::new();
-        assert_eq!(append_capped(&mut buf, &first, LIMIT), Ok(()));
+        assert_eq!(append_capped(&mut buf, &first, MAX_ANSWER_BYTES), Ok(()));
         let before = buf.clone();
 
-        assert_eq!(append_capped(&mut buf, &patterned(2, 4), LIMIT), Err(LIMIT));
+        assert_eq!(
+            append_capped(&mut buf, &patterned(2, 4), MAX_ANSWER_BYTES),
+            Err(MAX_ANSWER_BYTES)
+        );
         assert_eq!(
             buf, before,
             "a refused chunk must leave the buffer as it was"
@@ -208,16 +220,21 @@ mod tests {
     async fn read_capped_stops_at_the_first_refusal() {
         let mut source = TestSource {
             chunks: [
-                Ok(patterned(LIMIT - 1, 5)),
+                Ok(patterned(MAX_ANSWER_BYTES - 1, 5)),
                 Ok(patterned(2, 6)),
                 Ok(patterned(1, 7)),
             ]
             .into(),
             calls: 0,
         };
-        let result = read_capped(LIMIT, &mut source).await;
+        let result = read_capped(MAX_ANSWER_BYTES, &mut source).await;
         assert!(
-            matches!(result, Err(CappedBodyError::TooLarge { limit: LIMIT })),
+            matches!(
+                result,
+                Err(CappedBodyError::TooLarge {
+                    limit: MAX_ANSWER_BYTES
+                })
+            ),
             "the crossing chunk must be refused; got {result:?}"
         );
         assert_eq!(
@@ -229,7 +246,7 @@ mod tests {
             chunks: [Err(SourceFailed(9)), Ok(patterned(1, 7))].into(),
             calls: 0,
         };
-        let result = read_capped(LIMIT, &mut source).await;
+        let result = read_capped(MAX_ANSWER_BYTES, &mut source).await;
         match result {
             Err(CappedBodyError::Read(inner)) => assert_eq!(inner, SourceFailed(9)),
             other => panic!("a source error must return Read; got {other:?}"),
@@ -242,22 +259,27 @@ mod tests {
 
     #[tokio::test]
     async fn read_capped_returns_all_chunks_until_end() {
-        let whole = patterned(LIMIT, 4);
+        let whole = patterned(MAX_ANSWER_BYTES, 4);
         let mut source = TestSource {
             chunks: [
-                Ok(whole[..LIMIT - 1].to_vec()),
-                Ok(whole[LIMIT - 1..].to_vec()),
+                Ok(whole[..MAX_ANSWER_BYTES - 1].to_vec()),
+                Ok(whole[MAX_ANSWER_BYTES - 1..].to_vec()),
             ]
             .into(),
             calls: 0,
         };
-        assert_eq!(read_capped(LIMIT, &mut source).await.unwrap(), whole);
+        assert_eq!(
+            read_capped(MAX_ANSWER_BYTES, &mut source).await.unwrap(),
+            whole
+        );
         assert_eq!(source.calls, 3, "the third call ends the body");
     }
 
     #[test]
     fn capped_body_error_keeps_the_inner_error_out_of_its_text() {
-        let too_large = CappedBodyError::<SourceFailed>::TooLarge { limit: LIMIT };
+        let too_large = CappedBodyError::<SourceFailed>::TooLarge {
+            limit: MAX_ANSWER_BYTES,
+        };
         assert_eq!(
             too_large.to_string(),
             "response body exceeds the limit of 65536 bytes"

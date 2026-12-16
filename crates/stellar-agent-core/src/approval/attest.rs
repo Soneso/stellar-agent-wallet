@@ -11,7 +11,7 @@
 //!
 //! `stellar-agent-toolsets-runtime` (which owns `record_first_invoke_grant`,
 //! the durable-grant persistence path) depends on `stellar-agent-core`, not
-//! the reverse — core calling into it directly would be an illegal dependency
+//! the reverse: core calling into it directly would be an illegal dependency
 //! cycle. [`attest_and_persist`] therefore takes the grant-persistence step as
 //! an injected closure (`persist_toolset_grant`). Core owns the validation,
 //! the per-kind dispatch, the sequencing (write the consent row, persist the
@@ -27,7 +27,7 @@
 //!
 //! # Mainnet consent
 //!
-//! A mainnet binding admits only [`ConsentAuthorization::Mainnet`]: a
+//! A mainnet binding admits only an authorization that carries a
 //! [`VerifiedMainnetPresence`] and the current owner-signed policy. A
 //! [`ConsentAuthorization::Standard`] approver refuses with
 //! `approval.presence_required` before the key is read, a row is written or
@@ -71,7 +71,7 @@ use super::attestation::{
 };
 use super::error::ApprovalError;
 use super::presence::{MAINNET_CHAIN_ID, VerifiedMainnetPresence};
-use super::publication::{ConsentPublicationV1, PublicationFacts, PublicationSink};
+use super::publication::{ConsentPublicationV1, PublicationFacts};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
 use super::user_id::ApproverIdentity;
@@ -119,7 +119,7 @@ impl Surface {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ToolsetGrantRequest — injected-closure parameters for the grant step
+// ToolsetGrantRequest: injected-closure parameters for the grant step
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Parameters for the caller-supplied `persist_toolset_grant` closure passed
@@ -143,7 +143,9 @@ pub struct ToolsetGrantRequest<'a> {
     pub package_shasum: &'a str,
     /// The signing-adjacent capability token being requested.
     pub capability: &'a str,
-    /// Canonical G-strkey destination address from the authoritative envelope.
+    /// Destination from the authoritative envelope: a canonical G, M, or C
+    /// address for `sign-payment`, and a G- or C-shaped strkey for other
+    /// capabilities.
     pub destination: &'a str,
     /// Full asset identifier (`"XLM"` or `"<code>:<G-strkey>"`).
     pub asset: &'a str,
@@ -165,31 +167,33 @@ pub struct ToolsetGrantRequest<'a> {
 /// Loads the pending approval entry for `nonce`, validating expiry,
 /// already-attested state, and the caller's identity binding.
 ///
-/// `identity` is an [`ApproverIdentity`] rather than a raw `process_uid: &str`
-/// so a remote-approval mode can bind a different identity kind without
-/// changing this signature. For [`ApproverIdentity::OsUid`],
+/// `identity` is an [`ApproverIdentity`] so local and remote surfaces share
+/// this entry point. For [`ApproverIdentity::OsUid`],
 /// [`ApproverIdentity::is_authorized_for_entry`] compares against the stored
-/// entry's `process_uid` exactly as the pre-abstraction `process_uid: &str`
-/// parameter was — byte-identical wire behaviour, and `allowed_credentials`
-/// is not consulted. For [`ApproverIdentity::PasskeyCredential`], the check
-/// instead requires the identity's credential ID to be non-empty and present
-/// in `allowed_credentials` — the profile's operator-approval allowlist —
-/// AND the identity's verified-assertion witness to be bound to this exact
-/// entry's nonce, regardless of the entry's stored `process_uid`. The
-/// nonce-binding check is what prevents a witness verified for one pending
-/// entry's per-action challenge from ever authorizing a different entry.
-/// Passing an empty `allowed_credentials` slice is the correct call for any
-/// surface that only ever constructs `OsUid` identities (the CLI and the
-/// loopback serve surface today): the slice is simply never read on that
-/// path.
+/// entry's `process_uid`, and `allowed_credentials` is not consulted. For
+/// [`ApproverIdentity::PasskeyCredential`], the check requires the identity's
+/// credential ID to be non-empty and present in `allowed_credentials` (the
+/// profile's operator-approval allowlist), and requires the identity's
+/// verified-assertion witness to be bound to this exact entry's nonce,
+/// regardless of the entry's stored `process_uid`. The nonce-binding check
+/// prevents a witness verified for one pending entry's per-action challenge
+/// from authorizing a different entry. Surfaces that only construct `OsUid`
+/// identities pass an empty `allowed_credentials` slice.
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Approval`] when: the nonce is unknown
-/// (`approval.not_found`); the entry has expired (`approval.expired`); the
-/// entry is already attested (`approval.already_attested`); or the
-/// caller's identity is not authorized against the entry
-/// (`approval.user_mismatch`).
+/// Returns [`WalletError::Approval`] in these cases:
+///
+/// - `approval.entry_inconsistent`: a linked payment recovery binding disagrees
+///   with its stored payload.
+/// - `approval.rejected` or `approval.consumed`: a linked payment recovery
+///   binding already ended in rejection or consumption.
+/// - `approval.not_found`: no pending approval exists for `nonce`.
+/// - `approval.clock_error`: the system clock cannot be read.
+/// - `approval.expired`: the entry or its recovery binding has expired.
+/// - `approval.already_attested`: the entry is already attested.
+/// - `approval.user_mismatch`: the caller's identity is not authorized for the
+///   entry.
 pub fn load_and_validate_entry(
     store: &PendingApprovalStore,
     nonce: &str,
@@ -237,7 +241,7 @@ pub fn load_and_validate_entry(
     Ok(entry)
 }
 
-pub(crate) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> WalletError {
+pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> WalletError {
     WalletError::Approval(ApprovalFailure::ClockError {
         detail: format!("system clock error: {err}"),
     })
@@ -247,12 +251,15 @@ pub(crate) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> Wall
 // decode_sha256_hex
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Decodes a lowercase-hex SHA-256 string into a `[u8; 32]`.
+/// Decodes a 64-byte hexadecimal SHA-256 string into a `[u8; 32]`.
+///
+/// Reads the 64 bytes as 32 two-byte UTF-8 pairs through
+/// `u8::from_str_radix(pair, 16)`, which accepts either letter case and a
+/// leading `+` before one digit.
 ///
 /// # Errors
 ///
-/// Returns `approval.sha256_hex_error` if `hex` is not exactly 64 characters
-/// or contains non-hex-digit bytes.
+/// Returns `approval.sha256_hex_error` for any other input.
 pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
     if hex.len() != 64 {
         return Err(WalletError::Approval(ApprovalFailure::Sha256HexError {
@@ -283,6 +290,90 @@ pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
 // classic_entry_summary
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Borrowed classic or contextual contract-payment inputs for
+/// [`classic_summary_for_entry`].
+#[derive(Clone, Copy)]
+pub(super) enum ClassicEntry<'a> {
+    SacPayment(&'a ApprovalKind),
+    Classic {
+        envelope_xdr_b64: &'a str,
+        envelope_sha256_hex: &'a str,
+        classic_kind: ClassicTransactionKind,
+    },
+}
+
+impl<'a> ClassicEntry<'a> {
+    fn from_kind(kind: &'a ApprovalKind) -> Option<Self> {
+        match kind {
+            ApprovalKind::PaymentSimulated {
+                sac_payment_context: Some(_),
+                ..
+            } => Some(Self::SacPayment(kind)),
+            ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                ..
+            } => Some(Self::Classic {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                classic_kind: ClassicTransactionKind::Payment,
+            }),
+            ApprovalKind::TrustlineSimulated {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                ..
+            } => Some(Self::Classic {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                classic_kind: ClassicTransactionKind::Trustline,
+            }),
+            ApprovalKind::ClaimSimulated {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                ..
+            } => Some(Self::Classic {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                classic_kind: ClassicTransactionKind::Claim,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn verify_classic_envelope_digest(
+    envelope_xdr_b64: &str,
+    envelope_sha256_hex: &str,
+) -> Result<(), WalletError> {
+    let digest_matches = decode_sha256_hex(envelope_sha256_hex)
+        .is_ok_and(|stored| stored == approval_subject_classic(envelope_xdr_b64));
+    if !digest_matches {
+        return Err(super::inconsistent(
+            "the stored digest is not the digest of the stored envelope",
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes and verifies a classic or contextual contract-payment entry.
+pub(super) fn classic_summary_for_entry(
+    entry: ClassicEntry<'_>,
+) -> Result<ClassicSummary, WalletError> {
+    match entry {
+        ClassicEntry::SacPayment(kind) => sac_entry_payment(kind).map(|payment| payment.summary()),
+        ClassicEntry::Classic {
+            envelope_xdr_b64,
+            envelope_sha256_hex,
+            classic_kind,
+        } => {
+            verify_classic_envelope_digest(envelope_xdr_b64, envelope_sha256_hex)?;
+            classic_summary(envelope_xdr_b64, classic_kind).map_err(|error| {
+                super::inconsistent(&format!("the stored envelope does not decode: {error}"))
+            })
+        }
+    }
+}
+
 /// Decodes the transaction a classic pending approval holds, after checking
 /// that its stored digest is the SHA-256 of its stored envelope.
 ///
@@ -306,57 +397,7 @@ pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
 /// summary does not verify.
 #[must_use]
 pub fn classic_entry_summary(kind: &ApprovalKind) -> Option<Result<ClassicSummary, WalletError>> {
-    if matches!(
-        kind,
-        ApprovalKind::PaymentSimulated {
-            sac_payment_context: Some(_),
-            ..
-        }
-    ) {
-        return Some(sac_entry_payment(kind).map(|payment| payment.summary()));
-    }
-    let (envelope_xdr_b64, envelope_sha256_hex, classic_kind) = match kind {
-        ApprovalKind::PaymentSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
-        } => (
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ClassicTransactionKind::Payment,
-        ),
-        ApprovalKind::TrustlineSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
-        } => (
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ClassicTransactionKind::Trustline,
-        ),
-        ApprovalKind::ClaimSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
-        } => (
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ClassicTransactionKind::Claim,
-        ),
-        _ => return None,
-    };
-    let digest_matches = decode_sha256_hex(envelope_sha256_hex)
-        .is_ok_and(|stored| stored == approval_subject_classic(envelope_xdr_b64));
-    if !digest_matches {
-        return Some(Err(super::inconsistent(
-            "the stored digest is not the digest of the stored envelope",
-        )));
-    }
-    Some(
-        classic_summary(envelope_xdr_b64, classic_kind).map_err(|error| {
-            super::inconsistent(&format!("the stored envelope does not decode: {error}"))
-        }),
-    )
+    ClassicEntry::from_kind(kind).map(classic_summary_for_entry)
 }
 
 /// Verifies the contextual envelope, its stored digest, and its display facts.
@@ -377,13 +418,7 @@ pub(super) fn sac_entry_payment(
     else {
         return Err(super::inconsistent("contract payment context is required"));
     };
-    let digest_matches = decode_sha256_hex(envelope_sha256_hex)
-        .is_ok_and(|stored| stored == approval_subject_classic(envelope_xdr_b64));
-    if !digest_matches {
-        return Err(super::inconsistent(
-            "the stored digest is not the digest of the stored envelope",
-        ));
-    }
+    verify_classic_envelope_digest(envelope_xdr_b64, envelope_sha256_hex)?;
     let payment =
         crate::sac_payment::verify_sac_payment(envelope_xdr_b64, context).map_err(|error| {
             super::inconsistent(&format!(
@@ -410,29 +445,25 @@ pub(super) fn sac_entry_payment(
 // load_attestation_key
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Loads the attestation HMAC key from the platform keyring.
-///
-/// The platform keyring store must already be initialised (via
-/// `stellar_agent_network::keyring::init_platform_keyring_store` or
-/// equivalent) before calling this function — that bootstrap step stays with
-/// the caller, since it is a process-wide, one-time registration rather than
-/// part of the per-approval attest path.
-///
-/// A coordinate in the owner key namespace is refused before any keyring read,
-/// and a loaded key equal to the owner public key at a coordinate of `owner`
-/// is refused after decoding. Both refusals are
-/// [`crate::error::ValidationError::KeyMatchesOwnerPublicKey`] for
-/// `attestation_key_id`.
-///
-/// # Errors
-///
-/// Returns a [`WalletError`] when the keyring entry is missing or contains
-/// invalid base64/wrong-length data, when the key is or may be the owner
-/// public key, or when an owner entry cannot be read.
-pub fn load_attestation_key(
+/// Byte length of the HMAC-SHA256 attestation key.
+const ATTESTATION_KEY_BYTES: usize = 32;
+
+fn validate_attestation_key(key_bytes: &[u8]) -> Result<&[u8; ATTESTATION_KEY_BYTES], WalletError> {
+    key_bytes.try_into().map_err(|_| {
+        WalletError::Approval(ApprovalFailure::KeyLengthError {
+            detail: format!(
+                "attestation key must be {ATTESTATION_KEY_BYTES} bytes, got {}",
+                key_bytes.len()
+            ),
+        })
+    })
+}
+
+/// Loads the validated 32-byte attestation HMAC key from the platform keyring.
+pub(super) fn load_attestation_key_bytes(
     entry_ref: &KeyringEntryRef,
     owner: &crate::profile::owner_key::OwnerKeyContext,
-) -> Result<Zeroizing<Vec<u8>>, WalletError> {
+) -> Result<Zeroizing<[u8; ATTESTATION_KEY_BYTES]>, WalletError> {
     crate::profile::owner_key::refuse_owner_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD)?;
     let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         tracing::debug!(
@@ -458,14 +489,39 @@ pub fn load_attestation_key(
             })
         })?);
 
-    if key_bytes.len() != 32 {
-        return Err(WalletError::Approval(ApprovalFailure::KeyLengthError {
-            detail: format!("attestation key must be 32 bytes, got {}", key_bytes.len()),
-        }));
-    }
+    let key_array = Zeroizing::new(*validate_attestation_key(&key_bytes)?);
+    crate::profile::owner_key::refuse_owner_public_key(
+        key_array.as_slice(),
+        owner,
+        ATTESTATION_KEY_FIELD,
+    )?;
+    Ok(key_array)
+}
 
-    crate::profile::owner_key::refuse_owner_public_key(&key_bytes, owner, ATTESTATION_KEY_FIELD)?;
-    Ok(key_bytes)
+/// Loads the attestation HMAC key from the platform keyring.
+///
+/// The platform keyring store must already be initialised (via
+/// `stellar_agent_network::keyring::init_platform_keyring_store` or
+/// equivalent) before calling this function; that bootstrap step stays with
+/// the caller, since it is a process-wide, one-time registration rather than
+/// part of the per-approval attest path.
+///
+/// A coordinate in the owner key namespace is refused before any keyring read,
+/// and a loaded key equal to the owner public key at a coordinate of `owner`
+/// is refused after decoding. Both refusals are
+/// [`crate::error::ValidationError::KeyMatchesOwnerPublicKey`] for
+/// `attestation_key_id`.
+///
+/// # Errors
+///
+/// Returns a [`WalletError`] when the keyring entry is missing or contains
+/// invalid base64/wrong-length data, when the key is or may be the owner
+/// public key, or when an owner entry cannot be read.
+pub fn load_attestation_key(
+    entry_ref: &KeyringEntryRef,
+    owner: &crate::profile::owner_key::OwnerKeyContext,
+) -> Result<Zeroizing<Vec<u8>>, WalletError> {
+    load_attestation_key_bytes(entry_ref, owner).map(|key| Zeroizing::new(key.to_vec()))
 }
 
 /// The profile field an attestation-key refusal names.
@@ -623,12 +679,13 @@ fn persist_consent<const STRICT: bool>(
         None
     };
     let (written, now) = accept()?;
-    let (outbox_row, sink) = match written {
-        WrittenConsentRow::Anchored => (None, Some(PublicationSink::DirectAnchored)),
-        WrittenConsentRow::Queued(reference) => (Some(reference), Some(PublicationSink::Queued)),
-        WrittenConsentRow::Unsealed => (None, None),
+    let seal_row = match written {
+        WrittenConsentRow::Anchored => Some(None),
+        WrittenConsentRow::Queued(reference) => Some(Some(reference)),
+        WrittenConsentRow::Unsealed => None,
     };
-    let publication = sink.zip(sealed_receipt).map(|(sink, receipt)| {
+    let outbox_row = seal_row.flatten();
+    let publication = seal_row.zip(sealed_receipt).map(|(outbox_row, receipt)| {
         ConsentPublicationV1::seal(
             key,
             &PublicationFacts {
@@ -638,16 +695,15 @@ fn persist_consent<const STRICT: bool>(
                 attestation: blob,
                 receipt,
             },
-            sink,
             outbox_row,
         )
     });
     #[cfg(any(test, feature = "test-helpers"))]
     consent_test_seam::run(store.path());
     match persistence {
-        AttestationPersistence::Entry => {
-            record_attestation_on_store(store, &entry.approval_nonce, blob, &approver, now)?
-        }
+        AttestationPersistence::Entry => store
+            .record_attestation_at(&entry.approval_nonce, blob, approver, now)
+            .map_err(|e| record_error(&e))?,
         AttestationPersistence::Clawback => store
             .record_trustline_clawback_opt_in_attestation_at(
                 &entry.approval_nonce,
@@ -726,7 +782,7 @@ fn persist_standard_consent<const STRICT: bool>(
 
 /// What authorizes a consent.
 ///
-/// Not `Clone`: a [`Self::Mainnet`] value carries a verified presence that
+/// Not `Clone`: a protected authorization carries a verified presence that
 /// one attestation consumes.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -765,24 +821,28 @@ pub enum ConsentAuthorization<'a> {
 /// Computes and persists the operator's attestation (or recorded consent) for
 /// a pending approval, dispatching on [`ApprovalKind`].
 ///
-/// Returns `Some(base64url_blob)` for `PaymentSimulated`, `ClaimSimulated`, `TrustlineSimulated`,
-/// `RuleProposalSimulated`, and `MppChargeSimulated`: the attestation the agent
-/// surface presents as `approval_attestation` to the matching `*_commit` tool,
-/// or that the MPP gate reads from the store. Returns `None` for
-/// `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`, whose gates read the
-/// recorded consent from the store directly and take no attestation argument.
+/// Returns `None` for `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`,
+/// whose gates read the recorded consent from the store directly and take no
+/// attestation argument. Every other attestable kind returns `Some` with its
+/// base64url attestation.
 ///
-/// Every arm runs in the same order:
+/// Stored destination validation through [`super::verify_stored_destination`]
+/// runs before authorization dispatch. After that check, each authorization
+/// path runs in this order:
 ///
 /// 1. Re-read the entry from the locked `store` and refuse unless it is the
-///    same pending entry the caller validated, with the code the store would
-///    give for the same condition. One clock read serves this check and the
-///    store's own expiry check.
+///    same pending entry the caller validated. For
+///    [`ConsentAuthorization::Standard`], one captured clock read serves this
+///    check and the store's own expiry check. For protected consent, a
+///    post-wait clock read serves the pending and receipt checks, and a second
+///    pre-row clock read serves the challenge deadline check and store
+///    persistence.
 /// 2. Write the consent row through `audit`: `ApprovalAttested` for a
-///    [`AttestedApprover::Local`] approver, or `ApprovalAttestedRemote` with
-///    the operator's redacted credential pseudonym for a
-///    [`AttestedApprover::Remote`] one. The row is fatal: when the sink
-///    refuses, nothing is persisted and the sink's error is returned.
+///    [`AttestedApprover::Local`] approver, `ApprovalAttestedRemote` with the
+///    operator's redacted credential pseudonym for a
+///    [`AttestedApprover::Remote`] one, or the protected presence row. The row
+///    is fatal: when the sink refuses, nothing is persisted and the sink's
+///    error is returned.
 /// 3. Persist the attestation, the grant, or the consent. A pending-record
 ///    attestation uses version 4 for Standard and version 5 or 6 for protected
 ///    consent, stored with its approver and any receipt and handoff in one
@@ -794,10 +854,11 @@ pub enum ConsentAuthorization<'a> {
 /// [`Surface::ServeRemote`] requires a [`AttestedApprover::Remote`] approver
 /// and every other surface requires [`AttestedApprover::Local`]; any other
 /// pairing refuses with `approval.user_mismatch` before anything is written.
-/// A mainnet binding refuses `Standard` with `approval.presence_required`
-/// before anything else. [`ConsentAuthorization::Mainnet`] is admitted on a
-/// matching protected chain, for a payment, claim, trustline, x402 payment or
-/// trustline clawback opt-in; the module documentation describes its checks.
+/// After stored destination validation, a mainnet binding refuses `Standard`
+/// with `approval.presence_required` before key reads, rows, or store writes.
+/// Every variant of [`ConsentAuthorization`] other than `Standard` is admitted
+/// on a matching protected chain, for a payment, claim, trustline, x402 payment,
+/// or trustline clawback opt-in; the module documentation describes its checks.
 /// From [`Surface::ServeRemote`] it is admitted only for a receipt that names
 /// a signed-origin listener's identity. Every receipt that names one must
 /// name the current policy's digest and certificate pin.
@@ -808,15 +869,16 @@ pub enum ConsentAuthorization<'a> {
 ///
 /// - Approval: a key-length mismatch (`approval.key_length_error`), a hash-decode
 ///   failure (`approval.sha256_hex_error`), a binding mismatch
-///   (`approval.binding_mismatch`), an unattestable `entry.kind`
-///   (`approval.wrong_kind`), or a classic entry whose stored digest is not
-///   the digest of its envelope or whose envelope does not decode,
-///   or a rule proposal whose terms disagree with its digest
-///   (`approval.entry_inconsistent`).
-///   `ApprovalKind::Rejected` and `ApprovalKind::Consumed` are tombstones and
-///   can never be attested.
-/// - A stored payment destination that is not a canonical G account or M
-///   address (`approval.entry_inconsistent`), before any row or store change.
+///   (`approval.binding_mismatch`), or an unattestable `entry.kind`
+///   (`approval.wrong_kind`). A standard x402 payment approval from any surface
+///   other than [`Surface::Cli`] also refuses with `approval.wrong_kind`.
+/// - A classic entry whose stored digest disagrees with its envelope or whose
+///   envelope does not decode, or a rule proposal whose terms disagree with its
+///   digest (`approval.entry_inconsistent`). `ApprovalKind::Rejected` and
+///   `ApprovalKind::Consumed` are tombstones and can never be attested.
+/// - A stored destination refused by [`super::verify_stored_destination`]
+///   (`approval.entry_inconsistent`), before authorization dispatch or any row
+///   or store change.
 /// - A surface and approver that do not belong together, or a remote
 ///   approver whose credential ID is malformed (`approval.user_mismatch`).
 /// - An entry that changed since validation: `approval.not_found`,
@@ -969,7 +1031,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 home_domain.as_deref(),
                 chain.network_passphrase(),
             )?;
-            attest_envelope_and_persist::<STRICT>(
+            persist_standard_consent::<STRICT>(
                 store,
                 entry,
                 key_arr,
@@ -979,8 +1041,10 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 approver,
                 operator_credential_id_b64url,
                 now_ms,
-                &crate::hex::encode(&subject),
+                subject,
+                Some(crate::hex::encode(&subject)),
                 "stellar_x402_create_payment",
+                AttestationPersistence::Entry,
             )?
         }
 
@@ -1044,9 +1108,8 @@ fn attest_and_persist_impl<const STRICT: bool>(
             amount_max_stroops,
         } => {
             super::toolset_grant::verify_toolset_gate_entry_terms(&entry.kind)?;
-            // A `ToolsetFirstInvokeGate` entry MUST NOT use `record_attestation_on_store`
-            // (which calls `store.record_attestation` and returns `WrongKind`
-            // for this variant) and MUST NOT set
+            // A `ToolsetFirstInvokeGate` entry MUST NOT use `store.record_attestation_at`
+            // (which returns `WrongKind` for this variant) and MUST NOT set
             // `attestation_blob_b64` on the entry (the ToolsetFirstInvokeGate
             // deserialiser rejects it as cross-kind contamination on the next
             // store reload).
@@ -1269,42 +1332,34 @@ fn prepare_attestation<'k>(
             detail: "this request belongs to another profile or network".to_owned(),
         }));
     }
-    let key: &[u8; 32] = key_bytes.try_into().map_err(|_| {
-        WalletError::Approval(ApprovalFailure::KeyLengthError {
-            detail: format!("attestation key must be 32 bytes, got {}", key_bytes.len()),
-        })
-    })?;
+    let key = validate_attestation_key(key_bytes)?;
     let now_ms = timefmt::now_unix_ms().map_err(|e| map_clock_error(&e))?;
     refuse_unless_still_pending(store, entry, now_ms)?;
     Ok((key, now_ms))
 }
 
-/// Refuses unless the locked `store` still holds the pending entry the caller
-/// validated.
-///
-/// The caller validated `validated` earlier, possibly through another store
-/// handle, and another process may have attested, rejected, consumed, or
-/// replaced it since. The same pending entry means the whole `kind` value,
-/// the subject kind, the `process_uid`, and both lifetime fields are equal.
-/// A changed pending entry refuses with `approval.presence_changed`.
-/// Rejected and consumed entries keep their codes. No refused entry writes a row.
-pub(crate) fn refuse_unless_still_pending(
-    store: &PendingApprovalStore,
+fn same_pending_snapshot(a: &PendingApproval, b: &PendingApproval) -> bool {
+    a.kind == b.kind
+        && a.subject_kind == b.subject_kind
+        && a.process_uid == b.process_uid
+        && a.created_at_unix_ms == b.created_at_unix_ms
+        && a.expires_at_unix_ms == b.expires_at_unix_ms
+}
+
+/// Checks that `store` still holds the live, unattested `validated` entry and
+/// returns the current stored entry.
+pub(super) fn checked_pending_entry<'a>(
+    store: &'a PendingApprovalStore,
     validated: &PendingApproval,
     now_ms: u64,
-) -> Result<(), WalletError> {
+) -> Result<&'a PendingApproval, WalletError> {
     store
         .check_payment_recovery(&validated.approval_nonce)
         .map_err(|e| record_error(&e))?;
     let Some(current) = store.get(&validated.approval_nonce) else {
         return Err(record_error(&ApprovalError::NotFound));
     };
-    if current.kind != validated.kind
-        || current.subject_kind != validated.subject_kind
-        || current.process_uid != validated.process_uid
-        || current.created_at_unix_ms != validated.created_at_unix_ms
-        || current.expires_at_unix_ms != validated.expires_at_unix_ms
-    {
+    if !same_pending_snapshot(current, validated) {
         return Err(match current.kind {
             ApprovalKind::Rejected { .. } => rejected_error(),
             ApprovalKind::Consumed { .. } => consumed_error(),
@@ -1322,7 +1377,24 @@ pub(crate) fn refuse_unless_still_pending(
     if current.attestation_blob_b64.is_some() {
         return Err(record_error(&ApprovalError::AlreadyAttested));
     }
-    Ok(())
+    Ok(current)
+}
+
+/// Refuses unless the locked `store` still holds the pending entry the caller
+/// validated.
+///
+/// The caller validated `validated` earlier, possibly through another store
+/// handle, and another process may have attested, rejected, consumed, or
+/// replaced it since. The same pending entry means the whole `kind` value,
+/// the subject kind, the `process_uid`, and both lifetime fields are equal.
+/// A changed pending entry refuses with `approval.presence_changed`.
+/// Rejected and consumed entries keep their codes. No refused entry writes a row.
+pub(super) fn refuse_unless_still_pending(
+    store: &PendingApprovalStore,
+    validated: &PendingApproval,
+    now_ms: u64,
+) -> Result<(), WalletError> {
+    checked_pending_entry(store, validated, now_ms).map(|_| ())
 }
 
 /// Attests a direct protected confirmation of a classic transaction with its
@@ -1336,9 +1408,9 @@ pub(crate) fn refuse_unless_still_pending(
 ///
 /// # Errors
 /// `approval.wrong_kind` for a kind other than a payment, claim or trustline;
-/// `approval.entry_inconsistent`, before the audit sink or any row, when the
-/// stored payment destination is not a canonical G account or M address;
-/// otherwise the errors of the mainnet path of [`attest_and_persist`].
+/// `approval.entry_inconsistent`, before the audit sink or any row, when
+/// [`super::verify_stored_destination`] refuses the stored payment destination;
+/// otherwise the errors of the protected path of [`attest_and_persist`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, sink, tool, policy and proof are each explicit"
@@ -1529,40 +1601,22 @@ fn attest_mainnet_presence<const STRICT: bool>(
             ApprovalFailure::MainnetRemoteUnsupported,
         ));
     }
-    let mismatch = || {
-        WalletError::Approval(ApprovalFailure::BindingMismatch {
-            detail: "this request belongs to another profile or network".to_owned(),
-        })
-    };
     if parts.profile_name != binding.profile_name
         || parts.chain_id != binding.chain_id
         || parts.entry.approval_nonce != entry.approval_nonce
     {
-        return Err(mismatch());
+        return Err(super::presence::binding_mismatch());
     }
     super::presence_policy::require_policy_scope(policy, binding)?;
-    if parts.entry.kind != entry.kind
-        || parts.entry.subject_kind != entry.subject_kind
-        || parts.entry.process_uid != entry.process_uid
-        || parts.entry.created_at_unix_ms != entry.created_at_unix_ms
-        || parts.entry.expires_at_unix_ms != entry.expires_at_unix_ms
-    {
+    if !same_pending_snapshot(&parts.entry, entry) {
         return Err(WalletError::Approval(ApprovalFailure::PresenceChanged));
     }
-    let key: &[u8; 32] = key_bytes.try_into().map_err(|_| {
-        WalletError::Approval(ApprovalFailure::KeyLengthError {
-            detail: format!("attestation key must be 32 bytes, got {}", key_bytes.len()),
-        })
-    })?;
+    let key = validate_attestation_key(key_bytes)?;
     let audit = audit
         .prepare()
         .map_err(|error| audit_writer_refusal(binding.profile_name, &error))?;
     let now_ms = timefmt::now_unix_ms().map_err(|e| map_clock_error(&e))?;
-    refuse_unless_still_pending(store, &parts.entry, now_ms)?;
-    let current = store
-        .get(&parts.entry.approval_nonce)
-        .cloned()
-        .ok_or_else(|| record_error(&ApprovalError::NotFound))?;
+    let current = checked_pending_entry(store, &parts.entry, now_ms)?.clone();
 
     let authority =
         super::presence_policy::MainnetApprovalAuthority::for_profile(binding.profile_name)?;
@@ -1571,21 +1625,13 @@ fn attest_mainnet_presence<const STRICT: bool>(
         None => authority.load_current_compare_only()?,
     };
     if let Some((pin, listener_digest)) = listener {
-        let current = loaded.policy();
-        let current_pin = current
-            .mainnet()
-            .and_then(|body| body.approval_cert_spki_sha256);
-        if listener_digest != current.digest() || current_pin != Some(pin) {
-            return Err(WalletError::Approval(ApprovalFailure::ListenerPolicyStale));
-        }
+        super::presence::verify_listener_policy_current(loaded.policy(), pin, listener_digest)?;
     }
     if loaded.profile().chain_id.caip2_str() != binding.chain_id
         || !loaded.is(policy)
         || !super::presence_policy::same_policy(policy, &parts.policy)
     {
-        return Err(WalletError::Approval(
-            ApprovalFailure::PresencePolicyUnavailable,
-        ));
+        return Err(super::presence::policy_unavailable());
     }
 
     let approver = AttestedApprover::MainnetPasskey {
@@ -1654,12 +1700,12 @@ fn attest_mainnet_presence<const STRICT: bool>(
             let row_instant = std::time::Instant::now();
             #[cfg(test)]
             let row_instant = consent_test_seam::row_instant(&current.approval_nonce, row_instant);
-            if row_instant >= parts.deadline
-                || row_ms < parts.receipt.issued_at_unix_ms()
-                || row_ms >= parts.receipt.expires_at_unix_ms()
-            {
-                return Err(WalletError::Approval(ApprovalFailure::PresenceExpired));
-            }
+            super::presence::check_presence_deadline(
+                &parts.receipt,
+                parts.deadline,
+                row_instant,
+                row_ms,
+            )?;
             let row = AuditEntry::new_mainnet_approval_attested(
                 current.kind.kind_name(),
                 gated_tool,
@@ -1760,20 +1806,6 @@ fn attest_envelope_and_persist<const STRICT: bool>(
         gated_tool,
         AttestationPersistence::Entry,
     )
-}
-
-/// Helper: records an HMAC attestation blob and its approver on the store
-/// entry.
-fn record_attestation_on_store(
-    store: &mut PendingApprovalStore,
-    approval_nonce: &str,
-    attestation_blob: [u8; 32],
-    approver: &AttestedApprover,
-    now_ms: u64,
-) -> Result<(), WalletError> {
-    store
-        .record_attestation_at(approval_nonce, attestation_blob, approver.clone(), now_ms)
-        .map_err(|e| record_error(&e))
 }
 
 /// Writes the consent row through `audit`, fatally.
@@ -2139,15 +2171,16 @@ mod tests {
         store.insert(entry.clone(), now_ms)?;
         std::fs::remove_file(&store_path)?;
         std::fs::create_dir(&store_path)?;
-        let err = record_attestation_on_store(
-            &mut store,
-            &entry.approval_nonce,
-            [0x42; 32],
-            &AttestedApprover::Local,
-            now_ms,
-        )
-        .err()
-        .ok_or("persisting over a directory must refuse")?;
+        let err = store
+            .record_attestation_at(
+                &entry.approval_nonce,
+                [0x42; 32],
+                AttestedApprover::Local,
+                now_ms,
+            )
+            .map_err(|e| record_error(&e))
+            .err()
+            .ok_or("persisting over a directory must refuse")?;
         assert_eq!(err.code(), "approval.record_failed");
         assert!(store_path.is_dir());
         Ok(())
@@ -2388,14 +2421,9 @@ mod tests {
         assert_eq!(err.code(), "approval.user_mismatch");
     }
 
-    /// GATE-IS-REAL: a `PasskeyCredential` identity reaching
-    /// `load_and_validate_entry` — the single production gate every approve
-    /// surface funnels through — is refused when its credential ID is not in
-    /// `allowed_credentials`, even though the entry itself is otherwise valid
-    /// (unexpired, unattested) and the identity carries a verified-assertion
-    /// witness. This pins the fix for the fail-open risk of an always-true
-    /// gate arm: a future regression that stops threading the allowlist (or
-    /// reintroduces an unconditional pass) fails this test.
+    /// `load_and_validate_entry` refuses a `PasskeyCredential` whose
+    /// credential ID is absent from `allowed_credentials`, even with a valid
+    /// entry and verified witness.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_refuses_non_allowlisted_passkey_credential() {
@@ -2420,11 +2448,9 @@ mod tests {
         );
     }
 
-    /// GATE-IS-REAL, positive case: the same gate authorizes a
-    /// `PasskeyCredential` identity whose credential ID IS present in
-    /// `allowed_credentials`, proving the check is a genuine membership test
-    /// rather than always refusing (which would make the earlier test
-    /// vacuous).
+    /// `load_and_validate_entry` accepts a `PasskeyCredential` whose
+    /// credential ID is present in `allowed_credentials` and whose witness is
+    /// bound to the entry nonce.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_accepts_allowlisted_passkey_credential() {
@@ -2446,12 +2472,8 @@ mod tests {
         assert_eq!(validated.approval_nonce, nonce);
     }
 
-    /// ENTRY-BINDING at the `load_and_validate_entry` layer: an allowlisted
-    /// `PasskeyCredential` identity whose witness is bound to a DIFFERENT
-    /// nonce than the entry being loaded is refused, even though the
-    /// credential itself is allowlisted. Proves cross-entry replay is
-    /// impossible through the production gate, not just through the
-    /// `ApproverIdentity` unit tests in `user_id.rs`.
+    /// `load_and_validate_entry` refuses an allowlisted `PasskeyCredential`
+    /// whose witness is bound to a different entry nonce.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_refuses_witness_bound_to_different_entry() {
@@ -2598,6 +2620,36 @@ mod tests {
         assert_eq!(err.code(), "approval.rejected", "unexpected error: {err}");
     }
 
+    fn toolset_gate_entry() -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
+            "my-toolset".to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
+            "XLM".to_owned(),
+            0,
+            1_000_000,
+            process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap()
+    }
+
+    fn mpp_entry(profile: &str) -> PendingApproval {
+        let mut entry = fixtures::mpp_pending();
+        entry.expires_at_unix_ms = entry.created_at_unix_ms + DEFAULT_TTL_MS;
+        if let ApprovalKind::MppChargeSimulated {
+            profile: stored_profile,
+            ..
+        } = &mut entry.kind
+        {
+            profile.clone_into(stored_profile);
+        }
+        fixtures::bind_mpp_entry(entry)
+    }
+
     #[test]
     #[serial_test::serial]
     fn attest_and_persist_toolset_gate_invokes_closure_and_consumes_entry() {
@@ -2608,21 +2660,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut audit_writer = test_audit_writer(&dir);
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let uid = process_uid_for_attestation().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid,
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let now_ms = timefmt::now_unix_ms().expect("clock");
         store.insert(entry.clone(), now_ms).unwrap();
@@ -2664,21 +2702,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut audit_writer = test_audit_writer(&dir);
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let uid = process_uid_for_attestation().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid,
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let now_ms = timefmt::now_unix_ms().expect("clock");
         store.insert(entry.clone(), now_ms).unwrap();
@@ -2858,37 +2882,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn attest_and_persist_rule_proposal_rejected_tombstone_fails_closed() {
-        keyring_mock::install().unwrap();
-        let svc = "stellar-agent-attestation-core-test-rule-proposal-rejected";
-        let raw_key = seed_key_32(svc, "default");
-
-        let dir = TempDir::new().unwrap();
-        let mut audit_writer = test_audit_writer(&dir);
-        let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let entry = make_rule_proposal_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        let now_ms = timefmt::now_unix_ms().expect("clock");
-        store.insert(entry, now_ms).unwrap();
-        store.reject(&nonce, now_ms, 60_000).unwrap();
-
-        let rejected_entry = store.get(&nonce).unwrap().clone();
-        let err = attest_and_persist(
-            &mut store,
-            &rejected_entry,
-            &raw_key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
-            Surface::Cli,
-            ConsentAudit::Writer(&mut audit_writer),
-            ConsentAuthorization::Standard(&AttestedApprover::Local),
-            |_req, _key| Err("must not be called".to_owned()),
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "approval.rejected", "unexpected error: {err}");
-    }
-
-    #[test]
     fn contract_attestation_binds_active_chain() {
         use crate::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
@@ -2980,26 +2973,7 @@ mod tests {
             let mut audit_writer = test_audit_writer(&dir);
             let mut store = PendingApprovalStore::open(dir.path().join("a.toml")).unwrap();
             let now = timefmt::now_unix_ms().unwrap();
-            let mut entry = crate::approval::fixtures::bind_mpp_entry(
-                PendingApproval::new_mpp_charge_pending(
-                    [0x11; 32],
-                    [0x22; 32],
-                    if mismatch_profile { "other" } else { "a" }.to_owned(),
-                    "stellar:testnet".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                    "mcp".to_owned(),
-                    "merchant".to_owned(),
-                    "tools/charge".to_owned(),
-                    "1000000".to_owned(),
-                    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                    now / 1_000 + 3_600,
-                    1_100,
-                    "1000".to_owned(),
-                    DEFAULT_TTL_MS,
-                )
-                .unwrap(),
-            );
+            let mut entry = mpp_entry(if mismatch_profile { "other" } else { "a" });
             store.insert(entry.clone(), now).unwrap();
             if !mismatch_profile
                 && let ApprovalKind::MppChargeSimulated { chain_id, .. } = &mut entry.kind
@@ -3039,7 +3013,6 @@ mod tests {
     /// One pending entry of every attestable kind, labelled.
     fn every_attestable_kind() -> Vec<(&'static str, PendingApproval)> {
         let uid = process_uid_for_attestation().unwrap();
-        let now = timefmt::now_unix_ms().unwrap();
         vec![
             ("PaymentSimulated", make_entry(DEFAULT_TTL_MS)),
             ("X402Payment", x402_entry(None)),
@@ -3056,23 +3029,7 @@ mod tests {
                     DEFAULT_TTL_MS,
                 ),
             ),
-            (
-                "ToolsetFirstInvokeGate",
-                PendingApproval::new_toolset_first_invoke_gate_pending(
-                    "my-toolset".to_owned(),
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                    "1.0.0".to_owned(),
-                    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    "sign-payment".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-                    "XLM".to_owned(),
-                    0,
-                    1_000_000,
-                    uid.clone(),
-                    DEFAULT_TTL_MS,
-                )
-                .unwrap(),
-            ),
+            ("ToolsetFirstInvokeGate", toolset_gate_entry()),
             (
                 "TrustlineClawbackOptIn",
                 PendingApproval::new_trustline_clawback_opt_in_pending(
@@ -3088,29 +3045,7 @@ mod tests {
                 "RuleProposalSimulated",
                 make_rule_proposal_entry(DEFAULT_TTL_MS),
             ),
-            (
-                "MppChargeSimulated",
-                crate::approval::fixtures::bind_mpp_entry(
-                    PendingApproval::new_mpp_charge_pending(
-                        [0x11; 32],
-                        [0x22; 32],
-                        BINDING_PROFILE.to_owned(),
-                        "stellar:testnet".to_owned(),
-                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                        "mcp".to_owned(),
-                        "merchant".to_owned(),
-                        "tools/charge".to_owned(),
-                        "1000000".to_owned(),
-                        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
-                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                        now / 1_000 + 3_600,
-                        1_100,
-                        "1000".to_owned(),
-                        DEFAULT_TTL_MS,
-                    )
-                    .unwrap(),
-                ),
-            ),
+            ("MppChargeSimulated", mpp_entry(BINDING_PROFILE)),
         ]
     }
 
@@ -3252,13 +3187,11 @@ mod tests {
                 assert!(stored.consent_publication.is_none());
                 assert_eq!(blob, (kind != "TrustlineClawbackOptIn").then_some(expected));
                 assert!(row.is_none());
-                let rows: Vec<serde_json::Value> =
-                    std::fs::read_to_string(dir.path().join("audit/audit.jsonl"))
-                        .unwrap()
-                        .lines()
-                        .map(|line| serde_json::from_str(line).unwrap())
-                        .filter(|row: &serde_json::Value| row["tool"] == "approval.attested")
-                        .collect();
+                let log = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
+                let rows: Vec<serde_json::Value> = decode_audit_rows(&log)
+                    .into_iter()
+                    .filter(|row| row["tool"] == "approval.attested")
+                    .collect();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(
                     rows[0]["kind"],
@@ -3827,12 +3760,18 @@ mod tests {
             .is_some_and(|entry| entry.attestation_blob_b64.is_none())
     }
 
-    fn consent_rows(dir: &TempDir) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(dir.path().join("audit").join("audit.jsonl"))
-            .unwrap_or_default()
-            .lines()
+    fn decode_audit_rows(log: &str) -> Vec<serde_json::Value> {
+        log.lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect()
+    }
+
+    fn consent_rows(dir: &TempDir) -> Vec<serde_json::Value> {
+        let log = std::fs::read_to_string(dir.path().join("audit").join("audit.jsonl"))
+            .unwrap_or_default();
+        decode_audit_rows(&log)
+            .into_iter()
             .filter(|row| row["kind"] == "approval_attested")
             .collect()
     }
@@ -4114,12 +4053,18 @@ mod tests {
         fixture: &crate::approval::mainnet_fixtures::MainnetConsentFixture,
     ) {
         use crate::approval::mainnet_fixtures::ATTESTATION_KEY;
+        use crate::audit_log::outbox::MAX_OUTBOX_ROWS;
         use crate::audit_log::writer::MAX_ROW_BYTES;
 
         let policy = fixture.current_policy();
         let (_, entry) = classic_entries().remove(0);
         for (case, rows, gated_tool, expected) in [
-            ("full", 64, "stellar_pay".to_owned(), "audit.outbox_full"),
+            (
+                "full",
+                MAX_OUTBOX_ROWS,
+                "stellar_pay".to_owned(),
+                "audit.outbox_full",
+            ),
             (
                 "oversized",
                 0,
@@ -4508,9 +4453,8 @@ mod tests {
                 &bytes
             ));
             let log = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
-            let rows: Vec<serde_json::Value> = log
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            let rows: Vec<serde_json::Value> = decode_audit_rows(&log)
+                .into_iter()
                 .filter(|row| {
                     row["kind"] == "approval_attested" || row["kind"] == "approval_attested_remote"
                 })
@@ -4521,10 +4465,7 @@ mod tests {
             assert_eq!(row["gated_tool"], "stellar_trustline_commit");
             assert_eq!(
                 row["envelope_sha256_hex"],
-                expected_digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
+                crate::hex::encode(&expected_digest)
             );
             assert_eq!(row["nonce_prefix"], entry.approval_nonce[..8]);
             if let Some(operator) = operator {
@@ -4532,10 +4473,7 @@ mod tests {
                 let digest = crate::approval::envelope_sha256(operator.as_bytes());
                 assert_eq!(
                     row["operator_credential_id_redacted"],
-                    digest[..4]
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
+                    crate::hex::encode(&digest[..4])
                 );
                 assert!(!log.contains(operator));
             } else {
@@ -5696,20 +5634,7 @@ mod tests {
     /// entry before any grant persists.
     fn assert_gate_request_without_fields_is_inconsistent(missing: &[&str]) {
         let dir = TempDir::new().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let path = dir.path().join("legacy.toml");
         let now = crate::timefmt::now_unix_ms().unwrap();
@@ -5768,6 +5693,28 @@ mod tests {
     #[test]
     fn a_gate_request_without_a_package_version_is_inconsistent() {
         assert_gate_request_without_fields_is_inconsistent(&["package_version ="]);
+
+        let gate_kind = |package_version: String| ApprovalKind::ToolsetFirstInvokeGate {
+            toolset_name: "my-toolset".to_owned(),
+            install_id: "a".repeat(32),
+            package_version,
+            package_shasum: "d".repeat(64),
+            capability: "sign-payment".to_owned(),
+            destination: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
+            asset: "XLM".to_owned(),
+            amount_min_stroops: 0,
+            amount_max_stroops: 1_000_000,
+        };
+        let at_limit = format!("1.0.0-{}", "a".repeat(58));
+        assert_eq!(at_limit.len(), 64);
+        crate::approval::toolset_grant::verify_toolset_gate_entry_terms(&gate_kind(at_limit))
+            .unwrap();
+        let over_limit = format!("1.0.0-{}", "a".repeat(59));
+        assert_eq!(over_limit.len(), 65);
+        let error =
+            crate::approval::toolset_grant::verify_toolset_gate_entry_terms(&gate_kind(over_limit))
+                .unwrap_err();
+        assert_eq!(error.code(), "approval.entry_inconsistent");
     }
 
     #[test]
@@ -5776,6 +5723,13 @@ mod tests {
     }
 
     // ── The view subject and view digest ───────────────────────────────────
+
+    fn copy_entry_frame(dst: &mut PendingApproval, src: &PendingApproval) {
+        dst.approval_nonce.clone_from(&src.approval_nonce);
+        dst.process_uid.clone_from(&src.process_uid);
+        dst.created_at_unix_ms = src.created_at_unix_ms;
+        dst.expires_at_unix_ms = src.expires_at_unix_ms;
+    }
 
     /// An entry of the same kind as `entry` whose terms differ, so its
     /// subject differs; nonce, requester and lifetime are copied from
@@ -5847,10 +5801,7 @@ mod tests {
             }
             other => panic!("no other-terms entry for {other}"),
         };
-        other.approval_nonce.clone_from(&entry.approval_nonce);
-        other.process_uid.clone_from(&entry.process_uid);
-        other.created_at_unix_ms = entry.created_at_unix_ms;
-        other.expires_at_unix_ms = entry.expires_at_unix_ms;
+        copy_entry_frame(&mut other, entry);
         other
     }
 
@@ -5972,10 +5923,7 @@ mod tests {
                 (_, Err(err)) => panic!("{kind}: {err}"),
             }
             let mut same_frame = entry.clone();
-            same_frame.approval_nonce.clone_from(&first.approval_nonce);
-            same_frame.process_uid.clone_from(&first.process_uid);
-            same_frame.created_at_unix_ms = first.created_at_unix_ms;
-            same_frame.expires_at_unix_ms = first.expires_at_unix_ms;
+            copy_entry_frame(&mut same_frame, first);
             assert!(
                 across_kinds.insert(base_of(&same_frame)),
                 "{kind}: the kind changes the digest"

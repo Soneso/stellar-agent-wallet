@@ -40,11 +40,11 @@ pub const LEGACY_PROTECTIONS_TABLE: &str = "mainnet";
 
 /// Detail reported when a policy document carries both `[protections]` and
 /// `[mainnet]`.
-pub(crate) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
+pub(super) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
     "the policy file holds both [protections] and [mainnet]; keep one table";
 
 /// Keys of the signed protections table, in canonical order.
-pub(crate) const PROTECTIONS_KEYS: &[&str] = &[
+pub(super) const PROTECTIONS_KEYS: &[&str] = &[
     "chain",
     "profile",
     "endpoint_host",
@@ -100,7 +100,7 @@ pub fn has_protections_table(doc: &DocumentMut) -> bool {
 }
 
 /// Keys of the previous owner's rotation statement, in canonical order.
-pub(crate) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
+pub(super) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
 
 /// Keys of the `[signature]` envelope.
 const SIGNATURE_KEYS: &[&str] = &["owner_id", "sig"];
@@ -159,7 +159,7 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
 /// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
 /// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
 /// with them.
-pub(crate) const UNLISTED_KEYS: &[&str] = &[
+const UNLISTED_KEYS: &[&str] = &[
     "mode",
     "per_tx_stroops",
     "per_period_stroops",
@@ -168,11 +168,11 @@ pub(crate) const UNLISTED_KEYS: &[&str] = &[
 ];
 
 /// Keys of one element of a `memo_binding` criterion's `bindings` array.
-pub(crate) const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
+const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
 
 /// Returns the closed key set of the criterion kind `kind`, or `None` when the
 /// loader does not support the kind.
-pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
+fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
     CRITERION_KEY_SETS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -187,9 +187,10 @@ pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// 1. The top level, against the key set of the document's `version`: a
 ///    version 2 document also accepts `sequence`, `engine`, and one of
 ///    `mainnet` or `protections` (both together are refused).
-/// 2. The `[protections]` or `[mainnet]` table, then its
-///    `cross_check_thresholds` table, whose keys must be `native` or a pinned
-///    asset identity.
+/// 2. The `[protections]` or `[mainnet]` table, each entry of
+///    `approval_credentials` for unknown fields, and then its
+///    `cross_check_thresholds` table (whose keys must be `native` or a pinned
+///    asset identity).
 /// 3. The `[signature]` and `[owner_rotation]` tables.
 /// 4. Each rule of a `[[rules]]` array or an inline `rules = [...]` array in
 ///    order, with its `match` table and its criteria (whether an inline
@@ -207,7 +208,10 @@ pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// locations are `rule[1]`, `rule[2].criteria[0]`,
 /// `rule[2].criteria[0].unlisted`, `rule[2].criteria[0].bindings[1]`, `mainnet`,
 /// `mainnet.cross_check_thresholds`, `signature`, `owner_rotation`, and no
-/// location for a top-level key. The rejected key is never part of the detail.
+/// location for a top-level key. Unknown keys in `approval_credentials`
+/// entries report the fixed detail
+/// `mainnet.approval_credentials contains an unknown field`. The rejected key
+/// is never part of the detail.
 ///
 /// [`crate::policy::v1::loader::load_signed_policy`] runs this check before it
 /// verifies the owner signature.
@@ -439,7 +443,7 @@ fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyErro
 /// `location` prefixes the detail in the loader's form; `owner` names the
 /// container in the list of accepted keys. The rejected key is not part of the
 /// detail: a policy key is operator input and may hold a secret.
-pub(crate) fn reject_unknown_keys(
+pub(super) fn reject_unknown_keys(
     table: &dyn TableLike,
     accepted: &[&str],
     location: Option<&str>,

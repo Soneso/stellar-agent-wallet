@@ -427,10 +427,7 @@ mod tests {
     }
 
     fn budget(left: Duration) -> PreSubmitBudget {
-        PreSubmitBudget {
-            deadline: Instant::now().checked_add(left).unwrap(),
-            total: left,
-        }
+        PreSubmitBudget::from_deadline(Instant::now().checked_add(left).unwrap(), left)
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@
 //! if ctx.sep10_sessions is None
 //!     → Err(CriterionEvaluationFailed)   [fail-closed; view required]
 //!
-//! let account_id = ctx.profile.account
+//! let account_id = ctx.profile.mcp_signer_default.account
 //! let now_unix   = ctx.now_ms / 1_000
 //!
 //! if ctx.sep10_sessions.is_active(account_id, now_unix)
@@ -30,14 +30,14 @@
 //!
 //! When the criterion is configured:
 //!
-//! - A missing `sep10_sessions` view is an evaluator error — the criterion
+//! - A missing `sep10_sessions` view is an evaluator error: the criterion
 //!   cannot determine session state without the view.  The operator configured
 //!   this criterion, so the view MUST be wired at the dispatch site.  Absent
 //!   view silently passing would bypass the session guard entirely.
 //!
 //! # Account identity
 //!
-//! The criterion checks `ctx.profile.account` — the agent's own G-strkey.
+//! The criterion checks `ctx.profile.mcp_signer_default.account`, the agent's own G-strkey.
 //! SEP-10 sessions are issued to the requesting account by the anchor, so the
 //! relevant identity is the agent's profile account, not a counterparty.
 //!
@@ -64,7 +64,7 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing view (fail-closed)
 ///
 /// When `ctx.sep10_sessions` is `None`, the criterion returns
-/// [`PolicyError::CriterionEvaluationFailed`] — the operator configured this
+/// [`PolicyError::CriterionEvaluationFailed`]: the operator configured this
 /// criterion so the session view MUST be wired at the dispatch site.
 ///
 /// # Examples
@@ -119,7 +119,7 @@ impl Criterion for Sep10SessionActiveCriterion {
     /// # Errors
     ///
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.sep10_sessions`
-    ///   is `None` — the criterion requires a session view.  **Fail-closed**:
+    ///   is `None`: the criterion requires a session view.  **Fail-closed**:
     ///   absent view does not silently bypass the session guard.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         // Fail-closed: sep10_sessions = None means the dispatch site has not
@@ -136,7 +136,7 @@ impl Criterion for Sep10SessionActiveCriterion {
                     ),
                 })?;
 
-        // The session is checked for the agent's profile account — the entity
+        // The session is checked for the agent's profile account, the entity
         // that authenticates to the anchor via SEP-10.
         let account_id = &ctx.profile.mcp_signer_default.account;
 
@@ -171,34 +171,39 @@ mod tests {
 
     use super::*;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, make_testnet_profile, make_tool as make_named_tool,
+    };
     use crate::policy::v1::{EvalContext, Sep10SessionView};
-    use crate::policy::{DenyReason, McpToolRegistration, PolicyError, ToolDescriptor};
+    use crate::policy::{DenyReason, PolicyError, ToolDescriptor};
     use crate::profile::schema::Profile;
 
     // ── Test helpers ──────────────────────────────────────────────────────────
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
+        make_named_tool("stellar_pay")
     }
 
     fn make_profile() -> Profile {
-        Profile::builder_testnet(
+        make_testnet_profile(
             "svc",
             "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
-            "n-svc",
-            "n-acct",
         )
-        .build()
     }
 
-    fn make_state_store() -> PolicyStateStore {
-        PolicyStateStore::new()
+    fn session_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        args: &'a serde_json::Value,
+        profile: &'a Profile,
+        store: &'a PolicyStateStore,
+        sessions: Option<&'a dyn Sep10SessionView>,
+        now_ms: u64,
+    ) -> EvalContext<'a> {
+        let mut ctx = EvalContext::new(tool, args, "default", profile, store, now_ms);
+        if let Some(view) = sessions {
+            ctx = ctx.with_sep10_sessions(view);
+        }
+        ctx
     }
 
     // ── Mock Sep10SessionView ─────────────────────────────────────────────────
@@ -244,26 +249,9 @@ mod tests {
         let tool = make_tool();
         let profile = make_profile();
         let args = serde_json::Value::Null;
-        let store = make_state_store();
+        let store = PolicyStateStore::new();
 
-        let ctx = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "default",
-            profile: &profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None, // ← not wired
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        };
+        let ctx = session_ctx(&tool, &args, &profile, &store, None, TEST_NOW_MS);
 
         let result = criterion.evaluate(&ctx);
         assert!(
@@ -295,27 +283,17 @@ mod tests {
         let tool = make_tool();
         let profile = make_profile();
         let args = serde_json::Value::Null;
-        let store = make_state_store();
+        let store = PolicyStateStore::new();
         let view = ExpiringView;
 
-        let ctx = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "default",
-            profile: &profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: Some(&view),
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: EXPIRES_AT_UNIX * 1_000 - 1,
-        };
+        let ctx = session_ctx(
+            &tool,
+            &args,
+            &profile,
+            &store,
+            Some(&view),
+            EXPIRES_AT_UNIX * 1_000 - 1,
+        );
 
         let result = criterion.evaluate(&ctx);
         assert!(
@@ -336,27 +314,17 @@ mod tests {
         let tool = make_tool();
         let profile = make_profile();
         let args = serde_json::Value::Null;
-        let store = make_state_store();
+        let store = PolicyStateStore::new();
         let view = ExpiringView;
 
-        let ctx = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "default",
-            profile: &profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: Some(&view),
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: EXPIRES_AT_UNIX * 1_000,
-        };
+        let ctx = session_ctx(
+            &tool,
+            &args,
+            &profile,
+            &store,
+            Some(&view),
+            EXPIRES_AT_UNIX * 1_000,
+        );
 
         let result = criterion.evaluate(&ctx);
         assert!(
@@ -384,7 +352,7 @@ mod tests {
         let tool = make_tool();
         let profile = make_profile();
         let args = serde_json::Value::Null;
-        let store = make_state_store();
+        let store = PolicyStateStore::new();
 
         // Active only for the exact profile account.
         let view = AccountCheckingView {
@@ -392,24 +360,7 @@ mod tests {
             active: true,
         };
 
-        let ctx = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "default",
-            profile: &profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: Some(&view),
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        };
+        let ctx = session_ctx(&tool, &args, &profile, &store, Some(&view), TEST_NOW_MS);
 
         // Must pass because the view is active for the exact profile account.
         assert!(
@@ -418,31 +369,18 @@ mod tests {
         );
 
         // A different profile account → deny.
-        let other_profile = Profile::builder_testnet(
+        let other_profile = make_testnet_profile(
             "svc",
             "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
-            "n-svc",
-            "n-acct",
-        )
-        .build();
-        let ctx2 = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "default",
-            profile: &other_profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: Some(&view),
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        };
+        );
+        let ctx2 = session_ctx(
+            &tool,
+            &args,
+            &other_profile,
+            &store,
+            Some(&view),
+            TEST_NOW_MS,
+        );
 
         assert!(
             matches!(

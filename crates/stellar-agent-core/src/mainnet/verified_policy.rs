@@ -1,10 +1,14 @@
 //! The verified signed policy and loader-checked scope of a profile.
 //!
-//! A [`VerifiedPolicy`](crate::mainnet::verified_policy::VerifiedPolicy) is produced by the policy
-//! loader after it has checked
-//! the owner's signature over the canonical policy bytes, and nowhere else:
-//! its constructor is crate-private and its fields are private, so holding
-//! one means the loader accepted the document it describes.
+//! In normal builds (without `cfg(test)` or `feature = "test-helpers"`), a
+//! [`VerifiedPolicy`](crate::mainnet::verified_policy::VerifiedPolicy) is
+//! produced only by the policy loader after verifying the owner's signature
+//! over the canonical policy bytes: its constructor is crate-private and its
+//! fields are private, so holding one means the loader accepted the document.
+//! When `cfg(test)` or `feature = "test-helpers"` is enabled,
+//! `VerifiedPolicy::for_test` constructs a fixture policy with a caller-supplied
+//! digest and engine, and `VerifiedPolicy::with_engine_for_test` replaces the
+//! engine on an existing instance.
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
@@ -92,23 +96,11 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.sequence; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `digest` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.digest; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
 /// ```
 ///
 /// The `owner` field cannot be projected outside this crate.
@@ -118,12 +110,6 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.owner; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `engine` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
@@ -131,23 +117,11 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.engine; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `mainnet` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.mainnet; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
 /// ```
 ///
 #[derive(Clone)]
@@ -180,14 +154,12 @@ impl std::fmt::Debug for VerifiedPolicy {
 /// the pin stores it, and it is the epoch of every `total_budget` allocation,
 /// so each of these reads one function.
 pub(crate) fn policy_digest(canonical_bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(canonical_bytes).as_bytes()
+    crate::policy::v1::signature::digest(canonical_bytes)
 }
 
 impl VerifiedPolicy {
-    /// Records the policy the loader verified: the signed `sequence` (`0` for
-    /// a version 1 document), the `canonical_bytes` the signature covers, the
-    /// verifying `owner` key, the engine built from the document, and its
-    /// mainnet section and optional contract total fee bound.
+    /// Records the policy the loader verified, together with the protection
+    /// scope the loader checked.
     ///
     /// The digest is [`policy_digest`] of `canonical_bytes`.
     pub(crate) fn from_verified(

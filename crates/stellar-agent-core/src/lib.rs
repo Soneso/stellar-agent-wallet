@@ -1,9 +1,10 @@
-//! Stellar agent wallet — core library.
+//! Stellar agent wallet: core library.
 //!
-//! Primary public API for the synchronous, runtime-free layer of the Stellar
-//! agent wallet.  External consumers embed this crate alongside
-//! `stellar-agent-network` to sign and submit transactions without spawning
-//! the CLI subprocess — see `examples/embed/` for a complete walkthrough.
+//! Primary public API for the mostly synchronous layer of the Stellar
+//! agent wallet. This crate creates no async runtime of its own, and
+//! [`rpc_budget::bound_stage`] is async and requires a Tokio runtime.
+//! External consumers pair this crate with `stellar-agent-network` to sign
+//! and submit transactions without spawning the CLI subprocess.
 //!
 //! # What this crate does
 //!
@@ -17,10 +18,11 @@
 //!
 //! # Primary consumers
 //!
-//! - `stellar-agent-cli` — the command-line binary.
-//! - `stellar-agent-mcp` — the MCP server binary.
-//! - External embedders — pair with `stellar-agent-network`; see
-//!   `examples/embed/` for the recommended import pattern.
+//! - `stellar-agent-cli`: builds the `stellar-agent` executable, which runs
+//!   the CLI and the MCP server.
+//! - `stellar-agent-mcp`: library providing the MCP server run by
+//!   `stellar-agent`.
+//! - External embedders: pair with `stellar-agent-network`.
 //!
 //! # Non-goals
 //!
@@ -30,8 +32,8 @@
 //!
 //! # Related crates
 //!
-//! - `stellar-agent-network` — async signing, transaction builder, RPC client.
-//! - `stellar-agent-cli` — CLI binary; thin dispatch layer over both library crates.
+//! - `stellar-agent-network`: async signing, transaction builder, RPC client.
+//! - `stellar-agent-cli`: builds the `stellar-agent` executable for the CLI and MCP server.
 //!
 //! See the [research record](https://github.com/christian-rogobete/stellar-cli-wallet-agents-research)
 //! for architecture, threat model, and requirements.
@@ -39,7 +41,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Wallet-owned approval spine — storage and cryptographic substrate.
+/// Wallet-owned approval spine: storage and cryptographic substrate.
 ///
 /// Provides [`approval::PendingApprovalStore`] (TOML-file-backed, single-writer
 /// store with exclusive advisory lock), the HMAC-SHA256 attestation primitive
@@ -64,7 +66,7 @@ pub mod audit_log;
 /// Public, non-secret constants shared by wallet crates.
 pub mod constants;
 
-/// Compile-time feature state shared by wallet binaries and libraries.
+/// Compile-time feature state shared by the CLI, the MCP server, and workspace libraries.
 pub mod build_info;
 
 /// Typed Stellar amount value and unit-enforcing parsers.
@@ -102,7 +104,7 @@ pub mod http_body;
 /// diagnostics. Callers outside core use the network functions.
 pub mod keyring_errors;
 
-/// Uniform JSON wire-format envelope for all CLI commands, MCP tools, and
+/// Standard JSON wire-format envelope for CLI commands, MCP tools, and
 /// library APIs.  Provides [`envelope::Envelope<T>`] (success and error
 /// response wrapper), [`envelope::EnvelopeError`] (structured error payload),
 /// and [`envelope::OutputFormat`] (the `--output` flag value).
@@ -111,10 +113,9 @@ pub mod envelope;
 pub mod observability;
 
 /// Total wall-clock budget for a sequence of RPC round-trips (a loop, a poll,
-/// or a multi-stage flow), shared by crates that do not depend on
-/// `stellar-agent-smart-account`. See the module documentation for the
-/// single-call-vs-sequence distinction and the relationship to
-/// `stellar-agent-smart-account`'s `PreSubmitBudget`.
+/// or a multi-stage flow), shared across workspace crates. See the module
+/// documentation for the single-call-vs-sequence distinction and
+/// `stellar-agent-smart-account`'s `PreSubmitBudget` adapter.
 pub mod rpc_budget;
 
 /// Policy engine trait, no-op implementation, and typed decision surface.
@@ -132,14 +133,14 @@ pub mod rpc_budget;
 /// fatal startup error rather than a silent first-registration-wins drop.
 pub mod policy;
 
-/// Mainnet proof types core owns: the verified signed policy, the verified
-/// enablement record, and the shared fact-digest layout.
+/// Proofs, decisions, and checked facts that core owns for authorizing
+/// writes on mainnet and on a protected testnet profile.
 pub mod mainnet;
 
 /// Per-profile wallet configuration.
 ///
 /// Provides the figment-backed [`profile::loader`], the [`profile::schema::Profile`]
-/// struct (schema version 2), CAIP-2 chain-ID resolution ([`profile::caip2`]),
+/// struct (schema versions 2 and 3), CAIP-2 chain-ID resolution ([`profile::caip2`]),
 /// version-dispatched migration ([`profile::migrate`]), and the profile-local
 /// submission receipt store ([`profile::receipt`]).
 pub mod profile;
@@ -234,7 +235,7 @@ pub use observability::{
 // `NoopPolicyEngine` is intentionally NOT re-exported flat at the crate root:
 // callers import it via the explicit
 // `stellar_agent_core::policy::NoopPolicyEngine` path so each construction site
-// is individually auditable. A flat re-export here would obscure that.
+// is individually auditable.
 pub use constants::HIGH_VALUE_THRESHOLD_STROOPS;
 pub use policy::{
     ApprovalRequest, BuildRegistryError, Decision, DenyReason, McpToolRegistration, PolicyEngine,

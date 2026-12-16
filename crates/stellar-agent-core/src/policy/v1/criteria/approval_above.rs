@@ -26,7 +26,9 @@ pub struct ApprovalAboveCriterion {
 impl ApprovalAboveCriterion {
     /// Constructs an approval threshold in the same units as `per_tx_cap`.
     ///
-    /// `asset` is `"native"` for XLM or `"CODE:Gissuer"` for a credit asset.
+    /// `asset` accepts native aliases (`"native"` or `"XLM"`), `"CODE:Gissuer"`
+    /// credit assets, or a contract address (C-strkey); matching uses
+    /// [`crate::policy::v1::asset_equivalence::assets_equivalent`].
     /// The policy loader validates that `max_stroops` is positive.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {
@@ -91,10 +93,11 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
     use super::*;
+    use crate::policy::ToolValueKind;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::v1::value::derive_value_class;
-    use crate::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_derived_ctx, make_profile, make_tool_with_kind,
+    };
 
     #[test]
     #[serial_test::serial]
@@ -103,35 +106,12 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let criterion = ApprovalAboveCriterion::new("native".into(), 100);
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        });
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
+        let profile = make_profile();
         let store = PolicyStateStore::new();
         for amount in [25, 100, 150] {
             let args = serde_json::json!({"asset": "native", "amount_stroops": amount.to_string()});
-            let ctx = EvalContext {
-                tool: &tool,
-                args: &args,
-                profile_name: "alice",
-                profile: &profile,
-                value: derive_value_class(&tool.name, &args),
-                account_view: None,
-                identity_view: None,
-                quorum: None,
-                counterparty_cache: None,
-                sep10_sessions: None,
-                sep45_sessions: None,
-                state_store: &store,
-                bundle: None,
-                policy_digest: [0; 32],
-                provisional: false,
-                now_ms: 1_700_000_000_000,
-            };
+            let ctx = make_derived_ctx(&tool, &profile, &args, &store);
             if amount <= 100 {
                 assert_eq!(criterion.evaluate(&ctx).unwrap(), None);
                 assert_eq!(criterion.evaluate_decision(&ctx).unwrap(), Decision::Allow);

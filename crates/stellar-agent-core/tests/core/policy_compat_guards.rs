@@ -216,26 +216,40 @@ const ADDRESS_FIXTURES: &[AddressFixture] = &[
     },
 ];
 
+fn load_verified_compat_document(
+    raw: &str,
+    expected_signed: &str,
+    expected_canonical: &str,
+    expected_digest: &str,
+) -> stellar_agent_core::policy::v1::loader::PolicyDocument {
+    let bytes = canonical_bytes(raw).unwrap();
+    assert_eq!(bytes, expected_canonical.as_bytes());
+    assert_eq!(blake3::hash(&bytes).to_hex().as_str(), expected_digest);
+    assert_eq!(signed(raw, &owner_key()), expected_signed);
+    load_signed_policy_text(
+        expected_signed,
+        "operator",
+        &owner_key().verifying_key().to_bytes(),
+        TESTNET_PASSPHRASE,
+    )
+    .unwrap()
+}
+
 fn address_engine(name: &str) -> stellar_agent_core::PolicyEngineV1 {
     let fixture = ADDRESS_FIXTURES
         .iter()
         .find(|fixture| fixture.name == name)
         .unwrap();
-    let bytes = canonical_bytes(fixture.raw).unwrap();
-    assert_eq!(bytes, fixture.canonical.as_bytes());
-    assert_eq!(blake3::hash(&bytes).to_hex().as_str(), fixture.digest);
-    assert_eq!(signed(fixture.raw, &owner_key()), fixture.signed);
+    let document = load_verified_compat_document(
+        fixture.raw,
+        fixture.signed,
+        fixture.canonical,
+        fixture.digest,
+    );
     assert_eq!(
         canonical_bytes(fixture.signed).unwrap(),
         fixture.canonical.as_bytes()
     );
-    let document = load_signed_policy_text(
-        fixture.signed,
-        "operator",
-        &owner_key().verifying_key().to_bytes(),
-        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-    )
-    .unwrap();
     stellar_agent_core::PolicyEngineV1::new(document, "operator".into())
 }
 
@@ -1000,13 +1014,8 @@ fn signed_x402_muxed_destinations_keep_policy_bytes_and_decisions() {
 
 /// Signs `raw` with `key` over the BLAKE3 digest of its canonical bytes.
 fn signed(raw: &str, key: &SigningKey) -> String {
-    let canonical = canonical_bytes(raw).unwrap();
-    let signature = key.sign(blake3::hash(&canonical).as_bytes());
-    format!(
-        "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-        stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-        stellar_agent_core::hex::encode(&signature.to_bytes())
-    )
+    let owner_id = stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()).to_string();
+    super::sign_policy_toml(raw, key, &owner_id)
 }
 
 #[test]
@@ -1042,19 +1051,6 @@ fn existing_v2_loads_unchanged() {
     );
     let doc = FIXTURE.parse::<DocumentMut>().unwrap();
     mainnet_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
-}
-
-#[test]
-fn existing_v2_canonical_bytes_and_digest_match_literals() {
-    let canonical = canonical_bytes(FIXTURE).unwrap();
-    assert_eq!(
-        String::from_utf8(canonical.clone()).unwrap(),
-        FIXTURE_CANONICAL
-    );
-    assert_eq!(
-        stellar_agent_core::hex::encode(blake3::hash(&canonical).as_bytes()),
-        FIXTURE_DIGEST_HEX
-    );
 }
 
 /// `oracle_host` enters the canonical form as its own line after
@@ -1110,20 +1106,14 @@ fn counterparty_deny_mode_is_byte_identical() {
         "amount_stroops": "50",
     });
     let store = PolicyStateStore::new();
-    let ctx = EvalContext::new(
-        &tool,
-        &args,
-        "operator",
-        &profile,
-        &store,
-        1_700_000_000_000,
-    )
-    .with_value(ValueClass::single(ValueLeg {
-        kind: ActionKind::Payment,
-        amount: Some(50),
-        asset: Some("native".to_owned()),
-        destination: Some(UNLISTED.to_owned()),
-    }));
+    let ctx = EvalContext::new(&tool, &args, "operator", &profile, &store, NOW_MS).with_value(
+        ValueClass::single(ValueLeg {
+            kind: ActionKind::Payment,
+            amount: Some(50),
+            asset: Some("native".to_owned()),
+            destination: Some(UNLISTED.to_owned()),
+        }),
+    );
     let denial: DenyReason = criterion.evaluate(&ctx).unwrap().unwrap();
     assert_eq!(
         serde_json::to_string(&denial).unwrap(),
@@ -1414,9 +1404,6 @@ decision = "allow"
 const SHARED_APPROVAL_DIGEST_HEX: &str =
     "86b3574a446f7c2f3b284698a5b10e865855969323b02fe38e5deed2043f12c9";
 
-/// The G strkey of `[1; 32]`, the recipient of the shared-table decisions.
-const RECIPIENT: &str = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
-
 /// Asserts that `raw` reproduces its literal canonical bytes, digest, and
 /// signed text, and loads the signed text on the test network into an engine.
 fn shared_engine(
@@ -1425,21 +1412,8 @@ fn shared_engine(
     canonical: &str,
     digest_hex: &str,
 ) -> stellar_agent_core::policy::v1::PolicyEngineV1 {
-    let bytes = canonical_bytes(raw).unwrap();
-    assert_eq!(String::from_utf8(bytes.clone()).unwrap(), canonical);
-    assert_eq!(
-        stellar_agent_core::hex::encode(blake3::hash(&bytes).as_bytes()),
-        digest_hex
-    );
     let text = format!("{raw}{signature}");
-    assert_eq!(signed(raw, &owner_key()), text);
-    let document = load_signed_policy_text(
-        &text,
-        "operator",
-        &owner_key().verifying_key().to_bytes(),
-        TESTNET_PASSPHRASE,
-    )
-    .unwrap();
+    let document = load_verified_compat_document(raw, &text, canonical, digest_hex);
     assert_eq!(document.rules.len(), 2);
     stellar_agent_core::policy::v1::PolicyEngineV1::new_with_store(
         document,
@@ -1460,20 +1434,6 @@ fn testnet_tool(name: &'static str) -> ToolDescriptor {
     tool
 }
 
-fn testnet_profile() -> Profile {
-    Profile::builder_testnet_named("operator", "s", "a", "n", "a").build()
-}
-
-/// A native payment of `amount` stroops to [`RECIPIENT`].
-fn native_payment(amount: i128) -> ValueClass {
-    ValueClass::single(ValueLeg {
-        kind: ActionKind::Payment,
-        amount: Some(amount),
-        asset: Some("native".to_owned()),
-        destination: Some(RECIPIENT.to_owned()),
-    })
-}
-
 fn shared_evaluate(
     engine: &stellar_agent_core::policy::v1::PolicyEngineV1,
     tool: &ToolDescriptor,
@@ -1484,8 +1444,8 @@ fn shared_evaluate(
         .evaluate_with_value_full(
             tool,
             &serde_json::Value::Null,
-            &testnet_profile(),
-            native_payment(amount),
+            &address_profile(),
+            address_payment(&address_g(), "native", amount),
             None,
             None,
             None,
@@ -1520,7 +1480,7 @@ fn equal_budget_tables_share_one_counter() {
         engine
             .record_confirmed(
                 &pay,
-                &testnet_profile(),
+                &address_profile(),
                 &ValueClass::Value(evaluation.value_effects.unwrap()),
             )
             .unwrap();

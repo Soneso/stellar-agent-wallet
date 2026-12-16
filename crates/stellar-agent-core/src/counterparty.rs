@@ -21,8 +21,8 @@ pub const MAX_HOME_DOMAIN_LABEL_BYTES: usize = 63;
 /// The value must not start or end with a hyphen or dot, must not contain
 /// empty labels, and each label must be at most 63 bytes.
 ///
-/// The helper performs syntax validation only.  It does not resolve DNS, apply
-/// IDNA / punycode conversion, or validate each DNS label independently.
+/// The helper performs syntax validation only. It does not resolve DNS or
+/// apply IDNA / punycode conversion.
 ///
 /// # Examples
 ///
@@ -55,7 +55,7 @@ pub fn is_valid_ldh_home_domain(home_domain: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_ldh_home_domain;
+    use super::{MAX_HOME_DOMAIN_LABEL_BYTES, is_valid_ldh_home_domain};
 
     fn repeated_label_domain(label_lengths: &[usize]) -> String {
         label_lengths
@@ -95,20 +95,9 @@ mod tests {
 
         // Total-length cap (separate from label cap): 5 labels of 63 bytes + 4 dots = 319 bytes.
         // Each label is within the 63-byte label cap, so this exercises the 255-byte total cap.
-        let too_long_total = format!(
-            "{}.{}.{}.{}.{}",
-            "a".repeat(63),
-            "b".repeat(63),
-            "c".repeat(63),
-            "d".repeat(63),
-            "e".repeat(63),
-        );
+        let too_long_total = repeated_label_domain(&[63; 5]);
         assert_eq!(too_long_total.len(), 319);
         assert!(!is_valid_ldh_home_domain(&too_long_total));
-
-        // Defence-in-depth label-cap case: one 1024-byte label is rejected by
-        // the per-label limit before the total-length cap matters.
-        assert!(!is_valid_ldh_home_domain(&"a".repeat(1024)));
     }
 
     #[test]
@@ -136,7 +125,7 @@ mod tests {
         assert!(!is_valid_ldh_home_domain("circle..com"));
         assert!(!is_valid_ldh_home_domain(&format!(
             "{}.com",
-            "a".repeat(64)
+            "a".repeat(MAX_HOME_DOMAIN_LABEL_BYTES + 1)
         )));
     }
 

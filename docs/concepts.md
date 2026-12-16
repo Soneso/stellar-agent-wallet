@@ -251,10 +251,10 @@ policy:
 criteria = [{ kind = "total_budget", asset = "native", max_stroops = 200_0000000 }]
 ```
 
-The allocation never renews with time. A policy with a different signed digest
+The allocation never renews with time. `total_budget` requires a version 2
+policy; version 1 policies reject it. A policy with a different signed digest
 starts a new allocation at zero. Every signing gives a version 2 body a new
-`sequence`, so each signature of it starts a new allocation; signing identical
-version 1 bytes keeps the allocation.
+`sequence`, so each signature starts a new allocation.
 Every spelling of one asset, such as `native` and its asset contract, counts
 against one allocation. The allocation persists across restarts, state
 refreshes, clock changes, and owner resets. A signed, sent, or confirmed debit
@@ -561,8 +561,8 @@ The profile name and CAIP-2 chain id make a blob unverifiable under another prof
 A layout change bumps the tag; blobs under the previous tag do not verify.
 Standard pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time, and expiry, then the approver, which is the local operator or the operator credential the remote-approval listener verified.
 Standard testnet MCP commits require version 4; every other attestation version refuses, including protected consent retained after disabling protection.
-Mainnet consent to an envelope uses version 5, under the tag `stellar-agent-approval-attestation:v5`: the version 4 fields with a mainnet passkey approver, which names the approval credential's ID, followed by the SHA-256 digest of the stored presence receipt.
-Mainnet consent to a canonical intent digest uses version 6, under the tag `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest in the subject slot.
+Protected consent on either supported chain uses version 5 for an envelope, under the tag `stellar-agent-approval-attestation:v5`. It extends version 4 with a mainnet passkey approver naming the credential ID and the SHA-256 digest of the stored presence receipt.
+Protected consent to a canonical intent digest uses version 6, under the tag `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest in the subject slot.
 The receipt holds a consent request ID, the random challenge input, the policy sequence, digest, and owner, the expected origin, the issue, expiry, and verification times, and the raw WebAuthn assertion.
 The consent request ID names one ceremony; the approval nonce names the pending action.
 The commit witness verifies the receipt again: it recomputes the challenge from the stored record and binding, checks the raw assertion under the credential key of the current signed policy, and requires that policy to be the one the receipt names.
@@ -649,11 +649,11 @@ Raw argument **values are never logged**: `arg_keys` holds only their key names.
 
 ### Tamper evidence
 
-Each entry's hash is computed over its own canonical JSON (with the previous-hash field treated as empty) concatenated with the previous entry's hash, chaining every entry to the one before it. The first entry of the very first file chains off a fixed zero block; the first entry of each later file chains off the prior file's rotation-handoff entry. Each file also carries a `root_hmac` sidecar signing the chain root with the profile's audit key.
+Each entry's hash is the SHA-256 of its canonical JSON concatenated with the 32 raw bytes of the previous entry's hash. The canonical body sets `previous_entry_hash` to `""` and omits `entry_tag`. The first entry of the very first file chains off a fixed zero block; each later file chains off the prior file's rotation-handoff entry. Under keyed operation, each file also carries a `root_hmac` sidecar signing the chain root with the profile's audit key. Unkeyed writers write neither the sidecar nor entry tags.
 
-A writer that holds the audit key also stores an `entry_tag` on every entry: an HMAC-SHA256 over the entry's hash under a key derived from the audit key. The tag is left out of the hashed body, so entry hashes are the same with or without it. The first keyed acquisition of a log appends an `audit_entry_tags_started` row; from that row on, every entry must carry a valid tag, and keyed writers refuse a tail without one.
+A writer that holds the audit key also stores an `entry_tag` on every entry: an HMAC-SHA256 over the entry's hash under a key derived from the audit key. The tag sits outside the hashed body, so entry hashes match with or without it. The first keyed acquisition appends an `audit_entry_tags_started` row, and keyed writers refuse an unauthenticated tail past it. Every later entry must carry a valid tag, except where an `audit_entries_quarantined` row or an open-repair `audit_entry_tags_rekeyed` row covers prior entries with warnings.
 
-`audit verify` walks the files oldest-first and checks that each entry's recorded previous-hash matches the recomputed prior-entry hash, that each file's first entry chains correctly across the rotation boundary, that each rotation handoff names the actual next file (defeating file-substitution), and, when an HMAC key is supplied, that the chain-root sidecar verifies and that every entry past the boundary row carries a valid entry tag. `audit verify --profile` reports the tag check as `entry_tags_verified` and `entry_tags_boundary`; without `--profile` no tag is checked. Verification failures use a closed set of wire codes (for example `audit.chain_broken`, `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.entry_tag_invalid`), with line and file detail kept out of the code.
+`audit verify` walks the files oldest-first and checks each entry's `previous_entry_hash` against the recomputed prior-entry hash. It checks cross-file chain bridges and confirms that each rotation handoff names that rotated file's own archive basename, defeating file substitution. When an HMAC key is supplied, it verifies each non-empty file's chain-root sidecar and checks entry tags past the boundary row, subject to quarantine and open-repair rekey warnings. `audit verify --profile` reports the tag check as `entry_tags_verified` and `entry_tags_boundary`; without `--profile` no tag is checked. Verification failures use a closed set of wire codes (for example `audit.chain_broken`, `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.entry_tag_invalid`), with line and file detail kept out of the code.
 
 ### Fail-closed on an unminted audit key
 

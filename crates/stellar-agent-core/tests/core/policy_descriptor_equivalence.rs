@@ -1,15 +1,9 @@
-//! Descriptor-read vs args-read equivalence for the migrated pay/create value
-//! criteria.
+//! Descriptor-derived value-leg evaluation for `per_tx_cap`, `per_period_cap`,
+//! `minimum_reserve`, and `counterparty_allowlist` on `stellar_pay` and
+//! `stellar_create_account`.
 //!
-//! Step 2 of the value-descriptor migration flips `per_tx_cap`,
-//! `per_period_cap`, `minimum_reserve`, and `counterparty_allowlist` to read
-//! the typed value leg (derived at the gate from `args`) instead of parsing
-//! `args` directly, for `stellar_pay` / `stellar_create_account` only. These
-//! tests pin that the descriptor-read decision equals the decision the same
-//! `args` imply, at the representative allow/deny boundaries the brief calls
-//! out (cap boundary, reserve, allowlist hit/miss). The full per-criterion
-//! suite (which encodes the args → decision expectations) passing unchanged is
-//! the broader neutrality proof; this file is the focused demonstration.
+//! Each test constructs an `EvalContext` with `derive_value_class` and checks
+//! allow and deny outcomes at cap, reserve, and allowlist boundaries.
 
 #![allow(
     clippy::unwrap_used,
@@ -35,6 +29,7 @@ use stellar_agent_core::profile::schema::Profile;
 
 const G_ALLOWED: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const G_DENIED: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
+const NOW_MS: u64 = 1_700_000_000_000;
 
 fn tool(name: &'static str) -> ToolDescriptor {
     ToolDescriptor::from_registration(&McpToolRegistration {
@@ -51,14 +46,14 @@ fn profile() -> Profile {
 }
 
 /// Builds a ctx whose value is derived from `args` exactly as the dispatch gate
-/// derives it — the descriptor-read path under test.
+/// derives it: the descriptor-read path under test.
 fn descriptor_ctx<'a>(
     tool: &'a ToolDescriptor,
     args: &'a Value,
     profile: &'a Profile,
     store: &'a PolicyStateStore,
 ) -> EvalContext<'a> {
-    EvalContext::new(tool, args, "alice", profile, store, 1_700_000_000_000)
+    EvalContext::new(tool, args, "alice", profile, store, NOW_MS)
         .with_value(derive_value_class(tool.name.as_str(), args))
 }
 
@@ -325,17 +320,7 @@ fn engine_derives_descriptor_and_denies_over_cap_pay() {
     let args =
         json!({ "amount_stroops": "1500000000", "asset": "native", "destination": G_ALLOWED });
     let decision = engine
-        .evaluate(
-            &t,
-            &args,
-            &profile,
-            None,
-            None,
-            None,
-            None,
-            None,
-            1_700_000_000_000,
-        )
+        .evaluate(&t, &args, &profile, None, None, None, None, None, NOW_MS)
         .unwrap();
     assert!(
         matches!(

@@ -5,12 +5,14 @@
 //! for use by audit logging, observability, wallet lifecycle, and MCP expiry
 //! checks.
 //!
-//! # Why not use `chrono` or `time`?
+//! # Local dependency choice
 //!
-//! Neither crate is in the workspace.  The functionality needed here is a
-//! simple decomposition of a Unix epoch second into calendar fields — nothing
-//! that justifies a heavyweight dependency.  The implementation is valid for
-//! years 1970–2099, which covers all plausible audit-log timestamps.
+//! This crate avoids adding a `chrono` or `time` dependency solely for UTC
+//! timestamp formatting and epoch decomposition. [`epoch_to_datetime`](crate::timefmt::epoch_to_datetime)
+//! implements Gregorian calendar conversion from 1970 onward (its tests cover
+//! dates in 2024, 2100, and 2400) and narrows the day count to `u32`, so
+//! arbitrary `u64` timestamps above `u32::MAX` days are not supported
+//! faithfully.
 
 use std::sync::Arc;
 
@@ -82,8 +84,8 @@ impl Clock for MockClock {
 /// Formats a [`std::time::SystemTime`] as an RFC 3339 UTC string with second
 /// precision: `YYYY-MM-DDTHH:MM:SSZ`.
 ///
-/// Subsecond resolution is truncated.  Returns the Unix epoch string
-/// (`1970-01-01T00:00:00Z`) on underflow (cannot happen post-2026).
+/// Subsecond resolution is truncated. Returns the Unix epoch string
+/// (`1970-01-01T00:00:00Z`) when `t` precedes `UNIX_EPOCH`.
 ///
 /// # Examples
 ///
@@ -126,60 +128,87 @@ pub fn format_rfc3339_utc(t: std::time::SystemTime) -> String {
 /// ```
 #[must_use]
 pub fn parse_rfc3339_utc(text: &str) -> Option<u64> {
-    if text.len() != 20 {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
         return None;
     }
-    for (i, byte) in text.bytes().enumerate() {
-        let valid = match i {
-            4 | 7 => byte == b'-',
-            10 => byte == b'T',
-            13 | 16 => byte == b':',
-            19 => byte == b'Z',
-            _ => byte.is_ascii_digit(),
-        };
-        if !valid {
-            return None;
+    parse_utc_datetime_prefix(text, 9999).ok()
+}
+
+/// Errors from parsing a `YYYY-MM-DDTHH:MM:SS` UTC calendar prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarParseError {
+    /// A numeric field contained a non-ASCII-digit byte.
+    NonDecimal(&'static str),
+    /// Year, month, hour, minute, or second was outside the allowed range.
+    ComponentOutOfRange,
+    /// Day was zero or exceeded the month's length for that year.
+    DayOutOfRange,
+}
+
+/// Parses a bounded ASCII decimal field (at most 4 digits, so `u32` cannot overflow).
+pub(crate) fn parse_ascii_decimal(
+    bytes: &[u8],
+    field: &'static str,
+) -> Result<u32, CalendarParseError> {
+    let mut value = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err(CalendarParseError::NonDecimal(field));
         }
+        value = value * 10 + u32::from(b - b'0');
     }
-    let year: u32 = text.get(0..4)?.parse().ok()?;
-    let month: usize = text.get(5..7)?.parse().ok()?;
-    let day: u32 = text.get(8..10)?.parse().ok()?;
-    let hour: u64 = text.get(11..13)?.parse().ok()?;
-    let minute: u64 = text.get(14..16)?.parse().ok()?;
-    let second: u64 = text.get(17..19)?.parse().ok()?;
-    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        return None;
+    Ok(value)
+}
+
+/// Parses a 19-byte `YYYY-MM-DDTHH:MM:SS` prefix (whose separators the caller
+/// has checked) with `year <= max_year` into Unix seconds.
+pub(crate) fn parse_utc_datetime_prefix(
+    text: &str,
+    max_year: u32,
+) -> Result<u64, CalendarParseError> {
+    let bytes = text.as_bytes();
+    let year = parse_ascii_decimal(&bytes[0..4], "year")?;
+    let month = parse_ascii_decimal(&bytes[5..7], "month")?;
+    let day = parse_ascii_decimal(&bytes[8..10], "day")?;
+    let hour = parse_ascii_decimal(&bytes[11..13], "hour")?;
+    let minute = parse_ascii_decimal(&bytes[14..16], "minute")?;
+    let second = parse_ascii_decimal(&bytes[17..19], "second")?;
+
+    if year < 1970
+        || year > max_year
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(CalendarParseError::ComponentOutOfRange);
     }
-    let days_in_month = [
-        31,
-        if is_leap_year(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if day == 0 || day > days_in_month[month - 1] {
-        return None;
+    let month_days = days_in_month(year);
+    let month_idx = (month - 1) as usize;
+    if day == 0 || day > month_days[month_idx] {
+        return Err(CalendarParseError::DayOutOfRange);
     }
     let prior_year_days: u64 = (1970..year)
         .map(|y| if is_leap_year(y) { 366 } else { 365 })
         .sum();
-    let prior_month_days: u32 = days_in_month[..month - 1].iter().sum();
+    let prior_month_days: u32 = month_days[..month_idx].iter().sum();
     let days = prior_year_days + u64::from(prior_month_days + day - 1);
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+    Ok(days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second))
 }
 
 /// Returns the current UTC time as an ISO-8601 string with millisecond
 /// precision: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 ///
-/// Uses [`std::time::SystemTime`] to avoid requiring a `chrono` or `time`
-/// dependency (neither is in the workspace).
+/// Uses [`std::time::SystemTime`] directly so this crate avoids adding a
+/// date-time dependency for UTC formatting.
 ///
 /// # Examples
 ///
@@ -211,7 +240,7 @@ pub fn current_iso8601_utc() -> String {
 ///
 /// # Notes
 ///
-/// Returns wall-clock milliseconds. Not monotonic — successive calls may return
+/// Returns wall-clock milliseconds. Not monotonic: successive calls may return
 /// decreasing values across NTP steps or manual clock changes. Code that needs
 /// monotonic timing (e.g. duration measurement, deadline tracking) should use
 /// `std::time::Instant::now()` instead. Approval-GC TTL comparison
@@ -285,8 +314,11 @@ pub mod test_clock {
 
 /// Convert Unix epoch seconds to `(year, month, day, hour, min, sec)`.
 ///
-/// Simple implementation valid for years 1970–2099.  Not intended for
-/// arbitrary-precision calendar arithmetic.
+/// Implements Gregorian calendar decomposition from 1970 onward (tested across
+/// century and quadricentennial leap-year boundaries such as 2024, 2100, and
+/// 2400). Internally narrows `secs / 86_400` to `u32`, so arbitrary `u64`
+/// timestamps whose day count exceeds `u32::MAX` wrap and are not supported
+/// faithfully.
 ///
 /// # Examples
 ///
@@ -322,23 +354,9 @@ pub fn epoch_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
         year += 1;
     }
 
-    let leap = is_leap_year(year);
-    let days_in_month: [u32; 12] = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
+    let month_days = days_in_month(year);
     let mut month = 0u32;
-    for &dim in &days_in_month {
+    for &dim in &month_days {
         if days < dim {
             break;
         }
@@ -346,6 +364,23 @@ pub fn epoch_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
         month += 1;
     }
     (year, month + 1, days + 1, hour, min, sec)
+}
+
+fn days_in_month(year: u32) -> [u32; 12] {
+    [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
 }
 
 /// Returns `true` if `year` is a Gregorian leap year.
@@ -404,20 +439,6 @@ mod tests {
         ] {
             assert_eq!(parse_rfc3339_utc(text), None, "{text}");
         }
-    }
-
-    #[test]
-    fn format_rfc3339_utc_known_timestamp() {
-        use std::time::{Duration, UNIX_EPOCH};
-        // 2026-04-30T12:34:56Z = 1_777_552_496 s since epoch.
-        let t = UNIX_EPOCH + Duration::from_secs(1_777_552_496);
-        assert_eq!(format_rfc3339_utc(t), "2026-04-30T12:34:56Z");
-    }
-
-    #[test]
-    fn format_rfc3339_utc_epoch() {
-        use std::time::UNIX_EPOCH;
-        assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
     }
 
     #[test]

@@ -62,8 +62,7 @@ impl PaymentAccount {
             | Strkey::ClaimableBalance(_)
             | Strkey::MuxedContract(_) => return Err(invalid()),
         };
-        // This check is defense in depth: the strkey decoder refuses other
-        // spellings, and re-encoding keeps one spelling if a decoder admits more.
+        // Re-encoding equality enforces one canonical spelling.
         if strkey.to_string().as_str() != address {
             return Err(invalid());
         }

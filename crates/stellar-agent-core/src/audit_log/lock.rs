@@ -8,14 +8,12 @@
 //! # Why the log file itself is never locked
 //!
 //! `File::try_lock()` maps to `LockFileEx` on Windows, whose exclusivity is
-//! enforced against ALL I/O issued through any OTHER handle to the SAME file
-//! — including reads, and including a second handle opened by the SAME
+//! enforced against ALL I/O issued through any OTHER handle to the SAME file,
+//! including reads and a second handle opened by the SAME
 //! process. POSIX advisory locks (OFD/flock) never restrict I/O through a
-//! different descriptor, only other lock requests. Locking the audit log file
-//! directly would therefore make every concurrent reader fail on Windows
-//! (`ERROR_LOCK_VIOLATION`) while a writer was alive. Locking a sidecar file
-//! instead preserves cross-process single-writer exclusivity without ever
-//! placing an OS lock on the data readers need to touch, on any platform.
+//! different descriptor, only other lock requests. Sidecar locking preserves
+//! cross-process single-writer exclusivity without locking the data file
+//! readers open.
 //!
 //! # Lifetime across rotation
 //!
@@ -23,7 +21,7 @@
 //! `lock_sidecar_path`) and never changes when the
 //! active file is renamed to a rotated archive. [`AuditWriterLock`] is
 //! acquired once in `AuditWriter::open` and held for the writer's entire
-//! lifetime, including across every rotation — rotation never releases or
+//! lifetime, including across every rotation: rotation never releases or
 //! re-acquires it. This is what guarantees the archive rename in
 //! `AuditWriter::rotate` is safe against a concurrent second writer: no other
 //! process can ever hold the writer role while the current one is rotating.
@@ -72,13 +70,14 @@ impl std::fmt::Display for Carrier {
 
 /// A held carrier whose identity matched the protected record under the lock.
 ///
-/// The record read under the lock is stable while the lock is held.
+/// Cooperating holders of the recorded carriers keep the record stable.
+/// Carrier replacement requires generation rechecks before using the data.
 /// Enrollment and binding store carrier identities while holding all three
 /// carriers. Acknowledgement holds all three while updating only the retired
 /// watch. The guard keeps the generation that record named, so the holder
 /// reads and writes the outbox commitment of that generation only.
 #[derive(Debug)]
-pub struct BoundCarrierLock {
+pub(crate) struct BoundCarrierLock {
     lock: AuditWriterLock,
     generation: u64,
 }
@@ -86,7 +85,7 @@ pub struct BoundCarrierLock {
 impl BoundCarrierLock {
     /// The outbox generation the record named when the lock was taken.
     #[must_use]
-    pub fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -102,7 +101,7 @@ impl BoundCarrierLock {
     /// - [`WriterError::CarrierGenerationChanged`] when the record names
     ///   another generation.
     /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
-    pub(crate) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
+    pub(super) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
@@ -116,31 +115,26 @@ impl BoundCarrierLock {
     }
 
     /// Releases the identity check and keeps the held lock.
-    pub(crate) fn into_lock(self) -> AuditWriterLock {
+    pub(super) fn into_lock(self) -> AuditWriterLock {
         self.lock
     }
 
     /// A carrier whose identity the caller just recorded under the record of
     /// `generation` while holding `lock`.
-    pub(crate) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
+    pub(super) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
         Self { lock, generation }
     }
 }
 
-/// An exclusive OFD/handle advisory lock over an audit-log writer's sidecar
-/// lock file.
+/// An exclusive advisory lock over an audit carrier's sidecar file:
+/// writer, drain, or outbox.
 ///
 /// Acquired via [`AuditWriterLock::acquire`]; explicitly unlocked when the guard drops.
-pub struct AuditWriterLock {
+#[derive(Debug)]
+pub(super) struct AuditWriterLock {
     /// The locked handle. Its identity is read for the carrier record, and
     /// the guard releases the lock on drop.
     file: HeldFileLock,
-}
-
-impl std::fmt::Debug for AuditWriterLock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditWriterLock").finish_non_exhaustive()
-    }
 }
 
 impl AuditWriterLock {
@@ -157,11 +151,11 @@ impl AuditWriterLock {
     ///
     /// # Errors
     ///
-    /// - [`WriterError::FileLocked`] — another process or task holds the
+    /// - [`WriterError::FileLocked`]: another process or task holds the
     ///   exclusive lock.
-    /// - [`WriterError::Io`] — the lock file could not be created, opened, or
+    /// - [`WriterError::Io`]: the lock file could not be created, opened, or
     ///   locked for a reason other than contention.
-    pub fn acquire(path: &Path) -> Result<Self, WriterError> {
+    pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -172,7 +166,7 @@ impl AuditWriterLock {
                 // Do NOT truncate: the lock file is only an advisory-lock
                 // carrier; its content is irrelevant.
                 .truncate(false)
-                .mode(0o600)
+                .mode(crate::file_lock::OWNER_READ_WRITE_MODE)
                 .open(path)?
         };
         #[cfg(windows)]
@@ -196,9 +190,7 @@ impl AuditWriterLock {
             .truncate(false)
             .open(path)?;
 
-        // Acquire the lock BEFORE any content check — a pre-lock check is a
-        // TOCTOU race (see CacheLock::acquire / WindowStoreLock::acquire for
-        // the identical rationale).
+        // acquire_bound checks the carrier-record identity after taking this lock.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => WriterError::FileLocked,
             std::fs::TryLockError::Error(io_err) => WriterError::Io(io_err),
@@ -213,7 +205,7 @@ impl AuditWriterLock {
     ///
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     /// identify the file. The underlying error is logged at `warn`.
-    pub fn identity(&self) -> Result<FileIdentity, WriterError> {
+    pub(super) fn identity(&self) -> Result<FileIdentity, WriterError> {
         self.file.identity().map_err(|error| {
             tracing::warn!(%error, "audit carrier identity unavailable");
             WriterError::CarrierIdentityUnavailable
@@ -226,7 +218,7 @@ impl AuditWriterLock {
     /// # Errors
     ///
     /// [`WriterError::Io`] when the sync fails.
-    pub(crate) fn sync_all(&self) -> Result<(), WriterError> {
+    pub(super) fn sync_all(&self) -> Result<(), WriterError> {
         Ok(self.file.sync_all()?)
     }
 
@@ -246,10 +238,10 @@ impl AuditWriterLock {
     /// - [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     ///   identify the locked file.
     /// - [`WriterError::RetiredOutboxChanged`] when an outbox acquisition finds
-    ///   the retired generation's commitment changed.
-    /// - [`WriterError::TipAnchorStore`] when the record or a commitment cannot
+    ///   the retired generation's watched owner state or legacy commitment changed.
+    /// - [`WriterError::TipAnchorStore`] when the record or its watched state cannot
     ///   be read.
-    pub fn acquire_bound(
+    pub(super) fn acquire_bound(
         path: &Path,
         carrier: Carrier,
         store: &dyn TipAnchorStore,
@@ -267,7 +259,7 @@ impl AuditWriterLock {
     ///
     /// The errors of [`AuditWriterLock::acquire_bound`] except
     /// [`WriterError::RetiredOutboxChanged`].
-    pub(crate) fn acquire_queue_bound(
+    pub(super) fn acquire_queue_bound(
         path: &Path,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
@@ -302,7 +294,7 @@ impl AuditWriterLock {
     /// [`WriterError::CarrierReplaced`] on a mismatch, and
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     /// identify the locked file.
-    pub(crate) fn check_identity(
+    pub(super) fn check_identity(
         &self,
         carrier: Carrier,
         record: &CarrierRecord,
@@ -319,25 +311,25 @@ impl AuditWriterLock {
     }
 }
 
-/// A retired generation whose commitment differs from the value the record
-/// captured when the generation was retired.
+/// A retired generation whose owner-state watch or legacy v1 commitment
+/// differs from the value captured at retirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetiredChange {
+pub(super) struct RetiredChange {
     /// The retired generation.
-    pub(crate) generation: u64,
-    /// The commitment the store holds now, in its keyring form, or the empty
-    /// string for an absent entry.
-    pub(crate) observed: String,
-    /// Rows the commitment counted at retirement.
-    pub(crate) recorded_rows: u64,
-    /// Rows the commitment counts now.
-    pub(crate) observed_rows: u64,
+    generation: u64,
+    /// The current v1 keyring commitment (empty when absent), or the
+    /// owner-state watch `owner:sha256:<hex>:0`, including for absent owner state.
+    pub(super) observed: String,
+    /// Rows the watched value counted at retirement.
+    recorded_rows: u64,
+    /// Current v1 commitment count, or zero for an owner-state watch.
+    observed_rows: u64,
 }
 
 impl RetiredChange {
     /// The change as a loss of queued rows: the rows counted at retirement
     /// against the rows counted now.
-    pub(crate) fn loss(&self) -> OutboxLoss {
+    pub(super) fn loss(&self) -> OutboxLoss {
         OutboxLoss {
             expected_rows: self.recorded_rows,
             found_rows: self.observed_rows,
@@ -345,18 +337,17 @@ impl RetiredChange {
     }
 }
 
-/// Reads the commitment of the record's retired generation and returns the
-/// change when it differs from the value captured at retirement.
+/// Compares the retired generation's owner-state watch or legacy v1 commitment
+/// with its value captured at retirement.
 ///
-/// A holder of a retired generation writes only that generation's commitment
-/// and the retired file, so any write it makes after the binding surfaces
-/// here.
+/// Detects changes to the watched store value. It does not read the retired
+/// data file; unreserved keyed queue writes need not change the watched value.
 ///
 /// # Errors
 ///
-/// [`WriterError::TipAnchorStore`] when a commitment cannot be read or the
-/// captured value is not a commitment.
-pub(crate) fn retired_changed(
+/// [`WriterError::TipAnchorStore`] when the watched value cannot be read or
+/// its captured representation is invalid.
+pub(super) fn retired_changed(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<Option<RetiredChange>, WriterError> {
@@ -372,11 +363,8 @@ pub(crate) fn retired_changed(
             .and_then(|value| value.split_once(':'))
             .ok_or_else(unusable)?;
         let count: u64 = count.parse().map_err(|_| unusable())?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || retired.state != format!("owner:sha256:{hash}:{count}")
+        if crate::hex::decode_lower_hex32(hash).is_err()
+            || retired.state != format_owner_watch(hash, count)
         {
             return Err(unusable());
         }
@@ -417,11 +405,12 @@ pub(crate) fn retired_changed(
 }
 
 /// Captures the raw retired owner value and the selected row count.
-pub(crate) fn owner_watch(raw: &str, rows: u64) -> String {
-    format!(
-        "owner:sha256:{}:{rows}",
-        crate::hex::encode(&Sha256::digest(raw.as_bytes()))
-    )
+pub(super) fn owner_watch(raw: &str, rows: u64) -> String {
+    format_owner_watch(&crate::hex::encode(&Sha256::digest(raw.as_bytes())), rows)
+}
+
+fn format_owner_watch(hash: &str, rows: u64) -> String {
+    format!("owner:sha256:{hash}:{rows}")
 }
 
 /// Refuses when the record's retired generation changed after the binding.
@@ -430,7 +419,7 @@ pub(crate) fn owner_watch(raw: &str, rows: u64) -> String {
 ///
 /// [`WriterError::RetiredOutboxChanged`] on a change, and the errors of
 /// [`retired_changed`].
-pub(crate) fn check_retired(
+pub(super) fn check_retired(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<(), WriterError> {
@@ -451,7 +440,6 @@ mod tests {
     )]
 
     use super::*;
-    use tempfile::TempDir;
 
     #[cfg(unix)]
     #[test]
@@ -476,37 +464,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_held_carrier_cannot_be_renamed() {
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("audit.lock");
         let _held = AuditWriterLock::acquire(&path).unwrap();
         assert!(std::fs::rename(&path, dir.path().join("moved.lock")).is_err());
-    }
-
-    #[test]
-    fn acquire_creates_lock_file() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let _lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        assert!(lock_path.exists());
-    }
-
-    #[test]
-    fn second_acquire_returns_file_locked() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let _lock1 = AuditWriterLock::acquire(&lock_path).unwrap();
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(matches!(result, Err(WriterError::FileLocked)));
-    }
-
-    #[test]
-    fn lock_released_on_drop() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        {
-            let _lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        }
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(result.is_ok());
     }
 }

@@ -55,7 +55,7 @@ impl Criterion for InnerInvocationCountCapCriterion {
         "inner_invocation_count_cap"
     }
 
-    /// Returns `true` — this criterion inspects the full bundle (all inners)
+    /// Returns `true`: this criterion inspects the full bundle (all inners)
     /// and runs once at bundle-level.  It is skipped at per-inner evaluation;
     /// its `evaluate` already short-circuits with `Ok(None)` when `ctx.bundle`
     /// is `None`.
@@ -67,9 +67,9 @@ impl Criterion for InnerInvocationCountCapCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — `ctx.bundle` is `None` (single-tx path) or the bundle
+    /// - `Ok(None)`: `ctx.bundle` is `None` (single-tx path) or the bundle
     ///   contains at most `max_count` inners.
-    /// - `Ok(Some(DenyReason::InnerInvocationCountCapExceeded { .. }))` — the
+    /// - `Ok(Some(DenyReason::InnerInvocationCountCapExceeded { .. }))`: the
     ///   bundle contains more than `max_count` inners.
     ///
     /// # Errors
@@ -109,62 +109,23 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        generic_inner, make_bundle_ctx as make_ctx_with_bundle, make_profile,
+        make_tool as make_named_tool,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    fn generic_inner() -> InnerOpDescriptor {
-        InnerOpDescriptor::Generic {
-            target: "C-strkey".to_owned(),
-            fn_name: "transfer".to_owned(),
-        }
+        make_named_tool("stellar_multicall")
     }
 
     fn make_inners(count: usize) -> Vec<InnerOpDescriptor> {
-        (0..count).map(|_| generic_inner()).collect()
+        (0..count)
+            .map(|_| generic_inner("C-strkey", "transfer"))
+            .collect()
     }
 
-    fn make_ctx_with_bundle<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-        view: Option<&'a BundleView<'a>>,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
-    }
-
-    /// count=5 vs cap=50 — should pass.
+    /// count=5 vs cap=50: should pass.
     #[test]
     #[serial_test::serial]
     fn count_under_cap_passes() {
@@ -188,7 +149,7 @@ mod tests {
         assert!(result.is_none(), "5 inners vs cap=50 must pass");
     }
 
-    /// count=51 vs cap=50 — should deny.
+    /// count=51 vs cap=50: should deny.
     #[test]
     #[serial_test::serial]
     fn count_over_cap_denies() {

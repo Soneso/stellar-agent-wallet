@@ -25,7 +25,10 @@ pub struct CheckedSizing {
 }
 
 impl CheckedSizing {
-    pub(crate) fn new(basis: SizingBasis, entries: Vec<WindowEntry>) -> Result<Self, PolicyError> {
+    pub(in crate::policy) fn new(
+        basis: SizingBasis,
+        entries: Vec<WindowEntry>,
+    ) -> Result<Self, PolicyError> {
         let valid = match basis {
             SizingBasis::NoApplicableLimit => entries.is_empty(),
             SizingBasis::NoValue | SizingBasis::Unvalued => entries

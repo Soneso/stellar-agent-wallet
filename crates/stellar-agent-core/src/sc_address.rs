@@ -20,11 +20,12 @@
 use sha2::{Digest as _, Sha256};
 use stellar_xdr::{
     AccountId, ContractDataDurability, ContractExecutable, ContractId, ContractIdPreimage,
-    FeeBumpTransactionInnerTx, Hash, HashIdPreimage, HostFunction, InvokeContractArgs, LedgerKey,
-    LedgerKeyContractData, Limits, Operation, OperationBody, PublicKey, RevokeSponsorshipOp,
-    ScAddress, ScMap, ScString, ScVal, SorobanAddressCredentials, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, SorobanDelegateSignature, TransactionEnvelope,
-    TransactionExt, Uint256, WriteXdr,
+    CreateContractArgs, CreateContractArgsV2, FeeBumpTransactionInnerTx, Hash, HashIdPreimage,
+    HostFunction, InvokeContractArgs, LedgerKey, LedgerKeyContractData, Limits, Operation,
+    OperationBody, PublicKey, RevokeSponsorshipOp, ScAddress, ScMap, ScString, ScVal,
+    SorobanAddressCredentials, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+    SorobanCredentials, SorobanDelegateSignature, TransactionEnvelope, TransactionExt, Uint256,
+    WriteXdr,
 };
 
 /// Fixed display text for an [`ScAddress`] that has no account or contract
@@ -144,17 +145,25 @@ fn call_has_muxed_contract(call: &InvokeContractArgs) -> bool {
         || call.args.iter().any(scval_has_muxed_contract)
 }
 
+fn create_contract_has_muxed_contract(create: &CreateContractArgs) -> bool {
+    contract_id_has_muxed_contract(&create.contract_id_preimage)
+        || executable_has_muxed_contract(&create.executable)
+}
+
+fn create_contract_v2_has_muxed_contract(create: &CreateContractArgsV2) -> bool {
+    contract_id_has_muxed_contract(&create.contract_id_preimage)
+        || executable_has_muxed_contract(&create.executable)
+        || create.constructor_args.iter().any(scval_has_muxed_contract)
+}
+
 fn invocation_has_muxed_contract(invocation: &SorobanAuthorizedInvocation) -> bool {
     let found = match &invocation.function {
         SorobanAuthorizedFunction::ContractFn(call) => call_has_muxed_contract(call),
         SorobanAuthorizedFunction::CreateContractHostFn(create) => {
-            contract_id_has_muxed_contract(&create.contract_id_preimage)
-                || executable_has_muxed_contract(&create.executable)
+            create_contract_has_muxed_contract(create)
         }
         SorobanAuthorizedFunction::CreateContractV2HostFn(create) => {
-            contract_id_has_muxed_contract(&create.contract_id_preimage)
-                || executable_has_muxed_contract(&create.executable)
-                || create.constructor_args.iter().any(scval_has_muxed_contract)
+            create_contract_v2_has_muxed_contract(create)
         }
     };
     found
@@ -200,14 +209,9 @@ fn operation_has_muxed_contract(operation: &Operation) -> bool {
         OperationBody::InvokeHostFunction(op) => {
             let found = match &op.host_function {
                 HostFunction::InvokeContract(call) => call_has_muxed_contract(call),
-                HostFunction::CreateContract(create) => {
-                    contract_id_has_muxed_contract(&create.contract_id_preimage)
-                        || executable_has_muxed_contract(&create.executable)
-                }
+                HostFunction::CreateContract(create) => create_contract_has_muxed_contract(create),
                 HostFunction::CreateContractV2(create) => {
-                    contract_id_has_muxed_contract(&create.contract_id_preimage)
-                        || executable_has_muxed_contract(&create.executable)
-                        || create.constructor_args.iter().any(scval_has_muxed_contract)
+                    create_contract_v2_has_muxed_contract(create)
                 }
                 HostFunction::UploadContractWasm(_) => false,
             };

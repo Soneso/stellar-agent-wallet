@@ -4,8 +4,7 @@
 //! while two independent records both admit it: the profile's
 //! `[remote_approval] allowed_credentials` list names its ID, and the
 //! operator-credential store holds its enrolled record. Either record can be
-//! edited while a listener runs or while an approval waits for its commit,
-//! so neither a listener nor a commit keeps a copy of them.
+//! edited while a listener runs, so a listener keeps no copy of them.
 //! [`RemoteApprovalAuthority`] names where the two records live, and each
 //! [`RemoteApprovalAuthority::require_credential`] call reads both again.
 //!
@@ -23,12 +22,12 @@
 //!
 //! # What a check establishes
 //!
-//! A successful check establishes that the credential was authorized when
-//! the two files were read. Editing either file afterwards takes effect at
-//! the next check: the remote listener checks at every login, every
-//! authenticated request and every decision, and the mainnet commit checks
-//! again for every approval a remote credential gave. A check is not a
-//! transaction with the submission that follows it.
+//! A successful check establishes that the credential was authorized on a
+//! standard testnet profile when the two files were read. Protected profiles
+//! refuse this check. Editing either file afterwards takes effect at the
+//! next check in the remote listener (at login and authenticated requests) or
+//! in the approval decision path. A check is not a transaction with the
+//! action that follows it.
 
 use std::path::{Path, PathBuf};
 
@@ -295,29 +294,25 @@ mod tests {
     )]
 
     use super::*;
-    use crate::approval::operator_credentials::OperatorApprovalCredential;
+    use crate::approval::operator_credentials::{
+        test_credential_id_b64 as credential_id, test_enrolled_credential,
+    };
     use crate::profile::schema::{Profile, RemoteApprovalConfig};
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     const RP_ID: &str = "wallet.test.internal";
 
-    fn credential_id(seed: u8) -> String {
-        URL_SAFE_NO_PAD.encode([seed; 16])
-    }
-
     struct Fixture {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         authority: RemoteApprovalAuthority,
     }
 
     impl Fixture {
         fn profile_dir(&self) -> PathBuf {
-            self.dir.path().join("profiles")
+            self.authority.profile_dir().to_path_buf()
         }
 
         fn credentials_path(&self) -> PathBuf {
-            self.dir.path().join("credentials").join("remote.toml")
+            self.authority.credentials_path().to_path_buf()
         }
 
         fn write_profile(&self, edit: impl FnOnce(&mut Profile)) {
@@ -335,18 +330,8 @@ mod tests {
         }
 
         fn enroll(&self, seed: u8) {
-            let mut key = vec![0x04u8; 65];
-            key[1] = seed;
             OperatorApprovalCredentialStore::new(self.credentials_path())
-                .enroll(OperatorApprovalCredential {
-                    credential_id_b64url: credential_id(seed),
-                    public_key_sec1_b64: URL_SAFE_NO_PAD.encode(key),
-                    rp_id: RP_ID.to_owned(),
-                    label: "device".to_owned(),
-                    registered_at_unix_ms: 1,
-                    sign_count: None,
-                    source: crate::approval::OperatorCredentialSource::Enrolled,
-                })
+                .enroll(test_enrolled_credential(seed, RP_ID, "device", 1, seed))
                 .unwrap();
         }
     }
@@ -368,7 +353,10 @@ mod tests {
             dir.path().join("credentials").join("remote.toml"),
         )
         .unwrap();
-        Fixture { dir, authority }
+        Fixture {
+            _dir: dir,
+            authority,
+        }
     }
 
     fn code(result: Result<RemoteApprovalAuthorization, WalletError>) -> &'static str {
@@ -477,15 +465,27 @@ mod tests {
             "approval.remote_authorization_unavailable"
         );
 
+        #[derive(Debug, Clone, Copy)]
+        enum FailureKind {
+            Malformed,
+            Unreadable,
+            Disabled,
+            Absent,
+            RpId,
+            Chain,
+            Empty,
+            Store,
+        }
+
         for change in [
-            "malformed",
-            "unreadable",
-            "disabled",
-            "absent",
-            "rp_id",
-            "chain",
-            "empty",
-            "store",
+            FailureKind::Malformed,
+            FailureKind::Unreadable,
+            FailureKind::Disabled,
+            FailureKind::Absent,
+            FailureKind::RpId,
+            FailureKind::Chain,
+            FailureKind::Empty,
+            FailureKind::Store,
         ] {
             let f = fixture();
             f.allow(std::slice::from_ref(&id));
@@ -494,51 +494,44 @@ mod tests {
                 .require_credential(&id, Caip2::Testnet, Some(RP_ID))
                 .unwrap();
             let profile_path = f.profile_dir().join("remote.toml");
-            let expected = match change {
-                "malformed" => {
+            let (chain, expected) = match change {
+                FailureKind::Malformed => {
                     std::fs::write(&profile_path, "version = 1\n[remote_approval\n").unwrap();
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                "unreadable" => {
+                FailureKind::Unreadable => {
                     std::fs::remove_file(&profile_path).unwrap();
                     std::fs::create_dir(&profile_path).unwrap();
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                "disabled" => {
+                FailureKind::Disabled => {
                     f.write_profile(|p| {
                         p.remote_approval = Some(remote_config(false, RP_ID, vec![id.clone()]));
                     });
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                "absent" => {
+                FailureKind::Absent => {
                     f.write_profile(|p| p.remote_approval = None);
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                "rp_id" => {
+                FailureKind::RpId => {
                     f.write_profile(|p| {
                         p.remote_approval =
                             Some(remote_config(true, "other.test.internal", vec![id.clone()]));
                     });
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                "chain" => {
-                    assert_eq!(
-                        check(&f, Caip2::Mainnet),
-                        "approval.remote_authorization_unavailable"
-                    );
-                    continue;
-                }
-                "empty" => {
+                FailureKind::Chain => (Caip2::Mainnet, "approval.remote_authorization_unavailable"),
+                FailureKind::Empty => {
                     f.allow(&[]);
-                    "approval.operator_credential_revoked"
+                    (Caip2::Testnet, "approval.operator_credential_revoked")
                 }
-                "store" => {
+                FailureKind::Store => {
                     std::fs::write(f.credentials_path(), "credentials = 7\n").unwrap();
-                    "approval.remote_authorization_unavailable"
+                    (Caip2::Testnet, "approval.remote_authorization_unavailable")
                 }
-                _ => unreachable!(),
             };
-            assert_eq!(check(&f, Caip2::Testnet), expected, "{change}");
+            assert_eq!(check(&f, chain), expected, "{change:?}");
         }
     }
 
@@ -594,7 +587,6 @@ mod tests {
                 "approval.operator_credential_revoked"
             );
             profile.protections = Some(ProtectionSetting::MainnetEquivalent);
-            profile.version = profile.protection_requirements().schema_version();
             for chain in [Caip2::Testnet, Caip2::Mainnet] {
                 profile.chain_id = chain;
                 profile.network_passphrase = chain.network_passphrase().to_owned();

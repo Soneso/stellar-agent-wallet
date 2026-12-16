@@ -2,7 +2,7 @@
 //!
 //! A single RPC call against the workspace's Soroban-RPC transport
 //! (`jsonrpsee`, via `StellarRpcClient`) is already bounded at 60 seconds by
-//! the transport itself — a bare `.await` on one call needs no additional
+//! the transport itself; a bare `.await` on one call needs no additional
 //! wrapping. The defect this module addresses is a SEQUENCE of round-trips
 //! (a loop, a poll, or a multi-stage flow) with no bound on the TOTAL wall
 //! time: N sequential calls cost up to N x 60s, unbounded in N when the
@@ -13,15 +13,9 @@
 //! flow; [`crate::rpc_budget::bound_stage`] wraps each stage/iteration against that SAME
 //! deadline, so time already spent in an earlier stage shrinks the budget
 //! left for a later one, rather than each stage re-arming a fresh timeout.
-//! This mirrors `stellar-agent-smart-account`'s `PreSubmitBudget` /
-//! `bound_pre_submit_stage` (introduced for `submit_signed_invoke`'s
-//! fetch/simulate/re-fetch/re-simulate sequence), generalised here so crates
-//! that do not depend on `stellar-agent-smart-account` can share ONE
-//! implementation instead of each re-deriving the pattern. The
-//! smart-account crate's own machinery is left in place (not migrated to
-//! this module in this change) — a mechanical, low-value migration risking
-//! its already-tested behavior; new call sites across the workspace use
-//! this module directly.
+//! `stellar-agent-smart-account`'s `PreSubmitBudget` adapts
+//! [`crate::rpc_budget::SequentialRpcBudget`] and [`crate::rpc_budget::bound_stage`]
+//! for pre-submit deadline checks and timing diagnostics.
 
 use std::time::Duration;
 
@@ -34,9 +28,9 @@ use tokio::time::Instant;
 /// as a plain argument.
 #[derive(Debug, Clone, Copy)]
 pub struct SequentialRpcBudget {
-    /// Absolute instant past which a stage is refused.
+    /// Shared deadline passed to [`bound_stage`] via `tokio::time::timeout_at`.
     pub deadline: Instant,
-    /// The total duration `deadline` was derived from — carried only for the
+    /// The total duration `deadline` was derived from, carried only for the
     /// budget figure in [`SequentialRpcBudgetElapsed`]'s message.
     pub total: Duration,
 }
@@ -68,15 +62,19 @@ pub struct SequentialRpcBudgetElapsed {
 /// re-arming a fresh per-call timeout, so time spent in an earlier stage
 /// (including any non-RPC work between stages) shrinks the budget left for
 /// a later one. Map [`SequentialRpcBudgetElapsed`] to the flow's own typed
-/// timeout/deadline error at the call site — this module mints no error
+/// timeout/deadline error at the call site; this module mints no error
 /// taxonomy of its own beyond the elapsed marker.
 ///
 /// # Errors
 ///
-/// Returns [`SequentialRpcBudgetElapsed`] when `budget.deadline` elapses
-/// before `fut` resolves. Never returns an error for any other reason — a
-/// `fut` that itself fails still resolves to `Ok(fut_output)` here (the
-/// failure lives inside `T`); only a budget timeout produces `Err`.
+/// Delegates to `tokio::time::timeout_at` and returns
+/// [`SequentialRpcBudgetElapsed`] when `budget.deadline` elapses before
+/// `fut` resolves. Because `timeout_at` is cooperative, an immediately
+/// ready or non-yielding future can still complete after `budget.deadline`;
+/// callers that require a strict send-by check must compare against
+/// `budget.deadline` separately. Never returns an error for any other
+/// reason: a `fut` that itself fails still resolves to `Ok(fut_output)`
+/// here.
 pub async fn bound_stage<T>(
     budget: SequentialRpcBudget,
     stage: &'static str,
@@ -124,8 +122,8 @@ mod tests {
     }
 
     /// Two stages sharing ONE budget: the first consumes most of the budget,
-    /// leaving too little for the second to complete — proving the deadline
-    /// is collective, not re-armed per stage.
+    /// leaving too little for the second to complete, proving the deadline
+    /// is collective and not re-armed per stage.
     #[tokio::test(start_paused = true)]
     async fn bound_stage_budget_is_collective_across_stages() {
         let budget = SequentialRpcBudget::new(Duration::from_secs(10));
@@ -134,9 +132,8 @@ mod tests {
         let first = bound_stage(budget, "first", tokio::time::sleep(Duration::from_secs(8))).await;
         assert!(first.is_ok(), "first stage must complete within budget");
 
-        // Second stage: only 2s of budget remains (10s total - 8s consumed).
-        // A fresh per-call timeout would allow this to run for a full new
-        // window; the shared deadline must instead refuse it after ~2s.
+        // Second stage: only 2s of the 10s collective budget remain, so a 5s
+        // sleep times out against the shared deadline.
         let second =
             bound_stage(budget, "second", tokio::time::sleep(Duration::from_secs(5))).await;
         let err = second.expect_err("second stage must exceed the remaining collective budget");
@@ -148,7 +145,7 @@ mod tests {
     /// the very next stage, rather than allowing one more full window.
     ///
     /// The inner future sleeps (yields at least once) rather than resolving
-    /// synchronously on the first poll — an immediately-`Ready` future can
+    /// synchronously on the first poll: an immediately-`Ready` future can
     /// complete even past an elapsed deadline (`timeout_at` only checks the
     /// deadline when the inner future returns `Pending`), so a
     /// same-poll fast path would mask the timeout this test pins.

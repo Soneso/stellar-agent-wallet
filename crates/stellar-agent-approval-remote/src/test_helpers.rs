@@ -117,10 +117,13 @@ impl SoftwareAuthenticator {
         )
         .into_bytes();
 
-        let mut authenticator_data = vec![0u8; 37];
-        authenticator_data[..32].copy_from_slice(&Sha256::digest(rp_id.as_bytes()));
-        authenticator_data[32] = flags;
-        authenticator_data[33..37].copy_from_slice(&sign_count.to_be_bytes());
+        let mut authenticator_data =
+            vec![0u8; stellar_agent_core::approval::webauthn::AUTH_DATA_MIN_BYTES];
+        authenticator_data[..stellar_agent_core::approval::webauthn::RP_ID_HASH_BYTES]
+            .copy_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        authenticator_data[stellar_agent_core::approval::webauthn::FLAGS_OFFSET] = flags;
+        authenticator_data[stellar_agent_core::approval::webauthn::SIGN_COUNT_RANGE]
+            .copy_from_slice(&sign_count.to_be_bytes());
 
         let client_hash = Sha256::digest(&client_data_json);
         let mut sig_payload = Vec::with_capacity(authenticator_data.len() + 32);

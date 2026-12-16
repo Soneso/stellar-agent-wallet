@@ -8,12 +8,6 @@
 //! with the full `BundleView` available and inspects all `TokenTransfer` inners
 //! in the bundle.
 //!
-//! # Why a separate criterion variant instead of extending `PerTxCapCriterion`
-//!
-//! Additive new variant: existing `per_tx_cap` rules against `stellar_pay` are
-//! unaffected.  Operators who want per-inner caps under multicall explicitly
-//! install `bundle_per_tx_cap`.
-//!
 //! # TOML shape
 //!
 //! ```toml
@@ -40,7 +34,6 @@ use crate::policy::v1::EvalContext;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::Criterion;
-use crate::policy::v1::value::asset_normalise;
 use crate::policy::{DenyReason, PolicyError};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -107,7 +100,7 @@ impl Criterion for BundlePerTxCapCriterion {
         "bundle_per_tx_cap"
     }
 
-    /// Returns `true` — this criterion runs once at bundle-level with the full
+    /// Returns `true`: this criterion runs once at bundle-level with the full
     /// bundle available.  It is skipped at per-inner evaluation.
     fn is_bundle_level(&self) -> bool {
         true
@@ -117,9 +110,9 @@ impl Criterion for BundlePerTxCapCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — `ctx.bundle` is `None`, or no matching `TokenTransfer`
+    /// - `Ok(None)`: `ctx.bundle` is `None`, or no matching `TokenTransfer`
     ///   inner exceeds `max_stroops`.
-    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: PerTxCapExceeded { .. } }))` —
+    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: PerTxCapExceeded { .. } }))`:
     ///   the first inner whose amount exceeds `max_stroops`.
     ///
     /// # Errors
@@ -130,19 +123,12 @@ impl Criterion for BundlePerTxCapCriterion {
             return Ok(None);
         };
 
-        let criterion_asset = asset_normalise(&self.asset);
-
         for (idx, inner) in view.inners.iter().enumerate() {
             let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
                 continue;
             };
 
-            let inner_asset = asset_normalise(asset);
-            if !assets_equivalent(
-                &inner_asset,
-                &criterion_asset,
-                &ctx.profile.network_passphrase,
-            ) {
+            if !assets_equivalent(asset, &self.asset, &ctx.profile.network_passphrase) {
                 continue;
             }
 
@@ -179,34 +165,18 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        USDC_ASSET, make_bundle_ctx, make_profile, make_tool as make_named_tool, token_transfer,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
     use crate::profile::schema::Profile;
 
-    const USDC_ASSET: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "wallet_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        make_named_tool("wallet_multicall")
     }
 
     fn token_transfer_native(amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: "native".to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
+        token_transfer("native", amount)
     }
 
     fn make_ctx_with_bundle<'a>(
@@ -215,24 +185,7 @@ mod tests {
         store: &'a PolicyStateStore,
         view: Option<&'a BundleView<'a>>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args: &serde_json::Value::Null,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+        make_bundle_ctx(tool, profile, &serde_json::Value::Null, store, view)
     }
 
     /// Single-tx path passes unconditionally.
@@ -307,9 +260,9 @@ mod tests {
         let store = PolicyStateStore::new();
         let c = BundlePerTxCapCriterion::new("native".into(), 1_000_000_000);
         let inners = vec![
-            token_transfer_native(500_000_000),   // 50 — pass — idx 0
-            token_transfer_native(1_100_000_000), // 110 — deny — idx 1
-            token_transfer_native(100_000_000),   // 10 — never reached
+            token_transfer_native(500_000_000),   // 50: pass (idx 0)
+            token_transfer_native(1_100_000_000), // 110: deny (idx 1)
+            token_transfer_native(100_000_000),   // 10: never reached
         ];
         let overlay = BundleStateOverlay::default();
         let view = BundleView {
@@ -346,13 +299,8 @@ mod tests {
         let tool = make_tool();
         let profile = make_profile();
         let store = PolicyStateStore::new();
-        let c = BundlePerTxCapCriterion::new("native".into(), 0); // cap=0 → deny any native
-        let inners = vec![InnerOpDescriptor::TokenTransfer {
-            asset: USDC_ASSET.to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount: 1_000_000_000,
-        }];
+        let c = BundlePerTxCapCriterion::new("native".into(), 0); // cap=0: refuses positive native transfers
+        let inners = vec![token_transfer(USDC_ASSET, 1_000_000_000)];
         let overlay = BundleStateOverlay::default();
         let view = BundleView {
             inners: &inners,

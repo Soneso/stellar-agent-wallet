@@ -361,8 +361,8 @@ mod tests {
 
     /// Build the full authenticator_data bytes matching the OZ fixture.
     fn make_auth_data(flags: u8) -> Vec<u8> {
-        let mut data = vec![0u8; 37];
-        data[32] = flags;
+        let mut data = vec![0u8; stellar_agent_core::approval::webauthn::AUTH_DATA_MIN_BYTES];
+        data[stellar_agent_core::approval::webauthn::FLAGS_OFFSET] = flags;
         data
     }
 

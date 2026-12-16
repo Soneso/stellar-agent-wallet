@@ -76,12 +76,12 @@ use crate::payment_accounts::PaymentAccount;
 pub const TOOLSET_GRANT_KIND: &str = "ToolsetGrant";
 
 /// The capability whose destination is a canonical payment destination.
-pub(crate) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
+pub(super) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
 
 /// Checks that a `sign-payment` destination is a canonical G, M, or C
 /// address. Other capabilities keep their own destination forms, such as the
 /// smart-account contract of `sign-rule-create`.
-pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
+pub(super) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
     if capability == SIGN_PAYMENT_CAPABILITY
         && PaymentAccount::parse(destination).is_err()
         && !crate::sac_payment::is_canonical_contract(destination)
@@ -121,10 +121,24 @@ fn legacy_attestation_version() -> u32 {
 // TTL constant
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Length in characters of a toolset installation identity: 16 random bytes
+/// encoded as lowercase hex, matching the toolset pin schema.
+pub const TOOLSET_INSTALL_ID_HEX_LEN: usize = 32;
+
+/// Maximum byte length of a toolset package version string in gate and grant
+/// records.
+const TOOLSET_PACKAGE_VERSION_MAX_BYTES: usize = 64;
+
+/// Length in characters of a toolset SHA-256 hex digest: 32 bytes encoded as
+/// lowercase hex, matching the toolset pin schema.
+pub const TOOLSET_PACKAGE_SHASUM_HEX_LEN: usize = 64;
+
 /// Default TTL for a `ToolsetGrant`: 30 days in milliseconds.
 ///
-/// After expiry the grant is removed from the store on next load and the
-/// first-invoke gate fires again, prompting the operator for re-approval.
+/// After expiry, [`ToolsetGrantStore::open`] drops the grant from its
+/// in-memory writer view, and the removal reaches disk on the next
+/// persisting write. [`ToolsetGrantReader`] prunes nothing; expired grants
+/// fail matching and trigger the first-invoke gate for re-approval.
 pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -150,13 +164,10 @@ pub struct ToolsetGrant {
     pub toolset_name: String,
 
     /// Random installation identity, 32 lowercase hex characters.
-    #[serde(default)]
     pub install_id: String,
     /// Package version the grant was approved for.
-    #[serde(default)]
     pub package_version: String,
     /// SHA-256 of the package the grant was approved for, 64 lowercase hex characters.
-    #[serde(default)]
     pub package_shasum: String,
 
     capability: String,
@@ -193,7 +204,6 @@ pub struct ToolsetGrant {
     /// Version 3 also binds the grant's kind name ([`TOOLSET_GRANT_KIND`]),
     /// its grant time, and its expiry, so a hand-edited lifetime fails
     /// verification. A grant written without the field reads as version 2.
-    #[serde(default = "legacy_attestation_version")]
     pub attestation_version: u32,
 }
 
@@ -285,9 +295,11 @@ impl ToolsetGrant {
         &self.capability
     }
 
-    /// Returns the destination from the authoritative envelope, as approved.
+    /// Returns the stored destination string.
     ///
-    /// A `sign-payment` grant holds a canonical G, M, or C address.
+    /// For `sign-payment`, grants built or deserialized standalone hold a
+    /// canonical G, M, or C address. Grants loaded from a store return stored
+    /// text as written and fail matching when malformed.
     #[must_use]
     pub fn destination(&self) -> &str {
         &self.destination
@@ -510,7 +522,8 @@ fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
 /// sidecar from before it loads until it drops, so writers in every process
 /// serialize and a [`ToolsetGrantReader`] excludes them.
 ///
-/// Expired grants are pruned on each `open()` call.
+/// Expired grants are pruned from the in-memory view on `open()` and written
+/// out on the next persisting mutation.
 ///
 /// A stored grant loads as written, whatever its destination. A
 /// `sign-payment` grant whose destination is not a canonical G, M, or C
@@ -535,8 +548,9 @@ impl ToolsetGrantStore {
     ///
     /// Creates the parent directory and the lock sidecar if absent, and takes
     /// the sidecar's exclusive lock without blocking. Loads grants from the
-    /// TOML file if it exists, pruning any that have already expired according
-    /// to `now_unix_ms`.
+    /// TOML file if it exists and filters expired entries out of the in-memory
+    /// view according to `now_unix_ms` without rewriting disk; removal persists
+    /// on the next mutating write.
     ///
     /// # Errors
     ///
@@ -544,7 +558,6 @@ impl ToolsetGrantStore {
     /// - [`ApprovalError::Io`] on I/O failure.
     /// - [`ApprovalError::Toml`] if the file cannot be parsed.
     pub fn open(path: PathBuf, now_unix_ms: u64) -> Result<Self, ApprovalError> {
-        // Create parent directory.
         if let Some(parent) = path.parent() {
             #[cfg(unix)]
             {
@@ -606,7 +619,7 @@ impl ToolsetGrantStore {
     /// Inserts a new `ToolsetGrant` and persists the store.
     ///
     /// Does not check for duplicate `(toolset, capability, destination, asset,
-    /// bucket)` — deduplication is the caller's responsibility.  Calling
+    /// bucket)`: deduplication is the caller's responsibility.  Calling
     /// `revoke_toolset` before `insert` prevents accumulation of redundant
     /// grants for the same toolset.
     ///
@@ -685,7 +698,6 @@ impl ToolsetGrantStore {
         // yet on stable storage.
         tmp.as_file().sync_data().map_err(ApprovalError::from_io)?;
 
-        // Set file permissions to 0o600 on Unix before rename.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -700,7 +712,7 @@ impl ToolsetGrantStore {
         // directory path via `std::fs::File::open` requires
         // `FILE_FLAG_BACKUP_SEMANTICS` on Windows (which the stable API does
         // not set) and fails with `ERROR_ACCESS_DENIED`; POSIX has no such
-        // restriction. Skip on non-Unix — NTFS journals directory-entry
+        // restriction. Skip on non-Unix: NTFS journals directory-entry
         // metadata itself, and a crash losing the last grant write only means
         // the operator re-approves the first-invoke gate once more.
         #[cfg(unix)]
@@ -812,15 +824,9 @@ pub fn verify_toolset_gate_entry_terms(
     };
     check_grant_destination(capability, destination)
         .map_err(|reason| super::inconsistent(&reason))?;
-    let lower_hex = |value: &str, len: usize| {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    if !lower_hex(install_id, 32)
-        || !(1..=64).contains(&package_version.len())
-        || !lower_hex(package_shasum, 64)
+    if !crate::hex::is_lower_hex(install_id, TOOLSET_INSTALL_ID_HEX_LEN)
+        || !(1..=TOOLSET_PACKAGE_VERSION_MAX_BYTES).contains(&package_version.len())
+        || !crate::hex::is_lower_hex(package_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN)
     {
         return Err(super::inconsistent(
             "it names no installation; invoke the toolset again to request approval",
@@ -852,6 +858,8 @@ pub fn verify_toolset_gate_entry_terms(
 /// - `now_unix_ms`: current time from the system clock.
 /// - `ttl_ms`: grant TTL (use [`TOOLSET_GRANT_DEFAULT_TTL_MS`]).
 /// - `attestation_key`: 32-byte HMAC key from the platform keyring.
+/// - `binding`: profile and CAIP-2 chain binding passed to
+///   [`compute_attestation`].
 ///
 /// # Errors
 ///
@@ -876,14 +884,12 @@ pub fn build_attested_grant(
 ) -> Result<ToolsetGrant, ApprovalError> {
     check_grant_destination(&capability, &destination)
         .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-    // Generate a random grant_id.
     let mut raw = [0u8; 16];
     OsRng.fill_bytes(&mut raw);
     let grant_id = URL_SAFE_NO_PAD.encode(raw);
 
     let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
 
-    // Compute the digest for this grant shape.
     let digest = compute_toolset_gate_digest(
         &toolset_name,
         &install_id,
@@ -896,7 +902,6 @@ pub fn build_attested_grant(
         amount_max_stroops,
     );
 
-    // Compute the HMAC attestation blob over the grant's kind and lifetime.
     let attestation_blob = compute_attestation(
         attestation_key,
         binding,
@@ -970,6 +975,38 @@ mod tests {
     const OTHER_MMAX: &str =
         "MABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAF7777777777777GNW";
     const NOW_MS: u64 = 1_750_000_000_000;
+    const KEY: [u8; 32] = [0x42; 32];
+
+    fn binding() -> crate::approval::AttestationBinding<'static> {
+        crate::approval::AttestationBinding::new("default", "stellar:testnet")
+    }
+
+    fn build_test_grant(
+        toolset: &str,
+        cap: &str,
+        destination: &str,
+        min: i64,
+        max: i64,
+        ttl: u64,
+        key: &[u8; 32],
+    ) -> Result<ToolsetGrant, ApprovalError> {
+        build_attested_grant(
+            toolset.to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "1.0.0".to_owned(),
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            cap.to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            min,
+            max,
+            "1000".to_owned(),
+            NOW_MS,
+            ttl,
+            key,
+            &binding(),
+        )
+    }
 
     fn make_grant(
         toolset: &str,
@@ -979,23 +1016,7 @@ mod tests {
         ttl: u64,
         key: &[u8; 32],
     ) -> ToolsetGrant {
-        build_attested_grant(
-            toolset.to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            cap.to_owned(),
-            DEST_G.to_owned(),
-            "XLM".to_owned(),
-            min,
-            max,
-            "1000".to_owned(),
-            NOW_MS,
-            ttl,
-            key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
-        )
-        .unwrap()
+        build_test_grant(toolset, cap, DEST_G, min, max, ttl, key).unwrap()
     }
 
     fn test_query() -> GrantQuery<'static> {
@@ -1062,9 +1083,8 @@ mod tests {
 
     #[test]
     fn find_matching_ignores_a_grant_without_a_valid_attestation() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let valid_control = valid.clone();
         let mut missing = valid.clone();
         missing.attestation_blob_b64 = None;
@@ -1074,41 +1094,39 @@ mod tests {
         for grant in [missing, random, wrong_key] {
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant);
-            assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+            assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         }
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, valid_control);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_an_edited_lifetime() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let mut edited = grant.clone();
         edited.expires_at_unix_ms += 1;
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, edited);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_a_version_2_grant() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
-        let legacy = version_2_grant(&grant, &key, &binding);
-        assert!(legacy.verify_attestation(&key, &binding));
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
+        let legacy = version_2_grant(&grant, &KEY, &binding);
+        assert!(legacy.verify_attestation(&KEY, &binding));
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, legacy);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
@@ -1630,12 +1648,12 @@ mod tests {
                 amount_stroops: 1_000_000,
                 ..test_query()
             },
-            &[0x42; 32],
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &KEY,
+            &binding(),
         );
         assert!(
             found.is_none(),
-            "no grant exists for fresh-toolset — first invoke must hit the gate"
+            "no grant exists for fresh-toolset: first invoke must hit the gate"
         );
     }
 
@@ -1643,7 +1661,6 @@ mod tests {
 
     #[test]
     fn grant_does_not_match_amount_below_min() {
-        let key = [0x42u8; 32];
         // Grant bucket is 1_000_000 – 10_000_000 stroops.
         let grant = make_grant(
             "my-toolset",
@@ -1651,7 +1668,7 @@ mod tests {
             1_000_000,
             10_000_000,
             86_400_000,
-            &key,
+            &KEY,
         );
         // Amount below min does NOT match.
         assert!(!grant.matches(
@@ -1667,7 +1684,7 @@ mod tests {
         ));
     }
 
-    // ── build_attested_grant KAT: same key+params → deterministic attestation ─
+    // ── build_attested_grant: binding and expiry verification ───────────────
 
     #[test]
     fn build_attested_grant_attestation_is_verifiable() {
@@ -1709,7 +1726,7 @@ mod tests {
         assert!(grant.is_expired(NOW_MS + TOOLSET_GRANT_DEFAULT_TTL_MS + 1));
     }
 
-    // ── Digest KAT: compute_toolset_gate_digest in the grant path ─────────────
+    // ── build_attested_grant: field wiring to compute_toolset_gate_digest ───
 
     #[test]
     fn build_attested_grant_digest_uses_correct_fields() {
@@ -1839,29 +1856,16 @@ mod tests {
         );
     }
 
-    const KEY: [u8; 32] = [0x42; 32];
-
-    fn binding() -> crate::approval::AttestationBinding<'static> {
-        crate::approval::AttestationBinding::new("default", "stellar:testnet")
-    }
-
     /// A grant of the bucket `[2, 10]` to `destination` under [`KEY`].
     fn grant_to(capability: &str, destination: &str) -> Result<ToolsetGrant, ApprovalError> {
-        build_attested_grant(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            capability.to_owned(),
-            destination.to_owned(),
-            "XLM".to_owned(),
+        build_test_grant(
+            "my-toolset",
+            capability,
+            destination,
             2,
             10,
-            "1000".to_owned(),
-            NOW_MS,
             86_400_000,
             &KEY,
-            &binding(),
         )
     }
 
@@ -2294,7 +2298,7 @@ mod tests {
             id: 7,
         }
         .to_string();
-        let corrupted = format!("{}A", &DEST_G[..55]);
+        let corrupted = bad_checksum_g();
         for destination in [
             &contract.to_lowercase(),
             muxed_contract.as_str(),
@@ -2316,7 +2320,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_refuses_a_malformed_payment_destination() {
+    fn loaded_malformed_payment_destination_never_matches() {
         let corrupted = format!("{}A", &DEST_M7[..68]);
         let contract = stellar_strkey::Contract([1; 32]).to_string().to_string();
         for malformed in [corrupted.as_str(), &contract.to_lowercase(), "GBBBBBBBBB"] {
@@ -2501,38 +2505,6 @@ mod tests {
         assert!(store.is_empty(), "expired grants prune on load");
     }
 
-    /// A one-payment unsigned envelope to `destination`, as base64 XDR.
-    fn payment_envelope(destination: stellar_xdr::MuxedAccount) -> String {
-        use stellar_xdr::{
-            Limits, Memo, MuxedAccount, Operation, OperationBody, PaymentOp, Preconditions,
-            SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
-            TransactionV1Envelope, Uint256, WriteXdr,
-        };
-        TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx: Transaction {
-                source_account: MuxedAccount::Ed25519(Uint256([0x01; 32])),
-                fee: 100,
-                seq_num: SequenceNumber(9),
-                cond: Preconditions::None,
-                memo: Memo::None,
-                operations: vec![Operation {
-                    source_account: None,
-                    body: OperationBody::Payment(PaymentOp {
-                        destination,
-                        asset: stellar_xdr::Asset::Native,
-                        amount: 5,
-                    }),
-                }]
-                .try_into()
-                .unwrap(),
-                ext: TransactionExt::V0,
-            },
-            signatures: Vec::new().try_into().unwrap(),
-        })
-        .to_xdr_base64(Limits::none())
-        .unwrap()
-    }
-
     /// Approvals bind the full ID. A grant, an intent digest and an
     /// approval subject for M17 cover neither M18, the G base nor another
     /// key; a grant for G covers every M on its key.
@@ -2550,24 +2522,16 @@ mod tests {
                 stellar_strkey::ed25519::MuxedAccount { ed25519: key, id }
             )
         };
-        let attestation_key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
+        let binding = binding();
         let grant_for = |destination: &str| {
-            build_attested_grant(
-                "my-toolset".to_owned(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                "1.0.0".to_owned(),
-                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                "sign-payment".to_owned(),
-                destination.to_owned(),
-                "XLM".to_owned(),
+            build_test_grant(
+                "my-toolset",
+                "sign-payment",
+                destination,
                 0,
                 10,
-                "1000".to_owned(),
-                NOW_MS,
                 86_400_000,
-                &attestation_key,
-                &binding,
+                &KEY,
             )
             .unwrap()
         };
@@ -2589,9 +2553,7 @@ mod tests {
             );
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant.clone());
-            let verified = store
-                .find_matching(&query, &attestation_key, &binding)
-                .is_some();
+            let verified = store.find_matching(&query, &KEY, &binding).is_some();
             assert_eq!(matched, verified, "{destination}");
             matched
         };
@@ -2612,11 +2574,12 @@ mod tests {
             );
         }
 
+        let source = g([0x01; 32]);
         let intent = |destination: String| {
             ClassicIntent::new(
                 IntentBase::new(
                     "stellar:testnet".to_owned(),
-                    g([0x01; 32]),
+                    source.clone(),
                     [3; 32],
                     100,
                     MemoFact::None,
@@ -2631,28 +2594,23 @@ mod tests {
             .unwrap()
             .digest()
         };
-        let subject = |destination: stellar_xdr::MuxedAccount| {
-            crate::approval::subject::approval_subject_classic(&payment_envelope(destination))
-        };
-        let muxed = |key: [u8; 32], id: u64| {
-            stellar_xdr::MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                id,
-                ed25519: stellar_xdr::Uint256(key),
-            })
+        let subject = |destination: &str| {
+            let envelope = crate::approval::fixtures::payment_envelope(
+                &source,
+                destination,
+                "XLM",
+                5,
+                None,
+                100,
+                9,
+            );
+            crate::approval::subject::approval_subject_classic(&envelope)
         };
         let bound_intent = intent(m(key, 17));
-        let bound_subject = subject(muxed(key, 17));
-        for (destination, xdr) in [
-            (m(key, 18), muxed(key, 18)),
-            (m(key, 0), muxed(key, 0)),
-            (
-                g(key),
-                stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(key)),
-            ),
-            (m(other, 17), muxed(other, 17)),
-        ] {
+        let bound_subject = subject(&m(key, 17));
+        for destination in [m(key, 18), m(key, 0), g(key), m(other, 17)] {
             assert_ne!(intent(destination.clone()), bound_intent, "{destination}");
-            assert_ne!(subject(xdr), bound_subject, "{destination}");
+            assert_ne!(subject(&destination), bound_subject, "{destination}");
         }
         assert_eq!(intent(m(key, 17)), bound_intent);
     }

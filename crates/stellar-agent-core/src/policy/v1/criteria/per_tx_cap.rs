@@ -12,24 +12,17 @@
 //! { kind = "per_tx_cap", asset = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", max_stroops = 100_0000000 }
 //! ```
 //!
-//! # Tool argument parsing
+//! # Value sizing
 //!
-//! For `stellar_pay` / `stellar_pay_commit`: reads `args["amount_stroops"]`
-//! (a decimal string; a legacy JSON number is tolerated for version-crossing)
-//! and `args["asset"]` (e.g. `"native"` or `"CODE:Gissuer"`). Falls back to
-//! the legacy `args["amount"]` (a decimal with the asset's unit) only when
-//! `amount_stroops` is absent. Production simulate-time `args_value` and
-//! commit-time `authoritative_args` carry `amount_stroops`.
+//! Evaluation is driven by the typed value descriptor in `ctx.value` via
+//! [`crate::policy::v1::value::classify_value`]. It sums every debit leg whose
+//! asset matches this criterion under
+//! [`crate::policy::v1::asset_equivalence::assets_equivalent`].
 //!
-//! For `stellar_create_account` / `stellar_create_account_commit`: reads
-//! `args["starting_balance_stroops"]` the same way (falling back to the
-//! legacy `args["starting_balance"]`) and treats the asset as implicitly
-//! native.
-//!
-//! For other tools: the criterion is driven entirely by the typed value
-//! descriptor ([`crate::policy::v1::value::classify_value`]); it applies to
-//! any `MovesValue` tool whose descriptor resolves debit legs in the
-//! configured asset (see [`crate::policy::v1::value`]).
+//! Read-only calls are not applicable unless a single-call `MovesValue` tool
+//! lacks populated value effects, which fails closed with
+//! [`DenyReason::UnsizableValueEffect`]. Opaque calls also fail closed with
+//! [`DenyReason::UnsizableValueEffect`].
 //!
 
 use crate::policy::v1::EvalContext;
@@ -119,15 +112,17 @@ impl Criterion for PerTxCapCriterion {
 
     /// Evaluates the per-transaction cap against the current tool call.
     ///
-    /// Returns `Ok(None)` when the criterion does not apply (tool not
-    /// recognised, or tool's asset does not match the configured asset).
-    /// Returns `Ok(Some(DenyReason::PerTxCapExceeded { … }))` when the
-    /// attempted amount exceeds `max_stroops`.
+    /// Returns `Ok(None)` when the call is not applicable or has no debit leg
+    /// matching the configured asset. Denies with
+    /// [`DenyReason::UnsizableValueEffect`] for opaque or unpopulated
+    /// `MovesValue` calls, [`DenyReason::PerTxCapOverflow`] on checked-sum
+    /// overflow, and [`DenyReason::PerTxCapExceeded`] when the total exceeds
+    /// `max_stroops`.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the required
-    /// argument field is missing or cannot be parsed as a valid Stellar amount.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
+    /// lacks `asset` or when a matching debit leg lacks `amount`.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let overflow = DenyReason::PerTxCapOverflow {
             asset: self.asset.clone(),
@@ -171,17 +166,6 @@ pub(super) fn checked_asset_debit_sum(
     criterion: &str,
     overflow: &DenyReason,
 ) -> Result<AssetDebitSum, PolicyError> {
-    debit_sum(ctx, asset, criterion, |sum, amount| {
-        sum.checked_add(amount).ok_or_else(|| overflow.clone())
-    })
-}
-
-fn debit_sum(
-    ctx: &EvalContext<'_>,
-    asset: &str,
-    criterion: &str,
-    add: impl Fn(i128, i128) -> Result<i128, DenyReason>,
-) -> Result<AssetDebitSum, PolicyError> {
     let tool_name = ctx.tool.name.as_str();
 
     let criterion_asset = asset_normalise(asset);
@@ -220,10 +204,10 @@ fn debit_sum(
                 ),
             })?;
         matched = true;
-        sum = match add(sum, amount) {
-            Ok(sum) => sum,
-            Err(reason) => return Ok(AssetDebitSum::Deny(reason)),
+        let Some(next) = sum.checked_add(amount) else {
+            return Ok(AssetDebitSum::Deny(overflow.clone()));
         };
+        sum = next;
     }
 
     // A call with no matching debit leaves this asset unconstrained.
@@ -250,57 +234,10 @@ mod tests {
 
     use super::*;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
-
-    /// Constructs a `ToolDescriptor` for `tool_name` with the registration
-    /// attributes used by all criterion tests.
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    /// Constructs a standard testnet `Profile` for criterion tests.
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    /// Constructs an [`EvalContext`] from caller-owned `tool`, `profile`,
-    /// `args`, and `store`.  Lifetimes are tied to the caller's stack so
-    /// no heap allocation is leaked.
-    fn make_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            // Mirror the dispatch gate: derive the value descriptor from the
-            // same args the criterion now reads through ctx.value.
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
-    }
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_base_ctx, make_derived_ctx as make_ctx, make_profile, make_tool, make_tool_with_kind,
+        native_lend_and_withdraw_legs, single_native_payment_leg, two_native_payment_legs,
+    };
 
     #[test]
     #[serial_test::serial]
@@ -491,7 +428,7 @@ mod tests {
         );
     }
 
-    // ── Real production args shapes (resolved-key re-point) ────────────────
+    // ── Production args shapes (resolved keys) ─────────────────────────────
 
     /// Simulate-time `stellar_pay` args_value shape when the caller used
     /// `amount_in_stroops` (exact fields `stellar_pay`'s handler emits).
@@ -547,7 +484,7 @@ mod tests {
     }
 
     /// A cap configured for a NON-native asset must apply and deny on a pay
-    /// simulate args_value carrying that same asset — pins the asset-match
+    /// simulate args_value carrying that same asset: pins the asset-match
     /// branch through the resolved `amount_stroops` key (not just the
     /// legacy-shape tests above, which only exercise the native path).
     #[test]
@@ -580,7 +517,7 @@ mod tests {
     }
 
     /// A cap configured for a DIFFERENT non-native asset must not apply to a
-    /// pay simulate args_value carrying a distinct asset — the asset mismatch
+    /// pay simulate args_value carrying a distinct asset; the asset mismatch
     /// branch is still reachable through the resolved key.
     #[test]
     #[serial_test::serial]
@@ -665,7 +602,7 @@ mod tests {
     }
 
     /// Simulate-time `stellar_create_account` args_value shape: ONLY
-    /// `starting_balance_stroops` is ever present — the legacy
+    /// `starting_balance_stroops` is present; the legacy
     /// `starting_balance` key never appears in production args.
     #[test]
     #[serial_test::serial]
@@ -738,28 +675,6 @@ mod tests {
         );
     }
 
-    /// Regression: the legacy unit-string-only shape (no resolved key present
-    /// at all) must still evaluate to the identical verdict as before this
-    /// re-point.
-    #[test]
-    #[serial_test::serial]
-    fn legacy_amount_only_shape_still_evaluates_identically() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = make_tool("stellar_pay");
-        let profile = make_profile();
-        let store = PolicyStateStore::new();
-        let criterion = PerTxCapCriterion::new("native".into(), 1_000_000_000); // 100 XLM
-        let args = json!({ "amount": "150 XLM", "asset": "native" });
-        let ctx = make_ctx(&tool, &profile, &args, &store);
-        let result = criterion.evaluate(&ctx).unwrap();
-        assert!(
-            matches!(result, Some(DenyReason::PerTxCapExceeded { .. })),
-            "legacy-only shape must still deny 150 XLM against a 100 XLM cap"
-        );
-    }
-
     /// Version-crossing: a resolved key carrying a legacy JSON number (rather
     /// than the current decimal-string encoding) must still parse correctly.
     #[test]
@@ -783,25 +698,9 @@ mod tests {
 
     // ── Fail-closed value-descriptor matrix ─────────────────────────────────
 
-    /// Constructs a `ToolDescriptor` with an explicit `value_kind` (rather
-    /// than the fixed `ReadOnly` of [`make_tool`]).
-    fn make_tool_with_kind(
-        tool_name: &'static str,
-        value_kind: crate::policy::ToolValueKind,
-    ) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
-    /// its match arms) must deny fail-closed rather than passing silently —
+    /// its match arms) must deny fail-closed rather than passing silently:
     /// this is a forgotten/failed population, not a legitimate no-op.
     #[test]
     #[serial_test::serial]
@@ -856,7 +755,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_multicall");
         let profile = make_profile();
@@ -865,20 +763,8 @@ mod tests {
         // aggregate of 120 XLM must deny.
         let criterion = PerTxCapCriterion::new("native".into(), 1_000_000_000);
         let args = json!({});
-        let leg_a = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("GAAA".to_owned()),
-        };
-        let leg_b = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("GBBB".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_value(ValueClass::Value(ValueEffects::new(vec![leg_a, leg_b])));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(two_native_payment_legs(600_000_000, 600_000_000));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             matches!(result, Some(DenyReason::PerTxCapExceeded { attempted_stroops, .. })
@@ -897,7 +783,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_multicall");
         let profile = make_profile();
@@ -906,14 +791,8 @@ mod tests {
         let cap: i128 = i128::from(i64::MAX);
         let criterion = PerTxCapCriterion::new("native".into(), cap);
         let args = json!({});
-        let leg = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(beyond_i64_max),
-            asset: Some("native".to_owned()),
-            destination: Some("GAAA".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_value(ValueClass::Value(ValueEffects::single(leg)));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(single_native_payment_leg(beyond_i64_max));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             matches!(result, Some(DenyReason::PerTxCapExceeded { attempted_stroops, max_stroops, .. })
@@ -929,7 +808,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_dex_trade");
         let profile = make_profile();
@@ -940,20 +818,8 @@ mod tests {
         // must size ONLY the outflow, so the call is allowed.
         let criterion = PerTxCapCriterion::new("native".into(), 1_000_000_000);
         let args = json!({});
-        let outflow = ValueLeg {
-            kind: ActionKind::Lend,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("CAAA".to_owned()),
-        };
-        let inflow = ValueLeg {
-            kind: ActionKind::LendWithdraw,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("CAAA".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_value(ValueClass::Value(ValueEffects::new(vec![outflow, inflow])));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(native_lend_and_withdraw_legs(600_000_000, 600_000_000));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             result.is_none(),
@@ -962,13 +828,12 @@ mod tests {
         );
     }
 
-    // ── Path-payment debit sizing (#51) ─────────────────────────────────────
+    // ── Path-payment debit sizing ───────────────────────────────────────────
     //
-    // These gate-level tests drive the REAL authoritative_args shape
+    // These gate-level tests drive the authoritative_args shape
     // `envelope_decode::decode_pay_args` produces for a path payment (see
     // `envelope_decode.rs`'s `path_payment_strict_receive_debit_is_send_side_not_dest_side`
-    // KAT), through `derive_value_class`, through the criterion — proving the
-    // fix end-to-end rather than only at the decoder or the derivation layer.
+    // KAT) through `derive_value_class` and the criterion end to end.
 
     /// A `stellar_pay_commit` path-payment envelope send-side is native XLM
     /// (send_max = 60 XLM), destination-side is USDC (dest_amount = 50 USDC).
@@ -987,9 +852,9 @@ mod tests {
         let args = json!({
             "source": "GAAA",
             "destination": "GBBB",
-            "amount_stroops": "600000000",       // 60 XLM send_max — the debit
+            "amount_stroops": "600000000",       // 60 XLM send_max (the debit)
             "asset": "native",
-            "dest_amount_stroops": "500000000",  // 50 USDC dest_amount — informational
+            "dest_amount_stroops": "500000000",  // 50 USDC dest_amount (informational)
             "dest_asset": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
         });
         let ctx = make_ctx(&tool, &profile, &args, &store);
@@ -1002,7 +867,7 @@ mod tests {
     }
 
     /// The SAME envelope against a cap configured on the destination asset
-    /// (USDC) must NOT bind — the destination-side leg carries no debit, so a
+    /// (USDC) must NOT bind: the destination-side leg carries no debit, so a
     /// USDC per_tx_cap is not applicable to this call at all.
     #[test]
     #[serial_test::serial]

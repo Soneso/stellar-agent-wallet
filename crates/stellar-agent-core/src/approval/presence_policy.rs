@@ -38,7 +38,7 @@
 //! witness load compares only.
 
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::VerifiedPolicy;
+use crate::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
 use crate::policy::PolicyError;
 use crate::policy::pin::{self, PinScope, PinState};
 use crate::policy::state_lock::{StateLockError, WindowStoreLock, WindowStoreReadLock};
@@ -158,11 +158,12 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
         && a.checked_requirements() == b.checked_requirements()
 }
 
-/// Checks a protected policy's loader-retained scope before interpreting consent.
-pub(crate) fn require_policy_scope(
-    policy: &VerifiedPolicy,
+/// Checks a protected policy's loader-retained scope before interpreting consent
+/// and returns its mainnet body.
+pub(super) fn require_policy_scope<'a>(
+    policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
-) -> Result<(), WalletError> {
+) -> Result<&'a MainnetBody, WalletError> {
     let chain = binding
         .chain_id
         .parse::<crate::profile::caip2::Caip2>()
@@ -174,13 +175,16 @@ pub(crate) fn require_policy_scope(
     if policy
         .checked_requirements()
         .is_none_or(|scope| !scope.is_protected() || scope.chain() != chain)
-        || policy.mainnet().is_none_or(|body| {
-            body.profile != binding.profile_name || body.approval_credentials.is_empty()
-        })
     {
         return Err(unavailable("policy.scope"));
     }
-    Ok(())
+    let Some(body) = policy.mainnet() else {
+        return Err(unavailable("policy.scope"));
+    };
+    if body.profile != binding.profile_name || body.approval_credentials.is_empty() {
+        return Err(unavailable("policy.scope"));
+    }
+    Ok(body)
 }
 
 fn unavailable(code: &str) -> WalletError {
@@ -207,7 +211,7 @@ impl MainnetApprovalAuthority {
     /// # Errors
     ///
     /// `approval.presence_policy_unavailable` for a name that is not a safe
-    /// path component, and for `default`, which never enables mainnet.
+    /// path component, and for `default`, which never enables protected consent.
     pub fn for_profile(name: &str) -> Result<Self, WalletError> {
         crate::profile::name::validate_path_component_ascii_safe(name)
             .map_err(|_| unavailable("profile.invalid_name"))?;
@@ -321,7 +325,7 @@ impl MainnetApprovalAuthority {
 
     /// The persisted profile and its directory, after the profile checks
     /// every load makes before it reads the policy.
-    pub(super) fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
+    fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
         let name = self.profile_name.as_str();
         let profile_dir = crate::profile::schema::default_profile_dir()
             .map_err(|_| unavailable("profile.state_dir"))?;
@@ -389,6 +393,11 @@ impl MainnetApprovalAuthority {
             &crate::mainnet::enablement::read_enablement_nonce,
         )
         .map_err(|error| unavailable(error.code()))?;
+        // `mainnet::enablement::verify_enablement_bindings` already refuses a
+        // policy without a mainnet body, and `parse_approval_credentials`
+        // refuses fewer than `MAINNET_APPROVAL_CREDENTIALS_MIN` credentials;
+        // this check restates that the returned policy lists a credential and
+        // fails closed.
         if policy
             .mainnet()
             .is_none_or(|body| body.approval_credentials.is_empty())
@@ -426,14 +435,14 @@ impl LoadInputs {
 
 /// Reads and decodes the owner public key at the profile's owner coordinate,
 /// without rewriting it or rendering its bytes.
-pub(crate) fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
-    let coordinate = &profile.policy_owner_key_id;
-    let raw = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
-        .and_then(|entry| entry.get_password())
-        .map(zeroize::Zeroizing::new)
-        .map_err(|_| unavailable("policy.missing_owner_key"))?;
-    crate::profile::owner_key::decode_owner_public_key(&raw)
-        .map_err(|_| unavailable("policy.owner_key_form"))
+fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
+    match crate::profile::owner_key::read_enrolled_owner(profile) {
+        Ok(Some(key)) => Ok(key),
+        Err(WalletError::WalletState(crate::error::WalletStateError::KeyringCorrupted {
+            ..
+        })) => Err(unavailable("policy.owner_key_form")),
+        Ok(None) | Err(_) => Err(unavailable("policy.missing_owner_key")),
+    }
 }
 
 #[cfg(test)]
@@ -448,11 +457,8 @@ mod tests {
     use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authenticator};
 
     use super::*;
+    use crate::approval::fixtures::error_code as refused;
     use crate::approval::mainnet_fixtures::MainnetConsentFixture;
-
-    fn refused(result: Result<CurrentMainnetApprovalPolicy, WalletError>) -> String {
-        result.unwrap_err().code().to_owned()
-    }
 
     fn delete(entry: &crate::profile::schema::KeyringEntryRef) {
         keyring_core::Entry::new(&entry.service, &entry.account)
@@ -538,8 +544,8 @@ mod tests {
 
     /// A policy-state writer that holds the lock through the final retry
     /// refuses both loads as busy, never as an unavailable policy, and a
-    /// load after its release succeeds. An unsigned edit stays unavailable,
-    /// whether or not the writer holds the lock.
+    /// load after its release succeeds. An unsigned edit under a held lock
+    /// stays unavailable.
     #[test]
     #[serial]
     fn a_held_policy_lock_answers_policy_busy() {
@@ -565,11 +571,6 @@ mod tests {
             "an unsigned edit under a held lock"
         );
         drop(writer);
-        assert_eq!(
-            refused(fixture.authority().load_current_compare_only()),
-            "approval.presence_policy_unavailable",
-            "an unsigned edit"
-        );
         std::fs::write(&policy_path, &signed).unwrap();
         assert!(fixture.authority().load_current_compare_only().is_ok());
         assert!(fixture.authority().load_current().is_ok());

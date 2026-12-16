@@ -889,9 +889,9 @@ reason = "agent sent unexpected payments"
 ```
 
 `halted_at` is an RFC 3339 UTC timestamp in whole seconds, naming a date that
-exists, from 1970 to 2099. `reason` is
-optional, at most 128 characters, with no control characters. No other key is
-accepted, and the file is at most 4096 bytes.
+exists, from 1970 to 2099. `reason` is optional; when present, it must contain
+non-whitespace text, be at most 128 characters, and hold no control characters.
+No other key is accepted, and the file is at most 4096 bytes.
 
 After applicable structural, build, and endpoint refusals, every action that signs or submits refuses with
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
@@ -1330,8 +1330,10 @@ decides `allow`, and sets `allow_opaque_signing = false`.
 - `stellar_pay`, `stellar_pay_commit`, `stellar_x402_create_payment`, and
   `stellar_x402_authenticated_payment` carry the asset allowlist, the
   per-payment cap, the 1d and 1w caps, and the 1m and 1h rate limits.
-- Shop and business presets add `approval_above` at `A`, so a payment above
-  `A` requests approval.
+- Shop and business presets add `approval_above` at `A` only when `A` is below
+  the per-payment cap `P`, so a payment above `A` requests approval. When `A`
+  equals `P`, the criterion is omitted because no payment within `P` can
+  exceed `A`.
 - A chosen total budget adds `total_budget` at `L`. The allocation belongs
   to the digest of the signed canonical bytes. `profile sign-policy` gives
   the version 2 body the next sequence, so each signing starts a new allocation;
@@ -1346,9 +1348,10 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
-  `C_ACCOUNT` with `allowlist = []`. G, M, and C recipients share that one
+  `C_ACCOUNT` with `allowlist = []`. G, M, C, and W recipients share that one
   list, and no listed recipient is paid until one is added. A G address
-  also covers its M addresses; an M entry covers only its own mux ID.
+  covers its M addresses, and a C address covers its W addresses; an M or W
+  entry covers only its own mux ID.
   `profile policy add-counterparty` adds a G, M, C, or W recipient and the
   kind a list needs. An entry admits the address under the policy; it does
   not change which destination forms a payment command accepts. A C entry

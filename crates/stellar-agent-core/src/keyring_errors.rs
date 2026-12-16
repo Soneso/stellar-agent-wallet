@@ -152,7 +152,7 @@ fn os_cause(cause: &str, inner: &keyring_core::error::PlatformError) -> String {
 /// `"Windows ERROR_NO_SUCH_LOGON_SESSION"` (`utils.rs::PlatformError::fmt`).
 /// The concrete `PlatformError` type is private to that crate (`mod utils;`,
 /// not `pub mod utils;`), so a string match on the `Display` text is the only
-/// signal available across the crate boundary — there is no numeric error
+/// signal available across the crate boundary; there is no numeric error
 /// code or public type to downcast to.
 fn is_windows_no_logon_session(inner: &keyring_core::error::PlatformError) -> bool {
     inner.to_string().contains("ERROR_NO_SUCH_LOGON_SESSION")

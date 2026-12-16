@@ -1515,14 +1515,33 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
 /// pre-submit call sites, [`resimulate_with_signed_auth`] and the rule-lock
 /// acquisition included, as one argument.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PreSubmitBudget {
-    /// Absolute instant past which a pre-submit stage is refused.
-    pub deadline: tokio::time::Instant,
-    /// The `args.timeout` value `deadline` was derived from.
-    pub total: std::time::Duration,
+pub(crate) struct PreSubmitBudget(stellar_agent_core::rpc_budget::SequentialRpcBudget);
+
+impl std::ops::Deref for PreSubmitBudget {
+    type Target = stellar_agent_core::rpc_budget::SequentialRpcBudget;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl PreSubmitBudget {
+    /// Computes a pre-submit budget of `total` starting now.
+    pub(crate) fn new(total: std::time::Duration) -> Self {
+        Self(stellar_agent_core::rpc_budget::SequentialRpcBudget::new(
+            total,
+        ))
+    }
+
+    /// Constructs a pre-submit budget with an explicit deadline and total duration.
+    #[cfg(test)]
+    pub(crate) fn from_deadline(
+        deadline: tokio::time::Instant,
+        total: std::time::Duration,
+    ) -> Self {
+        Self(stellar_agent_core::rpc_budget::SequentialRpcBudget { deadline, total })
+    }
+
     /// Refuses once the deadline has passed, with the elapse identity of
     /// [`bound_pre_submit_stage`] for `stage`.
     ///
@@ -1553,7 +1572,7 @@ impl PreSubmitBudget {
         stage: &'static str,
         elapse_stage: &'static str,
     ) -> Result<(), SaError> {
-        if tokio::time::Instant::now() >= self.deadline {
+        if tokio::time::Instant::now() >= self.0.deadline {
             return Err(self.elapsed(stage, elapse_stage));
         }
         Ok(())
@@ -1573,7 +1592,7 @@ impl PreSubmitBudget {
             stage: elapse_stage,
             redacted_reason: format!(
                 "{stage} exceeded collective pre-submit budget of {}s",
-                self.total.as_secs()
+                self.0.total.as_secs()
             ),
         }
     }
@@ -1602,23 +1621,29 @@ impl PreSubmitBudget {
 /// surface through the identical error. The signer-set stages pass their own
 /// stage (`"baseline_read"`, `"signer_set_compare"`), so their elapses are
 /// distinguishable.
-pub(crate) async fn bound_pre_submit_stage<T>(
+pub(crate) fn bound_pre_submit_stage<T>(
     budget: PreSubmitBudget,
     stage: &'static str,
     elapse_stage: &'static str,
     fut: impl std::future::Future<Output = T>,
-) -> Result<T, SaError> {
-    let started = std::time::Instant::now();
-    let outcome = tokio::time::timeout_at(budget.deadline, fut)
-        .await
-        .map_err(|_elapsed| budget.elapsed(stage, elapse_stage));
-    tracing::debug!(
-        target: "sa_submit_timing",
-        stage,
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "sa_submit_timing: pre-submit stage elapsed"
-    );
-    outcome
+) -> impl std::future::Future<Output = Result<T, SaError>> {
+    // Box the inner future before entering the async state machine so
+    // `bound_pre_submit_stage` and `rpc_budget::bound_stage` do not stack
+    // duplicate copies of large pre-submit futures on the 2 MiB worker stack.
+    let fut = Box::pin(fut);
+    async move {
+        let started = std::time::Instant::now();
+        let outcome = stellar_agent_core::rpc_budget::bound_stage(budget.0, stage, fut)
+            .await
+            .map_err(|_elapsed| budget.elapsed(stage, elapse_stage));
+        tracing::debug!(
+            target: "sa_submit_timing",
+            stage,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "sa_submit_timing: pre-submit stage elapsed"
+        );
+        outcome
+    }
 }
 
 /// The stage of an authorization signature over a smart account's auth
@@ -3149,10 +3174,10 @@ mod tests {
     /// refused: its signature is not used.
     #[tokio::test]
     async fn a_signer_call_completing_past_the_deadline_is_refused() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(100),
-            total: std::time::Duration::from_secs(1),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(1),
+        );
 
         let outcome = sign_within_budget(Some(budget), SIGN_AUTH_DIGEST_STAGE, async {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -3166,10 +3191,10 @@ mod tests {
     /// A deadline already passed refuses before the signer call runs.
     #[tokio::test]
     async fn a_passed_deadline_refuses_before_the_signer_call_runs() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(1),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(1),
+        );
         let calls = std::sync::atomic::AtomicUsize::new(0);
 
         let outcome = sign_within_budget(Some(budget), SIGN_DELEGATED_ENTRY_STAGE, async {
@@ -3192,10 +3217,7 @@ mod tests {
     /// through unchanged.
     #[tokio::test]
     async fn bound_pre_submit_stage_passes_through_ok_before_deadline() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let outcome: Result<Result<u32, &str>, SaError> =
             bound_pre_submit_stage(budget, "unit_test_stage", "auth_payload", async {
                 Ok::<u32, &str>(7)
@@ -3211,10 +3233,7 @@ mod tests {
     /// `Result`).
     #[tokio::test]
     async fn bound_pre_submit_stage_passes_through_inner_err_before_deadline() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let outcome = bound_pre_submit_stage(budget, "unit_test_stage", "auth_payload", async {
             Err::<u32, &str>("inner transport failure")
         })
@@ -3231,12 +3250,12 @@ mod tests {
     #[tokio::test]
     async fn bound_pre_submit_stage_times_out_when_deadline_already_elapsed() {
         // A deadline in the past: `Instant::now() - a small duration`.
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now()
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .expect("test host clock must be well past 1 second of monotonic time"),
-            total: std::time::Duration::from_secs(45),
-        };
+            std::time::Duration::from_secs(45),
+        );
         // The inner future sleeps past any reasonable poll granularity so a
         // same-poll fast-path resolution cannot mask the timeout.
         let result: Result<Result<u32, &str>, SaError> =
@@ -3267,12 +3286,12 @@ mod tests {
     /// stage in the reason.
     #[tokio::test]
     async fn bound_pre_submit_stage_reports_the_elapse_stage_it_is_given() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now()
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .expect("test host clock must be well past 1 second of monotonic time"),
-            total: std::time::Duration::from_secs(9),
-        };
+            std::time::Duration::from_secs(9),
+        );
         let err =
             bound_pre_submit_stage(budget, "signer_set_compare", "signer_set_compare", async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3297,17 +3316,14 @@ mod tests {
     /// with the checked stage as both the stage and the reason's subject.
     #[test]
     fn pre_submit_budget_check_refuses_once_the_deadline_has_passed() {
-        let open = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let open = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         open.check("baseline_read")
             .expect("the deadline has not passed");
 
-        let passed = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(5),
-        };
+        let passed = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(5),
+        );
         let err = passed
             .check("baseline_read")
             .expect_err("the deadline has been reached");
@@ -3329,17 +3345,14 @@ mod tests {
     /// at the elapse stage with the checked stage named in the reason.
     #[test]
     fn pre_submit_budget_check_at_reports_the_elapse_stage() {
-        let open = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let open = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         open.check_at("pin_plan", "auth_payload")
             .expect("the deadline has not passed");
 
-        let passed = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(4),
-        };
+        let passed = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(4),
+        );
         let err = passed
             .check_at("pin_plan", "auth_payload")
             .expect_err("the deadline has been reached");
@@ -4192,10 +4205,7 @@ mod tests {
             vec![address_entry(address(SMART_ACCOUNT), &address(SAC), vec![])],
             &source,
             TESTNET_PASSPHRASE,
-            PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                total: std::time::Duration::from_secs(30),
-            },
+            PreSubmitBudget::new(std::time::Duration::from_secs(30)),
         )
         .await
         .unwrap_err();
@@ -4244,10 +4254,7 @@ mod tests {
             let server =
                 read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
             busy_replies(&server, busy).await;
-            let budget = PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                total: std::time::Duration::from_secs(30),
-            };
+            let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
             let error = crate::managers::rules::event_reason_tests::drive_busy_paused(
                 busy_resimulation(&server, budget),
             )
@@ -4301,10 +4308,10 @@ mod tests {
         .await;
         busy_replies(&server, 1).await;
         let start = tokio::time::Instant::now();
-        let budget = PreSubmitBudget {
-            deadline: start + std::time::Duration::from_secs(2),
-            total: std::time::Duration::from_secs(2),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            start + std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
         let error = busy_resimulation(&server, budget).await.unwrap_err();
         assert_eq!(
             serde_json::to_value(&error).unwrap(),
@@ -4321,10 +4328,7 @@ mod tests {
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
         busy_replies(&server, 2).await;
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let error = busy_resimulation(&server, budget).await.unwrap_err();
         assert!(matches!(
             error,

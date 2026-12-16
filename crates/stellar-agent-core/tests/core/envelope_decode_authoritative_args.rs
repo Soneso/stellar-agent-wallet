@@ -15,18 +15,15 @@
 //!
 //! # Coverage matrix
 //!
-//! 1. Happy path: Payment (native XLM) with Memo::Text
-//! 2. Happy path: Payment (USDC Alphanum4) with no memo
-//! 3. Happy path: CreateAccount
-//! 4. Source account derived from tx-level when op-level source is absent
-//! 5. Source account derived from op-level when op-level source overrides tx-level
-//! 6. MuxedEd25519 source resolves to G-strkey (mux-ID discarded)
-//! 7. Mismatched tool → `OperationKindMismatch`
-//! 8. Operation count ≠ 1 → `UnexpectedOperationCount`
-//! 9. `Memo::Hash` → `MemoUnsupportedForReDerive`
-//! 10. Unsupported tool name → `UnsupportedTool`
-//! 11. Payment and both path payments keep complete, distinct M destinations
-//!     in the args and in each policy value leg
+//! 1. Source account derived from op-level when op-level source overrides tx-level
+//!    (`decode_authoritative_args` and `envelope_source_account`)
+//! 2. Source account derived from tx-level when op-level source is absent
+//! 3. Operation count != 1 -> `UnexpectedOperationCount`, FeeBump -> `NotTransactionV1`
+//! 4. Payment memo shapes (`None`, `Text`, `Id`, `Hash`, `Return`), muxed
+//!    destinations across payment kinds, and non-payment refusal
+//!    (`OperationKindMismatch`)
+//! 5. Payment (USDC Alphanum4 with no memo) and both path payments keep
+//!    complete, distinct M destinations in the args and in each policy value leg
 
 #![allow(
     clippy::unwrap_used,
@@ -90,10 +87,6 @@ fn to_b64(env: &TransactionEnvelope) -> String {
         .expect("XDR serialization must succeed")
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Test 5: Op-level source overrides tx-level
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[test]
 fn it_derives_source_from_op_level_when_present() {
     let op = Operation {
@@ -104,7 +97,7 @@ fn it_derives_source_from_op_level_when_present() {
             amount: 1_000_000,
         }),
     };
-    // tx-level = SOURCE_G; op-level = DEST_G — op-level must win.
+    // tx-level = SOURCE_G; op-level = DEST_G; op-level must win.
     let env = build_tx1_envelope(SOURCE_G, op, Memo::None);
     let xdr_b64 = to_b64(&env);
 
@@ -118,14 +111,8 @@ fn it_derives_source_from_op_level_when_present() {
 
 #[test]
 fn envelope_source_account_operation_overrides_transaction() {
-    let op = Operation {
-        source_account: Some(g_to_muxed(DEST_G)),
-        body: OperationBody::Payment(PaymentOp {
-            destination: g_to_muxed(SOURCE_G),
-            asset: Asset::Native,
-            amount: 1,
-        }),
-    };
+    let mut op = payment_to(g_to_muxed(SOURCE_G));
+    op.source_account = Some(g_to_muxed(DEST_G));
     let env = build_tx1_envelope(SOURCE_G, op, Memo::None);
     assert_eq!(
         stellar_agent_core::envelope_decode::envelope_source_account(&to_b64(&env)).unwrap(),
@@ -135,15 +122,7 @@ fn envelope_source_account_operation_overrides_transaction() {
 
 #[test]
 fn envelope_source_account_transaction_only() {
-    let op = Operation {
-        source_account: None,
-        body: OperationBody::Payment(PaymentOp {
-            destination: g_to_muxed(DEST_G),
-            asset: Asset::Native,
-            amount: 1,
-        }),
-    };
-    let env = build_tx1_envelope(SOURCE_G, op, Memo::None);
+    let env = build_tx1_envelope(SOURCE_G, payment_to(g_to_muxed(DEST_G)), Memo::None);
     assert_eq!(
         stellar_agent_core::envelope_decode::envelope_source_account(&to_b64(&env)).unwrap(),
         SOURCE_G
@@ -152,14 +131,7 @@ fn envelope_source_account_transaction_only() {
 
 #[test]
 fn envelope_source_account_refuses_two_operations() {
-    let op = Operation {
-        source_account: None,
-        body: OperationBody::Payment(PaymentOp {
-            destination: g_to_muxed(DEST_G),
-            asset: Asset::Native,
-            amount: 1,
-        }),
-    };
+    let op = payment_to(g_to_muxed(DEST_G));
     let mut env = build_tx1_envelope(SOURCE_G, op.clone(), Memo::None);
     if let TransactionEnvelope::Tx(v1) = &mut env {
         v1.tx.operations = vec![op.clone(), op].try_into().unwrap();
@@ -176,15 +148,9 @@ fn envelope_source_account_refuses_fee_bump() {
         FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
         FeeBumpTransactionInnerTx,
     };
-    let op = Operation {
-        source_account: None,
-        body: OperationBody::Payment(PaymentOp {
-            destination: g_to_muxed(DEST_G),
-            asset: Asset::Native,
-            amount: 1,
-        }),
-    };
-    let TransactionEnvelope::Tx(inner) = build_tx1_envelope(SOURCE_G, op, Memo::None) else {
+    let TransactionEnvelope::Tx(inner) =
+        build_tx1_envelope(SOURCE_G, payment_to(g_to_muxed(DEST_G)), Memo::None)
+    else {
         unreachable!()
     };
     let env = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
@@ -235,22 +201,16 @@ fn payment_memo_shape_reports_each_memo_kind() {
 fn payment_memo_shape_reports_a_muxed_destination_of_each_payment_kind() {
     use stellar_agent_core::envelope_decode::{MemoKind, payment_memo_shape};
     use stellar_xdr::{PathPaymentStrictReceiveOp, PathPaymentStrictSendOp};
-    let muxed = || {
-        MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
-            id: 42,
-            ed25519: Uint256(g_to_bytes(DEST_G)),
-        })
-    };
     let bodies = [
         OperationBody::Payment(PaymentOp {
-            destination: muxed(),
+            destination: dest_m(42),
             asset: Asset::Native,
             amount: 1,
         }),
         OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
             send_asset: Asset::Native,
             send_amount: 1,
-            destination: muxed(),
+            destination: dest_m(42),
             dest_asset: Asset::Native,
             dest_min: 1,
             path: VecM::default(),
@@ -258,7 +218,7 @@ fn payment_memo_shape_reports_a_muxed_destination_of_each_payment_kind() {
         OperationBody::PathPaymentStrictReceive(PathPaymentStrictReceiveOp {
             send_asset: Asset::Native,
             send_max: 1,
-            destination: muxed(),
+            destination: dest_m(42),
             dest_asset: Asset::Native,
             dest_amount: 1,
             path: VecM::default(),

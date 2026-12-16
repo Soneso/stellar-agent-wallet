@@ -75,28 +75,31 @@ use super::verify::{SIDECAR_READ_CAP, VerifyError, collect_file_chain, read_smal
 use super::writer::{hmac_sidecar_path, prune_marker_path};
 use crate::redact::describe_json_error;
 
+/// Current schema version of the `<log>.pruned` retention marker.
+pub(super) const PRUNE_MARKER_VERSION: u32 = 1;
+
 /// A retained boundary and the hash its first entry chains from.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneSeed {
-    pub file: String,
-    pub initial_prev_hash: String,
+    pub(super) file: String,
+    pub(super) initial_prev_hash: String,
 }
 
 /// Fixed field order for the authenticated prune-marker payload.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarkerData {
-    pub version: u32,
-    pub oldest: PruneSeed,
-    pub previous: Option<PruneSeed>,
-    pub pruned_files: u64,
+    pub(super) version: u32,
+    pub(super) oldest: PruneSeed,
+    pub(super) previous: Option<PruneSeed>,
+    pub(super) pruned_files: u64,
 }
 
 /// The retention boundary, authenticated separately from each file's root.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarker {
     #[serde(flatten)]
-    pub data: PruneMarkerData,
-    pub tag: Option<String>,
+    pub(super) data: PruneMarkerData,
+    pub(super) tag: Option<String>,
 }
 
 /// A prune marker that names neither of its boundaries as the oldest retained
@@ -132,34 +135,45 @@ pub(super) fn oldest_retained_seed<'marker>(
 impl PruneMarker {
     /// Returns the recorded seed of `file` when it is the marker's `oldest` or
     /// `previous` boundary, and `None` for any other basename.
-    pub(super) fn seed_for(&self, file: &str) -> Option<&str> {
+    fn seed_for(&self, file: &str) -> Option<&str> {
         std::iter::once(&self.data.oldest)
             .chain(self.data.previous.as_ref())
             .find(|seed| seed.file == file)
             .map(|seed| seed.initial_prev_hash.as_str())
     }
 
-    fn signing_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+    fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = b"stellar-agent-audit-prune:v1".to_vec();
-        serde_json::to_writer(&mut bytes, &self.data)?;
-        Ok(bytes)
+        #[allow(
+            clippy::expect_used,
+            reason = "PruneMarkerData holds only integers, strings, and structs with derived Serialize"
+        )]
+        serde_json::to_writer(&mut bytes, &self.data)
+            .expect("PruneMarkerData serialization to Vec<u8> is infallible");
+        bytes
     }
 
     pub(super) fn verify_tag(&self, key: &[u8; 32]) -> bool {
-        match (&self.tag, self.signing_bytes()) {
-            (Some(tag), Ok(bytes)) => verify_chain_root(key, &bytes, tag).is_ok(),
-            _ => false,
-        }
+        let Some(tag) = &self.tag else {
+            return false;
+        };
+        let bytes = self.signing_bytes();
+        verify_chain_root(key, &bytes, tag).is_ok()
     }
 
     pub(super) fn write(&mut self, log_path: &Path, key: Option<&[u8; 32]>) -> Result<(), String> {
         self.tag = key
             .map(|key| {
-                let bytes = self.signing_bytes().map_err(|e| e.to_string())?;
+                let bytes = self.signing_bytes();
                 sign_chain_root(key, &bytes).map_err(|e| e.to_string())
             })
             .transpose()?;
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        #[allow(
+            clippy::expect_used,
+            reason = "PruneMarker holds only integers, strings, and structs with derived Serialize"
+        )]
+        let bytes =
+            serde_json::to_vec(self).expect("PruneMarker serialization to Vec<u8> is infallible");
         write_sidecar_atomic(&prune_marker_path(log_path), &bytes)
     }
 }
@@ -188,7 +202,7 @@ pub(super) fn read_prune_marker(log_path: &Path) -> Result<Option<PruneMarker>, 
     };
     let marker: PruneMarker = serde_json::from_slice(&bytes)
         .map_err(|e| malformed(format!("the marker {}", describe_json_error(&e))))?;
-    if marker.data.version != 1 {
+    if marker.data.version != PRUNE_MARKER_VERSION {
         return Err(malformed("unsupported prune marker version".to_owned()));
     }
     Ok(Some(marker))
@@ -234,7 +248,7 @@ impl std::error::Error for SidecarResignError {}
 /// `log_path` with `new_key`.
 ///
 /// Each file's `.root_hmac` sidecar is the HMAC over that file's FIRST entry's
-/// canonical body — the exact bytes [`sign_chain_root`] signs when the writer
+/// canonical body, the exact bytes [`sign_chain_root`] signs when the writer
 /// creates the file. Each sidecar is replaced atomically via a sibling temp
 /// file plus rename. The file chain is enumerated with the same
 /// `collect_file_chain` discovery `verify_log` uses; a referenced-but-missing
@@ -248,7 +262,7 @@ impl std::error::Error for SidecarResignError {}
 /// Re-signing before the new key is persisted is forbidden: a crash between
 /// signing and persistence would leave sidecars signed by a key that exists
 /// nowhere, permanently unverifiable. Under the required order, a crash after
-/// persistence but before (or during) re-signing is recoverable — re-running
+/// persistence but before (or during) re-signing is recoverable: re-running
 /// rotate-audit-key re-signs with the already-persisted key and converges.
 ///
 /// `rotate-audit-key` runs in this order: it checks the log's entry tags
@@ -390,7 +404,7 @@ pub(super) fn write_sidecar_atomic(sidecar: &Path, bytes: &[u8]) -> Result<(), S
     fs::rename(&tmp, sidecar).map_err(|e| format!("rename temp sidecar: {e}"))?;
     // Sync the parent directory so the rename itself is durable; without it a
     // crash can lose the replacement on some filesystems. A lost rename is
-    // recoverable (re-run converges) — this narrows the window.
+    // recoverable (re-run converges); this narrows the window.
     #[cfg(unix)]
     if let Some(parent) = sidecar.parent() {
         fs::File::open(parent)
@@ -586,7 +600,7 @@ mod tests {
         let path = build_two_file_log(dir.path(), key1);
 
         // Corrupt the active file's first line so re-sign fails when it reaches
-        // the active (last) file — file 2 of 2 — after the archive (file 1) has
+        // the active (last) file (file 2 of 2) after the archive (file 1) has
         // already been re-signed.
         let original = fs::read(&path).unwrap();
         let mut corrupted = b"not-json\n".to_vec();
@@ -602,8 +616,8 @@ mod tests {
             other => panic!("expected a File error naming the active file, got {other:?}"),
         }
 
-        // Recover: restore the active file and re-run. The primitive converges —
-        // the archive re-signs to the identical (deterministic) tag and the
+        // Recover: restore the active file and re-run. The primitive converges,
+        // so the archive re-signs to the identical (deterministic) tag and the
         // active file now succeeds.
         fs::write(&path, &original).unwrap();
         let resigned = resign_chain_root_sidecars(&path, &key2).unwrap();
@@ -617,8 +631,9 @@ mod tests {
     /// Verifies the rotation-filename lex-sort-equals-chronological-sort invariant
     /// relied on by `collect_files_newest_first`.
     ///
-    /// Generates several rotation suffixes from monotonically-increasing instants,
-    /// sorts them lexicographically, and asserts the order matches chronological order.
+    /// The test sorts seven literal `<YYYYMMDDTHHMMSSmmm>` suffixes, listed in
+    /// chronological order across a millisecond, second, hour, day, month and
+    /// year step, and asserts that lexicographic order equals that order.
     ///
     /// The `<YYYYMMDDTHHMMSSmmm>` suffix format produced by `writer::compact_timestamp`
     /// uses zero-padded fields, making lex == chrono for the same-day / same-year case.
@@ -677,7 +692,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join("audit.jsonl.pruned.tmp")).unwrap();
         let mut marker = PruneMarker {
             data: PruneMarkerData {
-                version: 1,
+                version: PRUNE_MARKER_VERSION,
                 oldest: PruneSeed {
                     file: "audit.jsonl.20260101T000000000".to_owned(),
                     initial_prev_hash: super::super::chain::ZERO_BLOCK_HASH.to_owned(),

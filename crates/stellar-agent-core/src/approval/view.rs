@@ -1,17 +1,19 @@
 //! Read-only, redacted snapshot views over [`PendingApproval`] entries.
 //!
 //! [`PendingApprovalStore::snapshot`](super::store::PendingApprovalStore::snapshot)
-//! is the only way to enumerate the store's contents from outside this crate
-//! — `entries` stays private on the store itself. Every field exposed here is
+//! is the only way to enumerate the store's contents from outside this crate;
+//! `entries` stays private on the store itself. Every field exposed here is
 //! either public on-chain data or already redacted, matching the CLI
 //! `approve --id <nonce> --profile <name>` wallet-controlled summary. The CLI and
 //! resident approval-inbox servers share this non-secret rendering.
 
 use serde::Serialize;
 
-use crate::envelope_decode::{ClassicMemo, ClassicOperation, ClassicSummary};
+use crate::envelope_decode::{
+    ClassicMemo, ClassicOperation, ClassicSummary, ClassicTransactionKind,
+};
 
-use super::attest::classic_entry_summary;
+use super::attest::{ClassicEntry, classic_summary_for_entry};
 use super::rule_proposal::ContextRuleProposalSnapshot;
 use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_hash};
 
@@ -19,7 +21,7 @@ use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_has
 ///
 /// Never carries raw secret material: `SignWithPasskey` / `RegisterPasskey`
 /// byte fields (`auth_digest`, `credential_id`, `csrf_token`, `user_handle`)
-/// and the `attestation_blob_b64` contents never appear here — only the same
+/// and the `attestation_blob_b64` contents never appear here: only the same
 /// redacted / summary fields the CLI `approve --id <nonce> --profile <name>` prompt renders.
 ///
 /// `Serialize` renders every field as JSON with no additional redaction: the
@@ -37,7 +39,7 @@ pub struct PendingApprovalView {
     /// [`ApprovalKind::kind_name`] discriminator string.
     pub kind_name: &'static str,
 
-    /// Unix epoch timestamp (milliseconds) when this entry was created — or,
+    /// Unix epoch timestamp (milliseconds) when this entry was created, or
     /// for an [`ApprovalKind::Rejected`] tombstone, when it was rejected.
     pub created_at_unix_ms: u64,
 
@@ -88,20 +90,15 @@ pub struct SacFeeConsentView {
 /// Mirrors the wallet-controlled rendering in the CLI `approve --id <nonce> --profile <name>` prompt:
 /// every field here is either public on-chain data or already redacted.
 ///
-/// Serialises as a JSON object tagged with a `"kind"` discriminator
-/// (`"payment"`, `"trustline"`, `"claim"`, `"inconsistent"`, `"sign_with_passkey"`,
-/// `"register_passkey"`, `"toolset_first_invoke_gate"`, `"trustline_clawback_opt_in"`,
-/// `"rule_proposal"`, `"rejected"`), the same tagging convention as
+/// Serializes as a JSON object tagged with a `"kind"` discriminator whose
+/// value is the variant name in `snake_case`, matching
 /// `stellar_agent_stablecoin::preview::GateDecisionView`.
 ///
-/// Every value-denominated field (`amount_stroops`, `fee_stroops`,
-/// `limit_stroops`, `amount_min_stroops`, `amount_max_stroops`) is encoded as a decimal
-/// string via [`crate::wire_stroops`]: a JSON number backed by `f64` cannot
-/// represent an `i64`/`u32` stroop amount exactly once it exceeds `2^53`.
-/// `seq_num` and rule id lists are counts/ids, not value-denominated, and
-/// stay plain JSON numbers. The internal Rust field types are unchanged —
-/// only the served wire encoding differs — so the store schema and every
-/// in-crate consumer of these variants by field access are unaffected.
+/// Every field named `*_stroops` serializes a present amount as a decimal
+/// string through [`crate::wire_stroops`] to avoid `f64` JSON precision loss.
+/// Each field's `serde` attributes decide whether `None` serializes as `null`
+/// or is omitted. Counts and IDs stay plain JSON numbers, and Rust fields keep
+/// their native integer types.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -286,17 +283,14 @@ pub enum ApprovalSummaryView {
         issuer_redacted: String,
     },
 
-    /// [`ApprovalKind::RuleProposalSimulated`] summary fields (Package D, GH
-    /// issue #8).
+    /// [`ApprovalKind::RuleProposalSimulated`] summary fields.
     ///
-    /// Carries the FULL resolved rule definition (`definition`) — not just a
-    /// flattened summary — because Leg 3's approval surfaces render every
-    /// operator-relevant field (context type, every signer with its
-    /// proposer tag, every policy, the override flags) so the operator
-    /// consents to exactly what will be installed. This is the same "shown
-    /// in full, non-secret" posture as `Payment` / `Claim`: every field here
-    /// is either public on-chain data or already redacted (`smart_account`
-    /// itself is never exposed — only its redaction).
+    /// Carries the full resolved rule definition (`definition`) so approval
+    /// surfaces render every operator-relevant field (context type, every
+    /// signer with its proposer tag, every policy, and the override flags) and
+    /// the operator consents to what will be installed. Every field here is
+    /// either public on-chain data or already redacted (`smart_account` itself
+    /// is never exposed, only its redaction).
     RuleProposal {
         /// First-5-last-5 redacted smart-account C-strkey.
         smart_account_redacted: String,
@@ -339,14 +333,14 @@ pub enum ApprovalSummaryView {
         simulated_fee_stroops: u32,
     },
 
-    /// [`ApprovalKind::Rejected`] tombstone — carries no summary data, only
+    /// [`ApprovalKind::Rejected`] tombstone: carries no summary data, only
     /// the kind name of the entry that was rejected.
     Rejected {
         /// `kind_name()` of the entry before it was rejected.
         original_kind_name: String,
     },
 
-    /// [`ApprovalKind::Consumed`] tombstone — carries no summary data, only
+    /// [`ApprovalKind::Consumed`] tombstone: carries no summary data, only
     /// the kind name of the entry that was consumed, the value it was spent
     /// on, and what is known about the outcome.
     Consumed {
@@ -593,18 +587,15 @@ fn muxed_base(destination: &str) -> Option<String> {
 
 /// The summary of an envelope entry, decoded from its envelope, or
 /// [`ApprovalSummaryView::Inconsistent`] when the entry fails
-/// [`classic_entry_summary`].
-fn classic_summary_view(kind: &ApprovalKind) -> ApprovalSummaryView {
-    let inconsistent = |reason: String| ApprovalSummaryView::Inconsistent {
-        original_kind_name: kind.kind_name().to_owned(),
-        reason,
-    };
-    let summary = match classic_entry_summary(kind) {
-        Some(Ok(summary)) => summary,
-        Some(Err(error)) => return inconsistent(error.message()),
-        None => return inconsistent("the entry holds no classic transaction".to_owned()),
-    };
-    summary_view(summary)
+/// [`classic_summary_for_entry`].
+fn classic_summary_view(kind_name: &'static str, entry: ClassicEntry<'_>) -> ApprovalSummaryView {
+    match classic_summary_for_entry(entry) {
+        Ok(summary) => summary_view(summary),
+        Err(error) => ApprovalSummaryView::Inconsistent {
+            original_kind_name: kind_name.to_owned(),
+            reason: error.message(),
+        },
+    }
 }
 
 fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
@@ -843,9 +834,49 @@ impl PendingApprovalView {
                     }
                 }
 
-                ApprovalKind::PaymentSimulated { .. }
-                | ApprovalKind::TrustlineSimulated { .. }
-                | ApprovalKind::ClaimSimulated { .. } => classic_summary_view(&entry.kind),
+                ApprovalKind::PaymentSimulated {
+                    sac_payment_context: Some(_),
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::SacPayment(&entry.kind),
+                ),
+                ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Payment,
+                    },
+                ),
+                ApprovalKind::TrustlineSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Trustline,
+                    },
+                ),
+                ApprovalKind::ClaimSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Claim,
+                    },
+                ),
                 ApprovalKind::SignWithPasskey {
                     smart_account_redacted,
                     rule_ids,
@@ -911,10 +942,7 @@ impl PendingApprovalView {
                     network_passphrase: network_passphrase.clone(),
                     chain_id: chain_id.clone(),
                     definition: definition.clone(),
-                    proposal_sha256_hex: proposal_sha256
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
+                    proposal_sha256_hex: crate::hex::encode(proposal_sha256),
                     summary_line: summary_line.clone(),
                 },
                 ApprovalKind::MppChargeSimulated {
@@ -1456,6 +1484,27 @@ mod tests {
         PendingApprovalStore::open(dir.path().join("default.toml")).unwrap()
     }
 
+    fn toolset_gate_entry(
+        toolset_name: &str,
+        destination: &str,
+        max_stroops: i64,
+    ) -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
+            toolset_name.to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            0,
+            max_stroops,
+            uid(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn snapshot_of_empty_store_is_empty() {
         let dir = TempDir::new().unwrap();
@@ -1659,20 +1708,7 @@ mod tests {
             DEFAULT_TTL_MS,
         )
         .unwrap();
-        let gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            muxed.clone(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let gate = toolset_gate_entry("my-toolset", &muxed, 1_000_000);
         store.insert(payment, TEST_NOW_MS).unwrap();
         store.insert(gate, TEST_NOW_MS).unwrap();
         let views = store.snapshot(TEST_NOW_MS);
@@ -1699,20 +1735,11 @@ mod tests {
     fn snapshot_renders_toolset_first_invoke_gate() {
         let dir = TempDir::new().unwrap();
         let mut store = open_store(&dir);
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         store.insert(entry, TEST_NOW_MS).unwrap();
 
         let views = store.snapshot(TEST_NOW_MS);
@@ -2535,20 +2562,7 @@ mod tests {
     fn malformed_consent_terms_render_escaped() {
         const M_MAX: &str = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";
         let bad_m = format!("{}A", &M_MAX[..M_MAX.len() - 1]);
-        let mut gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "pay-tools".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            M_MAX.to_owned(),
-            "XLM".to_owned(),
-            0,
-            10,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let mut gate = toolset_gate_entry("pay-tools", M_MAX, 10);
         if let ApprovalKind::ToolsetFirstInvokeGate { destination, .. } = &mut gate.kind {
             destination.clone_from(&bad_m);
         }
@@ -2713,24 +2727,15 @@ mod tests {
 
     #[test]
     fn x402_view_renders_invocation_terms() {
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, InvokeContractArgs, PublicKey, ScAddress, ScVal,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Uint256, WriteXdr as _,
-        };
-        let account = |byte| {
-            ScVal::Address(ScAddress::Account(AccountId(
-                PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-            )))
-        };
-        let root = |function: &str| SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash([7; 32]))),
-                function_name: function.try_into().unwrap(),
-                args: vec![account(4), account(5), ScVal::from(1_234_i128)]
-                    .try_into()
-                    .unwrap(),
-            }),
-            sub_invocations: vec![].try_into().unwrap(),
+        use stellar_xdr::WriteXdr as _;
+        let root = |function: &str| {
+            stellar_agent_test_support::xdr_fixtures::token_invocation(
+                [7; 32],
+                function,
+                fixtures::sc_account(4),
+                fixtures::sc_account(5),
+                1_234,
+            )
         };
         let mut entry = PendingApproval::new_x402_pending(
             &[1; 32],
@@ -2896,22 +2901,12 @@ mod tests {
     /// from the stored record, and asserts that the reloaded entry keeps its
     /// kind and renders as inconsistent.
     fn assert_gate_request_without_fields_is_inconsistent(missing: &[&str]) {
-        use crate::approval::process_uid_for_attestation;
         let dir = TempDir::new().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         let nonce = entry.approval_nonce.clone();
         let path = dir.path().join("legacy.toml");
         let now = crate::timefmt::now_unix_ms().unwrap();

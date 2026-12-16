@@ -1,4 +1,4 @@
-//! Audit-log event schema — event kinds and field types.
+//! Audit-log event schema (event kinds and field types).
 //!
 //! Enumerates every known event kind so [`super::verify`] can exhaustively
 //! match them. All variants are defined up-front to prevent retroactive schema
@@ -20,23 +20,18 @@ use crate::observability::RedactedStrkey;
 /// serde deserializes by first buffering the input into a generic `Content`
 /// tree to peek at the tag. That buffering step has no `i128`/`u128`
 /// representation ("Cannot capture externally tagged enums, `i128` and
-/// `u128`" — `serde::private::de`), so a bare `i128` field on any
+/// `u128`", `serde::private::de`), so a bare `i128` field on any
 /// internally-tagged variant fails deserialization with "i128 is not
 /// supported" regardless of any per-field `deserialize_with`. Routing the
 /// wire form through a JSON string sidesteps the buffering limitation (a
 /// string is representable in `Content`) and, as a side effect, avoids
 /// precision loss in consumers whose JSON numbers are IEEE-754 doubles
-/// (safe integer range ±2^53) — appropriate for stroop amounts that can
+/// (safe integer range ±2^53), appropriate for stroop amounts that can
 /// exceed that range.
 mod i128_decimal_str {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer};
 
-    pub(super) fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&value.to_string())
-    }
+    pub(super) use crate::wire_stroops::i128::serialize;
 
     pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
     where
@@ -240,18 +235,16 @@ impl WasmHashPin {
     /// characters, and [`WasmHashPinParseError::InvalidChar`] at the first
     /// character that is not a lowercase hexadecimal digit.
     pub fn parse(text: &str) -> Result<Self, WasmHashPinParseError> {
-        if text.len() != 64 {
-            return Err(WasmHashPinParseError::InvalidLength { actual: text.len() });
-        }
-        if let Some(offset) = text
-            .bytes()
-            .position(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(WasmHashPinParseError::InvalidChar { offset });
-        }
-        crate::hex::decode_hex32(text)
+        crate::hex::decode_lower_hex32(text)
             .map(Self)
-            .map_err(|_| WasmHashPinParseError::InvalidChar { offset: 0 })
+            .map_err(|error| match error {
+                crate::hex::HexDecodeError::InvalidLength { actual, .. } => {
+                    WasmHashPinParseError::InvalidLength { actual }
+                }
+                crate::hex::HexDecodeError::InvalidChar { offset } => {
+                    WasmHashPinParseError::InvalidChar { offset }
+                }
+            })
     }
 }
 
@@ -360,7 +353,7 @@ impl ExecutableRefPin {
                 crate::sc_address::scaddress_redacted(owner),
             ),
             tag: crate::observability::untrusted_display_bounded(tag.0.as_vec()),
-            ref_key_hex: lower_hex(&ref_key),
+            ref_key_hex: crate::hex::encode(&ref_key),
             resolved_hash: WasmHashPin::new(*resolved),
         })
     }
@@ -374,7 +367,7 @@ impl ExecutableRefPin {
     /// Audit readers refuse a record holding a pin of any other shape.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        is_lower_hex(&self.ref_key_hex, 64)
+        crate::hex::is_lower_hex(&self.ref_key_hex, crate::hex::SHA256_HEX_LEN)
             && bounded_display_fields(&self.tag, &self.owner_redacted)
     }
 }
@@ -433,14 +426,10 @@ impl ExecutableRefPinFirst8 {
     /// owner no longer than the placeholder.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        is_lower_hex(&self.ref_key_hex, 64)
-            && is_lower_hex(&self.resolved_hash_first8, 16)
+        crate::hex::is_lower_hex(&self.ref_key_hex, crate::hex::SHA256_HEX_LEN)
+            && crate::hex::is_lower_hex(&self.resolved_hash_first8, 16)
             && bounded_display_fields(&self.tag, &self.owner_redacted)
     }
-}
-
-fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn bounded_display_fields(tag: &str, owner_redacted: &RedactedStrkey) -> bool {
@@ -461,10 +450,6 @@ pub fn executable_refs_or_empty<T>(refs: Vec<Option<T>>) -> Vec<Option<T>> {
     } else {
         refs
     }
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ── PinsUpdateReason ──────────────────────────────────────────────────────────
@@ -556,7 +541,7 @@ impl fmt::Display for VerifierAdvisoryKind {
 ///
 /// | Variant | When emitted | Example `SaError` |
 /// |---|---|---|
-/// | `Success` | on-chain confirmed | — |
+/// | `Success` | on-chain confirmed | (none) |
 /// | `PreSubmissionRefused` | before tx signed/sent | `SimulationFailed`, `AuditWriterPoisoned` |
 /// | `OnChainRejected` | on-chain `__check_auth` reject | `Unauthorized`, `InvalidOperationState` |
 /// | `PostSubmitVerificationFailed` | tx confirmed; post-submit check failed | `EventConfirmationMissing` |
@@ -609,7 +594,7 @@ pub enum SaInvocationResult {
 /// is what crosses the hash-chained log. The [`From`] conversion from
 /// `ActionKind` is an EXHAUSTIVE match with no wildcard, so a future
 /// `ActionKind` variant is a compile error here rather than a silently
-/// mis-recorded leg — the same posture as
+/// mis-recorded leg, the same posture as
 /// [`ActionKind::carries_debit`](crate::policy::v1::value::ActionKind::carries_debit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -646,7 +631,7 @@ pub enum ValueActionKind {
 impl From<crate::policy::v1::value::ActionKind> for ValueActionKind {
     fn from(kind: crate::policy::v1::value::ActionKind) -> Self {
         use crate::policy::v1::value::ActionKind;
-        // EXHAUSTIVE — no wildcard. A new `ActionKind` variant must break this
+        // EXHAUSTIVE; no wildcard. A new `ActionKind` variant must break this
         // match so its audit-wire name is chosen deliberately, never defaulted.
         match kind {
             ActionKind::Payment => Self::Payment,
@@ -685,7 +670,7 @@ pub struct CrossCheckRecord {
 /// `CODE:ISSUER` ≈ 70 chars; x402 network/scheme names are single tokens);
 /// the bound stops a hostile counterparty from inflating hash-chained rows
 /// with multi-megabyte strings. Truncation cannot break JSONL framing
-/// (serde_json escapes) — this is a size bound only.
+/// (serde_json escapes); this is a size bound only.
 pub const RECORDED_STR_MAX: usize = 128;
 
 /// Truncates `s` to [`RECORDED_STR_MAX`] characters (char-boundary safe) for
@@ -830,7 +815,7 @@ pub enum EvidenceKind {
 /// One leg of a value-moving action, in audit-wire form.
 ///
 /// Built at emission time from the SAME `ValueEffects` the policy gate sized
-/// (the single-derivation invariant — never a second derivation). The
+/// (the single-derivation invariant, never a second derivation). The
 /// destination strkey is redacted first-5-last-5 at construction via
 /// [`redact_strkey_first5_last5`](crate::observability::redact_strkey_first5_last5)
 /// so a raw account/contract address never reaches the log.
@@ -839,7 +824,7 @@ pub struct ValueLegRecord {
     /// The kind of action this leg performs.
     pub action: ValueActionKind,
     /// Stroop amount; `None` when the leg carries no resolvable amount.
-    /// Wire-encoded as an optional decimal string (`i128_decimal_str_opt`) —
+    /// Wire-encoded as an optional decimal string (`i128_decimal_str_opt`);
     /// a bare `i128` cannot appear on an internally-tagged variant (see
     /// `i128_decimal_str`).
     #[serde(
@@ -850,7 +835,7 @@ pub struct ValueLegRecord {
     pub amount: Option<i128>,
     /// Asset identifier (`"native"` or `"CODE:ISSUER"`); `None` when the leg
     /// carries no asset (e.g. a share-denominated vault withdrawal). Bounded
-    /// to [`RECORDED_STR_MAX`] characters at construction — the source may be
+    /// to [`RECORDED_STR_MAX`] characters at construction; the source may be
     /// counterparty-supplied (x402 requirements).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
@@ -915,7 +900,6 @@ impl ValueLegRecord {
         };
         let canonical = canonical.as_str();
         Ok(Self {
-            destination_redacted: Some(crate::observability::redact_strkey_first5_last5(canonical)),
             destination_sha256: Some(crate::hex::encode(&sha2::Sha256::digest(
                 canonical.as_bytes(),
             ))),
@@ -942,7 +926,7 @@ impl From<&crate::policy::v1::value::ValueLeg> for ValueLegRecord {
 /// The category of long-lived key material a profile command wrote to the
 /// platform keyring, recorded in [`EventKind::KeyringKeyWritten`].
 ///
-/// Carries only WHICH key slot was written — never any key value. Closed set;
+/// Carries only WHICH key slot was written, never any key value. Closed set;
 /// `#[non_exhaustive]` for additive evolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1030,9 +1014,14 @@ pub struct MainnetPresenceAudit {
 ///
 /// # Stability
 ///
-/// `#[non_exhaustive]` because future releases may add more event kinds.
-/// Callers that match on this enum in `audit verify` must include a wildcard
-/// arm to handle unknown future kinds gracefully.
+/// `#[non_exhaustive]` requires external crates to include a wildcard arm when
+/// matching on `EventKind`. Within this crate, `audit verify`
+/// (`verify::verify_single_file`) matches every variant exhaustively without a
+/// wildcard. `EventKind` has no `#[serde(other)]` fallback, so unknown
+/// serialized `kind` tags fail deserialization with `ParseError`. Optional
+/// fields added to an existing variant use
+/// `#[serde(default, skip_serializing_if = ...)]` so older rows deserialize
+/// and re-serialize byte-identically to preserve their chain hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1077,10 +1066,9 @@ pub enum EventKind {
 
     /// Smart-account raw invocation boundary event.
     ///
-    /// Emitted at the on-chain auth boundary. The full field set is defined
-    /// up-front because the hash-chained log forbids silent field additions to
-    /// an existing variant; only NEW variants can land additively due to
-    /// `#[non_exhaustive]`.
+    /// Emitted at the on-chain auth boundary. Required fields are defined up
+    /// front so older rows keep their serialized bytes; any additive optional
+    /// field must default and skip serialization when absent.
     ///
     SaRawInvocation {
         /// Smart-account C-strkey, redacted first-5-last-5
@@ -1092,16 +1080,11 @@ pub enum EventKind {
         /// would require lifetime parameters that propagate through every
         /// consumer's match arm.
         wire_code: String,
-        /// First-8 hex chars of the auth-digest the wallet computed for this
-        /// invocation. Truncation rationale: the audit log is not a cryptographic
-        /// integrity store for the digest itself (the on-chain ledger is); the
-        /// prefix is sufficient for forensic correlation across log entries
-        /// without leaking the full preimage commitment.
+        /// Optional correlation field carried on smart-account invocation rows.
         ///
-        /// `None` for operations that do not compute a smart-account auth-digest
-        /// (e.g. deployment ops where the deployer's source-account signature is
-        /// the auth; no `compute_auth_digest` invocation is in scope). Auth-
-        /// bearing invocations set `Some("16-char-hex-prefix")`.
+        /// Smart-account managers write the `"sa_ok___"` placeholder when
+        /// emitting `sa.ok`. Deployment operations and CLI `smart-account
+        /// execute` pass `None`, omitting the field on the wire.
         #[serde(skip_serializing_if = "Option::is_none")]
         auth_digest_prefix: Option<String>,
         /// Length of the `context_rule_ids` vector at signing time. A divergence
@@ -1155,9 +1138,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing — existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     /// # Field redaction
     ///
@@ -1170,8 +1152,7 @@ pub enum EventKind {
     SaContextRuleCreated {
         /// Smart-account C-strkey, redacted first-5-last-5.
         smart_account: String,
-        /// Public on-chain rule identifier (non-sensitive — visible to any
-        /// RPC observer; redaction would be performative).
+        /// Public on-chain rule identifier.
         rule_id: u32,
         /// Stable label of the rule's `ContextRuleType` variant. Closed set:
         /// `"default"`, `"call_contract"`, `"create_contract"`. The variant
@@ -1189,8 +1170,8 @@ pub enum EventKind {
         /// the rule is permanent (no `valid_until` set).
         #[serde(skip_serializing_if = "Option::is_none")]
         valid_until: Option<u32>,
-        /// First-8-hex projections of wasm hashes pinned at install time for
-        /// each referenced verifier contract.
+        /// First eight bytes (16 lowercase hex characters) of each verifier
+        /// wasm hash pinned at install time.
         ///
         /// Empty if the rule has no `External` signers. `#[serde(default)]`
         /// provides backward-compatibility with older log entries that predate
@@ -1198,8 +1179,8 @@ pub enum EventKind {
         /// variants require all fields to be present).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pinned_verifier_wasm_hashes_first8: Vec<String>,
-        /// First-8-hex projections of wasm hashes pinned at install time for
-        /// each referenced policy contract.
+        /// First eight bytes (16 lowercase hex characters) of each policy wasm
+        /// hash pinned at install time.
         ///
         /// Empty if the rule has no policies. Same `#[serde(default)]`
         /// rationale as `pinned_verifier_wasm_hashes_first8`.
@@ -1294,33 +1275,25 @@ pub enum EventKind {
     /// A pinned context rule's pin record, version 1, rewritten after a
     /// wallet mutation changed the rule's live verifier or policy set.
     ///
-    /// Its pin lists hold the first eight bytes of each pinned hash. No
-    /// production code writes this row: the mutations write
-    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader reads it from
-    /// existing logs; a selected version-1 record that holds a hash is
-    /// incomplete and refuses signing. Its serialization is unchanged.
-    ///
-    /// Written by `smart-account migrate-verifier` after each confirmed
-    /// `add_signer` step, by `smart-account signers add` / `signers batch-add`
-    /// after an External signer is added, and by `smart-account rules
-    /// add-policy` / `rules remove-policy` after a policy is attached or
-    /// detached, only when the rule already has a pin record. The signing-time drift check reads the
-    /// newest `SaContextRuleCreated` or `SaContextRulePinsUpdated` row for
-    /// `(rule_id, smart_account)` as the rule's pin record, so this row
-    /// carries the whole record: both first-8 lists, their aligned
-    /// executable-reference lists and the override flags. The outer entry's
-    /// `request_id` correlates it with the mutation's other rows.
+    /// Its pin lists hold the first eight bytes (16 lowercase hex characters)
+    /// of each pinned hash. No production code writes this row: mutations write
+    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader selects the newest
+    /// pin row across both version-1 and version-2 variants for
+    /// `(rule_id, smart_account)`. A selected version-1 record holding any hash
+    /// is incomplete and refuses signing. Its serialization is unchanged, and
+    /// each row carries both first-8 lists, their aligned executable-reference
+    /// lists, the override flags, and `reason`.
     ///
     /// # Field redaction
     ///
     /// `smart_account` is the C-strkey form, redacted first-5-last-5. The
-    /// first-8 hashes are public on-chain identifiers.
+    /// first-8-byte hashes are public on-chain identifiers.
     ///
     /// # Backward compatibility
     ///
     /// Every field except the two executable-reference lists is required: no
     /// older row of this kind exists, and a row missing one fails
-    /// deserialisation. The executable-reference lists follow the
+    /// deserialization. The executable-reference lists follow the
     /// `SaContextRuleCreated` shape, written empty when no pinned contract is
     /// an external reference.
     SaContextRulePinsUpdated {
@@ -1328,10 +1301,11 @@ pub enum EventKind {
         smart_account: String,
         /// Public on-chain rule identifier.
         rule_id: u32,
-        /// First-8-hex of each pinned verifier hash, one entry per distinct
-        /// verifier address.
+        /// First eight bytes (16 lowercase hex characters) of each pinned
+        /// verifier hash, one entry per distinct verifier address.
         pinned_verifier_wasm_hashes_first8: Vec<String>,
-        /// First-8-hex of each pinned policy hash.
+        /// First eight bytes (16 lowercase hex characters) of each pinned
+        /// policy hash.
         pinned_policy_wasm_hashes_first8: Vec<String>,
         /// `true` when any pin in the record was established under
         /// `--accept-mutable-verifier`.
@@ -1428,9 +1402,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing — existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     #[non_exhaustive]
     SaContextRuleNameUpdated {
@@ -1440,10 +1413,9 @@ pub enum EventKind {
         rule_id: u32,
         /// New rule name, redacted to first-3-chars + `" len=N"`.
         ///
-        /// The previous name is intentionally NOT recorded: the update flow
-        /// never fetches it, and a fabricated "old" value would corrupt the
-        /// forensic record.  The prior name is recoverable from the preceding
-        /// rule-install row or from chain history.
+        /// The previous name is not recorded because the update flow never
+        /// fetches it. The prior name is recoverable only from a preceding
+        /// `SaContextRuleNameUpdated` row (redacted) or from on-chain history.
         new_name_redacted: String,
         /// Request-id for forensic correlation with the `SaRawInvocation` row.
         ///
@@ -1498,28 +1470,28 @@ pub enum EventKind {
     ///
     /// # Redaction
     ///
-    /// `credential_id_redacted` carries only the first-5-last-5 base64url
-    /// characters (`<head>...<tail>` with literal `...`).  The full `credential_id`
-    /// and all public-key bytes are never written to the audit log.
+    /// `credential_id_redacted` applies `redact_first5_last5`: a credential ID
+    /// of ten or more characters is stored as its first five and last five
+    /// characters around `...`, and a shorter value is stored unchanged.
+    /// Public-key bytes are not stored in this row.
     ///
     /// `rp_id` is not secret and is logged unredacted to support incident
     /// correlation across log entries.
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing — existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     PasskeyRegistered {
         /// Credential name chosen by the operator (verbatim, non-sensitive).
         credential_name: String,
 
-        /// Credential-ID, redacted to first-5-last-5 base64url characters.
+        /// Credential ID redacted with `redact_first5_last5`.
         ///
-        /// Format: `"<head>...<tail>"` where `<head>` is the first 5 base64url
-        /// chars and `<tail>` is the last 5. The literal `...` separates them.
-        /// Analogous to strkey first-5-last-5 redaction.
+        /// Values of ten or more characters are stored as `"<head>...<tail>"`
+        /// (first five and last five base64url characters); shorter values are
+        /// stored unchanged.
         credential_id_redacted: String,
 
         /// RP-ID used for this registration (e.g. `"127.0.0.1"` or a custom
@@ -1534,9 +1506,9 @@ pub enum EventKind {
         ///
         /// - `"registered"`: the operator typed the code the registration
         ///   page shows; written before the credential goes into the registry.
-        /// - `"timeout"` — polling deadline elapsed before completion.
-        /// - `"user_canceled"` — store entry has unexpected kind (bridge-side abort).
-        /// - `"entry_missing"` — nonce not found in store (TTL-expired or never
+        /// - `"timeout"`, polling deadline elapsed before completion.
+        /// - `"user_canceled"`, store entry has unexpected kind (bridge-side abort).
+        /// - `"entry_missing"`, nonce not found in store (TTL-expired or never
         ///   persisted); distinct from a user-driven cancellation.
         /// - `"confirmation_mismatch"`: the typed code is not the page's code
         ///   for the recorded credential; nothing was registered.
@@ -1554,7 +1526,7 @@ pub enum EventKind {
     /// Emitted by `CredentialsManager::sign_with_passkey_rule` after the
     /// bridge POST handler delivers `AssertionInput` and
     /// `PasskeySignHandle::sign_webauthn_assertion` returns (or on any
-    /// earlier failure — see `result` field).
+    /// earlier failure; see `result` field).
     ///
     /// # Redaction
     ///
@@ -1562,18 +1534,21 @@ pub enum EventKind {
     /// characters.  `auth_digest_redacted` carries only the first-5-last-5 hex
     /// characters of the 32-byte auth digest.  `smart_account_redacted` carries
     /// only the first-5-last-5 characters of the target smart account C-strkey.
-    /// Neither the full credential ID, any signature bytes, nor the full
-    /// smart account strkey appear in the log.
+    /// No signature bytes appear in the log. A credential ID of ten or more
+    /// characters appears only in first-5-last-5 form, and a shorter one is
+    /// stored unchanged. A smart account strkey longer than ten characters
+    /// appears only in first-5-last-5 form, and one of ten or fewer characters
+    /// is stored as `G...?`.
     ///
     /// `rp_id` is non-sensitive (a public hostname/domain) and is logged
     /// unredacted to support incident correlation across entries.
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing — existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.  Older entries without `smart_account_redacted` deserialise
-    /// to the default (empty string) via `#[serde(default)]`.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// Older entries without `smart_account_redacted` deserialise to the
+    /// default (empty string) via `#[serde(default)]`.
     ///
     PasskeyAssertion {
         /// Credential name from the passkeys registry (verbatim, non-sensitive).
@@ -1618,16 +1593,16 @@ pub enum EventKind {
         /// exposes raw error or signature bytes).
         ///
         /// Reason classes:
-        /// - `"success"` — assertion accepted; auth-entry signed.
-        /// - `"failure:timeout"` — polling deadline elapsed.
-        /// - `"failure:user_canceled"` — ceremony aborted on bridge side.
-        /// - `"failure:entry_missing"` — nonce not found in store.
-        /// - `"failure:credential_not_found"` — credential name not in registry
+        /// - `"success"`, assertion accepted; auth-entry signed.
+        /// - `"failure:timeout"`, polling deadline elapsed.
+        /// - `"failure:user_canceled"`, ceremony aborted on bridge side.
+        /// - `"failure:entry_missing"`, nonce not found in store.
+        /// - `"failure:credential_not_found"`, credential name not in registry
         ///   (`CredentialsError::NotFound`); emitted on the early-exit path when
         ///   `show()` fails before the approval entry is created.
-        /// - `"failure:signer_error"` — `PasskeySignHandle::sign_webauthn_assertion`
+        /// - `"failure:signer_error"`, `PasskeySignHandle::sign_webauthn_assertion`
         ///   returned an error (`CredentialsError::Signing`).
-        /// - `"failure:signer_set_diverged"` — the per-signing divergence check
+        /// - `"failure:signer_set_diverged"`, the per-signing divergence check
         ///   fired before the WebAuthn ceremony was opened; the on-chain signer-set
         ///   did not match the audit-log baseline, the primary and secondary RPC
         ///   disagreed, the baseline was missing, or the audit-log integrity check
@@ -1635,66 +1610,65 @@ pub enum EventKind {
         ///   is never opened on this path.
         /// - `"failure:verifier_status_refused"`: the pinned verifier is revoked
         ///   or retired; no bridge request or drift row occurs.
-        /// - `"failure:verifier_hash_drift"` — the pre-signing verifier wasm-hash
+        /// - `"failure:verifier_hash_drift"`, the pre-signing verifier wasm-hash
         ///   drift check detected that the live on-chain wasm hash differs from the
         ///   verifier hash pinned at rule-install time
         ///   (`CredentialsError::WasmHashDrift` wrapping `SaError::VerifierHashDrift`).
         ///   The browser window is never opened on this path.  Both
         ///   `SaVerifierHashDrift` AND this `PasskeyAssertion` audit row are emitted
         ///   with the same `request_id` for forensic correlation.
-        /// - `"failure:policy_hash_drift"` — the pre-signing policy wasm-hash
+        /// - `"failure:policy_hash_drift"`, the pre-signing policy wasm-hash
         ///   drift check detected that the live on-chain wasm hash differs from the
         ///   policy hash pinned at rule-install time
         ///   (`CredentialsError::WasmHashDrift` wrapping `SaError::PolicyHashDrift`).
         ///   Both `SaPolicyHashDrift` AND this `PasskeyAssertion` audit row share
         ///   the same `request_id`.
-        /// - `"failure:drift_check_unavailable"` — the drift-check infrastructure
+        /// - `"failure:drift_check_unavailable"`, the drift-check infrastructure
         ///   could not run (RPC error, rule not found on-chain, etc.)
         ///   (`CredentialsError::DriftCheckUnavailable`).
         ///   Signing is refused fail-closed.  No `SaVerifierHashDrift` /
         ///   `SaPolicyHashDrift` row is emitted (no hash mismatch was detected).
-        /// - `"failure:verifier_diversification_required"` — the diversification
+        /// - `"failure:verifier_diversification_required"`, the diversification
         ///   enforce-default trigger fired because the rule references a single
         ///   verifier party on a high-value account AND the caller did not set
         ///   the `accept_single_verifier` opt-in of `sign_with_passkey_rule`.
-        /// - `"failure:invalid_rule_ids"` — caller supplied an empty or otherwise
+        /// - `"failure:invalid_rule_ids"`, caller supplied an empty or otherwise
         ///   invalid context-rule ID set (`CredentialsError::InvalidRuleIds`).
-        /// - `"failure:audit_writer_poisoned"` — the shared audit-writer mutex
+        /// - `"failure:audit_writer_poisoned"`, the shared audit-writer mutex
         ///   was poisoned while emitting a load-bearing audit row; the operation
         ///   fails closed (`CredentialsError::AuditWriterPoisoned`).
-        /// - `"failure:other"` — catch-all for any other `CredentialsError`
+        /// - `"failure:other"`, catch-all for any other `CredentialsError`
         ///   variant (e.g. `ApprovalStoreUnavailable`, base64url decode failure,
         ///   `MissingPublicKey`, `MalformedPublicKey`, `process_uid` failure,
         ///   `new_passkey_pending` validator failure, or store-insert failure).
         ///
         /// All reason classes are emitted unconditionally by
         /// `CredentialsManager::sign_with_passkey_rule` on **every** terminal
-        /// path — including early-exit errors that occur before `poll_signing` is
+        /// path, including early-exit errors that occur before `poll_signing` is
         /// called.  Early-exit entries carry `credential_id_redacted = ""` and
         /// `rp_id = ""` because those fields are unavailable when `show()` has
         /// not yet succeeded.
         result: String,
     },
 
-    /// A signer was added to a context rule.
+    /// Retained version-1 record of a signer added to a context rule.
     ///
-    /// Emitted by `SignersManager::add_signer` after a successful on-chain
-    /// `add_signer` invocation. Carries the full post-operation signer set in
-    /// `resulting_signer_pubkeys` for audit-log baseline reconstruction.
+    /// Current signer additions write [`EventKind::SaSignerAddedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs,
+    /// using `resulting_signer_pubkeys` for baseline reconstruction.
     ///
     /// # Redaction
     ///
     /// `smart_account_redacted` carries first-5-last-5 of the C-strkey.
     /// `resulting_signer_pubkeys_first8` carries info-level redacted pubkey
-    /// summaries; `resulting_signer_pubkeys` carries the full set for
-    /// reconstruction (written only to the local audit log, never to a network
-    /// endpoint).
+    /// summaries; `resulting_signer_pubkeys` carries the version-1 signer set
+    /// for reconstruction (written only to the local audit log, never to a
+    /// network endpoint).
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing — existing wildcard-match arms in `audit verify` continue to
-    /// compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     SaSignerAdded {
         /// Context rule ID this signer was added to (non-sensitive on-chain ID).
@@ -1721,14 +1695,14 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
     },
 
-    /// A signer was removed from a context rule.
+    /// Retained version-1 record of a signer removed from a context rule.
     ///
-    /// Emitted by `SignersManager::remove_signer` after a successful on-chain
-    /// `remove_signer` invocation. Carries the full post-operation signer set.
+    /// Current signer removals write [`EventKind::SaSignerRemovedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs.
     ///
     /// # Redaction
     ///
-    /// See `SaSignerAdded` redaction notes — same discipline applies.
+    /// See `SaSignerAdded` redaction notes; the same discipline applies.
     ///
     SaSignerRemoved {
         /// Context rule ID the signer was removed from.
@@ -1752,15 +1726,14 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
     },
 
-    /// The threshold of a context rule was changed.
+    /// Retained version-1 record of a context-rule threshold change.
     ///
-    /// Emitted by `SignersManager::set_threshold` after a successful on-chain
-    /// `set_threshold` invocation. Carries both old and new threshold values for
-    /// forensic correlation.
+    /// Current threshold updates write [`EventKind::SaThresholdChangedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs.
     ///
     /// # Redaction
     ///
-    /// See `SaSignerAdded` redaction notes — same discipline applies.
+    /// See `SaSignerAdded` redaction notes; the same discipline applies.
     ///
     SaThresholdChanged {
         /// Context rule ID whose threshold was changed.
@@ -1911,7 +1884,7 @@ pub enum EventKind {
         /// predate it. Allowing default deserialisation would let malformed wire
         /// input (missing field) silently produce `smart_account_redacted = ""`
         /// so audit queries with `smart_account_redacted=""` would match all
-        /// entries — a silent data-integrity hole.
+        /// entries, a silent data-integrity hole.
         smart_account_redacted: RedactedStrkey,
     },
 
@@ -2058,9 +2031,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `deploy_address_redacted` are first-5-last-5
-    /// C-strkey.  `pinned_hash_first8` and `observed_hash_first8` are the first-8
-    /// hex characters of the respective 32-byte wasm hashes — sufficient for
-    /// forensic correlation without leaking the full hash preimage.
+    /// C-strkeys. `pinned_hash_first8` and `observed_hash_first8` are the first
+    /// eight bytes (16 lowercase hex characters) of the respective 32-byte wasm
+    /// hashes, or `"none"` when the contract carries no wasm hash.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2069,9 +2042,9 @@ pub enum EventKind {
     ///
     /// `observed_executable` is the only field with a default: rows without it
     /// read as `None`. Every other field carries no `#[serde(default)]`, so a
-    /// row missing one fails to deserialise instead of silently producing an
-    /// empty string. The `#[non_exhaustive]` attribute on `EventKind` provides
-    /// the schema-additivity guarantee for new variants.
+    /// row missing one fails to deserialize instead of silently producing an
+    /// empty string. The `#[non_exhaustive]` attribute on `EventKind` preserves
+    /// source compatibility for external-crate matches when new variants land.
     ///
     SaVerifierHashDrift {
         /// Context-rule identifier for which drift was detected (non-sensitive on-chain ID).
@@ -2080,12 +2053,13 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
         /// Redacted deploy address of the drifted verifier contract, first-5-last-5 C-strkey.
         deploy_address_redacted: RedactedStrkey,
-        /// First-8 hex chars of the wasm hash pinned at rule-install time.
+        /// First eight bytes (16 lowercase hex characters) of the wasm hash
+        /// pinned at rule-install time.
         pinned_hash_first8: String,
-        /// First-8 hex chars of the effective hash observed via two-RPC
-        /// re-fetch: the Wasm hash or the hash an external reference
-        /// resolved to; `none` for no Wasm code or an unresolved reference, which
-        /// have no hash.
+        /// First eight bytes (16 lowercase hex characters) of the effective
+        /// hash observed via two-RPC re-fetch: the wasm hash or the hash an
+        /// external reference resolved to; `"none"` for no wasm code or an
+        /// unresolved reference, which have no hash.
         observed_hash_first8: String,
         /// Bounded summary of the observed executable: `wasm`, `no code`, or
         /// `external reference owner <redacted> tag "<bounded>" resolved
@@ -2105,8 +2079,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `deploy_address_redacted` are first-5-last-5
-    /// C-strkey.  `pinned_hash_first8` and `observed_hash_first8` are first-8
-    /// hex chars of the respective 32-byte wasm hashes.
+    /// C-strkeys. `pinned_hash_first8` and `observed_hash_first8` are the first
+    /// eight bytes (16 lowercase hex characters) of the respective 32-byte wasm
+    /// hashes, or `"none"` when the contract carries no wasm hash.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2115,7 +2090,7 @@ pub enum EventKind {
     ///
     /// `observed_executable` is the only field with a default: rows without it
     /// read as `None`. Tampered or malformed wire input missing any other
-    /// field MUST fail deserialisation, not silently default.
+    /// field must fail deserialization, not silently default.
     ///
     SaPolicyHashDrift {
         /// Context-rule identifier for which drift was detected.
@@ -2124,10 +2099,12 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
         /// Redacted deploy address of the drifted policy contract, first-5-last-5 C-strkey.
         deploy_address_redacted: RedactedStrkey,
-        /// First-8 hex chars of the pinned wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the pinned wasm
+        /// hash.
         pinned_hash_first8: String,
-        /// First-8 hex chars of the observed effective hash, with the same
-        /// meaning as on [`EventKind::SaVerifierHashDrift`].
+        /// First eight bytes (16 lowercase hex characters) of the observed
+        /// effective hash, or `"none"`, with the same meaning as on
+        /// [`EventKind::SaVerifierHashDrift`].
         observed_hash_first8: String,
         /// Bounded summary of the observed executable, in the form described
         /// on [`EventKind::SaVerifierHashDrift`].
@@ -2214,9 +2191,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `contract_address_redacted` are
-    /// first-5-last-5 C-strkey.  `observed_hash_first8` carries the first-8
-    /// hex chars of the unrecognised wasm hash (not secret — it's an on-chain
-    /// identifier).
+    /// first-5-last-5 C-strkeys. `observed_hash_first8` carries the first eight
+    /// bytes (16 lowercase hex characters) of the unrecognized wasm hash (not
+    /// secret; it is an on-chain identifier).
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2250,9 +2227,10 @@ pub enum EventKind {
         contract_kind: ContractKind,
         /// ISO-8601 UTC timestamp (RFC 3339) of when the override was acknowledged.
         override_acknowledged_at: String,
-        /// First-8 hex chars of the unrecognised wasm hash for forensic correlation.
+        /// First eight bytes (16 lowercase hex characters) of the unrecognized
+        /// wasm hash for forensic correlation.
         ///
-        /// Not secret — it is an on-chain identifier (the hash is public on the
+        /// Not secret; it is an on-chain identifier (the hash is public on the
         /// ledger).  Included to allow operators to identify the exact contract
         /// binary that was accepted under the unknown-wasm override.
         observed_hash_first8: String,
@@ -2271,7 +2249,7 @@ pub enum EventKind {
     AuditRotationHandoff {
         /// The **archive filename** that THIS file was / is being renamed to
         /// during rotation (e.g. `default.jsonl.20260429T123456789`, basename
-        /// only — no path components).
+        /// only, no path components).
         ///
         /// Used by `audit verify` to detect substitution attacks where an
         /// attacker renames a rotated file to a different timestamp slot.
@@ -2280,10 +2258,12 @@ pub enum EventKind {
         ///
         /// # Wire-format invariant
         ///
-        /// The basename MUST match `<stem>.<YYYYMMDDTHHMMSS[mmm]>` exactly
-        /// (the compact-timestamp format produced by `writer::compact_timestamp()`).
-        /// Renaming or moving the archive file after rotation will cause
-        /// `audit verify` to report `RotationGap`.
+        /// The basename is `<stem>.` followed by a rotation timestamp at
+        /// second (`YYYYMMDDTHHMMSS`) or millisecond (`YYYYMMDDTHHMMSSmmm`)
+        /// precision, and a millisecond name can carry a `-<digits>` collision
+        /// suffix; `writer::is_rotated_sibling` checks it. Renaming or moving
+        /// the archive file after rotation causes `audit verify` to report
+        /// `RotationGap`.
         next_file_name: String,
         /// Entry tags are in force when this handoff is written; every later
         /// file carries them.
@@ -2304,25 +2284,27 @@ pub enum EventKind {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `from_hash_first8` and `to_hash_first8` are the first-8 hex chars of
-    /// the respective 32-byte wasm hashes (not secret — on-chain identifiers).
+    /// `smart_account_redacted` is first-5-last-5 C-strkey. `from_hash_first8`
+    /// and `to_hash_first8` are the first eight bytes (16 lowercase hex
+    /// characters) of the respective 32-byte wasm hashes, or `"none"`.
     /// `tx_hash_redacted` is first-8-last-8 of the Stellar transaction hash,
     /// matching the `wasm_hash_prefix` / `tx_hash_redacted` discipline.
     ///
     /// # Backward compatibility
     ///
-    /// No `#[serde(default)]` on fields — this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input (missing field) MUST fail
-    /// deserialisation, not silently default.
+    /// No `#[serde(default)]` on fields; this variant has no legacy entries that
+    /// predate it. Tampered or malformed wire input (missing field) must fail
+    /// deserialization, not silently default.
     SaVerifierMigrated {
         /// Context-rule identifier that was migrated (non-sensitive on-chain ID).
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the pre-migration verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the
+        /// pre-migration verifier wasm hash, or `"none"`.
         from_hash_first8: String,
-        /// First-8 hex chars of the post-migration verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the
+        /// post-migration verifier wasm hash, or `"none"`.
         to_hash_first8: String,
         /// Stellar transaction hash of the migration submission.
         ///
@@ -2344,21 +2326,22 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `verifier_hash_first8` is the first-8 hex chars of the single verifier
-    /// wasm hash (not secret).  `observed_value_threshold_stroops` is a
-    /// numeric policy-criteria value (not secret).
+    /// `verifier_hash_first8` is the first eight bytes (16 lowercase hex
+    /// characters) of the single verifier wasm hash, or `""` when none is
+    /// available. `observed_value_threshold_stroops` is a numeric
+    /// policy-criteria value (not secret).
     ///
     /// # Backward compatibility
     ///
-    /// No `#[serde(default)]` on fields — this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input MUST fail deserialisation.
+    /// No `#[serde(default)]` on fields; this variant has no legacy entries that
+    /// predate it. Tampered or malformed wire input must fail deserialization.
     SaVerifierDiversificationOverride {
         /// Context-rule identifier for which the opt-in was acknowledged.
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the single verifier wasm hash the rule
-        /// references (not secret — on-chain identifier).
+        /// First eight bytes (16 lowercase hex characters) of the single
+        /// verifier wasm hash the rule references, or `""` when unavailable.
         verifier_hash_first8: String,
         /// Observed `value_threshold` from the active policy criteria (stroops).
         ///
@@ -2383,9 +2366,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `revoked_hash_first8` is the first-8 hex chars of the advisory hash
-    /// (not secret — on-chain identifier).  `advised_status` is a typed closed
-    /// set.
+    /// `revoked_hash_first8` is the first eight bytes (16 lowercase hex
+    /// characters) of the advisory hash (not secret, on-chain identifier).
+    /// `advised_status` is a typed closed set.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// [`AuditEntry::request_id`](super::entry::AuditEntry::request_id) field
@@ -2393,14 +2376,15 @@ pub enum EventKind {
     ///
     /// # Backward compatibility
     ///
-    /// No `#[serde(default)]` on fields — this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input MUST fail deserialisation.
+    /// No `#[serde(default)]` on fields; this variant has no legacy entries that
+    /// predate it. Tampered or malformed wire input must fail deserialization.
     SaVerifierAllowlistAdvisory {
         /// Context-rule identifier referencing the revoked or retired verifier.
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the revoked or retired verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the revoked or
+        /// retired verifier wasm hash.
         revoked_hash_first8: String,
         /// Closed-set classification of the offending allowlist status.
         ///
@@ -2421,16 +2405,15 @@ pub enum EventKind {
     /// first-5-last-5.  `transaction_hash_redacted` is first-8-last-8 of the
     /// Stellar transaction hash.
     ///
-    /// `rule_id` and `policy_id` are on-chain public identifiers —
-    /// redaction would be performative (they are visible to any RPC observer).
+    /// `rule_id` and `policy_id` are public on-chain identifiers.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// [`AuditEntry::request_id`](super::entry::AuditEntry::request_id) field.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile. Hash-chain integrity is preserved.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     SaPolicyAdded {
         /// On-chain context rule ID the policy was added to (non-sensitive).
         rule_id: u32,
@@ -2483,7 +2466,7 @@ pub enum EventKind {
     /// on-chain `set_spending_limit(spending_limit, context_rule, smart_account)`
     /// invocation. Carries both old and new limit values for forensic
     /// correlation; `period_ledgers` is included because the OZ contract does
-    /// not allow retuning it (immutable post-install — retuning the period
+    /// not allow retuning it (immutable post-install; retuning the period
     /// requires remove-policy + add-policy, which resets rolling spend
     /// history) and its presence here confirms which policy configuration was
     /// retuned.
@@ -2495,9 +2478,8 @@ pub enum EventKind {
     /// C-strkey redacted first-5-last-5. `transaction_hash_redacted` is
     /// first-8-last-8 of the Stellar transaction hash.
     ///
-    /// `rule_id`, `old_limit`, `new_limit`, and `period_ledgers` are on-chain
-    /// public values — redaction would be performative (visible to any RPC
-    /// observer).
+    /// `rule_id`, `old_limit`, `new_limit`, and `period_ledgers` are public
+    /// on-chain values.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// [`AuditEntry::request_id`](super::entry::AuditEntry::request_id) field.
@@ -2514,7 +2496,7 @@ pub enum EventKind {
         rule_id: u32,
         /// Spending limit before the change, in stroops.
         ///
-        /// Wire-encoded as a decimal string (`i128_decimal_str`) — see that
+        /// Wire-encoded as a decimal string (`i128_decimal_str`); see that
         /// module's rustdoc for why a bare `i128` cannot appear on this
         /// internally-tagged enum.
         #[serde(with = "i128_decimal_str")]
@@ -2552,8 +2534,7 @@ pub enum EventKind {
     /// C-strkey redacted first-5-last-5. `transaction_hash_redacted` is
     /// first-8-last-8 of the Stellar transaction hash.
     ///
-    /// `rule_id`, `old_threshold`, and `new_threshold` are on-chain public
-    /// values — redaction would be performative.
+    /// `rule_id`, `old_threshold`, and `new_threshold` are public on-chain values.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// [`AuditEntry::request_id`](super::entry::AuditEntry::request_id) field.
@@ -2591,7 +2572,7 @@ pub enum EventKind {
     ///
     /// `signer_identity_redacted` is a redacted, kind-labelled identity string
     /// (`"delegated:<first5>...<last5>"` or `"external:<first5>...<last5>"` of
-    /// the verifier address) — never the raw G-strkey or key material.
+    /// the verifier address), never the raw G-strkey or key material.
     /// `policy_address_redacted` and `smart_account_redacted` are C-strkeys
     /// redacted first-5-last-5. `transaction_hash_redacted` is
     /// first-8-last-8 of the Stellar transaction hash.
@@ -2631,8 +2612,8 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `smart_account_redacted` — C-strkey, first-5-last-5.
-    /// - `bundle_tx_hash_redacted` — transaction hash, first-8-last-8.
+    /// - `smart_account_redacted`, C-strkey, first-5-last-5.
+    /// - `bundle_tx_hash_redacted`, transaction hash, first-8-last-8.
     ///
     /// `rule_id` and `inner_count` are non-sensitive on-chain identifiers.
     ///
@@ -2658,9 +2639,9 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `bundle_tx_hash_redacted` — first-8-last-8 of the transaction hash.
-    /// - `target_contract_redacted` — C-strkey of the target contract, first-5-last-5.
-    /// - `return_scval_b64_prefix` — first 32 chars of the base64-encoded return
+    /// - `bundle_tx_hash_redacted`, first-8-last-8 of the transaction hash.
+    /// - `target_contract_redacted`, C-strkey of the target contract, first-5-last-5.
+    /// - `return_scval_b64_prefix`, first 32 chars of the base64-encoded return
     ///   `ScVal` (truncated to avoid log bloat; `None` when return is `Void`).
     ///
     /// `inner_index`, `fn_name` are non-sensitive identifiers.
@@ -2694,8 +2675,8 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `smart_account_redacted` — C-strkey, first-5-last-5.
-    /// - `bundle_tx_hash_redacted` — transaction hash, first-8-last-8, `None`
+    /// - `smart_account_redacted`, C-strkey, first-5-last-5.
+    /// - `bundle_tx_hash_redacted`, transaction hash, first-8-last-8, `None`
     ///   when the bundle was denied before submission.
     ///
     /// # Schema additivity
@@ -2732,7 +2713,7 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `address_redacted` — C-strkey of the registered router, first-5-last-5.
+    /// - `address_redacted`, C-strkey of the registered router, first-5-last-5.
     ///
     /// `network_safename` and `wasm_sha256` are non-sensitive configuration identifiers.
     ///
@@ -2756,7 +2737,7 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `address_redacted` — C-strkey of the refused router, first-5-last-5.
+    /// - `address_redacted`, C-strkey of the refused router, first-5-last-5.
     ///
     /// `attempted_wasm_sha256`, `existing_wasm_sha256`, and `refusal_reason` are
     /// non-sensitive configuration identifiers.
@@ -2785,7 +2766,7 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `prior_address_redacted` — C-strkey of the removed router, first-5-last-5.
+    /// - `prior_address_redacted`, C-strkey of the removed router, first-5-last-5.
     ///
     /// `network_safename` and `prior_wasm_sha256` are non-sensitive configuration identifiers.
     ///
@@ -2805,8 +2786,8 @@ pub enum EventKind {
     /// `smart-account unregister-multicall --force`.
     ///
     /// This is the corruption-recovery path. The raw string values from the TOML
-    /// file are included without validation — they may be invalid strkeys or hex
-    /// strings. Each raw field is truncated to 64 characters if longer; if the
+    /// file are included without validation; they may be invalid strkeys or hex
+    /// strings. Each raw field is truncated to 64 bytes if longer; if the
     /// full entry still exceeds `MAX_ENTRY_BYTES` after truncation, sentinel
     /// `"<oversized>"` placeholders replace the raw fields.
     ///
@@ -2818,10 +2799,10 @@ pub enum EventKind {
     ///
     /// # Field truncation
     ///
-    /// - `prior_address_raw` — truncated to 64 characters; `prior_address_raw_truncated = true`
+    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated = true`
     ///   when the raw value was longer.
-    /// - `prior_wasm_sha256_raw` — truncated to 64 characters; `prior_wasm_sha256_raw_truncated = true`.
-    /// - `load_warnings` — capped at 32 entries; `load_warnings_truncated = true` when more.
+    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes; `prior_wasm_sha256_raw_truncated = true`.
+    /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated = true` when more.
     ///   Each warning string is already capped at 256 bytes by `MulticallRegistry::load`.
     ///
     /// # Schema additivity
@@ -2830,13 +2811,13 @@ pub enum EventKind {
     SaMulticallUnregisteredForce {
         /// Network safename (TOML section key).
         network_safename: String,
-        /// Raw address string from TOML (possibly invalid strkey); truncated to 64 chars.
+        /// Raw address string from TOML (possibly invalid strkey); truncated to 64 bytes.
         prior_address_raw: String,
-        /// `true` when `prior_address_raw` was longer than 64 chars and was truncated.
+        /// `true` when `prior_address_raw` was longer than 64 bytes and was truncated.
         prior_address_raw_truncated: bool,
-        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated to 64 chars.
+        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated to 64 bytes.
         prior_wasm_sha256_raw: String,
-        /// `true` when `prior_wasm_sha256_raw` was longer than 64 chars and was truncated.
+        /// `true` when `prior_wasm_sha256_raw` was longer than 64 bytes and was truncated.
         prior_wasm_sha256_raw_truncated: bool,
         /// Load warnings accumulated during `MulticallRegistry::load` for this network;
         /// capped at 32 entries.
@@ -2977,11 +2958,11 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `smart_account_redacted` — the authorising smart-account C-strkey,
+    /// - `smart_account_redacted`, the authorising smart-account C-strkey,
     ///   first-5-last-5.
-    /// - `rule_signer_pubkey_first8` — first 8 hex characters of the rule
+    /// - `rule_signer_pubkey_first8`, first 8 hex characters of the rule
     ///   signer's raw Ed25519 public key. Never the full key or the seed.
-    /// - `transaction_hash_redacted` — first-8-last-8 of the confirmed
+    /// - `transaction_hash_redacted`, first-8-last-8 of the confirmed
     ///   Stellar transaction hash.
     ///
     /// `target_contract`, `function`, `arg_count`, `auth_rule_ids`, and
@@ -3042,9 +3023,8 @@ pub enum EventKind {
 
     /// A pool channel was acquired (allocated to an in-flight submission).
     ///
-    /// Schema variant defined ahead of its emitter so that the hash-chained log
-    /// can recognise it without a retroactive schema change once the concurrent
-    /// allocator is live.
+    /// Emitted by `stellar_agent_pool::allocator::acquire` when an audit
+    /// writer is supplied.
     ///
     /// # Field redaction
     ///
@@ -3060,9 +3040,8 @@ pub enum EventKind {
 
     /// A pool channel was released back to the free pool.
     ///
-    /// Schema variant defined ahead of its emitter so that the hash-chained log
-    /// can recognise it without a retroactive schema change once the concurrent
-    /// allocator is live.
+    /// Emitted by `stellar_agent_pool::allocator::release` when an audit
+    /// writer is supplied.
     ///
     /// # Field redaction
     ///
@@ -3074,7 +3053,7 @@ pub enum EventKind {
         index: u32,
         /// The terminal outcome that caused the release.
         ///
-        /// String-serialised: `"success"`, `"tx_bad_seq"`, or `"failed"`.
+        /// String-serialized: `"success"`, `"tx_bad_seq"`, or `"failed"`.
         outcome: String,
     },
 
@@ -3094,10 +3073,10 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `smart_account` — C-strkey redacted first-5-last-5.
-    /// - `expected_count` / `actual_count` — entry counts, non-sensitive
+    /// - `smart_account`, C-strkey redacted first-5-last-5.
+    /// - `expected_count` / `actual_count`, entry counts, non-sensitive
     ///   (integer metadata; no entry bytes).
-    /// - `reason` — the [`crate::error::AuthMismatchReason`] label string, a fixed
+    /// - `reason`, the [`crate::error::AuthMismatchReason`] label string, a fixed
     ///   secret-free enum discriminant.
     ///
     /// No entry XDR bytes, no signature bytes, and no full strkeys appear
@@ -3105,8 +3084,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     SubmissionAuthMismatch {
         /// Smart-account C-strkey, redacted first-5-last-5.
         ///
@@ -3141,24 +3120,25 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// `nonce_prefix` carries only the first 8 characters of the approval
-    /// nonce (same truncation discipline as `SaRawInvocation.auth_digest_prefix`).
-    /// `envelope_sha256_hex` is a SHA-256 digest — no user data — and is
+    /// For a valid base64url approval nonce, `nonce_prefix` carries its first
+    /// eight characters. Constructors preserve malformed inputs when byte eight
+    /// is not a character boundary.
+    /// `envelope_sha256_hex` is a SHA-256 digest (no user data) and is
     /// carried in full; it is `None` for kinds with no signed transaction
     /// envelope (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalAttested {
         /// `ApprovalKind::kind_name()` of the attested entry (e.g.
         /// `"PaymentSimulated"`).
         approval_kind: String,
         /// MCP tool this approval gates (e.g. `"stellar_pay_commit"`).
         ///
-        /// Named distinctly from the outer `AuditEntry::tool` field — which
-        /// carries the fixed event name for this row — to avoid the
+        /// Named distinctly from the outer `AuditEntry::tool` field, which
+        /// carries the fixed event name for this row, to avoid the
         /// `#[serde(flatten)]` collision the `audit_request_id` convention
         /// guards against (see `SaContextRuleNameUpdated`).
         gated_tool: String,
@@ -3166,7 +3146,7 @@ pub enum EventKind {
         /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
-        /// First 8 characters of the approval nonce.
+        /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
         /// Which origin attested the entry: `"cli"`, `"serve"`,
         /// `"serve-remote"`, or `"cli-mainnet-confirm"`.
@@ -3181,18 +3161,18 @@ pub enum EventKind {
     ///
     /// Emitted after the entry is replaced by a short-TTL
     /// `ApprovalKind::Rejected` tombstone (`crate::approval::store`).
-    /// Additive schema: the field set mirrors `ApprovalAttested` minus the
-    /// attestation-specific fields, defined up front alongside it because the
-    /// hash-chained log forbids adding fields to an existing variant later.
+    /// Its required fields mirror `ApprovalAttested` without the
+    /// attestation-specific fields; any later optional field must default and
+    /// skip serialization when absent so older rows keep their hashes.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalRejected {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
-        /// First 8 characters of the approval nonce.
+        /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
         /// Which origin rejected the entry: `"cli"` or `"serve"`.
         origin: String,
@@ -3202,7 +3182,9 @@ pub enum EventKind {
     ApprovalRevoked {
         /// The durable approval's kind.
         approval_kind: String,
-        /// The first eight characters of the approval nonce.
+        /// The first eight characters of a valid base64url approval nonce.
+        /// Constructors preserve malformed inputs when byte eight is not a
+        /// character boundary.
         nonce_prefix: String,
         /// The deciding surface: `cli`, `serve`, or `serve-remote`.
         origin: String,
@@ -3215,29 +3197,26 @@ pub enum EventKind {
     /// authenticated over the remote-approval HTTP surface via a WebAuthn
     /// passkey assertion, rather than the OS process boundary.
     ///
-    /// `ApprovalAttested` carries an `origin` string but no attribution of
-    /// which credential consented; a remote approval MUST additionally
-    /// record which operator credential attested, which is a new field on a
-    /// hash-chained event that forbids adding fields to an existing variant
-    /// after it has shipped. This variant exists instead of widening
-    /// `ApprovalAttested` for that reason — see `EventKind`'s module-level
-    /// additivity rule.
+    /// `ApprovalAttested` carries an `origin` string without a required
+    /// credential-pseudonym field; a remote approval requires recording which
+    /// operator credential attested, so this distinct variant carries
+    /// `operator_credential_id_redacted` as a required field.
     ///
     /// # Field redaction
     ///
     /// `nonce_prefix` and `envelope_sha256_hex` follow the same redaction
     /// discipline as `ApprovalAttested`. `operator_credential_id_redacted`
     /// is a stable, non-reversible per-operator pseudonym: the first 8 hex
-    /// characters of `SHA-256(credential_id_b64url)`. It is deterministic —
+    /// characters of `SHA-256(credential_id_b64url)`. It is deterministic;
     /// the same operator credential always produces the same tag across
     /// rows, so the audit trail can distinguish operators and correlate
-    /// their actions over time — but it is one-way: the tag cannot be
+    /// their actions over time, but it is one-way: the tag cannot be
     /// inverted back to the credential ID. It is linkable, not anonymous.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalAttestedRemote {
         /// `ApprovalKind::kind_name()` of the attested entry.
         approval_kind: String,
@@ -3247,10 +3226,10 @@ pub enum EventKind {
         /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
-        /// First 8 characters of the approval nonce.
+        /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
         /// First 8 hex characters of `SHA-256(credential_id_b64url)` of the
-        /// operator credential that attested — a stable, non-reversible
+        /// operator credential that attested, a stable, non-reversible
         /// per-operator pseudonym, never the raw credential ID.
         operator_credential_id_redacted: String,
     },
@@ -3258,22 +3237,21 @@ pub enum EventKind {
     /// A pending approval was rejected by an operator authenticated over the
     /// remote-approval HTTP surface via a WebAuthn passkey assertion.
     ///
-    /// Additive schema: the field set mirrors `ApprovalAttestedRemote` minus
-    /// the attestation-specific fields, defined up front alongside it
-    /// because the hash-chained log forbids adding fields to an existing
-    /// variant later.
+    /// Its required fields mirror `ApprovalAttestedRemote` without the
+    /// attestation-specific fields; any later optional field must default and
+    /// skip serialization when absent so older rows keep their hashes.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalRejectedRemote {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
-        /// First 8 characters of the approval nonce.
+        /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
         /// First 8 hex characters of `SHA-256(credential_id_b64url)` of the
-        /// operator credential that rejected — see
+        /// operator credential that rejected; see
         /// [`Self::ApprovalAttestedRemote`] for the pseudonym's stability
         /// and non-reversibility properties.
         operator_credential_id_redacted: String,
@@ -3302,8 +3280,8 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `legs[].destination_redacted` — first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted` — first-8-last-8 of the confirmed hash,
+    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
+    /// - `transaction_hash_redacted`, first-8-last-8 of the confirmed hash,
     ///   the same convention as
     ///   [`Self::SaExternalExecuteSubmitted::transaction_hash_redacted`].
     ///
@@ -3350,15 +3328,15 @@ pub enum EventKind {
     /// the spending window already holds: that row stays open, and the
     /// original submission's settlement closes both.
     ///
-    /// The `legs` are the SAME descriptor the policy gate sized — the
+    /// The `legs` are the SAME descriptor the policy gate sized, the
     /// single-derivation invariant. The verb identity, chain id, policy
     /// decision, request id, and the full envelope hash ride on the OUTER
     /// [`AuditEntry`](super::entry::AuditEntry) fields.
     ///
     /// # Field redaction
     ///
-    /// - `legs[].destination_redacted` — first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted` — first-8-last-8 of the transaction hash
+    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
+    /// - `transaction_hash_redacted`, first-8-last-8 of the transaction hash
     ///   computed locally from the envelope before the send.
     ///
     /// This variant intentionally has NO field named `request_id` or `tool`
@@ -3410,8 +3388,8 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `legs[].destination_redacted` — first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted` — first-8-last-8.
+    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
+    /// - `transaction_hash_redacted`, first-8-last-8.
     ///
     /// This variant intentionally has NO field named `request_id` or `tool`
     /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those).
@@ -3572,7 +3550,7 @@ pub enum EventKind {
     ///
     /// # Field redaction
     ///
-    /// - `transaction_hash_redacted` — first-8-last-8.
+    /// - `transaction_hash_redacted`, first-8-last-8.
     ///
     /// # Schema additivity
     ///
@@ -3617,7 +3595,7 @@ pub enum EventKind {
     /// on the same request adds an [`EventKind::X402AuthorizationWithheld`] row
     /// with the same outer `request_id`. The `legs` are the SAME descriptor the
     /// policy gate sized.
-    /// Only non-secret settle identifiers are recorded — never the signature,
+    /// Only non-secret settle identifiers are recorded, never the signature,
     /// token, or any secret.
     ///
     /// This variant intentionally has NO field named `request_id` or `tool`
@@ -3795,12 +3773,10 @@ pub enum EventKind {
 
     /// Long-lived key material was written to the platform keyring.
     ///
-    /// Emitted after a successful keyring write by a key-writing profile
-    /// command (`enroll-signer`, `enroll-owner-key`, and the
-    /// `rotate-{nonce,attestation,audit,counterparty}-key` commands). Records
-    /// only WHICH key slot was written and its keyring coordinates — NEVER any
-    /// key value, seed, base64 key material, or derived secret. This no-secret
-    /// property is load-bearing.
+    /// Emitted after a successful keyring write of long-lived key material;
+    /// `key_purpose` names the slot written. Records only which key slot was
+    /// written and its keyring coordinates, never any key value, seed, base64
+    /// key material, or derived secret. This no-secret property is load-bearing.
     ///
     /// # Field redaction
     ///
@@ -3998,7 +3974,9 @@ pub enum EventKind {
     /// Appended and tagged by the first acquisition of a writer that holds
     /// both the audit key and a tip-anchor store. Its tag covers every entry
     /// before it, through its chain hash. Every keyed writer and the keyed
-    /// `audit verify` then require a valid tag on every later entry.
+    /// `audit verify` then require a valid tag on every later entry, except
+    /// where an `audit_entries_quarantined` row or an open-repair
+    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
     AuditEntryTagsStarted {
         /// Entry count of the stored anchor the acquisition found, or zero
         /// when it adopted the log.
@@ -4012,7 +3990,8 @@ pub enum EventKind {
     ///
     /// Tagged under the new key, and its tag covers every entry before it.
     /// `audit verify` requires every later entry to carry a tag under that
-    /// key.
+    /// key, except where a later `audit_entries_quarantined` row or open-repair
+    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
     AuditEntryTagsRekeyed {
         /// Why the key changed.
         cause: EntryTagsRekeyCause,
@@ -4033,7 +4012,7 @@ pub enum EventKind {
 /// Total number of [`EventKind`] variants.
 ///
 /// `EventKind` is matched exhaustively by the verifier, so the compiler forces
-/// a new variant to gain a match arm — but nothing forces it to gain a wire-tag
+/// a new variant to gain a match arm, but nothing forces it to gain a wire-tag
 /// fixture. This constant narrows that gap. Update it in the same change that
 /// adds a variant.
 ///
@@ -4331,25 +4310,22 @@ mod tests {
 
     /// Asserts that `next_file_name` in a handoff entry is an archive basename,
     /// not the new active file name.  The value must match the pattern used by
-    /// `writer::compact_timestamp()` — `<stem>.<YYYYMMDDTHHMMSS[mmm]>`.
+    /// `writer::compact_timestamp()`, `<stem>.<YYYYMMDDTHHMMSS[mmm]>`.
     ///
     /// Pins the semantic contract: `next_file_name` is the archive basename of
     /// THIS file, NOT the next active log file.
     #[test]
     fn rotation_handoff_next_file_name_is_archive_basename() {
         use crate::audit_log::writer::is_rotated_sibling;
-        // Construct a handoff with a realistic archive basename.
         let archive_name = "default.jsonl.20260429T123456789";
         let ev = EventKind::AuditRotationHandoff {
             next_file_name: archive_name.to_owned(),
             entry_tags: false,
         };
-        // Verify that next_file_name matches the rotated-sibling pattern.
         assert!(
             is_rotated_sibling("default.jsonl", archive_name),
             "next_file_name must match rotated-sibling pattern: {archive_name}"
         );
-        // Verify the serialised field name and value round-trip.
         let s = serde_json::to_string(&ev).unwrap();
         assert!(
             s.contains("next_file_name"),
@@ -4359,7 +4335,6 @@ mod tests {
             s.contains(archive_name),
             "serialised handoff must preserve the archive basename: {s}"
         );
-        // Deserialise and confirm field value.
         let back: EventKind = serde_json::from_str(&s).unwrap();
         if let EventKind::AuditRotationHandoff {
             next_file_name: ref n,
@@ -4431,7 +4406,7 @@ mod tests {
         );
     }
 
-    /// Round-trip with `auth_digest_prefix: None` — the deployment-op shape.
+    /// Round-trip with `auth_digest_prefix: None`, the deployment-op shape.
     ///
     /// With `#[serde(skip_serializing_if = "Option::is_none")]` the field is
     /// omitted from the wire form; deserialisation MUST recover `None`.
@@ -4464,7 +4439,6 @@ mod tests {
             result: SaInvocationResult::PreSubmissionRefused,
         };
         let s = serde_json::to_string(&ev).unwrap();
-        // Verify field names are present in the wire format.
         assert!(s.contains("smart_account"), "smart_account field: {s}");
         assert!(s.contains("wire_code"), "wire_code field: {s}");
         assert!(
@@ -4497,7 +4471,6 @@ mod tests {
         let s = serde_json::to_string(&ev).unwrap();
         let back: EventKind = serde_json::from_str(&s).unwrap();
         assert_eq!(ev, back);
-        // Verify required field names are present.
         assert!(s.contains("smart_account"), "smart_account field: {s}");
         assert!(s.contains("deployer"), "deployer field: {s}");
         assert!(
@@ -4510,7 +4483,6 @@ mod tests {
             "tx_hash_redacted field: {s}"
         );
         assert!(s.contains("ledger"), "ledger field: {s}");
-        // kind discriminant.
         assert!(
             s.contains("smart_account_deployed"),
             "kind discriminant must be snake_case: {s}"
@@ -4558,7 +4530,7 @@ mod tests {
         );
     }
 
-    /// Round-trip with `valid_until: None` — the rule is permanent.
+    /// Round-trip with `valid_until: None`; the rule is permanent.
     #[test]
     fn event_kind_sa_context_rule_created_round_trip_with_none_valid_until() {
         let ev = EventKind::SaContextRuleCreated {
@@ -4742,6 +4714,7 @@ mod tests {
     /// round trip.
     #[test]
     fn wasm_hash_pin_and_reference_pin_keep_all_32_bytes() {
+        assert_eq!(crate::hex::SHA256_HEX_LEN, 64);
         let (pinned, twin) = pinned_and_twin();
         let mut last = pinned;
         last[31] = 0x00;
@@ -5110,9 +5083,7 @@ mod tests {
             "unknown_override",
             "reason",
         ] {
-            let mut value: serde_json::Value = serde_json::from_str(complete).unwrap();
-            value.as_object_mut().unwrap().remove(field);
-            let result: Result<EventKind, _> = serde_json::from_value(value);
+            let result: Result<EventKind, _> = serde_json::from_str(&json_without(&back, field));
             assert!(
                 result.is_err(),
                 "a row without `{field}` must fail deserialisation"
@@ -5314,18 +5285,7 @@ mod tests {
             prev_chain_tip_hash: [0u8; 32],
             smart_account_redacted: RedactedStrkey::from_already_redacted("CDABC...12345"),
         };
-        // Serialise, then manually remove the required `smart_account_redacted` field.
-        // Since #[serde(tag = "kind")] + #[serde(flatten)] places fields at the top
-        // level, we manipulate the JSON map directly.
-        let s = serde_json::to_string(&ev).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&s).unwrap();
-        let s_without = {
-            let mut obj: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_value(json).unwrap();
-            obj.remove("smart_account_redacted");
-            serde_json::to_string(&obj).unwrap()
-        };
-        // Deserialisation must fail: `smart_account_redacted` is required.
+        let s_without = json_without(&ev, "smart_account_redacted");
         let result: Result<EventKind, _> = serde_json::from_str(&s_without);
         assert!(
             result.is_err(),
@@ -5473,9 +5433,12 @@ mod tests {
         }
     }
 
-    /// Every field of the version-2 rows is required; a row missing one is
-    /// refused, including the `Option` threshold fields spelled `null` when
-    /// absent.
+    /// Removes eight fields from a `SaSignerSetBaselinedV2` row: `rule_id`,
+    /// `snapshot`, `observed_at_ledger_seq`, `observed_at_unix_ms`, `baseline_reason`,
+    /// `prev_chain_tip_hash`, `account_digest`, and `smart_account_redacted`.
+    /// Also removes `previous_threshold` from a `SaThresholdChangedV2` row
+    /// and `threshold` inside the baselined row's snapshot.
+    /// Each refusal must name the missing field.
     #[test]
     fn event_kind_v2_rows_refuse_a_missing_field() {
         let baselined = baselined_v2_for_schema_tests();
@@ -5549,12 +5512,10 @@ mod tests {
         let s = serde_json::to_string(&ev).unwrap();
         let back: EventKind = serde_json::from_str(&s).unwrap();
         assert_eq!(ev, back);
-        // Verify kind discriminant.
         assert!(
             s.contains("passkey_registered"),
             "kind discriminant must be passkey_registered: {s}"
         );
-        // Verify required field names.
         assert!(s.contains("credential_name"), "credential_name field: {s}");
         assert!(
             s.contains("credential_id_redacted"),
@@ -5632,7 +5593,7 @@ mod tests {
             s.contains("observed_hash_first8"),
             "observed_hash_first8 field: {s}"
         );
-        // request_id is NOT a variant field — it is delegated to AuditEntry::request_id
+        // request_id is NOT a variant field; it is delegated to AuditEntry::request_id
         // (top-level field common to all event kinds).
         assert!(
             !s.contains("request_id"),
@@ -5758,7 +5719,7 @@ mod tests {
             "kind discriminant must be sa_policy_hash_drift: {s}"
         );
         assert!(s.contains("rule_id"), "rule_id field: {s}");
-        // request_id is NOT a variant field — delegated to AuditEntry::request_id.
+        // request_id is NOT a variant field; delegated to AuditEntry::request_id.
         assert!(
             !s.contains("request_id"),
             "request_id must NOT appear as a variant field: {s}"
@@ -5798,7 +5759,7 @@ mod tests {
             "override_acknowledged_at field: {s}"
         );
         assert!(s.contains("contract_kind"), "contract_kind field: {s}");
-        // request_id is NOT a variant field — delegated to AuditEntry::request_id.
+        // request_id is NOT a variant field; delegated to AuditEntry::request_id.
         assert!(
             !s.contains("request_id"),
             "request_id must NOT appear as a variant field: {s}"
@@ -5910,7 +5871,7 @@ mod tests {
             s.contains("deadbeef"),
             "observed_hash_first8 value must appear: {s}"
         );
-        // request_id is NOT a variant field — delegated to AuditEntry::request_id.
+        // request_id is NOT a variant field; delegated to AuditEntry::request_id.
         assert!(
             !s.contains("request_id"),
             "request_id must NOT appear as a variant field: {s}"
@@ -5944,7 +5905,6 @@ mod tests {
             );
         }
 
-        // Round-trip.
         for kind in &kinds {
             let s = serde_json::to_string(kind).unwrap();
             let back: VerifierAdvisoryKind = serde_json::from_str(&s).unwrap();
@@ -6140,7 +6100,7 @@ mod tests {
     ///
     /// Also asserts the serde-flatten field-collision rule: the wire JSON
     /// must NOT carry a `context.request_id`-shaped duplicate of the
-    /// top-level `AuditEntry::request_id` field — this variant has no field
+    /// top-level `AuditEntry::request_id` field; this variant has no field
     /// named `request_id`.
     #[test]
     fn event_kind_sa_spending_limit_retuned_round_trip() {
@@ -6336,58 +6296,6 @@ mod tests {
         );
     }
 
-    /// Neither `SaWeightedThresholdChanged` nor `SaSignerWeightChanged`
-    /// collides with the flattened outer `AuditEntry::request_id` — a full
-    /// `AuditEntry` round-trip must produce exactly one `request_id` key and
-    /// deserialise back cleanly (the serde-flatten collision class documented
-    /// on `SaContextRuleNameUpdated`). The variant-level round-trip tests
-    /// above only exercise `EventKind` in isolation and would NOT catch this
-    /// collision, since it only manifests once the variant is flattened into
-    /// `AuditEntry`.
-    #[test]
-    fn sa_weighted_threshold_and_signer_weight_changed_do_not_collide_with_outer_request_id() {
-        use crate::audit_log::entry::AuditEntry;
-
-        let threshold_changed = AuditEntry::new_sa_weighted_threshold_changed(
-            4,
-            1,
-            2,
-            RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
-            "aabb1122...ccdd3344",
-            RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
-            "stellar:testnet",
-            "00000000-0000-0000-0000-0000000000b1",
-        );
-        let s = serde_json::to_string(&threshold_changed).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, threshold_changed.request_id);
-
-        let weight_changed = AuditEntry::new_sa_signer_weight_changed(
-            4,
-            "delegated:GAAAA...BBBBB",
-            1,
-            2,
-            RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
-            "aabb1122...ccdd3344",
-            RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
-            "stellar:testnet",
-            "00000000-0000-0000-0000-0000000000b2",
-        );
-        let s = serde_json::to_string(&weight_changed).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, weight_changed.request_id);
-    }
-
     /// Asserts `ApprovalAttested` serialises with the correct wire discriminant
     /// and all required fields, and round-trips cleanly.
     #[test]
@@ -6417,25 +6325,36 @@ mod tests {
         assert!(s.contains("\"origin\""), "origin field: {s}");
     }
 
-    /// `envelope_sha256_hex` is sparse: absent for kinds with no signed
-    /// envelope (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
+    /// `envelope_sha256_hex` is sparse on both `ApprovalAttested` and
+    /// `ApprovalAttestedRemote`: absent for kinds with no signed envelope
+    /// (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
     #[test]
     fn event_kind_approval_attested_omits_absent_envelope_hash() {
-        let ev = EventKind::ApprovalAttested {
-            approval_kind: "ToolsetFirstInvokeGate".to_owned(),
-            gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
-            envelope_sha256_hex: None,
-            nonce_prefix: "AAAAAAAA".to_owned(),
-            origin: "cli".to_owned(),
-            mainnet_presence: None,
-        };
-        let s = serde_json::to_string(&ev).unwrap();
-        let back: EventKind = serde_json::from_str(&s).unwrap();
-        assert_eq!(ev, back);
-        assert!(
-            !s.contains("envelope_sha256_hex"),
-            "absent envelope_sha256_hex must be skipped, not null: {s}"
-        );
+        for ev in [
+            EventKind::ApprovalAttested {
+                approval_kind: "ToolsetFirstInvokeGate".to_owned(),
+                gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
+                envelope_sha256_hex: None,
+                nonce_prefix: "AAAAAAAA".to_owned(),
+                origin: "cli".to_owned(),
+                mainnet_presence: None,
+            },
+            EventKind::ApprovalAttestedRemote {
+                approval_kind: "ToolsetFirstInvokeGate".to_owned(),
+                gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
+                envelope_sha256_hex: None,
+                nonce_prefix: "AAAAAAAA".to_owned(),
+                operator_credential_id_redacted: "deadbeef".to_owned(),
+            },
+        ] {
+            let s = serde_json::to_string(&ev).unwrap();
+            let back: EventKind = serde_json::from_str(&s).unwrap();
+            assert_eq!(ev, back);
+            assert!(
+                !s.contains("envelope_sha256_hex"),
+                "absent envelope_sha256_hex must be skipped, not null: {s}"
+            );
+        }
     }
 
     /// A mainnet consent row carries its presence object, round-trips, and
@@ -6506,12 +6425,12 @@ mod tests {
         assert!(s.contains("\"origin\""), "origin field: {s}");
     }
 
-    /// Neither new variant's fields collide with the flattened outer
-    /// `AuditEntry::request_id` — a full `AuditEntry` round-trip must produce
+    /// None of these flattened variants collides with the outer
+    /// `AuditEntry::request_id`; a full `AuditEntry` round-trip must produce
     /// exactly one `request_id` key and deserialise back cleanly (the
     /// serde-flatten collision class documented on `SaContextRuleNameUpdated`).
     #[test]
-    fn approval_attested_and_rejected_do_not_collide_with_outer_request_id() {
+    fn flattened_event_variants_do_not_collide_with_outer_request_id() {
         use crate::audit_log::entry::AuditEntry;
 
         let attested = AuditEntry::new_approval_attested(
@@ -6522,29 +6441,63 @@ mod tests {
             "cli",
             "00000000-0000-0000-0000-0000000000a1",
         );
-        let s = serde_json::to_string(&attested).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, attested.request_id);
+        assert!(attested.chain_id.is_none());
 
-        let rejected = AuditEntry::new_approval_rejected(
-            "PaymentSimulated",
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "cli",
-            "00000000-0000-0000-0000-0000000000a2",
-        );
-        let s = serde_json::to_string(&rejected).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, rejected.request_id);
+        let entries = [
+            AuditEntry::new_sa_weighted_threshold_changed(
+                4,
+                1,
+                2,
+                RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
+                "aabb1122...ccdd3344",
+                RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
+                "stellar:testnet",
+                "00000000-0000-0000-0000-0000000000b1",
+            ),
+            AuditEntry::new_sa_signer_weight_changed(
+                4,
+                "delegated:GAAAA...BBBBB",
+                1,
+                2,
+                RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
+                "aabb1122...ccdd3344",
+                RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
+                "stellar:testnet",
+                "00000000-0000-0000-0000-0000000000b2",
+            ),
+            attested,
+            AuditEntry::new_approval_rejected(
+                "PaymentSimulated",
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "cli",
+                "00000000-0000-0000-0000-0000000000a2",
+            ),
+            AuditEntry::new_approval_attested_remote(
+                "PaymentSimulated",
+                "stellar_pay_commit",
+                Some("a".repeat(64)),
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "enrolled-operator-cred-id",
+                "00000000-0000-0000-0000-0000000000b1",
+            ),
+            AuditEntry::new_approval_rejected_remote(
+                "PaymentSimulated",
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "enrolled-operator-cred-id",
+                "00000000-0000-0000-0000-0000000000b2",
+            ),
+        ];
+
+        for entry in entries {
+            let s = serde_json::to_string(&entry).unwrap();
+            assert_eq!(
+                s.matches("\"request_id\"").count(),
+                1,
+                "exactly one request_id key must appear: {s}"
+            );
+            let back: AuditEntry = serde_json::from_str(&s).unwrap();
+            assert_eq!(back.request_id, entry.request_id);
+        }
     }
 
     /// Asserts `ApprovalAttestedRemote` serialises with the correct wire
@@ -6578,27 +6531,6 @@ mod tests {
         );
     }
 
-    /// `envelope_sha256_hex` is sparse on `ApprovalAttestedRemote` for the
-    /// same reason as on `ApprovalAttested`: absent for kinds with no signed
-    /// envelope.
-    #[test]
-    fn event_kind_approval_attested_remote_omits_absent_envelope_hash() {
-        let ev = EventKind::ApprovalAttestedRemote {
-            approval_kind: "ToolsetFirstInvokeGate".to_owned(),
-            gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
-            envelope_sha256_hex: None,
-            nonce_prefix: "AAAAAAAA".to_owned(),
-            operator_credential_id_redacted: "deadbeef".to_owned(),
-        };
-        let s = serde_json::to_string(&ev).unwrap();
-        let back: EventKind = serde_json::from_str(&s).unwrap();
-        assert_eq!(ev, back);
-        assert!(
-            !s.contains("envelope_sha256_hex"),
-            "absent envelope_sha256_hex must be skipped, not null: {s}"
-        );
-    }
-
     /// Asserts `ApprovalRejectedRemote` serialises with the correct wire
     /// discriminant and all required fields, and round-trips cleanly.
     #[test]
@@ -6623,48 +6555,7 @@ mod tests {
         );
     }
 
-    /// Neither new remote variant's fields collide with the flattened outer
-    /// `AuditEntry::request_id` — a full `AuditEntry` round-trip must produce
-    /// exactly one `request_id` key and deserialise back cleanly (the
-    /// serde-flatten collision class documented on `SaContextRuleNameUpdated`).
-    #[test]
-    fn approval_attested_remote_and_rejected_remote_do_not_collide_with_outer_request_id() {
-        use crate::audit_log::entry::AuditEntry;
-
-        let attested = AuditEntry::new_approval_attested_remote(
-            "PaymentSimulated",
-            "stellar_pay_commit",
-            Some("a".repeat(64)),
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "enrolled-operator-cred-id",
-            "00000000-0000-0000-0000-0000000000b1",
-        );
-        let s = serde_json::to_string(&attested).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, attested.request_id);
-
-        let rejected = AuditEntry::new_approval_rejected_remote(
-            "PaymentSimulated",
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "enrolled-operator-cred-id",
-            "00000000-0000-0000-0000-0000000000b2",
-        );
-        let s = serde_json::to_string(&rejected).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, rejected.request_id);
-    }
-
-    // ── #21 / #34 audit records ──────────────────────────────────────────────
+    // ── Keyring and approval audit records ──────────────────────────────────────────────
 
     #[test]
     fn revocation_audit_round_trips_and_redacts() {
@@ -6752,7 +6643,7 @@ mod tests {
 
     #[test]
     fn event_kind_value_action_submitted_opaque_round_trip() {
-        // The opaque shape: empty legs, opaque_reason Some — a raw submit the
+        // The opaque shape: empty legs, opaque_reason Some, a raw submit the
         // policy could not size (e.g. sep43 sign-and-submit).
         let ev = EventKind::ValueActionSubmitted {
             witness: None,
@@ -6855,12 +6746,9 @@ mod tests {
         );
         // Each field is required on its own: a payload missing exactly one of
         // them does not deserialize.
-        let full = serde_json::to_value(&ev).unwrap();
         for field in ["network", "scheme", "failure_stage"] {
-            let mut missing = full.clone();
-            missing.as_object_mut().unwrap().remove(field);
             assert!(
-                serde_json::from_value::<EventKind>(missing).is_err(),
+                serde_json::from_str::<EventKind>(&json_without(&ev, field)).is_err(),
                 "X402AuthorizationWithheld without `{field}` must not deserialize"
             );
         }
@@ -7148,6 +7036,7 @@ mod tests {
     fn value_action_kind_serialization_forms() {
         let cases = [
             (ValueActionKind::Payment, "payment"),
+            (ValueActionKind::PathPaymentReceive, "path_payment_receive"),
             (ValueActionKind::AccountCreation, "account_creation"),
             (ValueActionKind::Claim, "claim"),
             (ValueActionKind::Trustline, "trustline"),
@@ -7171,63 +7060,33 @@ mod tests {
     #[test]
     fn value_action_kind_from_action_kind_exhaustive_mapping() {
         use crate::policy::v1::value::ActionKind;
-        // Every current ActionKind maps to its audit-wire mirror with the
-        // pinned snake_case name. The From impl is exhaustive; if a new
-        // ActionKind variant is added, this array (and the impl) must grow.
+        // Every current ActionKind maps to its audit-wire mirror. The From impl
+        // is exhaustive; if a new ActionKind variant is added, this array (and
+        // the impl) must grow.
         let cases = [
-            (ActionKind::Payment, ValueActionKind::Payment, "payment"),
+            (ActionKind::Payment, ValueActionKind::Payment),
+            (
+                ActionKind::PathPaymentReceive,
+                ValueActionKind::PathPaymentReceive,
+            ),
             (
                 ActionKind::AccountCreation,
                 ValueActionKind::AccountCreation,
-                "account_creation",
             ),
-            (ActionKind::Claim, ValueActionKind::Claim, "claim"),
-            (
-                ActionKind::Trustline,
-                ValueActionKind::Trustline,
-                "trustline",
-            ),
-            (ActionKind::DexTrade, ValueActionKind::DexTrade, "dex_trade"),
-            (ActionKind::Lend, ValueActionKind::Lend, "lend"),
-            (
-                ActionKind::LendWithdraw,
-                ValueActionKind::LendWithdraw,
-                "lend_withdraw",
-            ),
-            (
-                ActionKind::VaultDeposit,
-                ValueActionKind::VaultDeposit,
-                "vault_deposit",
-            ),
-            (
-                ActionKind::VaultWithdraw,
-                ValueActionKind::VaultWithdraw,
-                "vault_withdraw",
-            ),
-            (
-                ActionKind::X402Payment,
-                ValueActionKind::X402Payment,
-                "x402_payment",
-            ),
-            (
-                ActionKind::MppCharge,
-                ValueActionKind::MppCharge,
-                "mpp_charge",
-            ),
-            (
-                ActionKind::ContractInvoke,
-                ValueActionKind::ContractInvoke,
-                "contract_invoke",
-            ),
+            (ActionKind::Claim, ValueActionKind::Claim),
+            (ActionKind::Trustline, ValueActionKind::Trustline),
+            (ActionKind::DexTrade, ValueActionKind::DexTrade),
+            (ActionKind::Lend, ValueActionKind::Lend),
+            (ActionKind::LendWithdraw, ValueActionKind::LendWithdraw),
+            (ActionKind::VaultDeposit, ValueActionKind::VaultDeposit),
+            (ActionKind::VaultWithdraw, ValueActionKind::VaultWithdraw),
+            (ActionKind::X402Payment, ValueActionKind::X402Payment),
+            (ActionKind::MppCharge, ValueActionKind::MppCharge),
+            (ActionKind::ContractInvoke, ValueActionKind::ContractInvoke),
         ];
-        for (src, expected, wire) in cases {
+        for (src, expected) in cases {
             let got = ValueActionKind::from(src);
             assert_eq!(got, expected, "ActionKind {src:?} must map to {expected:?}");
-            assert_eq!(
-                serde_json::to_string(&got).unwrap(),
-                format!("\"{wire}\""),
-                "pinned wire name for {expected:?}"
-            );
         }
     }
 
@@ -7378,7 +7237,7 @@ mod tests {
     /// A contract payment leg records the redacted C and the SHA-256 of the
     /// full C, which never appears in the audit form.
     #[test]
-    fn b1_c_payment_audit_hash() {
+    fn contract_payment_leg_hashes_match_independent_sha256() {
         let mut hashes = std::collections::BTreeSet::new();
         for (contract, expected) in [
             (

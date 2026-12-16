@@ -244,6 +244,7 @@ mod tests {
         reason = "test-only"
     )]
 
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
     use stellar_xdr::{
         AccountId, ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
         Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress,
@@ -295,7 +296,7 @@ mod tests {
                 auth: auth_vecm,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,
@@ -585,7 +586,8 @@ mod tests {
             }),
         };
 
-        let ops: VecM<Operation, 100> = vec![ihf_op, create_op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> =
+            vec![ihf_op, create_op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,
@@ -626,7 +628,7 @@ mod tests {
                 starting_balance: 10_000_000,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![create_op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![create_op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,

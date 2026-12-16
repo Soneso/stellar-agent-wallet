@@ -12,6 +12,22 @@
 use crate::error::{MainnetOracleGap, ValidationError};
 use crate::profile::schema::Profile;
 
+fn present_mainnet_oracle_url(profile: &Profile) -> Result<&url::Url, ValidationError> {
+    let refuse = |gap| Err(ValidationError::MainnetOracleRequired { gap });
+    let Some(url) = profile.oracle_provider_url.as_ref() else {
+        return refuse(MainnetOracleGap::UrlMissing);
+    };
+    if profile
+        .providers
+        .as_ref()
+        .and_then(|providers| providers.oracle.as_ref())
+        .is_none()
+    {
+        return refuse(MainnetOracleGap::RecordMissing);
+    }
+    Ok(url)
+}
+
 /// Checks oracle URL and record presence without selecting scope or reading disk.
 ///
 /// The check reads presence only; whether the endpoint answers is the
@@ -24,19 +40,7 @@ use crate::profile::schema::Profile;
 /// with [`MainnetOracleGap::RecordMissing`] when the URL is set and the
 /// profile holds no `providers.oracle` record.
 pub fn require_mainnet_oracle(profile: &Profile) -> Result<(), ValidationError> {
-    let refuse = |gap| Err(ValidationError::MainnetOracleRequired { gap });
-    if profile.oracle_provider_url.is_none() {
-        return refuse(MainnetOracleGap::UrlMissing);
-    }
-    if profile
-        .providers
-        .as_ref()
-        .and_then(|providers| providers.oracle.as_ref())
-        .is_none()
-    {
-        return refuse(MainnetOracleGap::RecordMissing);
-    }
-    Ok(())
+    present_mainnet_oracle_url(profile).map(|_| ())
 }
 
 /// Checks the consumed oracle and primary records against the stored profile.
@@ -53,17 +57,14 @@ pub fn verify_enablement_oracle(
     dir: &std::path::Path,
 ) -> Result<(), ValidationError> {
     let invalid = |binding| ValidationError::MainnetEnablementInvalid { binding };
-    require_mainnet_oracle(profile)?;
+    let oracle_url = present_mainnet_oracle_url(profile)?;
     let stored = crate::profile::loader::load_from_dir_without_overlays(name, dir, None)
         .map_err(|_| invalid("on_disk"))?;
     require_mainnet_oracle(&stored)?;
     crate::profile::schema::check_profile_role_provider(
         profile,
         crate::profile::schema::ProviderRole::Oracle,
-        profile
-            .oracle_provider_url
-            .as_ref()
-            .map_or("", url::Url::as_str),
+        oracle_url.as_str(),
     )
     .map_err(|_| invalid("oracle_provider"))?;
     let records = |p: &Profile| {

@@ -255,7 +255,10 @@ fn precheck<'a>(
                 .mainnet_presence
                 .as_ref()
                 .is_some_and(|r| !r.is_well_formed())
-                || matches!(entry.attestation_version, 5 | 6) && entry.mainnet_presence.is_none()
+                || matches!(
+                    entry.attestation_version,
+                    super::MAINNET_ATTESTATION_VERSION | super::MAINNET_INTENT_ATTESTATION_VERSION
+                ) && entry.mainnet_presence.is_none()
             {
                 return Err(invalid());
             }
@@ -263,7 +266,12 @@ fn precheck<'a>(
             let subject =
                 approval_view_subject(entry, &AttestationBinding::new(profile, chain.caip2_str()))
                     .map_err(|_| invalid())?;
-            if !matches!(entry.attestation_version, 4..=6) {
+            if !matches!(
+                entry.attestation_version,
+                super::PENDING_ATTESTATION_VERSION
+                    | super::MAINNET_ATTESTATION_VERSION
+                    | super::MAINNET_INTENT_ATTESTATION_VERSION
+            ) {
                 return Err(Inspection::unavailable());
             }
             let approver = entry
@@ -379,7 +387,7 @@ fn inspect_proof(
             R::AttestationInvalid
         };
     };
-    if canonical && (proof.kind == ApprovedKind::X402Payment.kind_name() || consent.is_none()) {
+    if canonical && proof.kind == ApprovedKind::X402Payment.kind_name() {
         return R::KindMismatch;
     }
     if now < proof.created

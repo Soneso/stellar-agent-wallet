@@ -12,6 +12,15 @@ const CBOR_MAX_DEPTH: usize = 4;
 /// Most CBOR items one decode accepts.
 const CBOR_MAX_ITEMS: usize = 64;
 
+// CBOR additional-information argument-width selectors (RFC 8949 section 3):
+// 0 to 23 carries the argument itself; 24, 25, 26 and 27 announce 1, 2, 4 and
+// 8 following big-endian bytes.
+pub(super) const INFO_DIRECT_MAX: u8 = 23;
+pub(super) const INFO_ONE_BYTE: u8 = 24;
+pub(super) const INFO_TWO_BYTES: u8 = 25;
+const INFO_FOUR_BYTES: u8 = 26;
+const INFO_EIGHT_BYTES: u8 = 27;
+
 /// A decoded CBOR item of the subset the attestation object uses.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Cbor<'a> {
@@ -24,11 +33,11 @@ pub(super) enum Cbor<'a> {
     /// Major type 3, valid UTF-8.
     Text(&'a str),
     /// Major type 4.
-    Array(Vec<Cbor<'a>>),
+    Array,
     /// Major type 5, keys unique.
     Map(Vec<(Cbor<'a>, Cbor<'a>)>),
     /// Simple values 20 and 21.
-    Bool(bool),
+    Bool,
     /// Simple value 22.
     Null,
 }
@@ -92,24 +101,27 @@ impl<'a> Decoder<'a> {
     /// reserved encodings, and any argument not in its shortest form.
     fn argument(&mut self, info: u8) -> Result<u64, Malformed> {
         let (value, minimum) = match info {
-            0..=23 => return Ok(u64::from(info)),
-            24 => (u64::from(self.take(1)?[0]), 24),
-            25 => {
+            0..=INFO_DIRECT_MAX => return Ok(u64::from(info)),
+            INFO_ONE_BYTE => (u64::from(self.take(1)?[0]), u64::from(INFO_DIRECT_MAX) + 1),
+            INFO_TWO_BYTES => {
                 let b = self.take(2)?;
-                (u64::from(u16::from_be_bytes([b[0], b[1]])), 0x100)
+                (
+                    u64::from(u16::from_be_bytes([b[0], b[1]])),
+                    u64::from(u8::MAX) + 1,
+                )
             }
-            26 => {
+            INFO_FOUR_BYTES => {
                 let b = self.take(4)?;
                 (
                     u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])),
-                    0x1_0000,
+                    u64::from(u16::MAX) + 1,
                 )
             }
-            27 => {
+            INFO_EIGHT_BYTES => {
                 let b = self.take(8)?;
                 (
                     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-                    0x1_0000_0000,
+                    u64::from(u32::MAX) + 1,
                 )
             }
             _ => return Err(Malformed),
@@ -148,11 +160,10 @@ impl<'a> Decoder<'a> {
                 if len > self.remaining() {
                     return Err(Malformed);
                 }
-                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
-                    items.push(self.item(depth + 1)?);
+                    let _ = self.item(depth + 1)?;
                 }
-                Ok(Cbor::Array(items))
+                Ok(Cbor::Array)
             }
             5 => {
                 let len = self.length(info)?;
@@ -175,8 +186,7 @@ impl<'a> Decoder<'a> {
                 Ok(Cbor::Map(entries))
             }
             7 => match info {
-                20 => Ok(Cbor::Bool(false)),
-                21 => Ok(Cbor::Bool(true)),
+                20 | 21 => Ok(Cbor::Bool),
                 22 => Ok(Cbor::Null),
                 _ => Err(Malformed),
             },
@@ -213,10 +223,10 @@ mod tests {
             .chain(std::iter::repeat_n(0x00, CBOR_MAX_ITEMS))
             .collect();
         assert_eq!(decode_complete(&many), Err(Malformed));
-        assert_eq!(
-            decode_complete(&[0x82, 0x20, 0xf5]),
-            Ok(Cbor::Array(vec![Cbor::Negative(0), Cbor::Bool(true)]))
-        );
+        assert_eq!(decode_complete(&[0x82, 0x20, 0xf5]), Ok(Cbor::Array));
+        assert_eq!(decode_complete(&[0x20]), Ok(Cbor::Negative(0)));
+        assert_eq!(decode_complete(&[0xf4]), Ok(Cbor::Bool));
+        assert_eq!(decode_complete(&[0xf5]), Ok(Cbor::Bool));
         assert_eq!(decode_complete(&[0x18, 0x18]), Ok(Cbor::Unsigned(24)));
     }
 }

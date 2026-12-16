@@ -840,6 +840,7 @@ mod tests {
     )]
 
     use ed25519_dalek::SigningKey;
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
     // ── Wiremock full-flow tests ──────────────────────────────────────────────
 
@@ -900,7 +901,7 @@ mod tests {
         let data_val =
             |b: &[u8]| -> DataValue { DataValue(BytesM::<64>::try_from(b.to_vec()).unwrap()) };
 
-        let ops: VecM<stellar_xdr::Operation, 100> = vec![
+        let ops: VecM<stellar_xdr::Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             stellar_xdr::Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -1188,7 +1189,7 @@ mod tests {
         let data = |b: &[u8]| DataValue(BytesM::<64>::try_from(b.to_vec()).unwrap());
         let server_account = MuxedAccount::Ed25519(Uint256(server.verifying_key().to_bytes()));
         let nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 48]);
-        let operations: VecM<stellar_xdr::Operation, 100> = vec![
+        let operations: VecM<stellar_xdr::Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             stellar_xdr::Operation {
                 source_account: Some(MuxedAccount::Ed25519(Uint256(client_key))),
                 body: OperationBody::ManageData(ManageDataOp {

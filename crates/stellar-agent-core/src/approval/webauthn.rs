@@ -83,6 +83,22 @@ impl std::fmt::Display for WebAuthnAssertionError {
 
 impl std::error::Error for WebAuthnAssertionError {}
 
+/// Byte length of the SHA-256 relying-party ID hash in `authenticatorData`
+/// (WebAuthn Level 2, section 6.1).
+pub const RP_ID_HASH_BYTES: usize = 32;
+/// Byte offset of the flags byte in `authenticatorData` (WebAuthn Level 2, section 6.1).
+pub const FLAGS_OFFSET: usize = RP_ID_HASH_BYTES;
+/// Byte length of the big-endian signature counter in `authenticatorData`
+/// (WebAuthn Level 2, section 6.1).
+pub(super) const SIGN_COUNT_BYTES: usize = 4;
+/// Byte range of the big-endian signature counter in `authenticatorData`
+/// (WebAuthn Level 2, section 6.1).
+pub const SIGN_COUNT_RANGE: std::ops::Range<usize> =
+    (FLAGS_OFFSET + 1)..(FLAGS_OFFSET + 1 + SIGN_COUNT_BYTES);
+/// Fixed minimum byte length of `authenticatorData`: the 32-byte RP-ID hash,
+/// the 1-byte flags field, and the 4-byte signature counter (WebAuthn Level 2, section 6.1).
+pub const AUTH_DATA_MIN_BYTES: usize = RP_ID_HASH_BYTES + 1 + SIGN_COUNT_BYTES;
+
 /// The user-presence flag of the authenticator data.
 pub const FLAG_UP: u8 = 0x01;
 /// The user-verification flag of the authenticator data.
@@ -196,13 +212,13 @@ pub fn pre_verify_assertion_with(
     if client_data.challenge != URL_SAFE_NO_PAD.encode(challenge) {
         return Err(WebAuthnAssertionError::ChallengeMismatch);
     }
-    if authenticator_data.len() < 37 {
+    if authenticator_data.len() < AUTH_DATA_MIN_BYTES {
         return Err(WebAuthnAssertionError::AuthDataTooShort);
     }
-    if &authenticator_data[..32] != rp_id_hash {
+    if &authenticator_data[..RP_ID_HASH_BYTES] != rp_id_hash {
         return Err(WebAuthnAssertionError::WrongRpId);
     }
-    let flags = authenticator_data[32];
+    let flags = authenticator_data[FLAGS_OFFSET];
     if flags & FLAG_UP == 0 {
         return Err(WebAuthnAssertionError::UpUnset);
     }
@@ -348,8 +364,8 @@ mod tests {
     const RP_ID_HASH: [u8; 32] = [0u8; 32];
 
     fn make_auth_data(flags: u8) -> Vec<u8> {
-        let mut data = vec![0u8; 37];
-        data[32] = flags;
+        let mut data = vec![0u8; AUTH_DATA_MIN_BYTES];
+        data[FLAGS_OFFSET] = flags;
         data
     }
 

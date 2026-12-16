@@ -57,7 +57,6 @@ pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 
 /// assert_eq!(c.to_string(), "stellar:testnet");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Caip2 {
     /// Stellar testnet (`stellar:testnet`).
@@ -215,9 +214,9 @@ pub enum Caip2ParseError {
 ///
 /// # Errors
 ///
-/// - [`ChainIdValidationError::ParseError`] — `chain_id_arg` is not a
+/// - [`ChainIdValidationError::ParseError`]: `chain_id_arg` is not a
 ///   recognised CAIP-2 string.
-/// - [`ChainIdValidationError::Mismatch`] — the parsed chain ID does not
+/// - [`ChainIdValidationError::Mismatch`]: the parsed chain ID does not
 ///   match `profile.chain_id`.
 ///
 /// # Examples
@@ -315,15 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn from_str_testnet() {
-        let c = Caip2::from_str("stellar:testnet").unwrap();
-        assert_eq!(c, Caip2::Testnet);
-    }
-
-    #[test]
-    fn from_str_mainnet() {
-        let c = Caip2::from_str("stellar:mainnet").unwrap();
-        assert_eq!(c, Caip2::Mainnet);
+    fn from_str_parses_known_chains() {
+        for (input, expected) in [
+            ("stellar:testnet", Caip2::Testnet),
+            ("stellar:mainnet", Caip2::Mainnet),
+        ] {
+            let c = Caip2::from_str(input).unwrap();
+            assert_eq!(c, expected, "{input}");
+        }
     }
 
     #[test]
@@ -369,21 +367,31 @@ mod tests {
 
     #[test]
     fn serde_round_trip() {
-        let c = Caip2::Testnet;
-        let json = serde_json::to_string(&c).unwrap();
-        let back: Caip2 = serde_json::from_str(&json).unwrap();
-        assert_eq!(c, back);
-    }
-
-    #[test]
-    fn serde_mainnet_round_trip() {
-        let c = Caip2::Mainnet;
-        let json = serde_json::to_string(&c).unwrap();
-        let back: Caip2 = serde_json::from_str(&json).unwrap();
-        assert_eq!(c, back);
+        for c in [Caip2::Testnet, Caip2::Mainnet] {
+            let json = serde_json::to_string(&c).unwrap();
+            let back: Caip2 = serde_json::from_str(&json).unwrap();
+            assert_eq!(c, back);
+        }
     }
 
     // ── validate_chain_id_matches_profile tests ───────────────────────────────
+
+    struct ValidatorSandbox {
+        _storage_home: stellar_agent_test_support::StellarAgentHomeGuard,
+        _storage_sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+    }
+
+    impl ValidatorSandbox {
+        fn new() -> Self {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            Self {
+                _storage_home: storage_home,
+                _storage_sandbox: storage_sandbox,
+            }
+        }
+    }
 
     fn testnet_profile() -> Profile {
         Profile::builder_testnet("svc", "acct", "n-svc", "n-acct").build()
@@ -402,60 +410,47 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn validate_chain_id_testnet_matches_testnet_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(
-            validate_chain_id_matches_profile("stellar:testnet", &testnet_profile()).is_ok(),
-            "testnet chain_id must match testnet profile"
-        );
+    fn validate_chain_id_matches_same_chain_profile() {
+        let _sandbox = ValidatorSandbox::new();
+        for (chain_id, profile, label) in [
+            ("stellar:testnet", testnet_profile(), "testnet"),
+            ("stellar:mainnet", mainnet_profile(), "mainnet"),
+        ] {
+            assert!(
+                validate_chain_id_matches_profile(chain_id, &profile).is_ok(),
+                "{label} chain_id must match {label} profile"
+            );
+        }
     }
 
     #[test]
     #[serial_test::serial]
-    fn validate_chain_id_mainnet_matches_mainnet_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(
-            validate_chain_id_matches_profile("stellar:mainnet", &mainnet_profile()).is_ok(),
-            "mainnet chain_id must match mainnet profile"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn validate_chain_id_mismatch_testnet_arg_mainnet_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let result = validate_chain_id_matches_profile("stellar:testnet", &mainnet_profile());
-        assert!(
-            matches!(result, Err(ChainIdValidationError::Mismatch { .. })),
-            "testnet arg against mainnet profile must produce Mismatch: {result:?}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn validate_chain_id_mismatch_mainnet_arg_testnet_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let result = validate_chain_id_matches_profile("stellar:mainnet", &testnet_profile());
-        assert!(
-            matches!(result, Err(ChainIdValidationError::Mismatch { .. })),
-            "mainnet arg against testnet profile must produce Mismatch: {result:?}"
-        );
+    fn validate_chain_id_mismatch_rejects_cross_chain_pairs() {
+        let _sandbox = ValidatorSandbox::new();
+        for (chain_id, profile, label) in [
+            (
+                "stellar:testnet",
+                mainnet_profile(),
+                "testnet arg against mainnet profile",
+            ),
+            (
+                "stellar:mainnet",
+                testnet_profile(),
+                "mainnet arg against testnet profile",
+            ),
+        ] {
+            let result = validate_chain_id_matches_profile(chain_id, &profile);
+            assert!(
+                matches!(result, Err(ChainIdValidationError::Mismatch { .. })),
+                "{label} must produce Mismatch: {result:?}"
+            );
+        }
     }
 
     #[test]
     #[serial_test::serial]
     fn validate_chain_id_invalid_caip2_string() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _sandbox = ValidatorSandbox::new();
         let result = validate_chain_id_matches_profile("invalid-caip2", &testnet_profile());
         assert!(
             matches!(result, Err(ChainIdValidationError::ParseError(_))),
@@ -466,9 +461,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn validate_chain_id_mismatch_error_message_contains_both_values() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _sandbox = ValidatorSandbox::new();
         let result = validate_chain_id_matches_profile("stellar:testnet", &mainnet_profile());
         let msg = result.unwrap_err().to_string();
         assert!(

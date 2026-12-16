@@ -2,9 +2,9 @@
 //!
 //! [`RestrictBundleToRecognisedKindsCriterion`] fails-CLOSED on any bundle
 //! containing a [`crate::policy::v1::bundle::InnerOpDescriptor::Generic`] inner.
-//! When enabled, it ensures that only operations whose ABI shape has been
-//! recognised by [`crate::policy::v1::bundle::decompose_bundle_calls`] (currently:
-//! SAC token transfers) are permitted in a multicall bundle.
+//! When enabled, it ensures that only operations whose ABI shape is
+//! recognized by [`crate::policy::v1::bundle::decompose_bundle_calls`]
+//! (token `transfer` calls) are permitted in a multicall bundle.
 //!
 //! # Relationship to the value-summing bundle caps
 //!
@@ -63,7 +63,7 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
         "restrict_bundle_to_recognised_kinds"
     }
 
-    /// Returns `true` — this criterion inspects all inners for `Generic`
+    /// Returns `true`: this criterion inspects all inners for `Generic`
     /// variants and runs once at bundle-level.  It is skipped at per-inner
     /// evaluation; its `evaluate` already short-circuits with `Ok(None)` when
     /// `ctx.bundle` is `None` or when `self.enabled` is `false`.
@@ -75,9 +75,9 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — criterion is disabled, `ctx.bundle` is `None`, or all
+    /// - `Ok(None)`: criterion is disabled, `ctx.bundle` is `None`, or all
     ///   inners are recognised (non-`Generic`).
-    /// - `Ok(Some(DenyReason::BundleContainsGenericKind { inner_index }))` — the
+    /// - `Ok(Some(DenyReason::BundleContainsGenericKind { inner_index }))`: the
     ///   first `Generic` inner was found at `inner_index`.
     ///
     /// # Errors
@@ -93,16 +93,21 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
             return Ok(None);
         };
 
-        for (idx, inner) in view.inners.iter().enumerate() {
-            if matches!(inner, InnerOpDescriptor::Generic { .. }) {
-                return Ok(Some(DenyReason::BundleContainsGenericKind {
-                    inner_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(first_generic_inner_denial(view.inners))
     }
+}
+
+/// Returns [`DenyReason::BundleContainsGenericKind`] for the first `Generic`
+/// inner in `inners`, or `None` when every inner has a recognised kind.
+pub(in crate::policy::v1) fn first_generic_inner_denial(
+    inners: &[InnerOpDescriptor],
+) -> Option<DenyReason> {
+    inners
+        .iter()
+        .position(|inner| matches!(inner, InnerOpDescriptor::Generic { .. }))
+        .map(|idx| DenyReason::BundleContainsGenericKind {
+            inner_index: u32::try_from(idx).unwrap_or(u32::MAX),
+        })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -120,24 +125,21 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        generic_inner as make_generic_inner, make_bundle_ctx as make_ctx_with_bundle, make_profile,
+        make_tool as make_named_tool,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     const ADDR_FROM: &str = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
     const ADDR_TO: &str = "GAYAB7BRFBAXDVIJQ4YKZM4N67M6XWUGUEFGQ23YVKSVP5KNYQVS3GL";
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
+        make_named_tool("stellar_multicall")
     }
 
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+    fn generic_inner() -> InnerOpDescriptor {
+        make_generic_inner("CSTRKEY", "unknown_fn")
     }
 
     fn token_transfer() -> InnerOpDescriptor {
@@ -149,41 +151,7 @@ mod tests {
         }
     }
 
-    fn generic_inner() -> InnerOpDescriptor {
-        InnerOpDescriptor::Generic {
-            target: "CSTRKEY".to_owned(),
-            fn_name: "unknown_fn".to_owned(),
-        }
-    }
-
-    fn make_ctx_with_bundle<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-        view: Option<&'a BundleView<'a>>,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
-    }
-
-    /// T-A: enabled + all TokenTransfer → Allow.
+    /// Enabled with all `TokenTransfer` inners passes.
     #[test]
     #[serial_test::serial]
     fn enabled_all_token_transfer_passes() {
@@ -209,7 +177,7 @@ mod tests {
         );
     }
 
-    /// T-B: enabled + 1 Generic → Deny with correct inner_index.
+    /// Enabled with a `Generic` inner denies with its `inner_index`.
     #[test]
     #[serial_test::serial]
     fn enabled_with_generic_denies() {
@@ -239,7 +207,7 @@ mod tests {
         );
     }
 
-    /// T-C: disabled + Generic → Allow.
+    /// Disabled with `Generic` inners passes.
     #[test]
     #[serial_test::serial]
     fn disabled_with_generic_passes() {
@@ -280,7 +248,7 @@ mod tests {
             token_transfer(),
             token_transfer(),
             generic_inner(), // index 2
-            generic_inner(), // index 3 — should NOT be reported
+            generic_inner(), // index 3: should NOT be reported
         ];
         let overlay = BundleStateOverlay::default();
         let view = BundleView {

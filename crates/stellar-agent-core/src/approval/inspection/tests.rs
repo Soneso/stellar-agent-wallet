@@ -6,9 +6,11 @@
 )]
 
 use super::*;
-use crate::approval::{fixtures, mainnet_fixtures::*, witness::*};
+use crate::approval::{
+    MAINNET_ATTESTATION_VERSION, MAINNET_INTENT_ATTESTATION_VERSION, PENDING_ATTESTATION_VERSION,
+    fixtures, mainnet_fixtures::*, witness::*,
+};
 use serial_test::serial;
-use sha2::Digest as _;
 use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authenticator};
 
 const NAME: &str = "inspection-test";
@@ -360,7 +362,7 @@ fn approval_status_context_precedence() {
         InspectionReason::AttestationInvalid,
         "reversed lifetime precedes unavailable provenance"
     );
-    entry.attestation_version = 5;
+    entry.attestation_version = MAINNET_ATTESTATION_VERSION;
     let blob = entry.attestation_blob_b64.take();
     assert_eq!(
         result(&entry, now, &fixture).reason,
@@ -428,7 +430,7 @@ fn inspection_testnet_hmac_and_bindings() {
     profile.chain_id = Caip2::Testnet;
     for mut entry in supported_entries(&fixture, Caip2::Testnet) {
         entry.attested_approver = Some(AttestedApprover::Local);
-        entry.attestation_version = 4;
+        entry.attestation_version = PENDING_ATTESTATION_VERSION;
         let binding = AttestationBinding::new(NAME, profile.chain_id.caip2_str());
         let subject = approval_view_subject(&entry, &binding).unwrap();
         let blob = crate::approval::compute_attestation_v4(
@@ -470,30 +472,12 @@ fn inspection_testnet_hmac_and_bindings() {
 }
 
 fn x402(chain: Caip2) -> PendingApproval {
-    use stellar_xdr::*;
-    let account = |byte| {
-        ScVal::Address(ScAddress::Account(AccountId(
-            PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-        )))
-    };
-    let root = SorobanAuthorizedInvocation {
-        function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-            contract_address: ScAddress::Contract(ContractId(Hash([3; 32]))),
-            function_name: "transfer".try_into().unwrap(),
-            args: vec![account(4), account(5), ScVal::from(10_i128)]
-                .try_into()
-                .unwrap(),
-        }),
-        sub_invocations: vec![].try_into().unwrap(),
-    };
-    PendingApproval::new_x402_pending(
-        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
-        &root,
-        None,
-        crate::approval::process_uid_for_attestation().unwrap(),
+    fixtures::x402_pending_on_chain(
+        chain,
+        fixtures::sc_account(4),
+        fixtures::sc_account(5),
         60_000,
     )
-    .unwrap()
 }
 
 fn supported_entries(fixture: &MainnetConsentFixture, chain: Caip2) -> [PendingApproval; 4] {
@@ -510,13 +494,9 @@ fn supported_entries(fixture: &MainnetConsentFixture, chain: Caip2) -> [PendingA
 #[test]
 #[serial]
 fn inspection_crypto_and_reason_precedence() {
-    inspection_crypto_on_chain(Caip2::Mainnet);
-}
-
-#[test]
-#[serial]
-fn protected_testnet_inspection_crypto_and_reason_precedence() {
-    inspection_crypto_on_chain(Caip2::Testnet);
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        inspection_crypto_on_chain(chain);
+    }
 }
 
 fn inspection_crypto_on_chain(chain: Caip2) {
@@ -576,7 +556,7 @@ fn durable_kind(
     canonical: bool,
     kind: ApprovedKind,
 ) -> (ApprovalFacts, u64) {
-    use crate::approval::{ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact};
+    use crate::approval::{IntentAsset, IntentPayload};
     let index = match kind {
         ApprovedKind::Payment => 0,
         ApprovedKind::Claim => 1,
@@ -597,7 +577,7 @@ fn durable_kind(
             ApprovedKind::Claim | ApprovedKind::Trustline => {
                 let payload = if kind == ApprovedKind::Claim {
                     IntentPayload::Claim {
-                        balance_id: format!("00000000{}", crate::hex::encode(&[9; 32])),
+                        balance_id: fixtures::balance_ids([9; 32]).0,
                         asset: IntentAsset::Native,
                         amount_stroops: 10,
                         claimant: source.clone(),
@@ -609,18 +589,12 @@ fn durable_kind(
                         limit_stroops: 100,
                     }
                 };
-                ClassicIntent::new(
-                    IntentBase::new(
-                        Caip2::Mainnet.caip2_str().into(),
-                        source,
-                        fixture.current_policy().digest(),
-                        100,
-                        MemoFact::None,
-                    )
-                    .unwrap(),
+                fixtures::classic_intent_no_memo(
+                    Caip2::Mainnet,
+                    source,
+                    fixture.current_policy().digest(),
                     payload,
                 )
-                .unwrap()
             }
             ApprovedKind::X402Payment => panic!("x402 has no classic canonical intent"),
         };
@@ -898,7 +872,7 @@ fn inspection_policy_kind_and_window_boundaries() {
         "mainnet layout cannot verify on testnet"
     );
     let mut mismatched = entry.clone();
-    mismatched.attestation_version = 6;
+    mismatched.attestation_version = MAINNET_INTENT_ATTESTATION_VERSION;
     assert_eq!(
         result(&mismatched, now, &fixture).reason,
         InspectionReason::CredentialRemoved,
@@ -912,7 +886,7 @@ fn inspection_policy_kind_and_window_boundaries() {
         .unwrap()
         .verified_at_unix_ms();
     let mut mismatched = entry.clone();
-    mismatched.attestation_version = 6;
+    mismatched.attestation_version = MAINNET_INTENT_ATTESTATION_VERSION;
     assert_eq!(
         result(&mismatched, now, &fixture).reason,
         InspectionReason::KindMismatch,
@@ -1146,7 +1120,7 @@ fn approval_status_strict_open_first_duplicate_and_tombstones() {
     second.attestation_blob_b64 = None;
     second.mainnet_presence = None;
     second.attested_approver = None;
-    second.attestation_version = 4;
+    second.attestation_version = PENDING_ATTESTATION_VERSION;
     #[derive(serde::Serialize)]
     struct File<'a> {
         pending: Vec<&'a PendingApproval>,

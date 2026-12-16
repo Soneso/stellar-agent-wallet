@@ -37,6 +37,7 @@
 //! Test servers (wiremock loopback) are reached via `http://`, which is permitted
 //! by the upstream client without any opt-in.
 
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_rpc_client::Client;
@@ -165,12 +166,11 @@ pub async fn simulate_invoke_returning_scval(
     // Dummy source account for read-only simulate.
     // G-strkey GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF decodes
     // to 32 zero bytes; confirmed via stellar-strkey's base32-checksum round-trip.
-    let operations: VecM<Operation, 100> =
-        vec![operation]
-            .try_into()
-            .map_err(|_| SimulateError::SimulateFailed {
-                reason: "operations VecM conversion failed (unexpected)".to_owned(),
-            })?;
+    let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![operation]
+        .try_into()
+        .map_err(|_| SimulateError::SimulateFailed {
+            reason: "operations VecM conversion failed (unexpected)".to_owned(),
+        })?;
 
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),

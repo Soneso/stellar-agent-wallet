@@ -2,24 +2,23 @@
 //!
 //! # Properties under test
 //!
-//! ## Property 1 — Determinism
+//! ## Property 1: Determinism
 //!
-//! For any `(rule, tool, args, profile)` tuple, constructing two independent
-//! `PolicyEngineV1` instances from identical documents and calling `evaluate`
-//! with identical inputs produces identical `Decision` results.
+//! For any `(rule, tool, args, profile)` tuple, calling `evaluate` twice on
+//! the same `PolicyEngineV1` instance with identical inputs produces identical
+//! `Decision` results.
 //!
-//! Rationale: the engine must be a pure function of its inputs.  Any hidden
-//! state (e.g. wall-clock reads, env-var reads at evaluate time, mutable
-//! global state) would cause non-determinism across runs.  This property
-//! guards against those regressions.
+//! Rationale: repeated evaluation with identical inputs must not mutate hidden
+//! state or vary across calls. This property guards against regressions that
+//! introduce non-determinism between calls.
 //!
 //! Scope: four state-independent criteria (`per_tx_cap`, `approval_above`,
 //! `counterparty_allowlist`, `minimum_reserve`).
 //! `per_period_cap` and `rate_limit` are excluded because they depend on
-//! `SystemTime::now()` and mutate `PolicyStateStore`; including them would
-//! make this property inherently flaky.
+//! persisted rolling-window state in `PolicyStateStore` (read at `ctx.now_ms`)
+//! rather than evaluating solely from the rule and call arguments.
 //!
-//! ## Property 2 — Monotonicity
+//! ## Property 2: Monotonicity
 //!
 //! Adding a matching deny rule before a base rule that would `Allow` cannot
 //! preserve `Allow`.  That is, if `engine_base.evaluate(tool, args, profile)`
@@ -27,15 +26,17 @@
 //! `engine_with_deny.evaluate(tool, args, profile)` must NOT return
 //! `Ok(Decision::Allow)` when the strict-deny rule matches the tool.
 //!
-//! Rationale: the policy engine enforces a safety monotone — more restrictive
+//! Rationale: the policy engine enforces a safety monotone: more restrictive
 //! rules can only reduce the allow set, never expand it.  A regression that
 //! allows a call despite a matching deny rule is a security bug.
 //!
-//! ## Property 3 — Wire-code stability (DenyReason)
+//! ## Property 3: Wire-code stability (DenyReason)
 //!
-//! Every `DenyReason` variant maps to a unique, non-empty snake_case wire code
-//! via `DenyReason::code()`.  No two variants share a code.  The codes are
-//! structurally stable (snake_case, ASCII lowercase + digits + underscore only).
+//! Every distinct `DenyReason` code group maps to a unique, non-empty wire code
+//! via `DenyReason::code()` (the four `*Overflow` variants intentionally share
+//! codes with their corresponding `*Exceeded` variants). The codes are
+//! structurally stable (ASCII lowercase letters, digits, underscores, and dots
+//! for namespaced codes such as `sep10.session_missing`).
 //!
 //! Rationale: `DenyReason::code()` is emitted at the MCP wire layer
 //! (`policy.deny:<code>`).  Client code parses these codes for display and
@@ -151,7 +152,7 @@ fn decisions_equiv(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Property 1 — Determinism
+// Property 1: Determinism
 // ─────────────────────────────────────────────────────────────────────────────
 
 proptest! {
@@ -195,17 +196,14 @@ proptest! {
         }
     }
 
-    /// Property 1a — Determinism for `per_tx_cap`.
+    /// Property 1a: Determinism for `per_tx_cap`.
     ///
     /// Evaluating the same `PolicyEngineV1` instance twice with identical inputs
-    /// must produce identical decisions.  This subsumes the two-independent-engine
-    /// check for stateless criteria: if the engine is a pure function of its
-    /// document + inputs, any two engines with identical construction must agree.
+    /// must produce identical decisions.
     ///
     /// Note: `PolicyRule` cannot be cloned (it holds `Box<dyn Criterion>`), so
-    /// we cannot build a second independent engine from a copy of the rule.
-    /// Instead we evaluate the same engine twice, which is the stronger claim:
-    /// the engine has no hidden mutation between calls.
+    /// this property evaluates one engine twice to confirm that repeated
+    /// evaluation introduces no hidden mutation between calls.
     #[test]
     #[serial_test::serial]
     fn prop_per_tx_cap_evaluate_is_deterministic(
@@ -226,7 +224,7 @@ proptest! {
         );
     }
 
-    /// Property 1b — Determinism for `counterparty_allowlist`.
+    /// Property 1b: Determinism for `counterparty_allowlist`.
     ///
     /// Same-engine re-evaluation must return the same `Decision`.
     #[test]
@@ -249,14 +247,14 @@ proptest! {
         );
     }
 
-    /// Property 1c — Determinism for `minimum_reserve`.
+    /// Property 1c: Determinism for `minimum_reserve`.
     ///
-    /// Same-engine re-evaluation with the same mock account view must return
-    /// the same `Decision`.
+    /// Same-engine re-evaluation without an `account_view` must return the same
+    /// fail-closed result on both calls.
     ///
-    /// Note: the `minimum_reserve` criterion fails-closed when `account_view`
-    /// is `None`.  The property test exercises this correctly by omitting the
-    /// view — both evaluations return identical errors.
+    /// Note: the `minimum_reserve` criterion fails closed when `account_view`
+    /// is `None`. This property test passes `None` on both calls and asserts
+    /// both evaluations return identical errors.
     #[test]
     #[serial_test::serial]
     fn prop_minimum_reserve_evaluate_is_deterministic(
@@ -281,21 +279,21 @@ proptest! {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Property 2 — Monotonicity
+// Property 2: Monotonicity
 // ─────────────────────────────────────────────────────────────────────────────
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(10_000))]
 
-    /// Property 2 — Monotonicity: adding a matching deny rule before a
-    /// permissive base rule cannot preserve `Allow` when the criterion applies.
+    /// Property 2: adding a matching deny rule before a permissive base rule
+    /// cannot preserve `Allow` when the criterion applies.
     ///
     /// Setup:
-    /// 1. Restrict the tool to `stellar_pay` or `stellar_create_account` — the
-    ///    only tools that `per_tx_cap` actually evaluates.  For other tools
-    ///    the criterion returns `Ok(None)` (does not apply), so the strict deny
-    ///    rule would not fire regardless of the cap.  The monotonicity property
-    ///    is only meaningful when the criterion is active.
+    /// 1. Draw the tool from `stellar_pay` and `stellar_create_account`
+    ///    (`arb_tool_descriptor_for_payment_tools`). With the native payment
+    ///    arguments of `arb_native_payment_args`, `per_tx_cap` evaluates a
+    ///    debit for both tools, so the strict deny rule applies to every
+    ///    generated case.
     /// 2. Evaluate with `base_rule` only.
     /// 3. If the base returns `Ok(Decision::Allow)`, prepend the strict deny
     ///    rule and assert the result is NOT `Ok(Decision::Allow)`.
@@ -333,20 +331,20 @@ proptest! {
                 tool.name, args
             );
         }
-        // If the base already denied, adding a deny rule cannot make it worse —
+        // If the base already denied, adding a deny rule cannot make it worse;
         // the property is vacuously satisfied.
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Property 3 — Wire-code stability: exhaustive uniqueness check
+// Property 3: Wire-code stability (uniqueness check)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the wire code expected for a given `DenyReason` variant via an
 /// exhaustive `match` with no `_` arm.
 ///
 /// This helper exists so that adding a new variant to [`DenyReason`] causes a
-/// **compile-time failure here** — the missing match arm forces the test
+/// **compile-time failure here**: the missing match arm forces the test
 /// author to register the new code in this exhaustive enumeration before the
 /// suite will build.  Without this gating helper, the uniqueness test below
 /// would silently skip the new variant (the `code()` method itself does have
@@ -397,37 +395,40 @@ fn enumerate_deny_reason_for_test(v: &DenyReason) -> &'static str {
     }
 }
 
-/// Asserts that every `DenyReason` variant has a unique, non-empty, snake_case
-/// `code()` string, and that `code()` agrees with the test-side enumeration in
-/// [`enumerate_deny_reason_for_test`].
+/// Asserts that each of the 27 distinct `DenyReason` wire-code groups has a
+/// unique, non-empty `code()` string (lowercase ASCII letters, digits, `_`, or
+/// `.`), and that `code()` agrees with the test-side enumeration in
+/// [`enumerate_deny_reason_for_test`]. The four `*Overflow` variants
+/// intentionally share wire codes with their corresponding `*Exceeded` variants
+/// and are covered in the exhaustive `match` above.
 ///
-/// This test is an exhaustive structural check over all variants, NOT a
-/// proptest.  Using `proptest!` here would be incorrect: the property we want
-/// is "the finite set of variant codes is pairwise disjoint", which is proven
-/// by enumerating all variants once.  A random-input approach could only sample
-/// a subset of the finite enum and would not provide stronger guarantees than
-/// exhaustive enumeration.  Randomising the struct fields within each variant
-/// is irrelevant because `code()` is defined on the variant discriminant alone,
-/// not on the payload.
+/// This test is a structural check over the 27 representative variants, NOT a
+/// proptest. Using `proptest!` here would be incorrect: the property we want
+/// is that the finite set of representative codes is pairwise disjoint, which
+/// is checked by enumerating them once. Randomising the struct fields within
+/// each variant is irrelevant because `code()` is defined on the variant
+/// discriminant alone, not on the payload.
 ///
-/// The payload-stability proptest (that `PerTxCapExceeded { asset: random, … }`
-/// always returns `"per_tx_cap_exceeded"`) lives in
+/// The payload-stability proptests (such as `PerTxCapExceeded` always
+/// returning `"per_tx_cap_exceeded"`) live in
 /// `prop_deny_reason_*_code_is_payload_independent` below.
 ///
 /// Adding a new `DenyReason` variant in `policy/mod.rs` will:
 /// 1. Force [`DenyReason::code`] to gain a new arm (its `match` is exhaustive).
 /// 2. Force [`enumerate_deny_reason_for_test`] above to gain a new arm (also
 ///    exhaustive).
-/// 3. Force this `variants` list to gain a representative instance (otherwise
-///    the new variant's code is not exercised by the uniqueness check).
+/// 3. Require adding a representative instance to `variants` when the new
+///    variant introduces a new wire code.
 ///
-/// Steps 1 and 2 are compiler-enforced.  Step 3 is enforced socially via the
-/// rustdoc comment on this test plus the `enumerate_deny_reason_for_test`
-/// helper, which a contributor will encounter before the test compiles.
+/// Steps 1 and 2 are compiler-enforced. Step 3 is documented here and in
+/// `enumerate_deny_reason_for_test`, which a contributor encounters before the
+/// test compiles.
 #[test]
 fn deny_reason_wire_codes_are_unique() {
-    // One representative instance per variant.  Payload values are arbitrary
-    // (they do not affect `code()`).  Order matches `enumerate_deny_reason_for_test`.
+    // One representative instance for each of the 27 distinct wire codes (the
+    // four `*Overflow` variants intentionally alias their `*Exceeded` codes).
+    // Payload values are arbitrary (they do not affect `code()`). Order matches
+    // `enumerate_deny_reason_for_test`.
     let variants: Vec<DenyReason> = vec![
         DenyReason::ApprovalAboveExceeded {
             asset: "native".into(),
@@ -545,18 +546,17 @@ fn deny_reason_wire_codes_are_unique() {
         );
     }
 
-    // Also assert the variant list count matches the enumerator's match-arm count.
-    // If a contributor adds a new variant + `enumerate_deny_reason_for_test` arm
-    // but forgets the corresponding entry in `variants`, this catches it.
+    // Assert the representative list retains all 27 distinct wire-code entries.
+    // Adding a new distinct wire code requires updating
+    // `enumerate_deny_reason_for_test`, the `variants` vec, and this count.
     assert_eq!(
         variants.len(),
         27,
-        "variants list count drifted from DenyReason variant count.  \
+        "variants list count drifted from the expected representative wire-code count. \
          Update enumerate_deny_reason_for_test, the variants vec, and this assertion."
     );
 
-    // Fixed-example payload and literal wire-code assertions folded from the
-    // standalone unit tests, kept outside the uniqueness inventory above.
+    // Additional fixed-example payload checks for selected DenyReason variants.
     assert_eq!(
         DenyReason::PerTxCapExceeded {
             asset: "XLM".into(),
@@ -576,15 +576,6 @@ fn deny_reason_wire_codes_are_unique() {
         }
         .code(),
         "per_period_cap_exceeded"
-    );
-    assert_eq!(
-        DenyReason::RateLimitExceeded {
-            window: "rolling_1h".into(),
-            max_calls: 10,
-            calls_in_window: 11,
-        }
-        .code(),
-        "rate_limit_exceeded"
     );
     assert_eq!(
         DenyReason::CounterpartyDenied {
@@ -609,29 +600,12 @@ fn deny_reason_wire_codes_are_unique() {
         .code(),
         "owner_signature_stale"
     );
-    assert_eq!(DenyReason::NoMatchingRule.code(), "no_matching_rule");
-    assert_eq!(
-        DenyReason::CounterpartyKindUnsupported {
-            kind: "SEP10_IDENTITY".into(),
-        }
-        .code(),
-        "counterparty_kind_unsupported"
-    );
     assert_eq!(
         DenyReason::EvaluationError {
             detail: "internal".into(),
         }
         .code(),
         "evaluation_error"
-    );
-    assert_eq!(DenyReason::ExplicitRuleDeny.code(), "explicit_rule_deny");
-    assert_eq!(
-        DenyReason::InnerInvocationCountCapExceeded {
-            max: 50,
-            attempted: 51,
-        }
-        .code(),
-        "inner_invocation_count_cap_exceeded"
     );
     assert_eq!(
         DenyReason::BundleAggregateCapExceeded {
@@ -647,21 +621,6 @@ fn deny_reason_wire_codes_are_unique() {
         "bundle_contains_generic_kind"
     );
     assert_eq!(
-        DenyReason::BundleDenied {
-            inner_index: 0,
-            deny_reason: Box::new(DenyReason::NoMatchingRule),
-        }
-        .code(),
-        "bundle_denied"
-    );
-    assert_eq!(
-        DenyReason::HomeDomainNotResolved {
-            home_domain: "circle.com".into(),
-        }
-        .code(),
-        "home_domain_not_resolved"
-    );
-    assert_eq!(
         DenyReason::QuorumNotSatisfied {
             groups_short_by: vec![],
             combinator: "And".to_owned(),
@@ -669,43 +628,29 @@ fn deny_reason_wire_codes_are_unique() {
         .code(),
         "quorum_not_satisfied"
     );
-    assert_eq!(
-        DenyReason::Sep10SessionMissing {
-            account_id: "GABC1".into(),
-        }
-        .code(),
-        "sep10.session_missing"
-    );
-    assert_eq!(
-        DenyReason::Sep45SessionMissing {
-            contract_id: "CABC1".into(),
-        }
-        .code(),
-        "sep45.session_missing"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Property 3b — Wire-code stability: payload-independence proptest
+// Property 3b: Wire-code stability (payload-independence proptests)
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Coverage scope.  These proptests cover every payload-bearing variant of
-// `DenyReason`.  The two payload-free variants (`NoMatchingRule`,
-// `ExplicitRuleDeny`) have no random fields to vary, so payload-independence
-// reduces to a constant check; those are exercised by
-// `deny_reason_wire_codes_are_unique` above.
+// Coverage scope: these 11 proptests check that the codes of 11
+// payload-bearing `DenyReason` variants do not depend on their payloads.
+// `deny_reason_wire_codes_are_unique` above builds one instance per wire
+// code (27 in all); the four `*Overflow` variants share their codes with
+// the matching `*Exceeded` variants and are not built there.
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(10_000))]
 
-    /// Property 3b — The `PerTxCapExceeded` wire code is payload-independent.
+    /// Property 3b: The `PerTxCapExceeded` wire code is payload-independent.
     ///
     /// For any combination of `asset`, `max_stroops`, and `attempted_stroops`,
     /// `DenyReason::PerTxCapExceeded.code()` is always `"per_tx_cap_exceeded"`.
     ///
-    /// This property extends the exhaustive uniqueness check above to confirm
-    /// that the code string cannot change based on payload values — a regression
-    /// that would break client code parsing the wire response.
+    /// This property extends the uniqueness check above to confirm that the
+    /// code string cannot change based on payload values, which would break
+    /// client code parsing the wire response.
     #[test]
     fn prop_deny_reason_per_tx_cap_code_is_payload_independent(
         asset in "[a-z]{3,8}",
@@ -720,7 +665,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "per_tx_cap_exceeded");
     }
 
-    /// Property 3c — The `PerPeriodCapExceeded` wire code is payload-independent.
+    /// Property 3c: The `PerPeriodCapExceeded` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_per_period_cap_code_is_payload_independent(
         asset in "[a-z]{3,8}",
@@ -739,7 +684,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "per_period_cap_exceeded");
     }
 
-    /// Property 3d — The `RateLimitExceeded` wire code is payload-independent.
+    /// Property 3d: The `RateLimitExceeded` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_rate_limit_code_is_payload_independent(
         window in "[a-z0-9_]{3,16}",
@@ -754,7 +699,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "rate_limit_exceeded");
     }
 
-    /// Property 3e — The `CounterpartyDenied` wire code is payload-independent.
+    /// Property 3e: The `CounterpartyDenied` wire code is payload-independent.
     ///
     /// The `kind` and `value` payload fields must not affect the stable wire
     /// code `"counterparty_denied"`.
@@ -767,7 +712,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "counterparty_denied");
     }
 
-    /// Property 3f — The `MinimumReserveBreached` wire code is payload-independent.
+    /// Property 3f: The `MinimumReserveBreached` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_minimum_reserve_code_is_payload_independent(
         reserve_required_stroops in 0_i128..=(i128::from(i64::MAX) * 2),
@@ -780,7 +725,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "minimum_reserve_breached");
     }
 
-    /// Property 3g — The `OwnerSignatureStale` wire code is payload-independent.
+    /// Property 3g: The `OwnerSignatureStale` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_owner_signature_stale_code_is_payload_independent(
         rotated_at in "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
@@ -789,7 +734,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "owner_signature_stale");
     }
 
-    /// Property 3h — The `CounterpartyKindUnsupported` wire code is payload-independent.
+    /// Property 3h: The `CounterpartyKindUnsupported` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_counterparty_kind_unsupported_code_is_payload_independent(
         kind in "[A-Z_]{3,20}",
@@ -798,7 +743,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "counterparty_kind_unsupported");
     }
 
-    /// Property 3i — The `EvaluationError` wire code is payload-independent.
+    /// Property 3i: The `EvaluationError` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_evaluation_error_code_is_payload_independent(
         detail in "[a-zA-Z0-9 _.,:-]{0,128}",
@@ -807,7 +752,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "evaluation_error");
     }
 
-    /// Property 3j — The `QuorumNotSatisfied` wire code is payload-independent.
+    /// Property 3j: The `QuorumNotSatisfied` wire code is payload-independent.
     #[test]
     fn prop_deny_reason_quorum_not_satisfied_code_is_payload_independent(
         combinator in "[a-z]{2,8}",
@@ -819,7 +764,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "quorum_not_satisfied");
     }
 
-    /// Property 3k — The `Sep10SessionMissing` wire code is payload-independent.
+    /// Property 3k: The `Sep10SessionMissing` wire code is payload-independent.
     ///
     /// For any `account_id` value, `DenyReason::Sep10SessionMissing.code()`
     /// always returns `"sep10.session_missing"`.
@@ -831,7 +776,7 @@ proptest! {
         prop_assert_eq!(reason.code(), "sep10.session_missing");
     }
 
-    /// Property 3l — The `Sep45SessionMissing` wire code is payload-independent.
+    /// Property 3l: The `Sep45SessionMissing` wire code is payload-independent.
     ///
     /// For any `contract_id` value, `DenyReason::Sep45SessionMissing.code()`
     /// always returns `"sep45.session_missing"`.

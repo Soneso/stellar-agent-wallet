@@ -7,7 +7,8 @@
 //!
 //! | Approval | Subject |
 //! |---|---|
-//! | classic transaction | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction (envelope text) | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction (canonical intent) | [`super::intent::ClassicIntent::digest`] (`SubjectKind::IntentDigest`) |
 //! | x402 payment | `SHA256("stellar-agent-x402-intent:v1" \|\| intent_digest)` |
 //! | authenticated x402 payment | see below |
 //!
@@ -80,7 +81,7 @@ pub fn length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 /// ```
 #[must_use]
 pub fn approval_subject_classic(unsigned_envelope_b64: &str) -> [u8; 32] {
-    Sha256::digest(unsigned_envelope_b64.as_bytes()).into()
+    super::attestation::envelope_sha256(unsigned_envelope_b64.as_bytes())
 }
 
 /// The binding convention of an approval subject.
@@ -122,7 +123,7 @@ pub fn approval_subject_x402_authenticated(
     hasher.finalize().into()
 }
 
-pub(crate) fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
+fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
     match home_domain {
         Some(domain) => approval_subject_x402_authenticated(intent_digest, domain),
         None => approval_subject_x402(intent_digest),

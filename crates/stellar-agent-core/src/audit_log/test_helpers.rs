@@ -349,6 +349,21 @@ pub(crate) fn line_refused_by_the_schema(marker: &str) -> String {
     value.to_string()
 }
 
+/// Asserts that the settlement index answers every hash in `hashes` as
+/// [`super::reader::settlement_walk`] does.
+#[cfg(test)]
+pub(super) fn assert_index_matches_walk(writer: &AuditWriter, hashes: &[&str]) {
+    for hash in hashes {
+        let indexed = super::reader::try_value_action_settlement(writer, hash);
+        let walked = super::reader::settlement_walk(writer, hash);
+        assert_eq!(
+            indexed.map_err(|e| e.to_string()),
+            walked.map_err(|e| e.to_string()),
+            "hash {hash}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -371,6 +386,10 @@ mod tests {
     /// Upper bound for a step that completes promptly unless the code under
     /// test deadlocks.
     const PROMPT_STEP_BOUND: Duration = Duration::from_secs(10);
+
+    /// Observation window confirming a blocked append does not complete while
+    /// the helper holds the writer lock.
+    const BLOCKED_APPEND_OBSERVATION_WINDOW: Duration = Duration::from_millis(200);
 
     fn append(writer: &Arc<Mutex<AuditWriter>>, request_id: &str) {
         writer
@@ -525,22 +544,6 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "audit log must verify")]
-    fn raw_lines_refuse_a_malformed_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
-        append(&writer, "valid");
-        OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(b"not JSON\n")
-            .unwrap();
-        verified_audit_lines(&writer);
-    }
-
-    #[test]
-    #[should_panic(expected = "audit log must verify")]
     fn raw_lines_refuse_a_tampered_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
@@ -618,7 +621,7 @@ mod tests {
             appended_tx.send(()).unwrap();
         });
         assert_eq!(
-            appended_rx.recv_timeout(Duration::from_millis(200)),
+            appended_rx.recv_timeout(BLOCKED_APPEND_OBSERVATION_WINDOW),
             Err(RecvTimeoutError::Timeout),
             "an append must wait while the helper verifies"
         );

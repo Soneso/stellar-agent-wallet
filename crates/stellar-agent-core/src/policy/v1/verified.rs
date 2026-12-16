@@ -104,7 +104,7 @@ pub fn sequence(doc: &DocumentMut) -> Result<i64, PolicyError> {
         .ok_or_else(|| parse_error("v2 sequence must be an integer in 1..=i64::MAX"))
 }
 
-pub(crate) fn parse_thresholds(
+pub(super) fn parse_thresholds(
     item: Option<&Item>,
     passphrase: &str,
 ) -> Result<Option<BTreeMap<String, i128>>, PolicyError> {
@@ -225,17 +225,9 @@ fn parse_mainnet_fields(
         None
     } else {
         let nonce = text("installation_nonce_sha256")?;
-        if nonce.len() != 64
-            || !nonce
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(parse_error(
-                "installation_nonce_sha256 must be 64 lowercase hex characters",
-            ));
-        }
-        let digest =
-            crate::hex::decode_hex32(&nonce).map_err(|_| parse_error("invalid nonce digest"))?;
+        let digest = crate::hex::decode_lower_hex32(&nonce).map_err(|_| {
+            parse_error("installation_nonce_sha256 must be 64 lowercase hex characters")
+        })?;
         Some((
             text("profile")?,
             text("endpoint_host")?,
@@ -313,18 +305,8 @@ pub fn pin_provisioning_policy(
     body: &DocumentMut,
 ) -> Result<(), PolicyError> {
     let signed = read_signed(load, Some(body))?;
-    // The loader validates the v2 sequence before this extraction.
-    let sequence = signed
-        .doc
-        .get("sequence")
-        .and_then(Item::as_integer)
-        .unwrap_or_default();
-    if mainnet_minimum::required(&signed.doc, load.profile) {
-        if load.owner_source == OwnerKeySource::TestFile {
-            return Err(PolicyError::TestOwnerKeyRefused);
-        }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
-    }
+    let sequence = sequence(&signed.doc)?;
+    check_protected_minimum(load, &signed.doc)?;
     validate_provisioning_body(&signed.doc, load.profile)?;
     let canonical = canonical_bytes(&signed.raw)?;
     let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
@@ -762,16 +744,23 @@ fn read_signed(
     Ok(SignedPolicy { raw, document, doc })
 }
 
+/// Applies the owner-source refusal and protected-policy minimum restrictions
+/// when `doc` requires them for `load.profile`.
+fn check_protected_minimum(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(), PolicyError> {
+    if mainnet_minimum::required(doc, load.profile) {
+        if load.owner_source == OwnerKeySource::TestFile {
+            return Err(PolicyError::TestOwnerKeyRefused);
+        }
+        mainnet_minimum::validate(doc, load.profile, load.profile_name)?;
+    }
+    Ok(())
+}
+
 /// Applies the owner-source refusal and the minimum restrictions under the
 /// shared protected-policy predicate in both builds, then parses the
 /// protections table and the sequence.
 fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
-    if mainnet_minimum::required(&signed.doc, load.profile) {
-        if load.owner_source == OwnerKeySource::TestFile {
-            return Err(PolicyError::TestOwnerKeyRefused);
-        }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
-    }
+    check_protected_minimum(load, &signed.doc)?;
     let mainnet = parse_mainnet(&signed.doc, load.profile)?;
     let sequence = if signed.document.version == 2 {
         sequence(&signed.doc)?
@@ -1160,12 +1149,7 @@ mod tests {
             key: &SigningKey,
             mode: PinMode,
         ) -> Result<VerifiedPolicy, PolicyError> {
-            let canonical = canonical_bytes(raw).unwrap();
-            let signed = format!(
-                "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                crate::hex::encode(&sign(&digest(&canonical), key))
-            );
+            let signed = signed_policy_text(raw, key);
             let path = self.dir.path().join("policy.toml");
             std::fs::write(&path, signed).unwrap();
             load_verified_policy(
@@ -1190,6 +1174,15 @@ mod tests {
         }
     }
 
+    fn signed_policy_text(raw: &str, key: &SigningKey) -> String {
+        let canonical = canonical_bytes(raw).unwrap();
+        format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
+            crate::hex::encode(&sign(&digest(&canonical), key))
+        )
+    }
+
     /// A version 1 text carries no sequence, so its publication over a
     /// present pin refuses as a rollback before the file is replaced, and the
     /// pin keeps its sequence.
@@ -1205,12 +1198,7 @@ mod tests {
             .body(2)
             .replace("version = 2", "version = 1")
             .replace("sequence = 2\n", "");
-        let canonical = canonical_bytes(&raw).unwrap();
-        let signed = format!(
-            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-            stellar_strkey::ed25519::PublicKey(fixture.old.verifying_key().to_bytes()),
-            crate::hex::encode(&sign(&digest(&canonical), &fixture.old))
-        );
+        let signed = signed_policy_text(&raw, &fixture.old);
         let path = fixture.dir.path().join("policy.toml");
         let result = publish_signed_policy(
             &PolicyLoad {
@@ -1455,7 +1443,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn pin_absent_refuses_a_verified_enablement_in_both_modes() {
+    fn pin_absent_refuses_enablement_and_mainnet_hex_fields_refuse_malformed_values() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1518,6 +1506,31 @@ mod tests {
                 "policy.pin_absent"
             );
             assert_eq!(f.pin(), PinState::Absent);
+        }
+        for bad in ["AB".repeat(32), "a".repeat(63), "g".repeat(64)] {
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["installation_nonce_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    validate_profile_body(&doc, &f.profile),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail == "installation_nonce_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["approval_cert_spki_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    super::super::approval_origin::parse_fields(
+                        doc["mainnet"].as_table_like().unwrap()
+                    ),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail
+                            == "mainnet.approval_cert_spki_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
         }
     }
 

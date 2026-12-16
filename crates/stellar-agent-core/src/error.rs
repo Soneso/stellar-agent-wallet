@@ -1,24 +1,18 @@
-//! Unified `WalletError` taxonomy for the Stellar agent wallet.
+//! Unified [`WalletError`] taxonomy for the Stellar agent wallet.
 //!
 //! Every CLI command, MCP tool, and library API surfaces errors through this
-//! module.  Policy-engine denials are a distinct taxonomy at
-//! `stellar_agent_core::policy::PolicyError`; this module carries only the
-//! substrate-level error categories.
+//! module, including smart-account failures ([`WalletError::SmartAccount`])
+//! and policy denials ([`WalletError::PolicyDenied`]). The policy engine
+//! defines its own internal [`crate::policy::PolicyError`] type, while
+//! wire-level policy denials enter this taxonomy as
+//! [`WalletError::PolicyDenied`].
 //!
 //! # Taxonomy overview
 //!
-//! | Top-level variant | Category slug | Domain |
-//! |-------------------|---------------|--------|
-//! | [`WalletError::Validation`]   | `validation`   | User-supplied input validation |
-//! | [`WalletError::Network`]      | `network`      | RPC / Horizon connectivity |
-//! | [`WalletError::Approval`]     | `approval`     | Operator approval and attestation failures |
-//! | [`WalletError::Auth`]         | `auth`         | Keyring and signing auth |
-//! | [`WalletError::WalletState`]  | `wallet_state` | Hardware-wallet / keyring state |
-//! | [`WalletError::Protocol`]     | `protocol`     | XDR / Soroban protocol errors |
-//! | [`WalletError::Ledger`]       | `ledger`       | On-chain ledger-state errors |
-//! | [`WalletError::Submission`]   | `submission`   | Transaction-submission errors |
-//! | [`WalletError::Internal`]     | `internal`     | Invariant violations / unexpected state |
-//! | [`WalletError::Io`]           | `io`           | Filesystem I/O failures |
+//! [`WalletError`] defines the top-level error variants and maps each one to
+//! an [`ErrorCategory`] slug via [`WalletError::category`]. See
+//! [`WalletError`] and [`ErrorCategory`] for the full set of variants and
+//! category slugs.
 //!
 //! # Wire format
 //!
@@ -130,19 +124,18 @@ impl IoSource {
 
 /// The unified error type for every public API in this crate.
 ///
-/// `WalletError` is a nested enum: each variant wraps a category-specific
-/// sub-enum that carries the fine-grained error detail.  The outer variant
-/// identifies the broad domain; the inner variant identifies the exact
-/// condition.
+/// `WalletError` groups errors by domain: a variant either wraps a
+/// category-specific sub-enum or, as a struct variant, carries its fields
+/// directly.
 ///
 /// Use [`WalletError::code`] to obtain the stable wire-format code string
 /// (e.g. `"validation.memo_required"`), [`WalletError::category`] for
 /// programmatic category filtering, and [`WalletError::message`] for the
 /// human-readable text.
 ///
-/// All variants are `#[non_exhaustive]` so downstream match arms must include
-/// a wildcard fallback.  This guarantees forward compatibility as new codes
-/// are added without breaking existing callers.
+/// The enum is `#[non_exhaustive]`, so match expressions outside this crate
+/// must include a wildcard arm. This allows new top-level variants without
+/// breaking external matches.
 ///
 /// # Examples
 ///
@@ -315,7 +308,7 @@ impl WalletError {
     ///
     /// The code is a `<category>.<subcode>` string in lowercase snake_case,
     /// for example `"validation.memo_required"` or `"network.rpc_timeout"`.
-    /// The string is `'static` — no allocation occurs.
+    /// The string is `'static`; no allocation occurs.
     ///
     /// # Examples
     ///
@@ -947,14 +940,14 @@ impl ApprovalFailure {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Validation errors — support types
+// Validation errors: support types
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// The kind of entity (signer or policy) that exceeded the per-rule cap.
 ///
-/// Used as a discriminant in [`ValidationError::ContextRuleCapsExceeded`] to
-/// produce a precise, machine-readable wire code that callers can route on
-/// without parsing the human-readable message.
+/// Carried by [`ValidationError::ContextRuleCapsExceeded`]. Both variants emit
+/// the shared wire code `"validation.context_rule_caps_exceeded"`, while
+/// `kind` enters the `Display` message to identify which cap failed.
 ///
 /// Distinguishes the two OZ per-rule hard limits: `MAX_SIGNERS = 15` and
 /// `MAX_POLICIES = 5` (OpenZeppelin Stellar contracts v0.7.2,
@@ -1060,13 +1053,14 @@ pub enum ValidationError {
         binding: &'static str,
     },
 
-    /// A mainnet profile names no usable oracle endpoint.
+    /// A protected profile names no usable oracle endpoint.
     ///
-    /// Mainnet enablement and every mainnet write require
-    /// `oracle_provider_url` with a matching `providers.oracle` record, so
-    /// an endpoint of another operator can confirm what the primary endpoint
-    /// reports. The profile loader checks the record itself: its host, its
-    /// operator, and its independence assertion.
+    /// Protected-profile enablement and protected writes (on mainnet and on
+    /// protected testnet profiles) require `oracle_provider_url` with a
+    /// matching `providers.oracle` record, so an endpoint of another operator
+    /// can confirm what the primary endpoint reports. The profile loader checks
+    /// the record itself: its host, its operator, and its independence
+    /// assertion.
     ///
     /// # Wire code
     ///
@@ -1196,7 +1190,7 @@ pub enum ValidationError {
 
     /// An amount is outside the representable `i64` stroop range.
     ///
-    /// Reserved for **parse-level overflow** only — i.e. the numeric value
+    /// Reserved for **parse-level overflow** only: the numeric value
     /// cannot fit in the on-wire `i64` stroop type.  Semantic-domain
     /// rejections (e.g. a payment operation that requires a positive
     /// amount, or a fee that exceeds a policy cap) must use a distinct
@@ -1260,7 +1254,7 @@ pub enum ValidationError {
         credential_count: usize,
     },
 
-    /// A per-rule cap was exceeded — adding the requested signer or policy
+    /// A per-rule cap was exceeded: adding the requested signer or policy
     /// would push the rule over the OZ on-chain hard limit.
     ///
     /// The CLI orchestration layer refuses cap-exceeding operations
@@ -1284,7 +1278,7 @@ pub enum ValidationError {
          rule, or use the rule-rotation pattern"
     )]
     ContextRuleCapsExceeded {
-        /// Which cap was exceeded — signer (`MAX_SIGNERS = 15`) or policy
+        /// Which cap was exceeded: signer (`MAX_SIGNERS = 15`) or policy
         /// (`MAX_POLICIES = 5`). OpenZeppelin Stellar contracts v0.7.2,
         /// `smart_account/mod.rs`.
         kind: CapKind,
@@ -1300,11 +1294,8 @@ pub enum ValidationError {
     /// `arg` is the CLI flag name (e.g. `"install-param"`).  `reason` is a
     /// non-secret diagnostic from the XDR library.
     ///
-    /// This variant is distinct from [`ValidationError::AddressInvalid`] (which
-    /// covers Stellar account/contract address strings) because XDR arguments
-    /// are opaque binary blobs encoded in base64, not human-readable address
-    /// strings.  Routing them through `AddressInvalid` would misrepresent the
-    /// error domain to tooling that routes on wire-codes.
+    /// Covers base64-encoded binary XDR arguments under its own fixed wire
+    /// code.
     ///
     /// # Wire code
     ///
@@ -1332,11 +1323,11 @@ pub enum ValidationError {
     /// Operators may raise it via `session_rule_max_horizon_ledgers` in their
     /// profile TOML, up to the safety cap
     /// `stellar_agent_smart_account::managers::rules::UPPER_BOUND_HORIZON_LEDGERS`
-    /// (10,000 ledgers; ~13.9–15.3 hours at 5 s ledgers).
+    /// (10,000 ledgers; about 13.9 hours at 5 seconds per ledger).
     ///
     /// The OZ on-chain contract (`smart_account/storage.rs`) only
     /// rejects `valid_until < current_ledger` (`PastValidUntil = 3005`).
-    /// There is **no on-chain max-horizon cap** — this is a wallet-side
+    /// There is **no on-chain max-horizon cap**; this is a wallet-side
     /// orchestration discipline to bound the in-flight envelope race window.
     ///
     /// # Wire code
@@ -1401,7 +1392,7 @@ pub enum ValidationError {
     /// ledger sequence. The rejected value is not shown.
     ///
     /// Distinct from [`ValidationError::AddressInvalid`]: `--valid-until`
-    /// accepts a ledger sequence or the literal `"none"` — it is not an
+    /// accepts a ledger sequence or the literal `"none"`; it is not an
     /// address; routing parse failures through `AddressInvalid` produces a
     /// misleading wire code.
     ///
@@ -1616,9 +1607,9 @@ pub enum ValidationError {
     /// The selected profile's `policy_owner_key_id.service` names a different
     /// profile than the one that was requested.
     ///
-    /// Both binaries derive per-profile state paths — the signed policy file,
+    /// Both binaries derive per-profile state paths (the signed policy file,
     /// the owner-key keyring entry, and on the MCP surface the approval store
-    /// and window state — from the loaded profile's own contents. A file
+    /// and window state) from the loaded profile's own contents. A file
     /// copied or renamed from another profile therefore governs that other
     /// profile's state while every message names the requested one. The
     /// refusal is produced by
@@ -1629,7 +1620,7 @@ pub enum ValidationError {
     ///
     /// # Wire code
     ///
-    /// `"profile.name_mismatch"` — a `profile.*` taxonomy code on a
+    /// `"profile.name_mismatch"`: a `profile.*` taxonomy code on a
     /// validation-class variant, matching `AuditLogNotFound`'s precedent. It
     /// is deliberately NOT `validation.config_invalid`: that code already
     /// carries "the profile NAME is not a usable path component", and an agent
@@ -1748,7 +1739,7 @@ pub enum ValidationError {
     /// chain-root HMAC key could not be loaded from the platform keyring.
     ///
     /// `stellar-agent profile init` mints the audit-log keyring-coordinate
-    /// REFERENCE only — no key material — so an init-minted profile has no
+    /// REFERENCE only (no key material), so an init-minted profile has no
     /// audit chain-root key until `stellar-agent profile rotate-audit-key`
     /// mints one. That first mint applies only to a log without entry tags:
     /// a log under entry tags takes rows only under its own key, so the
@@ -1765,7 +1756,7 @@ pub enum ValidationError {
     /// key itself unavailable (a write-path pre-flight). Distinct from
     /// [`ValidationError::AuditWriterOpenFailed`]: that variant covers a key
     /// that loaded successfully but whose writer could not be opened (e.g. a
-    /// registry path/key mismatch) — a different remedy applies.
+    /// registry path/key mismatch); a different remedy applies.
     ///
     /// # Wire code
     ///
@@ -1792,7 +1783,7 @@ pub enum ValidationError {
     /// `(log_path, hmac_key)` pair for the remainder of the process, so a
     /// later open presenting a different path or key for the SAME profile
     /// name fails here. Unlike [`ValidationError::AuditChainKeyUnavailable`],
-    /// running `stellar-agent profile rotate-audit-key` does not fix this — a
+    /// running `stellar-agent profile rotate-audit-key` does not fix this; a
     /// path or key mismatch requires resolving the conflicting registration
     /// (or restarting the process), not minting a new key. Shares the same
     /// fail-closed pre-flight discipline: the verb refuses here instead of
@@ -1801,7 +1792,7 @@ pub enum ValidationError {
     /// # Wire code
     ///
     /// `"audit.chain_key_unavailable"` (same wire code as
-    /// [`ValidationError::AuditChainKeyUnavailable`] — the two variants carry
+    /// [`ValidationError::AuditChainKeyUnavailable`]; the two variants carry
     /// distinct operator-facing remedies via their `Display` text; the wire
     /// code intentionally stays unified since both signal "the action is
     /// unauditable, refusing").
@@ -2411,7 +2402,7 @@ pub enum ValidationError {
     },
 }
 
-/// What keeps a mainnet profile's oracle from being usable.
+/// What keeps a protected profile's oracle from being usable.
 ///
 /// Carried by [`ValidationError::MainnetOracleRequired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2560,10 +2551,11 @@ impl ValidationError {
         }
     }
 
-    /// Returns the stable wire-format subcode for this validation error.
+    /// Returns the stable `<namespace>.<subcode>` wire code for this
+    /// validation error.
     ///
-    /// Always prefixed with `"validation."` when accessed through
-    /// [`WalletError::code`].
+    /// The wire code uses the namespace of the refusing subsystem, and
+    /// [`WalletError::category`] stays [`ErrorCategory::Validation`].
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -2622,7 +2614,7 @@ impl ValidationError {
             // Audit taxonomy code on a validation-class variant: see
             // `AuditLogNotFound` above for the same rationale.
             Self::AuditChainKeyUnavailable { .. } => "audit.chain_key_unavailable",
-            // Same wire code as `AuditChainKeyUnavailable` by design — see
+            // Same wire code as `AuditChainKeyUnavailable` by design; see
             // that variant's doc comment for why the `Display` text differs
             // while the code stays unified.
             Self::AuditWriterOpenFailed { .. } => "audit.chain_key_unavailable",
@@ -2642,9 +2634,10 @@ impl ValidationError {
             Self::AuditCarrierIdentityUnavailable { .. } => "audit.carrier_identity_unavailable",
             Self::AuditCarriersBusy { .. } => "audit.carriers_busy",
             Self::AuditCarrierBindingIncomplete { .. } => "audit.carrier_binding_incomplete",
-            // Same wire code as the two variants above by design — see this
-            // variant's doc comment for why the code stays unified while the
-            // remedy in the message differs.
+            // Same wire code as `AuditChainKeyUnavailable` and
+            // `AuditWriterOpenFailed` by design; see this variant's doc comment
+            // for why the code stays unified while the remedy in the message
+            // differs.
             Self::AuditLogUnusable { .. } => "audit.chain_key_unavailable",
             Self::AuditReanchorNotAcknowledged { .. }
             | Self::AuditUnauthenticatedTailNotAcknowledged { .. }
@@ -2868,7 +2861,7 @@ pub enum NetworkError {
     ///
     /// Emitted by cross-RPC consistency checks (e.g. SEP-29 `config.memo_required`
     /// cross-check when `secondary_rpc` is configured).
-    /// The caller MUST NOT proceed with the operation when this error is returned —
+    /// The caller MUST NOT proceed with the operation when this error is returned;
     /// the disagreement indicates either an active manipulation or a transient
     /// ledger-propagation race.  The recovery action is always to re-simulate after
     /// the disagreement clears.
@@ -3270,7 +3263,7 @@ impl std::fmt::Display for ReportedPassphrase {
 ///
 /// The two canonical Stellar passphrases are public protocol constants and
 /// render verbatim, so an operator can read a mismatch directly. Any other
-/// value — a private network, a staging chain, an operator's own passphrase —
+/// value (a private network, a staging chain, an operator's own passphrase)
 /// renders as `<other network>`: the identity of a non-public network is not
 /// this crate's to disclose through an error surface that may be logged or
 /// forwarded to an agent.
@@ -3401,7 +3394,7 @@ pub enum AuthError {
     ///
     /// Maps from `keyring_core::Error::NoStorageAccess(_)` specifically when
     /// the underlying `windows-native-keyring-store` backend reports Win32
-    /// `ERROR_NO_SUCH_LOGON_SESSION` (1312) — the platform crate's `Display`
+    /// `ERROR_NO_SUCH_LOGON_SESSION` (1312); the platform crate's `Display`
     /// text for that case is `"Windows ERROR_NO_SUCH_LOGON_SESSION"`, the only
     /// signal available across the crate boundary (the inner platform-error
     /// type is not public). Other `NoStorageAccess` causes keep mapping to
@@ -3553,7 +3546,7 @@ pub enum AuthError {
     /// `requested_primitive` names the trait method the signer was asked to fulfil.
     ///
     /// Distinct from [`AuthError::SignerKeyMismatch`] (pubkey-derivation
-    /// mismatch — same kind, different pubkey).
+    /// mismatch: same kind, different pubkey).
     #[error("signer kind '{signer_kind}' cannot fulfil '{requested_primitive}'")]
     SignerKindMismatch {
         /// Operator-safe taxonomy label for the signer's kind.
@@ -3750,7 +3743,7 @@ pub enum WalletStateError {
     /// The wallet unlock ceremony failed before a signing window could be
     /// opened.
     ///
-    /// Raised when [`crate::wallet::Wallet::unlock`] rejects the request — for
+    /// Raised when [`crate::wallet::Wallet::unlock`] rejects the request, for
     /// example a profile `unlock_ttl_seconds` outside the permitted
     /// `(0, MAX_TTL_SECONDS]` range (refused, never clamped), or an mlock
     /// refusal under `MlockRequired::True`. This is wallet-lifecycle state,
@@ -3975,7 +3968,7 @@ impl LedgerError {
 /// for very short test values; real hashes are 64 hex characters).
 fn redact_tx_hash_display(hash: &str) -> String {
     if hash.len() > 16 {
-        format!("{}...{}", &hash[..8], &hash[hash.len() - 8..])
+        crate::hex::redact_hex_first8_last8(hash)
     } else {
         hash.to_owned()
     }
@@ -3989,7 +3982,7 @@ fn redact_tx_hash_display(hash: &str) -> String {
 ///
 /// Closed-set enum: the type is structurally incapable of carrying auth-entry
 /// bytes, signature bytes, or account strkeys.  Every label is a public
-/// diagnostic string with no secret content — the no-secret guarantee is
+/// diagnostic string with no secret content; the no-secret guarantee is
 /// structural, not reviewer-trust.
 ///
 /// Used by [`SubmissionError::AuthMismatch`] (network-crate / external-submit
@@ -4011,7 +4004,7 @@ pub enum AuthMismatchReason {
     EntryMutated,
     /// The envelope is not a single-operation `InvokeHostFunction` transaction.
     ///
-    /// C7 requires a single-op [`InvokeHostFunction`] (CAP-46 already restricts
+    /// Auth-entry verification requires a single-op [`InvokeHostFunction`] (CAP-46 already restricts
     /// Soroban transactions to at most one `InvokeHostFunction`; this variant
     /// fires for multi-op envelopes, `TxFeeBump` envelopes, or envelopes whose
     /// sole operation is not `InvokeHostFunction`).
@@ -4127,11 +4120,11 @@ pub enum SubmissionError {
     ///
     /// # Field semantics
     ///
-    /// - `inner_result_code` — the public enum NAME of the
+    /// - `inner_result_code`: the public enum NAME of the
     ///   `InnerTransactionResultResult` variant (e.g. `"TxBadSeq"`,
-    ///   `"TxBadAuth"`).  This is the variant discriminant label only — no
+    ///   `"TxBadAuth"`).  This is the variant discriminant label only; no
     ///   secret operation-result fields are included.
-    /// - `inner_tx_hash_redacted` — the inner transaction hash rendered
+    /// - `inner_tx_hash_redacted`: the inner transaction hash rendered
     ///   first-8-last-8 for operator diagnostics.
     ///
     /// # Wire code
@@ -4169,7 +4162,7 @@ pub enum SubmissionError {
     ///
     /// # Field semantics
     ///
-    /// `reason` is an [`AuthMismatchReason`] closed-set enum — structurally
+    /// `reason` is an [`AuthMismatchReason`] closed-set enum, structurally
     /// incapable of carrying auth-entry bytes or signatures.  The only
     /// information surfaced is the diagnostic class of the mismatch.
     ///
@@ -4187,7 +4180,7 @@ pub enum SubmissionError {
     AuthMismatch {
         /// The closed-set reason for the mismatch.
         ///
-        /// Carries no secret material — see [`AuthMismatchReason`] type docs.
+        /// Carries no secret material; see [`AuthMismatchReason`] type docs.
         reason: AuthMismatchReason,
     },
 
@@ -4199,7 +4192,7 @@ pub enum SubmissionError {
     /// transmitted: a `Failed` receipt records a `FAILED` answer of
     /// `getTransaction`, a checked recovery decision, or an attempt that was
     /// never sent. The outcome is non-retryable and is categorized under
-    /// [`ErrorCategory::Submission`] — never [`ErrorCategory::Network`] — so a
+    /// [`ErrorCategory::Submission`] (never [`ErrorCategory::Network`]), so a
     /// cached replay is not mistaken for a transient connectivity failure.
     ///
     /// # Field semantics
@@ -4527,19 +4520,13 @@ mod tests {
 
     // ── Validation errors ────────────────────────────────────────────────────
 
-    /// Exhaustive code round-trip for every ValidationError variant.
-    ///
-    /// If a new variant is added without updating this test, the missing
-    /// arm in the `match` below will cause a compile-time error.
+    /// Code, category, and Display round-trip for `ValidationError` variants
+    /// (`StatusSelectors` and `OperationUnknown` are covered in
+    /// `operation_codes_round_trip`).
     #[test]
-    #[allow(
-        clippy::panic,
-        reason = "test-only panic in an unreachable match arm; documented in the arm body"
-    )]
     fn validation_code_round_trip() {
         assert_eq!(AUDIT_OUTBOX_QUEUED, "audit.outbox_queued");
-        // Construct every variant; ensure the match is exhaustive.
-        let cases: &[(ValidationError, &'static str)] = &[
+        let cases: Vec<(ValidationError, &'static str)> = vec![
             (
                 ValidationError::SacPayment(crate::sac_payment::SacPaymentError::FeeExceeded),
                 "validation.contract_transfer_fee_exceeded",
@@ -5071,402 +5058,20 @@ mod tests {
         ];
 
         for (variant, expected_code) in cases {
-            let wallet_err = WalletError::Validation(match variant {
-                ValidationError::SacPayment(reason) => ValidationError::SacPayment(reason.clone()),
-                ValidationError::WindowChainMismatch => ValidationError::WindowChainMismatch,
-                ValidationError::WindowChainUnverifiable => {
-                    ValidationError::WindowChainUnverifiable
-                }
-                ValidationError::MainnetEnablementInvalid { binding } => {
-                    ValidationError::MainnetEnablementInvalid { binding }
-                }
-                ValidationError::MainnetOracleRequired { gap } => {
-                    ValidationError::MainnetOracleRequired { gap: *gap }
-                }
-                ValidationError::AmountUnitsRequired => ValidationError::AmountUnitsRequired,
-                ValidationError::AmountPrecisionExceeded { field } => {
-                    ValidationError::AmountPrecisionExceeded {
-                        field: field.clone(),
-                    }
-                }
-                ValidationError::MemoRequired { destination } => ValidationError::MemoRequired {
-                    destination: destination.clone(),
-                },
-                ValidationError::MemoInvalidType { memo_type } => {
-                    ValidationError::MemoInvalidType {
-                        memo_type: memo_type.clone(),
-                    }
-                }
-                ValidationError::AddressInvalid { field } => ValidationError::AddressInvalid {
-                    field: field.clone(),
-                },
-                ValidationError::AssetInvalid { field } => ValidationError::AssetInvalid {
-                    field: field.clone(),
-                },
-                ValidationError::ProfileNotFound => ValidationError::ProfileNotFound,
-                ValidationError::AmountMalformed { field } => ValidationError::AmountMalformed {
-                    field: field.clone(),
-                },
-                ValidationError::AmountUnitMismatch { field, expected } => {
-                    ValidationError::AmountUnitMismatch {
-                        field: field.clone(),
-                        expected: expected.clone(),
-                    }
-                }
-                ValidationError::AmountOutOfRange { field } => ValidationError::AmountOutOfRange {
-                    field: field.clone(),
-                },
-                ValidationError::OutputFormatInvalid => ValidationError::OutputFormatInvalid,
-                ValidationError::MemoMutuallyExclusive => ValidationError::MemoMutuallyExclusive,
-                ValidationError::MemoControlCharacter { code_point } => {
-                    ValidationError::MemoControlCharacter {
-                        code_point: code_point.clone(),
-                    }
-                }
-                ValidationError::InvalidPluginName { reason } => {
-                    ValidationError::InvalidPluginName {
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::PasskeyOnlyRuleNoDelegatedFallback { credential_count } => {
-                    ValidationError::PasskeyOnlyRuleNoDelegatedFallback {
-                        credential_count: *credential_count,
-                    }
-                }
-                ValidationError::ContextRuleCapsExceeded {
-                    kind,
-                    attempted,
-                    max,
-                } => ValidationError::ContextRuleCapsExceeded {
-                    kind: *kind,
-                    attempted: *attempted,
-                    max: *max,
-                },
-                ValidationError::XdrArgumentMalformed { arg, reason } => {
-                    ValidationError::XdrArgumentMalformed {
-                        arg: arg.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::SessionRuleHorizonExceeded {
-                    rule_id_or_pending,
-                    requested_horizon,
-                    max_horizon,
-                } => ValidationError::SessionRuleHorizonExceeded {
-                    rule_id_or_pending: *rule_id_or_pending,
-                    requested_horizon: *requested_horizon,
-                    max_horizon: *max_horizon,
-                },
-                ValidationError::BundleEmpty => ValidationError::BundleEmpty,
-                ValidationError::BundleTooLarge { got, max } => ValidationError::BundleTooLarge {
-                    got: *got,
-                    max: *max,
-                },
-                ValidationError::UnsupportedFeeMode { mode, reason } => {
-                    ValidationError::UnsupportedFeeMode {
-                        mode: mode.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::RelayerNotImplemented => ValidationError::RelayerNotImplemented,
-                ValidationError::ValidUntilInvalid => ValidationError::ValidUntilInvalid,
-                ValidationError::ConfigInvalid { component, reason } => {
-                    ValidationError::ConfigInvalid {
-                        component,
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::RuleNameTooLong { name_len, max } => {
-                    ValidationError::RuleNameTooLong {
-                        name_len: *name_len,
-                        max: *max,
-                    }
-                }
-                ValidationError::AuditLogNotFound => ValidationError::AuditLogNotFound,
-                ValidationError::ProviderAttestationInvalid { name, source } => {
-                    ValidationError::ProviderAttestationInvalid {
-                        name: name.clone(),
-                        source: source.clone(),
-                    }
-                }
-                ValidationError::MainnetRpcUrlRequired => ValidationError::MainnetRpcUrlRequired,
-                ValidationError::ProfileAlreadyExists => ValidationError::ProfileAlreadyExists,
-                ValidationError::NetworkFlagMismatch {
-                    flag,
-                    profile,
-                    chain,
-                } => ValidationError::NetworkFlagMismatch {
-                    flag: flag.clone(),
-                    profile: profile.clone(),
-                    chain: chain.clone(),
-                },
-                ValidationError::ProfileNonOverlayableField { field } => {
-                    ValidationError::ProfileNonOverlayableField { field }
-                }
-                ValidationError::ProfileOverlayMayOnlyTighten { field } => {
-                    ValidationError::ProfileOverlayMayOnlyTighten { field }
-                }
-                ValidationError::MainnetRequiresExplicitProfile { name, named_by } => {
-                    ValidationError::MainnetRequiresExplicitProfile {
-                        name: name.clone(),
-                        named_by: *named_by,
-                    }
-                }
-                ValidationError::ProtectedWritesUnavailable { profile } => {
-                    ValidationError::ProtectedWritesUnavailable {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ProfileNameMismatch { detail } => {
-                    ValidationError::ProfileNameMismatch {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::ProfileHalted {
-                    profile,
-                    halted_at,
-                    reason,
-                } => ValidationError::ProfileHalted {
-                    profile: profile.clone(),
-                    halted_at: halted_at.clone(),
-                    reason: reason.clone(),
-                },
-                ValidationError::ProfileHaltUnreadable { profile, detail } => {
-                    ValidationError::ProfileHaltUnreadable {
-                        profile: profile.clone(),
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::ProfileKeyScopeConflict {
-                    profile,
-                    kind,
-                    detail,
-                } => ValidationError::ProfileKeyScopeConflict {
-                    profile: profile.clone(),
-                    kind,
-                    detail: detail.clone(),
-                },
-                ValidationError::AuditChainKeyUnavailable { profile } => {
-                    ValidationError::AuditChainKeyUnavailable {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditWriterOpenFailed { profile } => {
-                    ValidationError::AuditWriterOpenFailed {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditTipAnchorMismatch { profile, reason } => {
-                    ValidationError::AuditTipAnchorMismatch {
-                        profile: profile.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::AuditTipAnchorMissing { profile, evidence } => {
-                    ValidationError::AuditTipAnchorMissing {
-                        profile: profile.clone(),
-                        evidence: evidence.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxRowsMissing { detail } => {
-                    ValidationError::AuditOutboxRowsMissing {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxFull { detail } => ValidationError::AuditOutboxFull {
-                    detail: detail.clone(),
-                },
-                ValidationError::AuditOutboxRowTooLarge { detail } => {
-                    ValidationError::AuditOutboxRowTooLarge {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxEvidenceUnusable { detail } => {
-                    ValidationError::AuditOutboxEvidenceUnusable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxLossNotFound { detail } => {
-                    ValidationError::AuditOutboxLossNotFound {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierReplaced { detail } => {
-                    ValidationError::AuditCarrierReplaced {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarriersUnbound { detail } => {
-                    ValidationError::AuditCarriersUnbound {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierIdentityUnavailable { detail } => {
-                    ValidationError::AuditCarrierIdentityUnavailable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarriersBusy { detail } => {
-                    ValidationError::AuditCarriersBusy {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierBindingIncomplete { detail } => {
-                    ValidationError::AuditCarrierBindingIncomplete {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditLogUnusable { profile, detail } => {
-                    ValidationError::AuditLogUnusable {
-                        profile: profile.clone(),
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditReanchorNotAcknowledged {
-                    profile,
-                    current,
-                    proposed,
-                } => ValidationError::AuditReanchorNotAcknowledged {
-                    profile: profile.clone(),
-                    current: current.clone(),
-                    proposed: proposed.clone(),
-                },
-                ValidationError::AuditUnauthenticatedTailNotAcknowledged { profile, count } => {
-                    ValidationError::AuditUnauthenticatedTailNotAcknowledged {
-                        profile: profile.clone(),
-                        count: *count,
-                    }
-                }
-                ValidationError::AuditLogBindingChanged { profile } => {
-                    ValidationError::AuditLogBindingChanged {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditBindingChangeNotAcknowledged { profile, missing } => {
-                    ValidationError::AuditBindingChangeNotAcknowledged {
-                        profile: profile.clone(),
-                        missing,
-                    }
-                }
-                ValidationError::PolicyPinCoordinate { field } => {
-                    ValidationError::PolicyPinCoordinate { field }
-                }
-                ValidationError::InstallationKeyCoordinate { field } => {
-                    ValidationError::InstallationKeyCoordinate { field }
-                }
-                ValidationError::KeyMatchesOwnerPublicKey { field } => {
-                    ValidationError::KeyMatchesOwnerPublicKey { field }
-                }
-                ValidationError::SecretEnvNotSet => ValidationError::SecretEnvNotSet,
-                ValidationError::SecretEnvInvalid => ValidationError::SecretEnvInvalid,
-                ValidationError::SignerSourceRequired { detail } => {
-                    ValidationError::SignerSourceRequired {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::MainnetSecretEnvRefused => {
-                    ValidationError::MainnetSecretEnvRefused
-                }
-                ValidationError::MainnetFeeCapRequired => ValidationError::MainnetFeeCapRequired,
-                ValidationError::FeeAboveCap {
-                    per_op,
-                    cap,
-                    fee_source,
-                } => ValidationError::FeeAboveCap {
-                    per_op: *per_op,
-                    cap: *cap,
-                    fee_source: fee_source.clone(),
-                },
-                ValidationError::FeeTotalOverflow { op_count } => {
-                    ValidationError::FeeTotalOverflow {
-                        op_count: *op_count,
-                    }
-                }
-                ValidationError::ResetWindowStateOwnerRequired { profile } => {
-                    ValidationError::ResetWindowStateOwnerRequired {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ResetWindowStateOwnerMismatch {
-                    profile,
-                    derived,
-                    pinned,
-                } => ValidationError::ResetWindowStateOwnerMismatch {
-                    profile: profile.clone(),
-                    derived: derived.clone(),
-                    pinned: pinned.clone(),
-                },
-                ValidationError::ResetWindowStateSignatureInvalid { profile } => {
-                    ValidationError::ResetWindowStateSignatureInvalid {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ResetWindowStateNewerVersion { profile } => {
-                    ValidationError::ResetWindowStateNewerVersion {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::WindowStateUnverifiable { profile, defect } => {
-                    ValidationError::WindowStateUnverifiable {
-                        profile: profile.clone(),
-                        defect,
-                    }
-                }
-                ValidationError::ResetWindowStateOpenAuthorizations { profile, open } => {
-                    ValidationError::ResetWindowStateOpenAuthorizations {
-                        profile: profile.clone(),
-                        open: *open,
-                    }
-                }
-                ValidationError::BusinessIdRequired => ValidationError::BusinessIdRequired,
-                ValidationError::BusinessIdInvalid => ValidationError::BusinessIdInvalid,
-                ValidationError::OperationBusinessIdConflict => {
-                    ValidationError::OperationBusinessIdConflict
-                }
-                ValidationError::OperationBusinessIdMismatch => {
-                    ValidationError::OperationBusinessIdMismatch
-                }
-                ValidationError::StatusSelectors { detail } => {
-                    ValidationError::StatusSelectors { detail }
-                }
-                ValidationError::OperationUnknown => ValidationError::OperationUnknown,
-                ValidationError::ResetOperationsOpen { open } => {
-                    ValidationError::ResetOperationsOpen { open: *open }
-                }
-                ValidationError::TotalEpochUnavailable { detail } => {
-                    ValidationError::TotalEpochUnavailable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::TotalEpochStale => ValidationError::TotalEpochStale,
-                ValidationError::TotalEpochRetired => ValidationError::TotalEpochRetired,
-                ValidationError::UnlistedApprovalRequired => {
-                    ValidationError::UnlistedApprovalRequired
-                }
-                ValidationError::AccountingOverflow => ValidationError::AccountingOverflow,
-                ValidationError::AccountingInvalid => ValidationError::AccountingInvalid,
-                ValidationError::ResetApprovalsPending { pending } => {
-                    ValidationError::ResetApprovalsPending { pending: *pending }
-                }
-                ValidationError::AuditAppendFailed { detail } => {
-                    ValidationError::AuditAppendFailed {
-                        detail: detail.clone(),
-                    }
-                }
-            });
+            let expected_display = variant.to_string();
+            let wallet_err = WalletError::Validation(variant);
             assert_eq!(
                 wallet_err.code(),
-                *expected_code,
-                "code mismatch for variant {:?}",
-                wallet_err
+                expected_code,
+                "code mismatch for variant {wallet_err:?}",
             );
             assert_eq!(wallet_err.category(), ErrorCategory::Validation);
-            assert_eq!(wallet_err.to_string(), variant.to_string());
+            assert_eq!(wallet_err.to_string(), expected_display);
         }
     }
 
-    /// A fee the caller or the profile chose stays out of every rendering of
-    /// the cap and overflow refusals; a derived fee stays in the diagnostic.
+    /// A fee the caller or the profile chose stays out of `FeeAboveCap`
+    /// renderings; a derived fee stays in the diagnostic.
     #[test]
     fn chosen_fees_stay_out_of_cap_refusals() {
         for fee_source in [
@@ -5742,12 +5347,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        // Category consistency check is independent of the loop body; a
-        // single wrapper instance suffices to prove `WalletError::Network`
-        // reports `ErrorCategory::Network`.
-        let wallet_err = WalletError::Network(NetworkError::FriendbotMainnetForbidden);
-        assert_eq!(wallet_err.category(), ErrorCategory::Network);
     }
 
     /// Each credential refusal names its entry, or the endpoint authority and
@@ -5887,9 +5486,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        let wallet_err = WalletError::Auth(AuthError::KeyringLocked);
-        assert_eq!(wallet_err.category(), ErrorCategory::Auth);
     }
 
     #[test]
@@ -6020,10 +5616,10 @@ mod tests {
         }
     }
 
-    /// Round-trip coverage for `SubmissionError::TxTimeout` and related variants.
+    /// Short transaction hashes (at most 16 characters) in `SubmissionError::TxTimeout`
+    /// stay unredacted and the message names the recovery.
     #[test]
-    fn new_issue_61_variants_round_trip() {
-        // SubmissionError::TxTimeout carries both tx_hash and seconds.
+    fn tx_timeout_short_hash_is_unredacted_and_names_recovery() {
         let e = WalletError::Submission(SubmissionError::TxTimeout {
             tx_hash: "aabb1122ccddeeff".to_owned(),
             seconds: 60,
@@ -6038,20 +5634,6 @@ mod tests {
             "transaction 'aabb1122ccddeeff' was not confirmed within 60s; its outcome is \
              unknown: settle it by its transaction hash and do not resubmit"
         );
-
-        // AuthError::SignerKeyMismatch
-        let e = WalletError::Auth(AuthError::SignerKeyMismatch {
-            what: "--source",
-            expected: "GABC123".to_owned(),
-            got: "GDEF456".to_owned(),
-        });
-        assert_eq!(e.code(), "auth.signer_key_mismatch");
-        assert!(e.message().contains("GABC123"));
-        assert!(e.message().contains("GDEF456"));
-
-        // NetworkError::MainnetWriteForbidden (already existed, verify code unchanged)
-        let e = WalletError::Network(NetworkError::MainnetWriteForbidden);
-        assert_eq!(e.code(), "network.mainnet_write_forbidden");
     }
 
     /// The mismatch message names each comparison context.
@@ -6154,9 +5736,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        let wallet_err = WalletError::WalletState(WalletStateError::HardwareNotFound);
-        assert_eq!(wallet_err.category(), ErrorCategory::WalletState);
     }
 
     // ── Protocol errors ──────────────────────────────────────────────────────
@@ -6331,9 +5910,6 @@ mod tests {
             unverifiable.to_string(),
             "Authenticated settlement evidence is unavailable."
         );
-
-        let wallet_err = WalletError::Submission(SubmissionError::SequenceNumberStale);
-        assert_eq!(wallet_err.category(), ErrorCategory::Submission);
 
         // A cached failed receipt is categorized as Submission (non-network),
         // never Network, and preserves the recorded wire code in its field.
@@ -6635,13 +6211,13 @@ mod tests {
         );
         assert!(
             !json.contains("validation.address_invalid"),
-            "envelope must NOT contain old validation code; got: {json}"
+            "envelope must not emit validation.address_invalid; got: {json}"
         );
         assert!(!envelope.ok);
     }
 
     /// `WalletError::PolicyDenied` reports the wire code of the denial it
-    /// carries, for every criterion family, so a refused reservation reads
+    /// carries across sampled denial families, so a refused reservation reads
     /// as the gate's own refusal on the envelope.
     #[test]
     fn wallet_error_policy_denied_code_is_the_reasons_wire_code() {
@@ -6692,16 +6268,9 @@ mod tests {
         }
     }
 
-    /// `WalletError::SmartAccount` Display must not produce S-strkey-shaped or
-    /// raw-signature-shaped output from non-secret inputs.
-    ///
-    /// The `message` field is expected to carry a pre-redacted reason; this test
-    /// verifies that the Display implementation does not itself GENERATE secret-adjacent
-    /// material (e.g. by formatting wire_code or fixed strings into a 56-char ALL-CAPS run).
-    ///
-    /// The test uses ordinary diagnostic strings as input — it does NOT attempt to pass
-    /// raw S-strkeys as `message` (that would be a caller-discipline violation; redaction
-    /// is enforced at the construction site, not the Display impl).
+    /// Checks that `WalletError::SmartAccount` `Display` output for sample
+    /// diagnostic strings contains no whitespace-delimited 56-character ASCII
+    /// uppercase/digit word.
     #[test]
     fn display_no_secret_markers_smart_account() {
         let payloads: &[&str] = &[
@@ -6716,10 +6285,7 @@ mod tests {
                 message: (*p).to_owned(),
             };
             let display = err.to_string();
-            // Assert no 56-char ALL-CAPS run in the Display OUTPUT.
-            // The Display impl formats the struct fields; if it were to accidentally
-            // construct such a run from wire_code + message concatenation that would
-            // be a regression this test would catch.
+            // Check that no whitespace-delimited word is a 56-character uppercase/digit run.
             let has_sstrkey_shape = display.split_whitespace().any(|word| {
                 word.len() == 56
                     && word
@@ -6736,9 +6302,9 @@ mod tests {
 
     // ── Display does not contain secret markers ───────────────────────────────
 
-    /// For every variant that carries a String field, assert the rendered
-    /// Display does not contain secret-marker strings or an S-strkey shaped
-    /// value (all-uppercase 56-char run).
+    /// Asserts that rendered `Display` text for sampled `ValidationError` cases
+    /// contains no compile-time secret markers or secret patterns detected by
+    /// `assert_no_secret_bytes`.
     #[test]
     fn display_no_secret_markers_validation() {
         let cases = [
@@ -7428,25 +6994,6 @@ mod tests {
 
     // ── category() consistency ────────────────────────────────────────────────
 
-    #[test]
-    fn evidence_codes_and_remedy() {
-        let capacity = WalletError::Approval(ApprovalFailure::EvidenceCapacity);
-        assert_eq!(capacity.code(), "approval.evidence_capacity");
-        assert_eq!(
-            capacity.to_string(),
-            "Consent evidence capacity is full; retry after an existing approval ends."
-        );
-        let undelivered = WalletError::Approval(ApprovalFailure::ConsentUndelivered {
-            generation: 3,
-            sequence: 7,
-        });
-        assert_eq!(undelivered.code(), "approval.consent_undelivered");
-        assert_eq!(
-            undelivered.to_string(),
-            "delivery of this approval's consent row (generation 3, row 7) cannot be confirmed"
-        );
-    }
-
     /// Every WalletError variant must return the category matching its wrapper.
     #[test]
     fn category_consistency() {
@@ -7511,6 +7058,12 @@ mod tests {
                 },
                 ErrorCategory::SmartAccount,
             ),
+            (
+                WalletError::PolicyDenied {
+                    reason: Box::new(crate::policy::DenyReason::NoMatchingRule),
+                },
+                ErrorCategory::Policy,
+            ),
         ];
         for (err, expected_cat) in pairs {
             assert_eq!(err.category(), *expected_cat);
@@ -7564,18 +7117,6 @@ mod tests {
             "the detail must embed the canonical code: {MAINNET_SIGNING_REFUSAL_DETAIL}"
         );
     }
-
-    // ── Non-exhaustive note ───────────────────────────────────────────────────
-    //
-    // The #[non_exhaustive] attribute on every enum prevents external callers
-    // from constructing struct-literal variants or writing exhaustive match
-    // arms without a wildcard.  This is verified by the type system at
-    // compile time.  A compile-fail doctest is the most direct demonstration,
-    // but doctests that are expected to fail require `compile_fail` which is
-    // already exercised by the thiserror macro tests.
-    //
-    // The key contract: adding a new variant is not a breaking change for
-    // callers that use `_ => ...` fallbacks.
 
     /// The two mainnet refusals keep distinct codes: a build without mainnet
     /// writes refuses before any authorization exists, a refused

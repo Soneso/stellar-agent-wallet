@@ -33,7 +33,7 @@ use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
 use crate::policy::{Decision, DenyReason, PolicyError};
 
-pub(crate) mod amount_extract;
+pub(super) mod amount_extract;
 pub mod approval_above;
 /// Restricts every valued leg to pinned asset identities.
 pub mod asset_allowlist;
@@ -133,15 +133,16 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — criterion passes; continue to the next criterion.
-    /// - `Ok(Some(reason))` — criterion failed; deny with the given reason.
-    /// - `Err(e)` — evaluator error; propagated as
-    ///   [`PolicyError::CriterionEvaluationFailed`].
+    /// - `Ok(None)`: criterion passes; continue to the next criterion.
+    /// - `Ok(Some(reason))`: criterion failed; deny with the given reason.
+    /// - `Err(e)`: evaluator error; propagated as [`PolicyError`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the evaluator
-    /// encounters an internal error (e.g. state-store I/O failure).
+    /// Propagates the [`PolicyError`] returned by the criterion, including
+    /// [`PolicyError::CriterionEvaluationFailed`],
+    /// [`PolicyError::AccountingInvalid`], and
+    /// [`PolicyError::AccountingOverflow`].
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError>;
 
     /// Sizes one accounting entry without changing the state store.
@@ -176,12 +177,12 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// evaluations complete, with the full inners slice and populated overlay
     /// available) rather than once per inner.
     ///
-    /// Default `false` — most criteria are per-inner only.
+    /// Default `false`: most criteria are per-inner only.
     ///
     /// Bundle-level criteria (`inner_invocation_count_cap`,
     /// `bundle_aggregate_cap`, `restrict_bundle_to_recognised_kinds`, and
-    /// the `bundle_*` variants) override to `true`.  These criteria inspect
-    /// the full bundle and run once per bundle — they do NOT participate in
+    /// the `bundle_*` variants) override to `true`. These criteria inspect
+    /// the full bundle and run once per bundle; they do NOT participate in
     /// per-inner evaluation (their `evaluate` impl already short-circuits when
     /// `ctx.bundle` is `None`).
     ///
@@ -195,8 +196,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// Implementations MUST NOT return `true` here unless `evaluate` is
     /// genuinely bundle-scoped: a criterion that returns `true` is never called
     /// at per-inner evaluation, which means per-inner state (e.g. per-inner
-    /// amount caps) is never enforced for that criterion.  Per-inner stateful
-    /// criteria (`per_period_cap`, `rate_limit`) MUST keep the default `false`.
+    /// amount caps) is never enforced for that criterion. A windowed per-inner
+    /// criterion (see [`Self::windowed`]) MUST keep the default `false`.
     fn is_bundle_level(&self) -> bool {
         false
     }
@@ -218,10 +219,10 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
 
     /// Accumulates this criterion's per-inner state into the bundle overlay.
     ///
-    /// Called by [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] AFTER
-    /// the criterion's [`Self::evaluate`] returned `Ok(None)` (Allow) on an inner
-    /// descriptor.  The criterion derives its OWN state key and amount to
-    /// accumulate, ensuring that the write key matches the read key used in
+    /// Called by [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] after
+    /// per-inner [`Self::evaluate_decision`] produces no denial (whether
+    /// `Allow` or `RequireApproval`). The criterion derives its own state key
+    /// and amount to accumulate, matching the read key used in
     /// [`Self::evaluate`].
     ///
     /// # Design
@@ -235,9 +236,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     ///
     /// No-op.  Stateless criteria and bundle-level criteria (which inspect the
     /// full bundle rather than accumulating per-inner) need not override this.
-    /// Stateful per-inner criteria that participate in bundle evaluation override
-    /// it: [`crate::policy::v1::criteria::per_period_cap::PerPeriodCapCriterion`]
-    /// and [`crate::policy::v1::criteria::rate_limit::RateLimitCriterion`].
+    /// Every windowed criterion (see [`Self::windowed`]) that is not
+    /// bundle-level overrides this method.
     ///
     /// # Security note
     ///
@@ -259,7 +259,7 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// Called by [`crate::policy::v1::PolicyEngineV1::record_confirmed`] (single-tx
     /// path) and [`crate::policy::v1::PolicyEngineV1::record_confirmed_bundle`]
     /// (multicall path) for every criterion of the rule that governed the
-    /// decision — mirroring the SAME rule/criteria resolution `evaluate_inner`
+    /// decision, mirroring the SAME rule/criteria resolution `evaluate_inner`
     /// used, so recording only touches criteria that actually governed the call.
     ///
     /// Implementations append into `ctx.state_store` via the SAME [`state_store::StateKey`]
@@ -273,9 +273,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// reads, so the durable reservation write re-applies that comparison
     /// under its own lock.
     ///
-    /// Default: no-op (most criteria are not stateful). Stateful criteria
-    /// (`per_period_cap`, `rate_limit`, `bundle_per_period_cap`,
-    /// `bundle_rate_limit`) override this.
+    /// Default: no-op. Every windowed criterion (see [`Self::windowed`])
+    /// overrides this method.
     ///
     /// # Errors
     ///
@@ -297,6 +296,217 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     }
 }
 
+/// Appends an optional sized window entry to `ctx.state_store`, returning it
+/// as a one-element vector when present.
+pub(super) fn append_window_entry(
+    ctx: &EvalContext<'_>,
+    entry: Option<state_store::WindowEntry>,
+    criterion: &str,
+) -> Result<Vec<state_store::WindowEntry>, PolicyError> {
+    if let Some(entry) = &entry {
+        ctx.state_store
+            .append(entry.key(), entry.timestamp_ms(), entry.amount())
+            .map_err(|error| PolicyError::CriterionEvaluationFailed {
+                detail: format!("{criterion}: record_confirmed state store error: {error}"),
+            })?;
+    }
+    Ok(entry.into_iter().collect())
+}
+
+/// Sums matching debit legs of `ctx.value` for `asset` without mutating state.
+///
+/// Returns `Ok(None)` when `ctx.value` has no effects or no debit leg matches
+/// `asset` with a resolved amount.
+pub(super) fn size_matching_debit(
+    ctx: &EvalContext<'_>,
+    asset: &str,
+    criterion: &str,
+) -> Result<Option<i128>, PolicyError> {
+    let crate::policy::v1::value::ValueClass::Value(effects) = &ctx.value else {
+        return Ok(None);
+    };
+    let mut sum: i128 = 0;
+    let mut matched = false;
+    for leg in effects.legs() {
+        if !leg.kind.carries_debit() {
+            continue;
+        }
+        let Some(leg_asset) = leg.asset.as_deref() else {
+            continue;
+        };
+        if !crate::policy::v1::asset_equivalence::assets_equivalent(
+            leg_asset,
+            asset,
+            &ctx.profile.network_passphrase,
+        ) {
+            continue;
+        }
+        let Some(amount) = leg.amount else {
+            continue;
+        };
+        matched = true;
+        sum = sum
+            .checked_add(amount)
+            .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
+                detail: format!("{criterion}: sum overflows"),
+            })?;
+    }
+    Ok(matched.then_some(sum))
+}
+
+/// Returns the transfer amount when `inner` is a `TokenTransfer` whose asset
+/// matches `configured_asset` under `ctx.profile.network_passphrase`.
+pub(super) fn matching_inner_transfer_amount(
+    ctx: &EvalContext<'_>,
+    inner: &InnerOpDescriptor,
+    configured_asset: &str,
+) -> Option<i128> {
+    let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
+        return None;
+    };
+    crate::policy::v1::asset_equivalence::assets_equivalent(
+        asset,
+        configured_asset,
+        &ctx.profile.network_passphrase,
+    )
+    .then_some(*amount)
+}
+
+#[cfg(test)]
+pub(super) mod test_fixtures {
+    use crate::policy::v1::EvalContext;
+    use crate::policy::v1::bundle::{BundleView, InnerOpDescriptor};
+    use crate::policy::v1::criteria::state_store::PolicyStateStore;
+    use crate::policy::v1::value::{
+        ActionKind, ValueClass, ValueEffects, ValueLeg, derive_value_class,
+    };
+    use crate::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+    use crate::profile::schema::Profile;
+
+    pub(super) const TEST_NOW_MS: u64 = 1_700_000_000_000;
+    pub(super) const USDC_ASSET: &str =
+        "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+    pub(super) const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    pub(super) const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
+
+    pub(super) fn make_tool_with_kind(
+        name: &'static str,
+        value_kind: ToolValueKind,
+    ) -> ToolDescriptor {
+        ToolDescriptor::from_registration(&McpToolRegistration {
+            name,
+            destructive_hint: true,
+            read_only_hint: false,
+            chain_id_required: true,
+            value_kind,
+        })
+    }
+
+    pub(super) fn make_tool(name: &'static str) -> ToolDescriptor {
+        make_tool_with_kind(name, ToolValueKind::ReadOnly)
+    }
+
+    pub(super) fn make_testnet_profile(service: &str, account: &str) -> Profile {
+        Profile::builder_testnet(service, account, "n-svc", "n-acct").build()
+    }
+
+    pub(super) fn make_profile() -> Profile {
+        make_testnet_profile("alice", "acct")
+    }
+
+    pub(super) fn make_base_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+    ) -> EvalContext<'a> {
+        EvalContext::new(tool, args, "alice", profile, store, TEST_NOW_MS)
+    }
+
+    pub(super) fn make_derived_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+    ) -> EvalContext<'a> {
+        make_base_ctx(tool, profile, args, store)
+            .with_value(derive_value_class(tool.name.as_str(), args))
+    }
+
+    pub(super) fn make_bundle_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+        view: Option<&'a BundleView<'a>>,
+    ) -> EvalContext<'a> {
+        let ctx = make_base_ctx(tool, profile, args, store);
+        match view {
+            Some(view) => ctx.with_bundle(view),
+            None => ctx,
+        }
+    }
+
+    pub(super) fn token_transfer(asset: &str, amount: i128) -> InnerOpDescriptor {
+        InnerOpDescriptor::TokenTransfer {
+            asset: asset.to_owned(),
+            from: ADDR_FROM.to_owned(),
+            to: ADDR_TO.to_owned(),
+            amount,
+        }
+    }
+
+    pub(super) fn generic_inner(target: &str, fn_name: &str) -> InnerOpDescriptor {
+        InnerOpDescriptor::Generic {
+            target: target.to_owned(),
+            fn_name: fn_name.to_owned(),
+        }
+    }
+
+    pub(super) fn two_native_payment_legs(amount_a: i128, amount_b: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::new(vec![
+            ValueLeg {
+                kind: ActionKind::Payment,
+                amount: Some(amount_a),
+                asset: Some("native".to_owned()),
+                destination: Some("GAAA".to_owned()),
+            },
+            ValueLeg {
+                kind: ActionKind::Payment,
+                amount: Some(amount_b),
+                asset: Some("native".to_owned()),
+                destination: Some("GBBB".to_owned()),
+            },
+        ]))
+    }
+
+    pub(super) fn single_native_payment_leg(amount: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::single(ValueLeg {
+            kind: ActionKind::Payment,
+            amount: Some(amount),
+            asset: Some("native".to_owned()),
+            destination: Some("GAAA".to_owned()),
+        }))
+    }
+
+    pub(super) fn native_lend_and_withdraw_legs(outflow: i128, inflow: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::new(vec![
+            ValueLeg {
+                kind: ActionKind::Lend,
+                amount: Some(outflow),
+                asset: Some("native".to_owned()),
+                destination: Some("CAAA".to_owned()),
+            },
+            ValueLeg {
+                kind: ActionKind::LendWithdraw,
+                amount: Some(inflow),
+                asset: Some("native".to_owned()),
+                destination: Some("CAAA".to_owned()),
+            },
+        ]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -306,11 +516,12 @@ mod tests {
         reason = "test-only"
     )]
 
+    use super::test_fixtures::{make_base_ctx, make_profile, make_tool, make_tool_with_kind};
     use super::*;
+    use crate::policy::ToolValueKind;
     use crate::policy::v1::criteria::inner_invocation_count_cap::{
         DEFAULT_INNER_INVOCATION_COUNT_CAP, InnerInvocationCountCapCriterion,
     };
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
     use crate::profile::schema::Profile;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,36 +574,19 @@ mod tests {
         }
     }
 
-    fn single_tx_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        args: &'a serde_json::Value,
-        profile: &'a Profile,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext::new(tool, args, "alice", profile, store, 1_700_000_000_000)
-    }
-
     #[test]
     #[serial_test::serial]
     fn bundle_level_criteria_short_circuit_on_single_tx_context() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
+        let tool = make_tool("stellar_pay");
         let args = serde_json::Value::Null;
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let profile = make_profile();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
-        // COMPILE-CHECK: this assertion is the closed-set inventory of
-        // bundle-level criteria. Adding a new bundle-level criterion requires
-        // adding one enum variant and one constructor arm above.
+        // The six bundle-level criterion cases listed in `BundleLevelCriterionKind::ALL`.
         assert_eq!(BundleLevelCriterionKind::ALL.len(), 6);
 
         for kind in BundleLevelCriterionKind::ALL {
@@ -474,17 +668,11 @@ mod tests {
             }
         }
 
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
+        let tool = make_tool("stellar_pay");
         let args = serde_json::Value::Null;
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let profile = make_profile();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
         let inner = InnerOpDescriptor::Generic {
             target: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".into(),
@@ -501,7 +689,7 @@ mod tests {
         let criterion: Box<dyn Criterion> = Box::new(AlwaysPass);
         criterion.accumulate_overlay(&ctx, &inner, &mut overlay);
 
-        // Overlay must remain unchanged — the no-op default must not modify any key.
+        // Overlay must remain unchanged: the no-op default must not modify any key.
         assert_eq!(
             overlay.get(&key),
             0,
@@ -592,17 +780,11 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::MovesValue,
-        });
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
         let args = serde_json::Value::Null;
         let profile = Profile::builder_testnet("criterion", "acct", "n", "acct").build();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
         let criterion = per_tx_cap::PerTxCapCriterion::new("native".into(), 100);
         assert!(criterion.size(&ctx, 1).unwrap().is_none());
     }

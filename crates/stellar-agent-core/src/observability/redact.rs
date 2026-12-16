@@ -2,9 +2,10 @@
 
 /// Applies the first-5-last-5 redaction rule to Stellar strkeys.
 ///
-/// Returns `"G...?"` for inputs shorter than 11 characters, which cannot
-/// accommodate `first5 + "..." + last5` without overlap. Real public account
-/// and contract strkeys are longer; the fallback is defensive.
+/// Returns `"G...?"` for inputs of 10 or fewer Unicode scalar values, so only
+/// inputs long enough to elide at least one character use `first5...last5`.
+/// Real public account and contract strkeys are much longer; the fallback is
+/// defensive.
 #[must_use]
 pub fn redact_strkey_first5_last5(value: &str) -> String {
     if value.chars().count() > 10 {
@@ -90,7 +91,7 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
     let input_cut = prefix_len < bytes.len();
     let decoded = String::from_utf8_lossy(&bytes[..prefix_len]);
 
-    let mut rendered = String::with_capacity(UNTRUSTED_DISPLAY_MAX_BYTES + 8);
+    let mut rendered = String::with_capacity(prefix_len);
     // Byte offset after each rendered character or escape sequence; the
     // truncation point is always one of these, so no escape is split.
     let mut boundaries: Vec<usize> = Vec::with_capacity(prefix_len);
@@ -201,7 +202,13 @@ mod tests {
         );
         let over = vec![b'y'; UNTRUSTED_DISPLAY_MAX_BYTES + 1];
         let out = untrusted_display_bounded(&over);
-        assert_eq!(out, format!("{}...", "y".repeat(61)));
+        assert_eq!(
+            out,
+            format!(
+                "{}...",
+                "y".repeat(UNTRUSTED_DISPLAY_MAX_BYTES - TRUNCATION_MARKER.len())
+            )
+        );
     }
 
     #[test]

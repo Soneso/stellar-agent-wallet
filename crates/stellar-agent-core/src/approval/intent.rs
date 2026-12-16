@@ -329,7 +329,8 @@ impl IntentBase {
             .parse::<Caip2>()
             .map_err(|_| IntentError::InvalidChainId)?;
         check_g(&source, IntentError::InvalidSource)?;
-        if matches!(&memo, MemoFact::Text(text) if text.len() > 28) {
+        if matches!(&memo, MemoFact::Text(text) if text.len() > crate::amount::MCP_MEMO_TEXT_MAX_BYTES)
+        {
             return Err(IntentError::MemoTextTooLong);
         }
         Ok(Self {
@@ -598,24 +599,11 @@ impl ClassicIntent {
     }
 }
 
-fn check_canonical(input: &str, encoded: &str) -> Result<(), IntentError> {
-    // Re-encoding pins canonical text against a laxer strkey decoder.
-    if input == encoded {
-        Ok(())
-    } else {
-        Err(IntentError::NonCanonicalStrkey)
-    }
-}
 fn check_g(input: &str, error: IntentError) -> Result<(), IntentError> {
-    let key = PublicKey::from_string(input).map_err(|_| error)?;
-    check_canonical(input, &key.to_string())
+    PublicKey::from_string(input).map(|_| ()).map_err(|_| error)
 }
 fn check_code(code: &str) -> Result<(), IntentError> {
-    if code.is_empty() || code.len() > 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        Err(IntentError::InvalidAssetCode)
-    } else {
-        Ok(())
-    }
+    crate::asset_id::validate_classic_code(code).map_err(|_| IntentError::InvalidAssetCode)
 }
 fn check_asset(asset: &IntentAsset) -> Result<(), IntentError> {
     if let IntentAsset::Issued { code, issuer } = asset {
@@ -1050,10 +1038,6 @@ mod tests {
             *raw.pointer_mut(path).unwrap() = value;
             assert_eq!(build(&raw), Err(error), "{path}");
         }
-        assert_eq!(
-            check_canonical("noncanonical", OTHER),
-            Err(IntentError::NonCanonicalStrkey)
-        );
     }
 
     #[test]
@@ -1316,7 +1300,7 @@ mod tests {
     /// The vector bytes and digests were computed outside this crate from the
     /// canonical layout in the module documentation.
     #[test]
-    fn b1_contract_intent_vectors_and_identity() {
+    fn contract_intent_vectors_and_identity() {
         let text = include_str!("intent/vectors/contract_pay_issued_bid.json");
         let v: super::super::fixtures::intent::Vector = serde_json::from_str(text).unwrap();
         let hex = |intent: &ClassicIntent| crate::hex::encode(intent.digest().as_bytes());

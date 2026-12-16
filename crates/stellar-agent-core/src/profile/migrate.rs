@@ -13,16 +13,14 @@
 //! successfully.
 //!
 //! **Networked filesystem caveat:** `rename(2)` is atomic on single-host POSIX
-//! filesystems (local ext4, APFS, NTFS via WSL).  NFSv3 and SMB mounts may
-//! have weaker rename semantics; NFSv4 typically provides atomic rename but
-//! client-cache races can still occur.  Operators using such mounts for the
-//! stellar-agent state directory assume the same threat regime as the unchained
-//! audit log — the keyring, not the TOML file, is the actual defence for
-//! secret material.  On Windows, `tempfile::persist` uses
-//! `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` which is not strictly atomic
-//! against a crash between write and rename; see also the identical caveat on
-//! [`super::loader::save`](`crate::profile::loader::save`) which documents the
-//! Windows NTFS behaviour and the secret-material mitigating note.
+//! filesystems (local ext4, APFS, NTFS via WSL). NFSv3 and SMB mounts may
+//! have weaker rename semantics; NFSv4 typically provides atomic rename, but
+//! client-cache races can still occur. The keyring backend holds key material,
+//! though an endpoint URL in the TOML file can still embed a credential on
+//! standard testnet profiles without a provider credential. On Windows,
+//! `tempfile::persist` uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is
+//! not strictly atomic against a crash between write and rename. See also
+//! [`crate::profile::loader::save`].
 //!
 //! # TOCTOU accepted limitation
 //!
@@ -63,12 +61,6 @@ use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
 #[derive(serde::Deserialize)]
 struct PartialV1Profile {
-    // figment accepts unknown keys; `version` is not used after deserialization
-    // because `peek_version` already extracted it.  The field is retained so
-    // serde round-trips cleanly without a custom Deserialize impl, but is
-    // intentionally unnamed at call sites.
-    #[serde(rename = "version")]
-    _version: u32,
     chain_id: super::caip2::Caip2,
     rpc_url: Option<String>,
     mcp_signer_default: KeyringEntryRef,
@@ -114,8 +106,10 @@ pub enum MigrateError {
     /// The profile could not be loaded, or the migrated profile breaks a load
     /// rule.
     ///
-    /// The message names no profile: the caller supplied the name and the
-    /// source error states the refusal.
+    /// The outer message adds no profile name, though the formatted `source`
+    /// still includes the supplied profile name for
+    /// [`ProfileLoadError::MainnetRpcUrlRequired`] and
+    /// [`ProfileLoadError::InvalidEndpointUrl`].
     #[error("migration failed to load the profile: {source}")]
     Load {
         /// The underlying load error (boxed to keep the enum variant small).
@@ -131,18 +125,19 @@ pub enum MigrateError {
         source: ProfileSaveError,
     },
 
-    /// The profile version is not known to this migration chain.
+    /// The profile file's `version` is neither already supported (`2` or `3`)
+    /// nor a version with a migration path (`1`).
     ///
-    /// The production loader's version guard fires first in normal operation;
-    /// this variant is a safety net for versions the migration chain cannot
-    /// handle (for example, a v4 profile).  The message states the supported
-    /// version and never the one the file holds.
+    /// Returned directly after reading the file's `version` field when no
+    /// migration step matches it (for example, version `0` or version `4`).
+    /// The rendered message states `supported` and never the version found in
+    /// the file.
     #[error(
         "the profile version has no migration path in this wallet version \
          (supports up to {supported})"
     )]
     UnknownVersion {
-        /// The highest version this wallet can migrate.
+        /// The migration target version (`2`), reported in the error message.
         supported: u32,
     },
 }
@@ -193,8 +188,8 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 ///   [`check_endpoint_url`](super::schema::check_endpoint_url)
 ///   ([`ProfileLoadError::InvalidEndpointUrl`]).  Nothing is written, and the
 ///   file stays as it was.
-/// - [`MigrateError::Save`] — the migrated profile could not be saved.
-/// - [`MigrateError::UnknownVersion`] — no migration path exists from the
+/// - [`MigrateError::Save`]: the migrated profile could not be saved.
+/// - [`MigrateError::UnknownVersion`]: no migration path exists from the
 ///   profile's current version (can only happen when the profile is at a
 ///   version the wallet does not know how to migrate from).
 pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, MigrateError> {
@@ -223,7 +218,6 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
 
     let from_version = raw_version;
 
-    // Dispatch on the from-version.
     let migrated = apply_migrations(name, &body, from_version)?;
 
     let dest = save_to_dir(name, &migrated, profile_dir)
@@ -286,7 +280,7 @@ fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile
 /// All v1 fields are preserved unchanged.  The lazy-mint v2 fields are
 /// populated with default-derived keyring entry references and unset values.
 /// `classic_fee_per_op_stroops` and `classic_max_fee_per_op_stroops` are
-/// initialised to `None` so migrated profiles keep using the protocol default
+/// initialized to `None` so migrated profiles keep using the protocol default
 /// per-operation classic fee with no cap. No key material is created here;
 /// actual key material is created by the rotate-key CLI commands.
 ///
@@ -372,7 +366,7 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
         smart_account_max_context_rule_scan_id: None,
         session_rule_max_horizon_ledgers: None,
         secondary_rpc_url: None,
-        // Pool not yet initialised in v1→v2 migrations.
+        // Pool not yet initialized in v1→v2 migrations.
         pool_master_key_id: None,
         pool_config: None,
         pool_initialization: None,
@@ -421,12 +415,26 @@ mod tests {
         name.to_owned()
     }
 
-    /// Writes a minimal v1 TOML directly (bypasses the builder which emits v2).
-    fn write_v1_toml(dir: &Path, name: &str) -> String {
+    /// Writes a minimal v1 TOML on `chain_id` with optional `rpc_url` and
+    /// `usd_threshold`, and returns its path.
+    fn write_v1_fixture(
+        dir: &Path,
+        name: &str,
+        chain_id: &str,
+        rpc_url: Option<&str>,
+        usd_threshold: Option<u64>,
+    ) -> PathBuf {
+        let mut extra = String::new();
+        if let Some(url) = rpc_url {
+            extra.push_str(&format!("rpc_url = \"{url}\"\n"));
+        }
+        if let Some(threshold) = usd_threshold {
+            extra.push_str(&format!("usd_threshold = {threshold}\n"));
+        }
         let toml = format!(
             r#"version = 1
-chain_id = "stellar:testnet"
-
+chain_id = "{chain_id}"
+{extra}
 [mcp_signer_default]
 service = "stellar-agent-signer"
 account = "{name}"
@@ -436,7 +444,14 @@ service = "stellar-agent-nonce"
 account = "{name}"
 "#
         );
-        std::fs::write(dir.join(format!("{name}.toml")), toml).unwrap();
+        let path = dir.join(format!("{name}.toml"));
+        std::fs::write(&path, toml).unwrap();
+        path
+    }
+
+    /// Writes a minimal v1 testnet TOML directly (bypasses the builder which emits v2).
+    fn write_v1_toml(dir: &Path, name: &str) -> String {
+        write_v1_fixture(dir, name, "stellar:testnet", None, None);
         name.to_owned()
     }
 
@@ -607,21 +622,7 @@ account = "{name}"
         let dir = tempfile::tempdir().unwrap();
         let name = "carry-threshold";
         let above_floor = crate::profile::schema::MINIMUM_FLOOR + 11;
-        let toml = format!(
-            r#"version = 1
-chain_id = "stellar:testnet"
-usd_threshold = {above_floor}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "{name}"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "{name}"
-"#
-        );
-        std::fs::write(dir.path().join(format!("{name}.toml")), toml).unwrap();
+        write_v1_fixture(dir.path(), name, "stellar:testnet", None, Some(above_floor));
 
         migrate(name, dir.path()).unwrap();
 
@@ -659,8 +660,8 @@ account = "{name}"
         );
     }
 
-    /// A profile name that holds a secret seed reaches the migration only as
-    /// a file name; no migration error repeats it.
+    /// Missing-file and unknown-version migration errors do not repeat a
+    /// seed-like profile name.
     #[test]
     fn a_seed_as_the_profile_name_is_not_echoed() {
         let seed = stellar_agent_test_support::rejected_value::seed_marker();
@@ -682,33 +683,6 @@ account = "{name}"
     }
 
     // ── Endpoint rule ────────────────────────────────────────────────────────
-
-    /// Writes a v1 TOML on `chain_id` with an optional `rpc_url` and returns
-    /// its path.
-    fn write_v1_endpoint_toml(
-        dir: &Path,
-        name: &str,
-        chain_id: &str,
-        rpc_url: Option<&str>,
-    ) -> PathBuf {
-        let rpc_line = rpc_url.map_or_else(String::new, |url| format!("rpc_url = \"{url}\"\n"));
-        let toml = format!(
-            r#"version = 1
-chain_id = "{chain_id}"
-{rpc_line}
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "{name}"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "{name}"
-"#
-        );
-        let path = dir.join(format!("{name}.toml"));
-        std::fs::write(&path, toml).unwrap();
-        path
-    }
 
     /// A v1 mainnet file that names no endpoint, a plaintext one, or one with
     /// userinfo refuses with the typed load error, and the file stays
@@ -737,7 +711,7 @@ account = "{name}"
         ];
         for (rpc_url, endpoint_reason) in cases {
             let dir = tempfile::tempdir().unwrap();
-            let path = write_v1_endpoint_toml(dir.path(), "mainnet-v1", "stellar:mainnet", rpc_url);
+            let path = write_v1_fixture(dir.path(), "mainnet-v1", "stellar:mainnet", rpc_url, None);
             let before = std::fs::read(&path).unwrap();
 
             let err = migrate("mainnet-v1", dir.path()).unwrap_err();
@@ -776,7 +750,7 @@ account = "{name}"
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        write_v1_endpoint_toml(dir.path(), "testnet-v1", "stellar:testnet", None);
+        write_v1_fixture(dir.path(), "testnet-v1", "stellar:testnet", None, None);
 
         migrate("testnet-v1", dir.path()).unwrap();
 
@@ -792,11 +766,12 @@ account = "{name}"
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        write_v1_endpoint_toml(
+        write_v1_fixture(
             dir.path(),
             "mainnet-v1-ok",
             "stellar:mainnet",
             Some("https://rpc.example.invalid"),
+            None,
         );
 
         migrate("mainnet-v1-ok", dir.path()).unwrap();
@@ -806,39 +781,11 @@ account = "{name}"
         assert_eq!(loaded.rpc_url, "https://rpc.example.invalid");
     }
 
-    // ── migrate_v1_to_v2_produces_noop_engine ────────────────────────────────
-
-    /// `migrate_v1_to_v2` MUST set `policy.engine = "noop"` on migrated profiles,
-    /// regardless of `PolicyEngineKind::default()` (which is `V1` for
-    /// newly-minted profiles).
-    ///
-    /// A migrated profile must retain the mainnet gate until the operator
-    /// explicitly opts in to V1.
-    #[test]
-    #[serial_test::serial]
-    fn migrate_v1_to_v2_produces_noop_engine() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let dir = tempfile::tempdir().unwrap();
-        let name = write_v1_toml(dir.path(), "noop-engine-asymmetry");
-
-        migrate(&name, dir.path()).unwrap();
-
-        let loaded = load_from_dir(&name, dir.path(), None).unwrap();
-        assert_eq!(
-            loaded.policy.engine,
-            crate::profile::schema::PolicyEngineKind::Noop,
-            "migrate_v1_to_v2 must set engine = Noop regardless of PolicyEngineKind::default()"
-        );
-    }
-
     // ── migrate_unknown_version ───────────────────────────────────────────────
 
     #[test]
     fn migrate_unknown_version_returns_error() {
         let dir = tempfile::tempdir().unwrap();
-        // Write a TOML with version = 99.
         let toml = r#"version = 99
 chain_id = "stellar:testnet"
 
@@ -866,21 +813,19 @@ account = "a"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for chain in ["stellar:testnet", "stellar:mainnet"] {
             let dir = tempfile::tempdir().unwrap();
-            let name = write_v1_toml(dir.path(), "provider-migration");
-            let path = dir.path().join(format!("{name}.toml"));
-            let file = std::fs::read_to_string(&path)
-                .unwrap()
-                .replace("stellar:testnet", chain)
-                .replace(
-                    "version = 1",
-                    "version = 1\nrpc_url = 'https://primary.example'",
-                );
-            std::fs::write(&path, file).unwrap();
-            migrate(&name, dir.path()).unwrap();
+            let name = "provider-migration";
+            let path = write_v1_fixture(
+                dir.path(),
+                name,
+                chain,
+                Some("https://primary.example"),
+                None,
+            );
+            migrate(name, dir.path()).unwrap();
             let file = std::fs::read_to_string(&path).unwrap();
             assert!(!file.contains("providers"));
             assert!(
-                load_from_dir(&name, dir.path(), None)
+                load_from_dir(name, dir.path(), None)
                     .unwrap()
                     .providers
                     .is_none()

@@ -29,7 +29,7 @@
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::minimum_reserve::{
-    AmountOutcome, extract_amount_stroops, extract_total_fee_stroops,
+    extract_amount_stroops, extract_total_fee_stroops,
 };
 use crate::policy::v1::value::{ValueGate, classify_value};
 use crate::policy::{DenyReason, PolicyError};
@@ -91,9 +91,11 @@ impl Criterion for BalanceFloorCriterion {
         if ctx.provisional {
             return Ok(None);
         }
-        if let ValueGate::Deny(reason) = classify_value(ctx) {
-            return Ok(Some(reason));
-        }
+        let effects = match classify_value(ctx) {
+            ValueGate::Deny(reason) => return Ok(Some(reason)),
+            ValueGate::NotApplicable => None,
+            ValueGate::Effects(effects) => Some(effects),
+        };
         let Some(view) = ctx.account_view else {
             return Ok(Some(DenyReason::AccountUnread));
         };
@@ -114,10 +116,7 @@ impl Criterion for BalanceFloorCriterion {
             return Ok(Some(DenyReason::AccountStale { age_ms }));
         }
 
-        let debit = match extract_amount_stroops(ctx)? {
-            AmountOutcome::Debit(amount) => amount,
-            AmountOutcome::Deny(reason) => return Ok(Some(reason)),
-        };
+        let debit = extract_amount_stroops(ctx, effects)?;
         let fee = i128::from(extract_total_fee_stroops(ctx)?);
         let balance_after_stroops = i128::from(balance)
             .checked_sub(i128::from(reservations))

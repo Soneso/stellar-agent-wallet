@@ -1,9 +1,9 @@
 //! Typed value descriptor consumed by the value-policy criteria.
 //!
 //! [`ValueClass`] describes what a tool call does to on-chain value. It is
-//! DERIVED at the dispatch gate from the same authoritative source the tool
-//! signs from — never from raw agent args that are not also signed (see the
-//! design's derivation-point invariant). Value criteria read the typed
+//! derived at the dispatch gate from the same authoritative source the tool
+//! signs from, never from raw agent args that are not also signed. Value
+//! criteria read the typed
 //! [`ValueLeg`]s out of [`crate::policy::v1::EvalContext::value`] rather than
 //! pattern-matching hard-coded tool names against `args`.
 //!
@@ -12,7 +12,7 @@
 //! The `asset` and `destination` fields of [`ValueLeg`] are `String`, reusing
 //! the representation the criteria already use: an asset is the canonical
 //! policy asset id (`"native"` for XLM, or `"CODE:GISSUER"` for a classic
-//! asset / a SAC C-strkey), and a destination is the raw G-/C-strkey (or a
+//! asset / a SAC C-strkey), and a destination is the raw G/M/C/W strkey (or a
 //! home-domain string) the counterparty criteria already compare. No parallel
 //! asset/counterparty value types are introduced; the canonical asset id is
 //! produced by [`crate::policy::v1::value::asset_normalise`], which is the single normalisation both the
@@ -23,7 +23,9 @@ use serde_json::Value;
 use crate::envelope_decode::ClassicMemo;
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::InnerOpDescriptor;
-use crate::policy::v1::criteria::amount_extract::resolve_pay_or_create_account_stroops;
+use crate::policy::v1::criteria::amount_extract::{
+    AmountTool, resolve_pay_or_create_account_stroops,
+};
 use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
 use crate::policy::{DenyReason, ToolValueKind};
 
@@ -75,10 +77,11 @@ impl ValueClass {
     /// exactly one leg; `None` otherwise (`ReadOnly`, `Opaque`, or a
     /// multi-leg effect).
     ///
-    /// Single-shot classic tools (`stellar_pay` / `stellar_create_account`)
-    /// carry exactly one leg; their value criteria read it through this
-    /// accessor. Multi-leg effects (vault deposits, batched requests) are aggregated per-asset by
-    /// the criteria that consume them and do not use this accessor.
+    /// Plain payments and account creation (`stellar_pay` without path payment,
+    /// `stellar_create_account`) carry one leg. Path payments also emit an
+    /// informational [`ActionKind::PathPaymentReceive`] leg, so `sole_value_leg`
+    /// returns `None` for them. Multi-leg effects (path payments, vault
+    /// deposits, batched requests) are aggregated per-asset by the criteria.
     #[must_use]
     pub fn sole_value_leg(&self) -> Option<&ValueLeg> {
         match self {
@@ -222,7 +225,7 @@ pub struct ValueLeg {
     /// The canonical policy asset id: `"native"` for XLM, or `"CODE:GISSUER"`
     /// / a SAC C-strkey for a non-native asset. Produced by [`crate::policy::v1::value::asset_normalise`].
     pub asset: Option<String>,
-    /// The counterparty this leg moves value to: a raw G-/C-strkey, or a
+    /// The counterparty this leg moves value to: a raw G/M/C/W strkey, or a
     /// home-domain string, matching what the counterparty criteria compare.
     pub destination: Option<String>,
 }
@@ -249,11 +252,11 @@ pub enum ActionKind {
     /// A DEX path-payment / manage-offer trade. The debit leg carries the
     /// send asset (the value leaving the wallet).
     DexTrade,
-    /// A lending-pool supply / repay — value leaving the wallet into a pool
+    /// A lending-pool supply / repay: value leaving the wallet into a pool
     /// (a lending protocol's `Supply`, `SupplyCollateral`, `Repay`).
     Lend,
-    /// A Blend withdrawal or borrow — inbound funds returning to (or advanced
-    /// to) the wallet (Blend `Withdraw`, `WithdrawCollateral`, `Borrow`).
+    /// A lending-protocol withdrawal or borrow: inbound funds returning to (or
+    /// advanced to) the wallet (`Withdraw`, `WithdrawCollateral`, `Borrow`).
     ///
     /// Not a spendable-balance debit ([`ActionKind::carries_debit`] is `false`),
     /// so value caps and `minimum_reserve` do not size it. The leg is still
@@ -265,15 +268,15 @@ pub enum ActionKind {
     /// inflow: they raise the wallet's balance, and they become cap-constrained
     /// at the moment they are SPENT (that spend is a `Payment`/`DexTrade`/`Lend`
     /// outflow leg the caps size then). The debt / leverage exposure a borrow
-    /// creates — a liability rather than a balance movement — is a distinct
+    /// creates (a liability rather than a balance movement) is a distinct
     /// criterion class that value caps do not model; the rule-level budget
     /// (on-chain spending-limit policy) is where that exposure is bounded. The
     /// invariant is therefore: a borrow is never summed into a value cap at the
     /// point of borrowing, only when the borrowed value later leaves the wallet.
     LendWithdraw,
-    /// A vault deposit — value leaving the wallet into the vault.
+    /// A vault deposit: value leaving the wallet into the vault.
     VaultDeposit,
-    /// A vault withdrawal — inbound funds returning to the wallet. Not a
+    /// A vault withdrawal: inbound funds returning to the wallet. Not a
     /// spendable-balance debit (see [`ActionKind::LendWithdraw`]).
     VaultWithdraw,
     /// An x402 payment.
@@ -286,23 +289,19 @@ pub enum ActionKind {
     /// `stellar_pay_commit` over `PathPaymentStrictReceive` /
     /// `PathPaymentStrictSend`): informational only, carrying the asset and
     /// amount the recipient receives (or receives at minimum). Not a
-    /// spendable-balance debit — the wallet's debit is the paired
+    /// spendable-balance debit; the wallet's debit is the paired
     /// [`ActionKind::Payment`] leg sized from the send side. See
     /// [`carries_debit`](Self::carries_debit).
     PathPaymentReceive,
 }
 
 impl ActionKind {
-    /// Whether a leg of this kind reduces the wallet's spendable balance — an
-    /// outflow that value caps and `minimum_reserve` should size.
+    /// Whether a leg of this kind reduces the wallet's spendable balance, an
+    /// outflow that value caps and `minimum_reserve` size.
     ///
-    /// `false` for inbound / no-value kinds: [`ActionKind::Claim`] (inbound
-    /// claimable balance), [`ActionKind::Trustline`] (a trust-line change moves
-    /// no value), [`ActionKind::LendWithdraw`] (Blend withdrawal/borrow returns
-    /// funds), and [`ActionKind::VaultWithdraw`] (vault redemption returns
-    /// funds). A debit-carrying leg with a `None` amount is unresolvable and a
-    /// value criterion refuses it; a non-debit leg with a `None` amount is
-    /// legitimately skipped.
+    /// Returns `false` for inbound, no-value, and informational [`ActionKind`]
+    /// variants. Sizing criteria skip non-debit legs and require amounts for
+    /// the debit legs they size.
     #[must_use]
     pub fn carries_debit(self) -> bool {
         match self {
@@ -324,7 +323,7 @@ impl ActionKind {
 }
 
 impl ValueLeg {
-    /// Whether this leg is a native-XLM debit — a debit-carrying leg
+    /// Whether this leg is a native-XLM debit: a debit-carrying leg
     /// ([`ActionKind::carries_debit`]) whose asset is the canonical `"native"`.
     ///
     /// This network-free predicate recognizes native aliases. Account balance
@@ -435,10 +434,8 @@ pub fn asset_normalise(asset: &str) -> String {
 pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
     let value = match tool_name {
         "stellar_pay" | "stellar_pay_commit" => {
-            let amount = resolve_pay_or_create_account_stroops(tool_name, args, "derive")
-                .ok()
-                .flatten()
-                .map(i128::from);
+            let amount =
+                resolve_pay_or_create_account_stroops(AmountTool::Pay, args).map(i128::from);
             let asset = args
                 .get("asset")
                 .and_then(Value::as_str)
@@ -484,9 +481,7 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
             }
         }
         "stellar_create_account" | "stellar_create_account_commit" => {
-            let amount = resolve_pay_or_create_account_stroops(tool_name, args, "derive")
-                .ok()
-                .flatten()
+            let amount = resolve_pay_or_create_account_stroops(AmountTool::CreateAccount, args)
                 .map(i128::from);
             let destination = args
                 .get("destination")
@@ -547,7 +542,7 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// classify_value — the fail-closed gate shared by every value criterion
+// classify_value: the fail-closed gate shared by every value criterion
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The value-axis verdict a value criterion should act on for a call.
@@ -926,15 +921,13 @@ mod tests {
     use crate::profile::schema::Profile;
 
     fn tool_with_kind(name: &'static str, kind: ToolValueKind) -> crate::policy::ToolDescriptor {
-        let mut d = crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
+        crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
             name,
             destructive_hint: true,
             read_only_hint: false,
             chain_id_required: true,
             value_kind: kind,
-        });
-        d.value_kind = kind;
-        d
+        })
     }
 
     #[test]

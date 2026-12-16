@@ -570,33 +570,12 @@ impl MainnetConsentFixture {
     }
 
     fn x402_on_chain(ttl_ms: u64, chain: crate::profile::caip2::Caip2) -> PendingApproval {
-        use stellar_xdr::{
-            ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScVal,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-        };
-        let contract = |byte| ScVal::Address(ScAddress::Contract(ContractId(Hash([byte; 32]))));
-        let root = SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash([3; 32]))),
-                function_name: "transfer".try_into().expect("function name"),
-                args: vec![
-                    contract(4),
-                    contract(5),
-                    ScVal::I128(Int128Parts { hi: 0, lo: 10 }),
-                ]
-                .try_into()
-                .expect("arguments"),
-            }),
-            sub_invocations: vec![].try_into().expect("no sub-invocations"),
-        };
-        PendingApproval::new_x402_pending(
-            &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
-            &root,
-            None,
-            super::process_uid_for_attestation().expect("process uid"),
+        super::fixtures::x402_pending_on_chain(
+            chain,
+            super::fixtures::sc_contract(4),
+            super::fixtures::sc_contract(5),
             ttl_ms,
         )
-        .expect("x402 entry")
     }
 
     /// The paying contract of [`Self::x402`].
@@ -659,7 +638,7 @@ impl MainnetConsentFixture {
             .to_string();
         let payload = match kind {
             ApprovedKind::Claim => Some(IntentPayload::Claim {
-                balance_id: format!("00000000{}", crate::hex::encode(&[3; 32])),
+                balance_id: super::fixtures::balance_ids([3; 32]).0,
                 asset: IntentAsset::Native,
                 amount_stroops: 10,
                 claimant: source.clone(),
@@ -672,18 +651,12 @@ impl MainnetConsentFixture {
             _ => None,
         }
         .expect("classic kind");
-        let intent = ClassicIntent::new(
-            IntentBase::new(
-                self.profile.chain_id.caip2_str().to_owned(),
-                source,
-                self.current_policy().digest(),
-                100,
-                MemoFact::None,
-            )
-            .expect("intent base"),
+        let intent = super::fixtures::classic_intent_no_memo(
+            self.profile.chain_id,
+            source,
+            self.current_policy().digest(),
             payload,
-        )
-        .expect("classic intent");
+        );
         let mut entry = self.entry(kind, ttl_ms);
         entry.subject_kind = SubjectKind::IntentDigest;
         (entry, intent)
