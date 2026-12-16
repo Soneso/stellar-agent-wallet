@@ -424,7 +424,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // encode_context_rule_ids — byte-layout known-answer tests
+    // encode_context_rule_ids: byte-layout known-answer tests
     //
     // KAT ground truth verified via the `stellar-xdr` MCP `encode` tool and
     // cross-checked against OpenZeppelin `stellar-contracts` v0.7.2
@@ -436,7 +436,6 @@ mod tests {
     #[test]
     fn encode_empty_list_is_12_bytes_vec_some_zero() {
         let bytes = encode_context_rule_ids(&[]).unwrap();
-        assert_eq!(bytes.len(), 12);
         assert_eq!(
             bytes,
             [
@@ -452,7 +451,6 @@ mod tests {
     #[test]
     fn encode_single_element_list() {
         let bytes = encode_context_rule_ids(&[ContextRuleId::new(42)]).unwrap();
-        assert_eq!(bytes.len(), 20);
         assert_eq!(
             bytes,
             [
@@ -472,7 +470,6 @@ mod tests {
     fn encode_two_elements_matches_canonical_xdr_kat() {
         let ids = [ContextRuleId::new(7), ContextRuleId::new(42)];
         let bytes = encode_context_rule_ids(&ids).unwrap();
-        assert_eq!(bytes.len(), 28);
         assert_eq!(
             bytes,
             [
@@ -487,7 +484,7 @@ mod tests {
         );
     }
 
-    /// Big-endian u32 layout — verify that `ContextRuleId::new(0x01020304)`
+    /// Big-endian u32 layout: verify that `ContextRuleId::new(0x01020304)`
     /// encodes its bytes in big-endian order, not little-endian. XDR is
     /// big-endian per RFC 4506.
     #[test]
@@ -516,28 +513,29 @@ mod tests {
         }
     }
 
+    fn rule_id_vec_strategy() -> impl Strategy<Value = Vec<ContextRuleId>> {
+        prop::collection::vec(any::<u32>(), 0..8)
+            .prop_map(|v| v.into_iter().map(ContextRuleId::new).collect())
+    }
+
     proptest! {
         /// Encoder is deterministic: the same input always produces the same
-        /// bytes. Exercises list length 0..=8 with arbitrary `u32`s.
+        /// bytes. Exercises list length 0..8 with arbitrary `u32`s.
         #[test]
         fn encode_is_deterministic(
-            ids in prop::collection::vec(any::<u32>(), 0..8).prop_map(|v|
-                v.into_iter().map(ContextRuleId::new).collect::<Vec<_>>()),
+            ids in rule_id_vec_strategy(),
         ) {
             let a = encode_context_rule_ids(&ids).unwrap();
             let b = encode_context_rule_ids(&ids).unwrap();
             prop_assert_eq!(a, b);
         }
 
-        /// Different inputs produce different byte encodings (per XDR
-        /// determinism). Excludes the permutation edge case by requiring
-        /// length-differ inputs; same-length inputs are covered separately.
+        /// Encoding is injective on `Vec<ContextRuleId>`: any two unequal
+        /// lists (`prop_assume!(a != b)`) produce distinct XDR byte sequences.
         #[test]
         fn encode_distinct_lists_produce_distinct_bytes(
-            a in prop::collection::vec(any::<u32>(), 0..8).prop_map(|v|
-                v.into_iter().map(ContextRuleId::new).collect::<Vec<_>>()),
-            b in prop::collection::vec(any::<u32>(), 0..8).prop_map(|v|
-                v.into_iter().map(ContextRuleId::new).collect::<Vec<_>>()),
+            a in rule_id_vec_strategy(),
+            b in rule_id_vec_strategy(),
         ) {
             prop_assume!(a != b);
             let ea = encode_context_rule_ids(&a).unwrap();

@@ -625,12 +625,10 @@ mod tests {
         )
         .unwrap();
 
-        // Confirm seed is readable before dispose.
         assert_eq!(w.seed().unwrap(), &TEST_SEED);
 
         w.dispose();
 
-        // After dispose, seed() must return Disposed.
         assert!(
             matches!(w.seed(), Err(WalletLifecycleError::Disposed)),
             "seed must not be accessible after dispose"
@@ -702,10 +700,8 @@ mod tests {
             MlockRequired::False,
         )
         .unwrap();
-        // Before dispose: seed is accessible.
         assert_eq!(w.seed().unwrap(), &seed);
         w.dispose();
-        // After dispose: seed returns Disposed.
         assert!(
             matches!(w.seed(), Err(WalletLifecycleError::Disposed)),
             "seed must not be accessible after dispose (no-residue gate)"

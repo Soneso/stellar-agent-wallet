@@ -122,8 +122,8 @@ mod tests {
     }
 
     /// Two stages sharing ONE budget: the first consumes most of the budget,
-    /// leaving too little for the second to complete — proving the deadline
-    /// is collective, not re-armed per stage.
+    /// leaving too little for the second to complete, proving the deadline
+    /// is collective and not re-armed per stage.
     #[tokio::test(start_paused = true)]
     async fn bound_stage_budget_is_collective_across_stages() {
         let budget = SequentialRpcBudget::new(Duration::from_secs(10));
@@ -132,9 +132,8 @@ mod tests {
         let first = bound_stage(budget, "first", tokio::time::sleep(Duration::from_secs(8))).await;
         assert!(first.is_ok(), "first stage must complete within budget");
 
-        // Second stage: only 2s of budget remains (10s total - 8s consumed).
-        // A fresh per-call timeout would allow this to run for a full new
-        // window; the shared deadline must instead refuse it after ~2s.
+        // Second stage: only 2s of the 10s collective budget remain, so a 5s
+        // sleep times out against the shared deadline.
         let second =
             bound_stage(budget, "second", tokio::time::sleep(Duration::from_secs(5))).await;
         let err = second.expect_err("second stage must exceed the remaining collective budget");
@@ -146,7 +145,7 @@ mod tests {
     /// the very next stage, rather than allowing one more full window.
     ///
     /// The inner future sleeps (yields at least once) rather than resolving
-    /// synchronously on the first poll — an immediately-`Ready` future can
+    /// synchronously on the first poll: an immediately-`Ready` future can
     /// complete even past an elapsed deadline (`timeout_at` only checks the
     /// deadline when the inner future returns `Pending`), so a
     /// same-poll fast path would mask the timeout this test pins.

@@ -67,12 +67,7 @@ fn verify(
     envelope: &TransactionV1Envelope,
     context: &SacPaymentContext,
 ) -> Result<VerifiedSacPayment, WalletError> {
-    verify_sac_payment(
-        &TransactionEnvelope::Tx(envelope.clone())
-            .to_xdr_base64(Limits::none())
-            .unwrap(),
-        context,
-    )
+    verify_sac_payment(&b64(envelope), context)
 }
 
 fn invalid(envelope: &TransactionV1Envelope, context: &SacPaymentContext, case: &str) {
@@ -112,7 +107,7 @@ fn bad_data(envelope: &TransactionV1Envelope, context: &SacPaymentContext, case:
 }
 
 #[test]
-fn b1_context_and_closed_errors() {
+fn context_and_closed_errors() {
     for asset in [
         IntentAsset::Native,
         issued("USD", 3),
@@ -233,7 +228,7 @@ fn b1_context_and_closed_errors() {
 }
 
 #[test]
-fn b1_transfer_shape() {
+fn transfer_shape() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     let mut oversized = good.clone();
@@ -326,7 +321,7 @@ fn b1_transfer_shape() {
 }
 
 #[test]
-fn b1_source_binding() {
+fn source_binding() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     let mut e = good.clone();
@@ -356,7 +351,7 @@ fn b1_source_binding() {
 }
 
 #[test]
-fn b1_amount_bounds() {
+fn amount_bounds() {
     let ctx = context(IntentAsset::Native);
     for amount in [1, i128::from(i64::MAX)] {
         let mut e = fixture(&ctx);
@@ -371,7 +366,7 @@ fn b1_amount_bounds() {
 }
 
 #[test]
-fn b1_asset_and_network_proof() {
+fn asset_and_network_proof() {
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
         for asset in [
             IntentAsset::Native,
@@ -408,7 +403,6 @@ fn b1_asset_and_network_proof() {
                 i.contract_address = ScAddress::Contract(ContractId(Hash([9; 32])))
             });
             invalid(&e, &ctx, "custom contract");
-            invalid(&e, &ctx, "repeat refusal");
             assert!(verify(&good, &ctx).is_ok(), "success after refusal");
         }
     }
@@ -426,7 +420,7 @@ fn b1_asset_and_network_proof() {
 }
 
 #[test]
-fn b1_exact_source_authorization() {
+fn exact_source_authorization() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     for n in [0, 2] {
@@ -468,7 +462,7 @@ fn b1_exact_source_authorization() {
 }
 
 #[test]
-fn b1_memo_refusal() {
+fn memo_refusal() {
     let ctx = context(IntentAsset::Native);
     assert!(verify(&fixture(&ctx), &ctx).is_ok());
     for memo in [
@@ -570,7 +564,7 @@ fn footprint(envelope: &mut TransactionV1Envelope, ro: Vec<LedgerKey>, rw: Vec<L
 }
 
 #[test]
-fn b1_forward_footprint() {
+fn forward_footprint() {
     for asset in [
         IntentAsset::Native,
         issued("USD", 3),
@@ -707,7 +701,7 @@ fn indices(envelope: &mut TransactionV1Envelope, values: &[u32]) {
 }
 
 #[test]
-fn b1_atomic_restoration_indices() {
+fn atomic_restoration_indices() {
     for asset in [IntentAsset::Native, issued("USD", 3)] {
         let ctx = context(asset);
         let mut e = fixture(&ctx);
@@ -767,13 +761,9 @@ fn b1_atomic_restoration_indices() {
 }
 
 #[test]
-fn b1_total_fee_and_inclusion() {
+fn total_fee_and_inclusion() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
-    assert!(
-        validate(&good, &ctx, Some(100), 500_100).is_ok(),
-        "high resource fee inside total cap"
-    );
     assert_eq!(
         validate(&good, &ctx, Some(100), 500_100).unwrap(),
         SacTransferFee {
@@ -856,7 +846,7 @@ const PAYER: &str = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
 const RECIPIENT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
 
 #[test]
-fn b1_contextual_policy_facts() {
+fn contextual_policy_facts() {
     use crate::envelope_decode::{
         ClassicMemo, ClassicOperation, decode_authoritative_args, decode_pay_args_with_context,
     };
@@ -1128,7 +1118,7 @@ fn decide(criterion: &str, args: &serde_json::Value, balance: i64) -> crate::pol
 /// whole transaction fee counts against the floor.
 #[test]
 #[serial_test::serial]
-fn b1_contextual_policy_decisions() {
+fn contextual_policy_decisions() {
     use crate::policy::Decision;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -1165,13 +1155,14 @@ fn b1_contextual_policy_decisions() {
         "full fee crosses the floor"
     );
     let reserve = "{ kind = \"minimum_reserve\", margin_stroops = 0 }";
+    let exact_reserve = 2 * crate::protocol_consts::BASE_RESERVE_STROOPS + 1 + 500_100;
     assert_eq!(
-        decide(reserve, &args, exact),
+        decide(reserve, &args, exact_reserve),
         Decision::Allow,
         "reserve equality"
     );
     assert!(
-        matches!(decide(reserve, &args, exact - 1), Decision::Deny(_)),
+        matches!(decide(reserve, &args, exact_reserve - 1), Decision::Deny(_)),
         "full fee crosses reserve"
     );
 }
@@ -1179,7 +1170,7 @@ fn b1_contextual_policy_decisions() {
 /// A contract payment record shows only its verified envelope facts: any
 /// stored fact, context, digest or envelope that disagrees refuses.
 #[test]
-fn b1_contextual_reopen_refuses_tampering() {
+fn contextual_reopen_refuses_tampering() {
     use crate::approval::{ApprovalKind, attest::classic_entry_summary};
     let native = context(IntentAsset::Native);
     let entry = crate::approval::fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);

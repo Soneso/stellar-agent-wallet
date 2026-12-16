@@ -30,105 +30,9 @@
     reason = "test-only; panics and unwraps acceptable in integration tests"
 )]
 
-use std::io::Write as _;
 use stellar_agent_core::profile::loader::{
     MIRRORED_UPPER_BOUND_MAX_SCAN_ID, ProfileLoadError, load_from_path,
 };
-
-// ── Helper ────────────────────────────────────────────────────────────────────
-
-/// Minimal profile TOML boilerplate (all required fields).
-///
-/// Based on the `minimal_toml()` fixture in `src/profile/loader.rs` tests.
-const MINIMAL_TOML_BASE: &str = r#"version = 2
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#;
-
-/// Returns a minimal valid profile TOML with the `smart_account_max_context_rule_scan_id`
-/// field set to `scan_id_value`.
-///
-/// Uses u64 to allow writing u32::MAX (4,294,967,295) without overflow.
-/// The field is placed before any `[section]` headers to ensure it is parsed as
-/// a top-level field (TOML: key-value pairs after a section header belong to that section).
-fn toml_with_scan_id(scan_id_value: u64) -> String {
-    format!(
-        r#"version = 2
-chain_id = "stellar:testnet"
-smart_account_max_context_rule_scan_id = {scan_id_value}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#
-    )
-}
-
-/// Returns a minimal valid profile TOML WITHOUT the `smart_account_max_context_rule_scan_id` field.
-fn toml_without_scan_id() -> &'static str {
-    MINIMAL_TOML_BASE
-}
-
-/// Writes `content` to a new `NamedTempFile` and returns `(file, path)`.
-///
-/// The caller holds `file` for the duration of the test, because dropping it
-/// deletes the file.
-fn write_temp_toml(content: &str) -> (tempfile::NamedTempFile, std::path::PathBuf) {
-    let mut file = tempfile::NamedTempFile::new().expect("tempfile::NamedTempFile must succeed");
-    file.write_all(content.as_bytes())
-        .expect("write_all must succeed");
-    let path = file.path().to_owned();
-    (file, path)
-}
 
 // ── u32::MAX → InvalidScanIdBound ────────────────────────────────────────────
 
@@ -143,8 +47,11 @@ fn t10a_u32_max_scan_id_rejected() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let toml = toml_with_scan_id(u32::MAX as u64);
-    let (_file, path) = write_temp_toml(&toml);
+    let toml = super::minimal_profile_toml_with_field(
+        "smart_account_max_context_rule_scan_id",
+        u64::from(u32::MAX),
+    );
+    let (_file, path) = super::write_temp_toml(&toml);
 
     let result = load_from_path("test-profile", &path, None);
 
@@ -183,8 +90,7 @@ fn t10e_field_absent_defaults_to_none() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let toml = toml_without_scan_id();
-    let (_file, path) = write_temp_toml(toml);
+    let (_file, path) = super::write_temp_toml(super::MINIMAL_PROFILE_TOML_BASE);
 
     let profile = load_from_path("test-profile", &path, None)
         .expect("profile without scan_id field must be accepted");

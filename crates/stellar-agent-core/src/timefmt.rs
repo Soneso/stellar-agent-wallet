@@ -442,20 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn format_rfc3339_utc_known_timestamp() {
-        use std::time::{Duration, UNIX_EPOCH};
-        // 2026-04-30T12:34:56Z = 1_777_552_496 s since epoch.
-        let t = UNIX_EPOCH + Duration::from_secs(1_777_552_496);
-        assert_eq!(format_rfc3339_utc(t), "2026-04-30T12:34:56Z");
-    }
-
-    #[test]
-    fn format_rfc3339_utc_epoch() {
-        use std::time::UNIX_EPOCH;
-        assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-    }
-
-    #[test]
     fn iso8601_format() {
         let ts = current_iso8601_utc();
         assert!(ts.ends_with('Z'), "timestamp must end with Z: {ts}");

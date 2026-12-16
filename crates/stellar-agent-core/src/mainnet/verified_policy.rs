@@ -96,23 +96,11 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.sequence; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `digest` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.digest; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
 /// ```
 ///
 /// The `owner` field cannot be projected outside this crate.
@@ -122,12 +110,6 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.owner; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `engine` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
@@ -135,23 +117,11 @@ pub struct MainnetBody {
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.engine; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
-/// ```
-///
 /// The `mainnet` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.mainnet; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-/// fn need(_: Option<VerifiedPolicy>) {}
-/// need(None);
 /// ```
 ///
 #[derive(Clone)]

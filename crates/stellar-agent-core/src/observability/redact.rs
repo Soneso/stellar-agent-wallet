@@ -202,7 +202,13 @@ mod tests {
         );
         let over = vec![b'y'; UNTRUSTED_DISPLAY_MAX_BYTES + 1];
         let out = untrusted_display_bounded(&over);
-        assert_eq!(out, format!("{}...", "y".repeat(61)));
+        assert_eq!(
+            out,
+            format!(
+                "{}...",
+                "y".repeat(UNTRUSTED_DISPLAY_MAX_BYTES - TRUNCATION_MARKER.len())
+            )
+        );
     }
 
     #[test]

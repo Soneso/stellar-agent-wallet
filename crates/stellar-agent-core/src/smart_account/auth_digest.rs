@@ -180,7 +180,7 @@ mod tests {
     // Known-answer tests
     // -------------------------------------------------------------------------
 
-    /// Verify that compute_auth_digest(b"", b"") equals sha256("") —
+    /// Verify that compute_auth_digest(b"", b"") equals sha256(""),
     /// the well-known SHA-256 of the empty string.
     #[test]
     fn empty_inputs_equal_sha256_of_empty_string() {
@@ -226,7 +226,7 @@ mod tests {
     /// Verify that concatenation order matters: payload then rule-IDs.
     #[test]
     fn payload_then_rule_ids_not_reversed() {
-        // sha256("AB") != sha256("BA") — order is part of the binding.
+        // sha256("AB") != sha256("BA"): order is part of the binding.
         let forward = compute_auth_digest(b"A", b"B");
         let reversed = compute_auth_digest(b"B", b"A");
         assert_ne!(forward, reversed);
@@ -333,16 +333,16 @@ mod tests {
     //
     // compute_auth_digest emits a debug-level event with input byte-lengths
     // and the output digest. The raw `signature_payload` and
-    // `context_rule_ids_xdr` bytes must not appear in captured output — they
-    // may contain secret XDR. These tests install a scoped subscriber that
+    // `context_rule_ids_xdr` bytes must not appear in captured output because
+    // they may contain secret XDR. These tests install a scoped subscriber that
     // captures every event and assert the invariant.
     // -------------------------------------------------------------------------
 
     use stellar_agent_test_support::{CaptureWriter, assert_no_secret_bytes};
 
     /// Installs a debug-level JSON subscriber writing to `writer` for the
-    /// duration of `f`. `EnvFilter` is not used — the subscriber accepts
-    /// every level so `debug!` events land in the capture. Release builds
+    /// duration of `f`. `EnvFilter` is not used: the subscriber accepts
+    /// ERROR through DEBUG so `debug!` events land in the capture. Release builds
     /// strip `debug!` at compile time via `release_max_level_info`; the
     /// redaction property still holds in release because no event is emitted.
     fn with_capture<F: FnOnce()>(writer: CaptureWriter, f: F) {

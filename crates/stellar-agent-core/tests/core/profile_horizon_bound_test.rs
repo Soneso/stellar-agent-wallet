@@ -30,95 +30,9 @@
     reason = "test-only; panics and unwraps acceptable in integration tests"
 )]
 
-use std::io::Write as _;
 use stellar_agent_core::profile::loader::{
     MIRRORED_UPPER_BOUND_HORIZON_LEDGERS, ProfileLoadError, load_from_path,
 };
-
-// ── Helper ────────────────────────────────────────────────────────────────────
-
-/// Returns a minimal valid profile TOML with the `session_rule_max_horizon_ledgers`
-/// field set to `horizon_value`.
-///
-/// Uses u64 to allow writing u32::MAX (4,294,967,295) without overflow.
-fn toml_with_horizon(horizon_value: u64) -> String {
-    format!(
-        r#"version = 2
-chain_id = "stellar:testnet"
-session_rule_max_horizon_ledgers = {horizon_value}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#
-    )
-}
-
-/// Returns a minimal valid profile TOML WITHOUT the `session_rule_max_horizon_ledgers` field.
-const TOML_WITHOUT_HORIZON: &str = r#"version = 2
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#;
-
-/// Writes `content` to a temp file and returns `(file, path)`.
-///
-/// Caller must hold `_file` for the duration of the test (drop = delete).
-fn write_temp_toml(content: &str) -> (tempfile::NamedTempFile, std::path::PathBuf) {
-    let mut file = tempfile::NamedTempFile::new().expect("tempfile::NamedTempFile must succeed");
-    file.write_all(content.as_bytes())
-        .expect("write_all must succeed");
-    let path = file.path().to_owned();
-    (file, path)
-}
 
 // ── u32::MAX → InvalidHorizonBound ───────────────────────────────────────────
 
@@ -134,8 +48,11 @@ fn t7a_u32_max_horizon_rejected() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let toml = toml_with_horizon(u32::MAX as u64);
-    let (_file, path) = write_temp_toml(&toml);
+    let toml = super::minimal_profile_toml_with_field(
+        "session_rule_max_horizon_ledgers",
+        u64::from(u32::MAX),
+    );
+    let (_file, path) = super::write_temp_toml(&toml);
 
     let result = load_from_path("test-profile", &path, None);
 
@@ -174,7 +91,7 @@ fn t7e_field_absent_defaults_to_none() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (_file, path) = write_temp_toml(TOML_WITHOUT_HORIZON);
+    let (_file, path) = super::write_temp_toml(super::MINIMAL_PROFILE_TOML_BASE);
 
     let profile = load_from_path("test-profile", &path, None)
         .expect("profile without horizon field must be accepted");

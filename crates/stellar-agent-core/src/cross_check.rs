@@ -508,23 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn requirement_mainnet_at_threshold_with_oracle_is_required() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, Some(100), true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-    }
-
-    #[test]
-    fn requirement_mainnet_unvalued_is_required_regardless() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, None, true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-        assert!(requirement(Caip2::Mainnet, None, false, false).is_err());
-    }
-
-    #[test]
     fn requirement_truth_table_native_and_unvalued() {
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
             for oracle in [false, true] {

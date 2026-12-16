@@ -1483,23 +1483,57 @@ mod tests {
         AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g_to_bytes(g))))
     }
 
-    /// Builds a `TransactionV1Envelope` with the one operation `op`, the
-    /// transaction source `tx_source`, the given `memo`, fee 100, sequence
-    /// number 101, no preconditions and no signatures.
-    fn build_envelope(tx_source: &str, op: Operation, memo: Memo) -> TransactionEnvelope {
+    /// Builds a `TransactionV1Envelope` with explicit source, sequence,
+    /// operations, memo, fee 100, no preconditions, and no signatures.
+    fn build_envelope_with(
+        source_account: MuxedAccount,
+        seq_num: i64,
+        operations: Vec<Operation>,
+        memo: Memo,
+    ) -> TransactionEnvelope {
         let tx = Transaction {
-            source_account: g_to_muxed(tx_source),
+            source_account,
             fee: 100,
-            seq_num: SequenceNumber(101),
+            seq_num: SequenceNumber(seq_num),
             cond: stellar_xdr::Preconditions::None,
             memo,
-            operations: vec![op].try_into().expect("single op vec"),
+            operations: operations.try_into().expect("ops vec fits XDR limit"),
             ext: TransactionExt::V0,
         };
         TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: VecM::default(),
         })
+    }
+
+    /// Builds a `TransactionV1Envelope` with the one operation `op`, the
+    /// transaction source `tx_source`, the given `memo`, fee 100, sequence
+    /// number 101, no preconditions and no signatures.
+    fn build_envelope(tx_source: &str, op: Operation, memo: Memo) -> TransactionEnvelope {
+        build_envelope_with(g_to_muxed(tx_source), 101, vec![op], memo)
+    }
+
+    /// Builds a native XLM `Payment` operation to `DEST_G` with no op-level source.
+    fn native_payment_op(amount: i64) -> Operation {
+        Operation {
+            source_account: None,
+            body: OperationBody::Payment(PaymentOp {
+                destination: g_to_muxed(DEST_G),
+                asset: Asset::Native,
+                amount,
+            }),
+        }
+    }
+
+    fn usdc_alphanum4() -> stellar_xdr::AlphaNum4 {
+        stellar_xdr::AlphaNum4 {
+            asset_code: stellar_xdr::AssetCode4(*b"USDC"),
+            issuer: g_to_account_id(USDC_ISSUER_G),
+        }
+    }
+
+    fn usdc() -> Asset {
+        Asset::CreditAlphanum4(usdc_alphanum4())
     }
 
     /// Serialises a `TransactionEnvelope` to base64 XDR.
@@ -1544,14 +1578,7 @@ mod tests {
 
     #[test]
     fn happy_path_payment_xlm_with_text_memo() {
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000, // 1 XLM
-            }),
-        };
+        let op = native_payment_op(10_000_000); // 1 XLM
         let memo_bytes: StringM<28> = b"test-memo"
             .as_slice()
             .try_into()
@@ -1578,16 +1605,11 @@ mod tests {
     #[test]
     fn happy_path_payment_usdc_non_native() {
         use stellar_xdr::{AlphaNum4, AssetCode4};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
         let op = Operation {
             source_account: None,
             body: OperationBody::Payment(PaymentOp {
                 destination: g_to_muxed(DEST_G),
-                asset: Asset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                asset: usdc(),
                 amount: 50_000_000, // 5 USDC
             }),
         };
@@ -1734,27 +1756,18 @@ mod tests {
             id: 42,
             ed25519: Uint256(g_to_bytes(SOURCE_G)),
         });
-        let tx = Transaction {
-            source_account: muxed_src,
-            fee: 100,
-            seq_num: SequenceNumber(1),
-            cond: stellar_xdr::Preconditions::None,
-            memo: Memo::None,
-            operations: vec![Operation {
+        let env = build_envelope_with(
+            muxed_src,
+            1,
+            vec![Operation {
                 source_account: None,
                 body: OperationBody::CreateAccount(CreateAccountOp {
                     destination: g_to_account_id(DEST_G),
                     starting_balance: 5_000_000,
                 }),
-            }]
-            .try_into()
-            .expect("single op"),
-            ext: TransactionExt::V0,
-        };
-        let env = TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx,
-            signatures: VecM::default(),
-        });
+            }],
+            Memo::None,
+        );
         let xdr_b64 = to_b64(&env);
 
         let result = decode_authoritative_args(&xdr_b64, "stellar_create_account_commit").unwrap();
@@ -1793,21 +1806,7 @@ mod tests {
 
     #[test]
     fn unexpected_op_count_returns_typed_error() {
-        // Build an envelope with 0 operations by hand.
-        let tx = Transaction {
-            source_account: g_to_muxed(SOURCE_G),
-            fee: 100,
-            seq_num: SequenceNumber(1),
-            cond: stellar_xdr::Preconditions::None,
-            memo: Memo::None,
-            // Empty operations vector.
-            operations: VecM::default(),
-            ext: TransactionExt::V0,
-        };
-        let env = TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx,
-            signatures: VecM::default(),
-        });
+        let env = build_envelope_with(g_to_muxed(SOURCE_G), 1, Vec::new(), Memo::None);
         let xdr_b64 = to_b64(&env);
 
         let err = decode_authoritative_args(&xdr_b64, "stellar_pay_commit")
@@ -1828,14 +1827,7 @@ mod tests {
     #[test]
     fn memo_hash_returns_ok_with_null_memo() {
         use stellar_xdr::Hash;
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         let env = build_envelope(SOURCE_G, op, Memo::Hash(Hash([0xab_u8; 32])));
         let xdr_b64 = to_b64(&env);
 
@@ -1857,14 +1849,7 @@ mod tests {
     #[test]
     fn memo_return_returns_ok_with_null_memo() {
         use stellar_xdr::Hash;
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         let env = build_envelope(SOURCE_G, op, Memo::Return(Hash([0xcd_u8; 32])));
         let xdr_b64 = to_b64(&env);
 
@@ -1881,14 +1866,7 @@ mod tests {
 
     #[test]
     fn memo_id_retains_decimal_fact_with_null_legacy_memo() {
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         for (id, decimal) in [(0, "0"), (42, "42"), (u64::MAX, "18446744073709551615")] {
             let env = build_envelope(SOURCE_G, op.clone(), Memo::Id(id));
             let xdr_b64 = to_b64(&env);
@@ -2011,7 +1989,7 @@ mod tests {
                 },
             );
             for (memo, expected, requirement) in &cases {
-                for body in [
+                let mut bodies = vec![
                     OperationBody::Payment(PaymentOp {
                         destination: destination.clone(),
                         asset: Asset::Native,
@@ -2033,11 +2011,14 @@ mod tests {
                         dest_amount: 3,
                         path: Default::default(),
                     }),
-                    OperationBody::CreateAccount(CreateAccountOp {
+                ];
+                if id.is_none() {
+                    bodies.push(OperationBody::CreateAccount(CreateAccountOp {
                         destination: g_to_account_id(DEST_G),
                         starting_balance: 17,
-                    }),
-                ] {
+                    }));
+                }
+                for body in bodies {
                     let create = matches!(body, OperationBody::CreateAccount(_));
                     let tool = if create {
                         "stellar_create_account_commit"
@@ -2150,14 +2131,7 @@ mod tests {
             .expect("2 bytes is within the 28-byte limit");
         let memo = Memo::Text(memo_bytes);
 
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         let env = build_envelope(SOURCE_G, op, memo);
         let xdr_b64 = to_b64(&env);
 
@@ -2264,19 +2238,14 @@ mod tests {
     /// `dest_min`, the floor the recipient is guaranteed to receive.
     #[test]
     fn path_payment_strict_send_debit_is_send_side_not_dest_side() {
-        use stellar_xdr::{AlphaNum4, AssetCode4, PathPaymentStrictSendOp};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
+        use stellar_xdr::PathPaymentStrictSendOp;
         let op = Operation {
             source_account: None,
             body: OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
                 send_asset: Asset::Native,
                 send_amount: 5_000_000, // 0.5 XLM sent (the debit, authoritative for policy cap)
                 destination: g_to_muxed(DEST_G),
-                dest_asset: Asset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                dest_asset: usdc(),
                 dest_min: 4_900_000,
                 path: VecM::default(),
             }),
@@ -2311,19 +2280,14 @@ mod tests {
     /// asset the cap does not cover.
     #[test]
     fn path_payment_strict_receive_debit_is_send_side_not_dest_side() {
-        use stellar_xdr::{AlphaNum4, AssetCode4, PathPaymentStrictReceiveOp};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
+        use stellar_xdr::PathPaymentStrictReceiveOp;
         let op = Operation {
             source_account: None,
             body: OperationBody::PathPaymentStrictReceive(PathPaymentStrictReceiveOp {
                 send_asset: Asset::Native,
                 send_max: 6_000_000, // ceiling the signer authorizes (the debit)
                 destination: g_to_muxed(DEST_G),
-                dest_asset: Asset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                dest_asset: usdc(),
                 dest_amount: 5_000_000,
                 path: VecM::default(),
             }),
@@ -2353,14 +2317,7 @@ mod tests {
     /// `dest_amount_stroops`.
     #[test]
     fn plain_payment_carries_no_dest_fields() {
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(stellar_xdr::PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 1_000_000,
-            }),
-        };
+        let op = native_payment_op(1_000_000);
         let env = build_envelope(SOURCE_G, op, Memo::None);
         let xdr_b64 = to_b64(&env);
 
@@ -2384,16 +2341,11 @@ mod tests {
     /// Happy path: ChangeTrust with USDC (alphanum4) and explicit limit.
     #[test]
     fn change_trust_usdc_explicit_limit() {
-        use stellar_xdr::{AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
+        use stellar_xdr::{ChangeTrustAsset, ChangeTrustOp};
         let op = Operation {
             source_account: None,
             body: OperationBody::ChangeTrust(ChangeTrustOp {
-                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                line: ChangeTrustAsset::CreditAlphanum4(usdc_alphanum4()),
                 limit: 1_000_000_000, // 100 USDC at 7 decimals
             }),
         };
@@ -2412,16 +2364,11 @@ mod tests {
     /// "default unlimited trustline" sentinel value.
     #[test]
     fn change_trust_unlimited_limit_i64_max() {
-        use stellar_xdr::{AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
+        use stellar_xdr::{ChangeTrustAsset, ChangeTrustOp};
         let op = Operation {
             source_account: None,
             body: OperationBody::ChangeTrust(ChangeTrustOp {
-                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                line: ChangeTrustAsset::CreditAlphanum4(usdc_alphanum4()),
                 limit: i64::MAX, // unlimited
             }),
         };
@@ -2521,14 +2468,7 @@ mod tests {
     /// OperationKindMismatch.
     #[test]
     fn change_trust_tool_mismatch_payment_body() {
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         let env = build_envelope(SOURCE_G, op, Memo::None);
         let xdr_b64 = to_b64(&env);
 
@@ -2576,14 +2516,7 @@ mod tests {
     /// OperationKindMismatch.
     #[test]
     fn claim_tool_mismatch_payment_body() {
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 10_000_000,
-            }),
-        };
+        let op = native_payment_op(10_000_000);
         let env = build_envelope(SOURCE_G, op, Memo::None);
         let xdr_b64 = to_b64(&env);
 
@@ -2615,10 +2548,9 @@ mod tests {
     #[test]
     fn deep_sub_invocations_chain_is_rejected_before_stack_exhaustion() {
         use stellar_xdr::{
-            ContractId, Hash, InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo, Operation,
-            OperationBody, ScAddress, SequenceNumber, SorobanAuthorizationEntry,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-            TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM, WriteXdr,
+            ContractId, Hash, InvokeContractArgs, InvokeHostFunctionOp, Operation, OperationBody,
+            ScAddress, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+            SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
         };
 
         // Build a 600-deep chain ITERATIVELY to avoid recursive stack frames in
@@ -2665,25 +2597,16 @@ mod tests {
 
         // Build the TransactionEnvelope.
         let source_bytes = [1u8; 32];
-        let tx = stellar_xdr::Transaction {
-            source_account: stellar_xdr::MuxedAccount::Ed25519(Uint256(source_bytes)),
-            fee: 100,
-            seq_num: SequenceNumber(1),
-            cond: stellar_xdr::Preconditions::None,
-            memo: Memo::None,
-            operations: vec![invoke_op].try_into().expect("single op"),
-            ext: TransactionExt::V0,
-        };
-        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx,
-            signatures: VecM::default(),
-        });
+        let envelope = build_envelope_with(
+            stellar_xdr::MuxedAccount::Ed25519(Uint256(source_bytes)),
+            1,
+            vec![invoke_op],
+            Memo::None,
+        );
 
         // ENCODE with Limits::none(); write recursion at depth 600 fits the
         // test stack; this does NOT invoke the bounded read path.
-        let deep_b64 = envelope
-            .to_xdr_base64(Limits::none())
-            .expect("encoding a deep structure must succeed");
+        let deep_b64 = to_b64(&envelope);
 
         // Feed the encoded deep fixture through the BOUNDED production path.
         // This MUST return an Err (XdrDecode), not panic or SIGABRT.
@@ -2702,16 +2625,11 @@ mod tests {
     /// stellar_trustline_commit is rejected by stellar_pay_commit tool.
     #[test]
     fn change_trust_body_rejected_by_pay_tool() {
-        use stellar_xdr::{AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp};
-        let mut code_bytes = [0u8; 4];
-        code_bytes[..4].copy_from_slice(b"USDC");
+        use stellar_xdr::{ChangeTrustAsset, ChangeTrustOp};
         let op = Operation {
             source_account: None,
             body: OperationBody::ChangeTrust(ChangeTrustOp {
-                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4(code_bytes),
-                    issuer: g_to_account_id(USDC_ISSUER_G),
-                }),
+                line: ChangeTrustAsset::CreditAlphanum4(usdc_alphanum4()),
                 limit: i64::MAX,
             }),
         };
@@ -2729,14 +2647,6 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────────
     // classic_summary
     // ─────────────────────────────────────────────────────────────────────────
-
-    fn usdc() -> Asset {
-        use stellar_xdr::{AlphaNum4, AssetCode4};
-        Asset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(*b"USDC"),
-            issuer: g_to_account_id(USDC_ISSUER_G),
-        })
-    }
 
     /// The summary of a payment carries the values the policy decoder
     /// evaluates for the same envelope, plus the memo, fee and sequence.
@@ -2861,16 +2771,8 @@ mod tests {
     #[test]
     fn classic_summary_memo_kinds_name_themselves() {
         let pay = |memo| {
-            let op = Operation {
-                source_account: None,
-                body: OperationBody::Payment(PaymentOp {
-                    destination: g_to_muxed(DEST_G),
-                    asset: Asset::Native,
-                    amount: 1,
-                }),
-            };
             classic_summary(
-                &to_b64(&build_envelope(SOURCE_G, op, memo)),
+                &to_b64(&build_envelope(SOURCE_G, native_payment_op(1), memo)),
                 ClassicTransactionKind::Payment,
             )
             .unwrap()
@@ -2925,14 +2827,7 @@ mod tests {
             );
         }
 
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: g_to_muxed(DEST_G),
-                asset: Asset::Native,
-                amount: 1,
-            }),
-        };
+        let op = native_payment_op(1);
         let memo = Memo::Text(vec![0xff, 0xfe].try_into().unwrap());
         let xdr_b64 = to_b64(&build_envelope(SOURCE_G, op.clone(), memo));
         assert!(matches!(

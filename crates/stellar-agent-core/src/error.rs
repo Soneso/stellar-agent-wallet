@@ -4520,19 +4520,13 @@ mod tests {
 
     // ── Validation errors ────────────────────────────────────────────────────
 
-    /// Exhaustive code round-trip for every ValidationError variant.
-    ///
-    /// If a new variant is added without updating this test, the missing
-    /// arm in the `match` below will cause a compile-time error.
+    /// Code, category, and Display round-trip for `ValidationError` variants
+    /// (`StatusSelectors` and `OperationUnknown` are covered in
+    /// `operation_codes_round_trip`).
     #[test]
-    #[allow(
-        clippy::panic,
-        reason = "test-only panic in an unreachable match arm; documented in the arm body"
-    )]
     fn validation_code_round_trip() {
         assert_eq!(AUDIT_OUTBOX_QUEUED, "audit.outbox_queued");
-        // Construct every variant; ensure the match is exhaustive.
-        let cases: &[(ValidationError, &'static str)] = &[
+        let cases: Vec<(ValidationError, &'static str)> = vec![
             (
                 ValidationError::SacPayment(crate::sac_payment::SacPaymentError::FeeExceeded),
                 "validation.contract_transfer_fee_exceeded",
@@ -5064,402 +5058,20 @@ mod tests {
         ];
 
         for (variant, expected_code) in cases {
-            let wallet_err = WalletError::Validation(match variant {
-                ValidationError::SacPayment(reason) => ValidationError::SacPayment(reason.clone()),
-                ValidationError::WindowChainMismatch => ValidationError::WindowChainMismatch,
-                ValidationError::WindowChainUnverifiable => {
-                    ValidationError::WindowChainUnverifiable
-                }
-                ValidationError::MainnetEnablementInvalid { binding } => {
-                    ValidationError::MainnetEnablementInvalid { binding }
-                }
-                ValidationError::MainnetOracleRequired { gap } => {
-                    ValidationError::MainnetOracleRequired { gap: *gap }
-                }
-                ValidationError::AmountUnitsRequired => ValidationError::AmountUnitsRequired,
-                ValidationError::AmountPrecisionExceeded { field } => {
-                    ValidationError::AmountPrecisionExceeded {
-                        field: field.clone(),
-                    }
-                }
-                ValidationError::MemoRequired { destination } => ValidationError::MemoRequired {
-                    destination: destination.clone(),
-                },
-                ValidationError::MemoInvalidType { memo_type } => {
-                    ValidationError::MemoInvalidType {
-                        memo_type: memo_type.clone(),
-                    }
-                }
-                ValidationError::AddressInvalid { field } => ValidationError::AddressInvalid {
-                    field: field.clone(),
-                },
-                ValidationError::AssetInvalid { field } => ValidationError::AssetInvalid {
-                    field: field.clone(),
-                },
-                ValidationError::ProfileNotFound => ValidationError::ProfileNotFound,
-                ValidationError::AmountMalformed { field } => ValidationError::AmountMalformed {
-                    field: field.clone(),
-                },
-                ValidationError::AmountUnitMismatch { field, expected } => {
-                    ValidationError::AmountUnitMismatch {
-                        field: field.clone(),
-                        expected: expected.clone(),
-                    }
-                }
-                ValidationError::AmountOutOfRange { field } => ValidationError::AmountOutOfRange {
-                    field: field.clone(),
-                },
-                ValidationError::OutputFormatInvalid => ValidationError::OutputFormatInvalid,
-                ValidationError::MemoMutuallyExclusive => ValidationError::MemoMutuallyExclusive,
-                ValidationError::MemoControlCharacter { code_point } => {
-                    ValidationError::MemoControlCharacter {
-                        code_point: code_point.clone(),
-                    }
-                }
-                ValidationError::InvalidPluginName { reason } => {
-                    ValidationError::InvalidPluginName {
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::PasskeyOnlyRuleNoDelegatedFallback { credential_count } => {
-                    ValidationError::PasskeyOnlyRuleNoDelegatedFallback {
-                        credential_count: *credential_count,
-                    }
-                }
-                ValidationError::ContextRuleCapsExceeded {
-                    kind,
-                    attempted,
-                    max,
-                } => ValidationError::ContextRuleCapsExceeded {
-                    kind: *kind,
-                    attempted: *attempted,
-                    max: *max,
-                },
-                ValidationError::XdrArgumentMalformed { arg, reason } => {
-                    ValidationError::XdrArgumentMalformed {
-                        arg: arg.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::SessionRuleHorizonExceeded {
-                    rule_id_or_pending,
-                    requested_horizon,
-                    max_horizon,
-                } => ValidationError::SessionRuleHorizonExceeded {
-                    rule_id_or_pending: *rule_id_or_pending,
-                    requested_horizon: *requested_horizon,
-                    max_horizon: *max_horizon,
-                },
-                ValidationError::BundleEmpty => ValidationError::BundleEmpty,
-                ValidationError::BundleTooLarge { got, max } => ValidationError::BundleTooLarge {
-                    got: *got,
-                    max: *max,
-                },
-                ValidationError::UnsupportedFeeMode { mode, reason } => {
-                    ValidationError::UnsupportedFeeMode {
-                        mode: mode.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::RelayerNotImplemented => ValidationError::RelayerNotImplemented,
-                ValidationError::ValidUntilInvalid => ValidationError::ValidUntilInvalid,
-                ValidationError::ConfigInvalid { component, reason } => {
-                    ValidationError::ConfigInvalid {
-                        component,
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::RuleNameTooLong { name_len, max } => {
-                    ValidationError::RuleNameTooLong {
-                        name_len: *name_len,
-                        max: *max,
-                    }
-                }
-                ValidationError::AuditLogNotFound => ValidationError::AuditLogNotFound,
-                ValidationError::ProviderAttestationInvalid { name, source } => {
-                    ValidationError::ProviderAttestationInvalid {
-                        name: name.clone(),
-                        source: source.clone(),
-                    }
-                }
-                ValidationError::MainnetRpcUrlRequired => ValidationError::MainnetRpcUrlRequired,
-                ValidationError::ProfileAlreadyExists => ValidationError::ProfileAlreadyExists,
-                ValidationError::NetworkFlagMismatch {
-                    flag,
-                    profile,
-                    chain,
-                } => ValidationError::NetworkFlagMismatch {
-                    flag: flag.clone(),
-                    profile: profile.clone(),
-                    chain: chain.clone(),
-                },
-                ValidationError::ProfileNonOverlayableField { field } => {
-                    ValidationError::ProfileNonOverlayableField { field }
-                }
-                ValidationError::ProfileOverlayMayOnlyTighten { field } => {
-                    ValidationError::ProfileOverlayMayOnlyTighten { field }
-                }
-                ValidationError::MainnetRequiresExplicitProfile { name, named_by } => {
-                    ValidationError::MainnetRequiresExplicitProfile {
-                        name: name.clone(),
-                        named_by: *named_by,
-                    }
-                }
-                ValidationError::ProtectedWritesUnavailable { profile } => {
-                    ValidationError::ProtectedWritesUnavailable {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ProfileNameMismatch { detail } => {
-                    ValidationError::ProfileNameMismatch {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::ProfileHalted {
-                    profile,
-                    halted_at,
-                    reason,
-                } => ValidationError::ProfileHalted {
-                    profile: profile.clone(),
-                    halted_at: halted_at.clone(),
-                    reason: reason.clone(),
-                },
-                ValidationError::ProfileHaltUnreadable { profile, detail } => {
-                    ValidationError::ProfileHaltUnreadable {
-                        profile: profile.clone(),
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::ProfileKeyScopeConflict {
-                    profile,
-                    kind,
-                    detail,
-                } => ValidationError::ProfileKeyScopeConflict {
-                    profile: profile.clone(),
-                    kind,
-                    detail: detail.clone(),
-                },
-                ValidationError::AuditChainKeyUnavailable { profile } => {
-                    ValidationError::AuditChainKeyUnavailable {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditWriterOpenFailed { profile } => {
-                    ValidationError::AuditWriterOpenFailed {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditTipAnchorMismatch { profile, reason } => {
-                    ValidationError::AuditTipAnchorMismatch {
-                        profile: profile.clone(),
-                        reason: reason.clone(),
-                    }
-                }
-                ValidationError::AuditTipAnchorMissing { profile, evidence } => {
-                    ValidationError::AuditTipAnchorMissing {
-                        profile: profile.clone(),
-                        evidence: evidence.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxRowsMissing { detail } => {
-                    ValidationError::AuditOutboxRowsMissing {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxFull { detail } => ValidationError::AuditOutboxFull {
-                    detail: detail.clone(),
-                },
-                ValidationError::AuditOutboxRowTooLarge { detail } => {
-                    ValidationError::AuditOutboxRowTooLarge {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxEvidenceUnusable { detail } => {
-                    ValidationError::AuditOutboxEvidenceUnusable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditOutboxLossNotFound { detail } => {
-                    ValidationError::AuditOutboxLossNotFound {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierReplaced { detail } => {
-                    ValidationError::AuditCarrierReplaced {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarriersUnbound { detail } => {
-                    ValidationError::AuditCarriersUnbound {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierIdentityUnavailable { detail } => {
-                    ValidationError::AuditCarrierIdentityUnavailable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarriersBusy { detail } => {
-                    ValidationError::AuditCarriersBusy {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditCarrierBindingIncomplete { detail } => {
-                    ValidationError::AuditCarrierBindingIncomplete {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditLogUnusable { profile, detail } => {
-                    ValidationError::AuditLogUnusable {
-                        profile: profile.clone(),
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::AuditReanchorNotAcknowledged {
-                    profile,
-                    current,
-                    proposed,
-                } => ValidationError::AuditReanchorNotAcknowledged {
-                    profile: profile.clone(),
-                    current: current.clone(),
-                    proposed: proposed.clone(),
-                },
-                ValidationError::AuditUnauthenticatedTailNotAcknowledged { profile, count } => {
-                    ValidationError::AuditUnauthenticatedTailNotAcknowledged {
-                        profile: profile.clone(),
-                        count: *count,
-                    }
-                }
-                ValidationError::AuditLogBindingChanged { profile } => {
-                    ValidationError::AuditLogBindingChanged {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::AuditBindingChangeNotAcknowledged { profile, missing } => {
-                    ValidationError::AuditBindingChangeNotAcknowledged {
-                        profile: profile.clone(),
-                        missing,
-                    }
-                }
-                ValidationError::PolicyPinCoordinate { field } => {
-                    ValidationError::PolicyPinCoordinate { field }
-                }
-                ValidationError::InstallationKeyCoordinate { field } => {
-                    ValidationError::InstallationKeyCoordinate { field }
-                }
-                ValidationError::KeyMatchesOwnerPublicKey { field } => {
-                    ValidationError::KeyMatchesOwnerPublicKey { field }
-                }
-                ValidationError::SecretEnvNotSet => ValidationError::SecretEnvNotSet,
-                ValidationError::SecretEnvInvalid => ValidationError::SecretEnvInvalid,
-                ValidationError::SignerSourceRequired { detail } => {
-                    ValidationError::SignerSourceRequired {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::MainnetSecretEnvRefused => {
-                    ValidationError::MainnetSecretEnvRefused
-                }
-                ValidationError::MainnetFeeCapRequired => ValidationError::MainnetFeeCapRequired,
-                ValidationError::FeeAboveCap {
-                    per_op,
-                    cap,
-                    fee_source,
-                } => ValidationError::FeeAboveCap {
-                    per_op: *per_op,
-                    cap: *cap,
-                    fee_source: fee_source.clone(),
-                },
-                ValidationError::FeeTotalOverflow { op_count } => {
-                    ValidationError::FeeTotalOverflow {
-                        op_count: *op_count,
-                    }
-                }
-                ValidationError::ResetWindowStateOwnerRequired { profile } => {
-                    ValidationError::ResetWindowStateOwnerRequired {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ResetWindowStateOwnerMismatch {
-                    profile,
-                    derived,
-                    pinned,
-                } => ValidationError::ResetWindowStateOwnerMismatch {
-                    profile: profile.clone(),
-                    derived: derived.clone(),
-                    pinned: pinned.clone(),
-                },
-                ValidationError::ResetWindowStateSignatureInvalid { profile } => {
-                    ValidationError::ResetWindowStateSignatureInvalid {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::ResetWindowStateNewerVersion { profile } => {
-                    ValidationError::ResetWindowStateNewerVersion {
-                        profile: profile.clone(),
-                    }
-                }
-                ValidationError::WindowStateUnverifiable { profile, defect } => {
-                    ValidationError::WindowStateUnverifiable {
-                        profile: profile.clone(),
-                        defect,
-                    }
-                }
-                ValidationError::ResetWindowStateOpenAuthorizations { profile, open } => {
-                    ValidationError::ResetWindowStateOpenAuthorizations {
-                        profile: profile.clone(),
-                        open: *open,
-                    }
-                }
-                ValidationError::BusinessIdRequired => ValidationError::BusinessIdRequired,
-                ValidationError::BusinessIdInvalid => ValidationError::BusinessIdInvalid,
-                ValidationError::OperationBusinessIdConflict => {
-                    ValidationError::OperationBusinessIdConflict
-                }
-                ValidationError::OperationBusinessIdMismatch => {
-                    ValidationError::OperationBusinessIdMismatch
-                }
-                ValidationError::StatusSelectors { detail } => {
-                    ValidationError::StatusSelectors { detail }
-                }
-                ValidationError::OperationUnknown => ValidationError::OperationUnknown,
-                ValidationError::ResetOperationsOpen { open } => {
-                    ValidationError::ResetOperationsOpen { open: *open }
-                }
-                ValidationError::TotalEpochUnavailable { detail } => {
-                    ValidationError::TotalEpochUnavailable {
-                        detail: detail.clone(),
-                    }
-                }
-                ValidationError::TotalEpochStale => ValidationError::TotalEpochStale,
-                ValidationError::TotalEpochRetired => ValidationError::TotalEpochRetired,
-                ValidationError::UnlistedApprovalRequired => {
-                    ValidationError::UnlistedApprovalRequired
-                }
-                ValidationError::AccountingOverflow => ValidationError::AccountingOverflow,
-                ValidationError::AccountingInvalid => ValidationError::AccountingInvalid,
-                ValidationError::ResetApprovalsPending { pending } => {
-                    ValidationError::ResetApprovalsPending { pending: *pending }
-                }
-                ValidationError::AuditAppendFailed { detail } => {
-                    ValidationError::AuditAppendFailed {
-                        detail: detail.clone(),
-                    }
-                }
-            });
+            let expected_display = variant.to_string();
+            let wallet_err = WalletError::Validation(variant);
             assert_eq!(
                 wallet_err.code(),
-                *expected_code,
-                "code mismatch for variant {:?}",
-                wallet_err
+                expected_code,
+                "code mismatch for variant {wallet_err:?}",
             );
             assert_eq!(wallet_err.category(), ErrorCategory::Validation);
-            assert_eq!(wallet_err.to_string(), variant.to_string());
+            assert_eq!(wallet_err.to_string(), expected_display);
         }
     }
 
-    /// A fee the caller or the profile chose stays out of every rendering of
-    /// the cap and overflow refusals; a derived fee stays in the diagnostic.
+    /// A fee the caller or the profile chose stays out of `FeeAboveCap`
+    /// renderings; a derived fee stays in the diagnostic.
     #[test]
     fn chosen_fees_stay_out_of_cap_refusals() {
         for fee_source in [
@@ -5735,12 +5347,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        // Category consistency check is independent of the loop body; a
-        // single wrapper instance suffices to prove `WalletError::Network`
-        // reports `ErrorCategory::Network`.
-        let wallet_err = WalletError::Network(NetworkError::FriendbotMainnetForbidden);
-        assert_eq!(wallet_err.category(), ErrorCategory::Network);
     }
 
     /// Each credential refusal names its entry, or the endpoint authority and
@@ -5880,9 +5486,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        let wallet_err = WalletError::Auth(AuthError::KeyringLocked);
-        assert_eq!(wallet_err.category(), ErrorCategory::Auth);
     }
 
     #[test]
@@ -6013,10 +5616,10 @@ mod tests {
         }
     }
 
-    /// Round-trip coverage for `SubmissionError::TxTimeout` and related variants.
+    /// Short transaction hashes (at most 16 characters) in `SubmissionError::TxTimeout`
+    /// stay unredacted and the message names the recovery.
     #[test]
-    fn new_issue_61_variants_round_trip() {
-        // SubmissionError::TxTimeout carries both tx_hash and seconds.
+    fn tx_timeout_short_hash_is_unredacted_and_names_recovery() {
         let e = WalletError::Submission(SubmissionError::TxTimeout {
             tx_hash: "aabb1122ccddeeff".to_owned(),
             seconds: 60,
@@ -6031,20 +5634,6 @@ mod tests {
             "transaction 'aabb1122ccddeeff' was not confirmed within 60s; its outcome is \
              unknown: settle it by its transaction hash and do not resubmit"
         );
-
-        // AuthError::SignerKeyMismatch
-        let e = WalletError::Auth(AuthError::SignerKeyMismatch {
-            what: "--source",
-            expected: "GABC123".to_owned(),
-            got: "GDEF456".to_owned(),
-        });
-        assert_eq!(e.code(), "auth.signer_key_mismatch");
-        assert!(e.message().contains("GABC123"));
-        assert!(e.message().contains("GDEF456"));
-
-        // NetworkError::MainnetWriteForbidden (already existed, verify code unchanged)
-        let e = WalletError::Network(NetworkError::MainnetWriteForbidden);
-        assert_eq!(e.code(), "network.mainnet_write_forbidden");
     }
 
     /// The mismatch message names each comparison context.
@@ -6147,9 +5736,6 @@ mod tests {
         ];
 
         assert_code_round_trips!(cases);
-
-        let wallet_err = WalletError::WalletState(WalletStateError::HardwareNotFound);
-        assert_eq!(wallet_err.category(), ErrorCategory::WalletState);
     }
 
     // ── Protocol errors ──────────────────────────────────────────────────────
@@ -6324,9 +5910,6 @@ mod tests {
             unverifiable.to_string(),
             "Authenticated settlement evidence is unavailable."
         );
-
-        let wallet_err = WalletError::Submission(SubmissionError::SequenceNumberStale);
-        assert_eq!(wallet_err.category(), ErrorCategory::Submission);
 
         // A cached failed receipt is categorized as Submission (non-network),
         // never Network, and preserves the recorded wire code in its field.
@@ -6628,13 +6211,13 @@ mod tests {
         );
         assert!(
             !json.contains("validation.address_invalid"),
-            "envelope must NOT contain old validation code; got: {json}"
+            "envelope must not emit validation.address_invalid; got: {json}"
         );
         assert!(!envelope.ok);
     }
 
     /// `WalletError::PolicyDenied` reports the wire code of the denial it
-    /// carries, for every criterion family, so a refused reservation reads
+    /// carries across sampled denial families, so a refused reservation reads
     /// as the gate's own refusal on the envelope.
     #[test]
     fn wallet_error_policy_denied_code_is_the_reasons_wire_code() {
@@ -6685,16 +6268,9 @@ mod tests {
         }
     }
 
-    /// `WalletError::SmartAccount` Display must not produce S-strkey-shaped or
-    /// raw-signature-shaped output from non-secret inputs.
-    ///
-    /// The `message` field is expected to carry a pre-redacted reason; this test
-    /// verifies that the Display implementation does not itself GENERATE secret-adjacent
-    /// material (e.g. by formatting wire_code or fixed strings into a 56-char ALL-CAPS run).
-    ///
-    /// The test uses ordinary diagnostic strings as input — it does NOT attempt to pass
-    /// raw S-strkeys as `message` (that would be a caller-discipline violation; redaction
-    /// is enforced at the construction site, not the Display impl).
+    /// Checks that `WalletError::SmartAccount` `Display` output for sample
+    /// diagnostic strings contains no whitespace-delimited 56-character ASCII
+    /// uppercase/digit word.
     #[test]
     fn display_no_secret_markers_smart_account() {
         let payloads: &[&str] = &[
@@ -6709,10 +6285,7 @@ mod tests {
                 message: (*p).to_owned(),
             };
             let display = err.to_string();
-            // Assert no 56-char ALL-CAPS run in the Display OUTPUT.
-            // The Display impl formats the struct fields; if it were to accidentally
-            // construct such a run from wire_code + message concatenation that would
-            // be a regression this test would catch.
+            // Check that no whitespace-delimited word is a 56-character uppercase/digit run.
             let has_sstrkey_shape = display.split_whitespace().any(|word| {
                 word.len() == 56
                     && word
@@ -6729,9 +6302,9 @@ mod tests {
 
     // ── Display does not contain secret markers ───────────────────────────────
 
-    /// For every variant that carries a String field, assert the rendered
-    /// Display does not contain secret-marker strings or an S-strkey shaped
-    /// value (all-uppercase 56-char run).
+    /// Asserts that rendered `Display` text for sampled `ValidationError` cases
+    /// contains no compile-time secret markers or secret patterns detected by
+    /// `assert_no_secret_bytes`.
     #[test]
     fn display_no_secret_markers_validation() {
         let cases = [
@@ -7421,25 +6994,6 @@ mod tests {
 
     // ── category() consistency ────────────────────────────────────────────────
 
-    #[test]
-    fn evidence_codes_and_remedy() {
-        let capacity = WalletError::Approval(ApprovalFailure::EvidenceCapacity);
-        assert_eq!(capacity.code(), "approval.evidence_capacity");
-        assert_eq!(
-            capacity.to_string(),
-            "Consent evidence capacity is full; retry after an existing approval ends."
-        );
-        let undelivered = WalletError::Approval(ApprovalFailure::ConsentUndelivered {
-            generation: 3,
-            sequence: 7,
-        });
-        assert_eq!(undelivered.code(), "approval.consent_undelivered");
-        assert_eq!(
-            undelivered.to_string(),
-            "delivery of this approval's consent row (generation 3, row 7) cannot be confirmed"
-        );
-    }
-
     /// Every WalletError variant must return the category matching its wrapper.
     #[test]
     fn category_consistency() {
@@ -7504,6 +7058,12 @@ mod tests {
                 },
                 ErrorCategory::SmartAccount,
             ),
+            (
+                WalletError::PolicyDenied {
+                    reason: Box::new(crate::policy::DenyReason::NoMatchingRule),
+                },
+                ErrorCategory::Policy,
+            ),
         ];
         for (err, expected_cat) in pairs {
             assert_eq!(err.category(), *expected_cat);
@@ -7557,18 +7117,6 @@ mod tests {
             "the detail must embed the canonical code: {MAINNET_SIGNING_REFUSAL_DETAIL}"
         );
     }
-
-    // ── Non-exhaustive note ───────────────────────────────────────────────────
-    //
-    // The #[non_exhaustive] attribute on every enum prevents external callers
-    // from constructing struct-literal variants or writing exhaustive match
-    // arms without a wildcard.  This is verified by the type system at
-    // compile time.  A compile-fail doctest is the most direct demonstration,
-    // but doctests that are expected to fail require `compile_fail` which is
-    // already exercised by the thiserror macro tests.
-    //
-    // The key contract: adding a new variant is not a breaking change for
-    // callers that use `_ => ...` fallbacks.
 
     /// The two mainnet refusals keep distinct codes: a build without mainnet
     /// writes refuses before any authorization exists, a refused

@@ -64,23 +64,11 @@ use super::fact::{FACT_LABEL_ENABLEMENT, FactDigest};
 /// fn inspect(p: &EnablementRecord) { let _ = &p.profile; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
-/// ```
-///
 /// The `endpoint_host` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::enablement::EnablementRecord;
 /// fn inspect(p: &EnablementRecord) { let _ = &p.endpoint_host; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
 /// ```
 ///
 /// The `oracle_host` field cannot be projected outside this crate.
@@ -90,23 +78,11 @@ use super::fact::{FACT_LABEL_ENABLEMENT, FactDigest};
 /// fn inspect(p: &EnablementRecord) { let _ = &p.oracle_host; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
-/// ```
-///
 /// The `nonce_digest` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::enablement::EnablementRecord;
 /// fn inspect(p: &EnablementRecord) { let _ = &p.nonce_digest; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
 /// ```
 ///
 /// The `policy_sequence` field cannot be projected outside this crate.
@@ -116,23 +92,11 @@ use super::fact::{FACT_LABEL_ENABLEMENT, FactDigest};
 /// fn inspect(p: &EnablementRecord) { let _ = &p.policy_sequence; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
-/// ```
-///
 /// The `fee_cap` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::enablement::EnablementRecord;
 /// fn inspect(p: &EnablementRecord) { let _ = &p.fee_cap; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
 /// ```
 ///
 /// The `authorization_ttl` field cannot be projected outside this crate.
@@ -142,23 +106,11 @@ use super::fact::{FACT_LABEL_ENABLEMENT, FactDigest};
 /// fn inspect(p: &EnablementRecord) { let _ = &p.authorization_ttl; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
-/// ```
-///
 /// The `thresholds` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::mainnet::enablement::EnablementRecord;
 /// fn inspect(p: &EnablementRecord) { let _ = &p.thresholds; }
-/// ```
-///
-/// ```
-/// use stellar_agent_core::mainnet::enablement::EnablementRecord;
-/// fn need(_: Option<EnablementRecord>) {}
-/// need(None);
 /// ```
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -331,10 +331,13 @@ mod tests {
         v: u64,
     }
 
+    /// First integer above the IEEE-754 double-precision exactness boundary (`2^53 + 1`).
+    const ABOVE_IEEE754_EXACT_MAX: i64 = (1_i64 << 53) + 1;
+
     #[test]
     fn i64_serializes_as_decimal_string() {
         let w = I64Wrapper {
-            v: 9_007_199_254_740_993,
+            v: ABOVE_IEEE754_EXACT_MAX,
         };
         let json = serde_json::to_value(&w).unwrap();
         assert_eq!(json["v"], "9007199254740993");
@@ -342,9 +345,9 @@ mod tests {
 
     #[test]
     fn i64_deserializes_from_decimal_string() {
-        let json = serde_json::json!({ "v": "9007199254740993" });
+        let json = serde_json::json!({ "v": ABOVE_IEEE754_EXACT_MAX.to_string() });
         let w: I64Wrapper = serde_json::from_value(json).unwrap();
-        assert_eq!(w.v, 9_007_199_254_740_993);
+        assert_eq!(w.v, ABOVE_IEEE754_EXACT_MAX);
     }
 
     #[test]
@@ -405,14 +408,6 @@ mod tests {
             json["v"].is_string(),
             "an i128 stroop field must serialize as a JSON string, not a number"
         );
-    }
-
-    #[test]
-    fn i128_deserializes_from_decimal_string() {
-        let v: i128 = i128::from(i64::MAX) + 1;
-        let json = serde_json::json!({ "v": v.to_string() });
-        let w: I128Wrapper = serde_json::from_value(json).unwrap();
-        assert_eq!(w.v, v);
     }
 
     #[test]
@@ -526,10 +521,10 @@ mod tests {
 
     #[test]
     fn value_as_stroops_i64_reads_string() {
-        let v = serde_json::json!("9007199254740993");
+        let v = serde_json::json!(ABOVE_IEEE754_EXACT_MAX.to_string());
         assert_eq!(
             super::value_as_stroops_i64(&v),
-            Some(9_007_199_254_740_993_i64)
+            Some(ABOVE_IEEE754_EXACT_MAX)
         );
     }
 

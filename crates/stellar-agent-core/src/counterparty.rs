@@ -95,14 +95,7 @@ mod tests {
 
         // Total-length cap (separate from label cap): 5 labels of 63 bytes + 4 dots = 319 bytes.
         // Each label is within the 63-byte label cap, so this exercises the 255-byte total cap.
-        let too_long_total = format!(
-            "{}.{}.{}.{}.{}",
-            "a".repeat(63),
-            "b".repeat(63),
-            "c".repeat(63),
-            "d".repeat(63),
-            "e".repeat(63),
-        );
+        let too_long_total = repeated_label_domain(&[63; 5]);
         assert_eq!(too_long_total.len(), 319);
         assert!(!is_valid_ldh_home_domain(&too_long_total));
     }

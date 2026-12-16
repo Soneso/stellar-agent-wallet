@@ -31,9 +31,8 @@ mod tests {
 
     use super::*;
 
-    /// Asserts the exact discriminant name string for ALL 23 stable `ScVal`
-    /// variants.  A constant-returning implementation would be caught because
-    /// at most one variant can return any single string.
+    /// Asserts the exact discriminant name string for all 23 stable `ScVal`
+    /// variants.
     #[test]
     fn scval_variant_name_exact_name_for_all_23_variants() {
         use stellar_xdr::{
@@ -42,45 +41,33 @@ mod tests {
             Uint256,
         };
 
-        // Bool
         assert_eq!(scval_variant_name(&ScVal::Bool(true)), "Bool");
         assert_eq!(scval_variant_name(&ScVal::Bool(false)), "Bool");
-        // Void
         assert_eq!(scval_variant_name(&ScVal::Void), "Void");
-        // Error: ScError is an enum; use the Value(ScErrorCode) variant.
         assert_eq!(
             scval_variant_name(&ScVal::Error(ScError::Value(ScErrorCode::InvalidInput))),
             "Error"
         );
-        // U32
         assert_eq!(scval_variant_name(&ScVal::U32(0)), "U32");
-        // I32
         assert_eq!(scval_variant_name(&ScVal::I32(0)), "I32");
-        // U64
         assert_eq!(scval_variant_name(&ScVal::U64(0)), "U64");
-        // I64
         assert_eq!(scval_variant_name(&ScVal::I64(0)), "I64");
-        // Timepoint
         assert_eq!(
             scval_variant_name(&ScVal::Timepoint(TimePoint(0))),
             "Timepoint"
         );
-        // Duration
         assert_eq!(
             scval_variant_name(&ScVal::Duration(Duration(0))),
             "Duration"
         );
-        // U128
         assert_eq!(
             scval_variant_name(&ScVal::U128(UInt128Parts { hi: 0, lo: 0 })),
             "U128"
         );
-        // I128
         assert_eq!(
             scval_variant_name(&ScVal::I128(Int128Parts { hi: 0, lo: 0 })),
             "I128"
         );
-        // U256
         assert_eq!(
             scval_variant_name(&ScVal::U256(UInt256Parts {
                 hi_hi: 0,
@@ -90,7 +77,6 @@ mod tests {
             })),
             "U256"
         );
-        // I256
         assert_eq!(
             scval_variant_name(&ScVal::I256(Int256Parts {
                 hi_hi: 0,
@@ -100,53 +86,42 @@ mod tests {
             })),
             "I256"
         );
-        // Bytes
         assert_eq!(
             scval_variant_name(&ScVal::Bytes(ScBytes(vec![].try_into().unwrap()))),
             "Bytes"
         );
-        // String
         assert_eq!(
             scval_variant_name(&ScVal::String(ScString("x".try_into().unwrap()))),
             "String"
         );
-        // Symbol
         assert_eq!(
             scval_variant_name(&ScVal::Symbol(ScSymbol("x".try_into().unwrap()))),
             "Symbol"
         );
-        // Vec (None)
         assert_eq!(scval_variant_name(&ScVal::Vec(None)), "Vec");
-        // Vec (Some empty)
         assert_eq!(
             scval_variant_name(&ScVal::Vec(Some(ScVec(vec![].try_into().unwrap())))),
             "Vec"
         );
-        // Map (None)
         assert_eq!(scval_variant_name(&ScVal::Map(None)), "Map");
-        // Map (Some empty)
         assert_eq!(
             scval_variant_name(&ScVal::Map(Some(ScMap(vec![].try_into().unwrap())))),
             "Map"
         );
-        // Address: an all-zero Ed25519 public key (account address).
         assert_eq!(
             scval_variant_name(&ScVal::Address(ScAddress::Account(stellar_xdr::AccountId(
                 stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256([0u8; 32],))
             )))),
             "Address"
         );
-        // LedgerKeyContractInstance (unit variant, no inner value).
         assert_eq!(
             scval_variant_name(&ScVal::LedgerKeyContractInstance),
             "LedgerKeyContractInstance"
         );
-        // LedgerKeyNonce: ScVal::LedgerKeyNonce(ScNonceKey { nonce: i64 }).
         assert_eq!(
             scval_variant_name(&ScVal::LedgerKeyNonce(ScNonceKey { nonce: 0 })),
             "LedgerKeyNonce"
         );
-        // ContractInstance
         assert_eq!(
             scval_variant_name(&ScVal::ContractInstance(ScContractInstance {
                 executable: ContractExecutable::StellarAsset,

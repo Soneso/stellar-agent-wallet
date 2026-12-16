@@ -1,6 +1,5 @@
 //! Unit and integration tests for [`super`] (the `observability` module).
 //!
-//! Split out from `mod.rs` because the module exceeds ~400 lines.
 //! `super::*` glob-imports every production item including private helpers
 //! used by the redaction invariants.
 
@@ -112,9 +111,8 @@ fn redacted_strkey_deserialize_round_trip_is_serde_transparent() {
     assert_eq!(reserialised, json);
 }
 
-/// `RedactedStrkey` derives `Hash` so callers can use it as a `HashMap` /
-/// `HashSet` key (e.g. audit-row dedup). Compile-only — the test body is
-/// just an instantiation that fails to compile if `Hash` is removed.
+/// `RedactedStrkey` derives `Hash` so callers can use it as a `HashMap` or
+/// `HashSet` key (for example, audit-row deduplication).
 #[test]
 fn redacted_strkey_is_hash() {
     use std::collections::HashSet;
@@ -186,14 +184,6 @@ fn format_choice_override_unknown_falls_back_to_json() {
 }
 
 #[test]
-fn format_choice_override_wins_regardless_of_any_env() {
-    let c = FormatChoice::from_env_and_tty(Some("pretty"));
-    assert_eq!(c, FormatChoice::Pretty, "explicit override must win");
-    let c = FormatChoice::from_env_and_tty(Some("json"));
-    assert_eq!(c, FormatChoice::Json, "explicit override must win");
-}
-
-#[test]
 fn format_choice_parse_format_str_covers_both_variants() {
     assert_eq!(
         FormatChoice::parse_format_str("pretty"),
@@ -214,7 +204,7 @@ fn format_choice_parse_format_str_covers_both_variants() {
 // Synthesis helpers, version-byte constants, and the fixture seed are from
 // `stellar-agent-test-support::testnet_strkeys`. The oracle validator is in
 // `stellar-agent-test-support::secret_patterns` and is deliberately a
-// separate implementation — see that module's docs.
+// separate implementation; see that module's docs.
 use stellar_agent_test_support::testnet_strkeys::{
     TESTNET_FIXTURE_SEED, VERSION_HASH_X, VERSION_PRE_AUTH_TX, VERSION_PRIVATE_KEY,
     VERSION_PUBLIC_KEY, strkey_from_seed,
@@ -245,7 +235,6 @@ fn s_strkey_all_a_fails_version_byte() {
 #[test]
 fn s_strkey_bit_flip_fails_crc() {
     let mut flipped = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
-    #[allow(clippy::unwrap_used)] // test-only; string is non-empty by construction
     let last = flipped.pop().unwrap_or('A');
     flipped.push(if last == 'A' { 'B' } else { 'A' });
     assert!(
@@ -574,7 +563,6 @@ fn field_collector_drops_log_dot_fields() {
 
     // Simulate a bridged log event: these field names are injected by
     // tracing-log's LogTracer for every log::* call.
-    // We use a real tracing event to drive the collector via `event.record`.
     let writer = CaptureWriter::new();
     let subscriber = make_json_subscriber(writer.clone());
 
@@ -737,7 +725,7 @@ fn integration_strkey_in_value_is_redacted() {
     );
 }
 
-// ── SubscriberConfig + init_subscriber_with — pure-function tests ────────
+// ── SubscriberConfig + init_subscriber_with: pure-function tests ─────────
 //
 // These tests exercise the pure helpers (`resolve_env_filter_from`,
 // `resolve_ansi`) that `init_subscriber_with` composes.  They do NOT install
@@ -749,15 +737,13 @@ fn integration_strkey_in_value_is_redacted() {
 // `serial_test` harness and are not included here.
 
 /// A filter expression `EnvFilter::builder().parse(...)` rejects outright.
-/// `"=INFO"` has an empty target before the equals sign — an unambiguous
+/// `"=INFO"` has an empty target before the equals sign: an unambiguous
 /// syntax error.  Used by the error-path tests below.
 const INVALID_FILTER: &str = "=INFO";
 
 #[test]
 fn resolve_env_filter_from_primary_stellar_agent_log() {
-    // The filter parses at debug level — we assert only that it produced a
-    // valid EnvFilter (no error); EnvFilter is opaque so no further
-    // introspection is possible.
+    // Parses a valid primary debug filter expression.
     assert!(resolve_env_filter_from(Some("debug"), None).is_ok());
 }
 
@@ -772,7 +758,7 @@ fn resolve_env_filter_from_primary_stellar_agent_log_complex_expression() {
 
 #[test]
 fn resolve_env_filter_from_invalid_stellar_agent_log_falls_back_to_rust_log() {
-    // STELLAR_AGENT_LOG is unparseable; RUST_LOG is valid — fallback wins.
+    // STELLAR_AGENT_LOG is unparseable; RUST_LOG is valid, so fallback wins.
     assert!(resolve_env_filter_from(Some(INVALID_FILTER), Some("info")).is_ok());
 }
 
@@ -788,28 +774,26 @@ fn resolve_env_filter_from_invalid_stellar_agent_log_and_rust_log_errors() {
 
 #[test]
 fn resolve_env_filter_from_stellar_unset_rust_log_valid() {
-    // Primary unset, RUST_LOG valid — RUST_LOG wins.
+    // Primary unset, RUST_LOG valid: RUST_LOG wins.
     assert!(resolve_env_filter_from(None, Some("trace")).is_ok());
 }
 
 #[test]
 fn resolve_env_filter_from_stellar_unset_rust_log_invalid_falls_back_to_default() {
-    // Primary unset, RUST_LOG unparseable — silently fall through to "info".
-    // This matches upstream EnvFilter::from_env semantics for RUST_LOG.
+    // Primary unset, RUST_LOG unparseable: fall through to "info",
+    // matching upstream EnvFilter::from_env semantics for RUST_LOG.
     assert!(resolve_env_filter_from(None, Some(INVALID_FILTER)).is_ok());
 }
 
 #[test]
 fn resolve_env_filter_from_both_unset_returns_default_info() {
-    // Neither env var set — returns the hard-coded "info" default.
+    // Neither env var set: returns the hard-coded "info" default.
     assert!(resolve_env_filter_from(None, None).is_ok());
 }
 
 #[test]
 fn resolve_env_filter_from_empty_stellar_agent_log_string_is_accepted() {
-    // Empty string parses to a no-op (all-off) filter in upstream EnvFilter;
-    // this test documents the observed behaviour so a future upstream change
-    // that flips this to an error surfaces here first.
+    // Empty string parses as a valid no-op filter in EnvFilter.
     assert!(resolve_env_filter_from(Some(""), None).is_ok());
 }
 
@@ -858,12 +842,8 @@ fn subscriber_config_functional_update_preserves_defaults() {
 
 #[test]
 fn subscriber_config_with_setters_chain_preserves_other_fields() {
-    // Exercise every `with_*` setter in a single chain and assert each
-    // setter both (a) updates its own field and (b) does not disturb
-    // the remaining defaults.  The chain is the canonical external
-    // construction path for the `#[non_exhaustive]` struct; tests below
-    // guard against a future change that accidentally flips a default
-    // or drops the `self` return from a setter.
+    // Chain the format, filter, panic-hook, and log-bridge setters and verify
+    // each updates its own field while writer_factory stays None.
     let cfg = SubscriberConfig::default()
         .with_format_override(Some(FormatChoice::Json))
         .with_filter_override(Some(EnvFilter::builder().parse_lossy("debug")))
@@ -883,8 +863,7 @@ fn subscriber_config_with_setters_chain_preserves_other_fields() {
 #[test]
 fn subscriber_config_with_setters_individually_flip_each_field() {
     // Calling each setter alone and asserting the rest remain at the
-    // default value — catches a setter that accidentally zeros adjacent
-    // fields.
+    // default value; catches a setter that zeroes adjacent fields.
     let cfg = SubscriberConfig::default().with_install_panic_hook(false);
     assert!(!cfg.install_panic_hook);
     assert!(cfg.install_log_bridge);
@@ -943,12 +922,48 @@ fn format_debug_capped_small_value_not_truncated() {
     assert_eq!(s, "\"hello\"");
 }
 
+struct RawDebug(String);
+
+impl std::fmt::Debug for RawDebug {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+struct RepeatedChunks {
+    ch: &'static str,
+    chunk_len: usize,
+    repeats: usize,
+}
+
+impl RepeatedChunks {
+    fn write_all(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chunk = self.ch.repeat(self.chunk_len);
+        for _ in 0..self.repeats {
+            f.write_str(&chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for RepeatedChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_all(f)
+    }
+}
+
+impl std::fmt::Display for RepeatedChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_all(f)
+    }
+}
+
 /// A value that exactly hits the cap should not be truncated.
 #[test]
 fn format_debug_capped_exact_cap_not_truncated() {
     let exact = "a".repeat(MAX_FIELD_BYTES);
     // The debug format of a string includes surrounding quotes; our exact match
-    // is on a raw string (no quotes) — test with a type that formats without quotes.
+    // is on a raw string (no quotes); test with a type that formats without quotes.
     let (s, trunc) = format_debug_capped(&42u64, MAX_FIELD_BYTES);
     // "42" is 2 bytes; well below MAX_FIELD_BYTES.
     assert!(!trunc, "2-byte value must not be truncated");
@@ -978,26 +993,16 @@ fn format_debug_capped_oversized_value_is_truncated() {
 #[test]
 fn field_collector_sets_truncation_flag_on_large_debug_field() {
     let mut collector = FieldCollector::default();
-    // We cannot easily inject an oversized value through tracing macros, so
-    // test the flag indirectly via direct visitor calls with a struct that
-    // formats to more than MAX_FIELD_BYTES.
-    struct BigDebug;
-    impl std::fmt::Debug for BigDebug {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            // Write MAX_FIELD_BYTES + 1 bytes so we trip the cap.
-            for _ in 0..=MAX_FIELD_BYTES {
-                f.write_str("x")?;
-            }
-            Ok(())
-        }
-    }
+    let big = RepeatedChunks {
+        ch: "x",
+        chunk_len: 1,
+        repeats: MAX_FIELD_BYTES + 1,
+    };
 
-    // Construct a synthetic field to drive record_debug.
-    // We test the helpers directly since injecting a fake Field is complex.
-    let (_, trunc) = format_debug_capped(&BigDebug, MAX_FIELD_BYTES);
-    assert!(trunc, "BigDebug must exceed MAX_FIELD_BYTES");
+    // Format an oversized Debug value directly and mirror record_debug's flag assignment.
+    let (_, trunc) = format_debug_capped(&big, MAX_FIELD_BYTES);
+    assert!(trunc, "oversized Debug value must exceed MAX_FIELD_BYTES");
 
-    // Simulate what record_debug does.
     collector.field_truncated_for_redaction = trunc;
     assert!(
         collector.field_truncated_for_redaction,
@@ -1145,9 +1150,8 @@ fn truncation_does_not_leak_strkey_across_cap_boundary() {
     let strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
     assert_eq!(strkey.len(), 56, "strkey must be 56 bytes");
 
-    // Place the strkey at MAX_FIELD_BYTES - 30 so it straddles the cap boundary.
-    // Without redact-first, bytes 0..(MAX_FIELD_BYTES - 30) would pass through
-    // and the first 26 bytes of the strkey (up to the cap) would leak.
+    // Place the strkey at MAX_FIELD_BYTES - 30 so it straddles the cap boundary
+    // (leaving 29 bytes of the strkey before the cap after the opening Debug quote).
     let prefix = "x".repeat(MAX_FIELD_BYTES - 30);
     let suffix = "y".repeat(MAX_FIELD_BYTES); // enough to ensure truncation fires
     let input = format!("{prefix}{strkey}{suffix}");
@@ -1181,13 +1185,6 @@ fn truncation_does_not_leak_strkey_across_cap_boundary() {
 
 #[test]
 fn pre_redaction_cap_boundary_redacts_partial_sensitive_strkey_fragments() {
-    struct RawDebug(String);
-    impl std::fmt::Debug for RawDebug {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
     let strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
     assert_eq!(MIN_PARTIAL_STRKEY_FRAGMENT_BYTES, 16);
     for overlap in MIN_PARTIAL_STRKEY_FRAGMENT_BYTES..SENSITIVE_STRKEY_LEN {
@@ -1214,13 +1211,6 @@ fn pre_redaction_cap_boundary_redacts_partial_sensitive_strkey_fragments() {
 
 #[test]
 fn pre_redaction_cap_boundary_redacts_internal_sensitive_strkey_markers() {
-    struct RawDebug(String);
-    impl std::fmt::Debug for RawDebug {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
     for marker in ['S', 'T', 'X'] {
         for offset in 0..MIN_PARTIAL_STRKEY_FRAGMENT_BYTES {
             let fragment = format!(
@@ -1269,22 +1259,16 @@ fn truncated_field_emits_top_level_json_key() {
     let writer = CaptureWriter::new();
     let subscriber = make_json_subscriber(writer.clone());
 
-    // A struct whose Debug output is larger than MAX_FIELD_BYTES.
-    struct OversizedDebug;
-    impl std::fmt::Debug for OversizedDebug {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            // Write MAX_FIELD_BYTES + 1 bytes to trip the cap.
-            let chunk = "z".repeat(1024);
-            for _ in 0..=(MAX_FIELD_BYTES / 1024 + 1) {
-                f.write_str(&chunk)?;
-            }
-            Ok(())
-        }
-    }
+    // Writes MAX_FIELD_BYTES + 2048 bytes in 1 KiB chunks to trip the cap.
+    let oversized = RepeatedChunks {
+        ch: "z",
+        chunk_len: 1024,
+        repeats: MAX_FIELD_BYTES / 1024 + 2,
+    };
 
     tracing::subscriber::with_default(subscriber, || {
         tracing::callsite::rebuild_interest_cache();
-        tracing::info!(data = ?OversizedDebug);
+        tracing::info!(data = ?oversized);
     });
 
     let out = writer.captured_str();
@@ -1300,29 +1284,22 @@ fn truncated_field_emits_top_level_json_key() {
 /// output must NOT allocate the full rendering.  [`LimitedWriter`] bounds
 /// allocation upfront regardless of what the `Debug` impl writes.
 ///
-/// This test uses a struct whose `Debug` impl writes in a loop targeting
-/// ~100 MiB of output.  The test asserts that:
-/// 1. The function returns within a reasonable time (no unbounded allocation).
-/// 2. The returned buffer is at most `MAX_PRE_REDACT_BYTES + TRUNCATION_SUFFIX.len()`.
-/// 3. The `truncated` flag is `true`.
-/// 4. The output ends with `...[TRUNCATED]`.
+/// This test uses a value whose `Debug` impl writes ~120 MiB in 1 KiB chunks
+/// and asserts that:
+/// 1. The returned buffer is at most `MAX_PRE_REDACT_BYTES + TRUNCATION_SUFFIX.len()`.
+/// 2. The `truncated` flag is `true`.
+/// 3. The output ends with `...[TRUNCATED]`.
 #[test]
 fn format_debug_capped_bounds_unbounded_debug_impl() {
-    struct HundredMibDebug;
-    impl std::fmt::Debug for HundredMibDebug {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            // Each iteration writes 1 KiB; 120_000 iterations = ~120 MiB.
-            let chunk = "a".repeat(1024);
-            for _ in 0..120_000 {
-                f.write_str(&chunk)?;
-            }
-            Ok(())
-        }
-    }
+    let hundred_mib = RepeatedChunks {
+        ch: "a",
+        chunk_len: 1024,
+        repeats: 120_000,
+    };
 
-    let (out, truncated) = format_debug_capped(&HundredMibDebug, MAX_FIELD_BYTES);
+    let (out, truncated) = format_debug_capped(&hundred_mib, MAX_FIELD_BYTES);
 
-    assert!(truncated, "HundredMibDebug must trigger truncation flag");
+    assert!(truncated, "120 MiB Debug value must trigger truncation");
     assert!(
         out.len() <= MAX_PRE_REDACT_BYTES + TRUNCATION_SUFFIX.len(),
         "output must be bounded by MAX_PRE_REDACT_BYTES + suffix len; got {} bytes",
@@ -1422,8 +1399,8 @@ fn limited_writer_truncates_at_char_boundary_for_multibyte() {
     assert!(overflowed);
     // The output must be valid UTF-8 (would panic on String if not).
     assert!(s.is_char_boundary(0));
-    // 'a' may or may not fit; 'é' must not be partially written.
-    // Either way, the string must be valid UTF-8 and must not contain 'é'.
+    // 'a' fits within limit=2; 'é' must not be partially written.
+    // The string must be valid UTF-8 and must not contain 'é'.
     assert!(
         !s.contains('é'),
         "partial multi-byte char must not appear: {s:?}"
@@ -1498,8 +1475,7 @@ fn cap_string_truncates_at_char_boundary_for_multibyte() {
 /// `write_json_str` must escape `"` and `\` per RFC 8259.
 #[test]
 fn write_json_str_escapes_double_quote_and_backslash() {
-    // `write_json_str` is tested via the integration subscriber because
-    // `Writer<'_>` is not directly constructable in test code.
+    // Exercise `write_json_str` through the JSON subscriber.
     let writer = CaptureWriter::new();
     let subscriber = make_json_subscriber(writer.clone());
 
@@ -1640,7 +1616,7 @@ fn json_fields_non_string_types_are_bare_json_values() {
 
 /// `write_pretty_fields` uses a custom `FormatFields` in the pretty path.
 /// Verify via a pretty subscriber that the message field is unquoted and
-/// other fields appear as `key=value`.
+/// other fields appear as `key: value`.
 ///
 /// Because `RedactingLayer` operates only within a full
 /// subscriber stack, we build a minimal pretty subscriber with it.
@@ -1940,7 +1916,7 @@ fn redacted_strkey_default_is_empty_str() {
     assert_eq!(d.as_str(), "");
 }
 
-/// `PartialEq<&str>` — `RedactedStrkey == &str`.
+/// `PartialEq<&str>`: `RedactedStrkey == &str`.
 #[test]
 fn redacted_strkey_partial_eq_str_ref() {
     let r = RedactedStrkey::from_already_redacted("HELLO...WORLD");
@@ -1960,7 +1936,7 @@ fn redacted_strkey_partial_eq_reverse_str_ref() {
     );
 }
 
-/// `PartialEq<String>` — `RedactedStrkey == String`.
+/// `PartialEq<String>`: `RedactedStrkey == String`.
 #[test]
 fn redacted_strkey_partial_eq_string() {
     let r = RedactedStrkey::from_already_redacted("OWNED...VALUE");
@@ -1970,7 +1946,7 @@ fn redacted_strkey_partial_eq_string() {
     assert_ne!(r, other);
 }
 
-/// `PartialEq<RedactedStrkey> for String` — reverse direction.
+/// `PartialEq<RedactedStrkey> for String`: reverse direction.
 #[test]
 fn redacted_strkey_partial_eq_reverse_string() {
     let r = RedactedStrkey::from_already_redacted("STRIN...GSIDE");
@@ -1992,7 +1968,7 @@ fn redacted_strkey_display_writes_inner_string() {
 
 /// An empty-string home must be treated as "no redaction" (the path would
 /// unconditionally replace every occurrence of `""` in the message, which
-/// is every position in the string — pathological behavior, guarded by the
+/// is every position in the string; pathological behavior, guarded by the
 /// `home.is_empty()` check).
 #[test]
 fn redact_path_in_message_with_empty_home_is_passthrough() {
@@ -2035,18 +2011,13 @@ fn redact_first5_last5_empty_string_is_passthrough() {
 /// must be capped at the limit and flagged as truncated.
 #[test]
 fn format_display_capped_oversized_display_is_truncated() {
-    struct BigDisplay;
-    impl std::fmt::Display for BigDisplay {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let chunk = "y".repeat(1024);
-            for _ in 0..=(MAX_FIELD_BYTES / 1024 + 1) {
-                f.write_str(&chunk)?;
-            }
-            Ok(())
-        }
-    }
+    let big_display = RepeatedChunks {
+        ch: "y",
+        chunk_len: 1024,
+        repeats: MAX_FIELD_BYTES / 1024 + 2,
+    };
 
-    let (out, truncated) = format_display_capped(&BigDisplay, MAX_FIELD_BYTES);
+    let (out, truncated) = format_display_capped(&big_display, MAX_FIELD_BYTES);
     assert!(truncated, "oversized Display must trigger truncation");
     assert!(
         out.ends_with("...[TRUNCATED]"),
@@ -2154,7 +2125,7 @@ fn subscriber_config_with_filter_override_none_clears_it() {
     );
 }
 
-// ── resolve_env_filter_from: valid complex expressions ────────────────────
+// ── resolve_env_filter_from: invalid primary without fallback ─────────────
 
 /// Verify the specific fallback where `stellar_agent_log` is set but
 /// unparseable AND `rust_log` is unset (i.e., not None but Some invalid).
@@ -2202,10 +2173,7 @@ fn redacting_layer_new_pretty_constructs() {
 #[test]
 fn redacting_json_formatter_new_has_timestamp_and_target() {
     let fmt = RedactingJsonFormatter::new();
-    // The only observable difference between `new()` and `without_time()`
-    // is timestamp presence in the JSON output; verify by comparing the
-    // output of a subscriber built with `new()` against one built with
-    // `without_time()`.  Both must produce parseable JSON.
+    // Verify that `new()` emits a timestamp field and produces parseable JSON.
     let writer_with_ts = CaptureWriter::new();
     let sub_with_ts = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
@@ -2352,20 +2320,6 @@ fn strict_harness_raw_transport_prefix_matches_wallet() {
     );
 }
 
-/// A byte sink shared between a subscriber and the test that reads it.
-#[derive(Clone, Default)]
-struct SharedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for SharedLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The rmcp events that quote a client's message stay out of the log at the
 /// most verbose operator directive, and the other events of those targets and
 /// of rmcp's other targets stay in.
@@ -2377,8 +2331,8 @@ fn held_rmcp_events_stay_out_at_the_most_verbose_directive() {
         "rmcp=trace",
         "trace,rmcp::service::server=trace,rmcp::transport::async_rw=trace",
     ] {
-        let log = SharedLog::default();
-        let sink = log.clone();
+        let capture = CaptureWriter::new();
+        let sink = capture.clone();
         let subscriber = build_subscriber(
             Some(EnvFilter::new(directive)),
             Some(FormatChoice::Json),
@@ -2401,7 +2355,7 @@ fn held_rmcp_events_stay_out_at_the_most_verbose_directive() {
             tracing::info!(target: "rmcp::service", "session event kept");
         });
         tracing::callsite::rebuild_interest_cache();
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(capture.captured()).unwrap();
         assert!(!text.contains("credmarker7"), "{directive}: {text}");
         for kept in [
             "server error kept",

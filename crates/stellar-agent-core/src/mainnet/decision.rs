@@ -583,7 +583,10 @@ mod tests {
         assert_eq!(allowed.profile(), "main");
         assert_eq!(allowed.chain_id(), "stellar:pubnet");
         assert_eq!(allowed.evaluated_at_ms(), NOW);
-        assert_eq!(allowed.governing_ttl_ms(), 600_000);
+        assert_eq!(
+            allowed.governing_ttl_ms(),
+            crate::approval::MAINNET_POLICY_AUTHORITY_TTL_SECONDS * 1_000
+        );
         assert_eq!(allowed.scope(), &AuthorityScope::Classic);
         assert!(allowed.value_effects().is_some());
         assert_eq!(
