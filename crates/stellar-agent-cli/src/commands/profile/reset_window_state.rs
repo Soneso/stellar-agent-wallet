@@ -2,15 +2,6 @@
 //! the window history; the successor keeps every authorization record whose
 //! approval can still be presented.
 //!
-//! # Command-group placement
-//!
-//! Placed under `profile` (not a new top-level `policy` group): every other
-//! per-profile keyring/state lifecycle command (`enroll-*`, `rotate-*-key`,
-//! `sign-policy`) already lives here, and this command has the identical
-//! shape (load profile → keyring/state op → audit row) as the `rotate-*-key`
-//! siblings. Introducing a new top-level group for one command would fragment
-//! an already-established taxonomy without a second command to justify it.
-//!
 //! # When to use
 //!
 //! The command clears verified accumulated history and establishes an empty
@@ -102,6 +93,7 @@
 //! the signature does not verify.
 
 use super::owner_seed::{OwnerSeedError, with_owner_seed};
+use super::{key_ops::validate_nonblank_reason, profile_target};
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::audit_log::BindingCheck;
@@ -170,15 +162,8 @@ pub(crate) struct ResetWindowStateArgs {
 
 impl ResetWindowStateArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -199,10 +184,6 @@ struct ResetWindowStateData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -216,11 +197,8 @@ async fn run_with_dependencies(
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     init_keyring: impl FnOnce() -> Result<(), WalletError>,
 ) -> i32 {
-    if args.reason.trim().is_empty() {
-        render::render_json(&Envelope::<()>::err_raw(
-            "validation.reason_empty",
-            "--reason must contain non-whitespace text",
-        ));
+    if let Err(envelope) = validate_nonblank_reason(&args.reason) {
+        render::render_json(&envelope);
         return 1;
     }
 
@@ -674,6 +652,17 @@ mod tests {
     #[serial]
     async fn reset_window_state_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let blank_reason = ResetWindowStateArgs {
+            name: Some("__nonexistent_reset_window_state__".to_owned()),
+            profile: None,
+            reason: "   ".to_owned(),
+            owner_secret_env: None,
+        };
+        assert_eq!(run(&blank_reason).await, 1);
+        fixture.assert_refusal(
+            Some("validation.reason_empty"),
+            &["--reason must contain non-whitespace text"],
+        );
         let args = ResetWindowStateArgs {
             name: Some("__nonexistent_reset_window_state__".to_owned()),
             profile: None,

@@ -52,6 +52,16 @@ const fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+/// Generation pair proving that a carried snapshot predates the last committed
+/// generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleCarry {
+    /// Generation of the carried snapshot on disk.
+    pub carried_generation: u64,
+    /// Committed generation counter observed before the reset.
+    pub committed_generation: u64,
+}
+
 /// Outcome of an audited MPP state reset.
 #[derive(Debug)]
 pub struct MppStateReset {
@@ -64,12 +74,12 @@ pub struct MppStateReset {
     /// Generation of the authenticated snapshot the reset carries, or `None`
     /// when no snapshot authenticates and the reset discards the history.
     pub carried_generation: Option<u64>,
-    /// Whether the committed counter proves the carried snapshot older than
-    /// the last committed one. No write leaves the file more than one
-    /// generation below the committed counter, so a larger gap shows that the
-    /// file was rolled back and the records written after that snapshot are
-    /// lost.
-    pub stale_carry: bool,
+    /// Present when the committed counter proves the carried snapshot older
+    /// than the last committed one, carrying both generations. No write leaves
+    /// the file more than one generation below the committed counter, so a
+    /// larger gap shows that the file was rolled back and the records written
+    /// after that snapshot are lost.
+    pub stale_carry: Option<StaleCarry>,
 }
 
 /// Lets other handles read the lock file.
@@ -524,7 +534,7 @@ impl MppAuthorizationStore {
                         profile_name,
                         outcome.discarded_generation,
                         outcome.carried_generation,
-                        outcome.stale_carry,
+                        outcome.stale_carry.is_some(),
                         reason,
                         uuid::Uuid::new_v4().to_string(),
                     ),
@@ -559,13 +569,17 @@ impl MppAuthorizationStore {
         {
             return Err(carry_anchor_error());
         }
+        let stale_carry = carried.as_ref().zip(discarded).and_then(|(wire, counter)| {
+            (wire.generation.saturating_add(1) < counter).then_some(StaleCarry {
+                carried_generation: wire.generation,
+                committed_generation: counter,
+            })
+        });
         let outcome = MppStateReset {
             discarded_generation: discarded,
             carried_records: carried.as_ref().map_or(0, |wire| wire.records.len()),
             carried_generation: carried.as_ref().map(|wire| wire.generation),
-            stale_carry: carried.as_ref().is_some_and(|wire| {
-                discarded.is_some_and(|counter| wire.generation.saturating_add(1) < counter)
-            }),
+            stale_carry,
         };
         audit(&outcome)?;
         // A record the reset cannot carry belongs to a challenge prepared
@@ -574,7 +588,7 @@ impl MppAuthorizationStore {
         // record, and a challenge with a later expiry is a different one.
         let lost_marker_horizon = now_unix.saturating_add(MAX_CHALLENGE_LIFETIME_SECS);
         if let Some(mut wire) = carried {
-            if outcome.stale_carry {
+            if outcome.stale_carry.is_some() {
                 wire.pruned_through = wire.pruned_through.max(lost_marker_horizon);
             }
             for record in &mut wire.records {

@@ -1,4 +1,4 @@
-//! `stellar-agent profile init` — create and persist a new profile TOML.
+//! `stellar-agent profile init`: create and persist a new profile TOML.
 //!
 //! Docs and the MCP server's first-run guidance reference this command as the
 //! way to move past the in-memory testnet fallback (see
@@ -13,9 +13,9 @@
 //!
 //! The signer and nonce coordinates come from
 //! [`KeyringEntryRef::default_signer`] / [`KeyringEntryRef::default_nonce`]
-//! (`stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`) — the same
+//! (`stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`), the same
 //! derivations `load_default_or_testnet_fallback`'s in-memory fallback
-//! profile uses. Both accounts are seeded with the placeholder `"default"` —
+//! profile uses. Both accounts are seeded with the placeholder `"default"`:
 //! the signer's eventual G-strkey identity is not known until a seed is
 //! enrolled (see "Account-as-identity" in `enroll_signer.rs`'s module
 //! documentation for how `enroll-signer` pins it). The five
@@ -23,7 +23,7 @@
 //! `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`,
 //! `policy_window_state_key_id`) are derived from the profile name by
 //! [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]. No
-//! key material is minted and no audit row is emitted — the key-writing
+//! key material is minted and no audit row is emitted; the key-writing
 //! commands (`enroll-signer`, `enroll-owner-key`, the `rotate-*` subcommands)
 //! mint their own keys and emit their own `keyring_key_written` rows.
 //!
@@ -32,7 +32,7 @@
 //! Because `init` mints the `audit_log_hash_chain_key_id` keyring COORDINATE
 //! only (no key material), every value-moving signing verb refuses with
 //! `audit.chain_key_unavailable` until `stellar-agent profile rotate-audit-key
-//! <name>` mints the key — this applies to the `noop` engine exactly as it
+//! <name>` mints the key. This applies to the `noop` engine exactly as it
 //! does to `v1`, since the audit pre-flight is independent of the policy
 //! engine. On both engines, `next_steps` lists `rotate-audit-key` first,
 //! then `enroll-signer`, then `rotate-nonce-key` for MCP payment simulation.
@@ -119,7 +119,7 @@
 //! `init` refuses when `<name>.toml` already exists, before building or
 //! writing anything, and the write itself goes through
 //! [`stellar_agent_core::profile::loader::save_new_to_dir`], whose no-clobber
-//! persist repeats the refusal atomically — a file appearing between the
+//! persist repeats the refusal atomically, so a file appearing between the
 //! check and the write is never overwritten. The existing file is never read
 //! or modified by a refused `init`.
 //!
@@ -195,10 +195,11 @@ use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_core::policy::v1::presets::{
-    self, Archetype, AuthorityStatus, DEFAULT_PRESET, DerivedSpending, PresetAsset, PresetError,
-    PresetInput, PresetPlan, SpendingSummary,
+    self, Archetype, AuthorityStatus, DEFAULT_PRESET, DerivedSpending,
+    PRESET_FEE_PER_OPERATION_STROOPS, PresetAsset, PresetError, PresetInput, PresetPlan,
+    SpendingSummary,
 };
-use stellar_agent_core::policy::v1::validate_unsigned_policy;
+use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 #[cfg(test)]
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader;
@@ -209,6 +210,7 @@ use stellar_agent_core::profile::schema::{
 use stellar_agent_core::redact::redact_url_authority;
 use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
+use super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
 use crate::common::network::{EndpointUrlFlag, TargetNetwork};
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -358,10 +360,6 @@ struct InitData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -369,20 +367,18 @@ pub async fn run(args: &InitArgs) -> i32 {
     let profile_dir = match loader::default_profile_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("could not determine profile directory: {e}"),
-            });
-            render::render_json(&Envelope::<()>::err(&err));
+            render::render_json(&internal_refusal(format!(
+                "could not determine profile directory: {e}"
+            )));
             return 1;
         }
     };
     let policy_dir = match default_policy_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("could not determine policy directory: {e}"),
-            });
-            render::render_json(&Envelope::<()>::err(&err));
+            render::render_json(&internal_refusal(format!(
+                "could not determine policy directory: {e}"
+            )));
             return 1;
         }
     };
@@ -396,6 +392,14 @@ pub async fn run(args: &InitArgs) -> i32 {
     .await
 }
 
+/// Network target validated by [`validate_init`]: mainnet always carries its
+/// explicit RPC endpoint.
+#[derive(Debug, Clone, Copy)]
+enum ValidatedInitNetwork<'a> {
+    Testnet { rpc_url: Option<&'a str> },
+    Mainnet { rpc_url: &'a str },
+}
+
 /// First-stage typed refusals, evaluated before any build or write work.
 ///
 /// Pinned by unit tests via the wire codes, in this order:
@@ -405,72 +409,74 @@ pub async fn run(args: &InitArgs) -> i32 {
 /// `validation.profile_already_exists` (destination file present; the
 /// no-clobber persist repeats this refusal atomically at write time). The
 /// endpoint rule runs after these, in [`build_profile`].
-fn init_refusal(args: &InitArgs, profile_name: &str, profile_dir: &Path) -> Option<WalletError> {
+fn validate_init<'a>(
+    args: &'a InitArgs,
+    profile_name: &str,
+    profile_dir: &Path,
+) -> Result<ValidatedInitNetwork<'a>, WalletError> {
     // The name becomes a path component (`<profile_dir>/<name>.toml`);
     // reject path traversal / control characters before any filesystem access.
-    //
-    // `ConfigInvalid` is the variant whose contract covers profile resolution;
-    // `AddressInvalid` is reserved for Stellar account addresses and would
-    // render the refusal as an address-parse failure. `profile show` reports
-    // the same input class under the same code.
+    // `ConfigInvalid` is the profile-resolution validation code `profile show`
+    // reports for the same input class.
     if let Err(reason) = validate_path_component_ascii_safe(profile_name) {
-        return Some(WalletError::Validation(ValidationError::ConfigInvalid {
+        return Err(WalletError::Validation(ValidationError::ConfigInvalid {
             component: "profile",
             reason: format!("the profile name is not a valid profile name: {reason}"),
         }));
     }
 
     if let Err(err) = ProtectionRequirements::derive(args.network.caip2(), args.protections) {
-        return Some(WalletError::Validation(ValidationError::ConfigInvalid {
+        return Err(WalletError::Validation(ValidationError::ConfigInvalid {
             component: "protections",
             reason: err.to_string(),
         }));
     }
 
-    if args.network == TargetNetwork::Mainnet && args.rpc_url.is_none() {
-        return Some(WalletError::Validation(
-            ValidationError::MainnetRpcUrlRequired,
-        ));
-    }
+    let network = match args.network {
+        TargetNetwork::Testnet => ValidatedInitNetwork::Testnet {
+            rpc_url: args.rpc_url.as_deref(),
+        },
+        TargetNetwork::Mainnet => {
+            let rpc_url = args.rpc_url.as_deref().ok_or(WalletError::Validation(
+                ValidationError::MainnetRpcUrlRequired,
+            ))?;
+            ValidatedInitNetwork::Mainnet { rpc_url }
+        }
+    };
 
     let dest = profile_dir.join(format!("{profile_name}.toml"));
     if dest.exists() {
-        return Some(WalletError::Validation(
+        return Err(WalletError::Validation(
             ValidationError::ProfileAlreadyExists,
         ));
     }
-    None
+    Ok(network)
 }
-
-/// The per-operation classic cap stored for mainnet and protected testnet V1.
-///
-/// A mainnet classic stage refuses to sign or send without a cap, so a
-/// freshly initialized protected V1 profile carries one; the operator raises or
-/// lowers it in the profile file.
-const MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS: u32 = 10_000;
 
 /// Builds the profile `init` writes and checks its endpoints against the
 /// endpoint rule the loader applies.
 ///
 /// Signer and nonce references come from the shared
 /// [`KeyringEntryRef::default_signer`] / [`KeyringEntryRef::default_nonce`]
-/// derivations. These are the helpers the loader's synthesised first-run
+/// derivations. These are the helpers the loader's synthesized first-run
 /// fallback uses, with the placeholder `"default"` account; the named builders
 /// derive the five security-substrate references from `profile_name`.
 ///
 /// # Errors
 ///
-/// - `validation.mainnet_rpc_url_required` for `--network mainnet` without
-///   `--rpc-url`. [`init_refusal`] reports this first on the command path.
 /// - `validation.config_invalid` for the `rpc_url` component when the URL
 ///   breaks the endpoint rule. The message names the field and the rule,
 ///   never the URL.
-fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletError> {
+fn build_profile(
+    args: &InitArgs,
+    network: ValidatedInitNetwork<'_>,
+    profile_name: &str,
+) -> Result<Profile, WalletError> {
     let signer = KeyringEntryRef::default_signer(profile_name);
     let nonce = KeyringEntryRef::default_nonce(profile_name);
 
-    let mut builder = match args.network {
-        TargetNetwork::Testnet => {
+    let mut builder = match network {
+        ValidatedInitNetwork::Testnet { rpc_url } => {
             let builder = Profile::builder_testnet_named(
                 profile_name,
                 &signer.service,
@@ -479,26 +485,21 @@ fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletE
                 &nonce.account,
             )
             .protections(args.protections);
-            match &args.rpc_url {
-                Some(url) => builder.rpc_url(url.clone()),
+            match rpc_url {
+                Some(url) => builder.rpc_url(url),
                 None => builder,
             }
         }
-        TargetNetwork::Mainnet => {
-            let rpc_url = args.rpc_url.clone().ok_or(WalletError::Validation(
-                ValidationError::MainnetRpcUrlRequired,
-            ))?;
-            Profile::builder_mainnet_named(
-                profile_name,
-                rpc_url,
-                &signer.service,
-                &signer.account,
-                &nonce.service,
-                &nonce.account,
-            )
-            .protections(None)
-            .classic_max_fee_per_op_stroops(Some(MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS))
-        }
+        ValidatedInitNetwork::Mainnet { rpc_url } => Profile::builder_mainnet_named(
+            profile_name,
+            rpc_url,
+            &signer.service,
+            &signer.account,
+            &nonce.service,
+            &nonce.account,
+        )
+        .protections(None)
+        .classic_max_fee_per_op_stroops(Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)),
     };
     if args.engine == PolicyEngineKind::Noop {
         builder = builder.with_noop_engine();
@@ -506,7 +507,7 @@ fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletE
         && args.protections == Some(ProtectionSetting::MainnetEquivalent)
     {
         builder =
-            builder.classic_max_fee_per_op_stroops(Some(MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS));
+            builder.classic_max_fee_per_op_stroops(Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS));
     }
     let profile = builder.build();
 
@@ -685,13 +686,7 @@ where
         }
     }
     if preset.archetype == Archetype::Api && args.unlisted_budget.is_none() {
-        let offered = presets::derive(&PresetInput {
-            unlisted_budget: true,
-            ..input.clone()
-        })?;
-        let budget = offered.unlisted.ok_or_else(|| {
-            PresetError::Invalid("the api preset derives no unlisted budget".to_owned())
-        })?;
+        let budget = presets::derive_unlisted_budget(&input)?;
         let question = format!(
             "Allow payments to unlisted recipients up to {} {code} per rolling day, shared by \
              all payment tools, at most {} {code} per payment? [yes/no]: ",
@@ -757,11 +752,9 @@ where
     let does_not_load = |detail: String| {
         internal_refusal(format!("the generated policy body does not load: {detail}"))
     };
-    validate_unsigned_policy(&body, profile_name, &profile.network_passphrase)
-        .map_err(|error| does_not_load(error.to_string()))?;
-    let document = body
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|error| does_not_load(error.to_string()))?;
+    let document =
+        validate_unsigned_policy_document(&body, profile_name, &profile.network_passphrase)
+            .map_err(|error| does_not_load(error.to_string()))?;
     Ok(GeneratedPolicy {
         summary: presets::summarize_for_profile(&document, profile, AuthorityStatus::Draft),
         plan: presets::plan(&derived),
@@ -844,13 +837,16 @@ where
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let profile_name = resolve_profile_name(args.profile.as_deref()).name;
 
-    if let Some(err) = init_refusal(args, &profile_name, profile_dir) {
-        render::render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
+    let network = match validate_init(args, &profile_name, profile_dir) {
+        Ok(network) => network,
+        Err(err) => {
+            render::render_json(&Envelope::<()>::err(&err));
+            return 1;
+        }
+    };
 
     // ── Build the profile and apply the endpoint rule ────────────────────────
-    let profile = match build_profile(args, &profile_name) {
+    let profile = match build_profile(args, network, &profile_name) {
         Ok(profile) => profile,
         Err(err) => {
             render::render_json(&Envelope::<()>::err(&err));
@@ -940,12 +936,8 @@ fn next_steps_for_requirements(
     engine: PolicyEngineKind,
     requirements: ProtectionRequirements,
 ) -> Vec<String> {
-    let network = if requirements.is_protected() {
-        TargetNetwork::Mainnet
-    } else {
-        TargetNetwork::Testnet
-    };
-    let protected_testnet = requirements.is_protected() && !requirements.chain().is_mainnet();
+    let protected = requirements.is_protected();
+    let protected_testnet = protected && !requirements.chain().is_mainnet();
     let mut steps = Vec::new();
     if protected_testnet {
         steps.push(
@@ -954,11 +946,11 @@ fn next_steps_for_requirements(
                 .to_owned(),
         );
     }
-    if requirements.is_protected() && profile_name == "default" {
+    if protected && profile_name == "default" {
         steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace <NAME> below with that profile's name. The default profile cannot be enabled.".into());
-        steps.extend(next_steps("<NAME>", engine, network));
+        steps.extend(next_steps("<NAME>", engine, protected));
     } else {
-        steps.extend(next_steps(profile_name, engine, network));
+        steps.extend(next_steps(profile_name, engine, protected));
     }
     steps
 }
@@ -976,7 +968,7 @@ fn next_steps_for_requirements(
 /// creates a version 1 policy file; for protected profiles `init` generates a version 2
 /// body to review. Protected V1 guidance adds signer binding, providers,
 /// credential enrollment, signing, enablement, re-signing, check and consent.
-fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwork) -> Vec<String> {
+fn next_steps(profile_name: &str, engine: PolicyEngineKind, protected: bool) -> Vec<String> {
     let mut steps = vec![
         format!(
             "Run `stellar-agent profile rotate-audit-key {profile_name}` to mint the audit-log \
@@ -1000,7 +992,7 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwo
             "Run `stellar-agent profile rotate-attestation-key {profile_name}` to mint the \
              approval-attestation key."
         ));
-        steps.push(if network == TargetNetwork::Mainnet {
+        steps.push(if protected {
             format!(
                 "Review the generated policy file `policies/{profile_name}.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:{profile_name}\"` \
@@ -1013,7 +1005,7 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwo
                  \"Create the V1 policy file\" in the getting-started guide)."
             )
         });
-        if network == TargetNetwork::Mainnet {
+        if protected {
             steps.push(format!(
                 "Run `stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>` to bind the signer to its owner."
             ));
@@ -1025,13 +1017,13 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwo
                  `profile.mainnet_oracle_required`."
                     .to_owned(),
             );
-            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {profile_name}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally 10000) to the policy's protections table before signing."));
+            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {profile_name}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
         }
         steps.push(format!(
             "Run `stellar-agent profile sign-policy --profile {profile_name} --secret-env \
              <VAR>` to sign `policies/{profile_name}.toml`."
         ));
-        if network == TargetNetwork::Mainnet {
+        if protected {
             steps.push(format!("Run `stellar-agent profile enable-protections --profile {profile_name}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
             steps.push(format!("Load the signed policy normally to advance its pin, then run `stellar-agent profile enable-protections --profile {profile_name} --check`. Compare-only check cannot establish a pin."));
             steps.push(format!("Use `stellar-agent approve serve --profile {profile_name} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
@@ -1094,10 +1086,21 @@ mod tests {
             ))
     }
 
-    /// The name `run_with_dependencies` resolves for these args — always the
-    /// explicit one, since `args` always sets it.
+    /// The name `run_with_dependencies` resolves for these args (always the
+    /// explicit one, since `args` always sets it).
     fn resolved_name(args: &InitArgs) -> String {
         resolve_profile_name(args.profile.as_deref()).name
+    }
+
+    fn validated_network(args: &InitArgs) -> ValidatedInitNetwork<'_> {
+        match args.network {
+            TargetNetwork::Testnet => ValidatedInitNetwork::Testnet {
+                rpc_url: args.rpc_url.as_deref(),
+            },
+            TargetNetwork::Mainnet => ValidatedInitNetwork::Mainnet {
+                rpc_url: args.rpc_url.as_deref().unwrap(),
+            },
+        }
     }
 
     /// Sentinel URLs whose every component must stay out of a refusal.
@@ -1133,7 +1136,7 @@ mod tests {
             reason = "test-only env mutation; #[serial] prevents concurrent access"
         )]
         fn set(var: String, value: &std::ffi::OsStr) -> Self {
-            // SAFETY: serialised by #[serial]; no concurrent env access.
+            // SAFETY: serialized by #[serial]; no concurrent env access.
             unsafe {
                 std::env::set_var(&var, value);
             }
@@ -1143,7 +1146,7 @@ mod tests {
     impl Drop for EnvGuard {
         #[allow(unsafe_code, reason = "test-only env cleanup")]
         fn drop(&mut self) {
-            // SAFETY: same as set(); serialised by #[serial].
+            // SAFETY: same as set(); serialized by #[serial].
             unsafe {
                 std::env::remove_var(&self.var);
             }
@@ -1238,9 +1241,9 @@ mod tests {
         let code = run_init(&args("default"), dir.path());
         assert_eq!(code, 0);
 
-        // The synthesised fallback is only reached on `ProfileLoadError::NotFound`
+        // The synthesized fallback is only reached on `ProfileLoadError::NotFound`
         // (see `load_default_or_testnet_fallback`); asserting `load_from_dir`
-        // succeeds directly proves the persisted file — not the fallback — is
+        // succeeds directly proves the persisted file, not the fallback, is
         // what a subsequent load resolves.
         let loaded = load_from_dir("default", dir.path(), None)
             .expect("the persisted default.toml must load directly, not via NotFound + fallback");
@@ -1285,7 +1288,7 @@ mod tests {
         );
     }
 
-    // ── Typed refusal pins (init_refusal and build_profile) ──────────────────
+    // ── Typed refusal pins (validate_init and build_profile) ─────────────────
     // The run()-level tests above prove the exit code end to end; these pin
     // the SPECIFIC typed refusal so a guard swap cannot pass unnoticed behind
     // an unrelated exit-1 path.
@@ -1297,7 +1300,7 @@ mod tests {
         let mut a = args("pin-mainnet");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = None;
-        let err = init_refusal(&a, resolved_name(&a).as_str(), dir.path()).expect("must refuse");
+        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.mainnet_rpc_url_required");
     }
 
@@ -1312,7 +1315,8 @@ mod tests {
         let mut a = args("pin-plaintext");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some("http://mainnet.example.com/rpc".to_owned());
-        let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
+        let err =
+            build_profile(&a, validated_network(&a), &resolved_name(&a)).expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         assert!(
             err.to_string()
@@ -1332,7 +1336,8 @@ mod tests {
         let mut a = args("redact-plaintext");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some(SENTINEL_HTTP.to_owned());
-        let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
+        let err =
+            build_profile(&a, validated_network(&a), &resolved_name(&a)).expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         assert_refusal_omits_the_url(&err);
     }
@@ -1349,7 +1354,8 @@ mod tests {
             let mut a = args("pin-ftp");
             a.network = network;
             a.rpc_url = Some("ftp://mainnet.example.com".to_owned());
-            let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
+            let err = build_profile(&a, validated_network(&a), &resolved_name(&a))
+                .expect_err("must refuse");
             assert_eq!(err.code(), "validation.config_invalid", "{network}");
             assert!(
                 err.to_string().contains("must be an http or https URL"),
@@ -1378,24 +1384,13 @@ mod tests {
             a.network = network;
             a.protections = protections;
             a.rpc_url = Some(SENTINEL_HTTPS.to_owned());
-            let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
+            let err = build_profile(&a, validated_network(&a), &resolved_name(&a))
+                .expect_err("must refuse");
             assert_eq!(err.code(), "validation.config_invalid", "{network}");
             assert!(err.to_string().contains("username or password"), "{err}");
             assert!(err.to_string().contains("protected profile"), "{err}");
             assert_refusal_omits_the_url(&err);
         }
-    }
-
-    /// `build_profile` refuses mainnet without a URL on its own, with the
-    /// same code `init_refusal` reports first on the command path.
-    #[test]
-    #[serial_test::serial]
-    fn build_mainnet_without_rpc_url_yields_typed_code() {
-        let mut a = args("pin-build-mainnet");
-        a.network = TargetNetwork::Mainnet;
-        a.rpc_url = None;
-        let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
-        assert_eq!(err.code(), "validation.mainnet_rpc_url_required");
     }
 
     /// Each endpoint-rule refusal on the command path exits 1 and writes no
@@ -1436,7 +1431,7 @@ mod tests {
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some("http://mainnet.example.com/rpc".to_owned());
 
-        let err = init_refusal(&a, resolved_name(&a).as_str(), dir.path()).expect("must refuse");
+        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.profile_already_exists");
 
         assert_eq!(run_init(&a, dir.path()), 1);
@@ -1449,7 +1444,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pin-exists.toml"), "version = 2\n").unwrap();
         let a = args("pin-exists");
-        let err = init_refusal(&a, resolved_name(&a).as_str(), dir.path()).expect("must refuse");
+        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.profile_already_exists");
     }
 
@@ -1461,12 +1456,12 @@ mod tests {
     fn refusal_unsafe_name_yields_typed_code_and_clean_state_passes() {
         let dir = tempfile::tempdir().unwrap();
         let unsafe_name = args("../escape");
-        let err = init_refusal(
+        let err = validate_init(
             &unsafe_name,
             resolved_name(&unsafe_name).as_str(),
             dir.path(),
         )
-        .expect("must refuse");
+        .expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         let message = err.to_string();
         assert!(
@@ -1483,7 +1478,7 @@ mod tests {
         );
         let clean = args("clean-name");
         assert!(
-            init_refusal(&clean, resolved_name(&clean).as_str(), dir.path()).is_none(),
+            validate_init(&clean, resolved_name(&clean).as_str(), dir.path()).is_ok(),
             "a clean state must pass the refusal gate"
         );
     }
@@ -1666,7 +1661,7 @@ mod tests {
     /// key, in that order, and nothing of the V1 setup.
     #[test]
     fn next_steps_for_noop_list_audit_signer_and_nonce_keys() {
-        let steps = next_steps("alpha", PolicyEngineKind::Noop, TargetNetwork::Testnet);
+        let steps = next_steps("alpha", PolicyEngineKind::Noop, false);
         assert_steps_in_order(
             &steps,
             &[
@@ -1682,7 +1677,7 @@ mod tests {
     /// `sign-policy`.
     #[test]
     fn next_steps_for_v1_create_the_policy_file_before_signing_it() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, false);
         assert_steps_in_order(
             &steps,
             &[
@@ -1705,7 +1700,7 @@ mod tests {
     /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
     #[test]
     fn next_steps_for_mainnet_v1_end_with_the_oracle_setting() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true);
         assert_steps_in_order(
             &steps,
             &[
@@ -1764,11 +1759,8 @@ mod tests {
             "the mainnet profile requires an explicit RPC endpoint; set rpc_url in the profile file, or pass --rpc-url to profile init"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
-        let error = init_refusal(&input, CREDENTIAL_MARKER, &home.path().join("profiles"))
-            .expect("the command's typed refusal is available");
-        assert_no_marker(&error, CREDENTIAL_MARKER);
-        let error = build_profile(&input, CREDENTIAL_MARKER).unwrap_err();
-        assert_eq!(error.code(), "validation.mainnet_rpc_url_required");
+        let error = validate_init(&input, CREDENTIAL_MARKER, &home.path().join("profiles"))
+            .expect_err("the command's typed refusal is available");
         assert_no_marker(&error, CREDENTIAL_MARKER);
         input.network = TargetNetwork::Testnet;
         let profiles_dir = home.path().join("profiles");
@@ -1785,7 +1777,7 @@ mod tests {
             "the profile destination already exists; choose a different --profile name or remove the existing entry"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
-        let error = init_refusal(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap();
+        let error = validate_init(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
         assert_no_marker(&error, CREDENTIAL_MARKER);
         std::fs::remove_dir(&occupied).unwrap();
         std::fs::remove_dir(&profiles_dir).unwrap();
@@ -1793,7 +1785,7 @@ mod tests {
         assert_eq!(run(&input).await, 1);
         let output = render::take_rendered_for_test();
         assert_eq!(output[0]["error"]["code"], "internal.unexpected_state");
-        let profile = build_profile(&input, CREDENTIAL_MARKER).unwrap();
+        let profile = build_profile(&input, validated_network(&input), CREDENTIAL_MARKER).unwrap();
         let error =
             loader::save_new_to_dir(CREDENTIAL_MARKER, &profile, &home.path().join("profiles"))
                 .unwrap_err();
@@ -1846,7 +1838,10 @@ mod tests {
                         let profile =
                             load_from_dir("matrix", &dir.path().join("profiles"), None).unwrap();
                         assert_eq!(profile.chain_id, network.caip2());
-                        assert_eq!(profile.classic_max_fee_per_op_stroops, Some(10_000));
+                        assert_eq!(
+                            profile.classic_max_fee_per_op_stroops,
+                            Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
+                        );
                         assert_eq!(
                             out.envelope["data"]["spending_summary"]["authority_status"],
                             "draft"
@@ -2916,7 +2911,7 @@ mod tests {
     /// A mainnet V1 profile reviews the generated version 2 body.
     #[test]
     fn next_steps_for_mainnet_v1_require_policy_body_version_2() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true);
         assert_eq!(steps.len(), 13, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
@@ -2925,7 +2920,7 @@ mod tests {
         ] {
             assert!(steps[5].contains(marker), "{marker}: {}", steps[5]);
         }
-        let testnet = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet);
+        let testnet = next_steps("alpha", PolicyEngineKind::V1, false);
         assert!(testnet[5].contains("`version = 1`"), "{}", testnet[5]);
     }
 
@@ -3070,7 +3065,7 @@ mod tests {
 
         let mut mainnet_std = mainnet("main-std");
         mainnet_std.protections = Some(ProtectionSetting::Standard);
-        let err = init_refusal(&mainnet_std, "main-std", dir.path()).expect("must refuse");
+        let err = validate_init(&mainnet_std, "main-std", dir.path()).unwrap_err();
         assert!(matches!(
             err,
             WalletError::Validation(ValidationError::ConfigInvalid {
@@ -3081,14 +3076,16 @@ mod tests {
 
         let mut mainnet_prot = mainnet("main-prot");
         mainnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
-        let built_mainnet = build_profile(&mainnet_prot, "main-prot").unwrap();
+        let built_mainnet =
+            build_profile(&mainnet_prot, validated_network(&mainnet_prot), "main-prot").unwrap();
         assert_eq!(built_mainnet.stored_protections(), None);
         assert_eq!(built_mainnet.version, 2);
         assert!(built_mainnet.protection_requirements().is_protected());
 
         let mut testnet_prot = args("test-prot");
         testnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
-        let built_testnet = build_profile(&testnet_prot, "test-prot").unwrap();
+        let built_testnet =
+            build_profile(&testnet_prot, validated_network(&testnet_prot), "test-prot").unwrap();
         assert_eq!(
             built_testnet.stored_protections(),
             Some(ProtectionSetting::MainnetEquivalent)
@@ -3107,7 +3104,7 @@ mod tests {
         );
         assert_eq!(
             steps.len(),
-            next_steps("test-prot", PolicyEngineKind::Noop, TargetNetwork::Testnet,).len() + 1
+            next_steps("test-prot", PolicyEngineKind::Noop, false).len() + 1
         );
 
         let mainnet_steps = next_steps_for_requirements(
@@ -3117,7 +3114,7 @@ mod tests {
         );
         assert_eq!(
             mainnet_steps,
-            next_steps("main-prot", PolicyEngineKind::Noop, TargetNetwork::Mainnet,)
+            next_steps("main-prot", PolicyEngineKind::Noop, true)
         );
     }
 

@@ -5459,8 +5459,11 @@ mod tests {
         }
         let profile = fixture.profile();
         assert!(
-            crate::commands::profile::policy_check::guard_operator_open(fixture.name(), profile)
-                .is_err(),
+            crate::commands::profile::policy_check::guard_consent_operator_open(
+                fixture.name(),
+                profile
+            )
+            .is_err(),
             "a declared signed origin refuses local enrollment"
         );
     }

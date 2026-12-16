@@ -1,4 +1,4 @@
-//! `stellar-agent profile enroll-owner-key` — enroll the policy-file owner
+//! `stellar-agent profile enroll-owner-key`: enroll the policy-file owner
 //! ed25519 PUBLIC key into the profile's owner keyring entry.
 //!
 //! The V1 policy engine verifies every policy file against the owner public key
@@ -44,7 +44,6 @@
 //! ```
 
 use clap::Args;
-use keyring_core::Entry as KeyringEntry;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -68,6 +67,7 @@ use crate::common::signer_ceremony::resolve_software_signer_from_env;
 use crate::common::{render, resolve_profile_name};
 
 use super::audit_emit::emit_keyring_key_written;
+use super::key_ops::{check_expected_address, probe_keyring_entry};
 
 /// Arguments for `stellar-agent profile enroll-owner-key`.
 #[derive(Debug, Args)]
@@ -136,10 +136,6 @@ thread_local! {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -207,25 +203,14 @@ where
     let owner_address = owner_pubkey.to_string().to_string();
 
     // ── Optional --expected-address guard (no write on mismatch) ──────────────
-    if let Some(expected) = args.expected_address.as_deref() {
-        if stellar_strkey::ed25519::PublicKey::from_string(expected).is_err() {
-            render::render_json(&Envelope::<()>::err_raw(
-                "enroll_owner_key.expected_address_invalid",
-                "--expected-address is not a valid G-strkey",
-            ));
-            return 1;
-        }
-        if expected != owner_address {
-            render::render_json(&Envelope::<()>::err_raw(
-                "enroll_owner_key.expected_address_mismatch",
-                format!(
-                    "the seed in '{}' derives to {owner_address}, which does not match \
-                     --expected-address; no entry was written",
-                    args.secret_env
-                ),
-            ));
-            return 1;
-        }
+    if let Err(envelope) = check_expected_address(
+        "enroll_owner_key",
+        args.expected_address.as_deref(),
+        &owner_address,
+        &format!("the seed in '{}'", args.secret_env),
+    ) {
+        render::render_json(&envelope);
+        return 1;
     }
 
     if let Err(e) = init_keyring() {
@@ -234,42 +219,20 @@ where
     }
 
     // ── Overwrite protection ──────────────────────────────────────────────────
-    let entry = match KeyringEntry::new(&owner_coord.service, &owner_coord.account) {
-        Ok(e) => e,
+    // Probe for existence only. The stored value is NOT decoded or rendered:
+    // the legacy rotate-owner-key wrote the owner SEED here in the same
+    // base64 encoding, and a curve-point check cannot distinguish a seed
+    // from a public key (~half of random seeds are valid points), so
+    // decoding could leak the private key. `--force` gating needs only the
+    // boolean.
+    let (entry, existing_present) = match probe_keyring_entry(
+        &owner_coord,
+        |existing| drop(Zeroizing::new(DiscardedOwnerValue(existing))),
+        |detail| tracing::debug!("enroll-owner-key: {detail}"),
+    ) {
+        Ok(result) => result,
         Err(e) => {
-            tracing::debug!("enroll-owner-key: keyring entry construction failed");
-            render::render_json(&Envelope::<()>::err(
-                &stellar_agent_network::keyring::map_keyring_operation_error(
-                    &e,
-                    KeyringOperation::Construct,
-                    &owner_coord.service,
-                ),
-            ));
-            return 1;
-        }
-    };
-
-    let existing_present = match entry.get_password() {
-        // Probe for existence only. The stored value is NOT decoded or rendered:
-        // the legacy rotate-owner-key wrote the owner SEED here in the same
-        // base64 encoding, and a curve-point check cannot distinguish a seed
-        // from a public key (~half of random seeds are valid points), so
-        // decoding could leak the private key. `--force` gating needs only the
-        // boolean.
-        Ok(existing) => {
-            drop(Zeroizing::new(DiscardedOwnerValue(existing)));
-            true
-        }
-        Err(keyring_core::Error::NoEntry) => false,
-        Err(e) => {
-            tracing::debug!("enroll-owner-key: existence probe failed");
-            render::render_json(&Envelope::<()>::err(
-                &stellar_agent_network::keyring::map_keyring_operation_error(
-                    &e,
-                    KeyringOperation::Read,
-                    &owner_coord.service,
-                ),
-            ));
+            render::render_json(&Envelope::<()>::err(&e));
             return 1;
         }
     };
@@ -354,18 +317,19 @@ where
 /// continuity records and returns every pin lock to hold across it. An
 /// installation without continuity records returns an empty vector.
 ///
-/// The records are the mainnet enablement nonce and the policy pin. The
-/// profile's configured window-state entry is checked when it holds either
-/// one. Its default entry `stellar-agent-policy-window-<profile>` / `default`,
-/// when it differs, is checked when it holds a nonce, whatever chain the
-/// profile file names: a nonce exists only after `profile enable-mainnet`, and
-/// a mainnet profile cannot move its window-state entry, so an edit of the
-/// chain or of the window-state entry in the profile file does not hide the
-/// records of an enabled installation. A pin alone at that default entry is
-/// left to the pin rule of the next load there. Each checked coordinate must
-/// hold a present pin. The pinned owner may always be written back; any other key
-/// needs the installed policy signed by that key with a valid statement from
-/// the pinned owner. A missing owner entry is no exception.
+/// The records are the enablement nonce and the policy pin. The profile's
+/// configured window-state entry is checked when it holds either one. Its
+/// default entry `stellar-agent-policy-window-<profile>` / `default`, when it
+/// differs, is checked when it holds a nonce, whatever chain the profile file
+/// names: a nonce exists only after `profile enable-protections` (alias
+/// `enable-mainnet`), and a protected profile cannot move its window-state
+/// entry, so an edit of the chain or of the window-state entry in the profile
+/// file does not hide the records of an enabled installation. A pin alone at
+/// that default entry is left to the pin rule of the next load there. Each
+/// checked coordinate must hold a present pin. The pinned owner may always be
+/// written back; any other key needs the installed policy signed by that key
+/// with a valid statement from the pinned owner. A missing owner entry is no
+/// exception.
 ///
 /// # Errors
 ///

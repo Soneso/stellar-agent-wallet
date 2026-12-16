@@ -610,11 +610,29 @@ pub fn validate_unsigned_policy(
     profile_name: &str,
     network_passphrase: &str,
 ) -> Result<(), PolicyError> {
+    validate_unsigned_policy_document(raw, profile_name, network_passphrase).map(|_| ())
+}
+
+/// Validates an unsigned V1 policy body and returns the parsed document with
+/// any `[signature]` table removed.
+///
+/// Applies the same checks as [`validate_unsigned_policy`] and avoids a second
+/// TOML parse when the caller summarizes or inspects the validated document.
+///
+/// # Errors
+///
+/// Returns the same [`PolicyError`] variants as [`validate_unsigned_policy`].
+pub fn validate_unsigned_policy_document(
+    raw: &str,
+    profile_name: &str,
+    network_passphrase: &str,
+) -> Result<DocumentMut, PolicyError> {
     canonical_bytes(raw)?;
     let mut doc = DocumentMut::from_str(raw).map_err(|e| PolicyError::toml_syntax(raw, &e))?;
     doc.remove("signature");
     validate_policy_keys(&doc)?;
-    parse_policy_body(&doc, profile_name, network_passphrase).map(|_| ())
+    parse_policy_body(&doc, profile_name, network_passphrase)?;
+    Ok(doc)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4374,6 +4392,11 @@ decision = "deny"
             ),
             "{err:?}"
         );
+        let signed = format!("{MINIMAL_BODY}\n[signature]\nowner_id = \"GABCDE\"\nsig = \"00\"\n");
+        let parsed =
+            validate_unsigned_policy_document(&signed, "alice", TESTNET_PASSPHRASE).unwrap();
+        assert!(parsed.get("signature").is_none());
+        assert_eq!(parsed["scope"].as_str(), Some("profile:alice"));
     }
 
     #[test]

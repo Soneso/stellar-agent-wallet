@@ -41,7 +41,9 @@ use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::schema::RedactedProfile;
 
+use super::profile_target;
 use crate::common::render;
 
 /// Arguments for `stellar-agent profile show`.
@@ -67,24 +69,17 @@ pub struct ShowArgs {
 
 impl ShowArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
 /// Success payload of `profile show`: the redacted profile and its halt
 /// state, flattened into one object.
 #[derive(Debug, Serialize)]
-struct ShowData<P: Serialize> {
+struct ShowData {
     #[serde(flatten)]
-    profile: P,
+    profile: RedactedProfile,
     #[serde(flatten)]
     halt: super::halt::HaltStateView,
 }
@@ -93,24 +88,20 @@ struct ShowData<P: Serialize> {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ShowArgs) -> i32 {
+pub fn run(args: &ShowArgs) -> i32 {
     // RECONCILIATION-EXEMPT, and the only exemption in this crate.
     //
     // Every other production load routes through `common::profile_access`,
     // which refuses a profile whose `policy_owner_key_id.service` names a
     // different profile. This command exists to DISPLAY that field: the
-    // envelope below serialises the redacted view, `policy_owner_key_id`
+    // envelope below serializes the redacted view, `policy_owner_key_id`
     // included, and it is what an operator reads to repair the mismatch.
     // Reconciling here would make a mismatched profile impossible to inspect
-    // and leave the refusal's own recovery advice — "correct
-    // policy_owner_key_id.service" — uncompletable.
+    // and leave the refusal's own recovery advice ("correct
+    // policy_owner_key_id.service") uncompletable.
     //
     // The exemption is safe because `show` performs no keyed operation: it
     // opens no store, mints no key, signs nothing, and derives no per-profile
@@ -161,15 +152,15 @@ mod tests {
         args: ShowArgs,
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial_test::serial]
-    async fn show_not_found_returns_exit_1() {
+    fn show_not_found_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = ShowArgs {
             name: Some("__nonexistent_profile_for_tests__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),

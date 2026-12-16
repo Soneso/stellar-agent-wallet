@@ -8,7 +8,7 @@ use super::{
 };
 use crate::common::{
     profile_access::{injected_profile_load, profile_access_envelope, reconcile_loaded_profile},
-    render, resolve_profile_name,
+    render,
 };
 use clap::Args;
 use ed25519_dalek::SigningKey;
@@ -22,7 +22,7 @@ use stellar_agent_core::{
         state_lock::WindowStoreLock,
     },
     profile::{
-        loader,
+        ResolvedProfileName, loader,
         owner_key::decode_owner_public_key,
         schema::{
             KeyringEntryRef, Profile, default_policy_window_state_path_for,
@@ -211,7 +211,7 @@ where
     ReadIdentity: Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
     WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 {
-    let resolved = resolve_profile_name(Some(&args.profile));
+    let resolved = ResolvedProfileName::from_flag(&args.profile);
     let profile = match reconcile_loaded_profile(load_profile(&resolved.name), &resolved) {
         Ok(profile) => profile,
         Err(error) => {

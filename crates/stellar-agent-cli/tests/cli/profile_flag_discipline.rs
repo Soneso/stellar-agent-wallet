@@ -665,6 +665,10 @@ fn matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
 #[test]
 fn from_flag_is_confined_to_explicit_argument_boundaries() {
     let allowed = [
+        ("commands/profile/add_counterparty.rs", "recheck_profile"),
+        ("commands/profile/add_counterparty.rs", "start"),
+        ("commands/profile/apply_fragment.rs", "run"),
+        ("commands/profile/bind_signer.rs", "run_with_dependencies"),
         ("commands/profile/enable_mainnet.rs", "run_with_keyring"),
         (
             "commands/profile/rotate_nonce_key.rs",

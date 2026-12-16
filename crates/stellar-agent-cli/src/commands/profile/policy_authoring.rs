@@ -14,6 +14,10 @@ use stellar_agent_core::{
 
 type Failure = (&'static str, String);
 
+/// Owner-only read/write permissions for the private policy authoring lock file.
+#[cfg(unix)]
+const AUTHORING_LOCK_FILE_MODE: u32 = 0o600;
+
 pub(super) struct AuthoringGuard {
     _lock: HeldFileLock,
 }
@@ -69,7 +73,7 @@ pub(super) fn acquire_for(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options.mode(AUTHORING_LOCK_FILE_MODE);
         }
         let file = options.open(&path).map_err(io_failure)?;
         match HeldFileLock::try_lock(file) {

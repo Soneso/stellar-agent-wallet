@@ -1116,13 +1116,6 @@ pub(crate) mod tests {
             }
             if !signed {
                 assert!(guard_consent_operator_open(fixture.name(), fixture.profile()).is_ok());
-                assert!(
-                    crate::commands::profile::policy_check::guard_operator_open(
-                        fixture.name(),
-                        fixture.profile()
-                    )
-                    .is_ok()
-                );
             }
             let mut args = Wrap::try_parse_from(["prog", "--profile", fixture.name(), "--no-open"])
                 .unwrap()

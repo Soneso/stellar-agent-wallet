@@ -1,4 +1,4 @@
-//! `stellar-agent profile rotate-audit-key <name>` — rotate the hash-chained
+//! `stellar-agent profile rotate-audit-key <name>`: rotate the hash-chained
 //! audit-log chain-root HMAC key.
 //!
 //! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
@@ -11,7 +11,7 @@
 //! root); the entry-to-entry chain is key-independent.  Rotation therefore
 //! re-signs every existing file's chain-root sidecar with the new key so that
 //! `stellar-agent audit verify` under the new key stays green over the entire
-//! log — pre-rotation entries and the new `KeyringKeyWritten` row alike.  The
+//! log, pre-rotation entries and the new `KeyringKeyWritten` row alike.  The
 //! old key is destroyed by the rotation; only the new key verifies afterward.
 //!
 //! Ordering is load-bearing.  The audit writer's exclusive sidecar lock is taken
@@ -90,7 +90,6 @@ use stellar_agent_core::error::{
 };
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::owner_key;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::{
     AUDIT_KEY_FIELD, KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
@@ -99,12 +98,13 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::common::profile_access::{
-    ProfileAccessError, injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
+    ProfileAccessError, injected_profile_load, profile_access_envelope,
 };
 use crate::common::render;
 
 use super::audit_emit::{emit_keyring_key_written_with_writer, load_audit_hmac_key};
-use super::key_ops::rotate_hmac_like_key;
+use super::key_ops::{RotationPreludeError, prepare_key_rotation, rotate_hmac_like_key};
+use super::profile_target;
 
 /// Opens the profile's audit writer under its current chain-root key, as
 /// [`existing_audit_key`] reads it, through
@@ -283,16 +283,18 @@ pub(crate) struct RotateAuditKeyArgs {
 }
 
 impl RotateAuditKeyArgs {
+    /// Constructs arguments targeting `name`.
+    #[cfg(test)]
+    pub(crate) fn for_profile(name: impl Into<String>) -> Self {
+        Self {
+            name: Some(name.into()),
+            profile: None,
+        }
+    }
+
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -325,26 +327,22 @@ fn resign_failure_error(e: &SidecarResignError) -> WalletError {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RotateAuditKeyArgs) -> i32 {
-    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+pub fn run(args: &RotateAuditKeyArgs) -> i32 {
+    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
+/// initializer injected.
 ///
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile
-/// (backed by a temp-dir audit log) and a spy initialiser so the rotate →
-/// re-sign → emit sequence can be exercised against a mock keyring store
-/// without touching the OS keychain or a persisted profile file.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+/// (backed by a temp-dir audit log) and a spy initializer so the rotate ->
+/// emit/reconcile -> re-sign sequence can be exercised against a mock keyring
+/// store without touching the OS keychain or a persisted profile file.
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateAuditKeyArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -353,7 +351,7 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    match rotate(args, load_profile, init_keyring).await {
+    match rotate(args, load_profile, init_keyring) {
         Ok(data) => {
             render::render_json(&Envelope::ok(data));
             0
@@ -419,7 +417,7 @@ impl From<WalletError> for RotateRefusal {
 }
 
 /// Performs the rotation and returns what the verb renders.
-async fn rotate<LoadProfile, InitKeyring>(
+fn rotate<LoadProfile, InitKeyring>(
     args: &RotateAuditKeyArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -428,25 +426,20 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // ── Setup A: load the profile FIRST so a nonexistent profile never reaches
-    // the keyring init.  Eliminates the process-global keyring-store race.
-    // Reconciled in the CALLER of the injected loader: a check inside the
-    // closure would be bypassed by every test that supplies its own.
-    let profile = reconcile_loaded_profile(
-        load_profile(args.profile_name()),
-        &ResolvedProfileName::from_flag(args.profile_name()),
+    let resolved = ResolvedProfileName::from_flag(args.profile_name());
+    let profile = prepare_key_rotation(
+        &resolved,
+        load_profile,
+        init_keyring,
+        |p| &p.audit_log_hash_chain_key_id,
+        AUDIT_KEY_FIELD,
     )
-    .map_err(RotateRefusal::ProfileAccess)?;
+    .map_err(|error| match error {
+        RotationPreludeError::ProfileAccess(e) => RotateRefusal::ProfileAccess(e),
+        RotationPreludeError::Wallet(e) => RotateRefusal::Wallet(e),
+    })?;
 
     let entry_ref = &profile.audit_log_hash_chain_key_id;
-
-    // Installation and owner namespaces refuse before the keyring opens,
-    // so rotation preserves reserved entries and the binding excludes them.
-    owner_key::refuse_installation_key_coordinate(entry_ref, AUDIT_KEY_FIELD)?;
-    owner_key::refuse_owner_key_coordinate(entry_ref, AUDIT_KEY_FIELD)?;
-
-    // ── Setup B: initialise the platform keyring store.
-    init_keyring()?;
 
     // ── Binding: checked before the writer opens, because opening creates the
     // directory, the lock sidecar, and the log file, and anchors the file it
@@ -658,18 +651,15 @@ mod tests {
         }
     }
 
-    // Defensive #[serial] — see enroll_signer.rs for full rationale; the
+    // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_nonexistent_profile_returns_exit_1() {
+    fn rotate_audit_key_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
-        let args = RotateAuditKeyArgs {
-            name: Some("__nonexistent_rotate_audit_key__".to_owned()),
-            profile: None,
-        };
-        let code = run(&args).await;
+        let args = RotateAuditKeyArgs::for_profile("__nonexistent_rotate_audit_key__");
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
@@ -682,9 +672,9 @@ mod tests {
     /// key fails verification, and that the rotation row is present.
     /// `a_rotation_row_that_opens_a_new_file_is_resigned_under_the_new_key`
     /// covers a rotation row that opens a new file.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_run_resign_keeps_verify_green_under_new_key_and_emits_row() {
+    fn rotate_audit_key_run_resign_keeps_verify_green_under_new_key_and_emits_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -737,13 +727,9 @@ mod tests {
             "pre-rotation log must verify under the old key"
         );
 
-        let args = RotateAuditKeyArgs {
-            name: Some("rotate-run-e2e".to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile("rotate-run-e2e");
         let cloned_profile = profile.clone();
-        let code =
-            run_with_dependencies(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()));
         assert_eq!(code, 0, "run_with_dependencies must succeed");
 
         let new_key =
@@ -833,13 +819,10 @@ mod tests {
     }
 
     /// Runs the verb for `name` and requires it to succeed.
-    async fn rotate_succeeds(profile: &Profile, name: &str) {
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+    fn rotate_succeeds(profile: &Profile, name: &str) {
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(e)) => panic!("the rotation must succeed: {e}"),
@@ -857,9 +840,9 @@ mod tests {
     ///
     /// The rotation writer keeps the outbox lock from its open to its drop, so
     /// the open's drain is the last one that can deliver a row in the verb.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_consent_row_queued_before_the_rotation_is_resigned_under_the_new_key() {
+    fn a_consent_row_queued_before_the_rotation_is_resigned_under_the_new_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -873,7 +856,7 @@ mod tests {
         queue_keyed(&profile, name, "queued-before-the-verb").expect("queue a consent row");
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
 
-        rotate_succeeds(&profile, name).await;
+        rotate_succeeds(&profile, name);
 
         assert_eq!(
             active_kinds(&profile),
@@ -916,9 +899,9 @@ mod tests {
     /// A read hook at the tip-anchor coordinate runs once the verb's
     /// `keyring_key_written` row is in the log. That is after the key write,
     /// while the rotation writer still holds its outbox lock.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn appends_during_the_rotation_refuse_busy_and_leave_the_outbox() {
+    fn appends_during_the_rotation_refuse_busy_and_leave_the_outbox() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -981,7 +964,7 @@ mod tests {
         }
         queue_keyed(&profile, name, "queued-before-the-verb").expect("queue a consent row");
 
-        rotate_succeeds(&profile, name).await;
+        rotate_succeeds(&profile, name);
 
         let (before, unkeyed, keyed, after) = attempts
             .lock()
@@ -1011,9 +994,9 @@ mod tests {
     /// A consent row queued after the verb returned queues under the new key
     /// behind the re-signed generation line and drains at the next open,
     /// tagged under the new key.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_row_queued_after_the_rotation_drains_under_the_new_key() {
+    fn a_row_queued_after_the_rotation_drains_under_the_new_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1026,7 +1009,7 @@ mod tests {
         let old_key = load_audit_hmac_key(&profile, name).expect("load the old key");
         queue_keyed(&profile, name, "queued-before-the-verb").expect("queue a consent row");
 
-        rotate_succeeds(&profile, name).await;
+        rotate_succeeds(&profile, name);
 
         queue_keyed(&profile, name, "queued-after-the-verb")
             .expect("the re-signed queue takes a row under the new key");
@@ -1063,10 +1046,9 @@ mod tests {
     /// the verb with the key unchanged. A rerun completes the rotation. An
     /// appender that cached the old key before either run then queues under
     /// the reloaded new key, and the next open delivers its row.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn the_outbox_fence_precedes_the_key_write_and_a_stale_appender_queues_under_the_new_key()
-    {
+    fn the_outbox_fence_precedes_the_key_write_and_a_stale_appender_queues_under_the_new_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1092,12 +1074,9 @@ mod tests {
             std::path::Path::new(&replacement),
             test_seam::SyncStep::Create,
         );
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let refused = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await;
+        let refused = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()));
         assert!(
             matches!(refused, Err(RotateRefusal::Wallet(_))),
             "a failed fence refuses the verb"
@@ -1108,7 +1087,7 @@ mod tests {
             "the key is unchanged"
         );
 
-        rotate_succeeds(&profile, name).await;
+        rotate_succeeds(&profile, name);
         let new_key = load_audit_hmac_key(&profile, name).expect("load the new key");
         assert_ne!(*new_key, *old_key);
         stale
@@ -1134,9 +1113,9 @@ mod tests {
 
     /// The verb's first row, its rekey row, opens a file before the re-sign
     /// pass, so both chain roots verify under the persisted replacement key.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_rotation_row_that_opens_a_new_file_is_resigned_under_the_new_key() {
+    fn a_rotation_row_that_opens_a_new_file_is_resigned_under_the_new_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1177,12 +1156,9 @@ mod tests {
         }
         let threshold = std::fs::metadata(&log_path).expect("log").len();
         let threshold_guard = test_seam::set_rotation_threshold(&log_path, threshold);
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let result = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await;
+        let result = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()));
         drop(threshold_guard);
         match result {
             Ok(_) => {}
@@ -1230,9 +1206,9 @@ mod tests {
     /// existing chain-root sidecars were signed under while the operator still
     /// has a rollback to investigate, and the re-sign pass would then bless the
     /// truncated log under the new key.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_a_rolled_back_log_and_rotates_nothing() {
+    fn rotate_audit_key_refuses_a_rolled_back_log_and_rotates_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1279,12 +1255,9 @@ mod tests {
         };
         std::fs::write(&profile.audit_log_path, &snapshot).expect("roll the log back");
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(error)) => error,
             Err(RotateRefusal::ProfileAccess(e)) => {
@@ -1322,9 +1295,9 @@ mod tests {
     /// Audit-key read failures other than NoEntry keep the mapped error's code,
     /// add the corrupt-key remedy to a keyring operation failure, and leave the
     /// binding, key, anchor, and log untouched.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_key_read_errors_and_writes_nothing() {
+    fn rotate_audit_key_refuses_key_read_errors_and_writes_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1376,12 +1349,9 @@ mod tests {
                 map_keyring_operation_error(&injected, KeyringOperation::Read, &entry_ref.service);
             keyring_mock::inject_error(&entry_ref.service, &entry_ref.account, injected)
                 .expect("inject audit-key read failure");
-            let args = RotateAuditKeyArgs {
-                name: Some(name.to_owned()),
-                profile: None,
-            };
+            let args = RotateAuditKeyArgs::for_profile(name);
             let cloned_profile = profile.clone();
-            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())).await {
+            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())) {
                 Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
                 Err(RotateRefusal::Wallet(error)) => error,
                 Err(RotateRefusal::ProfileAccess(error)) => {
@@ -1438,9 +1408,9 @@ mod tests {
     /// keyring code (`auth.keyring_platform_error` for a platform refusal,
     /// `auth.keyring_interactive_session_required` for a non-interactive
     /// Windows session) and writes nothing.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_carrier_write_with_keyring_platform_error() {
+    fn rotate_audit_key_refuses_carrier_write_with_keyring_platform_error() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1510,12 +1480,9 @@ mod tests {
             )
             .expect("mock keyring store with carrier write refusal");
 
-            let args = RotateAuditKeyArgs {
-                name: Some(name.to_owned()),
-                profile: None,
-            };
+            let args = RotateAuditKeyArgs::for_profile(name);
             let cloned_profile = profile.clone();
-            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())).await {
+            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())) {
                 Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
                 Err(RotateRefusal::Wallet(error)) => error,
                 Err(RotateRefusal::ProfileAccess(error)) => {
@@ -1557,9 +1524,9 @@ mod tests {
     /// decode code and the corrupt-key remedy, and rotation writes nothing:
     /// the stored value, the binding, the anchor, and the log stay as they
     /// were, and no audit key replaces the undecodable one.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_an_undecodable_key_with_the_remedy_and_writes_nothing() {
+    fn rotate_audit_key_refuses_an_undecodable_key_with_the_remedy_and_writes_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1601,12 +1568,9 @@ mod tests {
                 .set_password(stored)
                 .expect("store an undecodable key");
 
-            let args = RotateAuditKeyArgs {
-                name: Some(name.to_owned()),
-                profile: None,
-            };
+            let args = RotateAuditKeyArgs::for_profile(name);
             let cloned_profile = profile.clone();
-            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())).await {
+            let error = match rotate(&args, move |_| Ok(cloned_profile.clone()), || Ok(())) {
                 Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
                 Err(RotateRefusal::Wallet(error)) => error,
                 Err(RotateRefusal::ProfileAccess(error)) => {
@@ -1653,9 +1617,9 @@ mod tests {
 
     /// A changed binding refuses before the writer opens: nothing is created
     /// or anchored at the repointed path and the key is not rotated.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_a_changed_binding_and_creates_nothing() {
+    fn rotate_audit_key_refuses_a_changed_binding_and_creates_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1680,12 +1644,9 @@ mod tests {
 
         let repointed_dir = dir.path().join("repointed");
         profile.audit_log_path = repointed_dir.join("new.jsonl");
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(error)) => error,
             Err(RotateRefusal::ProfileAccess(e)) => panic!("unexpected profile refusal: {e}"),
@@ -1719,9 +1680,9 @@ mod tests {
     /// An audit-key coordinate in the owner key namespace refuses before the
     /// keyring opens: the owner entry is not overwritten and no binding is
     /// recorded.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_an_owner_namespace_coordinate() {
+    fn rotate_audit_key_refuses_an_owner_namespace_coordinate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1732,7 +1693,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp dir");
         let name = "rotate-audit-owner";
         let owner = KeyringEntryRef::default_owner_key(name);
-        let owner_value = owner_key::encode_owner_public_key(&[0x5a; 32]);
+        let owner_value =
+            stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x5a; 32]);
         keyring_core::Entry::new(&owner.service, &owner.account)
             .expect("owner entry")
             .set_password(&owner_value)
@@ -1743,10 +1705,7 @@ mod tests {
         profile.audit_log_path = dir.path().join("audit.jsonl");
         profile.audit_log_hash_chain_key_id = owner.clone();
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let init_calls = std::cell::Cell::new(0_u32);
         let cloned_profile = profile.clone();
         let result = rotate(
@@ -1756,8 +1715,7 @@ mod tests {
                 init_calls.set(init_calls.get() + 1);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(
             keyring_core::Entry::new(&owner.service, &owner.account)
                 .expect("owner entry")
@@ -1784,9 +1742,9 @@ mod tests {
 
     /// An absent binding is recorded, and an equal one is left byte-identical
     /// by a rotation, which keeps the key's coordinate.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_records_an_absent_binding_and_keeps_an_equal_one() {
+    fn rotate_audit_key_records_an_absent_binding_and_keeps_an_equal_one() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1799,17 +1757,12 @@ mod tests {
             .with_profile_name(name)
             .build();
         profile.audit_log_path = dir.path().join("audit.jsonl");
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
 
         assert!(binding_raw(name).is_none(), "nothing recorded yet");
         let cloned_profile = profile.clone();
         assert!(
-            rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()))
-                .await
-                .is_ok(),
+            rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).is_ok(),
             "the first rotation succeeds"
         );
         let recorded = binding_raw(name).expect("an absent binding is recorded");
@@ -1822,9 +1775,7 @@ mod tests {
 
         let cloned_profile = profile.clone();
         assert!(
-            rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()))
-                .await
-                .is_ok(),
+            rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).is_ok(),
             "a rotation over an equal binding succeeds"
         );
         assert!(binding_raw(name) == Some(recorded), "byte-identical");
@@ -1834,9 +1785,9 @@ mod tests {
     /// writers, even with its binding already recorded: a profile with no key
     /// has had no keyed use of its log. The adopted log then opens under the
     /// keyed path.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn the_first_key_adopts_a_quickstart_log_under_a_recorded_binding() {
+    fn the_first_key_adopts_a_quickstart_log_under_a_recorded_binding() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1877,12 +1828,9 @@ mod tests {
             ))
             .expect("record the binding");
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(error)) => {
@@ -1944,9 +1892,9 @@ mod tests {
     /// A profile with evidence files without a root refuses the rotation with
     /// the evidence code before the key write; the key and both evidence
     /// files stay as they are.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_initialized_evidence_with_its_code() {
+    fn rotate_audit_key_refuses_initialized_evidence_with_its_code() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1970,12 +1918,9 @@ mod tests {
             })
         };
         let images = slots();
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Err(RotateRefusal::Wallet(error)) => error,
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::ProfileAccess(e)) => panic!("unexpected profile refusal: {e}"),
@@ -1998,9 +1943,9 @@ mod tests {
     /// and then its `keyring_key_written` row, both tagged under the new key:
     /// keyed verify under the new key checks every tag and reports the rekey
     /// row as the boundary.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_appends_a_rekey_row_under_the_new_key() {
+    fn rotate_audit_key_appends_a_rekey_row_under_the_new_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2011,12 +1956,9 @@ mod tests {
         let name = "rotate-rekey";
         let profile = tagged_profile(name, dir.path());
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(e)) => panic!("the rotation must succeed: {e}"),
@@ -2025,7 +1967,6 @@ mod tests {
                 panic!("the rotation must succeed: {error}")
             }
         }
-
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(&profile.audit_log_path)
             .expect("read the log")
             .lines()
@@ -2061,9 +2002,9 @@ mod tests {
     /// The failing row sits in a rotated archive, which the writer's open
     /// does not replay, so the open succeeds and the tag walk under the old
     /// key is what refuses.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_a_log_whose_tags_fail_under_the_old_key() {
+    fn rotate_audit_key_refuses_a_log_whose_tags_fail_under_the_old_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2113,12 +2054,9 @@ mod tests {
             .collect();
         std::fs::write(&archive, stripped).expect("write the archive");
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let refused = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await;
+        let refused = rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()));
         let Err(refusal) = refused else {
             panic!("the tag walk under the old key must refuse the rotation");
         };
@@ -2156,9 +2094,9 @@ mod tests {
     /// anchor write lies past the anchor: the verb exits 1 before the key
     /// write and prints the keyring's `auth.*` code and a message that names
     /// the rerun, the old key in the keyring and no rekey row in the log.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotate_audit_key_refuses_while_the_anchor_is_behind_the_last_row() {
+    fn rotate_audit_key_refuses_while_the_anchor_is_behind_the_last_row() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         use stellar_agent_core::audit_log::{AuditEntry, AuditOutbox};
 
@@ -2197,13 +2135,9 @@ mod tests {
         .expect("queue a consent row");
         failing.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        let code =
-            run_with_dependencies(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()));
         failing.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(code, 1, "the verb exits 1 on an owed anchor refusal");
         fixture.assert_refusal(
@@ -2314,9 +2248,9 @@ mod tests {
     /// the next keyed open appends `audit_entry_tags_rekeyed { cause: open_repair }`
     /// and refuses with `audit.history_unverified`
     /// until a rerun of `rotate-audit-key` re-signs every root.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_rotation_stopped_after_its_key_write_is_repaired_by_the_rerun() {
+    fn a_rotation_stopped_after_its_key_write_is_repaired_by_the_rerun() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2329,12 +2263,9 @@ mod tests {
         rotate_hmac_like_key(&profile.audit_log_hash_chain_key_id, "rotate_audit_key")
             .expect("persist the replacement key");
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(e)) => panic!("the rerun must rotate: {e}"),
@@ -2364,9 +2295,9 @@ mod tests {
     /// moved aside as evidence, the profile starts a new log once the
     /// re-anchor acknowledges the rollback of the old anchor, and the
     /// rotation then mints a key that tags the new log.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_lost_key_takes_no_first_mint_on_a_keyed_log() {
+    fn a_lost_key_takes_no_first_mint_on_a_keyed_log() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2383,16 +2314,13 @@ mod tests {
             .delete_credential()
             .expect("remove the key");
         let log_before = std::fs::read(&profile.audit_log_path).expect("read the log");
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let run = || {
             let cloned_profile = profile.clone();
             rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()))
         };
 
-        let error = match run().await {
+        let error = match run() {
             Err(RotateRefusal::Wallet(error)) => error,
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::ProfileAccess(e)) => panic!("unexpected profile refusal: {e}"),
@@ -2431,7 +2359,7 @@ mod tests {
             verify_log(&saved.join("audit.jsonl"), None).is_ok(),
             "the saved log keeps its hash chain"
         );
-        let refused = run().await;
+        let refused = run();
         assert!(
             matches!(&refused, Err(RotateRefusal::Wallet(e)) if e.code() == "audit.tip_anchor_mismatch"),
             "the old anchor names the moved log"
@@ -2448,7 +2376,7 @@ mod tests {
             || Ok(()),
         )
         .expect("the re-anchor acknowledges the rollback");
-        match run().await {
+        match run() {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(e)) => panic!("the first mint on the new log: {e}"),
@@ -2466,9 +2394,9 @@ mod tests {
     /// A first mint takes an anchored log without entry tags: a writer
     /// without the key and with the anchor store opens it, and the minted key
     /// tags the log from then on.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn a_first_mint_takes_an_anchored_log_without_entry_tags() {
+    fn a_first_mint_takes_an_anchored_log_without_entry_tags() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2505,12 +2433,9 @@ mod tests {
         drop(writer);
         assert!(load_audit_hmac_key(&profile, name).is_err(), "no key yet");
 
-        let args = RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
+        let args = RotateAuditKeyArgs::for_profile(name);
         let cloned_profile = profile.clone();
-        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())).await {
+        match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
             Ok(_) => {}
             Err(RotateRefusal::Integrity(e)) => panic!("unexpected integrity refusal: {e}"),
             Err(RotateRefusal::Wallet(e)) => panic!("the first mint: {e}"),
@@ -2531,11 +2456,8 @@ mod tests {
         crate::common::installation_key_fixture::assert_installation_profile_refusal(
             |profile| &mut profile.audit_log_hash_chain_key_id,
             async |fixture, profile, name| {
-                let args = RotateAuditKeyArgs {
-                    name: Some(name.to_owned()),
-                    profile: None,
-                };
-                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init()).await
+                let args = RotateAuditKeyArgs::for_profile(name);
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init())
             },
         )
         .await;

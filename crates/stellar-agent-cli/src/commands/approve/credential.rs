@@ -241,8 +241,10 @@ where
         return run_signed(args, &path, profile, on_code, interrupt, read_code).await;
     }
     if args.open_by_operator
-        && let Err(envelope) =
-            crate::commands::profile::policy_check::guard_operator_open(&args.profile, &profile)
+        && let Err(envelope) = crate::commands::profile::policy_check::guard_consent_operator_open(
+            &args.profile,
+            &profile,
+        )
     {
         render_json(&envelope);
         return 1;

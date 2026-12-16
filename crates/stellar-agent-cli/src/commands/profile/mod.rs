@@ -2,24 +2,24 @@
 //!
 //! Parent module for all profile-management subcommands.  Provides:
 //!
-//! - [`init`] — create and persist a new profile TOML.
-//! - [`list`] — list known profile names from the OS-conventional profile directory.
-//! - [`show`] — print a profile's resolved configuration (excluding keyring
+//! - [`init`]: create and persist a new profile TOML.
+//! - [`list`]: list known profile names from the OS-conventional profile directory.
+//! - [`show`]: print a profile's resolved configuration (excluding keyring
 //!   secrets, which are never stored in the TOML).
-//! - [`migrate`] — invoke the schema migration for a named profile.
-//! - [`enroll_signer`] — import an operator-held ed25519 seed into the
+//! - [`migrate`]: invoke the schema migration for a named profile.
+//! - [`enroll_signer`]: import an operator-held ed25519 seed into the
 //!   profile's MCP signer keyring entry.
-//! - [`enroll_owner_key`] — enroll the policy-file owner ed25519 PUBLIC key.
+//! - [`enroll_owner_key`]: enroll the policy-file owner ed25519 PUBLIC key.
 //! - [`enroll_rpc_credential`]: store an RPC provider key in the keyring and
 //!   name it in the role's provider record.
-//! - [`sign_policy`] — sign a V1 policy file with the owner key.
+//! - [`sign_policy`]: sign a V1 policy file with the owner key.
 //! - [`add_counterparty`]: add one payment recipient to a profile's policy.
-//! - [`rotate_nonce_key`] — rotate the HMAC nonce key for a profile.
-//! - [`rotate_attestation_key`] — rotate the approval-spine attestation HMAC
+//! - [`rotate_nonce_key`]: rotate the HMAC nonce key for a profile.
+//! - [`rotate_attestation_key`]: rotate the approval-spine attestation HMAC
 //!   key.
-//! - [`rotate_audit_key`] — rotate the hash-chain audit-log root-signature
+//! - [`rotate_audit_key`]: rotate the hash-chain audit-log root-signature
 //!   HMAC key.
-//! - [`rotate_counterparty_key`] — rotate the `stellar.toml` cache-integrity
+//! - [`rotate_counterparty_key`]: rotate the `stellar.toml` cache-integrity
 //!   HMAC key.
 //! - [`halt`]: `halt` and `resume`, the per-profile emergency stop.
 //!
@@ -56,6 +56,30 @@ pub mod show;
 pub mod sign_policy;
 
 use clap::{Args, Subcommand};
+
+/// Exit code for refused invalid input in `profile policy-check` and
+/// `profile apply-fragment` (documented in
+/// `docs/cli-reference/profile-and-governance.md`).
+pub(super) const INVALID_INPUT_EXIT_CODE: i32 = 65;
+
+/// Provisioning classic per-operation fee cap stored for mainnet and protected
+/// testnet V1, derived from
+/// [`stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS`].
+///
+/// A mainnet classic stage refuses to sign or send without a cap, so a
+/// freshly initialized protected V1 profile carries one; the operator raises or
+/// lowers it in the profile file.
+pub(super) const PROVISIONING_CLASSIC_FEE_CAP_STROOPS: u32 = {
+    const CAP: i128 = stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS;
+    const _: () = assert!(CAP >= 0 && CAP <= u32::MAX as i128);
+    CAP as u32
+};
+
+/// Returns the selected profile name from a required mutually-exclusive
+/// positional `NAME` / `--profile <NAME>` clap arg group.
+pub(super) fn profile_target<'a>(name: Option<&'a str>, profile: Option<&'a str>) -> &'a str {
+    name.or(profile).unwrap_or_default()
+}
 
 /// Arguments for the `profile` subcommand group.
 #[derive(Debug, Args)]
@@ -234,10 +258,6 @@ pub enum PolicySubcommand {
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -251,22 +271,22 @@ pub async fn run(args: &ProfileArgs) -> i32 {
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
         ProfileSubcommand::EnableProtections(a) => enable_mainnet::run(a),
         ProfileSubcommand::Init(a) => init::run(a).await,
-        ProfileSubcommand::List(a) => list::run(a).await,
-        ProfileSubcommand::Show(a) => show::run(a).await,
-        ProfileSubcommand::Migrate(a) => migrate::run(a).await,
+        ProfileSubcommand::List(a) => list::run(a),
+        ProfileSubcommand::Show(a) => show::run(a),
+        ProfileSubcommand::Migrate(a) => migrate::run(a),
         ProfileSubcommand::EnrollSigner(a) => enroll_signer::run(a).await,
         ProfileSubcommand::EnrollOwnerKey(a) => enroll_owner_key::run(a).await,
         ProfileSubcommand::EnrollRpcCredential(a) => enroll_rpc_credential::run(a),
         ProfileSubcommand::SignPolicy(a) => sign_policy::run(a).await,
-        ProfileSubcommand::RotateNonceKey(a) => rotate_nonce_key::run(a).await,
+        ProfileSubcommand::RotateNonceKey(a) => rotate_nonce_key::run(a),
         ProfileSubcommand::RotateAttestationKey(a) => rotate_attestation_key::run(a).await,
-        ProfileSubcommand::RotateAuditKey(a) => rotate_audit_key::run(a).await,
-        ProfileSubcommand::RotateCounterpartyKey(a) => rotate_counterparty_key::run(a).await,
-        ProfileSubcommand::RotatePolicyStateKey(a) => rotate_policy_state_key::run(a).await,
+        ProfileSubcommand::RotateAuditKey(a) => rotate_audit_key::run(a),
+        ProfileSubcommand::RotateCounterpartyKey(a) => rotate_counterparty_key::run(a),
+        ProfileSubcommand::RotatePolicyStateKey(a) => rotate_policy_state_key::run(a),
         ProfileSubcommand::ResetWindowState(a) => reset_window_state::run(a).await,
         ProfileSubcommand::ResetMppState(a) => reset_mpp_state::run(a),
-        ProfileSubcommand::Halt(a) => halt::run_halt(a).await,
-        ProfileSubcommand::Resume(a) => halt::run_resume(a).await,
+        ProfileSubcommand::Halt(a) => halt::run_halt(a),
+        ProfileSubcommand::Resume(a) => halt::run_resume(a),
     }
 }
 
@@ -276,7 +296,7 @@ impl ProfileArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     ///

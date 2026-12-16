@@ -537,15 +537,67 @@ fn calls(value: i128) -> Result<u32, PresetError> {
 ///   an overflow, a derived `D`, `P`, or `P/2` of zero, or a typical payment
 ///   above `P`.
 pub fn derive(input: &PresetInput) -> Result<DerivedSpending, PresetError> {
+    if input.unlisted_budget && !input.preset.archetype.offers_unlisted_budget() {
+        return Err(PresetError::Invalid(format!(
+            "an unlisted budget applies to api presets only, not {}",
+            input.preset.name
+        )));
+    }
+    let (spending, ()) = derive_parts(input, |daily, per_tx, asset| {
+        if input.unlisted_budget {
+            Ok((Some(derive_unlisted_caps(daily, per_tx, asset)?), ()))
+        } else {
+            Ok((None, ()))
+        }
+    })?;
+    Ok(spending)
+}
+
+/// Derives the unlisted-recipient budget offered by an api preset for `input`.
+///
+/// Runs the same input validation and arithmetic as [`derive()`] with
+/// `unlisted_budget = true` and returns the derived unlisted budget directly.
+///
+/// # Errors
+///
+/// Returns [`PresetError`] for the same invalid or missing inputs as
+/// [`derive()`], including when `input.preset` does not offer an unlisted
+/// budget.
+pub fn derive_unlisted_budget(input: &PresetInput) -> Result<DerivedUnlisted, PresetError> {
+    if !input.preset.archetype.offers_unlisted_budget() {
+        return Err(PresetError::Invalid(format!(
+            "an unlisted budget applies to api presets only, not {}",
+            input.preset.name
+        )));
+    }
+    let (_, budget) = derive_parts(input, |daily, per_tx, asset| {
+        Ok((None, derive_unlisted_caps(daily, per_tx, asset)?))
+    })?;
+    Ok(budget)
+}
+
+fn derive_unlisted_caps(
+    daily: i128,
+    per_tx: i128,
+    asset: &PresetAsset,
+) -> Result<DerivedUnlisted, PresetError> {
+    Ok(DerivedUnlisted {
+        per_payment_stroops: nonzero(per_tx / 2, "unlisted per-payment cap", asset)?,
+        per_day_stroops: daily / 4,
+    })
+}
+
+fn derive_parts<U>(
+    input: &PresetInput,
+    make_unlisted: impl FnOnce(
+        i128,
+        i128,
+        &PresetAsset,
+    ) -> Result<(Option<DerivedUnlisted>, U), PresetError>,
+) -> Result<(DerivedSpending, U), PresetError> {
     let spec = input.preset;
     let archetype = spec.archetype;
     let asset = &input.asset;
-    if input.unlisted_budget && !archetype.offers_unlisted_budget() {
-        return Err(PresetError::Invalid(format!(
-            "an unlisted budget applies to api presets only, not {}",
-            spec.name
-        )));
-    }
     let (loss, typical, quantum) = match asset {
         PresetAsset::Usdc { .. } => {
             if input.tolerated_loss_stroops.is_some() || input.typical_payment_stroops.is_some() {
@@ -609,14 +661,7 @@ pub fn derive(input: &PresetInput) -> Result<DerivedSpending, PresetError> {
     let approval = archetype
         .requires_approval()
         .then(|| (per_tx / 2).max(typical));
-    let unlisted = if input.unlisted_budget {
-        Some(DerivedUnlisted {
-            per_payment_stroops: nonzero(per_tx / 2, "unlisted per-payment cap", asset)?,
-            per_day_stroops: daily / 4,
-        })
-    } else {
-        None
-    };
+    let (unlisted, extra) = make_unlisted(daily, per_tx, asset)?;
     let per_hour = ceil_div(daily, mul(ACTIVE_HOURS_PER_DAY, typical)?).max(MIN_CALLS_PER_HOUR);
     let per_minute =
         ceil_div(per_hour, BURSTS_PER_HOUR).clamp(MIN_CALLS_PER_MINUTE, MAX_CALLS_PER_MINUTE);
@@ -630,27 +675,30 @@ pub fn derive(input: &PresetInput) -> Result<DerivedSpending, PresetError> {
         .max(add(floor, TENTH_XLM_STROOPS)?);
     let recommended = mul(ceil_div(tenths, WHOLE_XLM_STROOPS), WHOLE_XLM_STROOPS)?;
     let worst_case = mul(weekly, weeks)?.min(mul(daily, days)?);
-    Ok(DerivedSpending {
-        preset: spec,
-        asset: asset.clone(),
-        tolerated_loss_stroops: loss,
-        unattended_days: spec.unattended_days,
-        typical_payment_stroops: typical,
-        weekly_cap_stroops: weekly,
-        daily_cap_stroops: daily,
-        per_tx_cap_stroops: per_tx,
-        approval_above_stroops: approval,
-        unlisted,
-        calls_per_minute: calls(per_minute)?,
-        calls_per_hour: calls(per_hour)?,
-        total_budget_stroops: input.total_budget.then_some(loss),
-        reserve_stroops: reserve,
-        fee_per_operation_stroops: fee,
-        balance_floor_stroops: floor,
-        recommended_balance_stroops: recommended,
-        worst_case_stroops: worst_case,
-        operating_balance_stroops: loss,
-    })
+    Ok((
+        DerivedSpending {
+            preset: spec,
+            asset: asset.clone(),
+            tolerated_loss_stroops: loss,
+            unattended_days: spec.unattended_days,
+            typical_payment_stroops: typical,
+            weekly_cap_stroops: weekly,
+            daily_cap_stroops: daily,
+            per_tx_cap_stroops: per_tx,
+            approval_above_stroops: approval,
+            unlisted,
+            calls_per_minute: calls(per_minute)?,
+            calls_per_hour: calls(per_hour)?,
+            total_budget_stroops: input.total_budget.then_some(loss),
+            reserve_stroops: reserve,
+            fee_per_operation_stroops: fee,
+            balance_floor_stroops: floor,
+            recommended_balance_stroops: recommended,
+            worst_case_stroops: worst_case,
+            operating_balance_stroops: loss,
+        },
+        extra,
+    ))
 }
 
 /// Formats stroops as a decimal amount without trailing zeros.
@@ -4818,6 +4866,12 @@ mod tests {
             derive(&unlisted_for_compute).unwrap_err().code(),
             "profile.preset_invalid"
         );
+        assert_eq!(
+            derive_unlisted_budget(&unlisted_for_compute)
+                .unwrap_err()
+                .code(),
+            "profile.preset_invalid"
+        );
     }
 
     #[test]
@@ -4845,6 +4899,14 @@ mod tests {
 
     #[test]
     fn unlisted_per_payment_is_half_p() {
+        let budget = derive_unlisted_budget(&input("api-day", false, true)).unwrap();
+        assert_eq!(
+            budget,
+            DerivedUnlisted {
+                per_payment_stroops: 1_000_000,
+                per_day_stroops: 5_000_000,
+            }
+        );
         let body = doc(&policy_body(
             PROFILE,
             Caip2::Mainnet,

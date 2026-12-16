@@ -1,4 +1,4 @@
-//! `stellar-agent profile list` — list known profile names.
+//! `stellar-agent profile list`: list known profile names.
 //!
 //! Reads the OS-conventional profile directory and prints a JSON envelope
 //! containing an alphabetically sorted array of profile names.
@@ -38,14 +38,10 @@ pub struct ListArgs;
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(_args: &ListArgs) -> i32 {
+pub fn run(_args: &ListArgs) -> i32 {
     match loader::list_profiles() {
         Ok(names) => {
             render::render_json(&Envelope::ok(names));

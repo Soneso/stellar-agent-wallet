@@ -825,14 +825,9 @@ pub(super) mod tests {
     }
     /// Mints the audit chain key that CLI and serve audit writers require.
     pub(in crate::commands::approve) async fn mint_audit_key(name: &str) {
-        let args = crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
-        assert_eq!(
-            crate::commands::profile::rotate_audit_key::run(&args).await,
-            0
-        );
+        let args =
+            crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs::for_profile(name);
+        assert_eq!(crate::commands::profile::rotate_audit_key::run(&args), 0);
     }
 
     async fn dispatch(f: &Fixture, id: &str) -> i32 {

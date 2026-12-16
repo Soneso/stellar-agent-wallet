@@ -54,7 +54,8 @@ use stellar_agent_core::policy::v1::presets::{
     summarize_for_profile,
 };
 use stellar_agent_core::policy::v1::signature::digest;
-use stellar_agent_core::policy::v1::validate_unsigned_policy;
+use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
+use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{
@@ -70,16 +71,15 @@ use stellar_agent_core::policy::v1::verified::{
 
 use super::policy_authoring::{acquire, pin_read_failure, read_pin_checked};
 use super::sign_policy::{
-    OwnerReadError, OwnerSignError, PreparedPolicy, atomic_write_string, engine_profile_name,
-    prepare_policy, read_owner_pubkey, render_with_signature, sign_with_seed_text, to_hex,
-    write_failure,
+    OwnerReadError, PreparedPolicy, PromptSignError, atomic_write_string, prepare_policy,
+    read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
 };
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
+use crate::common::render;
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
 use crate::common::tty::stdin_and_stderr_are_terminals;
-use crate::common::{render, resolve_profile_name};
 
 /// The code of a policy file or pin that changed after the preview.
 const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
@@ -184,7 +184,6 @@ struct Start {
     form: RecipientForm,
     profile: Profile,
     profile_name: String,
-    engine_name: String,
     policy_path: PathBuf,
     window_path: PathBuf,
     raw: String,
@@ -268,7 +267,7 @@ fn recheck_profile(
     args: &AddCounterpartyArgs,
     start: &Start,
 ) -> Result<(), Envelope<()>> {
-    let resolved = resolve_profile_name(Some(&args.profile));
+    let resolved = ResolvedProfileName::from_flag(&args.profile);
     let fresh = reconcile_loaded_profile(load_profile(&resolved.name), &resolved).map_err(|e| {
         tracing::debug!(error = %e, "profile access refused");
         profile_access_envelope(&e)
@@ -409,7 +408,7 @@ where
         u32,
         &[u8; 32],
         &str,
-    ) -> Result<Signed, OwnerSignError>,
+    ) -> Result<Signed, PromptSignError>,
     WritePolicy: FnOnce(&Path, &str) -> io::Result<()>,
 {
     let start = match deps.start(args) {
@@ -437,14 +436,14 @@ where
         u32,
         &[u8; 32],
         &str,
-    ) -> Result<Signed, OwnerSignError>,
+    ) -> Result<Signed, PromptSignError>,
     WritePolicy: FnOnce(&Path, &str) -> io::Result<()>,
 {
     /// The recipient form, the profile, the paths, and the parsed body.
     fn start(&mut self, args: &AddCounterpartyArgs) -> Result<Start, Envelope<()>> {
         let form = classify_recipient(&args.recipient)
             .map_err(|refusal| raw_refusal(recipient_failure(&refusal, !args.tools.is_empty())))?;
-        let resolved = resolve_profile_name(Some(&args.profile));
+        let resolved = ResolvedProfileName::from_flag(&args.profile);
         let profile_name = resolved.name.clone();
         let profile = reconcile_loaded_profile((self.load_profile)(&profile_name), &resolved)
             .map_err(|e| {
@@ -456,9 +455,6 @@ where
             "policy_window_state_key_id",
         )
         .map_err(|e| Envelope::<()>::err(&e))?;
-        let engine_name = engine_profile_name(&profile).map_err(|message| {
-            Envelope::<()>::err_raw("sign_policy.invalid_owner_service", message)
-        })?;
         let policy_path = default_policy_dir()
             .map_err(|e| {
                 Envelope::<()>::err_raw(
@@ -466,7 +462,7 @@ where
                     format!("the OS policy state directory is unavailable ({e})"),
                 )
             })?
-            .join(format!("{engine_name}.toml"));
+            .join(format!("{profile_name}.toml"));
         let window_path = default_policy_window_state_path_for(&profile_name);
         let raw = read_file(&mut self.read_policy, &policy_path).map_err(raw_refusal)?;
         let document = raw.parse::<DocumentMut>().map_err(|error| {
@@ -477,7 +473,6 @@ where
             form,
             profile,
             profile_name,
-            engine_name,
             policy_path,
             window_path,
             raw,
@@ -522,15 +517,9 @@ where
                 None,
             );
         }
-        let document = match first.raw.parse::<DocumentMut>() {
-            Ok(document) => document,
-            Err(e) => return refuse("sign_policy.policy_body_invalid", e.to_string(), None),
-        };
-        let summary = summarize_for_profile(
-            &document,
-            &start.profile,
-            AuthorityStatus::RequiresSignature,
-        );
+        let document = &first.document;
+        let summary =
+            summarize_for_profile(document, &start.profile, AuthorityStatus::RequiresSignature);
         let shown = match preview(stderr, &summary, &edited.scope) {
             Ok(shown) => shown,
             Err((code, message)) => return refuse(code, message, None),
@@ -595,7 +584,7 @@ where
             .to_string();
         let rendered = match verified_rendering(
             &start,
-            &first.raw,
+            &first,
             &body,
             &owner_address,
             &signature,
@@ -618,9 +607,9 @@ where
             "add-counterparty adds a payment recipient to the signed policy of profile '{}'",
             start.profile_name
         );
-        let summary = summarize_for_profile(&document, &start.profile, AuthorityStatus::Verified);
+        let summary = summarize_for_profile(document, &start.profile, AuthorityStatus::Verified);
         let mut warnings = first.warnings;
-        if has_total_budget(&document) {
+        if has_total_budget(document) {
             warnings
                 .push("The changed policy digest starts a new total_budget allocation.".to_owned());
         }
@@ -644,7 +633,7 @@ where
             owner_address: Some(owner_address),
             previous_sequence: first.previous_sequence,
             sequence: first.sequence,
-            digest: Some(to_hex(&body_digest)),
+            digest: Some(stellar_agent_core::hex::encode(&body_digest)),
             warnings,
         };
         finish(stderr, &data)
@@ -658,7 +647,7 @@ where
         start: &Start,
     ) -> Result<SignedStep, Envelope<()>> {
         (self.init_keyring)().map_err(|e| Envelope::<()>::err(&e))?;
-        let coordinate = KeyringEntryRef::default_owner_key(&start.engine_name);
+        let coordinate = KeyringEntryRef::default_owner_key(&start.profile_name);
         let enrolled = read_owner_pubkey(&coordinate).map_err(|error| {
             let code = match &error {
                 OwnerReadError::OlderForm => "sign_policy.owner_key_older_form",
@@ -667,7 +656,7 @@ where
             Envelope::<()>::err_raw(code, error.message())
         })?;
         let passphrase = &start.profile.network_passphrase;
-        load_signed_policy_text(&start.raw, &start.engine_name, &enrolled, passphrase).map_err(
+        load_signed_policy_text(&start.raw, &start.profile_name, &enrolled, passphrase).map_err(
             |e| {
                 Envelope::<()>::err_raw(
                     e.wire_code(),
@@ -756,23 +745,25 @@ where
             }
         };
         let path = start.policy_path.as_path();
-        if let Err(e) = validate_unsigned_policy(&edited.body, &start.engine_name, passphrase) {
-            return refuse(
-                "sign_policy.policy_body_invalid",
-                format!(
-                    "the V1 policy loader refuses the edited draft of policy file {} ({e}); \
-                     correct the draft, then run the command again. The policy file is unchanged.",
-                    path.display()
-                ),
-                None,
-            );
-        }
-        let summary = match edited.body.parse::<DocumentMut>() {
-            Ok(document) => {
-                summarize_for_profile(&document, &start.profile, AuthorityStatus::Draft)
+        let document = match validate_unsigned_policy_document(
+            &edited.body,
+            &start.profile_name,
+            passphrase,
+        ) {
+            Ok(document) => document,
+            Err(e) => {
+                return refuse(
+                    "sign_policy.policy_body_invalid",
+                    format!(
+                        "the V1 policy loader refuses the edited draft of policy file {} ({e}); \
+                         correct the draft, then run the command again. The policy file is unchanged.",
+                        path.display()
+                    ),
+                    None,
+                );
             }
-            Err(e) => return refuse("sign_policy.policy_body_invalid", e.to_string(), None),
         };
+        let summary = summarize_for_profile(&document, &start.profile, AuthorityStatus::Draft);
         let shown = match preview(stderr, &summary, &edited.scope) {
             Ok(shown) => shown,
             Err((code, message)) => return refuse(code, message, None),
@@ -833,7 +824,7 @@ fn prepare(start: &Start, body: &str) -> Result<PreparedPolicy, Failure> {
     prepare_policy(
         body,
         &start.profile,
-        &start.engine_name,
+        &start.profile_name,
         &start.policy_path,
         &start.window_path,
     )
@@ -947,7 +938,7 @@ impl Recheck<'_> {
                 &PolicyLoad {
                     path,
                     profile: &start.profile,
-                    profile_name: &start.engine_name,
+                    profile_name: &start.profile_name,
                     owner_pubkey: owner,
                     owner_source: OwnerKeySource::Keyring,
                     window_path: window,
@@ -1054,7 +1045,7 @@ fn listed_data(
 /// verifies the rendered text against the enrolled owner.
 fn verified_rendering(
     start: &Start,
-    previewed: &str,
+    previewed: &PreparedPolicy,
     body: &str,
     owner_address: &str,
     signature: &[u8; 64],
@@ -1070,14 +1061,17 @@ fn verified_rendering(
             ),
         )
     };
-    if body != previewed {
+    if body != previewed.raw {
         return Err(invalid(&"the signer returned another body"));
     }
-    let (rendered, _, _) =
-        render_with_signature(body, owner_address, &to_hex(signature)).map_err(|e| invalid(&e))?;
+    let (rendered, _, _) = render_with_signature(
+        previewed.document.clone(),
+        owner_address,
+        &stellar_agent_core::hex::encode(signature),
+    );
     load_signed_policy_text(
         &rendered,
-        &start.engine_name,
+        &start.profile_name,
         enrolled,
         &start.profile.network_passphrase,
     )
@@ -1086,12 +1080,12 @@ fn verified_rendering(
 }
 
 /// The code and message of a failed signing ceremony.
-fn sign_failure(error: OwnerSignError, enrolled: &[u8; 32]) -> Failure {
+fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
     match error {
-        OwnerSignError::Policy(e) => (e.wire_code(), e.to_string()),
-        OwnerSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
-        OwnerSignError::Unlock(message) => ("sign_policy.owner_seed_unlock_failed", message),
-        OwnerSignError::Mismatch { derived } | OwnerSignError::PreviousMismatch { derived, .. } => {
+        PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),
+        PromptSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
+        PromptSignError::Unlock(message) => ("sign_policy.owner_seed_unlock_failed", message),
+        PromptSignError::Mismatch { derived } => {
             let derived_address = stellar_strkey::ed25519::PublicKey(derived)
                 .to_string()
                 .to_string();
@@ -1123,6 +1117,7 @@ mod tests {
     use std::rc::Rc;
 
     use serial_test::serial;
+    use stellar_agent_core::hex::encode as to_hex;
     use stellar_agent_core::policy::pin::{self, Pin, PinScope};
     use stellar_agent_core::policy::state_lock::WindowStoreLock;
     use stellar_agent_core::policy::v1::signature::sign;
@@ -1199,9 +1194,13 @@ mod tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&OWNER);
         let body_digest = digest(&canonical_bytes(raw).unwrap());
         let (_, _, address) = seed_material(OWNER);
-        render_with_signature(raw, &address, &to_hex(&sign(&body_digest, &key)))
-            .unwrap()
-            .0
+        let document: DocumentMut = raw.parse().unwrap();
+        render_with_signature(
+            document,
+            &address,
+            &stellar_agent_core::hex::encode(&sign(&body_digest, &key)),
+        )
+        .0
     }
 
     fn write_pin(profile: &Profile, window: &Path, sequence: i64, at: [u8; 32], owner: [u8; 32]) {
@@ -1244,7 +1243,10 @@ mod tests {
             let home = StellarAgentHomeGuard::new(dir.path());
             let mut profile = profile();
             profile.audit_log_path = dir.path().join("audit.jsonl");
-            let name = engine_profile_name(&profile).unwrap();
+            let name =
+                stellar_agent_core::profile::name::derive_profile_name_from_owner_key(&profile)
+                    .unwrap()
+                    .to_owned();
             if enroll {
                 enroll_owner_pubkey(&name, &owner_public());
             }
@@ -1334,7 +1336,7 @@ mod tests {
         }
     }
 
-    type SignResult = Result<Signed, OwnerSignError>;
+    type SignResult = Result<Signed, PromptSignError>;
     type LoadSeam = Box<dyn Fn(&str) -> Result<Profile, loader::ProfileLoadError>>;
     type ReadSeam = Box<dyn FnMut(&Path) -> io::Result<String>>;
     type WriteSeam = Box<dyn FnOnce(&Path, &str) -> io::Result<()>>;

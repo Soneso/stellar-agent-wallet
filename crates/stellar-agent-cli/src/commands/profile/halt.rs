@@ -91,6 +91,7 @@ use stellar_agent_core::profile::schema::{Profile, canonical_data_root};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
+use super::{key_ops::validate_nonblank_reason, profile_target};
 use crate::commands::value_audit::{append_value_audit_row_strict, audit_writer_open_failed};
 use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -126,15 +127,8 @@ pub(crate) struct HaltArgs {
 
 impl HaltArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -162,10 +156,7 @@ pub(crate) struct ResumeArgs {
 impl ResumeArgs {
     /// Returns the resolved profile name; see [`HaltArgs::profile_name`].
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -249,7 +240,7 @@ impl From<&HaltState> for HaltStateView {
 /// # Panics
 ///
 /// Never panics.
-pub(crate) async fn run_halt(args: &HaltArgs) -> i32 {
+pub(crate) fn run_halt(args: &HaltArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {
@@ -330,7 +321,7 @@ pub(crate) async fn run_halt(args: &HaltArgs) -> i32 {
 /// # Panics
 ///
 /// Never panics.
-pub(crate) async fn run_resume(args: &ResumeArgs) -> i32 {
+pub(crate) fn run_resume(args: &ResumeArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {
@@ -477,18 +468,12 @@ fn data_root() -> Result<std::path::PathBuf, WalletError> {
 /// The refusal for an operator reason that is empty, too long, or holds a
 /// control character.
 fn reason_refusal(reason: &str) -> Result<(), Envelope<()>> {
-    if reason.trim().is_empty() {
-        return Err(Envelope::<()>::err_raw(
-            "validation.reason_empty",
-            "--reason must contain non-whitespace text",
-        ));
-    }
+    validate_nonblank_reason(reason)?;
     validate_halt_reason(reason).map_err(|error| {
-        let detail = match error {
-            HaltError::InvalidReason(detail) => detail,
-            other => other.to_string(),
-        };
-        Envelope::<()>::err_raw("validation.reason_invalid", format!("--reason {detail}"))
+        Envelope::<()>::err_raw(
+            "validation.reason_invalid",
+            format!("--reason {}", error.detail()),
+        )
     })
 }
 
