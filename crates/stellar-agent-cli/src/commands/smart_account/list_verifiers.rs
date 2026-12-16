@@ -44,6 +44,8 @@
 //!
 //! NOT applicable: `list-verifiers` is read-only (no signing, no submission).
 
+use std::io::{self, Write};
+
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +155,13 @@ impl ListVerifiersResult {
     /// Builds a [`ListVerifiersResult`] from the compile-time [`VERIFIER_ALLOWLIST`].
     #[must_use]
     pub fn from_allowlist() -> Self {
-        let entries: Vec<ListVerifiersEntry> = VERIFIER_ALLOWLIST
+        Self::from_entries(VERIFIER_ALLOWLIST)
+    }
+
+    fn from_entries(
+        allowlist: &[stellar_agent_smart_account::verifier_allowlist::VerifierAllowlistEntry],
+    ) -> Self {
+        let entries: Vec<ListVerifiersEntry> = allowlist
             .iter()
             .map(|entry| {
                 let wasm_hash_first8 = wasm_hash_first8_hex(&entry.wasm_hash);
@@ -265,8 +273,18 @@ impl ListVerifiersResult {
         reason = "table output is the intended operator-visible CLI surface for --output table"
     )]
     pub fn render_table(&self) {
-        println!("{:<18}  {:<12}  DETAIL", "WASM_HASH_FIRST8", "STATUS");
-        println!("{}", "-".repeat(72));
+        let mut stdout = io::stdout().lock();
+        self.write_table(&mut stdout)
+            .expect("write table to stdout");
+    }
+
+    fn write_table(&self, output: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            output,
+            "{:<18}  {:<12}  DETAIL",
+            "WASM_HASH_FIRST8", "STATUS"
+        )?;
+        writeln!(output, "{}", "-".repeat(72))?;
         for entry in &self.entries {
             let detail = match entry.audit_status.as_str() {
                 "audited" => format!(
@@ -292,11 +310,13 @@ impl ListVerifiersResult {
                 "unaudited" => "unaudited".to_owned(),
                 other => other.to_owned(),
             };
-            println!(
+            writeln!(
+                output,
                 "{:<18}  {:<12}  {}",
                 entry.wasm_hash_first8, entry.audit_status, detail
-            );
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -347,6 +367,140 @@ mod tests {
     )]
 
     use super::*;
+    use stellar_agent_smart_account::verifier_allowlist::VerifierAllowlistEntry;
+
+    fn synthetic_entries() -> Vec<VerifierAllowlistEntry> {
+        [
+            VerifierAuditStatus::Audited {
+                auditor: "Auditor",
+                audited_at: "2026-01-02",
+            },
+            VerifierAuditStatus::Provisional {
+                attested_by: "Attestor",
+                attested_at: "2026-02-03",
+            },
+            VerifierAuditStatus::Unaudited,
+            VerifierAuditStatus::Revoked {
+                revoked_at: "2026-03-04",
+                reason: "disclosed issue",
+            },
+            VerifierAuditStatus::Retired {
+                revoked_at: "2026-04-05",
+                retired_at: "2028-04-05",
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, status)| {
+            VerifierAllowlistEntry::new_for_test([u8::try_from(index + 1).unwrap(); 32], status)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn verifier_status_projection_matrix() {
+        let entries = synthetic_entries();
+        let result = ListVerifiersResult::from_entries(&entries);
+        assert_eq!(result.entry_count, 5);
+        assert_eq!(result.entries.len(), 5);
+
+        let json: serde_json::Value = serde_json::to_value(&result).expect("serialise");
+        let projected = json["entries"].as_array().expect("entries array");
+        let statuses = ["audited", "provisional", "unaudited", "revoked", "retired"];
+        assert_eq!(projected.len(), statuses.len());
+
+        for (index, expected_status) in statuses.iter().enumerate() {
+            assert_eq!(projected[index]["audit_status"], *expected_status);
+            assert_eq!(
+                projected[index]["wasm_hash_first8"],
+                format!("{:02x}", index + 1).repeat(8)
+            );
+            assert_eq!(
+                projected[index]["wasm_hash_full"],
+                format!("{:02x}", index + 1).repeat(32)
+            );
+        }
+        assert_eq!(projected[0]["auditor"], "Auditor");
+        assert_eq!(projected[0]["audited_at"], "2026-01-02");
+        assert_eq!(projected[1]["attested_by"], "Attestor");
+        assert_eq!(projected[1]["attested_at"], "2026-02-03");
+        assert_eq!(projected[3]["revoked_at"], "2026-03-04");
+        assert_eq!(projected[3]["reason"], "disclosed issue");
+        assert_eq!(projected[4]["revoked_at"], "2026-04-05");
+        assert_eq!(projected[4]["retired_at"], "2028-04-05");
+
+        let expected_fields = [
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "auditor",
+                "audited_at",
+            ][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "attested_by",
+                "attested_at",
+            ][..],
+            &["wasm_hash_first8", "wasm_hash_full", "audit_status"][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "revoked_at",
+                "reason",
+            ][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "revoked_at",
+                "retired_at",
+            ][..],
+        ];
+        for (entry, expected) in projected.iter().zip(expected_fields) {
+            let mut actual: Vec<_> = entry
+                .as_object()
+                .expect("entry object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn verifier_status_table_matrix() {
+        let result = ListVerifiersResult::from_entries(&synthetic_entries());
+        let mut output = Vec::new();
+        result.write_table(&mut output).expect("write table");
+        assert_eq!(
+            String::from_utf8(output).expect("utf-8 table"),
+            concat!(
+                "WASM_HASH_FIRST8    STATUS        DETAIL\n",
+                "------------------------------------------------------------------------\n",
+                "0101010101010101    audited       auditor=Auditor audited_at=2026-01-02\n",
+                "0202020202020202    provisional   attested_by=Attestor attested_at=2026-02-03\n",
+                "0303030303030303    unaudited     unaudited\n",
+                "0404040404040404    revoked       revoked_at=2026-03-04 reason=disclosed issue\n",
+                "0505050505050505    retired       revoked_at=2026-04-05 retired_at=2028-04-05\n",
+            )
+        );
+
+        let mut empty_output = Vec::new();
+        ListVerifiersResult::from_entries(&[])
+            .write_table(&mut empty_output)
+            .expect("write empty table");
+        assert_eq!(
+            String::from_utf8(empty_output).expect("utf-8 empty table"),
+            "WASM_HASH_FIRST8    STATUS        DETAIL\n------------------------------------------------------------------------\n"
+        );
+    }
 
     #[test]
     fn list_verifiers_result_from_allowlist_has_correct_entry_count() {
