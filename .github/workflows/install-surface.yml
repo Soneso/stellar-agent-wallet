@@ -68,7 +68,9 @@ jobs:
         run: bash .github/scripts/check-gate-tool-versions.sh
       - name: Self-test the gate tool version check
         if: steps.sel.outputs.selftest_docs != 'false'
-        run: bash .github/scripts/test-check-gate-tool-versions.sh
+        run: |
+          bash .github/scripts/test-check-gate-tool-versions.sh
+          bash .github/scripts/test-check-gate-tool-versions.sh --mutations
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
