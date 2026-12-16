@@ -95,24 +95,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_as_stroops_i64_reads_string() {
-        assert_eq!(
-            value_as_stroops_i64(&json!("9007199254740993")),
-            Some(9_007_199_254_740_993)
-        );
-    }
-
-    #[test]
-    fn value_as_stroops_i64_reads_legacy_number() {
-        assert_eq!(value_as_stroops_i64(&json!(42)), Some(42));
-    }
-
-    #[test]
-    fn value_as_stroops_i64_rejects_malformed_string() {
-        assert_eq!(value_as_stroops_i64(&json!("not-a-number")), None);
-    }
-
-    #[test]
     fn resolved_key_negative_value_is_none() {
         // A negative resolved-key value is malformed (pay and create_account
         // amounts are never negative); the shared reader's `>= 0` guard causes

@@ -321,48 +321,27 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, USDC_ASSET, make_bundle_ctx, make_profile, make_tool as make_named_tool,
+        token_transfer,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
     use crate::profile::schema::Profile;
 
-    const USDC_ASSET: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "wallet_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        make_named_tool("wallet_multicall")
     }
 
     fn token_transfer_native(amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: "native".to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
+        token_transfer("native", amount)
     }
 
     fn token_transfer_usdc(amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: USDC_ASSET.to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
+        token_transfer(USDC_ASSET, amount)
     }
 
-    /// The fixture evaluation instant every context of this module carries.
     fn now_ms() -> u64 {
-        1_700_000_000_000
+        TEST_NOW_MS
     }
 
     fn make_ctx_with_bundle<'a>(
@@ -371,24 +350,7 @@ mod tests {
         store: &'a PolicyStateStore,
         view: Option<&'a BundleView<'a>>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args: &serde_json::Value::Null,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        }
+        make_bundle_ctx(tool, profile, &serde_json::Value::Null, store, view)
     }
 
     // ── single-tx path passes unconditionally ────────────────────────────

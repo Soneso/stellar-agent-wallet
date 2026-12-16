@@ -153,65 +153,18 @@ mod tests {
     )]
 
     use super::*;
+    use crate::policy::DenyReason;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        USDC_ASSET, make_bundle_ctx as make_ctx_with_bundle, make_profile,
+        make_tool as make_named_tool, token_transfer,
+    };
 
-    const USDC_ASSET: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const EURC_ASSET: &str = "EURC:GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP";
-    // Canonical valid ed25519 G-strkeys from envelope_decode.rs fixtures.
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 
-    fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    fn token_transfer(asset: &str, amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: asset.to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
-    }
-
-    fn make_ctx_with_bundle<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-        view: Option<&'a BundleView<'a>>,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+    fn make_tool() -> crate::policy::ToolDescriptor {
+        make_named_tool("stellar_multicall")
     }
 
     /// Bundle with sum under cap passes.

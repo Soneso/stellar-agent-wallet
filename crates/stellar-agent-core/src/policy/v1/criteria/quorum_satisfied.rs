@@ -158,55 +158,27 @@ mod tests {
     )]
 
     use super::*;
-    use crate::policy::v1::{EvalContext, PolicyStateStore, QuorumView};
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_base_ctx, make_profile, make_tool as make_named_tool,
+    };
+    use crate::policy::v1::{PolicyStateStore, QuorumView};
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_smart_account_invoke",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
+        make_named_tool("stellar_smart_account_invoke")
     }
 
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+    struct MockQuorumView {
+        groups_short_by: Vec<String>,
+        combinator: &'static str,
     }
 
-    struct SatisfiedQuorum;
-    impl QuorumView for SatisfiedQuorum {
+    impl QuorumView for MockQuorumView {
         fn groups_short_by(&self) -> Vec<String> {
-            vec![]
+            self.groups_short_by.clone()
         }
         fn combinator_label(&self) -> &str {
-            "And"
-        }
-    }
-
-    struct UnsatisfiedAndQuorum {
-        short_groups: Vec<String>,
-    }
-    impl QuorumView for UnsatisfiedAndQuorum {
-        fn groups_short_by(&self) -> Vec<String> {
-            self.short_groups.clone()
-        }
-        fn combinator_label(&self) -> &str {
-            "And"
-        }
-    }
-
-    struct UnsatisfiedOrQuorum {
-        all_groups: Vec<String>,
-    }
-    impl QuorumView for UnsatisfiedOrQuorum {
-        fn groups_short_by(&self) -> Vec<String> {
-            self.all_groups.clone()
-        }
-        fn combinator_label(&self) -> &str {
-            "Or"
+            self.combinator
         }
     }
 
@@ -222,9 +194,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = SatisfiedQuorum;
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let view = MockQuorumView {
+            groups_short_by: vec![],
+            combinator: "And",
+        };
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(result.is_none(), "expected pass, got: {result:?}");
@@ -243,11 +217,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = UnsatisfiedAndQuorum {
-            short_groups: vec!["admins".to_owned(), "ops".to_owned()],
+        let view = MockQuorumView {
+            groups_short_by: vec!["admins".to_owned(), "ops".to_owned()],
+            combinator: "And",
         };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         match result {
@@ -275,11 +249,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = UnsatisfiedOrQuorum {
-            all_groups: vec!["g1".to_owned(), "g2".to_owned()],
+        let view = MockQuorumView {
+            groups_short_by: vec!["g1".to_owned(), "g2".to_owned()],
+            combinator: "Or",
         };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         match result {
@@ -308,7 +282,7 @@ mod tests {
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
         // No .with_quorum() call: ctx.quorum is None.
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
         let result = criterion.evaluate(&ctx);
         match result {

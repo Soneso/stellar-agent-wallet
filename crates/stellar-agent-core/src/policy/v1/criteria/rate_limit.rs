@@ -224,59 +224,12 @@ mod tests {
 
     use super::*;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, make_base_ctx as make_ctx, make_bundle_ctx, make_profile, make_tool,
+    };
 
-    /// Constructs a `ToolDescriptor` for `tool_name` with the registration
-    /// attributes used by all criterion tests.
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    /// Constructs a standard testnet `Profile` for criterion tests.
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    /// Constructs an [`EvalContext`] from caller-owned `tool`, `profile`,
-    /// `args`, and `store`.  Lifetimes are tied to the caller's stack so
-    /// no heap allocation is leaked.
-    fn make_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        }
-    }
-
-    /// The fixture evaluation instant every context of this module carries.
     fn now_ms() -> u64 {
-        1_700_000_000_000
+        TEST_NOW_MS
     }
 
     #[test]
@@ -409,34 +362,6 @@ mod tests {
 
     // ── Overlay tests ─────────────────────────────────────────────────────────
 
-    /// Single-tx path (bundle=None) sees zero overlay contribution.
-    #[test]
-    #[serial]
-    fn evaluate_with_bundle_overlay_single_tx_none_sees_zero_overlay() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = make_tool("stellar_pay");
-        let profile = make_profile();
-        let store = PolicyStateStore::new();
-        let w = Window::parse("1m").unwrap();
-        let criterion = RateLimitCriterion::new(w, 5);
-        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
-        let t = now_ms() - 1_000;
-        // 4 calls already recorded.
-        for _ in 0..4 {
-            store.append(&key, t, 1).unwrap();
-        }
-        // Single-tx with bundle=None: overlay contributes 0, so 4 < 5 allows the next call.
-        let args = json!({});
-        let ctx = make_ctx(&tool, &profile, &args, &store); // bundle=None
-        let result = criterion.evaluate(&ctx).unwrap();
-        assert!(
-            result.is_none(),
-            "bundle=None must see zero overlay; 4 recorded calls < 5 cap allows next call"
-        );
-    }
-
     /// Bundle path with non-zero overlay adds accumulated call count to the
     /// window total.
     #[test]
@@ -471,24 +396,7 @@ mod tests {
 
         // Effective calls = 3 (recorded) + 2 (overlay) = 5 >= 5 cap → deny.
         let args = json!({});
-        let ctx = EvalContext {
-            tool: &tool,
-            args: &args,
-            profile_name: "alice",
-            profile: &profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: &store,
-            bundle: Some(&view),
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        };
+        let ctx = make_bundle_ctx(&tool, &profile, &args, &store, Some(&view));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             matches!(

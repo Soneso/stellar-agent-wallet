@@ -19,23 +19,7 @@ use crate::policy::v1::criteria::state_store::StateKey;
 
 /// Typed descriptor for a call in a multicall bundle.
 ///
-/// Produced by [`decompose_bundle_calls`] from the encoded calls.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::bundle::{InnerOpDescriptor, decompose_bundle_calls};
-/// use stellar_xdr::{ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScVal};
-/// let wallet = ScAddress::Contract(ContractId(Hash([0x44; 32])));
-/// let call = InvokeContractArgs {
-///     contract_address: ScAddress::Contract(ContractId(Hash([0x47; 32]))),
-///     function_name: "transfer".try_into().unwrap(),
-///     args: vec![ScVal::Address(wallet.clone()), ScVal::Address(wallet.clone()),
-///         ScVal::I128(Int128Parts { hi: 0, lo: 30 })].try_into().unwrap(),
-/// };
-/// let descriptors = decompose_bundle_calls(&[call], &wallet);
-/// assert!(matches!(descriptors[0], InnerOpDescriptor::TokenTransfer { amount: 30, .. }));
-/// ```
+/// Produced by [`decompose_bundle_calls`], which includes an example.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum InnerOpDescriptor {

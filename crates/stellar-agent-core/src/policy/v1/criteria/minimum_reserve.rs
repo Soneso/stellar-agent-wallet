@@ -363,9 +363,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::policy::ToolDescriptor;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_derived_ctx, make_profile, make_tool, make_tool_with_kind,
+    };
     use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
     use crate::profile::schema::Profile;
 
     // ── Test double ──────────────────────────────────────────────────────────
@@ -374,6 +377,17 @@ mod tests {
     struct MockAccountView {
         balance: i64,
         subentries: i64,
+        trust: Option<bool>,
+    }
+
+    impl MockAccountView {
+        const fn new(balance: i64, subentries: i64) -> Self {
+            Self {
+                balance,
+                subentries,
+                trust: None,
+            }
+        }
     }
 
     impl AccountReservesView for MockAccountView {
@@ -384,21 +398,10 @@ mod tests {
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
             Ok(self.balance)
         }
-    }
 
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        fn holds_trustline(&self, _asset: &str, _network_passphrase: &str) -> Option<bool> {
+            self.trust
+        }
     }
 
     fn make_ctx<'a>(
@@ -408,25 +411,10 @@ mod tests {
         store: &'a PolicyStateStore,
         account_view: Option<&'a dyn AccountReservesView>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            // Mirror the dispatch gate: derive the value descriptor the
-            // criterion reads through ctx.value for pay/create.
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
+        let ctx = make_derived_ctx(tool, profile, args, store);
+        match account_view {
+            Some(view) => ctx.with_account_view(view),
+            None => ctx,
         }
     }
 
@@ -464,10 +452,7 @@ mod tests {
         // Account: balance 200 XLM, 0 subentries.
         // Reserve: (2+0) * 5_000_000 = 10_000_000 + 50_000_000 margin = 60_000_000 stroops.
         // Sending 100 XLM: post_balance = 2_000_000_000 - 1_000_000_000 = 1_000_000_000 > 60_000_000.
-        let view = MockAccountView {
-            balance: 2_000_000_000, // 200 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(2_000_000_000, 0); // 200 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "100 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -491,10 +476,7 @@ mod tests {
         // Account: balance 12 XLM, 0 subentries.
         // Reserve: 60_000_000 stroops (10_000_000 protocol + 50_000_000 margin).
         // Sending 11 XLM: post_balance = 120_000_000 - 110_000_000 = 10_000_000 < 60_000_000.
-        let view = MockAccountView {
-            balance: 120_000_000, // 12 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0); // 12 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "11 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -517,10 +499,7 @@ mod tests {
 
         // Sending more than the balance leaves a negative result, below
         // the protocol reserve of 10_000_000 stroops.
-        let view = MockAccountView {
-            balance: 50_000_000, // 5 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(50_000_000, 0); // 5 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "100 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -545,10 +524,7 @@ mod tests {
         // Balance 30 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 50_000_000 margin = 60_000_000.
         // Sending 10 XLM: post = 300_000_000 - 100_000_000 = 200_000_000 > 60_000_000 → passes.
-        let view = MockAccountView {
-            balance: 300_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(300_000_000, 0);
         let args = json!({ "total_fee_stroops": 0, "amount": "10 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -566,10 +542,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         // Balance 12 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
         // Sending 104_990_000 bare stroops + 10_000 decoded envelope fee leaves
@@ -598,10 +571,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({ "total_fee_stroops": 0, "starting_balance": "11 XLM" });
         let tool = make_tool("stellar_create_account");
         let profile = make_profile();
@@ -622,10 +592,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         // Balance 12 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
         // Sending 104_990_000 bare stroops + 10_001 decoded envelope fee leaves
@@ -706,10 +673,7 @@ mod tests {
                 .unwrap();
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(margin);
-        let view = MockAccountView {
-            balance: amount + 2 * BASE_RESERVE_STROOPS + margin,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(amount + 2 * BASE_RESERVE_STROOPS + margin, 0);
         let tool = make_tool("stellar_pay_commit");
         let profile = make_profile();
         let ctx = make_ctx(&tool, &profile, &args, &store, Some(&view));
@@ -746,10 +710,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000, // 12 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0); // 12 XLM
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
         // Sending 11 XLM (110_000_000 stroops) plus 100-stroop fee:
         // post = 120_000_000 - 110_000_100 = 9_999_900 < 15_000_000 -> breach.
@@ -784,10 +745,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({ "total_fee_stroops": 0,
             "chain_id": "stellar:testnet",
             "source": "GAAA",
@@ -814,10 +772,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({
             "source": "GAAA",
             "total_fee_stroops": 100u32,
@@ -834,32 +789,6 @@ mod tests {
         );
     }
 
-    /// The legacy unit-string-only shape evaluates to a reserve breach on the
-    /// starting-balance debit.
-    #[test]
-    #[serial_test::serial]
-    fn legacy_starting_balance_only_shape_still_evaluates_identically() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let store = PolicyStateStore::new();
-        let criterion = MinimumReserveCriterion::new(5_000_000);
-
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
-        let args = json!({ "total_fee_stroops": 0, "starting_balance": "11 XLM" });
-        let tool = make_tool("stellar_create_account");
-        let profile = make_profile();
-        let ctx = make_ctx(&tool, &profile, &args, &store, Some(&view));
-        let result = criterion.evaluate(&ctx).unwrap();
-        assert!(
-            matches!(result, Some(DenyReason::MinimumReserveBreached { .. })),
-            "legacy-only shape must still breach identically to before this re-point"
-        );
-    }
-
     /// Version-crossing: a resolved key carrying a legacy JSON number must
     /// still parse correctly.
     #[test]
@@ -871,10 +800,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args =
             json!({ "total_fee_stroops": 0, "amount_stroops": 110_000_000i64, "asset": "native" });
         let tool = make_tool("stellar_pay");
@@ -899,10 +825,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool("stellar_balances");
         let profile = make_profile();
@@ -926,10 +849,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({
             "source": "GAAA",
             "total_fee_stroops": 100u32,
@@ -951,22 +871,6 @@ mod tests {
 
     // ── Fail-closed value-descriptor matrix ─────────────────────────────────
 
-    /// Constructs a `ToolDescriptor` with an explicit `value_kind` (rather
-    /// than the fixed `ReadOnly` of [`make_tool`]).
-    fn make_tool_with_kind(
-        tool_name: &'static str,
-        value_kind: crate::policy::ToolValueKind,
-    ) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
     /// its match arms) must deny fail-closed rather than passing silently.
@@ -978,10 +882,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool_with_kind(
             "stellar_dex_trade",
@@ -1030,10 +931,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool("stellar_sep43_sign_transaction");
         let profile = make_profile();
@@ -1065,10 +963,7 @@ mod tests {
         // (post = 10_000_000 < 15_000_000); a non-native debit of the same
         // size must NOT be counted, leaving post = pre_balance (120_000_000)
         // which passes.
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let leg = ValueLeg {
             kind: ActionKind::Payment,
             amount: Some(110_000_000),
@@ -1096,28 +991,6 @@ mod tests {
     /// The reserve of an account without subentries.
     const RESERVE: i64 = 2 * BASE_RESERVE_STROOPS;
 
-    /// An account view without subentries that answers `trust` for every
-    /// trustline question.
-    #[derive(Debug)]
-    struct TrustlineView {
-        balance: i64,
-        trust: Option<bool>,
-    }
-
-    impl AccountReservesView for TrustlineView {
-        fn reserves_stroops(&self, base_reserve: i64) -> i64 {
-            2 * base_reserve
-        }
-
-        fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
-            Ok(self.balance)
-        }
-
-        fn holds_trustline(&self, _asset: &str, _network_passphrase: &str) -> Option<bool> {
-            self.trust
-        }
-    }
-
     /// Evaluates one leg of `kind` over `asset` and `amount` against a view of
     /// `balance` answering `trust`, with margin 0.
     fn evaluate_leg(
@@ -1132,7 +1005,11 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
-        let view = TrustlineView { balance, trust };
+        let view = MockAccountView {
+            balance,
+            subentries: 0,
+            trust,
+        };
         let leg = ValueLeg {
             kind,
             amount,

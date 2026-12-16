@@ -1265,7 +1265,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let k = key();
         let now_ms = 1_000_000u64;
-        // Entry is 31 seconds in the future — exceeds tolerance.
+        // Entry is 31 seconds in the future, exceeding tolerance.
         store.append_pending(&k, now_ms + 31_000, 1).unwrap();
         let err = store.query_window(&k, now_ms).unwrap_err();
         assert!(
@@ -1283,7 +1283,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let k = key();
         let now_ms = 1_000_000u64;
-        // Entry is exactly 30 seconds in the future — within tolerance.
+        // Entry is exactly 30 seconds in the future, within tolerance.
         store.append_pending(&k, now_ms + 30_000, 1).unwrap();
         let result = store.query_window(&k, now_ms);
         assert!(result.is_ok(), "30s future should be within tolerance");
@@ -1311,23 +1311,10 @@ mod tests {
     //
     // Every shape a window record can hold, written via the real `append` /
     // `query_window` API pair and read back exactly. This store has no
-    // on-disk form (see the module-level doc), so "round-trip" here means:
-    // write via one store handle, read via `query_window` — the only
-    // persistence boundary this store has.
+    // on-disk form (see the module-level doc), so "round-trip" here means
+    // writing through one store handle and reading through `query_window`.
 
-    /// Fresh: an empty store's query returns `(0, 0)` exactly.
-    #[test]
-    fn round_trip_fresh_store_reads_zero() {
-        let store = PolicyStateStore::new();
-        let k = key();
-        let (sum, count) = store.query_window(&k, 1_000_000).unwrap();
-        assert_eq!(sum, 0_i128);
-        assert_eq!(count, 0);
-    }
-
-    /// Accumulated, small (well within the old `i64` width): several entries
-    /// summing to a value any `i64`-backed store could also have held — pins
-    /// that ordinary sub-`i64::MAX` accounting is unaffected by the widening.
+    /// Several sub-`i64::MAX` entries sum accurately through `i128` accumulation.
     #[test]
     fn round_trip_accumulated_small_total_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1340,8 +1327,7 @@ mod tests {
         assert_eq!(count, 3);
     }
 
-    /// A single entry at exactly `i64::MAX` — the old accumulator's ceiling —
-    /// round-trips exactly under the widened `i128` type.
+    /// A single entry at `i64::MAX` round-trips exactly in `i128`.
     #[test]
     fn round_trip_single_entry_at_i64_max_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1353,9 +1339,8 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// A single entry strictly above `i64::MAX` round-trips exactly — the
-    /// core new capability: no truncation, wraparound, or saturation to
-    /// `i64::MAX`.
+    /// A single entry strictly above `i64::MAX` round-trips exactly without
+    /// truncation, wraparound, or saturation to `i64::MAX`.
     #[test]
     fn round_trip_single_entry_above_i64_max_reads_exact() {
         let store = PolicyStateStore::new();
@@ -1370,9 +1355,8 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// Several entries whose SUM exceeds `i64::MAX`, though no single entry
-    /// does — proves the accumulation itself (not just a single stored value)
-    /// is exact across the boundary.
+    /// Several entries whose sum exceeds `i64::MAX` accumulate accurately
+    /// across the `i64::MAX` boundary even when each individual entry fits `i64`.
     #[test]
     fn round_trip_accumulated_sum_above_i64_max_reads_exact() {
         let store = PolicyStateStore::new();

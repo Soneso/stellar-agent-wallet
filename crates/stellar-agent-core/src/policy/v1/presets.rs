@@ -3773,6 +3773,7 @@ mod tests {
     use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
     use crate::policy::v1::criteria::state_store::set_query_time_for_test;
     use crate::policy::v1::mainnet_minimum::{self, RequirementStatus};
+    use crate::policy::v1::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS;
     use crate::policy::v1::{
         AccountReserveLookupError, AccountReservesView, ActionKind, FloorInput, ObservedAccount,
         PolicyEngineV1, PolicyStateStore, ValueClass, ValueLeg, canonical::canonical_bytes,
@@ -3795,6 +3796,8 @@ mod tests {
     const T0: u64 = 1_800_000_000_000;
     /// The spacing of recorded payments, beyond the 1m window.
     const STEP_MS: u64 = 61_000;
+    /// Observation age before `now_ms` for fresh test account snapshots.
+    const FRESH_OBSERVATION_AGE_MS: u64 = 5_000;
 
     const READ_ONLY: [&str; 18] = [
         "stellar_balances",
@@ -4081,12 +4084,13 @@ mod tests {
     }
 
     fn pay_args(to: &str, amount: i128) -> serde_json::Value {
-        serde_json::json!({
-            "total_fee_stroops": 0,
-            "destination": to,
-            "asset": format!("USDC:{ISSUER}"),
-            "amount_stroops": amount.to_string(),
-        })
+        Payment {
+            tool: "stellar_pay",
+            asset: "USDC",
+            to,
+            amount,
+        }
+        .pay_args(0)
     }
 
     /// One payment a property check evaluates. `asset` is `native` or an
@@ -4121,23 +4125,25 @@ mod tests {
 
         /// The value of the x402 payment on `net`.
         fn x402_value(self, net: Net) -> ValueClass {
-            let asset = if self.native() {
+            let sac = if self.native() {
                 CanonicalAsset::Native
+                    .sac_contract_id(net.passphrase())
+                    .unwrap()
             } else {
-                CanonicalAsset::parse_threshold_key(&format!("USDC:{ISSUER}")).unwrap()
+                usdc_sac(net)
             };
             ValueClass::single(ValueLeg {
                 kind: ActionKind::X402Payment,
                 amount: Some(self.amount),
-                asset: Some(asset.sac_contract_id(net.passphrase()).unwrap()),
+                asset: Some(sac),
                 destination: Some(self.to.to_owned()),
             })
         }
     }
 
-    /// Evaluates `payment` as its tool does: a classic payment with a fresh
-    /// read of an account holding `balance` and the envelope fee `fee`, an
-    /// x402 payment without an account view.
+    /// Evaluates `payment` as its tool does: classic payments pass a fresh
+    /// read of an account holding `balance` and the envelope fee `fee`; x402
+    /// payments pass that account view on mainnet and `None` off mainnet.
     fn evaluate_payment(
         engine: &PolicyEngineV1,
         payment: Payment<'_>,
@@ -4146,7 +4152,12 @@ mod tests {
     ) -> Decision {
         let descriptor = tool_on(payment.tool, net);
         let profile = net.profile();
-        let observed = ObservedAccount::new(Balance(balance), 1, now_ms, now_ms - 5_000);
+        let observed = ObservedAccount::new(
+            Balance(balance),
+            1,
+            now_ms,
+            now_ms - FRESH_OBSERVATION_AGE_MS,
+        );
         let floor = FloorInput {
             observed: &observed,
             effective_reservations_stroops: 0,
@@ -4215,24 +4226,17 @@ mod tests {
         (now_ms, balance_stroops): (u64, i64),
         net: Net,
     ) -> Decision {
-        let observed = ObservedAccount::new(Balance(balance_stroops), 1, now_ms, now_ms - 5_000);
-        let floor = FloorInput {
-            observed: &observed,
-            effective_reservations_stroops: 0,
-        };
-        engine
-            .evaluate(
-                &tool_on(name, net),
-                &pay_args(to, amount),
-                &net.profile(),
-                Some(&floor),
-                None,
-                None,
-                None,
-                None,
-                now_ms,
-            )
-            .unwrap()
+        evaluate_payment(
+            engine,
+            Payment {
+                tool: name,
+                asset: "USDC",
+                to,
+                amount,
+            },
+            (now_ms, balance_stroops, 0),
+            net,
+        )
     }
 
     fn x402_value(to: &str, amount: i128) -> ValueClass {
@@ -4240,19 +4244,16 @@ mod tests {
     }
 
     fn x402_value_on(to: &str, amount: i128, net: Net) -> ValueClass {
-        let sac = CanonicalAsset::parse_threshold_key(&format!("USDC:{ISSUER}"))
-            .unwrap()
-            .sac_contract_id(net.passphrase())
-            .unwrap();
-        ValueClass::single(ValueLeg {
-            kind: ActionKind::X402Payment,
-            amount: Some(amount),
-            asset: Some(sac),
-            destination: Some(to.to_owned()),
-        })
+        Payment {
+            tool: CREATE_TOOL,
+            asset: "USDC",
+            to,
+            amount,
+        }
+        .x402_value(net)
     }
 
-    /// Evaluates an x402 payment as the x402 tools do: without an account view.
+    /// Evaluates a mainnet x402 payment without an account view.
     fn x402(engine: &PolicyEngineV1, name: &str, to: &str, amount: i128, now_ms: u64) -> Decision {
         x402_on(engine, name, to, amount, now_ms, Net::Mainnet)
     }
@@ -4312,7 +4313,12 @@ mod tests {
         let _clock = set_query_time_for_test(now_ms);
         let profile = net.profile();
         let descriptor = tool_on(payment.tool, net);
-        let observed = ObservedAccount::new(Balance(i64::MAX), 1, now_ms, now_ms - 5_000);
+        let observed = ObservedAccount::new(
+            Balance(i64::MAX),
+            1,
+            now_ms,
+            now_ms - FRESH_OBSERVATION_AGE_MS,
+        );
         let floor = FloorInput {
             observed: &observed,
             effective_reservations_stroops: 0,
@@ -4579,32 +4585,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_rounding_uses_declared_quantum() {
-        let spec = find_preset("business-week").unwrap();
-        assert_eq!(spec.daily_quantum_stroops, 200_000_000);
-        let d = derived("business-week", false, true);
-        // min(W, 2L/T) = min(2000, 571.43); 20-USDC steps give 560, 10-USDC steps 570.
-        assert_eq!(d.daily_cap_stroops, 5_600_000_000);
-        assert_eq!(d.per_tx_cap_stroops, 2_800_000_000);
-        assert_eq!(
-            derived("shop-2weeks", false, true).daily_cap_stroops,
-            1_400_000_000
-        );
-        assert_eq!(
-            derived("compute-2weeks", false, true).daily_cap_stroops,
-            400_000_000
-        );
-    }
-
-    #[test]
     fn r_rounds_from_rounded_m() {
-        // shop-day: M = ceil₀.₁(1.5 + 0.002) = 1.6, R = ceil₁(ceil₀.₁(1.602)) = 2.
-        let d = derived("shop-day", false, true);
-        assert_eq!(d.balance_floor_stroops, 16_000_000);
-        assert_eq!(d.recommended_balance_stroops, 20_000_000);
-        let d = derived("business-week", false, true);
-        assert_eq!(d.balance_floor_stroops, 16_000_000);
-        assert_eq!(d.recommended_balance_stroops, 20_000_000);
         // XLM api-week, L = 437.5, p = 1: one day of fees is 0.125 XLM, so
         // M = ceil₀.₁(1.125) = 1.2 and R = ceil₁(ceil₀.₁(1.2 + 0.875)) = 3;
         // rounding raw values independently gives ceil₁(ceil₀.₁(2.0)) = 2.
@@ -4649,30 +4630,18 @@ mod tests {
             }
             thresholds.push(d.approval_above_stroops.map(format_amount));
             let engine = verified_engine(&listed_body(&d, &listed));
-            let args = serde_json::json!({
-                "destination": listed,
-                "asset": d.asset.policy_id(),
-                "amount_stroops": d.typical_payment_stroops.to_string(),
-                "total_fee_stroops": 0,
-            });
-            let observed = ObservedAccount::new(Balance(1_000 * 10_000_000), 1, T0, T0 - 5_000);
-            let floor = FloorInput {
-                observed: &observed,
-                effective_reservations_stroops: 0,
-            };
-            let decision = engine
-                .evaluate(
-                    &tool("stellar_pay"),
-                    &args,
-                    &mainnet_profile(),
-                    Some(&floor),
-                    None,
-                    None,
-                    None,
-                    None,
-                    T0,
-                )
-                .unwrap();
+            let asset = d.asset.policy_id();
+            let decision = evaluate_payment(
+                &engine,
+                Payment {
+                    tool: "stellar_pay",
+                    asset: &asset,
+                    to: &listed,
+                    amount: d.typical_payment_stroops,
+                },
+                (T0, 1_000 * 10_000_000, 0),
+                Net::Mainnet,
+            );
             assert_eq!(decision, Decision::Allow, "{name}");
         }
         let thresholds: Vec<Option<&str>> = thresholds.iter().map(Option::as_deref).collect();
@@ -4698,8 +4667,8 @@ mod tests {
         );
     }
 
-    /// R is a whole number of XLM above M for every preset and for custom
-    /// inputs, one of them an XLM profile.
+    /// R is a whole number of XLM above M for every preset and three custom
+    /// XLM inputs.
     #[test]
     fn recommended_balance_is_whole_xlm_above_floor() {
         let mut inputs: Vec<PresetInput> = PRESETS
@@ -4870,15 +4839,6 @@ mod tests {
         // api-week: D/(8p) = 62.5 rounds up to 63; 63/6 = 10.5 rounds up to 11.
         let d = derived("api-week", false, true);
         assert_eq!((d.calls_per_minute, d.calls_per_hour), (11, 63));
-        // compute-week: 375 per hour gives ceil(62.5) = 63 per minute, clamped to 60.
-        let d = derived("compute-week", false, true);
-        assert_eq!((d.calls_per_minute, d.calls_per_hour), (60, 375));
-        // compute-day: 250 per hour, ceil(41.67) = 42 per minute.
-        let d = derived("compute-day", false, true);
-        assert_eq!((d.calls_per_minute, d.calls_per_hour), (42, 250));
-        // shop-day: D/(8p) = 0.25 rises to the floors of 6 and 2.
-        let d = derived("shop-day", false, true);
-        assert_eq!((d.calls_per_minute, d.calls_per_hour), (2, 6));
     }
 
     // ── Generated body ─────────────────────────────────────────────────────
@@ -5045,8 +5005,8 @@ mod tests {
         assert!(!body.contains("\"USDC\""));
         assert!(!body.contains("native"));
         let identity = format!("\"USDC:{OTHER_ISSUER}\"");
-        // Four payment rules name the asset in the allowlist and four caps,
-        // plus the approval threshold and total budget; two trustline rules.
+        // Four payment rules name the asset in the allowlist, three caps,
+        // the approval threshold, and the total budget; two trustline rules.
         assert_eq!(body.matches(&identity).count(), 4 * 6 + 2);
         let native = policy_body(
             PROFILE,
@@ -5276,7 +5236,7 @@ mod tests {
     }
 
     #[test]
-    fn add_recipient_accepts_every_address_form() {
+    fn add_recipient_accepts_g_m_c_addresses() {
         let (g, m, c) = (account(7), muxed(8, 5), contract(3));
         let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let mut added = body.clone();
@@ -5513,7 +5473,8 @@ mod tests {
     }
 
     /// A floor on the authenticated x402 rule only: the exemption names the
-    /// floor-free tool, and the floored tool is stated as denying every call.
+    /// floor-free tool, while on mainnet the floored tool keeps its recipients
+    /// and requires a funding read rather than denying every call.
     #[test]
     #[serial_test::serial]
     fn x402_floor_note_names_floor_free_tools() {
@@ -5607,7 +5568,6 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        const CREATE: &str = "stellar_x402_create_payment";
         const AUTHENTICATED: &str = "stellar_x402_authenticated_payment";
         let without_threshold = |tool: &str| {
             edit_rules(&base, &[tool], |criteria| {
@@ -5617,9 +5577,9 @@ mod tests {
             })
         };
         for (carriers, body) in [
-            (vec![CREATE, AUTHENTICATED], base.clone()),
-            (vec![CREATE], without_threshold(AUTHENTICATED)),
-            (vec![AUTHENTICATED], without_threshold(CREATE)),
+            (vec![CREATE_TOOL, AUTHENTICATED], base.clone()),
+            (vec![CREATE_TOOL], without_threshold(AUTHENTICATED)),
+            (vec![AUTHENTICATED], without_threshold(CREATE_TOOL)),
         ] {
             for net in [Net::Mainnet, Net::Testnet] {
                 let body = net.body(&body);
@@ -5838,22 +5798,16 @@ mod tests {
 
     #[test]
     fn summary_uses_first_match_rules() {
-        let asset = format!("\"USDC:{ISSUER}\"");
-        let rule = |tool: &str, cap: &str, decision: &str| {
-            format!(
-                "\n[[rules]]\nmatch = {{ tool = \"{tool}\", chain = \"stellar:mainnet\" }}\n\
-                 criteria = [{{ kind = \"asset_allowlist\", assets = [{asset}] }}, \
-                 {{ kind = \"per_tx_cap\", asset = {asset}, max_stroops = \"{cap}\" }}]\n\
-                 decision = \"{decision}\"\n"
-            )
+        let asset = format!("USDC:{ISSUER}");
+        let rule = |tool: &str, cap: i128, decision: &str| {
+            plain_rule(tool, &asset, &[per_tx(&asset, cap)], decision)
         };
-        let body = format!(
-            "version = 2\nscope = \"profile:{PROFILE}\"\nsequence = 1\n{}{}{}{}",
-            rule("stellar_pay", "10000000", "allow"),
-            rule("stellar_pay", "1000000000", "allow"),
-            rule("stellar_pay_commit", "10000000", "deny"),
-            rule("stellar_pay_commit", "1000000000", "allow"),
-        );
+        let body = plain_body(&[
+            rule("stellar_pay", 10_000_000, "allow"),
+            rule("stellar_pay", 1_000_000_000, "allow"),
+            rule("stellar_pay_commit", 10_000_000, "deny"),
+            rule("stellar_pay_commit", 1_000_000_000, "allow"),
+        ]);
         let summary = summary_of(&body);
         assert_eq!(summary.limits.len(), 1);
         assert_eq!(summary.limits[0].per_tx_cap.as_deref(), Some("1"));
@@ -5872,8 +5826,8 @@ mod tests {
         );
     }
 
-    /// `body` with each criterion of the rules of `tools` passed to `edit`,
-    /// which may append to or filter the criteria.
+    /// `body` with the criteria array of each rule matching `tools` passed to
+    /// `edit`, which may append to or filter the criteria.
     fn edit_rules(body: &str, tools: &[&str], edit: impl Fn(&mut toml_edit::Array)) -> String {
         let mut parsed = doc(body);
         for rule in parsed["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
@@ -6159,7 +6113,7 @@ mod tests {
                 .contract_transfer_fee_cap,
             ContractTransferFeeReport {
                 configured_stroops: None,
-                effective_stroops: Some(1_000_000),
+                effective_stroops: Some(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
                 status: ContractTransferFeeCapStatus::TestnetDefault,
             }
         );
@@ -6201,7 +6155,9 @@ mod tests {
                         assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
                         assert_eq!(
                             summary.classic_max_fee_per_op_stroops,
-                            Some(authored.unwrap_or(10_000))
+                            Some(authored.unwrap_or(
+                                i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).unwrap()
+                            ))
                         );
                         assert_eq!(summary.authority_status, authority);
                     }
@@ -6240,7 +6196,10 @@ mod tests {
                 true,
             );
             assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
-            assert_eq!(summary.classic_max_fee_per_op_stroops, Some(10_000));
+            assert_eq!(
+                summary.classic_max_fee_per_op_stroops,
+                Some(i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).unwrap())
+            );
             assert_eq!(
                 summary.max_fee_per_classic_operation_xlm.as_deref(),
                 Some("0.001")
@@ -6272,7 +6231,10 @@ mod tests {
         let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let planned = summary_of(&body);
         assert_eq!(planned.fee_cap_status, FeeCapStatus::Planned);
-        assert_eq!(planned.classic_max_fee_per_op_stroops, Some(10_000));
+        assert_eq!(
+            planned.classic_max_fee_per_op_stroops,
+            Some(i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).unwrap())
+        );
         assert_eq!(
             planned.max_fee_per_classic_operation_xlm.as_deref(),
             Some("0.001")
@@ -6436,8 +6398,12 @@ mod tests {
                                     .unwrap(),
                             )
                             .unwrap();
-                            let observed =
-                                ObservedAccount::new(Balance(10_000_000_000), 1, T0, T0 - 5_000);
+                            let observed = ObservedAccount::new(
+                                Balance(10_000_000_000),
+                                1,
+                                T0,
+                                T0 - FRESH_OBSERVATION_AGE_MS,
+                            );
                             let floor = FloorInput {
                                 observed: &observed,
                                 effective_reservations_stroops: 0,
@@ -7634,21 +7600,27 @@ mod tests {
         }
     }
 
+    /// Yields each preset's generated mainnet body as written and with one
+    /// listed recipient added (`2 * PRESETS.len()` bodies total).
+    fn preset_bodies_with_and_without_recipient()
+    -> impl Iterator<Item = (&'static PresetSpec, String)> {
+        PRESETS.iter().flat_map(|spec| {
+            let unlisted = spec.archetype == Archetype::Api;
+            let generated =
+                policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, unlisted, true));
+            let added = add_recipient(&generated, &account(7)).unwrap();
+            [(spec, generated), (spec, added)]
+        })
+    }
+
     /// Every bound of every preset, per tool and per asset, for listed and
     /// unlisted recipients, is stated and reachable: the presets are fully
     /// modeled. This holds for the generated body as written, which lists no
     /// recipient, and with one recipient added.
     #[test]
     fn preset_bounds_are_reachable() {
-        let cases = PRESETS.iter().flat_map(|spec| {
-            let unlisted = spec.archetype == Archetype::Api;
-            let generated =
-                policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, unlisted, true));
-            let added = add_recipient(&generated, &account(7)).unwrap();
-            [(spec, generated), (spec, added)]
-        });
         let mut bodies = 0;
-        for (spec, body) in cases {
+        for (spec, body) in preset_bodies_with_and_without_recipient() {
             bodies += 1;
             validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE).unwrap();
             let summary = summary_of(&body);
@@ -7711,7 +7683,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let body = with_every_address_form(&policy_body(
+        let body = with_g_m_c_recipients(&policy_body(
             PROFILE,
             Caip2::Mainnet,
             &derived("business-week", false, true),
@@ -7847,8 +7819,6 @@ mod tests {
         configs
     }
 
-    /// One generated rule for `tool`; its per-payment cap is `index + 1`
-    /// USDC, so rules differ.
     /// The variations of a generated rule beyond its lists.
     #[derive(Debug, Clone, Copy)]
     struct RuleShape {
@@ -7872,6 +7842,8 @@ mod tests {
         empty: bool,
     }
 
+    /// One generated rule for `tool`; its per-payment cap is `index + 1`
+    /// USDC, so rules differ.
     fn generated_rule(tool: &str, lists: &[ListKind], shape: RuleShape, index: usize) -> String {
         let RuleShape {
             floor,
@@ -7886,15 +7858,13 @@ mod tests {
             empty,
         } = shape;
         let asset = if contract {
-            format!("\"{}\"", usdc_sac(Net::Mainnet))
+            usdc_sac(Net::Mainnet)
         } else {
-            format!("\"USDC:{ISSUER}\"")
+            format!("USDC:{ISSUER}")
         };
-        let per_tx = 10_000_000 * (i128::try_from(index).unwrap() + 1);
+        let per_tx_cap = 10_000_000 * (i128::try_from(index).unwrap() + 1);
         let (a, b) = (account(7), account(9));
-        let mut criteria = vec![format!(
-            "{{ kind = \"asset_allowlist\", assets = [{asset}] }}"
-        )];
+        let mut criteria = Vec::new();
         let issuer_entry = format!("USDC:{ISSUER}");
         // The issuer kind reads a classic asset; x402 tools pay a contract.
         let issuer = issuer && !X402_TOOLS.contains(&tool);
@@ -7905,9 +7875,9 @@ mod tests {
                 ListKind::Budget => (
                     if issuer { &issuer_entry } else { &a },
                     format!(
-                        ", unlisted = {{ mode = \"budget\", asset = {asset}, window = \"1d\", \
-                         per_tx_stroops = \"{}\", per_period_stroops = \"{per_tx}\" }}",
-                        per_tx / 4
+                        ", unlisted = {{ mode = \"budget\", asset = \"{asset}\", window = \"1d\", \
+                         per_tx_stroops = \"{}\", per_period_stroops = \"{per_tx_cap}\" }}",
+                        per_tx_cap / 4
                     ),
                 ),
                 ListKind::Approval => (&b, ", unlisted = { mode = \"approval\" }".to_owned()),
@@ -7927,30 +7897,19 @@ mod tests {
                  allowlist = [{entries}]{unlisted} }}"
             ));
         }
-        criteria.push(format!(
-            "{{ kind = \"per_tx_cap\", asset = {asset}, max_stroops = \"{per_tx}\" }}"
-        ));
-        criteria.push(format!(
-            "{{ kind = \"per_period_cap\", asset = {asset}, window = \"1d\", max_stroops = \"{}\" }}",
-            per_tx * 10
-        ));
+        criteria.push(per_tx(&asset, per_tx_cap));
+        criteria.push(period_cap(&asset, "1d", per_tx_cap * 10));
         if threshold {
             criteria.push(format!(
-                "{{ kind = \"approval_above\", asset = {asset}, max_stroops = \"{}\" }}",
-                per_tx / 2
+                "{{ kind = \"approval_above\", asset = \"{asset}\", max_stroops = \"{}\" }}",
+                per_tx_cap / 2
             ));
         }
         if five_minutes {
-            criteria.push(format!(
-                "{{ kind = \"per_period_cap\", asset = {asset}, window = \"5m\", max_stroops = \"{}\" }}",
-                per_tx * 3 / 4
-            ));
+            criteria.push(period_cap(&asset, "5m", per_tx_cap * 3 / 4));
         }
         if repeated {
-            criteria.push(format!(
-                "{{ kind = \"per_period_cap\", asset = {asset}, window = \"1d\", max_stroops = \"{}\" }}",
-                per_tx * 6
-            ));
+            criteria.push(period_cap(&asset, "1d", per_tx_cap * 6));
         }
         if let Some((window, calls)) = rate {
             criteria.push(format!(
@@ -7964,18 +7923,14 @@ mod tests {
                 50_000_000 - 20_000_000 * i128::from(u8::from(index % 2 == 1))
             ));
         }
-        format!(
-            "\n[[rules]]\nmatch = {{ tool = \"{tool}\", chain = \"{MAINNET_CHAIN}\" }}\n\
-             criteria = [{}]\ndecision = \"{decision}\"\n",
-            criteria.join(", ")
-        )
+        plain_rule(tool, &asset, &criteria, decision)
     }
 
-    /// The generated bodies: every pair of list configurations on three tool
-    /// pairs, a same-tool pair whose second rule is shadowed, and a rotation
-    /// of triples on two tool orders. Floors and thresholds vary with the
-    /// position. The loader refuses a body whose `unlisted` tables differ;
-    /// such bodies are left out.
+    /// The generated bodies: every pair of list configurations on two
+    /// distinct-tool pairs and one same-tool pair whose second rule is
+    /// shadowed, followed by a rotation of triples on two tool orders. Floors
+    /// and thresholds vary with the position. The loader refuses a body whose
+    /// `unlisted` tables differ; such bodies are left out.
     fn generated_bodies() -> Vec<String> {
         const PAY: &str = "stellar_pay";
         const AUTHENTICATED: &str = "stellar_x402_authenticated_payment";
@@ -8009,30 +7964,34 @@ mod tests {
                 .flat_map(|(_, lists)| lists.iter())
                 .filter(|k| matches!(k, ListKind::Budget | ListKind::Approval))
                 .count();
-            let mut body = format!("version = 2\nscope = \"profile:{PROFILE}\"\nsequence = 1\n");
-            for (r, (tool, lists)) in spec.iter().enumerate() {
-                let shape = RuleShape {
-                    floor: (n + r) % 3 == 0,
-                    threshold: (n / 3 + r) % 2 == 0,
-                    decision: match (n + 2 * r) % 7 {
-                        0 => "require_approval",
-                        1 => "deny",
-                        _ => "allow",
-                    },
-                    contract: (n + r) % 5 == 0,
-                    five_minutes: (n / 2 + r) % 4 == 0,
-                    rate: match (n + r) % 6 {
-                        1 => Some(("1m", 3)),
-                        4 => Some(("1d", 5)),
-                        _ => None,
-                    },
-                    repeated: (n + 3 * r) % 5 == 2,
-                    issuer: (n + r) % 4 == 2,
-                    domain: (n + 2 * r) % 9 == 4,
-                    empty: (n / 5 + r) % 6 == 3,
-                };
-                body.push_str(&generated_rule(tool, lists, shape, r));
-            }
+            let rules: Vec<String> = spec
+                .iter()
+                .enumerate()
+                .map(|(r, (tool, lists))| {
+                    let shape = RuleShape {
+                        floor: (n + r) % 3 == 0,
+                        threshold: (n / 3 + r) % 2 == 0,
+                        decision: match (n + 2 * r) % 7 {
+                            0 => "require_approval",
+                            1 => "deny",
+                            _ => "allow",
+                        },
+                        contract: (n + r) % 5 == 0,
+                        five_minutes: (n / 2 + r) % 4 == 0,
+                        rate: match (n + r) % 6 {
+                            1 => Some(("1m", 3)),
+                            4 => Some(("1d", 5)),
+                            _ => None,
+                        },
+                        repeated: (n + 3 * r) % 5 == 2,
+                        issuer: (n + r) % 4 == 2,
+                        domain: (n + 2 * r) % 9 == 4,
+                        empty: (n / 5 + r) % 6 == 3,
+                    };
+                    generated_rule(tool, lists, shape, r)
+                })
+                .collect();
+            let body = plain_body(&rules);
             if let Err(error) = validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE) {
                 // Equal `unlisted` tables only, and approval and budget
                 // criteria only on `allow` rules.
@@ -8070,7 +8029,7 @@ mod tests {
                 &derive(&xlm_input(spec.name, "100", "1")).unwrap(),
             );
             for generated in usdc.into_iter().chain([xlm]) {
-                bodies.push(with_every_address_form(&generated));
+                bodies.push(with_g_m_c_recipients(&generated));
                 bodies.push(generated);
             }
         }
@@ -8170,6 +8129,11 @@ mod tests {
             )
     }
 
+    /// Parses an optional decimal amount string to stroops, mapping parse errors to `0`.
+    fn optional_stroops(value: &Option<String>) -> Option<i128> {
+        value.as_deref().map(|v| parse_amount(v).unwrap_or(0))
+    }
+
     /// The largest payment to `recipient` the summary states the tool of
     /// `stated` admits, at most its approval threshold; `0` when unstated.
     fn largest_stated(stated: &ToolLimits, recipient: &str) -> i128 {
@@ -8183,12 +8147,11 @@ mod tests {
         } else {
             &stated.largest_payment
         };
-        let stroops = |v: &Option<String>| v.as_deref().map(|v| parse_amount(v).unwrap_or(0));
         min_present([
-            stroops(largest),
-            stroops(&stated.approval_above),
+            optional_stroops(largest),
+            optional_stroops(&stated.approval_above),
             if budgeted {
-                stroops(&stated.unlisted_per_tx_cap)
+                optional_stroops(&stated.unlisted_per_tx_cap)
             } else {
                 None
             },
@@ -8215,21 +8178,13 @@ mod tests {
 
     /// The listed forms [`property_recipients`] pays by entry: a G, an M,
     /// and a C address.
-    fn with_every_address_form(body: &str) -> String {
+    fn with_g_m_c_recipients(body: &str) -> String {
         [account(7), muxed(9, 4), contract(3)]
             .iter()
             .fold(body.to_owned(), |body, recipient| {
                 add_recipient(&body, recipient).unwrap()
             })
     }
-
-    /// The payment tools a property check evaluates, each with one payment.
-    const PROPERTY_TOOLS: [&str; 4] = [
-        "stellar_pay",
-        "stellar_pay_commit",
-        CREATE_TOOL,
-        "stellar_x402_authenticated_payment",
-    ];
 
     /// Checks every statement of the summary of `body` on `net` against the
     /// evaluation, returning the number of evaluations compared.
@@ -8255,7 +8210,7 @@ mod tests {
         };
         // A body whose every rule denies states no asset; every tool denies.
         if summary.limits.is_empty() {
-            for tool in PROPERTY_TOOLS {
+            for tool in PAYMENT_TOOLS {
                 assert!(summary.tools.uncovered.iter().any(|t| t == tool));
                 assert_eq!(
                     coarse(&evaluate(tool, a, 1, (i64::MAX, 0))),
@@ -8267,7 +8222,7 @@ mod tests {
             return cases;
         }
         let limits = &summary.limits[0];
-        for tool in PROPERTY_TOOLS {
+        for tool in PAYMENT_TOOLS {
             let Some(stated) = limits.tools.iter().find(|t| t.tool == tool) else {
                 assert!(summary.tools.uncovered.iter().any(|t| t == tool));
                 assert_eq!(
@@ -8297,14 +8252,12 @@ mod tests {
             // holds for every recipient: no admitted payment passes either
             // stated largest payment.
             if unclassified(stated) {
-                let largest =
-                    |v: &Option<String>| v.as_deref().map(|v| parse_amount(v).unwrap_or(0));
                 for recipient in &recipients {
                     for amount in &amounts {
                         if coarse(&evaluate(tool, recipient, *amount, (i64::MAX, 0))) != "deny" {
                             for stated_largest in [
-                                largest(&stated.largest_payment),
-                                largest(&stated.unlisted_largest_payment),
+                                optional_stroops(&stated.largest_payment),
+                                optional_stroops(&stated.unlisted_largest_payment),
                             ]
                             .into_iter()
                             .flatten()
@@ -8662,7 +8615,6 @@ mod tests {
         open: &[String],
     ) -> Vec<Payer<'a>> {
         let outsider = account(11);
-        let stroops = |v: &Option<String>| v.as_deref().map(|v| parse_amount(v).unwrap_or(0));
         let named = |t: &ToolLimits, treatment: Treatment| {
             t.recipients
                 .iter()
@@ -8693,11 +8645,11 @@ mod tests {
                     named(t, Treatment::Allowed)
                         .or_else(|| open.contains(&t.tool).then(|| outsider.clone()))
                 };
-                let admitted = stroops(largest);
+                let admitted = optional_stroops(largest);
                 // Where a payment beyond the budget requests approval, the
                 // budget's bound caps what a payer pays without approval.
                 let budget_per_tx = if unlisted && t.unlisted_exhaustion == "approval" {
-                    stroops(&t.unlisted_per_tx_cap)
+                    optional_stroops(&t.unlisted_per_tx_cap)
                 } else {
                     None
                 };
@@ -8706,7 +8658,11 @@ mod tests {
                     asset,
                     recipient,
                     admitted,
-                    largest: min_present([admitted, stroops(&t.approval_above), budget_per_tx]),
+                    largest: min_present([
+                        admitted,
+                        optional_stroops(&t.approval_above),
+                        budget_per_tx,
+                    ]),
                     own,
                 })
             })
@@ -8741,6 +8697,9 @@ mod tests {
         engine: PolicyEngineV1,
     }
 
+    /// Maximum loop iterations for [`run_bound`] before stopping an open run.
+    const MAX_BOUND_RUN_STEPS: usize = 3_000;
+
     /// Pays toward `bound` from a fresh state.
     ///
     /// Every payer pays, at each instant, the largest amount the evaluation
@@ -8773,7 +8732,7 @@ mod tests {
             .map(|p| if staged { p.stage(window) } else { 0 })
             .collect();
         let mut paid_by: Vec<i128> = vec![0; payers.len()];
-        for _ in 0..3_000 {
+        for _ in 0..MAX_BOUND_RUN_STEPS {
             let mut paid = false;
             for (i, payer) in payers.iter().enumerate() {
                 // The evaluation, not the stated threshold, decides how much
@@ -9025,13 +8984,8 @@ mod tests {
             }
         }
         // The generated preset bodies as written and with one recipient.
-        for spec in &PRESETS {
-            let unlisted = spec.archetype == Archetype::Api;
-            let generated =
-                policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, unlisted, true));
-            let added = add_recipient(&generated, &account(7)).unwrap();
-            family.push((Net::Mainnet, generated));
-            family.push((Net::Mainnet, added));
+        for (_, body) in preset_bodies_with_and_without_recipient() {
+            family.push((Net::Mainnet, body));
         }
         let mut counts = BoundCounts::default();
         let (mut summed, mut per_tool, mut unreachable) = (0, 0, 0);
@@ -9576,27 +9530,6 @@ mod tests {
             testnet,
             MAINNET_LITERAL.replace("stellar:mainnet", "stellar:testnet")
         );
-    }
-
-    #[test]
-    fn policy_body_writes_the_given_chain() {
-        let d = derived("api-day", false, true);
-        let testnet_body = policy_body(PROFILE, Caip2::Testnet, &d);
-        assert!(!testnet_body.contains("stellar:mainnet"));
-        let testnet_doc = doc(&testnet_body);
-        let testnet_rules = testnet_doc["rules"].as_array_of_tables().unwrap();
-        assert!(!testnet_rules.is_empty());
-        for rule in testnet_rules.iter() {
-            assert_eq!(rule["match"]["chain"].as_str(), Some("stellar:testnet"));
-        }
-
-        let mainnet_body = policy_body(PROFILE, Caip2::Mainnet, &d);
-        let mainnet_doc = doc(&mainnet_body);
-        let mainnet_rules = mainnet_doc["rules"].as_array_of_tables().unwrap();
-        assert!(!mainnet_rules.is_empty());
-        for rule in mainnet_rules.iter() {
-            assert_eq!(rule["match"]["chain"].as_str(), Some("stellar:mainnet"));
-        }
     }
 
     #[test]

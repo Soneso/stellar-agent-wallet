@@ -596,12 +596,10 @@ mod tests {
         let d = digest(CANONICAL);
         let sig: [u8; 64] = sk.sign(&d).to_bytes();
 
-        // All-zeros is not a valid compressed ed25519 point.
+        // `[0u8; 32]` encodes a small-order Curve25519 point (y = 0), not the
+        // signing key; strict verification rejects it.
         let invalid_pk = [0u8; 32];
         let result = verify(&d, &sig, &invalid_pk, "charlie");
-        // Some all-zero points are accepted as valid group elements by dalek;
-        // the sig will still fail to verify since the key doesn't match.
-        // Either way the result must not be Ok(()).
         if result.is_ok() {
             panic!("verification with wrong key (all-zeros) must not succeed");
         }
@@ -675,14 +673,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rotation_statement_binds_the_domain_keys_and_body_and_is_signed_by_new_owner() {
+    fn owner_rotation_fixture() -> (SigningKey, SigningKey, &'static str, toml_edit::Table) {
         let old = SigningKey::from_bytes(&[51; 32]);
         let new = SigningKey::from_bytes(&[52; 32]);
         let raw = "version = 2\nscope = \"profile:operator\"\nsequence = 2\n";
+        let table = build_owner_rotation(raw, &old, &new.verifying_key().to_bytes()).unwrap();
+        (old, new, raw, table)
+    }
+
+    #[test]
+    fn rotation_statement_binds_the_domain_keys_and_body_and_is_signed_by_new_owner() {
+        let (old, new, raw, table) = owner_rotation_fixture();
         let old_public = old.verifying_key().to_bytes();
         let new_public = new.verifying_key().to_bytes();
-        let table = build_owner_rotation(raw, &old, &new_public).unwrap();
         let sig = decode_signature_hex(table["sig"].as_str().unwrap()).unwrap();
         let mut message = b"stellar-agent-owner-rotation-v1".to_vec();
         message.extend(old_public);
@@ -710,10 +713,7 @@ mod tests {
     /// well-formed one.
     #[test]
     fn owner_rotation_parse_refuses_each_malformed_shape() {
-        let old = SigningKey::from_bytes(&[51; 32]);
-        let new = SigningKey::from_bytes(&[52; 32]);
-        let raw = "version = 2\nscope = \"profile:operator\"\nsequence = 2\n";
-        let table = build_owner_rotation(raw, &old, &new.verifying_key().to_bytes()).unwrap();
+        let (old, new, raw, table) = owner_rotation_fixture();
         let mut valid = raw.parse::<toml_edit::DocumentMut>().unwrap();
         valid["owner_rotation"] = toml_edit::Item::Table(table);
         let parsed = parse_owner_rotation(&valid).unwrap().unwrap();

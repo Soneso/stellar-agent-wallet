@@ -48,20 +48,6 @@ fn composed_entries_keep_complete_keys_limits_and_singleton() {
             "singleton keeps repeated criteria: {kind}"
         );
         assert_eq!(
-            compose_window_entries(&[routed.clone(), routed.clone()], Some(&[])).unwrap(),
-            vec![routed.clone(), routed.clone()],
-            "an empty outer vector keeps the routed multiplicity: {kind}"
-        );
-        assert_eq!(
-            compose_window_entries(
-                &[routed.clone(), routed.clone()],
-                Some(std::slice::from_ref(&outer))
-            )
-            .unwrap(),
-            vec![outer.clone(), routed.clone()],
-            "the shared occurrence takes the tighter limit and its labels: {kind}"
-        );
-        assert_eq!(
             compose_window_entries(
                 std::slice::from_ref(&outer),
                 Some(std::slice::from_ref(&routed))

@@ -109,59 +109,20 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        generic_inner, make_bundle_ctx as make_ctx_with_bundle, make_profile,
+        make_tool as make_named_tool,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    fn generic_inner() -> InnerOpDescriptor {
-        InnerOpDescriptor::Generic {
-            target: "C-strkey".to_owned(),
-            fn_name: "transfer".to_owned(),
-        }
+        make_named_tool("stellar_multicall")
     }
 
     fn make_inners(count: usize) -> Vec<InnerOpDescriptor> {
-        (0..count).map(|_| generic_inner()).collect()
-    }
-
-    fn make_ctx_with_bundle<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-        view: Option<&'a BundleView<'a>>,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+        (0..count)
+            .map(|_| generic_inner("C-strkey", "transfer"))
+            .collect()
     }
 
     /// count=5 vs cap=50: should pass.

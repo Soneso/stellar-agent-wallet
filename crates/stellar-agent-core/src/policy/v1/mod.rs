@@ -2623,20 +2623,7 @@ mod tests {
 
     #[test]
     fn matching_rules_all_profiles_matches_any_profile() {
-        let doc = PolicyDocument {
-            version: 1,
-            scope: ScopeId::AllProfiles,
-            rules: vec![PolicyRule {
-                r#match: RuleMatch {
-                    tool: "*".into(),
-                    chain: "*".into(),
-                },
-                criteria: vec![],
-                decision: Decision::Allow,
-                allow_opaque_signing: false,
-            }],
-            signature: None,
-        };
+        let doc = allow_all_doc_with_criteria(vec![]);
         let engine = PolicyEngineV1::new(doc, "alice".into());
         // AllProfiles matches any profile.
         assert_eq!(engine.matching_rules("alice", None).len(), 1);
@@ -2677,20 +2664,7 @@ mod tests {
 
     #[test]
     fn resolve_scope_delegates_to_matching_rules() {
-        let doc = PolicyDocument {
-            version: 1,
-            scope: ScopeId::AllProfiles,
-            rules: vec![PolicyRule {
-                r#match: RuleMatch {
-                    tool: "*".into(),
-                    chain: "*".into(),
-                },
-                criteria: vec![],
-                decision: Decision::Allow,
-                allow_opaque_signing: false,
-            }],
-            signature: None,
-        };
+        let doc = allow_all_doc_with_criteria(vec![]);
         let engine = PolicyEngineV1::new(doc, "alice".into());
         assert_eq!(
             engine.resolve_scope("alice", None).len(),
@@ -2738,20 +2712,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let doc = PolicyDocument {
-            version: 1,
-            scope: ScopeId::AllProfiles,
-            rules: vec![PolicyRule {
-                r#match: RuleMatch {
-                    tool: "*".into(),
-                    chain: "*".into(),
-                },
-                criteria: vec![],
-                decision: Decision::Allow,
-                allow_opaque_signing: false,
-            }],
-            signature: None,
-        };
+        let doc = allow_all_doc_with_criteria(vec![]);
         let engine = PolicyEngineV1::new(doc, "alice".into());
         let td = tool("stellar_pay", "stellar:testnet");
         let result = engine
@@ -3253,43 +3214,6 @@ mod tests {
         );
     }
 
-    /// evaluate_bundle: the overlay from single-tx path is zero.
-    ///
-    /// Confirms that a plain `evaluate()` call does not inject overlay state:
-    /// the bundle field in EvalContext is None on the single-tx path.
-    #[test]
-    #[serial_test::serial]
-    fn evaluate_bundle_overlay_zero_on_single_tx() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let doc = allow_all_doc_with_criteria(vec![]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
-        let td = tool("stellar_pay", "stellar:testnet");
-        let profile = testnet_profile();
-
-        // Calling evaluate() (single-tx path) must produce Allow with no
-        // overlay side-effects.
-        let result = engine
-            .evaluate(
-                &td,
-                &Value::Null,
-                &profile,
-                None,
-                None,
-                None,
-                None,
-                None,
-                TEST_NOW_MS,
-            )
-            .unwrap();
-        assert_eq!(
-            result,
-            Decision::Allow,
-            "single-tx path must allow, got {result:?}"
-        );
-    }
-
     /// evaluate_bundle: `BundleAggregateCapCriterion` is bundle-level (Phase 2).
     ///
     /// With cap=100 and 3 inners of 50 each (total 150), the criterion fires at
@@ -3337,122 +3261,113 @@ mod tests {
         );
     }
 
-    /// evaluate_bundle: `bundle_aggregate_cap` alone (no `restrict_bundle_to_recognised_kinds`
-    /// on the rule) still denies a bundle containing a `Generic` inner, with the
-    /// restrict criterion's own deny code (the implicit coupling).
+    /// evaluate_bundle: any value-summing bundle cap rejects `Generic` inners
+    /// with `BundleContainsGenericKind`, whether `restrict_bundle_to_recognised_kinds`
+    /// is absent, explicitly enabled, or explicitly disabled.
     #[test]
     #[serial_test::serial]
     fn evaluate_bundle_aggregate_cap_alone_denies_generic_inner() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::criteria::BundleAggregateCapCriterion;
-
-        let doc = allow_all_doc_with_criteria(vec![Box::new(BundleAggregateCapCriterion {
-            asset: None,
-            max_amount: 1_000_000_000_000,
-        })]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
-        let td = tool("stellar_multicall", "stellar:testnet");
-        let profile = testnet_profile();
-
-        let inners = vec![token_transfer_inner(50), generic_inner()];
-        let overlay = BundleStateOverlay::default();
-        let view = BundleView {
-            inners: &inners,
-            overlay: &overlay,
-        };
-
-        let result = engine
-            .evaluate_bundle(&td, &Value::Null, &profile, &view)
-            .unwrap();
-        assert!(
-            matches!(
-                result,
-                Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index: 1 })
-            ),
-            "cap-only rule must deny a Generic inner via BundleContainsGenericKind, got {result:?}"
-        );
-    }
-
-    /// evaluate_bundle: `bundle_per_tx_cap` alone triggers the implicit
-    /// Generic-rejection guard: the per-tx cap sums only `TokenTransfer`
-    /// inners, so without the coupling a Generic-decoding inner would escape
-    /// it.
-    #[test]
-    #[serial_test::serial]
-    fn evaluate_bundle_per_tx_cap_alone_denies_generic_inner() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::criteria::BundlePerTxCapCriterion;
-
-        let doc = allow_all_doc_with_criteria(vec![Box::new(BundlePerTxCapCriterion::new(
-            "native".to_owned(),
-            1_000_000_000_000,
-        ))]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
-        let td = tool("stellar_multicall", "stellar:testnet");
-        let profile = testnet_profile();
-
-        let inners = vec![token_transfer_inner(50), generic_inner()];
-        let overlay = BundleStateOverlay::default();
-        let view = BundleView {
-            inners: &inners,
-            overlay: &overlay,
-        };
-
-        let result = engine
-            .evaluate_bundle(&td, &Value::Null, &profile, &view)
-            .unwrap();
-        assert!(
-            matches!(
-                result,
-                Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index: 1 })
-            ),
-            "per-tx-cap-only rule must deny a Generic inner, got {result:?}"
-        );
-    }
-
-    /// evaluate_bundle: `bundle_per_period_cap` alone triggers the implicit
-    /// Generic-rejection guard: the per-period cap sums only `TokenTransfer`
-    /// inners, so without the coupling a Generic-decoding inner would escape
-    /// it.
-    #[test]
-    #[serial_test::serial]
-    fn evaluate_bundle_per_period_cap_alone_denies_generic_inner() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::criteria::BundlePerPeriodCapCriterion;
         use crate::policy::v1::criteria::per_period_cap::Window;
+        use crate::policy::v1::criteria::{
+            BundleAggregateCapCriterion, BundlePerPeriodCapCriterion, BundlePerTxCapCriterion,
+            RestrictBundleToRecognisedKindsCriterion,
+        };
 
-        let doc = allow_all_doc_with_criteria(vec![Box::new(BundlePerPeriodCapCriterion::new(
-            "native".to_owned(),
-            Window::parse("1d").unwrap(),
-            1_000_000_000_000,
-        ))]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
+        struct GenericGuardCase {
+            label: &'static str,
+            criteria: Vec<Box<dyn Criterion>>,
+            inners: Vec<InnerOpDescriptor>,
+            expected_index: u32,
+        }
+
+        let cases = vec![
+            GenericGuardCase {
+                label: "aggregate_cap_alone",
+                criteria: vec![Box::new(BundleAggregateCapCriterion {
+                    asset: None,
+                    max_amount: 1_000_000_000_000,
+                })],
+                inners: vec![token_transfer_inner(50), generic_inner()],
+                expected_index: 1,
+            },
+            GenericGuardCase {
+                label: "per_tx_cap_alone",
+                criteria: vec![Box::new(BundlePerTxCapCriterion::new(
+                    "native".to_owned(),
+                    1_000_000_000_000,
+                ))],
+                inners: vec![token_transfer_inner(50), generic_inner()],
+                expected_index: 1,
+            },
+            GenericGuardCase {
+                label: "per_period_cap_alone",
+                criteria: vec![Box::new(BundlePerPeriodCapCriterion::new(
+                    "native".to_owned(),
+                    Window::parse("1d").unwrap(),
+                    1_000_000_000_000,
+                ))],
+                inners: vec![token_transfer_inner(50), generic_inner()],
+                expected_index: 1,
+            },
+            GenericGuardCase {
+                label: "aggregate_cap_with_explicit_enabled_guard",
+                criteria: vec![
+                    Box::new(BundleAggregateCapCriterion {
+                        asset: None,
+                        max_amount: 1_000_000_000_000,
+                    }),
+                    Box::new(RestrictBundleToRecognisedKindsCriterion { enabled: true }),
+                ],
+                inners: vec![generic_inner()],
+                expected_index: 0,
+            },
+            GenericGuardCase {
+                label: "aggregate_cap_with_explicit_disabled_guard",
+                criteria: vec![
+                    Box::new(BundleAggregateCapCriterion {
+                        asset: None,
+                        max_amount: 1_000_000_000_000,
+                    }),
+                    Box::new(RestrictBundleToRecognisedKindsCriterion { enabled: false }),
+                ],
+                inners: vec![generic_inner()],
+                expected_index: 0,
+            },
+        ];
+
         let td = tool("stellar_multicall", "stellar:testnet");
         let profile = testnet_profile();
 
-        let inners = vec![token_transfer_inner(50), generic_inner()];
-        let overlay = BundleStateOverlay::default();
-        let view = BundleView {
-            inners: &inners,
-            overlay: &overlay,
-        };
+        for GenericGuardCase {
+            label,
+            criteria,
+            inners,
+            expected_index,
+        } in cases
+        {
+            let doc = allow_all_doc_with_criteria(criteria);
+            let engine = PolicyEngineV1::new(doc, "alice".into());
+            let overlay = BundleStateOverlay::default();
+            let view = BundleView {
+                inners: &inners,
+                overlay: &overlay,
+            };
 
-        let result = engine
-            .evaluate_bundle(&td, &Value::Null, &profile, &view)
-            .unwrap();
-        assert!(
-            matches!(
-                result,
-                Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index: 1 })
-            ),
-            "per-period-cap-only rule must deny a Generic inner, got {result:?}"
-        );
+            let result = engine
+                .evaluate_bundle(&td, &Value::Null, &profile, &view)
+                .unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index })
+                        if inner_index == expected_index
+                ),
+                "{label}: expected BundleContainsGenericKind {{ inner_index: {expected_index} }}, got {result:?}"
+            );
+        }
     }
 
     /// evaluate_bundle: `bundle_aggregate_cap` alone allows an all-recognised
@@ -3487,93 +3402,6 @@ mod tests {
             result,
             Decision::Allow,
             "all-recognised bundle within cap must allow, got {result:?}"
-        );
-    }
-
-    /// evaluate_bundle: `bundle_aggregate_cap` + explicitly `enabled = true`
-    /// `restrict_bundle_to_recognised_kinds` yields the same deny reason and
-    /// `inner_index` as the cap-alone case, so the implicit check and the
-    /// explicit criterion cannot diverge in the deny shape an operator sees.
-    #[test]
-    #[serial_test::serial]
-    fn evaluate_bundle_aggregate_cap_with_explicit_enabled_guard_single_deny() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::criteria::{
-            BundleAggregateCapCriterion, RestrictBundleToRecognisedKindsCriterion,
-        };
-
-        let doc = allow_all_doc_with_criteria(vec![
-            Box::new(BundleAggregateCapCriterion {
-                asset: None,
-                max_amount: 1_000_000_000_000,
-            }),
-            Box::new(RestrictBundleToRecognisedKindsCriterion { enabled: true }),
-        ]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
-        let td = tool("stellar_multicall", "stellar:testnet");
-        let profile = testnet_profile();
-
-        let inners = vec![generic_inner()];
-        let overlay = BundleStateOverlay::default();
-        let view = BundleView {
-            inners: &inners,
-            overlay: &overlay,
-        };
-
-        let result = engine
-            .evaluate_bundle(&td, &Value::Null, &profile, &view)
-            .unwrap();
-        assert!(
-            matches!(
-                result,
-                Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index: 0 })
-            ),
-            "cap + explicit enabled guard must produce one BundleContainsGenericKind deny, got {result:?}"
-        );
-    }
-
-    /// evaluate_bundle: `bundle_aggregate_cap` + explicitly `enabled = false`
-    /// `restrict_bundle_to_recognised_kinds` still denies: the implicit
-    /// coupling wins over an explicit opt-out.
-    #[test]
-    #[serial_test::serial]
-    fn evaluate_bundle_aggregate_cap_with_explicit_disabled_guard_still_denies() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::criteria::{
-            BundleAggregateCapCriterion, RestrictBundleToRecognisedKindsCriterion,
-        };
-
-        let doc = allow_all_doc_with_criteria(vec![
-            Box::new(BundleAggregateCapCriterion {
-                asset: None,
-                max_amount: 1_000_000_000_000,
-            }),
-            Box::new(RestrictBundleToRecognisedKindsCriterion { enabled: false }),
-        ]);
-        let engine = PolicyEngineV1::new(doc, "alice".into());
-        let td = tool("stellar_multicall", "stellar:testnet");
-        let profile = testnet_profile();
-
-        let inners = vec![generic_inner()];
-        let overlay = BundleStateOverlay::default();
-        let view = BundleView {
-            inners: &inners,
-            overlay: &overlay,
-        };
-
-        let result = engine
-            .evaluate_bundle(&td, &Value::Null, &profile, &view)
-            .unwrap();
-        assert!(
-            matches!(
-                result,
-                Decision::Deny(DenyReason::BundleContainsGenericKind { inner_index: 0 })
-            ),
-            "cap present + guard explicitly disabled must still deny (implicit coupling wins), got {result:?}"
         );
     }
 

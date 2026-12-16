@@ -1149,12 +1149,7 @@ mod tests {
             key: &SigningKey,
             mode: PinMode,
         ) -> Result<VerifiedPolicy, PolicyError> {
-            let canonical = canonical_bytes(raw).unwrap();
-            let signed = format!(
-                "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                crate::hex::encode(&sign(&digest(&canonical), key))
-            );
+            let signed = signed_policy_text(raw, key);
             let path = self.dir.path().join("policy.toml");
             std::fs::write(&path, signed).unwrap();
             load_verified_policy(
@@ -1179,6 +1174,15 @@ mod tests {
         }
     }
 
+    fn signed_policy_text(raw: &str, key: &SigningKey) -> String {
+        let canonical = canonical_bytes(raw).unwrap();
+        format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
+            crate::hex::encode(&sign(&digest(&canonical), key))
+        )
+    }
+
     /// A version 1 text carries no sequence, so its publication over a
     /// present pin refuses as a rollback before the file is replaced, and the
     /// pin keeps its sequence.
@@ -1194,12 +1198,7 @@ mod tests {
             .body(2)
             .replace("version = 2", "version = 1")
             .replace("sequence = 2\n", "");
-        let canonical = canonical_bytes(&raw).unwrap();
-        let signed = format!(
-            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-            stellar_strkey::ed25519::PublicKey(fixture.old.verifying_key().to_bytes()),
-            crate::hex::encode(&sign(&digest(&canonical), &fixture.old))
-        );
+        let signed = signed_policy_text(&raw, &fixture.old);
         let path = fixture.dir.path().join("policy.toml");
         let result = publish_signed_policy(
             &PolicyLoad {

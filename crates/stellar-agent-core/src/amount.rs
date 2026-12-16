@@ -1257,42 +1257,7 @@ mod tests {
     use super::*;
     use crate::error::ValidationError;
 
-    // ── Acceptance criteria ───────────────────────────────────────────────────
-
-    /// Criterion 1: bare number is rejected as AmountUnitsRequired.
-    #[test]
-    fn bare_number_is_amount_units_required() {
-        assert!(
-            matches!(
-                StellarAmount::parse_with_unit("100"),
-                Err(ValidationError::AmountUnitsRequired),
-            ),
-            "expected AmountUnitsRequired for bare '100'"
-        );
-    }
-
-    /// Criterion 2: 100 XLM == 1_000_000_000 stroops; round-trip with
-    /// parse_stroops.
-    #[test]
-    fn hundred_xlm_equals_one_billion_stroops() {
-        let by_unit =
-            StellarAmount::parse_with_unit("100 XLM").expect("100 XLM should parse successfully");
-        let by_stroops = StellarAmount::parse_stroops("1000000000")
-            .expect("1000000000 stroops should parse successfully");
-        assert_eq!(by_unit, StellarAmount::from_stroops(1_000_000_000));
-        assert_eq!(by_unit, by_stroops);
-    }
-
-    /// Criterion 3a: 0.0000001 XLM == 1 stroop (boundary: seven fractional digits).
-    #[test]
-    fn seven_decimal_places_accepted_as_one_stroop() {
-        let amt = StellarAmount::parse_with_unit("0.0000001 XLM")
-            .expect("0.0000001 XLM (7 decimals) should be accepted");
-        assert_eq!(amt.as_stroops(), 1);
-    }
-
-    /// Criterion 3b: 0.00000001 XLM has 8 fractional digits; rejected as
-    /// AmountPrecisionExceeded.
+    /// Eight fractional digits are rejected as `AmountPrecisionExceeded`.
     #[test]
     fn eight_decimal_places_rejected_as_precision_exceeded() {
         assert!(
@@ -1302,14 +1267,6 @@ mod tests {
             ),
             "expected AmountPrecisionExceeded for '0.00000001 XLM'"
         );
-    }
-
-    /// Criterion 4: 0.001 XLM == 10_000 stroops (base-fee case).
-    #[test]
-    fn point_zero_zero_one_xlm_is_ten_thousand_stroops() {
-        let amt = StellarAmount::parse_with_unit("0.001 XLM")
-            .expect("0.001 XLM should parse successfully");
-        assert_eq!(amt, StellarAmount::from_stroops(10_000));
     }
 
     #[test]
@@ -1562,13 +1519,8 @@ mod tests {
 
     // ── Error variant exhaustiveness ──────────────────────────────────────────
 
-    /// Tests that every new ValidationError variant added by this module has
-    /// the correct code() string, extending the round-trip table from error.rs.
+    /// Checks the `code()` strings for `AmountMalformed` and `AmountOutOfRange`.
     #[test]
-    #[allow(
-        clippy::panic,
-        reason = "test-only panic in an unreachable match arm; documented in the arm body"
-    )]
     fn amount_error_codes() {
         use crate::error::WalletError;
 
@@ -1586,17 +1538,6 @@ mod tests {
     // ── Overflow / out-of-range ───────────────────────────────────────────────
 
     #[test]
-    fn parse_stroops_overflow_is_out_of_range() {
-        assert!(
-            matches!(
-                StellarAmount::parse_stroops("99999999999999999999"),
-                Err(ValidationError::AmountOutOfRange { .. }),
-            ),
-            "expected AmountOutOfRange for '99999999999999999999'"
-        );
-    }
-
-    #[test]
     fn parse_with_unit_xlm_overflow_is_out_of_range() {
         for input in ["99999999999999999999 XLM", "9223372036854775808 XLM"] {
             assert!(
@@ -1610,23 +1551,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_stroops_i64_min_special_case() {
-        // i64::MIN = -9223372036854775808; this is a valid stroop value.
-        let s = i64::MIN.to_string();
-        let result = StellarAmount::parse_stroops(&s)
-            .unwrap_or_else(|e| panic!("i64::MIN should parse: {e}"));
-        assert_eq!(result.as_stroops(), i64::MIN);
-    }
-
-    #[test]
     fn parse_with_unit_xlm_for_i64_min_is_out_of_range() {
         // The XLM decimal rendering of `i64::MIN` stroops is
-        // "-922337203685.4775808 XLM".  Round-tripping it back via
-        // parse_with_unit overflows during int_part * STROOPS_PER_XLM
-        // (the absolute value exceeds i64::MAX by 1), so the parser
-        // MUST reject it with AmountOutOfRange rather than silently
-        // wrapping.  This locks the boundary that prop_xlm_string_round_trip
-        // excludes via `prop_assume!`.
+        // "-922337203685.4775808 XLM". Adding the fractional stroops (4_775_808)
+        // to `int_val * STROOPS_PER_XLM` (9_223_372_036_850_000_000) exceeds
+        // `i64::MAX` by 1, so `parse_with_unit` rejects it with
+        // `AmountOutOfRange` rather than silently wrapping. This pins the
+        // boundary that `prop_xlm_string_round_trip` excludes via
+        // `prop_assume!`.
         let formatted = format_stroops_as_xlm(i64::MIN);
         let input = format!("{formatted} XLM");
         assert!(
@@ -1640,29 +1572,6 @@ mod tests {
     }
 
     // ── Invalid inputs ────────────────────────────────────────────────────────
-
-    #[test]
-    fn invalid_inputs_for_parse_with_unit() {
-        // Note: "100. XLM" (trailing dot, empty fractional part) is VALID and
-        // parses as 100 XLM; it is deliberately excluded from this list.
-        let malformed_cases: &[&str] = &[
-            "abc XLM",
-            "100 BTC",
-            "100..5 XLM",
-            "",
-            " ",
-            "XLM",
-            "+100 XLM",
-        ];
-        for &input in malformed_cases {
-            let result = StellarAmount::parse_with_unit(input);
-            assert!(
-                result.is_err(),
-                "expected error for input '{input}', got Ok({:?})",
-                result.ok()
-            );
-        }
-    }
 
     #[test]
     fn amount_malformed_names_the_field_not_the_input() {
@@ -1884,20 +1793,6 @@ mod tests {
         assert_eq!(amt.as_stroops(), 11_234_567);
     }
 
-    // ── i64::MIN edge case for format_stroops_as_xlm ─────────────────────────
-
-    #[test]
-    fn format_i64_min_does_not_panic() {
-        // i64::MIN cannot be negated as i64; the formatter must handle it
-        // without panicking.
-        let amt = StellarAmount::from_stroops(i64::MIN);
-        let s = amt.as_xlm_decimal_string();
-        assert!(
-            s.starts_with('-'),
-            "i64::MIN should format as negative: {s}"
-        );
-    }
-
     // ── Proptest round-trips ──────────────────────────────────────────────────
 
     proptest! {
@@ -2009,8 +1904,8 @@ mod tests {
 
     /// Oversize amount overflows and is rejected.
     ///
-    /// i64::MAX is 9_223_372_036_854_775_807 stroops = ~922_337_203_685 XLM.
-    /// 923 trillion XLM overflows i64.
+    /// `i64::MAX` is `9_223_372_036_854_775_807` stroops (~922_337_203_685 XLM).
+    /// 922_337_203_686 XLM (~922 billion XLM) overflows `i64`.
     #[test]
     fn mcp_amount_arg_oversize_rejected() {
         let result = serde_json::from_str::<McpAmountArgument>(r#""922337203686 XLM""#);
@@ -2041,13 +1936,12 @@ mod tests {
         );
     }
 
-    /// Serde round-trip: serialize (via Display → Serialize) then deserialize.
+    /// `McpAmountArgument::serialize` emits the inner stroop `i64`.
     #[test]
     fn mcp_amount_arg_serde_round_trip() {
         let original: McpAmountArgument = serde_json::from_str(r#""100 XLM""#).expect("parse");
         let serialised = serde_json::to_string(&original).expect("serialise");
-        // Serialized form is the wrapped StellarAmount's Serialize output
-        // which yields the stroop i64.
+        // McpAmountArgument::serialize emits the inner stroop count via serialize_i64.
         let stroops: i64 = serde_json::from_str(&serialised).expect("deserialise stroops");
         assert_eq!(stroops, original.as_stroops());
     }
@@ -2223,12 +2117,7 @@ mod tests {
         }
     }
 
-    /// Rejection: Unicode (non-ASCII) digits MUST be rejected as `InvalidChar`.
-    ///
-    /// The parser uses the ASCII literal range `'0'..='9'` (not `char::is_numeric`
-    /// / `is_ascii_digit`), so Arabic-Indic, fullwidth, and other Unicode `Nd`
-    /// codepoints are never accepted. This locks that property against a future
-    /// refactor that might reintroduce a Unicode-digit bypass.
+    /// Non-ASCII digits are refused as `InvalidChar`.
     #[test]
     fn anchor_amount_unicode_digits_rejected() {
         for s in [

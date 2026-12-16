@@ -448,61 +448,14 @@ mod tests {
 
     use super::*;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, make_base_ctx, make_derived_ctx as make_ctx, make_profile, make_tool,
+        make_tool_with_kind, native_lend_and_withdraw_legs, single_native_payment_leg,
+        two_native_payment_legs,
+    };
 
-    /// Constructs a `ToolDescriptor` for `tool_name` with the registration
-    /// attributes used by all criterion tests.
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    /// The fixture evaluation instant every context of this module carries.
     fn now_ms() -> u64 {
-        1_700_000_000_000
-    }
-
-    /// Constructs a standard testnet `Profile` for criterion tests.
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    /// Constructs an [`EvalContext`] from caller-owned `tool`, `profile`,
-    /// `args`, and `store`.  Lifetimes are tied to the caller's stack so
-    /// no heap allocation is leaked.
-    fn make_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            // Mirror the dispatch gate: derive the value descriptor the
-            // criterion reads through ctx.value.
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        }
+        TEST_NOW_MS
     }
 
     #[test]
@@ -1012,22 +965,6 @@ mod tests {
 
     // ── Fail-closed value-descriptor matrix ─────────────────────────────────
 
-    /// Constructs a `ToolDescriptor` with an explicit `value_kind` (rather
-    /// than the fixed `ReadOnly` of [`make_tool`]).
-    fn make_tool_with_kind(
-        tool_name: &'static str,
-        value_kind: crate::policy::ToolValueKind,
-    ) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
     /// its match arms) must deny fail-closed rather than passing silently.
@@ -1084,7 +1021,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_multicall");
         let profile = make_profile();
@@ -1094,20 +1030,8 @@ mod tests {
         // aggregate of 120 XLM must deny against an empty period window.
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 1_000_000_000);
         let args = json!({});
-        let leg_a = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("GAAA".to_owned()),
-        };
-        let leg_b = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("GBBB".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, now_ms())
-            .with_value(ValueClass::Value(ValueEffects::new(vec![leg_a, leg_b])));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(two_native_payment_legs(600_000_000, 600_000_000));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             matches!(result, Some(DenyReason::PerPeriodCapExceeded { attempted_stroops, .. })
@@ -1128,7 +1052,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_multicall");
         let profile = make_profile();
@@ -1138,14 +1061,8 @@ mod tests {
         let cap: i128 = i128::from(i64::MAX);
         let criterion = PerPeriodCapCriterion::new("native".into(), w, cap);
         let args = json!({});
-        let leg = ValueLeg {
-            kind: ActionKind::Payment,
-            amount: Some(beyond_i64_max),
-            asset: Some("native".to_owned()),
-            destination: Some("GAAA".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, now_ms())
-            .with_value(ValueClass::Value(ValueEffects::single(leg)));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(single_native_payment_leg(beyond_i64_max));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             matches!(result, Some(DenyReason::PerPeriodCapExceeded {
@@ -1165,7 +1082,6 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
         let tool = make_tool("stellar_dex_trade");
         let profile = make_profile();
@@ -1176,20 +1092,8 @@ mod tests {
         // 60 XLM and allows.
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 1_000_000_000);
         let args = json!({});
-        let outflow = ValueLeg {
-            kind: ActionKind::Lend,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("CAAA".to_owned()),
-        };
-        let inflow = ValueLeg {
-            kind: ActionKind::LendWithdraw,
-            amount: Some(600_000_000),
-            asset: Some("native".to_owned()),
-            destination: Some("CAAA".to_owned()),
-        };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, now_ms())
-            .with_value(ValueClass::Value(ValueEffects::new(vec![outflow, inflow])));
+        let ctx = make_base_ctx(&tool, &profile, &args, &store)
+            .with_value(native_lend_and_withdraw_legs(600_000_000, 600_000_000));
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(
             result.is_none(),

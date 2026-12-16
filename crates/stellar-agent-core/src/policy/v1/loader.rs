@@ -2215,14 +2215,15 @@ mod tests {
 
     const MINIMAL_BODY: &str = "version = 1\nscope = \"profile:alice\"\n";
 
-    const BODY_WITH_RULES: &str = r#"version = 1
-scope = "profile:alice"
+    fn single_rule_body(criteria: &str, decision_lines: &str) -> String {
+        format!(
+            "version = 1\nscope = \"profile:alice\"\n\n[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"*\" }}\ncriteria = [{criteria}]\n{decision_lines}\n"
+        )
+    }
 
-[[rules]]
-match = { tool = "stellar_pay", chain = "*" }
-criteria = []
-decision = "allow"
-"#;
+    fn body_with_rules() -> String {
+        single_rule_body("", "decision = \"allow\"")
+    }
 
     // ── load_signed_policy_success ────────────────────────────────────────────
 
@@ -2230,7 +2231,8 @@ decision = "allow"
     fn load_signed_policy_success() {
         let (sk, pk) = make_keypair();
         let dir = TempDir::new().unwrap();
-        let toml = make_signed_toml(BODY_WITH_RULES, &sk, "GABCDE");
+        let body = body_with_rules();
+        let toml = make_signed_toml(&body, &sk, "GABCDE");
         let path = write_policy(&dir, "alice.toml", &toml);
 
         let doc = load_signed_policy(&path, "alice", &pk, TESTNET_PASSPHRASE).unwrap();
@@ -2250,7 +2252,7 @@ decision = "allow"
         let toml = make_signed_toml(MINIMAL_BODY, &sk, "GABCDE");
         let path = write_policy(&dir, "alice.toml", &toml);
 
-        // Use the wrong public key — verification must fail.
+        // Use the wrong public key so verification fails.
         let err = load_signed_policy(&path, "alice", &pk2, TESTNET_PASSPHRASE).unwrap_err();
         assert!(
             matches!(
@@ -2663,29 +2665,11 @@ decision = "allow"
     // ── criterion success tests (one per kind) ────────────────────────────────
 
     fn body_with_criterion(criterion_toml: &str) -> String {
-        format!(
-            r#"version = 1
-scope = "profile:alice"
-
-[[rules]]
-match = {{ tool = "stellar_pay", chain = "*" }}
-criteria = [{criterion_toml}]
-decision = "allow"
-"#
-        )
+        single_rule_body(criterion_toml, "decision = \"allow\"")
     }
 
     fn body_with_decision(decision_toml: &str) -> String {
-        format!(
-            r#"version = 1
-scope = "profile:alice"
-
-[[rules]]
-match = {{ tool = "stellar_pay", chain = "*" }}
-criteria = []
-{decision_toml}
-"#
-        )
+        single_rule_body("", decision_toml)
     }
 
     #[test]
@@ -2730,11 +2714,10 @@ criteria = []
         );
     }
 
-    /// `per_tx_cap`'s `max_stroops` must accept a decimal-string value beyond
-    /// `i64::MAX` — TOML has no native i128 integer literal, so a cap that
-    /// must exceed `i64::MAX` (e.g. an i128 token quantity) is expressed as a
-    /// decimal string, mirroring `bundle_aggregate_cap`'s `max_amount`
-    /// convention.
+    /// `per_tx_cap`'s `max_stroops` accepts a decimal-string value beyond
+    /// `i64::MAX`: TOML has no native i128 integer literal, so a cap exceeding
+    /// `i64::MAX` (such as an i128 token quantity) is expressed as a decimal
+    /// string, mirroring `bundle_aggregate_cap`'s `max_amount` convention.
     #[test]
     fn criterion_per_tx_cap_max_stroops_accepts_decimal_string_beyond_i64_max() {
         let (sk, pk) = make_keypair();
@@ -2849,8 +2832,8 @@ garbage = "not-a-number"
     /// non-debit) leg with `asset`, for the `gate_inflows` loader tests below.
     /// A bespoke context (rather than `eval_first_criterion`, which derives
     /// the value descriptor from `(tool.name, args)`) is required because no
-    /// classic-tool name derives an inflow leg — the descriptor must be
-    /// supplied directly, mirroring the DeFi dispatch sites.
+    /// classic-tool name derives an inflow leg; the descriptor is supplied
+    /// directly, mirroring the DeFi dispatch sites.
     fn eval_first_criterion_with_inflow_leg(
         doc: &PolicyDocument,
         asset: &str,
@@ -2874,10 +2857,8 @@ garbage = "not-a-number"
             .expect("criterion evaluation must succeed")
     }
 
-    /// `gate_inflows` absent from the TOML criterion table parses to
-    /// `false` — an inflow leg from an issuer not on the allowlist is still
-    /// allowed, pinning that existing policy files (authored before this
-    /// flag existed) parse and behave unchanged.
+    /// `gate_inflows` absent from the TOML criterion table parses to `false`:
+    /// an inflow leg from an issuer not on the allowlist is allowed.
     #[test]
     #[serial_test::serial]
     fn criterion_counterparty_allowlist_gate_inflows_absent_defaults_false() {
@@ -3426,7 +3407,7 @@ chain = "*"
         );
     }
 
-    // ── new bundle-criterion loader tests ────────────────────────────────────
+    // ── bundle-criterion loader tests ────────────────────────────────────────
 
     /// `inner_invocation_count_cap` with valid `max_count` parses and round-trips
     /// through `kind()`.
@@ -3824,10 +3805,11 @@ decision = "deny"
         let signed = make_signed_toml(APPROVAL_BODY, &sk, "GABCDE");
         load_alice(&signed, &pk).expect("the untouched signed policy must load");
 
+        let default_ttl_addition = format!("ttl_secs = {DEFAULT_APPROVAL_TTL_SECONDS}");
         for addition in [
             "allow_opaque_signing = true",
             "ttl_secs = 600",
-            "ttl_secs = 86400",
+            default_ttl_addition.as_str(),
             "reason = \"bounded review\"",
         ] {
             let tampered = signed.replacen(
@@ -3868,12 +3850,16 @@ decision = "deny"
             assert_owner_signature_invalid(load_alice(&tampered, &pk), &case);
         }
 
-        let default_ttl_body = format!("{APPROVAL_BODY}ttl_secs = 86400\n");
+        let default_ttl_line = format!("ttl_secs = {DEFAULT_APPROVAL_TTL_SECONDS}\n");
+        let default_ttl_body = format!("{APPROVAL_BODY}{default_ttl_line}");
         let signed = make_signed_toml(&default_ttl_body, &sk, "GABCDE");
         load_alice(&signed, &pk).expect("the signed policy with the default TTL must load");
-        let tampered = signed.replacen("ttl_secs = 86400\n", "", 1);
+        let tampered = signed.replacen(&default_ttl_line, "", 1);
         assert_ne!(tampered, signed, "removing the default TTL must apply");
-        assert_owner_signature_invalid(load_alice(&tampered, &pk), "removing ttl_secs = 86400");
+        assert_owner_signature_invalid(
+            load_alice(&tampered, &pk),
+            &format!("removing ttl_secs = {DEFAULT_APPROVAL_TTL_SECONDS}"),
+        );
     }
 
     /// A policy signed over its optional rule keys loads them.
@@ -3926,12 +3912,13 @@ decision = "deny"
 
     #[test]
     fn unknown_top_level_key_refuses_a_validly_signed_policy() {
-        let body = BODY_WITH_RULES.replacen(
+        let base = body_with_rules();
+        let body = base.replacen(
             "scope = \"profile:alice\"\n",
             "scope = \"profile:alice\"\ndefault_decision = \"allow\"\n",
             1,
         );
-        assert_ne!(body, BODY_WITH_RULES);
+        assert_ne!(body, base);
         assert_parse_failure(
             load_signed_body_after(&body, |signed| signed),
             "unknown key; the policy file accepts version, scope, contract_transfer_max_fee_stroops, rules, \
@@ -3942,7 +3929,7 @@ decision = "deny"
     #[test]
     fn unknown_signature_key_refuses_a_validly_signed_policy() {
         assert_parse_failure(
-            load_signed_body_after(BODY_WITH_RULES, |signed| {
+            load_signed_body_after(&body_with_rules(), |signed| {
                 format!("{signed}algorithm = \"ed25519\"\n")
             }),
             "signature: unknown key; the signature table accepts owner_id, sig",
@@ -3952,8 +3939,9 @@ decision = "deny"
     #[test]
     fn unknown_rule_key_refuses_a_validly_signed_policy() {
         let body = format!(
-            "{BODY_WITH_RULES}\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\n\
-             criteria = []\ndecision = \"require_approval\"\nttl = 600\n"
+            "{}\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\n\
+             criteria = []\ndecision = \"require_approval\"\nttl = 600\n",
+            body_with_rules(),
         );
         assert_parse_failure(
             load_signed_body_after(&body, |signed| signed),
@@ -3964,12 +3952,13 @@ decision = "deny"
 
     #[test]
     fn unknown_match_key_refuses_a_validly_signed_policy_in_both_match_syntaxes() {
-        let inline_match = BODY_WITH_RULES.replacen(
+        let base = body_with_rules();
+        let inline_match = base.replacen(
             "chain = \"*\" }",
             "chain = \"*\", network = \"testnet\" }",
             1,
         );
-        assert_ne!(inline_match, BODY_WITH_RULES);
+        assert_ne!(inline_match, base);
         let table_match = "version = 1\nscope = \"profile:alice\"\n\n[[rules]]\ncriteria = []\n\
                            decision = \"allow\"\n\n[rules.match]\ntool = \"stellar_pay\"\n\
                            chain = \"*\"\nnetwork = \"testnet\"\n";

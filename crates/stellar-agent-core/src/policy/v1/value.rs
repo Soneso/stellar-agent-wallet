@@ -921,15 +921,13 @@ mod tests {
     use crate::profile::schema::Profile;
 
     fn tool_with_kind(name: &'static str, kind: ToolValueKind) -> crate::policy::ToolDescriptor {
-        let mut d = crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
+        crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
             name,
             destructive_hint: true,
             read_only_hint: false,
             chain_id_required: true,
             value_kind: kind,
-        });
-        d.value_kind = kind;
-        d
+        })
     }
 
     #[test]

@@ -373,6 +373,141 @@ pub(super) fn matching_inner_transfer_amount(
 }
 
 #[cfg(test)]
+pub(super) mod test_fixtures {
+    use crate::policy::v1::EvalContext;
+    use crate::policy::v1::bundle::{BundleView, InnerOpDescriptor};
+    use crate::policy::v1::criteria::state_store::PolicyStateStore;
+    use crate::policy::v1::value::{
+        ActionKind, ValueClass, ValueEffects, ValueLeg, derive_value_class,
+    };
+    use crate::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+    use crate::profile::schema::Profile;
+
+    pub(super) const TEST_NOW_MS: u64 = 1_700_000_000_000;
+    pub(super) const USDC_ASSET: &str =
+        "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+    pub(super) const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    pub(super) const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
+
+    pub(super) fn make_tool_with_kind(
+        name: &'static str,
+        value_kind: ToolValueKind,
+    ) -> ToolDescriptor {
+        ToolDescriptor::from_registration(&McpToolRegistration {
+            name,
+            destructive_hint: true,
+            read_only_hint: false,
+            chain_id_required: true,
+            value_kind,
+        })
+    }
+
+    pub(super) fn make_tool(name: &'static str) -> ToolDescriptor {
+        make_tool_with_kind(name, ToolValueKind::ReadOnly)
+    }
+
+    pub(super) fn make_testnet_profile(service: &str, account: &str) -> Profile {
+        Profile::builder_testnet(service, account, "n-svc", "n-acct").build()
+    }
+
+    pub(super) fn make_profile() -> Profile {
+        make_testnet_profile("alice", "acct")
+    }
+
+    pub(super) fn make_base_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+    ) -> EvalContext<'a> {
+        EvalContext::new(tool, args, "alice", profile, store, TEST_NOW_MS)
+    }
+
+    pub(super) fn make_derived_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+    ) -> EvalContext<'a> {
+        make_base_ctx(tool, profile, args, store)
+            .with_value(derive_value_class(tool.name.as_str(), args))
+    }
+
+    pub(super) fn make_bundle_ctx<'a>(
+        tool: &'a ToolDescriptor,
+        profile: &'a Profile,
+        args: &'a serde_json::Value,
+        store: &'a PolicyStateStore,
+        view: Option<&'a BundleView<'a>>,
+    ) -> EvalContext<'a> {
+        let ctx = make_base_ctx(tool, profile, args, store);
+        match view {
+            Some(view) => ctx.with_bundle(view),
+            None => ctx,
+        }
+    }
+
+    pub(super) fn token_transfer(asset: &str, amount: i128) -> InnerOpDescriptor {
+        InnerOpDescriptor::TokenTransfer {
+            asset: asset.to_owned(),
+            from: ADDR_FROM.to_owned(),
+            to: ADDR_TO.to_owned(),
+            amount,
+        }
+    }
+
+    pub(super) fn generic_inner(target: &str, fn_name: &str) -> InnerOpDescriptor {
+        InnerOpDescriptor::Generic {
+            target: target.to_owned(),
+            fn_name: fn_name.to_owned(),
+        }
+    }
+
+    pub(super) fn two_native_payment_legs(amount_a: i128, amount_b: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::new(vec![
+            ValueLeg {
+                kind: ActionKind::Payment,
+                amount: Some(amount_a),
+                asset: Some("native".to_owned()),
+                destination: Some("GAAA".to_owned()),
+            },
+            ValueLeg {
+                kind: ActionKind::Payment,
+                amount: Some(amount_b),
+                asset: Some("native".to_owned()),
+                destination: Some("GBBB".to_owned()),
+            },
+        ]))
+    }
+
+    pub(super) fn single_native_payment_leg(amount: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::single(ValueLeg {
+            kind: ActionKind::Payment,
+            amount: Some(amount),
+            asset: Some("native".to_owned()),
+            destination: Some("GAAA".to_owned()),
+        }))
+    }
+
+    pub(super) fn native_lend_and_withdraw_legs(outflow: i128, inflow: i128) -> ValueClass {
+        ValueClass::Value(ValueEffects::new(vec![
+            ValueLeg {
+                kind: ActionKind::Lend,
+                amount: Some(outflow),
+                asset: Some("native".to_owned()),
+                destination: Some("CAAA".to_owned()),
+            },
+            ValueLeg {
+                kind: ActionKind::LendWithdraw,
+                amount: Some(inflow),
+                asset: Some("native".to_owned()),
+                destination: Some("CAAA".to_owned()),
+            },
+        ]))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -381,11 +516,12 @@ mod tests {
         reason = "test-only"
     )]
 
+    use super::test_fixtures::{make_base_ctx, make_profile, make_tool, make_tool_with_kind};
     use super::*;
+    use crate::policy::ToolValueKind;
     use crate::policy::v1::criteria::inner_invocation_count_cap::{
         DEFAULT_INNER_INVOCATION_COUNT_CAP, InnerInvocationCountCapCriterion,
     };
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
     use crate::profile::schema::Profile;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,32 +574,17 @@ mod tests {
         }
     }
 
-    fn single_tx_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        args: &'a serde_json::Value,
-        profile: &'a Profile,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext::new(tool, args, "alice", profile, store, 1_700_000_000_000)
-    }
-
     #[test]
     #[serial_test::serial]
     fn bundle_level_criteria_short_circuit_on_single_tx_context() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
+        let tool = make_tool("stellar_pay");
         let args = serde_json::Value::Null;
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let profile = make_profile();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
         // The six bundle-level criterion cases listed in `BundleLevelCriterionKind::ALL`.
         assert_eq!(BundleLevelCriterionKind::ALL.len(), 6);
@@ -547,17 +668,11 @@ mod tests {
             }
         }
 
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
+        let tool = make_tool("stellar_pay");
         let args = serde_json::Value::Null;
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let profile = make_profile();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
         let inner = InnerOpDescriptor::Generic {
             target: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".into(),
@@ -665,17 +780,11 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::MovesValue,
-        });
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
         let args = serde_json::Value::Null;
         let profile = Profile::builder_testnet("criterion", "acct", "n", "acct").build();
         let store = PolicyStateStore::new();
-        let ctx = single_tx_ctx(&tool, &args, &profile, &store);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
         let criterion = per_tx_cap::PerTxCapCriterion::new("native".into(), 100);
         assert!(criterion.size(&ctx, 1).unwrap().is_none());
     }

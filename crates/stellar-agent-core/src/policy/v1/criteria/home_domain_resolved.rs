@@ -204,24 +204,14 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+    use crate::policy::v1::criteria::test_fixtures::{make_profile, make_tool as make_named_tool};
     use crate::policy::v1::{
         AccountIdentityView, CounterpartyCacheView, EvalContext, PolicyStateStore,
     };
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        make_named_tool("stellar_pay")
     }
 
     // ── In-test mock types ────────────────────────────────────────────────────

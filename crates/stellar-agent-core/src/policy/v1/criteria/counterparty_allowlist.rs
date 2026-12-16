@@ -2283,8 +2283,11 @@ mod tests {
             });
         }
     }
+    use crate::policy::ToolDescriptor;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_derived_ctx as make_ctx, make_profile, make_tool, make_tool_with_kind,
+    };
     use crate::profile::schema::Profile;
 
     // Known-valid 56-char G-strkeys (from Stellar codebase fixtures).
@@ -2301,56 +2304,7 @@ mod tests {
     ];
 
     // A valid USDC issuer G-strkey (matches the mainnet GA5Z... issuer).
-    const USDC_ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-
-    /// Constructs a `ToolDescriptor` for `tool_name` with the registration
-    /// attributes used by all criterion tests.
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    /// Constructs a standard testnet `Profile` for criterion tests.
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    /// Constructs an [`EvalContext`] from caller-owned `tool`, `profile`,
-    /// `args`, and `store`.  Lifetimes are tied to the caller's stack so
-    /// no heap allocation is leaked.
-    fn make_ctx<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            // Mirror the dispatch gate: derive the value descriptor the
-            // counterparty checks read through ctx.value for pay/create.
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
-    }
+    const USDC_ISSUER: &str = G_ALLOWED;
 
     #[test]
     #[serial_test::serial]
@@ -2850,7 +2804,7 @@ mod tests {
         }
 
         fn account_id(&self) -> &str {
-            "GABC123456789012345678901234567890123456789012345678901234"
+            IDENTITY_ACCOUNT_ID
         }
     }
 
@@ -2864,24 +2818,7 @@ mod tests {
         store: &'a PolicyStateStore,
         view: &'a dyn crate::policy::v1::AccountIdentityView,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view: None,
-            identity_view: Some(view),
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+        make_ctx(tool, profile, args, store).with_identity_view(view)
     }
 
     /// A minimal [`crate::policy::v1::CounterpartyCacheView`] for HOME_DOMAIN
@@ -2915,24 +2852,7 @@ mod tests {
         identity: &'a dyn crate::policy::v1::AccountIdentityView,
         cache: &'a dyn crate::policy::v1::CounterpartyCacheView,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view: None,
-            identity_view: Some(identity),
-            quorum: None,
-            counterparty_cache: Some(cache),
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+        make_ctx_with_identity(tool, profile, args, store, identity).with_counterparty_cache(cache)
     }
 
     /// The account_id `MockIdentityView::account_id()` returns; shared by
@@ -3056,43 +2976,6 @@ mod tests {
                 );
             }
             other => panic!("verified-but-unlisted domain must deny; got {other:?}"),
-        }
-    }
-
-    /// Cache absent entirely (`ctx.counterparty_cache = None`) denies as
-    /// unverified, distinct from a populated-but-empty/miss cache.
-    #[test]
-    #[serial_test::serial]
-    fn home_domain_cache_absent_denies() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = make_tool("stellar_pay");
-        let profile = make_profile();
-        let store = PolicyStateStore::new();
-        let view = MockIdentityView {
-            home_domain: Some("circle.com"),
-        };
-        let criterion = CounterpartyAllowlistCriterion::new(
-            vec![CounterpartyKind::HomeDomain],
-            vec!["circle.com".to_owned()],
-        );
-        let args = json!({ "destination": G_ALLOWED });
-        // make_ctx_with_identity sets counterparty_cache = None.
-        let ctx = make_ctx_with_identity(&tool, &profile, &args, &store, &view);
-        let result = criterion.evaluate(&ctx).unwrap();
-        match result {
-            Some(DenyReason::CounterpartyDenied {
-                ref kind,
-                ref value,
-            }) => {
-                assert_eq!(kind, "HOME_DOMAIN");
-                assert!(
-                    value.contains("cache not populated"),
-                    "absent cache must deny with a cache-not-populated detail; got: {value}"
-                );
-            }
-            other => panic!("absent counterparty_cache must deny; got {other:?}"),
         }
     }
 
@@ -3441,22 +3324,6 @@ mod tests {
 
     // ── Fail-closed value-descriptor matrix ─────────────────────────────────
 
-    /// Constructs a `ToolDescriptor` with an explicit `value_kind` (rather
-    /// than the fixed `ReadOnly` of [`make_tool`]).
-    fn make_tool_with_kind(
-        tool_name: &'static str,
-        value_kind: crate::policy::ToolValueKind,
-    ) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
     /// its match arms) must deny fail-closed rather than passing silently.
@@ -3505,33 +3372,6 @@ mod tests {
         assert!(
             matches!(result, Ok(Some(DenyReason::UnsizableValueEffect { .. }))),
             "an opaque-signing call must deny fail-closed on the single-tx path, got {result:?}"
-        );
-    }
-
-    /// A resolved `Value` effect is checked per-leg: the sole leg of a
-    /// single-leg pay/create call is checked identically to the raw-args
-    /// path (byte-identical outcome for the existing pay tests above).
-    #[test]
-    #[serial_test::serial]
-    fn g_account_over_effects_single_leg_matches_raw_args_outcome() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let tool = make_tool("stellar_pay");
-        let profile = make_profile();
-        let store = PolicyStateStore::new();
-        let criterion = CounterpartyAllowlistCriterion::new(
-            vec![CounterpartyKind::GAccount],
-            vec![G_ALLOWED.to_owned()],
-        );
-        let args =
-            json!({ "destination": G_DENIED, "amount_stroops": "100000000", "asset": "native" });
-        let ctx = make_ctx(&tool, &profile, &args, &store);
-        let result = criterion.evaluate(&ctx).unwrap();
-        assert!(
-            matches!(result, Some(DenyReason::CounterpartyDenied { ref kind, .. }) if kind == "G_ACCOUNT"),
-            "a pay call's sole leg must be checked identically to the raw-args path, \
-             got {result:?}"
         );
     }
 

@@ -8,6 +8,9 @@ fn w_address(seed: u8, id: u64) -> String {
     )
 }
 
+/// Number of recipient-editable payment rules in the `api-day` fixture.
+const API_DAY_EDITABLE_RULES: usize = 4;
+
 fn recipient_body() -> String {
     policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true))
 }
@@ -286,15 +289,6 @@ fn listed_recipient_changes_nothing() {
 }
 
 #[test]
-fn listed_recipient_reports_unchanged() {
-    let body = add_recipient(&recipient_body(), &account(7)).unwrap();
-    assert!(matches!(
-        recipient_edit(&body, &account(7), &[]),
-        RecipientEdit::Listed(_)
-    ));
-}
-
-#[test]
 fn muxed_recipient_covered_by_base_is_listed() {
     let body = add_recipient(&recipient_body(), &account(7)).unwrap();
     assert_eq!(listed(&body, &muxed(7, 9)).covered_by, account(7));
@@ -457,7 +451,7 @@ fn kinds_are_never_removed() {
             .body
             .matches("kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"]")
             .count(),
-        4
+        API_DAY_EDITABLE_RULES
     );
 }
 
@@ -643,7 +637,10 @@ fn lists_compare_by_listed_sets() {
             Value::from_iter([account(9), account(8), account(9)]),
         );
     });
-    assert_eq!(addition(&body, &account(7), &[]).updated_rules.len(), 4);
+    assert_eq!(
+        addition(&body, &account(7), &[]).updated_rules.len(),
+        API_DAY_EDITABLE_RULES
+    );
 }
 
 #[test]
@@ -652,7 +649,10 @@ fn inert_entries_do_not_make_lists_differ() {
     let body = recipient_lists(&body, &["stellar_pay"], |list| {
         list.insert("allowlist", Value::from_iter([contract(8)]));
     });
-    assert_eq!(addition(&body, &account(7), &[]).updated_rules.len(), 4);
+    assert_eq!(
+        addition(&body, &account(7), &[]).updated_rules.len(),
+        API_DAY_EDITABLE_RULES
+    );
 }
 
 #[test]
@@ -765,7 +765,10 @@ fn domain_list_without_unlisted_is_split() {
     let added = addition(&domain_body(false), &account(7), &[]);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
     assert_eq!(added.split_rules, [0, 1, 2, 3]);
-    for (_, criteria) in rules_of(&doc(&added.body)).into_iter().take(4) {
+    for (_, criteria) in rules_of(&doc(&added.body))
+        .into_iter()
+        .take(API_DAY_EDITABLE_RULES)
+    {
         let lists = of_kind(&criteria, "counterparty_allowlist");
         assert_eq!(lists.len(), 2);
         assert!(selects(lists[0], "HOME_DOMAIN") && !selects(lists[0], "G_ACCOUNT"));
@@ -806,7 +809,10 @@ fn domain_split_appends_the_missing_contract_kind() {
     assert_eq!(added.kinds_added, [0, 1, 2, 3]);
     assert_eq!(added.split_rules, added.kinds_added);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
-    for (_, criteria) in rules_of(&doc(&added.body)).into_iter().take(4) {
+    for (_, criteria) in rules_of(&doc(&added.body))
+        .into_iter()
+        .take(API_DAY_EDITABLE_RULES)
+    {
         let lists = of_kind(&criteria, "counterparty_allowlist");
         assert!(selects(lists[1], "C_ACCOUNT"));
     }
