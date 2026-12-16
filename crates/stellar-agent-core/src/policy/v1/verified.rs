@@ -173,11 +173,14 @@ pub fn check_signed_chain(
     }
 }
 
-fn parse_mainnet(doc: &DocumentMut, profile: &Profile) -> Result<Option<MainnetBody>, PolicyError> {
-    parse_mainnet_fields(doc, profile, false)
+fn parse_protections(
+    doc: &DocumentMut,
+    profile: &Profile,
+) -> Result<Option<MainnetBody>, PolicyError> {
+    parse_protections_fields(doc, profile, false)
 }
 
-fn parse_mainnet_fields(
+fn parse_protections_fields(
     doc: &DocumentMut,
     profile: &Profile,
     allow_unbound: bool,
@@ -274,7 +277,7 @@ fn parse_mainnet_fields(
 /// approval credentials, a protections table on a standard testnet profile,
 /// duplicate `[protections]` and `[mainnet]` tables, or a chain mismatch.
 pub fn validate_profile_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
-    parse_mainnet(doc, profile).map(|_| ())
+    parse_protections(doc, profile).map(|_| ())
 }
 
 /// Validates protections-table content for signing before installation
@@ -286,7 +289,7 @@ pub fn validate_profile_body(doc: &DocumentMut, profile: &Profile) -> Result<(),
 /// `[mainnet]` tables, a protections table on a standard testnet profile, or a
 /// chain mismatch.
 pub fn validate_provisioning_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
-    parse_mainnet_fields(doc, profile, true).map(|_| ())
+    parse_protections_fields(doc, profile, true).map(|_| ())
 }
 
 /// Verifies and establishes an absent pin before installation enablement.
@@ -712,7 +715,7 @@ struct CheckedBody {
     sequence: i64,
     canonical: Vec<u8>,
     digest: [u8; 32],
-    mainnet: Option<MainnetBody>,
+    protections: Option<MainnetBody>,
     contract_transfer_max_fee_stroops: Option<u32>,
 }
 
@@ -761,7 +764,7 @@ fn check_protected_minimum(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(
 /// protections table and the sequence.
 fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
     check_protected_minimum(load, &signed.doc)?;
-    let mainnet = parse_mainnet(&signed.doc, load.profile)?;
+    let protections = parse_protections(&signed.doc, load.profile)?;
     let sequence = if signed.document.version == 2 {
         sequence(&signed.doc)?
     } else {
@@ -773,7 +776,7 @@ fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBod
         sequence,
         canonical,
         digest,
-        mainnet,
+        protections,
         contract_transfer_max_fee_stroops: super::schema::contract_transfer_max_fee_stroops(
             &signed.doc,
         )?,
@@ -799,7 +802,7 @@ fn into_verified(
         &body.canonical,
         *load.owner_pubkey,
         engine,
-        body.mainnet,
+        body.protections,
         body.contract_transfer_max_fee_stroops,
         Some(load.profile.protection_requirements()),
     )

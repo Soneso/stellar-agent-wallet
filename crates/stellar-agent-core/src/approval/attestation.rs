@@ -189,7 +189,7 @@ const APPROVER_TAG_REMOTE: u8 = 0x01;
 
 /// The approver byte of a protected passkey approval in the version 5 and 6
 /// layouts.
-const APPROVER_TAG_MAINNET_PASSKEY: u8 = 0x02;
+const APPROVER_TAG_PROTECTED_PASSKEY: u8 = 0x02;
 
 /// Who approved a pending approval, as its version 4, 5, or 6 attestation
 /// authenticates it.
@@ -998,7 +998,7 @@ fn compute_with_scope(
             AttestedApprover::MainnetPasskey {
                 credential_id_b64url,
             } => {
-                mac.update(&[APPROVER_TAG_MAINNET_PASSKEY]);
+                mac.update(&[APPROVER_TAG_PROTECTED_PASSKEY]);
                 length_prefixed(&mut mac, credential_id_b64url.as_bytes());
             }
         }
