@@ -2,9 +2,10 @@
 
 /// Applies the first-5-last-5 redaction rule to Stellar strkeys.
 ///
-/// Returns `"G...?"` for inputs shorter than 11 characters, which cannot
-/// accommodate `first5 + "..." + last5` without overlap. Real public account
-/// and contract strkeys are longer; the fallback is defensive.
+/// Returns `"G...?"` for inputs of 10 or fewer Unicode scalar values, so only
+/// inputs long enough to elide at least one character use `first5...last5`.
+/// Real public account and contract strkeys are much longer; the fallback is
+/// defensive.
 #[must_use]
 pub fn redact_strkey_first5_last5(value: &str) -> String {
     if value.chars().count() > 10 {

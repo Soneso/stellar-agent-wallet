@@ -282,9 +282,9 @@ fn x_strkey_detected() {
     );
 }
 
-/// G-strkey (`PublicKeyEd25519`, version byte `0x30 = 6 << 3`) must NOT be
-/// detected as sensitive — it is handled by Layer 1 (redacting newtypes) and
-/// the pass-through list; Layer 2 must not intercept it.
+/// A G-strkey (`PublicKeyEd25519`, version byte `0x30 = 6 << 3`) is not a
+/// sensitive strkey for `is_valid_sensitive_strkey`; event-field Layer 2 leaves
+/// it intact to preserve Layer-1 rendering.
 #[test]
 fn g_strkey_not_redacted() {
     let strkey = strkey_from_seed(VERSION_PUBLIC_KEY, &TESTNET_FIXTURE_SEED);
@@ -625,12 +625,9 @@ fn field_collector_drops_log_dot_fields() {
 
 // ── REDACTION_FIRED_TARGET events are emitted in JSON format ──────────
 
-/// Events whose target is `REDACTION_FIRED_TARGET` must be serialised
-/// normally, not dropped.  We emit the warning event directly (rather than
-/// relying on the re-entrant path from `emit_redaction_warning`) because
-/// tracing-subscriber's Registry may silently drop re-entrant dispatches that
-/// occur within an active `format_event` call.  Testing the formatter directly
-/// is correct because the guard is in the formatter, not in the dispatch path.
+/// Events whose target is `REDACTION_FIRED_TARGET` serialize normally and are
+/// not dropped. Emitting the warning event directly exercises the formatter
+/// without relying on a re-entrant dispatch from `emit_redaction_warning`.
 #[test]
 fn redaction_fired_target_event_is_formatted_not_dropped() {
     let writer = CaptureWriter::new();
@@ -1852,8 +1849,8 @@ fn redact_strkeys_replaces_t_strkey_in_text() {
     );
 }
 
-/// A G-strkey (public key) must NOT be redacted by `redact_strkeys`.
-/// Layer 2 explicitly passes G-strkeys through to preserve Layer 1's
+/// A G-strkey (public key) must not be redacted by `redact_strkeys`.
+/// Event-field Layer 2 passes G-strkeys through to preserve Layer 1's
 /// first-5-last-5 rendering.
 #[test]
 fn redact_strkeys_does_not_redact_g_strkey() {
@@ -2270,8 +2267,7 @@ fn integration_benign_i64_passes_through() {
 
 // ── REDACTION_FIRED_TARGET constant coverage ──────────────────────────────
 
-/// The `REDACTION_FIRED_TARGET` constant must have the expected value so that
-/// formatters can identify it correctly.
+/// Pins the `REDACTION_FIRED_TARGET` value emitted by `emit_redaction_warning`.
 #[test]
 fn redaction_fired_target_constant_value() {
     assert_eq!(

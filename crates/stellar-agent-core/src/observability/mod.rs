@@ -1,14 +1,14 @@
 //! Process-wide tracing subscriber stack and runtime redaction layer.
 //!
-//! This module provides two public entry-points:
+//! [`init_subscriber`] and [`init_subscriber_with`] install the process-wide
+//! tracing subscriber (environment filter, formatting layer, panic hook, and
+//! `log`-crate bridge) using [`SubscriberConfig`] and [`FormatChoice`].
 //!
-//! 1. [`init_subscriber`]: installs the process-wide tracing subscriber
-//!    (env-filter, fmt layer, panic hook, and `log`-crate bridge) once at binary
-//!    startup.
-//!
-//! 2. `RedactingLayer`: a [`tracing_subscriber::fmt::FormatFields`] wrapper and
-//!    companion JSON event formatter ([`RedactingJsonFormatter`]) that enforce the
-//!    runtime (belt-and-braces) half of the two-layer redaction strategy.
+//! Runtime redaction (Layer 2) runs inside the subscriber through the private
+//! `RedactingLayer` field formatter and the public [`RedactingJsonFormatter`]
+//! event formatter. The module also defines `pub` helpers for Layer 1 strkey
+//! redaction, home-path redaction, untrusted-text escaping, and loopback-URL
+//! checks.
 //!
 //! # Architecture: two integration points, one for each format
 //!
@@ -62,20 +62,27 @@
 //! Version bytes are defined by the Stellar strkey specification.
 //! Validation is delegated to [`stellar_strkey::Strkey::from_string`].
 //!
-//! `G`, `C`, `M`, `P`-prefixed keys (public keys, contract addresses, muxed
-//! accounts, signed payloads) are handled at Layer 1 (redacting newtypes) and
-//! are NOT caught by Layer 2 to preserve the Layer-1 first-5-last-5 rendering.
+//! Non-secret public strkey classes (handled by Layer 1 redacting newtypes and
+//! defined in `audit_log::redact::redact_account_strkeys_first5_last5`) are not
+//! intercepted by Layer 2 on event fields, preserving Layer-1 first-5-last-5
+//! rendering. On JSON span fields, [`RedactingJsonFormatter`] masks sensitive
+//! `S`, `T`, and `X` strkeys first and then shortens the remaining public
+//! strkey classes via `audit_log::redact::redact_account_strkeys_first5_last5`.
 //!
 //! # Invariants
 //!
-//! * [`init_subscriber`] must be called at most once per process; a second call
-//!   returns [`InitError::Init`].
-//! * The panic hook installed by [`init_subscriber`] deliberately does NOT invoke
-//!   the default Rust panic hook after routing the payload through
-//!   `tracing::error!`.  See `InitOptions::install_panic_hook` for the rationale.
-//! * `RedactingLayer` and [`RedactingJsonFormatter`] never re-inspect events with
-//!   the target `stellar_agent_core::observability::redaction_fired`, preventing
-//!   infinite recursion on the warning emitted when redaction fires.
+//! * [`init_subscriber`] installs process-global state at most once per process.
+//!   A repeated default call fails first with [`InitError::LogBridge`] because
+//!   the `log`-crate bridge installs first. [`InitError::Init`] is returned when
+//!   initialization reaches subscriber installation and a global tracing
+//!   subscriber is already installed.
+//! * The panic hook installed by [`init_subscriber`] does not invoke the default
+//!   Rust panic hook after routing the payload through `tracing::error!`. See
+//!   [`SubscriberConfig::install_panic_hook`] for the redaction rationale.
+//! * Neither `RedactingLayer` nor [`RedactingJsonFormatter`] skips events with
+//!   the target `stellar_agent_core::observability::redaction_fired`. The
+//!   emitted warning uses a static literal that matches no event-field redaction
+//!   rule, so `did_redact` stays `false` and the event formats normally.
 //! * Fields whose names start with `log.` (injected by the `tracing-log` bridge)
 //!   are silently skipped in `FieldCollector` so they do not appear in output.
 
@@ -104,8 +111,8 @@ use tracing_subscriber::{
 
 /// Target string used for the "Layer 2 fired" warning.
 ///
-/// Events with this target are not re-inspected by redacting formatters to
-/// prevent infinite recursion.
+/// Redacting formatters do not skip this target; the static warning message
+/// matches no event-field redaction rule, so `did_redact` stays `false`.
 const REDACTION_FIRED_TARGET: &str = "stellar_agent_core::observability::redaction_fired";
 
 /// Redacts a string to first-5-last-5 char form.
@@ -141,20 +148,14 @@ pub fn redact_first5_last5(s: &str) -> String {
 ///
 /// # Construction discipline
 ///
-/// The newtype has **no `From<&str>` / `From<String>` impls** to prevent a
-/// future caller from silently routing a raw `G…` / `C…` strkey through
-/// `.into()`. Every construction goes through one of two named constructors:
+/// The newtype has no `From<&str>` or `From<String>` implementation, so a
+/// caller cannot convert a raw strkey with `.into()`.
 ///
-/// - [`Self::from_full`]: the **preferred** path. Pass the raw strkey; the
-///   constructor applies [`redact_strkey_first5_last5`]. Use this everywhere
-///   the call site still has the original strkey in scope.
-/// - [`Self::from_already_redacted`]: for paths where the caller only carries
-///   the pre-redacted display string (e.g. a `let X_redacted = redact_…(&strkey);`
-///   binding reused across multiple constructions, or test fixtures that hard-code
-///   the redacted shape). The constructor performs no validation; the caller
-///   asserts the precondition by name.
-///
-/// Redaction discipline is enforced at the API boundary, not just by convention.
+/// [`Self::from_full`] applies [`redact_strkey_first5_last5`] and is the
+/// constructor to use when the raw strkey is in scope.
+/// [`Self::from_already_redacted`] and the transparent `Deserialize` accept any
+/// string without validation, so their source must supply already-redacted
+/// text. `Default` produces an empty string.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RedactedStrkey(String);
@@ -394,8 +395,8 @@ impl FormatChoice {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
-    /// The `STELLAR_AGENT_LOG` (or `RUST_LOG`) value could not be parsed as a
-    /// valid `EnvFilter` expression.
+    /// The `STELLAR_AGENT_LOG` value could not be parsed as a valid `EnvFilter`
+    /// expression and `RUST_LOG` is unset or also invalid.
     #[error("STELLAR_AGENT_LOG must be a valid log-filter expression")]
     Filter,
 
@@ -405,30 +406,30 @@ pub enum InitError {
     #[error("failed to install log-crate bridge: {0}")]
     LogBridge(#[source] tracing_log::log_tracer::SetLoggerError),
 
-    /// The tracing subscriber `try_init` call failed.
+    /// The tracing subscriber `try_init` call failed because a global tracing
+    /// subscriber is already installed.
     ///
-    /// Most commonly because a global subscriber was already installed by
-    /// the first successful [`init_subscriber`] call. On a second call by
-    /// the same process, [`Self::LogBridge`] is typically returned first
-    /// (the `log`-crate bridge is installed earlier in the init sequence),
-    /// so reaching `Init` requires a caller that installed a subscriber
-    /// through some other code path without going through
-    /// [`init_subscriber`].
+    /// Repeated default initialization fails earlier with [`Self::LogBridge`]
+    /// because the `log`-crate bridge installs first. Reaching `Init` requires
+    /// a global tracing subscriber installed without a `log`-crate logger, or
+    /// [`SubscriberConfig::install_log_bridge`] set to `false`.
     #[error("failed to install tracing subscriber: {0}")]
     Init(#[source] tracing_subscriber::util::TryInitError),
 }
 
 // ── Field collection ─────────────────────────────────────────────────────────
 
-/// Maximum bytes captured from a single `Debug` or `Error` field value.
+/// Maximum retained bytes for a single `Debug` or `Error` field value.
 ///
-/// Fields whose `Debug` rendering exceeds this limit are captured up to the
-/// limit and tagged `[TRUNCATED]`.  This bounds the per-event allocation cost
-/// on the hot-path to at most `MAX_FIELD_BYTES + overhead` per field, regardless
-/// of the payload size.
+/// Formatting first captures up to [`MAX_PRE_REDACT_BYTES`] (1 MiB) plus
+/// [`TRUNCATION_SUFFIX`] in [`LimitedWriter`] so strkey redaction runs before
+/// final truncation. After redaction, values longer than `MAX_FIELD_BYTES`
+/// (16 KiB) are truncated at a UTF-8 boundary and suffixed with
+/// `...[TRUNCATED]`.
 ///
-/// 16 KiB is generous for any structured log field; real wallet events are
-/// typically under 512 bytes.
+/// The retained field value is at most
+/// `MAX_FIELD_BYTES + TRUNCATION_SUFFIX.len()` bytes before output escaping;
+/// JSON and `Debug` escaping can make the emitted value longer.
 const MAX_FIELD_BYTES: usize = 16 * 1024;
 
 /// Collected by the internal `FieldCollector` visitor after all redaction checks
@@ -591,8 +592,14 @@ impl tracing::field::Visit for FieldCollector {
 ///
 /// # Telemetry on redaction
 ///
-/// Every redaction emits a `tracing::warn!` on the dedicated target
-/// `stellar_agent_core::observability::redaction_fired`.
+/// Both `RedactingLayer` and [`RedactingJsonFormatter`] emit a `tracing::warn!`
+/// on target `stellar_agent_core::observability::redaction_fired` when
+/// `FieldCollector` sets `did_redact`. That flag is set by name-based redaction
+/// on any field and by S/T/X-strkey or BIP-39 redaction inside `redact_value`.
+/// Strkey and cap-boundary partial redactions performed earlier inside
+/// `format_capped` (for `Debug` and `Error` fields) do not set `did_redact` and
+/// emit no warning on neutral field names. [`RedactingJsonFormatter`] also
+/// emits the warning when its span-field strkey passes replace a strkey.
 #[derive(Debug, Clone, Default)]
 struct RedactingLayer;
 
@@ -670,11 +677,12 @@ impl<'writer> FormatFields<'writer> for RedactingLayer {
 /// that need to distinguish truncated log lines from full ones should test
 /// for this key's presence.
 ///
-/// Span field values are run through `redact_strkeys` to catch any
-/// S/T/X strkeys embedded in pre-formatted field strings.  Per-field
-/// name-based redaction is not possible on pre-formatted strings (a
-/// known limitation of the `FormattedFields<N>` architecture); strkey
-/// pattern matching covers the most security-critical cases.
+/// Pre-formatted span field strings run two strkey passes. First,
+/// `redact_strkeys` masks sensitive `S`, `T`, and `X` strkeys to
+/// `[REDACTED]`. Next, `audit_log::redact::redact_account_strkeys_first5_last5`
+/// shortens every remaining public strkey class it supports to first-5-last-5
+/// form. Per-field name-based redaction is unavailable on pre-formatted
+/// `FormattedFields<N>` strings.
 ///
 /// # Construction
 ///
@@ -739,11 +747,10 @@ where
 
         // Collect span chain (innermost to outermost) for later emission.
         // Each entry is (span_name, redacted_fields_string).
-        // Span fields are stored as pre-formatted strings in FormattedFields<N>;
-        // redact_strkeys is applied as a belt-and-braces pass to catch any
-        // S/T/X strkeys that appeared in span field values.  Per-field
-        // name-based redaction is not available on pre-formatted strings (a
-        // known limitation of the FormattedFields<N> architecture).
+        // Span fields are stored as pre-formatted strings in FormattedFields<N>.
+        // Apply sensitive S/T/X masking first, then shorten remaining public
+        // strkey classes via redact_account_strkeys_first5_last5. Per-field
+        // name-based redaction is unavailable on pre-formatted strings.
         let span_chain: Vec<(String, String)> = ctx
             .parent_span()
             .map(|span| {
@@ -1134,8 +1141,9 @@ fn write_json_str(writer: &mut Writer<'_>, s: &str) -> std::fmt::Result {
 
 /// Emit the Layer 2 "redaction fired" warning if `did_redact` is `true`.
 ///
-/// Uses a dedicated target (`REDACTION_FIRED_TARGET`) that the redacting
-/// formatters never re-inspect, preventing infinite recursion.
+/// Uses the dedicated [`REDACTION_FIRED_TARGET`] target. Redacting formatters
+/// do not guard on this target; the static message matches no event-field
+/// redaction rule, so `did_redact` stays `false`.
 fn emit_redaction_warning(did_redact: bool) {
     if did_redact {
         tracing::warn!(
@@ -1252,8 +1260,9 @@ fn redact_value(field_name: &str, value: &str) -> (String, bool) {
 /// | `T`    | `PreAuthTx` |
 /// | `X`    | `HashX` (sha256Hash) |
 ///
-/// `G`, `C`, `M`, `P` keys are handled by Layer 1 (redacting newtypes) and are
-/// deliberately NOT caught here, to preserve Layer 1's first-5-last-5 rendering.
+/// Non-secret public strkey classes (handled at Layer 1 and defined in
+/// `audit_log::redact::redact_account_strkeys_first5_last5`) are not caught
+/// here, preserving Layer-1 first-5-last-5 rendering.
 ///
 /// Validation is performed by [`stellar_strkey::Strkey::from_string`] which
 /// validates version byte, payload length, and CRC-16 in one call.
@@ -1325,8 +1334,9 @@ fn redact_strkeys(input: &str) -> (String, bool) {
 /// variant, so `S`-prefixed seeds are decoded through
 /// [`stellar_strkey::ed25519::PrivateKey::from_string`].
 ///
-/// `G`, `C`, `M`, `P` keys are public identifiers handled by Layer 1 and return
-/// `false` here so Layer-1 rendering is preserved.
+/// Non-secret public strkey classes (handled at Layer 1 and defined in
+/// `audit_log::redact::redact_account_strkeys_first5_last5`) return `false`
+/// here so Layer-1 rendering is preserved.
 ///
 /// Private to this module; called by `redact_strkeys`.
 fn is_valid_sensitive_strkey(candidate: &str) -> bool {
@@ -1598,10 +1608,11 @@ impl std::fmt::Debug for SubscriberConfig {
 /// # Errors
 ///
 /// - [`InitError::Filter`] if `STELLAR_AGENT_LOG` is set to an invalid filter
-///   expression and `RUST_LOG` is also set to an invalid expression.
-/// - [`InitError::LogBridge`] if `LogTracer::init()` fails.
-/// - [`InitError::Init`] if `try_init` fails (most commonly because a subscriber
-///   was already installed).
+///   expression and `RUST_LOG` is unset or also invalid.
+/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (including on a
+///   second call in the same process).
+/// - [`InitError::Init`] if `try_init` fails when a global tracing subscriber
+///   is already installed without a `log`-crate logger.
 ///
 /// # Examples
 ///
@@ -1636,12 +1647,13 @@ pub fn init_subscriber(log_format_override: Option<&str>) -> Result<(), InitErro
 /// Same variants as [`init_subscriber`]:
 ///
 /// - [`InitError::Filter`] if [`env_var::LOG_LEVEL`] is set to an invalid
-///   expression and [`env_var::RUST_LOG_FALLBACK`] is also invalid (only
-///   when [`SubscriberConfig::filter_override`] is `None`).
-/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (only when
-///   [`SubscriberConfig::install_log_bridge`] is `true`).
-/// - [`InitError::Init`] if `try_init` fails (most commonly because a
-///   subscriber was already installed).
+///   expression and [`env_var::RUST_LOG_FALLBACK`] is unset or also invalid
+///   (when [`SubscriberConfig::filter_override`] is `None`).
+/// - [`InitError::LogBridge`] if `LogTracer::init()` fails (when
+///   [`SubscriberConfig::install_log_bridge`] is `true`, including on a
+///   repeated default call).
+/// - [`InitError::Init`] if `try_init` fails because a global tracing
+///   subscriber is already installed.
 ///
 /// # Examples
 ///
@@ -1869,10 +1881,11 @@ fn build_env_filter() -> Result<EnvFilter, InitError> {
 ///
 /// 1. `stellar_agent_log` if set AND parseable → return it.
 /// 2. `stellar_agent_log` set but unparseable: try `rust_log` as fallback;
-///    if it parses, return it.  If both fail, return the primary error.
+///    if it parses, return it. If `rust_log` is unset or unparseable, return
+///    [`InitError::Filter`].
 /// 3. `stellar_agent_log` unset: try `rust_log`; if it parses, return it.
-/// 4. Neither set (or both unparseable when `stellar_agent_log` was unset):
-///    hard-coded default `"info"`.
+/// 4. Neither set, or `rust_log` unparseable when `stellar_agent_log` is
+///    unset: hard-coded default `"info"`.
 ///
 /// An unparseable `rust_log` by itself (when `stellar_agent_log` is unset)
 /// is ignored silently and the hard-coded default is used; this matches the
@@ -1949,12 +1962,14 @@ const SPEC_TOOLS_PANIC_MESSAGE: &str = "a contract argument does not match its s
 /// # Message bound
 ///
 /// The logged `panic_message` field is at most [`PANIC_MESSAGE_MAX_BYTES`]
-/// bytes plus the `...[TRUNCATED]` marker. The hook renders the payload
-/// through `format_display_capped`, which redacts S, T and X strkeys on the
-/// full payload before it cuts at the cap, so a secret strkey that straddles
-/// the cap is replaced whole and no fragment of it survives the cut. A cut
-/// message carries `panic_message_truncated = true` on the event; the field
-/// is absent when the message fits, as the layer's `truncated` flag is.
+/// bytes plus `...[TRUNCATED]`. The hook renders the payload through
+/// `format_display_capped`, which captures up to [`MAX_PRE_REDACT_BYTES`]
+/// (1 MiB) before redacting `S`, `T`, and `X` strkeys and cutting at
+/// [`PANIC_MESSAGE_MAX_BYTES`]. A sensitive strkey that straddles the
+/// 256-byte cap is therefore replaced whole before the cut. A cut message
+/// records `panic_message_truncated = true` on the event; when the message
+/// fits, `Option::None` omits the field, as the JSON formatter's `truncated`
+/// key is omitted.
 ///
 /// The default Rust panic hook is deliberately NOT invoked after
 /// `tracing::error!`.  The default hook writes the raw panic payload to stderr,
