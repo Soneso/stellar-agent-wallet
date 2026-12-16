@@ -135,8 +135,10 @@ pub const TOOLSET_PACKAGE_SHASUM_HEX_LEN: usize = 64;
 
 /// Default TTL for a `ToolsetGrant`: 30 days in milliseconds.
 ///
-/// After expiry the grant is removed from the store on next load and the
-/// first-invoke gate fires again, prompting the operator for re-approval.
+/// After expiry, [`ToolsetGrantStore::open`] drops the grant from its
+/// in-memory writer view, and the removal reaches disk on the next
+/// persisting write. [`ToolsetGrantReader`] prunes nothing; expired grants
+/// fail matching and trigger the first-invoke gate for re-approval.
 pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,9 +295,11 @@ impl ToolsetGrant {
         &self.capability
     }
 
-    /// Returns the destination from the authoritative envelope, as approved.
+    /// Returns the stored destination string.
     ///
-    /// A `sign-payment` grant holds a canonical G, M, or C address.
+    /// For `sign-payment`, grants built or deserialized standalone hold a
+    /// canonical G, M, or C address. Grants loaded from a store return stored
+    /// text as written and fail matching when malformed.
     #[must_use]
     pub fn destination(&self) -> &str {
         &self.destination
@@ -518,7 +522,8 @@ fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
 /// sidecar from before it loads until it drops, so writers in every process
 /// serialize and a [`ToolsetGrantReader`] excludes them.
 ///
-/// Expired grants are pruned on each `open()` call.
+/// Expired grants are pruned from the in-memory view on `open()` and written
+/// out on the next persisting mutation.
 ///
 /// A stored grant loads as written, whatever its destination. A
 /// `sign-payment` grant whose destination is not a canonical G, M, or C
@@ -543,8 +548,9 @@ impl ToolsetGrantStore {
     ///
     /// Creates the parent directory and the lock sidecar if absent, and takes
     /// the sidecar's exclusive lock without blocking. Loads grants from the
-    /// TOML file if it exists, pruning any that have already expired according
-    /// to `now_unix_ms`.
+    /// TOML file if it exists and filters expired entries out of the in-memory
+    /// view according to `now_unix_ms` without rewriting disk; removal persists
+    /// on the next mutating write.
     ///
     /// # Errors
     ///
@@ -852,6 +858,8 @@ pub fn verify_toolset_gate_entry_terms(
 /// - `now_unix_ms`: current time from the system clock.
 /// - `ttl_ms`: grant TTL (use [`TOOLSET_GRANT_DEFAULT_TTL_MS`]).
 /// - `attestation_key`: 32-byte HMAC key from the platform keyring.
+/// - `binding`: profile and CAIP-2 chain binding passed to
+///   [`compute_attestation`].
 ///
 /// # Errors
 ///

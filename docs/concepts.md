@@ -561,8 +561,8 @@ The profile name and CAIP-2 chain id make a blob unverifiable under another prof
 A layout change bumps the tag; blobs under the previous tag do not verify.
 Standard pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time, and expiry, then the approver, which is the local operator or the operator credential the remote-approval listener verified.
 Standard testnet MCP commits require version 4; every other attestation version refuses, including protected consent retained after disabling protection.
-Mainnet consent to an envelope uses version 5, under the tag `stellar-agent-approval-attestation:v5`: the version 4 fields with a mainnet passkey approver, which names the approval credential's ID, followed by the SHA-256 digest of the stored presence receipt.
-Mainnet consent to a canonical intent digest uses version 6, under the tag `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest in the subject slot.
+Protected consent on either supported chain uses version 5 for an envelope, under the tag `stellar-agent-approval-attestation:v5`. It extends version 4 with a mainnet passkey approver naming the credential ID and the SHA-256 digest of the stored presence receipt.
+Protected consent to a canonical intent digest uses version 6, under the tag `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest in the subject slot.
 The receipt holds a consent request ID, the random challenge input, the policy sequence, digest, and owner, the expected origin, the issue, expiry, and verification times, and the raw WebAuthn assertion.
 The consent request ID names one ceremony; the approval nonce names the pending action.
 The commit witness verifies the receipt again: it recomputes the challenge from the stored record and binding, checks the raw assertion under the credential key of the current signed policy, and requires that policy to be the one the receipt names.

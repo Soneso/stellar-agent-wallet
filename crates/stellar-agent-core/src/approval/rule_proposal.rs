@@ -11,7 +11,7 @@
 //! # No `stellar-agent-smart-account` dependency
 //!
 //! `stellar-agent-core` cannot depend on `stellar-agent-smart-account` (the
-//! latter already depends on the former), so this module carries no
+//! latter already depends on the former), and the snapshot types carry no
 //! `stellar-xdr` type (`ScAddress`, `ScVal`, ...): addresses are canonical
 //! strkeys, wasm hashes are hex, and policy params are base64-encoded XDR
 //! bytes rather than typed values. The `stellar-agent-smart-account` crate
@@ -245,7 +245,9 @@ pub enum RuleProposalContextType {
     },
     /// Rule scoped to creating a contract with one specific wasm hash.
     CreateContract {
-        /// 64 lowercase-hex characters (32-byte wasm hash).
+        /// 64 ASCII hexadecimal characters (32-byte wasm hash); either letter
+        /// case is accepted by validation, and lowercase is the producer
+        /// convention.
         wasm_hash_hex: String,
     },
 }
@@ -267,7 +269,7 @@ impl RuleProposalContextType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleProposalSignerKind {
-    /// Built-in ed25519 delegated signer.
+    /// Delegated on-chain signer: a G-strkey account or a C-strkey contract.
     Delegated,
     /// External signer verified by a verifier contract (e.g. WebAuthn).
     External,
@@ -283,8 +285,8 @@ pub enum RuleProposalSignerKind {
 pub struct RuleProposalSigner {
     /// Which signer shape this entry carries.
     pub kind: RuleProposalSignerKind,
-    /// `Delegated` signer's on-chain address, a G-strkey. `None` for
-    /// `External`.
+    /// `Delegated` signer's on-chain address: a G-strkey account or a C-strkey
+    /// contract. `None` for `External`.
     pub address: Option<String>,
     /// `External` signer's verifier-contract C-strkey. `None` for `Delegated`.
     pub verifier: Option<String>,

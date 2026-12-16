@@ -211,7 +211,7 @@ impl MainnetApprovalAuthority {
     /// # Errors
     ///
     /// `approval.presence_policy_unavailable` for a name that is not a safe
-    /// path component, and for `default`, which never enables mainnet.
+    /// path component, and for `default`, which never enables protected consent.
     pub fn for_profile(name: &str) -> Result<Self, WalletError> {
         crate::profile::name::validate_path_component_ascii_safe(name)
             .map_err(|_| unavailable("profile.invalid_name"))?;

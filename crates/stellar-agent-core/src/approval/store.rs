@@ -319,30 +319,20 @@ fn windows_sid_is_valid(s: &str) -> bool {
 
 /// The kind-discriminator for a [`PendingApproval`] entry.
 ///
-/// Each arm carries the fields specific to that approval flow.  The
-/// `PaymentSimulated` arm covers the simulate-then-commit payment flow.
-/// The `SignWithPasskey` arm carries WebAuthn challenge binding data.
-/// The `TrustlineClawbackOptIn` arm carries the asset fields for the
-/// clawback opt-in gate.
+/// Each variant carries the fields specific to its approval flow.
 ///
-/// # Serialisation compatibility
+/// # Serialization compatibility
 ///
 /// `ApprovalKind` derives no serde traits; `PendingApproval`'s custom
-/// `Serialize` / `Deserialize` impls route the kind via structural
-/// disambiguation: sub-table presence determines the arm.  Existing
-/// `PaymentSimulated` entries on disk use flat fields; no
-/// `kind = "payment_simulated"` key is written or required.
-///
-/// Each non-PaymentSimulated arm is serialised as a distinct TOML sub-table
-/// (`sign_with_passkey`, `register_passkey`, `toolset_first_invoke_gate`,
-/// `trustline_clawback_opt_in`).  The custom `Deserialize` impl rejects
-/// cross-kind field contamination (e.g. an entry carrying both `summary_to`
-/// and `sign_with_passkey`).
+/// `Serialize` and `Deserialize` implementations route the kind structurally.
+/// `PaymentSimulated` uses flat fields on disk with no `kind` key. Every other
+/// variant serializes as its own `snake_case` TOML sub-table, and
+/// deserialization rejects cross-kind field contamination.
 ///
 /// # Future arms
 ///
-/// `#[non_exhaustive]` permits adding new kinds without breaking downstream
-/// wildcard-less `match` arms.
+/// `#[non_exhaustive]` requires downstream `match` expressions to include a
+/// wildcard arm so future variants can be added without breaking them.
 #[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ApprovalKind {
@@ -439,7 +429,7 @@ pub enum ApprovalKind {
         /// First-5-last-5 redaction of the C-strkey smart-account address.
         ///
         /// Shown in the browser-handoff approval UI for operator UX context.
-        /// Validated at construction time to match `^C[A-Z2-7]{4}…[A-Z2-7]{5}$`.
+        /// Validated at construction time to match `^C[A-Z2-7]{4}\.\.\.[A-Z2-7]{5}$`.
         smart_account_redacted: String,
 
         /// OZ context rule IDs being satisfied (non-empty, max 8 entries).
@@ -622,7 +612,7 @@ pub enum ApprovalKind {
 
         /// `B...` strkey rendering of the balance id.
         ///
-        /// Validated on deserialisation: `'B'` prefix, 56 characters.
+        /// Validated on deserialization: `'B'` prefix, 58 characters.
         summary_balance_id_strkey: String,
 
         /// Asset identifier: `"XLM"` or `"<code>:<G-strkey>"`.
@@ -654,7 +644,7 @@ pub enum ApprovalKind {
         /// First-5-last-5 redaction of the C-strkey smart-account address.
         ///
         /// Shown in the browser-handoff registration UI for operator UX context.
-        /// Validated at construction time to match `^C[A-Z2-7]{4}…[A-Z2-7]{5}$`.
+        /// Validated at construction time to match `^C[A-Z2-7]{4}\.\.\.[A-Z2-7]{5}$`.
         smart_account_redacted: String,
 
         /// OZ context rule IDs being registered (non-empty, max 8 entries).
@@ -729,7 +719,7 @@ pub enum ApprovalKind {
         /// First-5-last-5 redaction of `smart_account`, for display.
         ///
         /// Validated at construction time to match
-        /// `^C[A-Z2-7]{4}…[A-Z2-7]{5}$` AND to be consistent with
+        /// `^C[A-Z2-7]{4}\.\.\.[A-Z2-7]{5}$` AND to be consistent with
         /// `smart_account` (recomputing the redaction from `smart_account`
         /// must equal this field), closing a tamper vector where an on-disk
         /// edit sets the two fields to different accounts.
@@ -1940,16 +1930,8 @@ where
 
 /// A single pending wallet-issued approval record.
 ///
-/// The `kind` field discriminates between the approval flows:
-///
-/// - [`ApprovalKind::PaymentSimulated`]: simulate-then-commit payment flow.
-///   Attested via HMAC-SHA256 blob stored in `attestation_blob_b64`.
-/// - [`ApprovalKind::SignWithPasskey`]: browser WebAuthn signing ceremony flow.
-///   The assertion bytes are stored in `passkey_assertion` after the bridge
-///   POST handler calls `record_passkey_assertion`.
-/// - [`ApprovalKind::RegisterPasskey`]: browser WebAuthn registration ceremony
-///   flow. The registration result is stored in `registration_input` after the
-///   bridge POST handler calls `record_passkey_registration`.
+/// The `kind` field holds the flow-specific payload defined by
+/// [`ApprovalKind`].
 ///
 /// # Legacy TOML compatibility
 ///
@@ -2003,22 +1985,15 @@ pub struct PendingApproval {
     /// Rule-provided explanation displayed to the operator; never a trust input.
     pub reason: Option<String>,
 
-    /// The kind-discriminated approval data.
-    ///
-    /// Carries all fields specific to the approval flow
-    /// (`PaymentSimulated` or `SignWithPasskey`).
+    /// The kind-discriminated approval data defined by [`ApprovalKind`].
     pub kind: ApprovalKind,
 
     /// HMAC-SHA256 attestation blob, base64-encoded (URL-safe no-pad).
     ///
-    /// `None` until the operator runs `stellar-agent approve --id <nonce> --profile <name>`.
-    /// Set by `record_attestation` (`PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated`,
-    /// over `envelope_sha256_hex`), by `record_rule_proposal_attestation`
-    /// (`RuleProposalSimulated`, over `proposal_sha256`), or by
-    /// `record_trustline_clawback_opt_in_attestation`
-    /// (`TrustlineClawbackOptIn`, over the opt-in digest). It is the generic
-    /// slot every digest-HMAC-attestable kind shares. Once set, this field
-    /// cannot be overwritten.
+    /// `None` until the operator approves the entry. Every HMAC-attested
+    /// [`ApprovalKind`] stores its standard or protected attestation here over
+    /// the kind's bound subject digest. Once set, this field cannot be
+    /// overwritten.
     pub attestation_blob_b64: Option<String>,
 
     /// WebAuthn assertion bytes recorded by the bridge POST handler.
@@ -2030,16 +2005,20 @@ pub struct PendingApproval {
 
     /// The layout `attestation_blob_b64` is computed under.
     ///
-    /// [`super::attestation::PENDING_ATTESTATION_VERSION`] for every record
-    /// this build creates and for every attestation it records, which covers
-    /// the record's kind, its lifetime and [`Self::attested_approver`]. A
-    /// record written without the field reads as
-    /// [`super::attestation::ATTESTATION_VERSION_V2`]; a record under any
-    /// version other than 4 verifies nothing (see [`Self::attestation_scope`]).
+    /// Constructors initialize this to
+    /// [`super::attestation::PENDING_ATTESTATION_VERSION`] (version 4), which
+    /// standard consent records. Protected consent records version 5
+    /// ([`super::attestation::MAINNET_ATTESTATION_VERSION`]) for envelope-text
+    /// entries or version 6
+    /// ([`super::attestation::MAINNET_INTENT_ATTESTATION_VERSION`]) for
+    /// intent-digest entries. A record written without the field reads as
+    /// [`super::attestation::ATTESTATION_VERSION_V2`]; [`Self::attestation_scope`]
+    /// admits only versions 4, 5, and 6 when they match the entry's subject kind,
+    /// approver, and receipt.
     pub attestation_version: u32,
 
-    /// Who approved this record, as its version 4 attestation authenticates
-    /// it.
+    /// Who approved this record, as its version 4, 5, or 6 attestation
+    /// authenticates it.
     ///
     /// `None` on an unattested record. Set in the same store replacement as
     /// `attestation_blob_b64` and `attestation_version`, from the verified
@@ -2121,19 +2100,13 @@ impl std::fmt::Debug for PendingApproval {
 }
 
 impl Serialize for PendingApproval {
-    /// Custom serializer maps each kind to its structurally distinct TOML representation.
+    /// Custom serializer mapping each [`ApprovalKind`] variant to its
+    /// structurally distinct TOML representation.
     ///
-    /// - `PaymentSimulated`: serialises the payment-summary fields flat on
-    ///   the entry (no sub-tables; preserves on-disk compatibility).
-    /// - `TrustlineSimulated`: serializes a `trustline_simulated = { ... }` sub-table
-    ///   and omits the payment-summary flat fields.
-    /// - `SignWithPasskey`: serialises a `sign_with_passkey = { ... }` sub-table
-    ///   and omits the payment-summary flat fields.
-    /// - `RegisterPasskey`: serialises a `register_passkey = { ... }` sub-table.
-    /// - `ToolsetFirstInvokeGate`: serialises a `toolset_first_invoke_gate = { ... }`
-    ///   sub-table.
-    /// - `TrustlineClawbackOptIn`: serialises a `trustline_clawback_opt_in = { ... }`
-    ///   sub-table.
+    /// Flat payment fields represent the default payment layout without a
+    /// sub-table for on-disk compatibility; every other [`ApprovalKind`]
+    /// variant serializes as a distinct `snake_case` TOML sub-table and
+    /// omits those flat fields.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -2403,64 +2376,17 @@ impl Serialize for PendingApproval {
 }
 
 impl<'de> Deserialize<'de> for PendingApproval {
-    /// Custom deserialiser: routes the flat on-disk shape to the kinded
-    /// in-memory shape and rejects tampered or cross-kind-contaminated entries.
+    /// Custom deserializer mapping the on-disk TOML shape to [`ApprovalKind`]
+    /// and rejecting tampered or cross-kind-contaminated entries.
     ///
-    /// A census rejects multiple kind sub-tables before routing the entry:
-    /// all competing kind sub-tables must be absent.
-    ///
-    /// 1. `sign_with_passkey` present → `ApprovalKind::SignWithPasskey`.
-    ///    - All `PaymentSimulated` flat fields MUST be absent.
-    ///    - `attestation_blob_b64` MUST be absent.
-    ///    - `registration_input` MUST be absent.
-    ///    - `register_passkey` sub-table MUST be absent.
-    ///    - `toolset_first_invoke_gate` sub-table MUST be absent.
-    ///    - `trustline_clawback_opt_in` sub-table MUST be absent.
-    ///    - Validates `SignWithPasskey` invariants on reload.
-    ///
-    /// 2. `register_passkey` present → `ApprovalKind::RegisterPasskey`.
-    ///    - All `PaymentSimulated` flat fields MUST be absent.
-    ///    - `attestation_blob_b64` MUST be absent.
-    ///    - `passkey_assertion` MUST be absent.
-    ///    - `sign_with_passkey` sub-table MUST be absent.
-    ///    - `toolset_first_invoke_gate` sub-table MUST be absent.
-    ///    - `trustline_clawback_opt_in` sub-table MUST be absent.
-    ///    - Validates `RegisterPasskey` invariants on reload.
-    ///
-    /// 3. `toolset_first_invoke_gate` present → `ApprovalKind::ToolsetFirstInvokeGate`.
-    ///    - All `PaymentSimulated` flat fields MUST be absent.
-    ///    - `attestation_blob_b64` MUST be absent.
-    ///    - `passkey_assertion` MUST be absent.
-    ///    - `registration_input` MUST be absent.
-    ///    - `sign_with_passkey`, `register_passkey`, and `trustline_clawback_opt_in`
-    ///      sub-tables MUST be absent.
-    ///    - Validates `ToolsetFirstInvokeGate` field invariants on reload.
-    ///
-    /// 4. `trustline_clawback_opt_in` present → `ApprovalKind::TrustlineClawbackOptIn`.
-    ///    - All `PaymentSimulated` flat fields MUST be absent.
-    ///    - `passkey_assertion` and `registration_input` MUST be absent.
-    ///    - `attestation_blob_b64` MAY be present: it holds the operator's
-    ///      HMAC once the opt-in is attested.
-    ///    - All other sub-tables MUST be absent.
-    ///    - Validates `TrustlineClawbackOptIn` field invariants on reload.
-    ///
-    /// 5. `trustline_simulated` present: `ApprovalKind::TrustlineSimulated`.
-    ///    - All payment flat fields, `passkey_assertion`, and `registration_input` must be absent.
-    ///    - `attestation_blob_b64` may hold the operator's envelope HMAC.
-    ///    - Validates trustline identifiers and the limit on reload.
-    ///
-    /// 6. `claim_simulated` present: `ApprovalKind::ClaimSimulated`.
-    /// 7. `rule_proposal_simulated` present: `ApprovalKind::RuleProposalSimulated`.
-    /// 8. `mpp_charge_simulated` present: `ApprovalKind::MppChargeSimulated`.
-    /// 9. `rejected` present: `ApprovalKind::Rejected`.
-    /// 10. `consumed` present: `ApprovalKind::Consumed`.
-    /// 11. Otherwise: `ApprovalKind::PaymentSimulated` from flat fields.
-    ///    - `passkey_assertion` MUST be absent.
-    ///    - `registration_input` MUST be absent.
-    ///
-    /// This routing handles both the flat-field legacy format and all current
-    /// sub-table arm shapes, while closing tampered-on-disk attack vectors via
-    /// cross-kind field contamination checks and construction-time validators.
+    /// Validates approver, presence-receipt, and publication coherence first,
+    /// then runs a sub-table census over all sub-table [`ApprovalKind`] forms
+    /// and rejects any entry with more than one kind sub-table. A single
+    /// sub-table routes to that [`ApprovalKind`] variant after rejecting flat
+    /// payment fields and incompatible result fields and running the variant's
+    /// invariants. When no kind sub-table is present, the entry decodes from
+    /// flat payment fields after rejecting passkey result fields. Standalone
+    /// deserialization enforces canonical payment destinations.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -3289,8 +3215,11 @@ impl PendingApproval {
         self
     }
 
-    /// The kind and lifetime a version 3 attestation of this record covers:
-    /// its kind name, creation time, and expiry, as stored.
+    /// The kind and lifetime of this record as stored: kind name, creation
+    /// time, and expiry.
+    ///
+    /// [`Self::attestation_scope`] binds these fields into versions 4, 5, and 6
+    /// for pending records.
     #[must_use]
     pub fn attested_lifetime(&self) -> super::attestation::AttestedLifetime<'_> {
         super::attestation::AttestedLifetime::new(
@@ -4996,11 +4925,12 @@ impl PendingApprovalStore {
     /// or `process_uid` fails format validation with
     /// [`ApprovalError::InvalidEntry`].
     ///
-    /// A stored payment summary destination needs only the G shape
-    /// `^G[A-Z2-7]{55}$` or the M shape `^M[A-Z2-7]{68}$` to load, and a
-    /// `sign-payment` request also admits the C shape. An entry whose
-    /// destination fails the canonical check is an ordinary entry. Each use
-    /// that reads its destination checks the canonical form and refuses alone.
+    /// A stored payment summary destination or `sign-payment` request needs
+    /// only the G or C shape `^[GC][A-Z2-7]{55}$` or the M shape
+    /// `^M[A-Z2-7]{68}$` to load. An entry whose destination fails the
+    /// canonical check of [`super::verify_stored_destination`] loads as an
+    /// ordinary entry; each use that reads its destination checks the canonical
+    /// form and refuses alone.
     ///
     /// # Errors
     ///
@@ -5308,13 +5238,12 @@ impl PendingApprovalStore {
             .collect()
     }
 
-    /// Records a digest-HMAC attestation for a payment, claim, trustline, or MPP charge.
+    /// Records a version 4 digest-HMAC attestation for an entry whose kind this
+    /// method accepts; any other kind returns [`ApprovalError::WrongKind`].
     ///
-    /// Payments, claims, and trustlines bind `envelope_sha256_hex`.
-    /// MPP charges bind the prepared artifact hash.
-    /// The matching gate checks the digest and verifies the HMAC in constant time.
-    /// The 32-byte blob is encoded as URL-safe base64 without padding and stored
-    /// in `attestation_blob_b64`.
+    /// The matching gate recomputes the kind's subject digest and verifies the
+    /// HMAC in constant time. The 32-byte blob is encoded as URL-safe base64
+    /// without padding and stored in `attestation_blob_b64`.
     ///
     /// # Errors
     ///
@@ -5736,25 +5665,15 @@ impl PendingApprovalStore {
         Ok(true)
     }
 
-    /// Returns `true` when the store contains at least one non-expired,
-    /// HMAC-attested `TrustlineClawbackOptIn` entry for the given `(network,
-    /// code, issuer)` triple.
+    /// Presence check for a non-expired `TrustlineClawbackOptIn` entry for
+    /// `(network, code, issuer)` with a non-`None` `attestation_blob_b64`.
     ///
-    /// Called by the `stellar_trustline` verb to check whether the operator has
-    /// recorded a wallet-controlled per-trustline clawback opt-in before
-    /// submitting a `ChangeTrust` to an issuer with `AUTH_CLAWBACK_ENABLED`.
-    ///
-    /// # Design rationale
-    ///
-    /// The opt-in MUST come from the wallet-controlled approval store.  It is
-    /// NOT an agent-suppliable bool in the tool's arguments.  Requiring the
-    /// store lookup here ensures the gate can only be cleared by a prior
-    /// `approve --id <nonce> --profile <name>` ceremony that produced an HMAC-attested entry.
-    ///
-    /// An attested entry is one where `attestation_blob_b64` is `Some(_)`.
-    /// An entry where the attestation is absent (issued but not yet confirmed
-    /// by the operator) does NOT satisfy this check.  Expired entries are also
-    /// excluded.
+    /// This `pub` method checks only whether an attestation blob is present and
+    /// verifies no HMAC or signature against the attestation key. It has no
+    /// production caller. Callers with the attestation key must use
+    /// [`Self::verify_attested_trustline_clawback_opt_in`] (or
+    /// [`Self::verify_mainnet_trustline_clawback_opt_in`] for protected
+    /// profiles) so a forged blob in the store file cannot pass.
     ///
     /// # Panics
     ///
@@ -5768,28 +5687,15 @@ impl PendingApprovalStore {
     /// # fn example() -> Result<(), stellar_agent_core::approval::error::ApprovalError> {
     /// let store = PendingApprovalStore::open(std::path::PathBuf::from("/tmp/t/d.toml"))?;
     /// let opt_in = store.has_attested_trustline_clawback_opt_in(
-    ///     "Test SDF Network ; September 2015",
+    ///     "stellar:testnet",
     ///     "USDC",
     ///     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-    ///     0, // now_unix_ms = 0 ⟹ nothing is expired
+    ///     0, // now_unix_ms = 0: nothing is expired
     /// );
     /// assert!(!opt_in); // empty store
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Note on use
-    ///
-    /// This method checks only whether an HMAC blob is present (non-`None`) but
-    /// does NOT verify the blob cryptographically against the attestation key.
-    /// Call sites that have access to the attestation key MUST use
-    /// [`Self::verify_attested_trustline_clawback_opt_in`] instead to prevent a
-    /// forged-blob attack: any writer of the profile store file could set an
-    /// arbitrary blob and pass this check.
-    ///
-    /// This method is retained for the unit-test layer (which does not have the
-    /// keyring key in scope).  All production gate checks MUST go through
-    /// [`Self::verify_attested_trustline_clawback_opt_in`].
     #[must_use]
     pub fn has_attested_trustline_clawback_opt_in(
         &self,
@@ -6130,7 +6036,6 @@ impl PendingApprovalStore {
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::Io`] if the system clock is unavailable.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     pub fn gc_expired(&mut self, now_unix_ms: u64) -> Result<usize, ApprovalError> {
         self.gc_inner(now_unix_ms, false)

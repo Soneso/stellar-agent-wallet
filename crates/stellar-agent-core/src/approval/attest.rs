@@ -27,7 +27,7 @@
 //!
 //! # Mainnet consent
 //!
-//! A mainnet binding admits only [`ConsentAuthorization::Mainnet`]: a
+//! A mainnet binding admits only an authorization that carries a
 //! [`VerifiedMainnetPresence`] and the current owner-signed policy. A
 //! [`ConsentAuthorization::Standard`] approver refuses with
 //! `approval.presence_required` before the key is read, a row is written or
@@ -143,7 +143,9 @@ pub struct ToolsetGrantRequest<'a> {
     pub package_shasum: &'a str,
     /// The signing-adjacent capability token being requested.
     pub capability: &'a str,
-    /// Canonical G-strkey destination address from the authoritative envelope.
+    /// Destination from the authoritative envelope: a canonical G, M, or C
+    /// address for `sign-payment`, and a G- or C-shaped strkey for other
+    /// capabilities.
     pub destination: &'a str,
     /// Full asset identifier (`"XLM"` or `"<code>:<G-strkey>"`).
     pub asset: &'a str,
@@ -180,11 +182,18 @@ pub struct ToolsetGrantRequest<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Approval`] when: the nonce is unknown
-/// (`approval.not_found`); the entry has expired (`approval.expired`); the
-/// entry is already attested (`approval.already_attested`); or the
-/// caller's identity is not authorized against the entry
-/// (`approval.user_mismatch`).
+/// Returns [`WalletError::Approval`] in these cases:
+///
+/// - `approval.entry_inconsistent`: a linked payment recovery binding disagrees
+///   with its stored payload.
+/// - `approval.rejected` or `approval.consumed`: a linked payment recovery
+///   binding already ended in rejection or consumption.
+/// - `approval.not_found`: no pending approval exists for `nonce`.
+/// - `approval.clock_error`: the system clock cannot be read.
+/// - `approval.expired`: the entry or its recovery binding has expired.
+/// - `approval.already_attested`: the entry is already attested.
+/// - `approval.user_mismatch`: the caller's identity is not authorized for the
+///   entry.
 pub fn load_and_validate_entry(
     store: &PendingApprovalStore,
     nonce: &str,
@@ -242,12 +251,15 @@ pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> Wall
 // decode_sha256_hex
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Decodes a lowercase-hex SHA-256 string into a `[u8; 32]`.
+/// Decodes a 64-byte hexadecimal SHA-256 string into a `[u8; 32]`.
+///
+/// Reads the 64 bytes as 32 two-byte UTF-8 pairs through
+/// `u8::from_str_radix(pair, 16)`, which accepts either letter case and a
+/// leading `+` before one digit.
 ///
 /// # Errors
 ///
-/// Returns `approval.sha256_hex_error` if `hex` is not exactly 64 characters
-/// or contains non-hex-digit bytes.
+/// Returns `approval.sha256_hex_error` for any other input.
 pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
     if hex.len() != 64 {
         return Err(WalletError::Approval(ApprovalFailure::Sha256HexError {
@@ -770,7 +782,7 @@ fn persist_standard_consent<const STRICT: bool>(
 
 /// What authorizes a consent.
 ///
-/// Not `Clone`: a [`Self::Mainnet`] value carries a verified presence that
+/// Not `Clone`: a protected authorization carries a verified presence that
 /// one attestation consumes.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -809,24 +821,28 @@ pub enum ConsentAuthorization<'a> {
 /// Computes and persists the operator's attestation (or recorded consent) for
 /// a pending approval, dispatching on [`ApprovalKind`].
 ///
-/// Returns `Some(base64url_blob)` for `PaymentSimulated`, `ClaimSimulated`, `TrustlineSimulated`,
-/// `RuleProposalSimulated`, and `MppChargeSimulated`: the attestation the agent
-/// surface presents as `approval_attestation` to the matching `*_commit` tool,
-/// or that the MPP gate reads from the store. Returns `None` for
-/// `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`, whose gates read the
-/// recorded consent from the store directly and take no attestation argument.
+/// Returns `None` for `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`,
+/// whose gates read the recorded consent from the store directly and take no
+/// attestation argument. Every other attestable kind returns `Some` with its
+/// base64url attestation.
 ///
-/// Every arm runs in the same order:
+/// Stored destination validation through [`super::verify_stored_destination`]
+/// runs before authorization dispatch. After that check, each authorization
+/// path runs in this order:
 ///
 /// 1. Re-read the entry from the locked `store` and refuse unless it is the
-///    same pending entry the caller validated, with the code the store would
-///    give for the same condition. One clock read serves this check and the
-///    store's own expiry check.
+///    same pending entry the caller validated. For
+///    [`ConsentAuthorization::Standard`], one captured clock read serves this
+///    check and the store's own expiry check. For protected consent, a
+///    post-wait clock read serves the pending and receipt checks, and a second
+///    pre-row clock read serves the challenge deadline check and store
+///    persistence.
 /// 2. Write the consent row through `audit`: `ApprovalAttested` for a
-///    [`AttestedApprover::Local`] approver, or `ApprovalAttestedRemote` with
-///    the operator's redacted credential pseudonym for a
-///    [`AttestedApprover::Remote`] one. The row is fatal: when the sink
-///    refuses, nothing is persisted and the sink's error is returned.
+///    [`AttestedApprover::Local`] approver, `ApprovalAttestedRemote` with the
+///    operator's redacted credential pseudonym for a
+///    [`AttestedApprover::Remote`] one, or the protected presence row. The row
+///    is fatal: when the sink refuses, nothing is persisted and the sink's
+///    error is returned.
 /// 3. Persist the attestation, the grant, or the consent. A pending-record
 ///    attestation uses version 4 for Standard and version 5 or 6 for protected
 ///    consent, stored with its approver and any receipt and handoff in one
@@ -838,10 +854,11 @@ pub enum ConsentAuthorization<'a> {
 /// [`Surface::ServeRemote`] requires a [`AttestedApprover::Remote`] approver
 /// and every other surface requires [`AttestedApprover::Local`]; any other
 /// pairing refuses with `approval.user_mismatch` before anything is written.
-/// A mainnet binding refuses `Standard` with `approval.presence_required`
-/// before anything else. [`ConsentAuthorization::Mainnet`] is admitted on a
-/// matching protected chain, for a payment, claim, trustline, x402 payment or
-/// trustline clawback opt-in; the module documentation describes its checks.
+/// After stored destination validation, a mainnet binding refuses `Standard`
+/// with `approval.presence_required` before key reads, rows, or store writes.
+/// Every variant of [`ConsentAuthorization`] other than `Standard` is admitted
+/// on a matching protected chain, for a payment, claim, trustline, x402 payment,
+/// or trustline clawback opt-in; the module documentation describes its checks.
 /// From [`Surface::ServeRemote`] it is admitted only for a receipt that names
 /// a signed-origin listener's identity. Every receipt that names one must
 /// name the current policy's digest and certificate pin.
@@ -852,15 +869,16 @@ pub enum ConsentAuthorization<'a> {
 ///
 /// - Approval: a key-length mismatch (`approval.key_length_error`), a hash-decode
 ///   failure (`approval.sha256_hex_error`), a binding mismatch
-///   (`approval.binding_mismatch`), an unattestable `entry.kind`
-///   (`approval.wrong_kind`), or a classic entry whose stored digest is not
-///   the digest of its envelope or whose envelope does not decode,
-///   or a rule proposal whose terms disagree with its digest
-///   (`approval.entry_inconsistent`).
-///   `ApprovalKind::Rejected` and `ApprovalKind::Consumed` are tombstones and
-///   can never be attested.
-/// - A stored payment destination that is not a canonical G account or M
-///   address (`approval.entry_inconsistent`), before any row or store change.
+///   (`approval.binding_mismatch`), or an unattestable `entry.kind`
+///   (`approval.wrong_kind`). A standard x402 payment approval from any surface
+///   other than [`Surface::Cli`] also refuses with `approval.wrong_kind`.
+/// - A classic entry whose stored digest disagrees with its envelope or whose
+///   envelope does not decode, or a rule proposal whose terms disagree with its
+///   digest (`approval.entry_inconsistent`). `ApprovalKind::Rejected` and
+///   `ApprovalKind::Consumed` are tombstones and can never be attested.
+/// - A stored destination refused by [`super::verify_stored_destination`]
+///   (`approval.entry_inconsistent`), before authorization dispatch or any row
+///   or store change.
 /// - A surface and approver that do not belong together, or a remote
 ///   approver whose credential ID is malformed (`approval.user_mismatch`).
 /// - An entry that changed since validation: `approval.not_found`,
@@ -1390,9 +1408,9 @@ pub(super) fn refuse_unless_still_pending(
 ///
 /// # Errors
 /// `approval.wrong_kind` for a kind other than a payment, claim or trustline;
-/// `approval.entry_inconsistent`, before the audit sink or any row, when the
-/// stored payment destination is not a canonical G account or M address;
-/// otherwise the errors of the mainnet path of [`attest_and_persist`].
+/// `approval.entry_inconsistent`, before the audit sink or any row, when
+/// [`super::verify_stored_destination`] refuses the stored payment destination;
+/// otherwise the errors of the protected path of [`attest_and_persist`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, sink, tool, policy and proof are each explicit"

@@ -4,8 +4,7 @@
 //! while two independent records both admit it: the profile's
 //! `[remote_approval] allowed_credentials` list names its ID, and the
 //! operator-credential store holds its enrolled record. Either record can be
-//! edited while a listener runs or while an approval waits for its commit,
-//! so neither a listener nor a commit keeps a copy of them.
+//! edited while a listener runs, so a listener keeps no copy of them.
 //! [`RemoteApprovalAuthority`] names where the two records live, and each
 //! [`RemoteApprovalAuthority::require_credential`] call reads both again.
 //!
@@ -23,12 +22,12 @@
 //!
 //! # What a check establishes
 //!
-//! A successful check establishes that the credential was authorized when
-//! the two files were read. Editing either file afterwards takes effect at
-//! the next check: the remote listener checks at every login, every
-//! authenticated request and every decision, and the mainnet commit checks
-//! again for every approval a remote credential gave. A check is not a
-//! transaction with the submission that follows it.
+//! A successful check establishes that the credential was authorized on a
+//! standard testnet profile when the two files were read. Protected profiles
+//! refuse this check. Editing either file afterwards takes effect at the
+//! next check in the remote listener (at login and authenticated requests) or
+//! in the approval decision path. A check is not a transaction with the
+//! action that follows it.
 
 use std::path::{Path, PathBuf};
 

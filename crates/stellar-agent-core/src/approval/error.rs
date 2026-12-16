@@ -110,8 +110,9 @@ pub enum ApprovalError {
 
     /// The platform UID derivation failed.
     ///
-    /// On Unix, this means both `/proc/self` stat (Linux) and the ephemeral
-    /// `tempfile` UID strategy (macOS/BSD) failed.  The `"0"` silent fallback
+    /// On Unix, this means both `/proc/self` stat and its `tempfile` fallback
+    /// failed on Linux, or the `tempfile` strategy failed on other Unix
+    /// targets. The `"0"` silent fallback
     /// is deliberately absent: `0` collides with root's UID and would create a
     /// cross-root-replay vector.
     ///
@@ -133,23 +134,20 @@ pub enum ApprovalError {
         detail: String,
     },
 
-    /// A kind-guarded operation was called on an entry of the wrong
-    /// [`super::store::ApprovalKind`].
+    /// A store method that operates on particular [`super::store::ApprovalKind`]
+    /// variants was called on an entry holding another kind.
     ///
-    /// `record_attestation` requires `PaymentSimulated`; `record_passkey_assertion`
-    /// requires `SignWithPasskey`. Calling either method on the other kind returns
-    /// this error.
-    ///
-    /// Wire codes carried in `expected` and `actual` are one of:
-    /// `"PaymentSimulated"` or `"SignWithPasskey"`.
+    /// `expected` names the kind or kinds the method accepts, and `actual` is the
+    /// entry's [`super::store::ApprovalKind::kind_name`].
     #[error(
         "approval kind mismatch: expected {expected}, actual {actual} \
          (approval.wrong_kind)"
     )]
     WrongKind {
-        /// The kind that the called method operates on.
+        /// The kind or kinds that the called method accepts.
         expected: &'static str,
-        /// The kind that the entry actually holds.
+        /// The kind that the entry actually holds, from
+        /// [`super::store::ApprovalKind::kind_name`].
         actual: &'static str,
     },
 
@@ -195,14 +193,14 @@ pub enum ApprovalError {
     },
 
     /// A WebAuthn sign-counter update presented a counter that did not
-    /// advance past the stored counter, for a credential where both are
-    /// non-zero.
+    /// strictly exceed the stored counter, where at least one of them is
+    /// nonzero.
     ///
     /// Per WebAuthn Level 2, a non-advancing counter across two verified
     /// assertions from the same credential is a cloned-authenticator signal:
     /// the presented value is refused and the stored counter is left
-    /// unchanged.  A presented or stored counter of `0` means the
-    /// authenticator does not report counters and is exempt from this check.
+    /// unchanged. Only a zero-to-zero pair is exempt; resetting from a
+    /// positive stored counter to `0` is refused.
     #[error(
         "sign counter did not advance for {credential_id_redacted}: presented {presented}, \
          stored {stored} (possible cloned authenticator)"
@@ -217,11 +215,12 @@ pub enum ApprovalError {
         stored: u32,
     },
 
-    /// A stored record names a payment destination that is not a canonical
-    /// G account or M address, so this use of it refuses.
+    /// A stored record names a payment destination that
+    /// [`super::verify_stored_destination`] does not admit for its record kind,
+    /// so this use of it refuses.
     ///
-    /// The record stays stored unchanged. [`super::attest::record_error`]
-    /// maps this to `approval.entry_inconsistent`.
+    /// The record stays stored unchanged. [`super::attest::record_error`] maps
+    /// this to `approval.entry_inconsistent`.
     #[error(
         "approval record {nonce_redacted} names a payment destination that is not a canonical \
          G account or M address"
@@ -267,8 +266,9 @@ impl ApprovalError {
 
     /// Constructs a [`ApprovalError::DuplicateNonce`] with the nonce redacted.
     ///
-    /// Redaction rule: if `nonce.len() > 10`, keeps first 5 and last 5
-    /// characters separated by `"..."`.  Otherwise uses the full nonce.
+    /// Redaction rule: if `nonce.chars().count() > 10` (more than ten Unicode
+    /// scalar values), keeps the first 5 and last 5 characters separated by
+    /// `"..."`. Otherwise uses the full nonce.
     pub(super) fn duplicate_nonce(nonce: &str) -> Self {
         Self::DuplicateNonce {
             approval_nonce_redacted: redact_nonce(nonce),

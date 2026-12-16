@@ -7,7 +7,8 @@
 //!
 //! | Approval | Subject |
 //! |---|---|
-//! | classic transaction | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction (envelope text) | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction (canonical intent) | [`super::intent::ClassicIntent::digest`] (`SubjectKind::IntentDigest`) |
 //! | x402 payment | `SHA256("stellar-agent-x402-intent:v1" \|\| intent_digest)` |
 //! | authenticated x402 payment | see below |
 //!

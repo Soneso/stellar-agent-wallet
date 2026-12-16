@@ -29,11 +29,11 @@ pub const CREDENTIAL_ID_MAX_BYTES: usize = 64;
 ///
 /// Encoding: `0x04 || X (32 bytes) || Y (32 bytes)` per ANSI X9.62 / SEC1
 /// §2.3.3. The OZ `__check_auth` webauthn-verifier accepts exactly this form.
-/// The constant is `pub(crate)` so the validator and the test surface share a
-/// single source.
+/// Declared `pub` as the single byte-length source for this encoding.
 ///
 /// Serde's built-in array support only covers `[T; 0..=32]`, so the field is
-/// stored as `Vec<u8>` and length-checked at construction and deserialization.
+/// stored as `Vec<u8>` and validated by [`RegistrationInput::new`] and
+/// `PendingApproval` reload, not by standalone derived `Deserialize`.
 pub const PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN: usize = 65;
 
 /// Maximum number of CTAP transport strings per credential record.
@@ -84,9 +84,9 @@ const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
 ///
 /// # Future fields
 ///
-/// `#[non_exhaustive]` permits adding future WebAuthn registration fields
-/// (e.g. `user_id`, `backup_eligible`) without breaking downstream
-/// struct-literal construction sites.
+/// `#[non_exhaustive]` blocks struct-literal construction outside this crate.
+/// External callers construct values through [`RegistrationInput::new`], so
+/// future fields can be added without breaking those call sites.
 ///
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -100,8 +100,10 @@ pub struct RegistrationInput {
     /// Uncompressed SEC1 P-256 public key: `0x04 || X (32 bytes) || Y (32 bytes)`.
     ///
     /// Stored as `Vec<u8>` (exactly 65 bytes) because serde's built-in const-
-    /// array support only covers `[T; 0..=32]`.  Validated at construction time
-    /// and on deserialization: must be exactly 65 bytes with `[0] == 0x04`.
+    /// array support only covers `[T; 0..=32]`. Validated by
+    /// [`RegistrationInput::new`] and `PendingApproval` reload (must be 65 bytes
+    /// with `[0] == 0x04`); standalone derived `Deserialize` and direct field
+    /// mutation do not run this check.
     ///
     /// The on-chain OZ webauthn-verifier expects the uncompressed form.
     ///
@@ -135,10 +137,9 @@ impl RegistrationInput {
     /// - Each transport string must be one of `"usb" | "internal" | "ble" | "nfc" | "hybrid"`.
     /// - `attestation_blob_b64`: when `Some`, must contain only characters
     ///   from the standard base64 alphabet `[A-Za-z0-9+/=]` per RFC 4648 §4.
-    ///   The browser-facing bridge handler normalizes any URL-safe input from
-    ///   the WebAuthn client to standard before constructing the
-    ///   `RegistrationInput`; structural CBOR validity is verified at
-    ///   ceremony-completion time by the OZ `__check_auth` verifier.
+    ///   This check inspects only the character alphabet; ceremony-time CBOR
+    ///   parsing and verification run in
+    ///   [`super::webauthn_registration::verify_registration_response`].
     ///
     /// # Errors
     ///
@@ -338,12 +339,9 @@ pub(super) fn validate_registration_input_invariants(
     }
 
     // attestation_blob_b64: when present, must contain only characters from
-    // the STANDARD base64 alphabet (RFC 4648 §4). URL-safe variants `_-` are
-    // rejected to prevent mixed-alphabet inputs that would parse-fail later;
-    // the bridge POST handler normalizes any URL-safe input from the browser
-    // to standard at receive time. This is a character-set check only;
-    // structural CBOR validity is verified at ceremony-completion time by the
-    // OZ `__check_auth` verifier.
+    // the standard base64 alphabet (RFC 4648 §4). This check inspects only the
+    // character alphabet; ceremony-time CBOR parsing and verification run in
+    // `webauthn_registration::verify_registration_response`.
     if let Some(blob) = attestation_blob_b64
         && !blob
             .chars()

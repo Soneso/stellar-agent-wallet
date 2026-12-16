@@ -136,13 +136,14 @@ pub struct OperatorApprovalCredential {
     /// Unix epoch milliseconds of the registration ceremony completion.
     pub registered_at_unix_ms: u64,
 
-    /// WebAuthn signature counter last observed for this credential, if the
-    /// authenticator reports one.
+    /// WebAuthn signature counter last observed for this credential, if one has
+    /// been recorded.
     ///
-    /// `None` when no verified assertion has updated this record yet, or
-    /// when the record predates sign-counter tracking. A presented counter
-    /// of `0` means the authenticator does not support counters and is never
-    /// stored here as a comparison baseline; see
+    /// `None` when no verified assertion has updated this record yet and
+    /// enrollment did not seed a baseline; in that state any first counter is
+    /// accepted. Every accepted counter, including `0`, is stored as
+    /// `Some(value)`. An existing `Some(0)` accepts `0` and any positive
+    /// counter; an existing nonzero counter must strictly increase. See
     /// [`OperatorApprovalCredentialStore::update_sign_count`].
     ///
     /// # Registration-time seeding is advisory, never authorization-bearing
@@ -774,10 +775,12 @@ pub mod test_hooks {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Point {
         /// The writer holds the write lock and has applied its change; the
-        /// replacement file is not yet renamed into place.
+        /// replacement file is not yet renamed into place. Fires only under
+        /// `cfg(test)`, not under `feature = "test-helpers"` alone.
         Locked,
         /// An attempt at the write lock found it held; the writer is about to
-        /// wait and retry.
+        /// wait and retry. Fires under both `cfg(test)` and
+        /// `feature = "test-helpers"`.
         Busy,
     }
 

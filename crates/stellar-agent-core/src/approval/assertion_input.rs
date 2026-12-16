@@ -65,9 +65,9 @@ const P256_HALF_ORDER_BE: [u8; P256_SCALAR_BYTES] = [
 ///
 /// # Future fields
 ///
-/// `#[non_exhaustive]` permits adding future WebAuthn assertion fields
-/// (`user_handle`, `extension_results`, `transports`) without breaking
-/// downstream struct-literal construction sites.
+/// `#[non_exhaustive]` blocks struct-literal construction outside this crate.
+/// External callers construct values through [`AssertionInput::new`], so future
+/// fields can be added without breaking those call sites.
 ///
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]

@@ -177,7 +177,8 @@ use crate::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
 use crate::policy::v1::approval_origin::ApprovalOrigin;
 use crate::profile::caip2::Caip2;
 
-/// The relying-party ID of every mainnet approval credential.
+/// The relying-party ID of loopback protected approval ceremonies (policies
+/// without `approval_origin`).
 pub const MAINNET_APPROVAL_RP_ID: &str = "localhost";
 
 /// The CAIP-2 chain of every mainnet consent.
@@ -1707,14 +1708,17 @@ impl VerifiedMainnetPresence {
         self.receipt.credential_id_b64url()
     }
 
-    /// Rechecks a rejection against the locked entry and current verified policy.
+    /// Rechecks a signed-origin rejection against the locked entry and current verified policy.
     ///
-    /// The caller holds the pending-store and audit-writer locks through the
-    /// rejection row and tombstone. Both challenge deadlines must remain live.
+    /// Applies only to signed-origin ceremonies. The caller holds the pending-store
+    /// and audit-writer locks through the rejection row and tombstone. Both challenge
+    /// deadlines must remain live.
     ///
     /// # Errors
-    /// Returns the approval path's binding, entry, listener, policy, assertion,
-    /// and deadline refusals before any rejection row or tombstone.
+    ///
+    /// Refuses loopback receipts with `approval.presence_invalid`, and returns the
+    /// approval path's binding, entry, listener, policy, assertion, and deadline
+    /// refusals before any rejection row or tombstone.
     pub fn revalidate_rejection(
         &self,
         store: &super::PendingApprovalStore,
@@ -2171,7 +2175,12 @@ fn bounded_string<'de, D: serde::Deserializer<'de>, const MAX: usize>(
     deserializer.deserialize_str(BoundedString::<MAX>)
 }
 
-/// Decodes an optional lowercase hex field without copying an overlong value.
+/// Decodes an optional string bounded by [`RECEIPT_HEX_MAX_BYTES`] without
+/// copying an overlong value.
+///
+/// Accepts any string within the byte bound; [`MainnetPresenceReceipt`]'s
+/// `Deserialize` implementation enforces lowercase hex through
+/// [`MainnetPresenceReceipt::is_well_formed`].
 fn bounded_optional_hex<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {

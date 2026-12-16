@@ -83,10 +83,15 @@ pub(super) struct PublicationFacts<'a> {
     pub(super) receipt: [u8; 32],
 }
 
-/// The canonical MAC input: the domain, version 1, then the profile, chain,
-/// nonce, kind name and process UID each after a big-endian `u32` length.
-/// Fixed-width fields follow the signed entry order, and the sink ends it:
-/// byte 1 for a direct anchor, or byte 2 and the full queued reference.
+/// The canonical MAC input, in exact encoded order.
+///
+/// Starts with the domain and version byte `1`, followed by length-prefixed
+/// (`u32` big-endian) profile, chain, nonce, and kind name. Next come the
+/// 1-byte `subject_kind` tag, 32-byte `subject`, and big-endian `u64`
+/// `created_at_unix_ms` and `expires_at_unix_ms`. Then the length-prefixed
+/// `process_uid`, the 32-byte `SHA-256(attestation)` and the 32-byte `receipt`
+/// digest. The sink ends it: byte `1` for a direct anchor, or byte `2` with
+/// big-endian `u64` generation, `u64` sequence, and 32-byte row digest.
 fn publication_input(facts: &PublicationFacts<'_>, outbox_row: Option<&OutboxRowRef>) -> Vec<u8> {
     let mut input = CONSENT_PUBLICATION_DOMAIN.to_vec();
     let prefixed = |input: &mut Vec<u8>, bytes: &[u8]| {

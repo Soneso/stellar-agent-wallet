@@ -1,22 +1,20 @@
-//! The approval witness proves that a pending protected approval record
-//! approves one subject. The record carries a version 5 or 6 attestation
-//! with a verified WebAuthn presence: version 5 on an envelope-text record,
-//! version 6 on an intent-digest record. When the witness is produced, the
-//! record is live and the current owner-signed policy still authorizes it.
+//! The approval witness proves that a protected approval record approves one
+//! subject. The record carries a version 5 or 6 attestation with a verified
+//! WebAuthn presence: version 5 on an envelope-text record, version 6 on an
+//! intent-digest record.
 //!
-//! [`verify_approval`] produces it for an envelope-text record, and
-//! [`verify_intent_approval`] for an intent-digest record. Each producer
-//! reads the record from the pending store by nonce. It reads the
-//! attestation key from the keyring and the current signed policy from the
-//! wallet's own locations. It derives the key coordinate and the owner
-//! context from the profile exactly as the approve path does.
+//! Before returning a witness, every producer verifies the presented
+//! attestation, the presence receipt it binds, the current owner-signed
+//! policy, and the lifetime its own documentation states. It reads the
+//! attestation key from the keyring using the profile's key coordinate and
+//! owner context, exactly as the approve path does.
 //!
-//! From its caller, each producer takes only the store, the profile, the
-//! nonce, the presented attestation, the policy the caller authorizes under,
-//! and the time. The envelope producer also takes the expected kind and
-//! subject. The intent producer also requires a canonical intent and a
-//! governing decision. A witness therefore records facts the producer
-//! establishes, and its fields are private:
+//! Producers differ in two ways. The approval record comes either from the
+//! pending store by nonce or, in `witness::durable`, from retained
+//! [`ApprovalFacts`] the caller passes. The current owner-signed policy is
+//! either loaded compare-only by the producer or read through the caller's
+//! [`super::presence_policy::PolicyAdmission`]. A witness records only facts
+//! its producer establishes, and its fields are private:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -84,15 +82,17 @@
 //!
 //! # The current policy decides
 //!
-//! The producer loads the current owner-signed policy of the profile again,
-//! comparing it with the pin without advancing it, and requires it to be the
-//! policy the caller authorizes under and the policy the receipt names. It
-//! then verifies the stored assertion again under the key that policy signs
-//! for the credential, over the challenge recomputed from the record. A
-//! credential the owner removed at a higher sequence, a policy signed since
-//! the consent, or an unsigned edit produces no witness. The read is fresh
-//! for every call. The pending-store lock precedes the window-state lock,
-//! and the window-state lock is released before assertion verification.
+//! The producer reads the current owner-signed policy of the profile again,
+//! either by loading it compare-only without advancing the pin or through the
+//! caller's [`super::presence_policy::PolicyAdmission`]. It requires that
+//! policy to match the policy the caller authorizes under and the policy the
+//! receipt names. It then verifies the stored assertion again under the key
+//! that policy signs for the credential, over the challenge recomputed from
+//! the record. A credential the owner removed at a higher sequence, a policy
+//! signed since the consent, or an unsigned edit produces no witness. The
+//! read is fresh for every call. For non-admitted inbox producers, the
+//! pending-store lock precedes the window-state lock, and the window-state
+//! lock is released before assertion verification.
 
 use super::attest::load_attestation_key_bytes;
 mod durable;
@@ -117,11 +117,15 @@ pub use durable::{
     verify_durable_intent_approval,
 };
 
-/// The approval kinds a protected proof accepts, each a classic transaction
-/// whose subject is [`approval_subject_classic`] of the record's envelope.
+/// The approval kinds a protected proof accepts: classic transactions and
+/// Soroban x402 payment intents.
 ///
-/// Account creation shares the payment kind, as its approval record does.
-/// Every other record kind refuses as protected proof.
+/// Classic kinds bind [`approval_subject_classic`] on envelope-text records
+/// (version 5) or [`ClassicIntent::digest`] on intent-digest records
+/// (version 6); account creation shares [`Self::Payment`].
+/// [`Self::X402Payment`] binds [`super::subject::verified_x402_subject`]
+/// under version 5 and carries no canonical classic intent. Every other
+/// record kind refuses as protected proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApprovedKind {
@@ -169,13 +173,13 @@ pub struct ApprovalExpectation {
     pub subject: [u8; 32],
 }
 
-/// Proof that a version 5 or 6 attestation with a verified presence
-/// approves `subject`. [`verify_approval`] produces it for an envelope-text
-/// record under version 5, and [`verify_intent_approval`] for an
-/// intent-digest record under version 6. At production time, the record is
-/// live and the current owner-signed policy authorizes it.
+/// Proof that a version 5 or 6 attestation with a verified presence approves
+/// `subject`.
 ///
-/// See the module documentation for the producer and the sealing.
+/// Every producer verifies the presented attestation, the presence receipt it
+/// binds, the current owner-signed policy, and the lifetime its own
+/// documentation states. See the module documentation for producer inputs and
+/// sealing.
 /// The `profile` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616

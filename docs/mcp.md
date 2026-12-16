@@ -487,10 +487,11 @@ For retained payloads, expired, rejected, or consumed approvals keep their
 refusal while their recovery binding remains stored. A missing or collected
 linked mainnet payload follows the `approval.not_found` rule above. An off-mainnet
 binding marked collected retains its expiry refusal. A recorded terminal state stays terminal
-if the clock moves backward. Mainnet bindings last through the operation's
-waiting window; completed operations use their stored replay response.
-Off-mainnet bindings last through the original approval interval. Once such a
-binding's retention ends, the same request receives new consent. A binding that
+if the clock moves backward. Operation-linked bindings (required on protected
+profiles on either chain) last through the operation's waiting window; completed
+operations use their stored replay response. Unlinked bindings last through the
+original approval interval. Once a binding's retention ends, the same request
+receives new consent. A binding that
 no longer matches its stored approval refuses only that payment, with
 `approval.entry_inconsistent`. Legacy approvals remain usable by nonce and gain
 no recovery binding.

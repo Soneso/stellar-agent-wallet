@@ -90,19 +90,15 @@ pub struct SacFeeConsentView {
 /// Mirrors the wallet-controlled rendering in the CLI `approve --id <nonce> --profile <name>` prompt:
 /// every field here is either public on-chain data or already redacted.
 ///
-/// Serialises as a JSON object tagged with a `"kind"` discriminator
-/// (`"payment"`, `"trustline"`, `"claim"`, `"inconsistent"`, `"sign_with_passkey"`,
-/// `"register_passkey"`, `"toolset_first_invoke_gate"`, `"trustline_clawback_opt_in"`,
-/// `"rule_proposal"`, `"rejected"`), the same tagging convention as
+/// Serializes as a JSON object tagged with a `"kind"` discriminator whose
+/// value is the variant name in `snake_case`, matching
 /// `stellar_agent_stablecoin::preview::GateDecisionView`.
 ///
-/// Every value-denominated field (`amount_stroops`, `fee_stroops`,
-/// `limit_stroops`, `amount_min_stroops`, `amount_max_stroops`) is encoded as a decimal
-/// string via [`crate::wire_stroops`]: a JSON number backed by `f64` cannot
-/// represent an `i64`/`u32` stroop amount exactly once it exceeds `2^53`.
-/// `seq_num` and rule id lists are counts/ids, not value-denominated, and
-/// stay plain JSON numbers. Rust fields keep their native integer types, and
-/// only the serialized JSON encoding uses decimal strings.
+/// Every field named `*_stroops` serializes a present amount as a decimal
+/// string through [`crate::wire_stroops`] to avoid `f64` JSON precision loss.
+/// Each field's `serde` attributes decide whether `None` serializes as `null`
+/// or is omitted. Counts and IDs stay plain JSON numbers, and Rust fields keep
+/// their native integer types.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]

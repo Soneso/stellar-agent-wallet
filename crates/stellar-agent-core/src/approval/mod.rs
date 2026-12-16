@@ -1,10 +1,8 @@
 //! Wallet-owned approval spine: storage and cryptographic substrate.
 //!
 //! Provides the `stellar-agent approve --id <nonce> --profile <name>` CLI half and the MCP
-//! commit-path verifier.  Supports a kinded approval shape:
-//! `PaymentSimulated`, `TrustlineSimulated`, `ClaimSimulated`, `SignWithPasskey`, `RegisterPasskey`,
-//! `ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`, `RuleProposalSimulated`,
-//! `MppChargeSimulated`, `Rejected` and `Consumed`.
+//! commit-path verifier. Pending records carry a kinded payload defined by
+//! [`ApprovalKind`](crate::approval::ApprovalKind).
 //!
 //! # Security posture
 //!
@@ -47,8 +45,11 @@
 //! # Integration consumers
 //!
 //! - **CLI** `stellar-agent approve --id <nonce> --profile <name>`: loads the store, renders
-//!   the wallet-controlled summary, reads y/n from tty, calls
-//!   [`PendingApprovalStore::record_attestation`] on approval.
+//!   the wallet-controlled summary, and records consent through
+//!   [`attest::attest_and_persist_with_row`](crate::approval::attest::attest_and_persist_with_row).
+//!   A standard profile takes a y/n
+//!   answer or `--yes`; a protected profile runs the presence ceremony with no
+//!   prompt.
 //! - **Standard testnet MCP `_commit` verifier**: calls [`verify_attestation`]
 //!   for a version 4 scope with the caller-supplied attestation. Other scopes,
 //!   including retained protected consent, refuse with `policy.approval_required`.

@@ -33,7 +33,8 @@
 //! carry no `attestation_version` and read as version 2;
 //! [`verify_attestation`] verifies each record under the layout its stored
 //! version names, so an approval attested under version 2 still verifies on
-//! the paths that accept it. A pending approval requires version 4 (below).
+//! the paths that accept it. A pending approval requires version 4 for standard
+//! consent, or version 5 or 6 for protected consent (below).
 //!
 //! # Version 4: pending approvals name their approver
 //!
@@ -50,28 +51,27 @@
 //! `credential_id` is the canonical base64url form of the operator credential
 //! the remote listener verified. Changing the recorded approver, turning a
 //! remote approval into a local one, or deleting the approver makes the blob
-//! fail verification. Every pending-approval consumer requires version 4
-//! ([`PENDING_ATTESTATION_VERSION`]): a pending record stored under version 2
-//! or 3 does not say whether a local operator or a remote credential
-//! approved it, so it verifies nothing and the action needs fresh consent.
-//! Toolset grants are versioned on their own and keep using
-//! [`compute_attestation`] and [`AttestationScope::from_version`].
+//! fail verification. Standard pending-approval consumers require version 4
+//! ([`PENDING_ATTESTATION_VERSION`]), while protected consent requires version
+//! 5 or 6. A pending record stored under version 2 or 3 names no approver, so
+//! it verifies nothing and needs fresh consent. Toolset grants use version 3
+//! through [`compute_attestation`] and [`AttestationScope::from_version`].
 //!
-//! # Version 5: mainnet consent
+//! # Version 5: protected consent
 //!
-//! A mainnet consent is recorded under version 5
-//! ([`MAINNET_ATTESTATION_VERSION`]) with a mainnet passkey approver
-//! (`0x02`, followed by the length-prefixed credential ID) and the 32-byte
-//! digest of the stored WebAuthn presence receipt appended after the
-//! approver. [`compute_attestation_v5`] produces it. Version 4 bytes are
-//! unchanged, and a version 4 blob never verifies as version 5 or the
-//! reverse, so a local or remote approval cannot stand for a mainnet
-//! consent.
+//! Protected consent on either supported chain (mainnet or protected testnet)
+//! is recorded under version 5 ([`MAINNET_ATTESTATION_VERSION`]) for an
+//! envelope-text record. It binds a protected passkey approver (`0x02`,
+//! followed by the length-prefixed credential ID) and the 32-byte digest of
+//! the stored WebAuthn presence receipt after the approver.
+//! [`compute_attestation_v5`] produces it. Version 4 bytes are unchanged, and a
+//! version 4 blob never verifies as version 5 or the reverse, so a standard
+//! approval cannot stand for protected consent.
 //!
-//! # Version 6: mainnet consent to a canonical intent
+//! # Version 6: protected consent to a canonical intent
 //!
-//! A mainnet consent to a record whose subject kind is the canonical intent
-//! digest is recorded under version 6
+//! Protected consent on either supported chain to a record whose subject kind
+//! is the canonical intent digest is recorded under version 6
 //! ([`MAINNET_INTENT_ATTESTATION_VERSION`]). [`compute_attestation_v6`]
 //! produces version 5's preimage under the tag
 //! `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest
@@ -136,7 +136,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// process UID.
 pub const ATTESTATION_VERSION_V2: u32 = 2;
 
-/// The attestation layout this build produces: version 2's fields plus the
+/// The attestation layout for toolset grants: version 2's fields plus the
 /// approval's kind and lifetime.
 pub const ATTESTATION_VERSION: u32 = 3;
 
@@ -146,30 +146,31 @@ const ATTESTATION_TAG_V2: &[u8] = b"stellar-agent-approval-attestation:v2";
 /// HMAC domain tag of version 3.
 const ATTESTATION_TAG_V3: &[u8] = b"stellar-agent-approval-attestation:v3";
 
-/// The attestation layout every pending approval is recorded and verified
-/// under: version 3's fields plus the authenticated approver.
+/// The attestation layout for standard pending-approval consent: version 3's
+/// fields plus the authenticated local or remote approver.
 pub const PENDING_ATTESTATION_VERSION: u32 = 4;
 
 /// HMAC domain tag of version 4.
 const ATTESTATION_TAG_V4: &[u8] = b"stellar-agent-approval-attestation:v4";
 
-/// The attestation layout of a mainnet consent: version 4's fields with a
-/// mainnet passkey approver, plus the digest of the retained WebAuthn
-/// receipt. Testnet approvals keep [`PENDING_ATTESTATION_VERSION`].
+/// The attestation layout of protected envelope-text consent on either
+/// supported chain: version 4's fields with a passkey approver, plus the
+/// digest of the retained WebAuthn receipt. Standard testnet approvals use
+/// [`PENDING_ATTESTATION_VERSION`].
 pub const MAINNET_ATTESTATION_VERSION: u32 = 5;
 
 /// HMAC domain tag of version 5.
 const ATTESTATION_TAG_V5: &[u8] = b"stellar-agent-approval-attestation:v5";
 
-/// The attestation layout of a mainnet consent to a canonical intent:
-/// version 5's fields under its own tag, with the intent digest as the
-/// subject.
+/// The attestation layout of protected consent to a canonical intent on either
+/// supported chain: version 5's fields under its own tag, with the intent
+/// digest as the subject.
 pub const MAINNET_INTENT_ATTESTATION_VERSION: u32 = 6;
 
 /// HMAC domain tag of version 6.
 const ATTESTATION_TAG_V6: &[u8] = b"stellar-agent-approval-attestation:v6";
 
-/// The mainnet consent layout a record of `subject_kind` is attested under:
+/// The protected consent layout a record of `subject_kind` is attested under:
 /// [`MAINNET_ATTESTATION_VERSION`] for the envelope text and
 /// [`MAINNET_INTENT_ATTESTATION_VERSION`] for the intent digest.
 #[must_use]
@@ -186,18 +187,19 @@ const APPROVER_TAG_LOCAL: u8 = 0x00;
 /// The approver byte of a remote approval in the version 4 layout.
 const APPROVER_TAG_REMOTE: u8 = 0x01;
 
-/// The approver byte of a mainnet passkey approval in the version 5 and 6
+/// The approver byte of a protected passkey approval in the version 5 and 6
 /// layouts.
 const APPROVER_TAG_MAINNET_PASSKEY: u8 = 0x02;
 
-/// Who approved a pending approval, as its version 4 attestation
+/// Who approved a pending approval, as its version 4, 5, or 6 attestation
 /// authenticates it.
 ///
 /// Derived from the verified identity of the surface that approved, never
 /// from request input: a loopback or CLI surface records [`Self::Local`], the
 /// remote listener records [`Self::Remote`] with the credential ID its
-/// WebAuthn verification matched, and a mainnet consent records
-/// [`Self::MainnetPasskey`] with the credential ID of the verified assertion.
+/// WebAuthn verification matched, and protected consent on either supported
+/// chain records [`Self::MainnetPasskey`] with the credential ID of the
+/// verified assertion.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttestedApprover {
@@ -208,10 +210,11 @@ pub enum AttestedApprover {
         /// The canonical base64url credential ID the listener verified.
         credential_id_b64url: String,
     },
-    /// An approval credential of the owner-signed mainnet policy whose
-    /// assertion, with user presence and user verification, the wallet
-    /// verified. Valid only in the version 5 layout on an envelope-text
-    /// record and in the version 6 layout on an intent-digest record.
+    /// An approval credential of the owner-signed protected policy on either
+    /// supported chain whose assertion, with user presence and user
+    /// verification, the wallet verified. Valid only in the version 5 layout
+    /// on an envelope-text record and in the version 6 layout on an
+    /// intent-digest record.
     MainnetPasskey {
         /// The canonical base64url ID of the credential that signed.
         credential_id_b64url: String,
@@ -304,19 +307,19 @@ pub enum AttestationScope<'a> {
     /// Version 3: the record's kind and lifetime.
     V3(AttestedLifetime<'a>),
     /// Version 4: the record's kind and lifetime and its authenticated
-    /// approver. A pending testnet approval verifies under it.
+    /// approver. Standard pending-approval consent verifies under it.
     V4(AttestedLifetime<'a>, &'a AttestedApprover),
-    /// Version 5: version 4's fields with a mainnet passkey approver, plus
-    /// the digest of the presence receipt. A mainnet consent verifies under
-    /// it.
+    /// Version 5: version 4's fields with a protected passkey approver, plus
+    /// the digest of the presence receipt. Protected envelope-text consent
+    /// on either supported chain verifies under it.
     V5(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
         &'a MainnetPresenceReceipt,
     ),
     /// Version 6: version 5's fields under the version 6 tag, over the
-    /// canonical intent digest as the subject. A mainnet consent to an
-    /// intent-digest record verifies under it.
+    /// canonical intent digest as the subject. Protected intent-digest
+    /// consent on either supported chain verifies under it.
     V6(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
@@ -788,7 +791,7 @@ pub fn compute_attestation(
     )
 }
 
-/// Computes the HMAC-SHA256 attestation blob of a pending approval, version 4.
+/// Computes the HMAC-SHA256 attestation blob of a standard pending approval, version 4.
 ///
 /// Takes [`compute_attestation`]'s arguments plus the approver the approving
 /// surface verified, and authenticates all of them:
@@ -846,7 +849,8 @@ pub fn compute_attestation_v4(
     )
 }
 
-/// Computes a version 5 attestation of a mainnet consent.
+/// Computes a version 5 attestation of protected envelope-text consent on either
+/// supported chain.
 ///
 /// The preimage is version 4's with the version 5 domain tag, the mainnet
 /// passkey approver, and the receipt digest appended:
@@ -888,8 +892,8 @@ pub fn compute_attestation_v5(
     )
 }
 
-/// Computes a version 6 attestation of a mainnet consent to a canonical
-/// intent.
+/// Computes a version 6 attestation of protected consent to a canonical intent
+/// on either supported chain.
 ///
 /// The preimage is version 5's under the version 6 domain tag, with
 /// `intent_digest` in the subject slot that version 5 fills with the
@@ -930,10 +934,11 @@ pub fn compute_attestation_v6(
 
 /// Computes the blob of `scope`'s layout. [`compute_attestation`] produces
 /// version 3 for toolset grants, and [`compute_attestation_v4`] version 4
-/// for pending testnet approvals. [`compute_attestation_v5`] produces
-/// version 5 for mainnet consents, and [`compute_attestation_v6`] version 6
-/// for mainnet consents to an intent. Verification recomputes version 2 for
-/// grants stored under it.
+/// for standard pending approvals. [`compute_attestation_v5`] produces
+/// version 5 for protected envelope-text consent, and
+/// [`compute_attestation_v6`] version 6 for protected intent consent, on
+/// either supported chain. Verification recomputes version 2 for grants
+/// stored under it.
 fn compute_with_scope(
     key: &[u8; 32],
     binding: &AttestationBinding<'_>,

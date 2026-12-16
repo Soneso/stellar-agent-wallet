@@ -7,12 +7,12 @@
 //! # Platform behavior
 //!
 //! - **Linux:** stats `/proc/self`, whose owner UID is the calling process's
-//!   effective UID.  Rendered as decimal ASCII (e.g. `"1000"`).
-//! - **macOS / BSD / other Unix:** creates an ephemeral file via
-//!   `tempfile::tempfile()` and stats its owner UID.  On Unix, a freshly
-//!   created file is owned by the creating process's effective UID, which
-//!   matches the value `getuid(2)` would return for the wallet's
-//!   non-setuid invocation profile.
+//!   effective UID, and falls back to an ephemeral `tempfile::tempfile()`
+//!   stat if `/proc/self` fails. Rendered as decimal ASCII (e.g. `"1000"`).
+//! - **Other Unix (macOS, BSD, etc.):** creates an ephemeral file via
+//!   `tempfile::tempfile()` and stats its owner UID. A freshly created file
+//!   is owned by the creating process's effective UID, matching `getuid(2)`
+//!   for non-setuid invocations.
 //! - **Windows:** returns the current process token user's SID string
 //!   (for example, `"S-1-5-21-..."`) via the `stellar-agent-windows-identity`
 //!   safe wrapper around Win32 token APIs.
@@ -21,10 +21,10 @@
 //! # Why not `libc::getuid()` directly?
 //!
 //! `stellar-agent-core` uses `#![deny(unsafe_code)]`, with an exception only
-//! for the seed-page allocation module. The `/proc/self` (Linux) and
-//! `tempfile::tempfile()`
-//! (macOS / BSD) approaches avoid FFI entirely and return the same UID
-//! value `getuid(2)` would for non-setuid invocations.
+//! for the seed-page allocation module. Reading `/proc/self` (Linux, with a
+//! `tempfile::tempfile()` fallback) or `tempfile::tempfile()` (other Unix)
+//! avoids FFI and returns the same UID value `getuid(2)` would for
+//! non-setuid invocations.
 //!
 //! # Why not `current_exe()` UID?
 //!
@@ -55,26 +55,27 @@ mod platform {
 
     /// Returns the calling process's effective UID as a decimal ASCII string.
     ///
-    /// Strategy (in order):
+    /// Strategy:
     ///
-    /// 1. **Linux:** stat `/proc/self`, whose owner UID equals the calling
-    ///    process's effective UID.
-    /// 2. **macOS / BSD / other Unix:** create an ephemeral file via
-    ///    `tempfile::tempfile()` and read its owner UID.  Newly created
-    ///    files are owned by the creating process's effective UID.
-    /// 3. If both operations fail, returns
-    ///    [`ApprovalError::ProcessUidUnavailable`].  `"0"` is not used as a
+    /// 1. **Linux:** stat `/proc/self` for the process's effective UID; if that
+    ///    fails, fall back to creating an ephemeral file via
+    ///    `tempfile::tempfile()` and reading its owner UID.
+    /// 2. **Other Unix (macOS, BSD, etc.):** create an ephemeral file via
+    ///    `tempfile::tempfile()` and read its owner UID.
+    /// 3. If the platform strategy fails, returns
+    ///    [`ApprovalError::ProcessUidUnavailable`]. `"0"` is not used as a
     ///    fallback because it collides with root's UID and would allow
     ///    cross-root-replay.
     ///
     /// Uses only safe Rust (no FFI), as required outside the seed-page allocation module.
-    /// The two strategies match `getuid(2)` semantics for non-setuid
-    /// invocations, which is the wallet's invariant invocation profile.
+    /// Both mechanisms match `getuid(2)` semantics for non-setuid invocations,
+    /// which is the wallet's invariant invocation profile.
     ///
     /// # Errors
     ///
     /// Returns [`ApprovalError::ProcessUidUnavailable`] when both `/proc/self`
-    /// stat (Linux) and `tempfile::tempfile()` (other Unix) fail.
+    /// and `tempfile::tempfile()` fail on Linux, or when `tempfile::tempfile()`
+    /// fails on other Unix targets.
     pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         // Linux: /proc/self is the canonical zero-I/O path.
         #[cfg(target_os = "linux")]
@@ -148,9 +149,9 @@ mod platform {
 /// Returns the platform-stable user identity string for attestation binding.
 ///
 /// - **Unix:** numeric effective UID of the calling process, rendered as
-///   decimal ASCII.  Derived from `/proc/self` on Linux or an ephemeral
-///   `tempfile` on macOS/BSD; both match `getuid(2)` semantics for
-///   non-setuid invocations.
+///   decimal ASCII. Derived from `/proc/self` with a `tempfile` fallback on
+///   Linux, or from an ephemeral `tempfile` on other Unix targets; both
+///   match `getuid(2)` semantics for non-setuid invocations.
 /// - **Windows:** current process token user's SID string.
 /// - **Other non-Unix:** stable stub `"non-unix-stub"`.
 ///
@@ -179,24 +180,16 @@ pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
 // ApproverIdentity
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The identity the attestation binds: a cross-account-on-host non-replay
-/// discriminant fed into the attestation HMAC preimage.
+/// The caller identity checked when loading and validating a pending approval.
 ///
-/// This is an abstraction over the identity input, not a hard-wired
-/// `process_uid_for_attestation()` call inside the attest path: callers
-/// (the CLI today; a future server-driven approve surface) construct a
-/// value of this type and pass it to [`super::attest::load_and_validate_entry`].
-/// The OS uid is the only current binding.
+/// [`Self::OsUid`] carries an OS user identity; [`Self::PasskeyCredential`]
+/// carries a passkey credential ID and its verification witness. Callers pass
+/// the identity to [`super::attest::load_and_validate_entry`]. Comparison
+/// semantics live in [`Self::matches_entry_process_uid`] and
+/// [`Self::is_authorized_for_entry`].
 ///
-/// `#[non_exhaustive]`: a remote-approval mode binds a credential-provenance
-/// identity (a WebAuthn/passkey assertion) instead of an OS user id. That
-/// lands as a **second** variant here. Both the entry-side parked identity
-/// and the comparison semantics for matching a caller's identity against it
-/// live behind this type ([`Self::matches_entry_process_uid`],
-/// [`Self::is_authorized_for_entry`]), so a new variant only has to teach
-/// this type how to compare itself; it does not require reopening
-/// `load_and_validate_entry` or the HMAC preimage construction in
-/// `attestation.rs`.
+/// `#[non_exhaustive]` requires downstream `match` expressions to include a
+/// wildcard arm so future variants can be added without breaking them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApproverIdentity {
@@ -235,12 +228,12 @@ pub enum ApproverIdentity {
         /// [`Self::from_verified_passkey_assertion`].
         credential_id_b64url: String,
 
-        /// Proof that a WebAuthn assertion for `credential_id_b64url` was
-        /// verified before this identity was constructed.
+        /// Witness recording that the caller verified a WebAuthn assertion for
+        /// `credential_id_b64url` before constructing this identity.
         ///
-        /// This field's type has no public constructor outside test builds
-        /// (see [`VerifiedPasskeyAssertion`]), so holding one is only
-        /// possible by having gone through assertion verification.
+        /// Callers mint this witness through [`VerifiedPasskeyAssertion::new_verified`]
+        /// only after assertion verification succeeds; see
+        /// [`VerifiedPasskeyAssertion`] for the caller contract.
         verification_witness: VerifiedPasskeyAssertion,
     },
 }
@@ -249,11 +242,12 @@ impl ApproverIdentity {
     /// Constructs a [`Self::PasskeyCredential`] identity from a verified
     /// WebAuthn assertion.
     ///
-    /// Consuming a [`VerifiedPasskeyAssertion`] is the only way to obtain
-    /// this variant: there is no constructor that skips verification.
-    /// `credential_id_b64url` MUST be the credential ID the verifier itself
-    /// matched, never a value read from request input independent of the
-    /// verification that produced `verification_witness`.
+    /// Every `PasskeyCredential` value carries a witness;
+    /// [`Self::from_verified_passkey_assertion`] builds one from a witness and
+    /// a credential ID. Callers must verify the WebAuthn assertion before
+    /// minting that witness. `credential_id_b64url` MUST be the credential ID
+    /// the verifier itself matched, never a value read from request input
+    /// independent of the verification that produced `verification_witness`.
     #[must_use]
     pub fn from_verified_passkey_assertion(
         credential_id_b64url: impl Into<String>,
@@ -328,24 +322,22 @@ impl ApproverIdentity {
 // VerifiedPasskeyAssertion
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Non-forgeable evidence that a WebAuthn assertion for a specific passkey
-/// credential has already been verified, bound to one specific pending
-/// approval's nonce.
+/// Witness recording that a caller verified a WebAuthn assertion for a
+/// passkey credential, bound to one pending approval's nonce.
 ///
 /// # Construction discipline
 ///
-/// Both fields of this type are private to this module. No other module
-/// (even within this crate) can construct a value of this type by writing a
-/// struct literal; the only way is through an associated function of this
-/// type. The only associated function available outside test builds,
-/// [`Self::new_verified`], is called by the remote-approval HTTP layer only
-/// after a successful WebAuthn assertion verification; there is no non-test
-/// path in this crate that mints a witness without verifying an assertion
-/// first.
+/// The field of this type is private to this module, so construction uses
+/// an associated function of this type. Outside `cfg(test)` and
+/// `feature = "test-helpers"`, construction goes through
+/// [`Self::new_verified`], which is `pub` and accepts any `Ok(())` its
+/// caller passes. The type therefore records the caller's claim that
+/// verification ran; the documented caller duty carries the verification
+/// guarantee.
 ///
-/// [`ApproverIdentity::PasskeyCredential`] can only be built by consuming a
-/// value of this type ([`ApproverIdentity::from_verified_passkey_assertion`]),
-/// so a `PasskeyCredential` identity can never be minted without one.
+/// Every `PasskeyCredential` value carries a witness;
+/// [`ApproverIdentity::from_verified_passkey_assertion`] builds one from a
+/// witness and a credential ID.
 ///
 /// # Entry-binding invariant
 ///
@@ -376,11 +368,9 @@ impl VerifiedPasskeyAssertion {
     /// Mints a witness bound to `approval_nonce` without running WebAuthn
     /// assertion verification.
     ///
-    /// Exists only to exercise [`ApproverIdentity::PasskeyCredential`] gate
-    /// behavior in isolation from the verification pipeline. Compiled only
-    /// under `#[cfg(test)]` or the `test-helpers` feature; a production
-    /// release build never includes this function, so it cannot be reached
-    /// outside a test binary.
+    /// Compiled only under `cfg(test)` or `feature = "test-helpers"`. Normal
+    /// builds without `test-helpers` omit this function; enabling
+    /// `test-helpers` exposes it in debug and release builds alike.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn new_for_test(approval_nonce: impl Into<String>) -> Self {
@@ -389,26 +379,20 @@ impl VerifiedPasskeyAssertion {
         }
     }
 
-    /// Mints a witness bound to `approval_nonce` by consuming the `Result` a
-    /// WebAuthn assertion verifier returned, over a challenge bound to that
-    /// nonce.
+    /// Mints a witness bound to `approval_nonce` when `verification_result` is
+    /// `Ok(())`, returning `None` for `Err`.
     ///
-    /// This is the only production (non-test-gated) constructor of this
-    /// type, and it takes the literal `Result` a verifier such as
-    /// `stellar_agent_smart_account::webauthn::pre_verify_assertion` returns,
-    /// generic over the error type so this crate (which must not depend on
-    /// `stellar-agent-smart-account`; the dependency runs the other way)
-    /// never needs to name it. Returns `None` when `verification_result` is
-    /// `Err`, so a caller cannot mint a witness by merely asserting success;
-    /// it must hold an actual `Ok(())` produced by calling the verifier.
+    /// This `pub` constructor is generic over `E` and accepts any `Ok(())` its
+    /// caller passes without checking that a verifier produced it. The witness
+    /// records the caller's claim that WebAuthn assertion verification ran, and
+    /// the caller duty below carries that guarantee.
     ///
-    /// Callers MUST call this only with the result of verifying an assertion
-    /// over a challenge that a server derived from the PARKED
-    /// pending-approval entry identified by `approval_nonce`, never from a
-    /// request-supplied value taken independent of that derivation. See the
-    /// entry-binding invariant on the type docs: `approval_nonce` here is
-    /// what [`ApproverIdentity::is_authorized_for_entry`] later compares
-    /// against the nonce of the entry actually being decided.
+    /// Callers must pass only the result of verifying an assertion over a
+    /// challenge derived from the parked pending-approval entry identified by
+    /// `approval_nonce`, never from a request-supplied value taken
+    /// independently. See the entry-binding invariant on the type docs:
+    /// `approval_nonce` is what [`ApproverIdentity::is_authorized_for_entry`]
+    /// compares against the entry being decided.
     #[must_use]
     pub fn new_verified<E>(
         approval_nonce: impl Into<String>,

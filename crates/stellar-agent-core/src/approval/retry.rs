@@ -31,14 +31,13 @@ pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 /// first attempt without retrying, since retrying would not change the
 /// outcome.
 ///
-/// `attempts` is clamped to at least `1`. The backoff sleep is a plain
-/// [`std::thread::sleep`]: this function is synchronous and, at the default
-/// `5 x 20ms` settings, blocks its caller for at most 80ms across the four
-/// inter-attempt sleeps in the worst case (every attempt but the last
-/// observes the lock held). Call sites inside an async tool handler already
-/// perform the same class of blocking synchronous file I/O for the store
-/// open, insert, and persist calls this function wraps; the bounded retry
-/// keeps that same profile rather than introducing a new one.
+/// Runs at least one attempt even when `attempts` is `0`. Backoff uses
+/// [`std::thread::sleep`] with no elapsed-time deadline. At the default
+/// `5 x 20ms` settings, the four inter-attempt sleeps request 80ms of
+/// backoff, plus scheduling jitter and synchronous open I/O. Call sites inside
+/// an async tool handler already perform the same class of blocking synchronous
+/// file I/O for the store open, insert, and persist calls this function wraps;
+/// the bounded retry keeps that same profile rather than introducing a new one.
 ///
 /// # Errors
 ///
