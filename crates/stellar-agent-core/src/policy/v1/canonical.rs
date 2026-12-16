@@ -82,8 +82,9 @@ use crate::policy::PolicyError;
 /// # Errors
 ///
 /// Returns [`PolicyError::PolicyFileParseFailed`] when `toml_text` is not valid
-/// TOML, is missing the required `version` or `scope` keys, or holds both
-/// `[protections]` and `[mainnet]`.
+/// TOML, lacks a field that canonicalization requires, or holds a field whose
+/// shape canonicalization rejects. A version 2 document holding both
+/// `[protections]` and `[mainnet]` also fails here.
 ///
 /// # Examples
 ///

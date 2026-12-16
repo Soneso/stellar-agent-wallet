@@ -52,10 +52,11 @@
 //!
 //! # KNOWN_ISSUER logic
 //!
-//! Extracts `args["asset"]`; for non-native assets (`"CODE:G…issuer"`) the
-//! issuer G-strkey is matched against the allowlist entries of the form
-//! `"CODE:Gissuer"`.  A native-asset payment passes through (no issuer to
-//! check).
+//! Reads each checked leg's asset from [`crate::policy::v1::ValueEffects`],
+//! falling back to `args["asset"]` only when `classify_value` returns
+//! `NotApplicable`. For non-native assets (`"CODE:G...issuer"`), the issuer
+//! G-strkey matches allowlist entries written as either `"CODE:Gissuer"` or a
+//! bare issuer G-strkey. Native assets pass through.
 //!
 //! ## Debit-only scoping (default) and the `gate_inflows` opt-in
 //!
@@ -192,7 +193,7 @@ thread_local! {
 pub enum CounterpartyKind {
     /// A classic or muxed Stellar account address (G or M strkey).
     GAccount,
-    /// A Soroban contract address (C-strkey).
+    /// A Soroban contract or muxed contract address (C or W strkey).
     CAccount,
     /// The issuer of the asset being transferred (G-strkey).
     KnownIssuer,
@@ -442,8 +443,9 @@ const UNLISTED_APPROVAL_REASON: &str =
 pub struct CounterpartyAllowlistCriterion {
     /// Counterparty dimensions to check.
     kinds: Vec<CounterpartyKind>,
-    /// Approved counterparty entries.  For `G_ACCOUNT`/`C_ACCOUNT` these are
-    /// strkeys; for `KNOWN_ISSUER` these are `"CODE:Gissuer"` strings.
+    /// Approved counterparty entries. For `G_ACCOUNT`/`C_ACCOUNT` these are
+    /// strkeys; for `KNOWN_ISSUER` these are `"CODE:Gissuer"` strings or bare
+    /// issuer G-strkeys.
     allowlist: Vec<String>,
     /// `KNOWN_ISSUER`-only opt-in: when `true`, evaluates every leg of the
     /// descriptor (debit and inflow alike) instead of debit legs only.  See
@@ -697,8 +699,15 @@ impl Criterion for CounterpartyAllowlistCriterion {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the destination
-    /// field is missing or is not a valid strkey.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] for a missing
+    /// raw-argument `args["destination"]`, an invalid destination or issuer
+    /// strkey, an unresolvable debit amount in budget mode, or a state-store
+    /// failure. A missing leg destination in
+    /// [`crate::policy::v1::ValueEffects`] denies with
+    /// [`DenyReason::CounterpartyDenied`] instead. Budget mode also returns
+    /// [`PolicyError::AccountingOverflow`] or
+    /// [`PolicyError::AccountingInvalid`] on checked-sum overflow or invalid
+    /// accounting state.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         Ok(match self.outcome(ctx)? {
             Outcome::Pass => None,

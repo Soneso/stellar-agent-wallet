@@ -30,13 +30,12 @@
 //!
 //! ## Caller contract for `verify`
 //!
-//! The `profile` name is not used inside `verify` itself; it is supplied by
-//! the caller in [`crate::policy::v1::loader::load_signed_policy`] when constructing the
-//! [`crate::policy::PolicyError::OwnerSignatureInvalid`] error variant.
-//! `verify` returns a generic `()` on success or
-//! [`crate::policy::PolicyError::OwnerSignatureInvalid`] with the caller-
-//! supplied profile name on failure.  The split avoids coupling `signature.rs`
-//! to the loader's profile-name plumbing while preserving the typed error.
+//! `verify` returns `()` on success. On failure, it copies the
+//! caller-supplied `profile` string into
+//! [`crate::policy::PolicyError::OwnerSignatureInvalid`] with
+//! `rules_with_signed_optional_keys` empty; callers such as
+//! [`crate::policy::v1::loader::load_signed_policy`] may populate
+//! `rules_with_signed_optional_keys` when returning the error.
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 

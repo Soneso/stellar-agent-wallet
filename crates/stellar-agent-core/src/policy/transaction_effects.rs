@@ -487,7 +487,7 @@ fn validate_amounts(tx: &Transaction) -> Result<(), TransactionEffectsError> {
 /// Decodes the fee and operation effects a caller-supplied transaction authorizes.
 ///
 /// `wallet` identifies the profile's base account key; `None` counts every source as the wallet.
-/// `network_passphrase` names the profile's network and has no effect on classic asset decoding.
+/// `_network_passphrase` is retained for API compatibility and is ignored during decoding.
 /// Every token leg carries the signed memo in its arguments and [`ValueEffects::memo`].
 /// A transaction without a memo supplies [`ClassicMemo::None`].
 ///

@@ -187,9 +187,10 @@ fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// 1. The top level, against the key set of the document's `version`: a
 ///    version 2 document also accepts `sequence`, `engine`, and one of
 ///    `mainnet` or `protections` (both together are refused).
-/// 2. The `[protections]` or `[mainnet]` table, then its
-///    `cross_check_thresholds` table, whose keys must be `native` or a pinned
-///    asset identity.
+/// 2. The `[protections]` or `[mainnet]` table, each entry of
+///    `approval_credentials` for unknown fields, and then its
+///    `cross_check_thresholds` table (whose keys must be `native` or a pinned
+///    asset identity).
 /// 3. The `[signature]` and `[owner_rotation]` tables.
 /// 4. Each rule of a `[[rules]]` array or an inline `rules = [...]` array in
 ///    order, with its `match` table and its criteria (whether an inline
@@ -207,7 +208,10 @@ fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// locations are `rule[1]`, `rule[2].criteria[0]`,
 /// `rule[2].criteria[0].unlisted`, `rule[2].criteria[0].bindings[1]`, `mainnet`,
 /// `mainnet.cross_check_thresholds`, `signature`, `owner_rotation`, and no
-/// location for a top-level key. The rejected key is never part of the detail.
+/// location for a top-level key. Unknown keys in `approval_credentials`
+/// entries report the fixed detail
+/// `mainnet.approval_credentials contains an unknown field`. The rejected key
+/// is never part of the detail.
 ///
 /// [`crate::policy::v1::loader::load_signed_policy`] runs this check before it
 /// verifies the owner signature.

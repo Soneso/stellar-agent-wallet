@@ -34,24 +34,17 @@
 //! `PolicyStateStore::append`.  This decoupling keeps the evaluator
 //! side-effect-free and avoids double-counting on re-evaluation.
 //!
-//! # Tool argument parsing
+//! # Value sizing
 //!
-//! For `stellar_pay` / `stellar_pay_commit`: reads `args["amount_stroops"]`
-//! (a decimal string; a legacy JSON number is tolerated for version-crossing)
-//! and `args["asset"]` (e.g. `"native"` or `"CODE:Gissuer"`). Falls back to
-//! the legacy `args["amount"]` (a decimal with the asset's unit) only when
-//! `amount_stroops` is absent. Production simulate-time `args_value` and
-//! commit-time `authoritative_args` carry `amount_stroops`.
+//! Evaluation is driven by the typed value descriptor in `ctx.value` via
+//! [`crate::policy::v1::value::classify_value`]. It sums every debit leg whose
+//! asset matches this criterion under
+//! [`crate::policy::v1::asset_equivalence::assets_equivalent`].
 //!
-//! For `stellar_create_account` / `stellar_create_account_commit`: reads
-//! `args["starting_balance_stroops"]` the same way (falling back to the
-//! legacy `args["starting_balance"]`) and treats the asset as implicitly
-//! native.
-//!
-//! For other tools: the criterion is driven entirely by the typed value
-//! descriptor ([`crate::policy::v1::value::classify_value`]); it applies to
-//! any `MovesValue` tool whose descriptor resolves debit legs in the
-//! configured asset (see [`crate::policy::v1::value`]).
+//! Read-only calls are not applicable unless a single-call `MovesValue` tool
+//! lacks populated value effects, which fails closed with
+//! [`DenyReason::UnsizableValueEffect`]. Opaque calls also fail closed with
+//! [`DenyReason::UnsizableValueEffect`].
 //!
 
 use crate::policy::v1::EvalContext;
@@ -70,8 +63,9 @@ use crate::policy::{DenyReason, PolicyError};
 /// Parsed rolling-window duration for the per-period cap.
 ///
 /// Constructed from the TOML `window` string field via [`Window::parse`].
-/// Stores the window as seconds for key derivation and as milliseconds for
-/// state-store eviction.
+/// Stores the window duration in seconds (`secs`) and its canonical string
+/// label (`label`); [`Self::as_secs`] returns the seconds value used for
+/// key derivation and eviction.
 ///
 /// # Examples
 ///
@@ -255,15 +249,20 @@ impl Criterion for PerPeriodCapCriterion {
 
     /// Evaluates the per-period cap.
     ///
-    /// Returns `Ok(None)` when the criterion does not apply (unrecognised tool
-    /// or asset mismatch).  Returns `Ok(Some(DenyReason::PerPeriodCapExceeded))`
-    /// when adding the attempted amount would exceed the cap.
+    /// Returns `Ok(None)` when the call is not applicable or has no debit leg
+    /// matching the configured asset. Denies with
+    /// [`DenyReason::UnsizableValueEffect`] for opaque or unpopulated
+    /// `MovesValue` calls, [`DenyReason::PerPeriodCapOverflow`] when a sum
+    /// overflows before the attempt is added to the recorded usage, and
+    /// [`DenyReason::PerPeriodCapExceeded`] when the total exceeds
+    /// `max_stroops` or adding the attempt to the recorded usage overflows.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when:
-    /// - The required amount field is missing or unparseable.
-    /// - The state store detects clock skew exceeding 30 seconds.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
+    /// lacks `asset` or a matching debit leg lacks `amount`, or when the state
+    /// store returns an error other than `SumOverflow` (such as lock poisoning,
+    /// clock skew, or horizon overflow).
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let sum =
             match checked_asset_debit_sum(ctx, &self.asset, self.kind(), &self.overflow_refusal())?

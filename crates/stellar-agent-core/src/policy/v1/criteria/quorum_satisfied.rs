@@ -34,9 +34,9 @@
 //! rather than directly consuming `AuthorizationInfo` from
 //! `stellar-agent-smart-account`.  This avoids a circular dependency:
 //! `stellar-agent-smart-account` depends on `stellar-agent-core`, so
-//! `stellar-agent-core` cannot depend on `stellar-agent-smart-account`.  The
-//! concrete adapter that impls `QuorumView` lives in `stellar-agent-mcp`'s
-//! `policy_adapter` module where both crates are in scope.
+//! `stellar-agent-core` cannot depend on `stellar-agent-smart-account`.
+//! Dispatch must inject a concrete `QuorumView` where both crates are in scope;
+//! shipped CLI and MCP paths do not supply one today.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;

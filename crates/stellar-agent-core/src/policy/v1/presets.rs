@@ -723,8 +723,8 @@ fn rate_limits(per_minute: u32, per_hour: u32) -> [String; 2] {
 ///   the per-payment cap, a chosen total budget adds `total_budget`, and the
 ///   two pay tools add the balance floor.
 /// - Each payment rule's counterparty criterion selects `G_ACCOUNT` and
-///   `C_ACCOUNT` with an empty allowlist, so G, M, and C recipients share one
-///   list. No listed recipient is paid until one is added.
+///   `C_ACCOUNT` with an empty allowlist, so G, M, C, and W recipients share
+///   one list. No listed recipient is paid until one is added.
 /// - A chosen unlisted budget writes the same `unlisted` table text on every
 ///   payment rule. Equal tables share one counter per asset, so one budget
 ///   bounds `stellar_pay`, `stellar_pay_commit`, and both x402 tools
@@ -826,14 +826,14 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
 }
 
 /// Adds a recipient to lists selecting its destination kind. G and M join
-/// `G_ACCOUNT` lists; C joins `C_ACCOUNT` lists. This is how the engine
-/// classifies a destination. An M entry covers only its own mux id. A list that already
-/// names it is unchanged. The result is an unsigned body; it takes effect
-/// once the owner signs it.
+/// `G_ACCOUNT` lists; C and W join `C_ACCOUNT` lists. This is how the engine
+/// classifies a destination. An M or W entry covers only its own mux id. A
+/// list that already names the exact recipient is unchanged. The result is an
+/// unsigned body; it takes effect once the owner signs it.
 ///
 /// # Errors
 /// Returns [`PresetError::Invalid`] when `body` is not a policy body, when
-/// `recipient` is not a G, M, or C address, or when no list of `body`
+/// `recipient` is not a G, M, C, or W address, or when no list of `body`
 /// checks its kind.
 ///
 /// # Examples
@@ -1737,8 +1737,10 @@ pub struct Counter {
     /// `amount` for a period cap, `total` for a total budget, `unlisted` for
     /// an unlisted budget, or `calls` for a rate limit.
     pub kind: &'static str,
-    /// The bucket the counter is keyed by: the asset identifier as written,
-    /// `unlisted:<identifier>`, or `rate_limit`.
+    /// The bucket the counter is keyed by: the normalized asset identifier
+    /// (`asset_normalise`) for period caps, the canonical identity
+    /// (`total_budget_identity`) for total budgets,
+    /// `unlisted:<canonical_identity>` for unlisted budgets, or `rate_limit`.
     pub identifier: String,
     /// The window, or `total` for the total budget.
     pub window: String,
@@ -1937,8 +1939,8 @@ pub struct SpendingSummary {
     pub max_fee_per_classic_operation_xlm: Option<String>,
     /// The configured contract total cap and its verified or default provenance.
     pub contract_transfer_fee_cap: ContractTransferFeeReport,
-    /// The balance floor in XLM, agreed over the payment tools whose rule
-    /// carries one and that pay; see `balance_floors` when it differs.
+    /// The balance floor in XLM, agreed over paying non-x402 tools whose rule
+    /// carries a floor; see `balance_floors` when tools differ.
     pub balance_floor_xlm: Agreed<String>,
     /// The balance floor of each payment tool.
     pub balance_floors: Vec<ToolFloor>,
@@ -3171,22 +3173,24 @@ pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<
 /// counterparty criterion, listed or by that criterion's unlisted mode. The
 /// treatments combine: a denial denies, an `approval` mode escalates, and a
 /// `budget` mode bounds the payment by the budget. As in the engine, the G
-/// and C kinds are alternatives. A criterion lists a G, M, or C recipient
+/// and C kinds are alternatives. A criterion lists a G, M, C, or W recipient
 /// when its `kinds` select the recipient's kind. Its allowlist must also
-/// hold the recipient or, for an M address, its base G. A rule without a
-/// counterparty criterion admits every recipient, reported as
+/// hold the recipient or, for an M or W address, its base G or C address. A
+/// rule without a counterparty criterion admits every recipient, reported as
 /// `unrestricted`. A rule's floor is its highest floor. On mainnet an x402
 /// floor is a funding condition on the payer's observed balance; off
 /// mainnet an x402 rule with a floor denies every call, since x402 tools
 /// evaluate there without an account view.
 ///
-/// The evaluation keeps one counter per asset identifier as written and per
-/// window, and one per identifier for the total budget. Every window a rule
-/// caps is stated. A tool's bound in a window is its tightest cap: a cap
-/// whose window covers it, a shorter cap times the number of its windows
-/// that fit, or the total budget. The asset's bound is stated only when it
-/// holds exactly: one value when the tools agree on a shared counter, the
-/// sum when separate counters bind independent tools, else per tool.
+/// Period caps use one counter per normalized asset identifier
+/// (`asset_normalise`) and window. Total budgets use one counter per canonical
+/// asset identity (`total_budget_identity`), and unlisted budgets use one per
+/// `unlisted:<canonical_identity>` and window. Every window a rule caps is stated. A tool's bound in a window is its tightest
+/// cap: a cap whose window covers it, a shorter cap times the number of its
+/// windows that fit, or the total budget. The asset's bound is stated only
+/// when it holds exactly: one value when the tools agree on a shared
+/// counter, the sum when separate counters bind independent tools, else per
+/// tool.
 #[must_use]
 pub fn summarize(
     body: &DocumentMut,

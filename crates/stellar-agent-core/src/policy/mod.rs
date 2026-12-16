@@ -45,10 +45,6 @@
 //! validate (`BuildRegistryError::DuplicateRegistration` is the canonical
 //! example). Runtime dispatch errors (e.g. `tools/call` JSON-RPC error
 //! responses) live in the consuming crate (`stellar-agent-mcp::server`).
-//!
-//! # Sub-modules
-//!
-//! - [`crate::policy::v1`]: `PolicyEngineV1` typed-criteria evaluator.
 
 use crate::{approval::ApprovalError, profile::schema::Profile};
 
@@ -61,10 +57,9 @@ pub mod advisory;
 
 /// `PolicyEngineV1` typed-criteria evaluator.
 ///
-/// Implements [`PolicyEngine`] over the typed schema (per-tx cap, per-period
-/// cap, rate limit, counterparty allowlist, minimum-reserve guard, Soroban
-/// resource-fee cap).  Replaces [`NoopPolicyEngine`] at runtime when
-/// `profile.policy.engine = PolicyEngineKind::V1`.
+/// Implements [`PolicyEngine`] over the typed criteria in [`v1::criteria`].
+/// Replaces [`NoopPolicyEngine`] when `profile.policy.engine` is
+/// `PolicyEngineKind::V1`.
 pub mod v1;
 
 /// The policy pin: the sequence, digest, and owner of the signed policy a
@@ -72,8 +67,8 @@ pub mod v1;
 /// store's lock.
 pub mod pin;
 
-/// The exclusive lock over one profile's policy window-state store, shared by
-/// the store, its authorization ledger, and the policy pin.
+/// Shared and exclusive advisory locks over one window-state keyring entry's
+/// lock file, shared by the store, its authorization ledger, and the policy pin.
 pub mod state_lock;
 
 /// Value effects of caller-supplied transaction envelopes.
@@ -381,8 +376,8 @@ pub struct ToolDescriptor {
 /// iterates `inventory::iter::<McpToolRegistration>()` at startup to build the
 /// tool registry.
 ///
-/// All fields are `&'static str` / `bool`: no heap allocation at the
-/// registration site.
+/// Every field is `Copy` and `'static`, so a registration needs no heap
+/// allocation.
 ///
 /// # Invariants
 ///
@@ -648,9 +643,11 @@ pub enum DenyReason {
     },
     /// A counterparty was not on the allowlist.
     ///
-    /// `kind` is the counterparty kind tag (`"ADDRESS"`, `"HOME_DOMAIN"`,
-    /// `"SEP10_IDENTITY"`, or `"ONE_TIME_ADDRESS"`).  `value` holds the
-    /// raw G-strkey or domain; redact at the `dispatch_gate` formatter.
+    /// `kind` is the evaluated
+    /// [`crate::policy::v1::criteria::counterparty_allowlist::CounterpartyKind::tag`]
+    /// string for the failing check. `value` holds the raw destination or
+    /// issuer strkey, lowercase domain, diagnostic text, or an empty string
+    /// when unavailable. Redact strkeys at the `dispatch_gate` formatter.
     CounterpartyDenied {
         /// The counterparty kind tag.
         kind: String,
@@ -659,7 +656,8 @@ pub enum DenyReason {
     },
     /// The operation would leave the account below the Stellar minimum reserve.
     MinimumReserveBreached {
-        /// Required reserve in stroops (2 + subentry_count) × base_reserve.
+        /// Required reserve in stroops: the observed account reserve plus
+        /// newly opened subentry reserves and any configured margin.
         ///
         /// `i128` because the debit that produced this figure may include an
         /// i128 token quantity; serialized as a decimal string at the wire
@@ -695,8 +693,10 @@ pub enum DenyReason {
     ExplicitRuleDeny,
     /// The counterparty kind is not supported by this engine version.
     ///
-    /// Forward-compat for counterparty kinds not yet handled by the typed
-    /// criteria surface (e.g. `SEP10_IDENTITY`, `HOME_DOMAIN`, `ONE_TIME_ADDRESS`).
+    /// Returned for reserved
+    /// [`crate::policy::v1::criteria::counterparty_allowlist::CounterpartyKind`]
+    /// tags not evaluated by the typed criteria surface (such as
+    /// `SEP10_IDENTITY` and `ONE_TIME_ADDRESS`).
     CounterpartyKindUnsupported {
         /// The unsupported kind tag.
         kind: String,
@@ -731,7 +731,7 @@ pub enum DenyReason {
     // ── Bundle-level criteria ──────────────────────────────────────────────
     /// The number of inner invocations in a multicall bundle exceeded the cap.
     ///
-    /// Wire code: `policy.inner_invocation_count_cap_exceeded`.
+    /// Wire code: `policy.deny.inner_invocation_count_cap_exceeded`.
     InnerInvocationCountCapExceeded {
         /// The configured maximum number of inner invocations.
         max: u32,
@@ -741,7 +741,7 @@ pub enum DenyReason {
 
     /// The aggregate transfer amount across a multicall bundle exceeded the cap.
     ///
-    /// Wire code: `policy.bundle_aggregate_cap_exceeded`.
+    /// Wire code: `policy.deny.bundle_aggregate_cap_exceeded`.
     BundleAggregateCapExceeded {
         /// The asset filter for the cap, or `None` for a cross-asset cap.
         asset: Option<String>,
@@ -754,7 +754,7 @@ pub enum DenyReason {
     /// A multicall bundle contains an inner operation with an unrecognised ABI
     /// shape (`InnerOpDescriptor::Generic`).
     ///
-    /// Wire code: `policy.bundle_contains_generic_kind`.
+    /// Wire code: `policy.deny.bundle_contains_generic_kind`.
     BundleContainsGenericKind {
         /// The index of the first Generic inner in the bundle.
         inner_index: u32,
@@ -766,7 +766,7 @@ pub enum DenyReason {
     /// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] when an inner
     /// operation's per-inner evaluation returns a deny.
     ///
-    /// Wire code: `policy.bundle_denied`.
+    /// Wire code: `policy.deny.bundle_denied`.
     BundleDenied {
         /// The index of the inner that was denied.
         inner_index: u32,
@@ -777,7 +777,7 @@ pub enum DenyReason {
     // ── Quorum-satisfaction criterion ─────────────────────────────────────
     /// The proposed signer set did not satisfy the declared quorum.
     ///
-    /// Wire code: `policy.quorum_not_satisfied`.
+    /// Wire code: `policy.deny.quorum_not_satisfied`.
     ///
     /// Produced by `quorum_satisfied::QuorumSatisfiedCriterion` when
     /// `ctx.quorum.groups_short_by()` returns a non-empty slice.
@@ -795,7 +795,7 @@ pub enum DenyReason {
     /// The destination account's on-chain `home_domain` has no live binding
     /// in the counterparty cache. `counterparty refresh` renews the binding.
     ///
-    /// Wire code: `policy.home_domain_not_resolved`.
+    /// Wire code: `policy.deny.home_domain_not_resolved`.
     ///
     /// Produced by `home_domain_resolved::HomeDomainResolvedCriterion`
     /// when `ctx.counterparty_cache.has_resolved(home_domain)` returns
@@ -815,7 +815,7 @@ pub enum DenyReason {
     // ── SEP-10 session criterion ───────────────────────────────────────
     /// No active SEP-10 session exists for the given account.
     ///
-    /// Wire code: `policy.sep10.session_missing`.
+    /// Wire code: `policy.deny.sep10.session_missing`.
     ///
     /// Produced by `sep10_session_active::Sep10SessionActiveCriterion`
     /// when `ctx.sep10_sessions.is_active(account_id, now_unix)` returns
@@ -836,7 +836,7 @@ pub enum DenyReason {
     // ── SEP-45 session criterion ───────────────────────────────────────
     /// No active SEP-45 session exists for the given contract account.
     ///
-    /// Wire code: `policy.sep45.session_missing`.
+    /// Wire code: `policy.deny.sep45.session_missing`.
     ///
     /// Produced by `sep45_session_active::Sep45SessionActiveCriterion`
     /// when `ctx.sep45_sessions.is_active(contract_id, now_unix)` returns
@@ -1361,14 +1361,13 @@ pub enum PolicyError {
     /// verifies a policy that can authorize mainnet writes.
     #[error("policy.engine_unavailable: test_owner_key")]
     TestOwnerKeyRefused,
-    /// The full policy engine is not yet implemented.
+    /// No full policy engine is configured for a destructive tool on a
+    /// mainnet profile.
     ///
-    /// Returned by [`NoopPolicyEngine`] for destructive tools on mainnet
-    /// profiles.  The MCP dispatch site propagates this as
+    /// Returned when [`NoopPolicyEngine`] handles a destructive tool on a
+    /// mainnet profile. Configure [`crate::policy::v1::PolicyEngineV1`] to
+    /// evaluate mainnet writes; dispatch maps this variant to
     /// `policy.engine_required`.
-    ///
-    /// Returned by [`NoopPolicyEngine`] when no full policy engine is configured.
-    /// Substitute a real `PolicyEngine` implementation to enable mainnet writes.
     #[error(
         "policy engine not implemented for mainnet destructive tools; \
          configure a full policy engine to enable mainnet writes \
@@ -1587,22 +1586,23 @@ impl PolicyError {
 // PolicyEngine trait
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Binding mechanism for the mainnet MCP write-tools gate.
+/// Binding mechanism for policy evaluation at tool dispatch gates.
 ///
-/// Every `tools/call` dispatch unconditionally calls
-/// `policy_engine.evaluate(tool, args, profile)`.  The registered
-/// implementation is chosen at process start: [`NoopPolicyEngine`] is the
-/// default when no engine is configured, and [`crate::policy::v1::PolicyEngineV1`]
-/// is the typed-criteria evaluator.
+/// Dispatch evaluates calls through [`PolicyEngine::evaluate_in_snapshot`] or
+/// the `evaluate*` methods on this trait. The registered implementation is
+/// chosen at process start: [`NoopPolicyEngine`] when no full engine is
+/// configured, or [`crate::policy::v1::PolicyEngineV1`] for typed-criteria
+/// evaluation.
 ///
 /// Implementations MUST be `Send + Sync` because the `PolicyEngine` is held as
 /// `Arc<dyn PolicyEngine>` in the MCP server process.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError`] when the policy engine denies the tool call.  The
-/// caller maps `Err(PolicyError::NotImplemented)` to the `policy.engine_required`
-/// wire-format error code.
+/// Policy denials return `Ok(Decision::Deny(_))`. Methods return
+/// [`PolicyError`] when the engine cannot evaluate the call, such as
+/// configuration, state-store, accounting, or evaluation failures. Callers map
+/// `Err(PolicyError::NotImplemented)` to `policy.engine_required`.
 pub trait PolicyEngine: Send + Sync {
     /// Reports whether the first matching rule explicitly permits opaque signing.
     /// This consent query does not replace the rule's policy decision.
@@ -1902,9 +1902,9 @@ pub trait PolicyEngine: Send + Sync {
         )
     }
 
-    /// Records a CONFIRMED call's contribution into the engine's persisted
-    /// window state (stateful criteria: `per_period_cap`, `rate_limit`,
-    /// `bundle_per_period_cap`, `bundle_rate_limit`), for the same rule that
+    /// Records a CONFIRMED call's contribution into the engine's window state
+    /// for every windowed criterion (see
+    /// [`crate::policy::v1::criteria::Criterion::windowed`]) in the rule that
     /// governed the original decision.
     ///
     /// `value` MUST be the SAME [`crate::policy::v1::ValueClass`] the

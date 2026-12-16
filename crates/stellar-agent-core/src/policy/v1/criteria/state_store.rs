@@ -62,9 +62,10 @@ pub const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
 /// window_secs) where `bucket` is typically an asset identifier for per-period
 /// caps or the literal string `"rate_limit"` for rate-limit criteria.
 ///
-/// `scope_specificity` is the numeric specificity of the resolved
-/// [`crate::policy::v1::loader::ScopeId`] so that a narrower scope's window
-/// does not share state with a broader scope's window for the same profile.
+/// `scope_specificity` is a caller-supplied key component distinguishing
+/// buckets by [`crate::policy::v1::loader::ScopeId`] specificity. Current
+/// built-in criteria pass specificity `1` (`ScopeId::AllProfiles.specificity()`)
+/// so scopes share one per-profile window bucket.
 ///
 /// # Examples
 ///
@@ -496,10 +497,11 @@ pub fn compose_window_entries(
 /// In-memory sliding-window state store for per-period cap and rate-limit
 /// criteria.
 ///
-/// Each entry is a `(timestamp_ms, amount_or_count)` pair stored in a
-/// `VecDeque` keyed by [`StateKey`].  Entries are evicted when their
-/// `timestamp_ms` is older than `now_ms - window_ms` (where
-/// `window_ms = window_secs × 1_000`).
+/// Entries are stored in a `VecDeque` keyed by [`StateKey`]. Timestamp
+/// eviction removes ordinary confirmed entries with `timestamp_ms` older than
+/// `now_ms - window_ms` (`window_ms = window_secs * 1_000`). Pending,
+/// exposure, and epoch entries are retained: exposure accounting follows
+/// [`exposure_is_live`], and total-budget epoch entries never expire.
 ///
 /// Pending entries are dated by the host. A pending timestamp more than
 /// 30 seconds ahead of the host clock causes [`StateStoreError::ClockSkewExceeded`].
@@ -589,8 +591,8 @@ pub enum StateStoreError {
         now_ms: u64,
     },
 
-    /// The amounts of one total-budget epoch, or of one unlisted-recipient
-    /// window, overflow their sum.
+    /// The checked sum of amounts in a window bucket (including retained
+    /// fallback totals) or a total-budget epoch overflows `i128`.
     #[error("the spending sum overflows")]
     SumOverflow,
 
@@ -671,8 +673,9 @@ impl PolicyStateStore {
     /// Queries the current window for a given key, evicting stale entries and
     /// returning `(sum_of_amounts, count_of_entries)` for the surviving window.
     ///
-    /// Eviction removes confirmed entries with `timestamp_ms < now_ms -
-    /// (window_secs * 1_000)`. Pending entries count regardless of age.
+    /// Eviction removes ordinary confirmed entries with `timestamp_ms < now_ms -
+    /// (window_secs * 1_000)`. Plain pending entries count regardless of age,
+    /// while exposure entries count only while [`exposure_is_live`] holds.
     ///
     /// Clock-skew check: a host-dated pending entry with
     /// `timestamp_ms > now_ms + 30_000` (30-second tolerance) causes
@@ -689,6 +692,8 @@ impl PolicyStateStore {
     /// - [`StateStoreError::NegativeAmount`]: an `unlisted:` bucket holds a
     ///   negative contributor.
     /// - [`StateStoreError::CountOverflow`]: the checked call count overflows `u32`.
+    /// - [`StateStoreError::HorizonOverflow`]: converting the window duration or
+    ///   computing an exposure horizon overflows `u64` milliseconds.
     ///
     /// # Examples
     ///
@@ -1566,8 +1571,10 @@ pub fn set_policy_clock_error_for_test() -> PolicyClockErrorGuard {
 /// criterion. A criterion never reads the clock itself, so one evaluation
 /// cannot observe two instants.
 ///
-/// Test builds honor `set_policy_clock_error_for_test` first and then
-/// `set_query_time_for_test` on the calling thread.
+/// Under `cfg(any(test, feature = "test-helpers"))`, checks
+/// `set_policy_clock_error_for_test` first, then `set_query_time_for_test`
+/// on the calling thread, and then the `STELLAR_AGENT_TEST_POLICY_NOW_MS`
+/// environment variable (parsed as `u64`).
 ///
 /// # Errors
 ///

@@ -12,24 +12,17 @@
 //! { kind = "per_tx_cap", asset = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", max_stroops = 100_0000000 }
 //! ```
 //!
-//! # Tool argument parsing
+//! # Value sizing
 //!
-//! For `stellar_pay` / `stellar_pay_commit`: reads `args["amount_stroops"]`
-//! (a decimal string; a legacy JSON number is tolerated for version-crossing)
-//! and `args["asset"]` (e.g. `"native"` or `"CODE:Gissuer"`). Falls back to
-//! the legacy `args["amount"]` (a decimal with the asset's unit) only when
-//! `amount_stroops` is absent. Production simulate-time `args_value` and
-//! commit-time `authoritative_args` carry `amount_stroops`.
+//! Evaluation is driven by the typed value descriptor in `ctx.value` via
+//! [`crate::policy::v1::value::classify_value`]. It sums every debit leg whose
+//! asset matches this criterion under
+//! [`crate::policy::v1::asset_equivalence::assets_equivalent`].
 //!
-//! For `stellar_create_account` / `stellar_create_account_commit`: reads
-//! `args["starting_balance_stroops"]` the same way (falling back to the
-//! legacy `args["starting_balance"]`) and treats the asset as implicitly
-//! native.
-//!
-//! For other tools: the criterion is driven entirely by the typed value
-//! descriptor ([`crate::policy::v1::value::classify_value`]); it applies to
-//! any `MovesValue` tool whose descriptor resolves debit legs in the
-//! configured asset (see [`crate::policy::v1::value`]).
+//! Read-only calls are not applicable unless a single-call `MovesValue` tool
+//! lacks populated value effects, which fails closed with
+//! [`DenyReason::UnsizableValueEffect`]. Opaque calls also fail closed with
+//! [`DenyReason::UnsizableValueEffect`].
 //!
 
 use crate::policy::v1::EvalContext;
@@ -119,15 +112,17 @@ impl Criterion for PerTxCapCriterion {
 
     /// Evaluates the per-transaction cap against the current tool call.
     ///
-    /// Returns `Ok(None)` when the criterion does not apply (tool not
-    /// recognised, or tool's asset does not match the configured asset).
-    /// Returns `Ok(Some(DenyReason::PerTxCapExceeded { … }))` when the
-    /// attempted amount exceeds `max_stroops`.
+    /// Returns `Ok(None)` when the call is not applicable or has no debit leg
+    /// matching the configured asset. Denies with
+    /// [`DenyReason::UnsizableValueEffect`] for opaque or unpopulated
+    /// `MovesValue` calls, [`DenyReason::PerTxCapOverflow`] on checked-sum
+    /// overflow, and [`DenyReason::PerTxCapExceeded`] when the total exceeds
+    /// `max_stroops`.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the required
-    /// argument field is missing or cannot be parsed as a valid Stellar amount.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
+    /// lacks `asset` or when a matching debit leg lacks `amount`.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let overflow = DenyReason::PerTxCapOverflow {
             asset: self.asset.clone(),

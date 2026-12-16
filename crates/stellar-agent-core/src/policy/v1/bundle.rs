@@ -41,18 +41,19 @@ use crate::policy::v1::criteria::state_store::StateKey;
 pub enum InnerOpDescriptor {
     /// A token transfer from the wallet, with a nonnegative amount.
     TokenTransfer {
-        /// SAC contract address (C-strkey).
+        /// Called token contract address (C-strkey).
         asset: String,
         /// Wallet address (account or contract strkey).
         from: String,
         /// Recipient address (account or contract strkey).
         to: String,
-        /// Transfer amount in SAC raw units (i128; typically stroop-scale).
+        /// Transfer amount in raw token units (`i128`; typically stroop-scale).
         amount: i128,
     },
-    /// An inner operation whose ABI shape does not match any recognised pattern.
+    /// An inner operation whose ABI shape does not match any recognized pattern.
     ///
-    /// Any inner that fails SAC recognition falls through to `Generic`.
+    /// Any inner that fails token-transfer ABI recognition falls through to
+    /// `Generic`.
     /// [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]
     /// denies bundles containing this variant when enabled.
     Generic {
@@ -69,10 +70,13 @@ pub enum InnerOpDescriptor {
 
 /// Per-`StateKey` `i128` accumulator for in-flight bundle evaluation.
 ///
-/// Stateful criteria (`per_period_cap`, `rate_limit`) read from both the
-/// persistent [`crate::policy::v1::criteria::state_store::PolicyStateStore`]
-/// and this overlay to account for amounts already approved in earlier inners
-/// of the same bundle, without writing to the persistent store mid-bundle.
+/// Windowed per-inner criteria read from both the persistent
+/// [`crate::policy::v1::criteria::state_store::PolicyStateStore`] and this
+/// overlay, without writing to the persistent store mid-bundle.
+/// This applies to criteria where
+/// [`crate::policy::v1::criteria::Criterion::windowed`] is `true` and
+/// [`crate::policy::v1::criteria::Criterion::is_bundle_level`] is `false`,
+/// accounting for earlier inners of the same bundle.
 ///
 /// # Overflow discipline
 ///

@@ -124,9 +124,11 @@ const MAX_APPROVAL_REASON_CHARS: usize = 512;
 /// build `PolicyDocument` structs in tests MUST verify signatures themselves
 /// before depending on the signature field's semantic guarantees.
 ///
-/// `owner_id` is the G-strkey of the owner identity that signed the policy
-/// file.  `sig` is the hex-encoded ed25519 signature over
-/// `blake3(canonical_toml(rules + scope + version))`.
+/// `owner_id` is unverified metadata copied from the `[signature]` table
+/// without strkey validation or comparison against the verified
+/// `owner_pubkey`. `sig` is the hex-encoded ed25519 signature over
+/// `blake3(`[`crate::policy::v1::canonical::canonical_bytes`]`)`, which
+/// covers every accepted key outside `[signature]`.
 ///
 /// # Examples
 ///
@@ -141,9 +143,9 @@ const MAX_APPROVAL_REASON_CHARS: usize = 512;
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicySignature {
-    /// G-strkey of the owner identity that signed.
+    /// Unverified owner identifier copied from the `[signature]` table.
     pub owner_id: String,
-    /// Hex-encoded ed25519 signature over `blake3(canonical_toml(...))`.
+    /// Hex-encoded ed25519 signature over `blake3(canonical_bytes)`.
     pub sig: String,
 }
 
@@ -619,7 +621,9 @@ pub fn validate_unsigned_policy(
 // Internal parsing helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The parsed policy body: everything the signature covers, in runtime form.
+/// Runtime projection (`version`, `scope`, `rules`) of a parsed policy body.
+/// Other signed fields are validated separately during canonicalization and
+/// loading.
 struct PolicyBody {
     version: u32,
     scope: ScopeId,
@@ -1153,23 +1157,9 @@ fn parse_criteria(
 ///
 /// ## Supported `kind` values
 ///
-/// | `kind`                     | Criterion type                       |
-/// |----------------------------|--------------------------------------|
-/// | `"per_tx_cap"`             | [`PerTxCapCriterion`]                |
-/// | `"approval_above"`         | [`ApprovalAboveCriterion`]           |
-/// | `"per_period_cap"`         | [`PerPeriodCapCriterion`]            |
-/// | `"rate_limit"`             | [`RateLimitCriterion`]               |
-/// | `"counterparty_allowlist"` | [`CounterpartyAllowlistCriterion`]   |
-/// | `"minimum_reserve"`        | [`MinimumReserveCriterion`]          |
-/// | `"bundle_per_period_cap"`  | [`BundlePerPeriodCapCriterion`]      |
-/// | `"bundle_per_tx_cap"`      | [`BundlePerTxCapCriterion`]          |
-/// | `"bundle_rate_limit"`      | [`BundleRateLimitCriterion`]         |
-/// | `"quorum_satisfied"`       | [`QuorumSatisfiedCriterion`]         |
-/// | `"home_domain_resolved"`   | [`HomeDomainResolvedCriterion`]      |
-/// | `"sep10_session_active"`   | [`Sep10SessionActiveCriterion`]      |
-/// | `"total_budget"`           | [`TotalBudgetCriterion`]             |
-/// | `"balance_floor"`          | [`BalanceFloorCriterion`]            |
-/// | `"memo_binding"`           | [`MemoBindingCriterion`]             |
+/// Supports every criterion kind defined in
+/// [`crate::policy::v1::schema::CRITERION_KEY_SETS`], dispatching each to its
+/// corresponding [`Criterion`] implementation.
 ///
 /// `total_budget`, `balance_floor`, `memo_binding`, and the `unlisted` table
 /// of `counterparty_allowlist` require policy version 2; `version` is the
@@ -1187,8 +1177,10 @@ fn parse_criteria(
 /// - A `window` string is not one of the accepted values.
 /// - A `CounterpartyKind` string is not one of the accepted values.
 ///
-/// All `detail` strings include `rule[{rule_idx}].criteria[{criterion_idx}]`
-/// for diagnostic locality.
+/// Most `detail` strings include `rule[{rule_idx}].criteria[{criterion_idx}]`
+/// for diagnostic locality. `asset_allowlist` validation errors from
+/// [`crate::policy::v1::criteria::asset_allowlist::AssetAllowlistCriterion::new`]
+/// propagate without that prefix.
 fn parse_criterion(
     item: &Item,
     rule_idx: usize,

@@ -135,13 +135,14 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     ///
     /// - `Ok(None)`: criterion passes; continue to the next criterion.
     /// - `Ok(Some(reason))`: criterion failed; deny with the given reason.
-    /// - `Err(e)`: evaluator error; propagated as
-    ///   [`PolicyError::CriterionEvaluationFailed`].
+    /// - `Err(e)`: evaluator error; propagated as [`PolicyError`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the evaluator
-    /// encounters an internal error (e.g. state-store I/O failure).
+    /// Propagates the [`PolicyError`] returned by the criterion, including
+    /// [`PolicyError::CriterionEvaluationFailed`],
+    /// [`PolicyError::AccountingInvalid`], and
+    /// [`PolicyError::AccountingOverflow`].
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError>;
 
     /// Sizes one accounting entry without changing the state store.
@@ -195,8 +196,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// Implementations MUST NOT return `true` here unless `evaluate` is
     /// genuinely bundle-scoped: a criterion that returns `true` is never called
     /// at per-inner evaluation, which means per-inner state (e.g. per-inner
-    /// amount caps) is never enforced for that criterion.  Per-inner stateful
-    /// criteria (`per_period_cap`, `rate_limit`) MUST keep the default `false`.
+    /// amount caps) is never enforced for that criterion. A windowed per-inner
+    /// criterion (see [`Self::windowed`]) MUST keep the default `false`.
     fn is_bundle_level(&self) -> bool {
         false
     }
@@ -218,10 +219,10 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
 
     /// Accumulates this criterion's per-inner state into the bundle overlay.
     ///
-    /// Called by [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] AFTER
-    /// the criterion's [`Self::evaluate`] returned `Ok(None)` (Allow) on an inner
-    /// descriptor.  The criterion derives its OWN state key and amount to
-    /// accumulate, ensuring that the write key matches the read key used in
+    /// Called by [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] after
+    /// per-inner [`Self::evaluate_decision`] produces no denial (whether
+    /// `Allow` or `RequireApproval`). The criterion derives its own state key
+    /// and amount to accumulate, matching the read key used in
     /// [`Self::evaluate`].
     ///
     /// # Design
@@ -235,9 +236,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     ///
     /// No-op.  Stateless criteria and bundle-level criteria (which inspect the
     /// full bundle rather than accumulating per-inner) need not override this.
-    /// Stateful per-inner criteria that participate in bundle evaluation override
-    /// it: [`crate::policy::v1::criteria::per_period_cap::PerPeriodCapCriterion`]
-    /// and [`crate::policy::v1::criteria::rate_limit::RateLimitCriterion`].
+    /// Every windowed criterion (see [`Self::windowed`]) that is not
+    /// bundle-level overrides this method.
     ///
     /// # Security note
     ///
@@ -273,9 +273,8 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// reads, so the durable reservation write re-applies that comparison
     /// under its own lock.
     ///
-    /// Default: no-op (most criteria are not stateful). Stateful criteria
-    /// (`per_period_cap`, `rate_limit`, `bundle_per_period_cap`,
-    /// `bundle_rate_limit`) override this.
+    /// Default: no-op. Every windowed criterion (see [`Self::windowed`])
+    /// overrides this method.
     ///
     /// # Errors
     ///

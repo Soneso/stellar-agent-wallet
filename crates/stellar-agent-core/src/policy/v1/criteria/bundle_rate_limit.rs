@@ -38,9 +38,9 @@ use crate::policy::{DenyReason, PolicyError};
 /// Bundle-aware rate-limit criterion (inner calls per rolling window).
 ///
 /// Counts every inner in the bundle as one call and checks that
-/// `calls_in_window + bundle_inner_count ≤ max_calls`.  If the limit is met or
-/// exceeded, returns [`DenyReason::BundleDenied`] wrapping
-/// [`DenyReason::RateLimitExceeded`] for the first inner that tips the count.
+/// `calls_in_window + bundle_inner_count <= max_calls`. If the sum exceeds
+/// `max_calls`, returns [`DenyReason::BundleDenied`] wrapping
+/// [`DenyReason::RateLimitExceeded`] for the first inner that exceeds the cap.
 ///
 /// # Bundle semantics
 ///
@@ -128,17 +128,17 @@ impl Criterion for BundleRateLimitCriterion {
     /// Evaluates the bundle rate limit.
     ///
     /// Reads the call count already recorded in the state store for the window,
-    /// then counts bundle inners one by one.  At each inner, checks whether
-    /// `calls_in_window + running_count >= max_calls`.  If so, returns
-    /// [`DenyReason::BundleDenied`] wrapping [`DenyReason::RateLimitExceeded`]
-    /// for that inner index.
+    /// then counts bundle inners one by one. At each inner, checks whether
+    /// `calls_in_window + running_count > max_calls`, where `running_count`
+    /// includes the current inner. If so, returns [`DenyReason::BundleDenied`]
+    /// wrapping [`DenyReason::RateLimitExceeded`] for that inner index.
     ///
     /// # Returns
     ///
-    /// - `Ok(None)`: `ctx.bundle` is `None`, or the total call count does not
-    ///   reach `max_calls`.
+    /// - `Ok(None)`: `ctx.bundle` is `None`, or `calls_in_window + bundle_inner_count`
+    ///   is at most `max_calls`.
     /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: RateLimitExceeded { .. } }))`:
-    ///   the first inner that tips the count.
+    ///   the first inner that exceeds `max_calls`.
     ///
     /// # Errors
     ///

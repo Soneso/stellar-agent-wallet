@@ -31,16 +31,16 @@
 //!
 //! # Missing account view (fail-closed)
 //!
-//! A call whose value cannot be sized is denied with
-//! `DenyReason::UnsizableValueEffect` before the account view is read.
-//! Otherwise, when `ctx.account_view` is `None`, the criterion returns
-//! `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing.
-//! The correct posture is fail-closed: if the guard is configured and the
-//! required account state is absent, the transaction is rejected.
+//! When `ctx.provisional` is `true`, evaluation returns `Ok(None)` before
+//! value classification or account reads. In strict evaluation
+//! (`ctx.provisional == false`), an unsizable call is denied with
+//! `DenyReason::UnsizableValueEffect` before reading the account view.
+//! Otherwise, a missing `ctx.account_view` returns
+//! `Err(PolicyError::CriterionEvaluationFailed)` rather than passing.
 //!
-//! The `AccountViewAdapter` wiring at per-tool dispatch sites is required
-//! before any policy that includes `kind = "minimum_reserve"` can succeed at
-//! runtime.
+//! Strict dispatch sites must supply `ctx.account_view` (such as via
+//! `AccountViewAdapter`) for policies with `kind = "minimum_reserve"` to
+//! succeed.
 //!
 //! # CAP-0073 note
 //!
@@ -67,16 +67,15 @@ use crate::protocol_consts::BASE_RESERVE_STROOPS;
 ///
 /// # Missing account view (fail-closed)
 ///
-/// A call whose value cannot be sized is denied with
-/// `DenyReason::UnsizableValueEffect` before the account view is read.
-/// Otherwise, when `ctx.account_view` is `None`, the criterion returns
-/// `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing.
-/// If the minimum-reserve guard is configured and the account state is
-/// unavailable, the call is rejected.
+/// Provisional evaluation (`ctx.provisional == true`) returns `Ok(None)`
+/// before value classification or account access. In strict evaluation, an
+/// unsizable call denies with `DenyReason::UnsizableValueEffect` before
+/// reading the account view, and a missing `ctx.account_view` returns
+/// `Err(PolicyError::CriterionEvaluationFailed)`.
 ///
-/// The `AccountViewAdapter` wiring at per-tool dispatch sites is required
-/// before policies containing `kind = "minimum_reserve"` can succeed at
-/// runtime.
+/// Strict dispatch sites must supply `ctx.account_view` (such as via
+/// `AccountViewAdapter`) for policies with `kind = "minimum_reserve"` to
+/// succeed.
 ///
 /// # CAP-0073 note
 ///

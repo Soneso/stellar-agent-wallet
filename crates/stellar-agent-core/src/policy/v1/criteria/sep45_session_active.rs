@@ -16,7 +16,7 @@
 //! if ctx.sep45_sessions is None
 //!     → Err(CriterionEvaluationFailed)   [fail-closed; view required]
 //!
-//! let contract_id = ctx.profile.account
+//! let contract_id = ctx.profile.mcp_signer_default.account
 //! let now_unix    = ctx.now_ms / 1_000
 //!
 //! if ctx.sep45_sessions.is_active(contract_id, now_unix)
@@ -37,7 +37,7 @@
 //!
 //! # Account identity
 //!
-//! The criterion checks `ctx.profile.account`, the agent's own account
+//! The criterion checks `ctx.profile.mcp_signer_default.account`, the agent's own account
 //! strkey (may be a C-strkey for contract accounts in SEP-45 flows).
 //! SEP-45 sessions are issued to the requesting contract account by the
 //! anchor, so the relevant identity is the agent's profile account, not a

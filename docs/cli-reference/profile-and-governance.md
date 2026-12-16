@@ -64,7 +64,7 @@ The seven preset flags apply to protected profiles with `--engine v1`. Elsewhere
 
 #### Mainnet spending presets
 
-On a protected V1 profile, `init` also writes the unsigned `version = 2` policy body of a spending preset to `policies/<name>.toml` in the wallet's state directory. Its payment rules list G, M, and C recipients in one empty list, so no listed recipient is paid until one is added. Add recipients to the draft with [`profile policy add-counterparty`](#profile-policy-add-counterparty), then sign it with `profile sign-policy`. The body and the twelve presets are described in [Mainnet policy body](../profiles.md#mainnet-policy-body).
+On a protected V1 profile, `init` also writes the unsigned `version = 2` policy body of a spending preset to `policies/<name>.toml` in the wallet's state directory. Its payment rules list G, M, C, and W recipients in one empty list, so no listed recipient is paid until one is added. Add recipients to the draft with [`profile policy add-counterparty`](#profile-policy-add-counterparty), then sign it with `profile sign-policy`. The body and the twelve presets are described in [Mainnet policy body](../profiles.md#mainnet-policy-body).
 
 At a terminal, where stdin and stderr are both terminals, `init` asks for each missing input:
 

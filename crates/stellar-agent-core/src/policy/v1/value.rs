@@ -12,7 +12,7 @@
 //! The `asset` and `destination` fields of [`ValueLeg`] are `String`, reusing
 //! the representation the criteria already use: an asset is the canonical
 //! policy asset id (`"native"` for XLM, or `"CODE:GISSUER"` for a classic
-//! asset / a SAC C-strkey), and a destination is the raw G-/C-strkey (or a
+//! asset / a SAC C-strkey), and a destination is the raw G/M/C/W strkey (or a
 //! home-domain string) the counterparty criteria already compare. No parallel
 //! asset/counterparty value types are introduced; the canonical asset id is
 //! produced by [`crate::policy::v1::value::asset_normalise`], which is the single normalisation both the
@@ -77,10 +77,11 @@ impl ValueClass {
     /// exactly one leg; `None` otherwise (`ReadOnly`, `Opaque`, or a
     /// multi-leg effect).
     ///
-    /// Single-shot classic tools (`stellar_pay` / `stellar_create_account`)
-    /// carry exactly one leg; their value criteria read it through this
-    /// accessor. Multi-leg effects (vault deposits, batched requests) are aggregated per-asset by
-    /// the criteria that consume them and do not use this accessor.
+    /// Plain payments and account creation (`stellar_pay` without path payment,
+    /// `stellar_create_account`) carry one leg. Path payments also emit an
+    /// informational [`ActionKind::PathPaymentReceive`] leg, so `sole_value_leg`
+    /// returns `None` for them. Multi-leg effects (path payments, vault
+    /// deposits, batched requests) are aggregated per-asset by the criteria.
     #[must_use]
     pub fn sole_value_leg(&self) -> Option<&ValueLeg> {
         match self {
@@ -224,7 +225,7 @@ pub struct ValueLeg {
     /// The canonical policy asset id: `"native"` for XLM, or `"CODE:GISSUER"`
     /// / a SAC C-strkey for a non-native asset. Produced by [`crate::policy::v1::value::asset_normalise`].
     pub asset: Option<String>,
-    /// The counterparty this leg moves value to: a raw G-/C-strkey, or a
+    /// The counterparty this leg moves value to: a raw G/M/C/W strkey, or a
     /// home-domain string, matching what the counterparty criteria compare.
     pub destination: Option<String>,
 }
@@ -254,8 +255,8 @@ pub enum ActionKind {
     /// A lending-pool supply / repay: value leaving the wallet into a pool
     /// (a lending protocol's `Supply`, `SupplyCollateral`, `Repay`).
     Lend,
-    /// A Blend withdrawal or borrow: inbound funds returning to (or advanced
-    /// to) the wallet (Blend `Withdraw`, `WithdrawCollateral`, `Borrow`).
+    /// A lending-protocol withdrawal or borrow: inbound funds returning to (or
+    /// advanced to) the wallet (`Withdraw`, `WithdrawCollateral`, `Borrow`).
     ///
     /// Not a spendable-balance debit ([`ActionKind::carries_debit`] is `false`),
     /// so value caps and `minimum_reserve` do not size it. The leg is still
@@ -296,15 +297,11 @@ pub enum ActionKind {
 
 impl ActionKind {
     /// Whether a leg of this kind reduces the wallet's spendable balance, an
-    /// outflow that value caps and `minimum_reserve` should size.
+    /// outflow that value caps and `minimum_reserve` size.
     ///
-    /// `false` for inbound / no-value kinds: [`ActionKind::Claim`] (inbound
-    /// claimable balance), [`ActionKind::Trustline`] (a trust-line change moves
-    /// no value), [`ActionKind::LendWithdraw`] (Blend withdrawal/borrow returns
-    /// funds), and [`ActionKind::VaultWithdraw`] (vault redemption returns
-    /// funds). A debit-carrying leg with a `None` amount is unresolvable and a
-    /// value criterion refuses it; a non-debit leg with a `None` amount is
-    /// legitimately skipped.
+    /// Returns `false` for inbound, no-value, and informational [`ActionKind`]
+    /// variants. Sizing criteria skip non-debit legs and require amounts for
+    /// the debit legs they size.
     #[must_use]
     pub fn carries_debit(self) -> bool {
         match self {

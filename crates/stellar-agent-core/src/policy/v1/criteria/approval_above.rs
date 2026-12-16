@@ -26,7 +26,9 @@ pub struct ApprovalAboveCriterion {
 impl ApprovalAboveCriterion {
     /// Constructs an approval threshold in the same units as `per_tx_cap`.
     ///
-    /// `asset` is `"native"` for XLM or `"CODE:Gissuer"` for a credit asset.
+    /// `asset` accepts native aliases (`"native"` or `"XLM"`), `"CODE:Gissuer"`
+    /// credit assets, or a contract address (C-strkey); matching uses
+    /// [`crate::policy::v1::asset_equivalence::assets_equivalent`].
     /// The policy loader validates that `max_stroops` is positive.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {

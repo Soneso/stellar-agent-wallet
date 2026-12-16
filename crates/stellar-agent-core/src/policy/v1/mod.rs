@@ -1,9 +1,8 @@
 //! `PolicyEngineV1`: typed-criteria policy evaluator.
 //!
-//! Implements [`crate::policy::PolicyEngine`] over the schema (per-tx cap, per-period cap,
-//! rate limit, counterparty allowlist, minimum-reserve guard, Soroban
-//! resource-fee cap).  Replaces [`crate::policy::NoopPolicyEngine`] at runtime when
-//! `profile.policy.engine = PolicyEngineKind::V1`.
+//! Implements [`crate::policy::PolicyEngine`] over the typed criteria in
+//! [`criteria`](crate::policy::v1::criteria). Replaces [`crate::policy::NoopPolicyEngine`] when
+//! `profile.policy.engine` is `PolicyEngineKind::V1`.
 //!
 //! # Architecture
 //!
@@ -33,8 +32,10 @@
 //! `&dyn AccountReservesView` trait object, the HOME_DOMAIN criterion
 //! takes a `&dyn AccountIdentityView` trait object, and the
 //! `home_domain_resolved` criterion takes a `&dyn CounterpartyCacheView`
-//! trait object; the blanket impls are plumbed at the dispatch site where
-//! both crates are already in scope.
+//! trait object. `stellar_agent_network::policy_view` provides
+//! `AccountViewAdapter` (implementing both account views) and a direct
+//! `AccountReservesView` impl on `AccountView`;
+//! `stellar_agent_mcp::policy_adapter` re-exports `AccountViewAdapter`.
 
 use crate::policy::v1::bundle::{BundleStateOverlay, BundleView};
 use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
@@ -113,13 +114,11 @@ pub mod schema;
 /// summary, and funding plan.
 pub mod presets;
 
-/// Proptest strategy generators for property tests.  Gate-guarded; excluded
-/// from release builds.
+/// Proptest strategy generators for property tests.
 ///
-/// Available when `test` or the `"test-helpers"` feature is active.  The
-/// module is in `src/` rather than `tests/` because proptest strategies need
-/// access to crate-private types; placing them here avoids a separate
-/// integration-test-only `tests/` crate.
+/// Available under `cfg(any(test, feature = "test-helpers"))`, independent
+/// of debug or release optimization. The module lives in `src/` rather than
+/// `tests/` because proptest strategies need access to crate-private types.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod proptest_strategies;
 
@@ -153,9 +152,9 @@ pub use value::{
 /// This trait has **no default implementations**: every impl site must
 /// provide both methods.
 ///
-/// A blanket impl over `stellar_agent_network::AccountView` lives in the
-/// `stellar-agent-mcp` crate's `policy_adapter` module, where both
-/// `stellar-agent-core` and `stellar-agent-network` are already dependencies.
+/// `stellar_agent_network::policy_view::AccountViewAdapter` implements
+/// this trait over `stellar_agent_network::AccountView`, and
+/// `stellar_agent_mcp::policy_adapter` re-exports that adapter.
 pub trait AccountIdentityView: Send + Sync {
     /// Returns the account's `home_domain` string when set on the on-chain
     /// `AccountEntry`, `None` otherwise.
@@ -167,10 +166,6 @@ pub trait AccountIdentityView: Send + Sync {
     /// **There is no default implementation.**  Every impl site must explicitly
     /// decide whether `home_domain` is available and return `None` only when
     /// the on-chain `AccountEntry.home_domain` field is absent or empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns `None` when the on-chain `AccountEntry.home_domain` is not set.
     fn home_domain(&self) -> Option<String>;
 
     /// Returns the account's G-strkey (or C-strkey for contract accounts).
@@ -192,10 +187,8 @@ pub trait AccountIdentityView: Send + Sync {
 /// This trait exists to break the would-be circular dependency between
 /// `stellar-agent-core` (policy criterion) and `stellar-agent-smart-account`
 /// (where `AuthorizationInfo` lives, and which already depends on
-/// `stellar-agent-core`).  The concrete adapter in `stellar-agent-mcp`'s
-/// `policy_adapter` module wraps a `(AuthorizationInfo, &[&dyn Signer])`
-/// pair, evaluating group satisfaction at construction time and exposing the
-/// result through this trait.
+/// `stellar-agent-core`). Dispatch must supply a concrete `QuorumView`
+/// implementation; shipped CLI and MCP paths do not supply one today.
 pub trait QuorumView: Send + Sync {
     /// Returns the names of signer groups whose threshold was not met.
     ///
@@ -294,10 +287,9 @@ pub trait CounterpartyCacheView: Send + Sync {
 /// Read-only view of a SEP-10 session store, consumed by the
 /// `sep10_session_active` policy criterion.
 ///
-/// This trait exists to break the would-be circular dependency between
-/// `stellar-agent-core` (policy criterion) and `stellar-agent-sep10`
-/// (where `Sep10Session` lives, and which must not depend on
-/// `stellar-agent-core`).  The concrete implementation wraps an in-process
+/// This trait avoids a circular dependency between `stellar-agent-core`
+/// and `stellar-agent-sep10` (where `Sep10Session` lives, and which already
+/// depends on `stellar-agent-core`).  The concrete implementation wraps an in-process
 /// session store keyed by `account_id`; it is constructed at dispatch time
 /// and passed via `EvalContext::with_sep10_sessions`.
 ///
@@ -344,10 +336,9 @@ pub trait Sep10SessionView: Send + Sync {
 /// Read-only view of a SEP-45 session store, consumed by the
 /// `sep45_session_active` policy criterion.
 ///
-/// This trait exists to break the would-be circular dependency between
-/// `stellar-agent-core` (policy criterion) and `stellar-agent-sep45`
-/// (where `Sep45Session` lives, and which must not depend on
-/// `stellar-agent-core`).  The concrete implementation wraps an in-process
+/// This trait avoids a circular dependency between `stellar-agent-core`
+/// and `stellar-agent-sep45` (where `Sep45Session` lives, and which already
+/// depends on `stellar-agent-core`).  The concrete implementation wraps an in-process
 /// session store keyed by `contract_id`; it is constructed at dispatch time
 /// and passed via `EvalContext::with_sep45_sessions`.
 ///
@@ -392,10 +383,10 @@ pub trait Sep45SessionView: Send + Sync {
 /// Minimal view of an account's reserve position required by the
 /// minimum-reserve criterion.
 ///
-/// A blanket impl over `stellar_agent_network::AccountView` lives in the
-/// dispatch crate (`stellar-agent-mcp`), where both `stellar-agent-core` and
-/// `stellar-agent-network` are already dependencies.  This local trait exists
-/// solely to break the would-be circular dep.
+/// `stellar_agent_network::policy_view` implements this trait directly for
+/// `stellar_agent_network::AccountView` and through `AccountViewAdapter`
+/// (re-exported by `stellar_agent_mcp::policy_adapter`). This local trait
+/// avoids a circular dependency.
 pub trait AccountReservesView: Send + Sync {
     /// Returns the total reserves locked in stroops:
     /// `(2 + subentry_count) × base_reserve_stroops`.
@@ -635,16 +626,16 @@ impl<V: AccountReservesView> AccountReservesView for FloorInput<'_, V> {
 /// `account_view` is typed as `Option<&dyn AccountReservesView>` and
 /// `identity_view` as `Option<&dyn AccountIdentityView>` rather than
 /// `Option<&stellar_agent_network::AccountView>` to avoid a circular
-/// dependency between `stellar-agent-core` and `stellar-agent-network`.  The
-/// dispatch site populates these fields via blanket impls in `stellar-agent-mcp`'s
-/// `policy_adapter` module.
+/// dependency between `stellar-agent-core` and `stellar-agent-network`.
+/// Dispatch populates these fields using
+/// `stellar_agent_network::policy_view::AccountViewAdapter` (re-exported by
+/// `stellar_agent_mcp::policy_adapter`) or `AccountView` directly.
 ///
 /// ## State-store note
 ///
-/// `state_store` holds the in-memory sliding-window state for per-period cap
-/// and rate-limit criteria.  The dispatch site constructs an
-/// `Arc<PolicyStateStore>` at process start and passes a reference here at
-/// each call.
+/// `state_store` holds the in-memory sliding-window state for windowed
+/// criteria. [`PolicyEngineV1`] owns its `PolicyStateStore` directly and
+/// passes a reference here at each call.
 ///
 /// ## Profile-name note
 ///
@@ -714,8 +705,8 @@ pub struct EvalContext<'a> {
     /// `Option<&AuthorizationInfo>` to break the circular dependency between
     /// `stellar-agent-core` and `stellar-agent-smart-account`
     /// (where `AuthorizationInfo` lives and which already depends on
-    /// `stellar-agent-core`). The concrete adapter lives in
-    /// `stellar-agent-mcp::policy_adapter` where both crates are in scope.
+    /// `stellar-agent-core`). Dispatch must supply a concrete `QuorumView`;
+    /// shipped CLI and MCP paths do not supply one today.
     ///
     pub quorum: Option<&'a dyn QuorumView>,
     /// Frozen snapshot of the resolved counterparty cache for the
@@ -816,13 +807,9 @@ impl<'a> EvalContext<'a> {
     ///
     /// `account_view`, `identity_view`, `quorum`, `counterparty_cache`,
     /// `sep10_sessions`, `sep45_sessions`, and `bundle` default to `None`.
-    /// Use the builder methods [`EvalContext::with_account_view`],
-    /// [`EvalContext::with_identity_view`], [`EvalContext::with_quorum`],
-    /// [`EvalContext::with_counterparty_cache`],
-    /// [`EvalContext::with_sep10_sessions`],
-    /// [`EvalContext::with_sep45_sessions`], and
-    /// [`EvalContext::with_bundle`] to populate them when the respective
-    /// criteria are active.
+    /// `value` defaults to [`value::ValueClass::ReadOnly`], `policy_digest`
+    /// defaults to `[0; 32]`, and `provisional` defaults to `false`. Use the
+    /// `with_*` builder methods on [`EvalContext`] to override these defaults.
     ///
     /// # Examples
     ///
@@ -1158,8 +1145,9 @@ impl<'a> EvalContext<'a> {
 /// # Thread safety
 ///
 /// `PolicyEngineV1` is `Send + Sync`: `PolicyDocument` holds
-/// `Box<dyn Criterion>` which is bounded `Send + Sync` on the [`Criterion`]
-/// trait, and all other fields are immutable after construction.
+/// `Box<dyn Criterion>` (`Send + Sync` on [`Criterion`]), `state_store`
+/// uses interior mutability via `Mutex`, and all other fields are immutable
+/// after construction.
 ///
 /// # Examples
 ///
@@ -1437,10 +1425,16 @@ impl PolicyEngine for PolicyEngineV1 {
     /// criterion is active; pass `None` when the criterion is not active or
     /// when no resolver handle is available at the dispatch site.
     ///
+    /// `sep10_sessions` and `sep45_sessions` supply session views for
+    /// `sep10_session_active` and `sep45_session_active`. `now_ms` is the
+    /// single evaluation instant in Unix milliseconds.
+    ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] if any criterion's
-    /// `evaluate` call returns an error.
+    /// Propagates any [`PolicyError`] returned by a criterion's evaluation,
+    /// such as [`PolicyError::CriterionEvaluationFailed`],
+    /// [`PolicyError::AccountingInvalid`], or
+    /// [`PolicyError::AccountingOverflow`].
     fn evaluate(
         &self,
         tool: &ToolDescriptor,
@@ -1739,13 +1733,12 @@ fn sample_policy_instant(operation: &str) -> Result<u64, PolicyError> {
 }
 
 impl PolicyEngineV1 {
-    /// The pinned population guard: a `MovesValue` tool that
-    /// reaches the gate MUST carry resolved `ValueClass::Value` effects, and an
-    /// `OpaqueSign` tool MUST carry `ValueClass::Opaque`. A violation is a
-    /// forgotten/failed population; in debug builds it panics loudly here, and
-    /// in release builds the value criteria still deny it fail-closed via
-    /// [`value::classify_value`]. This turns a would-be uncapped tool into a
-    /// loud failure rather than a silent bypass.
+    /// Checks value-class population invariants via `debug_assert!`: a
+    /// `MovesValue` tool must carry `ValueClass::Value`, and an `OpaqueSign`
+    /// tool must carry `ValueClass::Opaque`. Without debug assertions,
+    /// [`value::classify_value`] still denies `ValueClass::ReadOnly` for a
+    /// single-call `MovesValue` tool, but does not deny `ValueClass::ReadOnly`
+    /// for an `OpaqueSign` tool.
     fn assert_value_kind_populated(&self, tool: &ToolDescriptor, value: &value::ValueClass) {
         debug_assert!(
             tool.value_kind != crate::policy::ToolValueKind::MovesValue
@@ -1892,9 +1885,9 @@ impl PolicyEngineV1 {
     ///
     /// Mutates `self.state_store` in place (via each criterion's
     /// `record_confirmed`, which appends through `&PolicyStateStore`'s
-    /// interior mutability) and returns every `(key, timestamp_ms, amount)`
-    /// tuple appended, for the caller to persist to the on-disk window-state
-    /// store.
+    /// interior mutability) and returns every
+    /// [`criteria::state_store::WindowEntry`] appended for the caller to
+    /// persist to the on-disk window-state store.
     ///
     /// Recording is best-effort at the RULE level: only the rule that would
     /// match `tool` is consulted (mirroring `evaluate_inner`'s first-match
@@ -2068,34 +2061,28 @@ impl PolicyEngineV1 {
     ///
     /// # Phase-dispatch rationale
     ///
-    /// Bundle-level criteria (`inner_invocation_count_cap`, `bundle_aggregate_cap`,
-    /// `restrict_bundle_to_recognised_kinds`) inspect the full bundle and must run
-    /// ONCE after all inners complete.  Running them at Phase 1 per-inner evaluation
-    /// caused an off-by-one false-deny: for example, with `rate_limit max=5,
-    /// recorded=4`, Phase 1 correctly allows (4 < 5), but re-evaluating at Phase 2
-    /// with the fully-populated overlay (4 + 1 overlay = 5 ≥ 5) would deny.  The
-    /// `is_bundle_level()` dispatch eliminates this over-iteration.
+    /// Per-inner criteria (`is_bundle_level() == false`) run only in Phase 1
+    /// for each inner descriptor. Bundle-level criteria
+    /// (`is_bundle_level() == true`) inspect the full bundle and run once in
+    /// Phase 2 with the populated overlay. Keeping per-inner criteria out of
+    /// Phase 2 prevents re-checking them against the populated overlay.
     ///
-    /// # `bundle_aggregate_cap` / `restrict_bundle_to_recognised_kinds` coupling
+    /// # Bundle caps and generic-inner rejection
     ///
-    /// A rule carrying `bundle_aggregate_cap` implicitly enforces the
-    /// Generic-rejection check of `restrict_bundle_to_recognised_kinds` at
-    /// Phase 2, regardless of whether that criterion is configured on the rule
-    /// or, if configured, its `enabled` value. `bundle_aggregate_cap` sums only
-    /// `TokenTransfer` inners, so a `Generic` inner would otherwise contribute
-    /// zero to the sum and bypass the cap. A policy file's meaning is
-    /// self-contained: this invariant does not depend on config state that
-    /// could drift out of sync with the cap.
+    /// A rule carrying any bundle cap that `VALUE_SUMMING_BUNDLE_CAPS` selects
+    /// implicitly enforces generic-inner rejection at Phase 2, regardless of
+    /// whether `restrict_bundle_to_recognised_kinds` is configured or enabled.
+    /// These caps size recognized transfer inners, and generic-inner rejection
+    /// ensures that every admitted inner has a sized effect.
     ///
     /// # Arguments
     ///
     /// - `tool`: the tool descriptor for the multicall invocation.
     /// - `args`: the raw JSON arguments supplied by the agent.
     /// - `profile`: the currently-active profile.
-    /// - `bundle`: the `BundleView` carrying inner descriptors and an
-    ///   already-populated `BundleStateOverlay`.  Callers should construct
-    ///   the overlay with [`BundleStateOverlay::default`] and pass a reference.
-    ///   The overlay is rebuilt internally during per-inner iteration.
+    /// - `bundle`: the `BundleView` carrying the inner descriptors. Its
+    ///   `overlay` field is ignored; evaluation constructs a fresh
+    ///   [`BundleStateOverlay::default`] and populates it during Phase 1.
     ///
     /// # Errors
     ///
@@ -2327,7 +2314,8 @@ impl PolicyEngineV1 {
     /// bundle overlay saw it.
     ///
     /// Mutates `self.state_store` in place and returns every
-    /// `(key, timestamp_ms, amount)` tuple appended, for the caller to persist.
+    /// [`criteria::state_store::WindowEntry`] appended for the caller to
+    /// persist.
     ///
     /// # Errors
     ///

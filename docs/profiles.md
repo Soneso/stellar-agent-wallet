@@ -1346,9 +1346,10 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
-  `C_ACCOUNT` with `allowlist = []`. G, M, and C recipients share that one
+  `C_ACCOUNT` with `allowlist = []`. G, M, C, and W recipients share that one
   list, and no listed recipient is paid until one is added. A G address
-  also covers its M addresses; an M entry covers only its own mux ID.
+  covers its M addresses, and a C address covers its W addresses; an M or W
+  entry covers only its own mux ID.
   `profile policy add-counterparty` adds a G, M, C, or W recipient and the
   kind a list needs. An entry admits the address under the policy; it does
   not change which destination forms a payment command accepts. A C entry
