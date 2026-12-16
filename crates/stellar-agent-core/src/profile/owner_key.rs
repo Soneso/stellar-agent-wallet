@@ -503,8 +503,6 @@ mod tests {
         }
         for entry in [
             KeyringEntryRef::default_policy_window_state_key("pin-refusal"),
-            KeyringEntryRef::default_policy_window_state_key("team-policy-pin.v2"),
-            KeyringEntryRef::default_policy_window_state_key("team-policy-pin"),
             KeyringEntryRef::toolset_pin_key(),
             KeyringEntryRef::new("custom", "default-policy-pin-other"),
             KeyringEntryRef::new("service-policy-pin", "default"),

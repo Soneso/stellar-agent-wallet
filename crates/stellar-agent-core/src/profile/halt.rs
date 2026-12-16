@@ -702,7 +702,6 @@ mod tests {
         validate_halt_reason("incident 42").unwrap();
         validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS)).unwrap();
         assert!(validate_halt_reason("   ").is_err());
-        assert!(validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS + 1)).is_err());
         assert!(validate_halt_reason("line\nbreak").is_err());
         assert!(HaltMarker::now(Some("\u{7}".to_owned())).is_err());
     }

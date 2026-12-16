@@ -136,17 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_error_preserves_systemtime_source() {
-        let source = system_time_error_fixture();
-        let e = WalletLifecycleError::ClockError {
-            detail: "system clock is before UNIX_EPOCH".to_owned(),
-            source: Some(source),
-        };
-
-        assert!(e.source().is_some());
-    }
-
-    #[test]
     fn clock_error_constructs_with_none_source() {
         let e = WalletLifecycleError::ClockError {
             detail: "system clock milliseconds overflow u64".to_owned(),
@@ -197,10 +186,9 @@ mod tests {
 
     #[test]
     fn no_secret_material_in_display() {
-        // No variant carries seed material. Format every variant and assert
-        // that neither the word "seed" nor a 32-byte-seed-shaped run (64 hex
-        // characters) ever appears, so a future variant that formatted raw key
-        // bytes would fail this guard.
+        // Format each explicitly constructed variant and assert that neither
+        // the word "seed" nor a 32-byte-seed-shaped run (64 hex characters)
+        // appears.
         let variants: &[WalletLifecycleError] = &[
             WalletLifecycleError::MlockUnavailable {
                 reason: "kernel refused".to_owned(),

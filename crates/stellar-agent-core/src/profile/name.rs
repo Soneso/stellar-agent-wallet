@@ -650,10 +650,28 @@ mod tests {
 
     // ── validate_path_component_ascii_safe ───────────────────────────────────
 
-    fn selection_profile(chain: super::super::caip2::Caip2, name: &str) -> Profile {
-        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+    fn named_profile_on(
+        chain: super::super::caip2::Caip2,
+        name: &str,
+        signer_service: &str,
+        signer_account: &str,
+        nonce_service: &str,
+        nonce_account: &str,
+    ) -> Profile {
+        let mut profile = Profile::builder_testnet_named(
+            name,
+            signer_service,
+            signer_account,
+            nonce_service,
+            nonce_account,
+        )
+        .build();
         profile.chain_id = chain;
         profile
+    }
+
+    fn selection_profile(chain: super::super::caip2::Caip2, name: &str) -> Profile {
+        named_profile_on(chain, name, "s", "a", "n", "a")
     }
 
     fn protected_testnet_profile(name: &str) -> Profile {
@@ -777,7 +795,6 @@ mod tests {
     #[test]
     fn validate_path_component_accepts_simple_names() {
         assert!(validate_path_component_ascii_safe("default").is_ok());
-        assert!(validate_path_component_ascii_safe("alice-prod").is_ok());
         assert!(validate_path_component_ascii_safe("profile123").is_ok());
     }
 
@@ -1132,9 +1149,14 @@ mod tests {
     /// Builds a profile whose per-profile keyring coordinates are derived from
     /// `name`, as `profile init --profile <name>` writes them.
     fn named_profile(name: &str) -> Profile {
-        Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct")
-            .with_profile_name(name)
-            .build()
+        named_profile_on(
+            super::super::caip2::Caip2::Testnet,
+            name,
+            "svc",
+            "acct",
+            "nonce-svc",
+            "nonce-acct",
+        )
     }
 
     #[test]

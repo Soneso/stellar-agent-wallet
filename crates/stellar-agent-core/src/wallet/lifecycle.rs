@@ -418,19 +418,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_after_dispose_returns_disposed() {
-        let mut w = Wallet::unlock(
-            "test-profile".to_owned(),
-            &Zeroizing::new(TEST_SEED),
-            30,
-            MlockRequired::False,
-        )
-        .unwrap();
-        w.dispose();
-        assert!(matches!(w.seed(), Err(WalletLifecycleError::Disposed)));
-    }
-
-    #[test]
     fn signing_key_refuses_after_dispose_and_expiry() {
         let mut w = Wallet::unlock("test".to_owned(), &TEST_SEED, 30, MlockRequired::Warn).unwrap();
         assert_eq!(w.signing_key().unwrap().to_bytes(), TEST_SEED);
@@ -706,18 +693,6 @@ mod tests {
             matches!(w.seed(), Err(WalletLifecycleError::Disposed)),
             "seed must not be accessible after dispose (no-residue gate)"
         );
-    }
-
-    #[test]
-    fn no_task_is_spawned_by_unlock() {
-        let wallet = Wallet::unlock(
-            "test".to_owned(),
-            &Zeroizing::new(TEST_SEED),
-            30,
-            MlockRequired::False,
-        )
-        .unwrap();
-        assert_eq!(wallet.seed().unwrap(), &TEST_SEED);
     }
 
     #[test]

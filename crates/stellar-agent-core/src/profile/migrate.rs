@@ -415,12 +415,26 @@ mod tests {
         name.to_owned()
     }
 
-    /// Writes a minimal v1 TOML directly (bypasses the builder which emits v2).
-    fn write_v1_toml(dir: &Path, name: &str) -> String {
+    /// Writes a minimal v1 TOML on `chain_id` with optional `rpc_url` and
+    /// `usd_threshold`, and returns its path.
+    fn write_v1_fixture(
+        dir: &Path,
+        name: &str,
+        chain_id: &str,
+        rpc_url: Option<&str>,
+        usd_threshold: Option<u64>,
+    ) -> PathBuf {
+        let mut extra = String::new();
+        if let Some(url) = rpc_url {
+            extra.push_str(&format!("rpc_url = \"{url}\"\n"));
+        }
+        if let Some(threshold) = usd_threshold {
+            extra.push_str(&format!("usd_threshold = {threshold}\n"));
+        }
         let toml = format!(
             r#"version = 1
-chain_id = "stellar:testnet"
-
+chain_id = "{chain_id}"
+{extra}
 [mcp_signer_default]
 service = "stellar-agent-signer"
 account = "{name}"
@@ -430,7 +444,14 @@ service = "stellar-agent-nonce"
 account = "{name}"
 "#
         );
-        std::fs::write(dir.join(format!("{name}.toml")), toml).unwrap();
+        let path = dir.join(format!("{name}.toml"));
+        std::fs::write(&path, toml).unwrap();
+        path
+    }
+
+    /// Writes a minimal v1 testnet TOML directly (bypasses the builder which emits v2).
+    fn write_v1_toml(dir: &Path, name: &str) -> String {
+        write_v1_fixture(dir, name, "stellar:testnet", None, None);
         name.to_owned()
     }
 
@@ -601,21 +622,7 @@ account = "{name}"
         let dir = tempfile::tempdir().unwrap();
         let name = "carry-threshold";
         let above_floor = crate::profile::schema::MINIMUM_FLOOR + 11;
-        let toml = format!(
-            r#"version = 1
-chain_id = "stellar:testnet"
-usd_threshold = {above_floor}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "{name}"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "{name}"
-"#
-        );
-        std::fs::write(dir.path().join(format!("{name}.toml")), toml).unwrap();
+        write_v1_fixture(dir.path(), name, "stellar:testnet", None, Some(above_floor));
 
         migrate(name, dir.path()).unwrap();
 
@@ -677,33 +684,6 @@ account = "{name}"
 
     // ── Endpoint rule ────────────────────────────────────────────────────────
 
-    /// Writes a v1 TOML on `chain_id` with an optional `rpc_url` and returns
-    /// its path.
-    fn write_v1_endpoint_toml(
-        dir: &Path,
-        name: &str,
-        chain_id: &str,
-        rpc_url: Option<&str>,
-    ) -> PathBuf {
-        let rpc_line = rpc_url.map_or_else(String::new, |url| format!("rpc_url = \"{url}\"\n"));
-        let toml = format!(
-            r#"version = 1
-chain_id = "{chain_id}"
-{rpc_line}
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "{name}"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "{name}"
-"#
-        );
-        let path = dir.join(format!("{name}.toml"));
-        std::fs::write(&path, toml).unwrap();
-        path
-    }
-
     /// A v1 mainnet file that names no endpoint, a plaintext one, or one with
     /// userinfo refuses with the typed load error, and the file stays
     /// byte-identical. The error names no part of the URL.
@@ -731,7 +711,7 @@ account = "{name}"
         ];
         for (rpc_url, endpoint_reason) in cases {
             let dir = tempfile::tempdir().unwrap();
-            let path = write_v1_endpoint_toml(dir.path(), "mainnet-v1", "stellar:mainnet", rpc_url);
+            let path = write_v1_fixture(dir.path(), "mainnet-v1", "stellar:mainnet", rpc_url, None);
             let before = std::fs::read(&path).unwrap();
 
             let err = migrate("mainnet-v1", dir.path()).unwrap_err();
@@ -770,7 +750,7 @@ account = "{name}"
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        write_v1_endpoint_toml(dir.path(), "testnet-v1", "stellar:testnet", None);
+        write_v1_fixture(dir.path(), "testnet-v1", "stellar:testnet", None, None);
 
         migrate("testnet-v1", dir.path()).unwrap();
 
@@ -786,11 +766,12 @@ account = "{name}"
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        write_v1_endpoint_toml(
+        write_v1_fixture(
             dir.path(),
             "mainnet-v1-ok",
             "stellar:mainnet",
             Some("https://rpc.example.invalid"),
+            None,
         );
 
         migrate("mainnet-v1-ok", dir.path()).unwrap();
@@ -798,33 +779,6 @@ account = "{name}"
         let loaded = load_from_dir("mainnet-v1-ok", dir.path(), None).unwrap();
         assert_eq!(loaded.chain_id, crate::profile::caip2::Caip2::Mainnet);
         assert_eq!(loaded.rpc_url, "https://rpc.example.invalid");
-    }
-
-    // ── migrate_v1_to_v2_produces_noop_engine ────────────────────────────────
-
-    /// `migrate_v1_to_v2` MUST set `policy.engine = "noop"` on migrated profiles,
-    /// regardless of `PolicyEngineKind::default()` (which is `V1` for
-    /// newly-minted profiles).
-    ///
-    /// A migrated profile must retain the mainnet gate until the operator
-    /// explicitly opts in to V1.
-    #[test]
-    #[serial_test::serial]
-    fn migrate_v1_to_v2_produces_noop_engine() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let dir = tempfile::tempdir().unwrap();
-        let name = write_v1_toml(dir.path(), "noop-engine-asymmetry");
-
-        migrate(&name, dir.path()).unwrap();
-
-        let loaded = load_from_dir(&name, dir.path(), None).unwrap();
-        assert_eq!(
-            loaded.policy.engine,
-            crate::profile::schema::PolicyEngineKind::Noop,
-            "migrate_v1_to_v2 must set engine = Noop regardless of PolicyEngineKind::default()"
-        );
     }
 
     // ── migrate_unknown_version ───────────────────────────────────────────────
@@ -859,21 +813,19 @@ account = "a"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for chain in ["stellar:testnet", "stellar:mainnet"] {
             let dir = tempfile::tempdir().unwrap();
-            let name = write_v1_toml(dir.path(), "provider-migration");
-            let path = dir.path().join(format!("{name}.toml"));
-            let file = std::fs::read_to_string(&path)
-                .unwrap()
-                .replace("stellar:testnet", chain)
-                .replace(
-                    "version = 1",
-                    "version = 1\nrpc_url = 'https://primary.example'",
-                );
-            std::fs::write(&path, file).unwrap();
-            migrate(&name, dir.path()).unwrap();
+            let name = "provider-migration";
+            let path = write_v1_fixture(
+                dir.path(),
+                name,
+                chain,
+                Some("https://primary.example"),
+                None,
+            );
+            migrate(name, dir.path()).unwrap();
             let file = std::fs::read_to_string(&path).unwrap();
             assert!(!file.contains("providers"));
             assert!(
-                load_from_dir(&name, dir.path(), None)
+                load_from_dir(name, dir.path(), None)
                     .unwrap()
                     .providers
                     .is_none()

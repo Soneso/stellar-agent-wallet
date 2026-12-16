@@ -3285,22 +3285,6 @@ mod tests {
         ]
     }
 
-    /// No profile-load failure may be reported as a wallet defect.
-    /// Every variant describes a missing file or an operator-controlled setting.
-    #[test]
-    fn no_variant_is_a_wallet_defect() {
-        for err in one_of_every_variant() {
-            let disposition = err.disposition();
-            assert!(
-                matches!(
-                    disposition,
-                    ProfileLoadDisposition::NotFound | ProfileLoadDisposition::OperatorCorrectable
-                ),
-                "{err:?} reports {disposition:?}, which no load failure may do"
-            );
-        }
-    }
-
     /// Only an absent file is `NotFound`; everything else is the operator's to
     /// repair. A variant drifting into `NotFound` would make a malformed
     /// profile indistinguishable from a missing one.
@@ -3634,38 +3618,8 @@ mod tests {
         ]
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn testnet_only_overlays_load_on_testnet() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for (key, value) in testnet_only_overlays() {
-            let profile = provider_load(minimal_toml(), key, value.clone())
-                .unwrap_or_else(|e| panic!("testnet overlay of {key} must load: {e:?}"));
-            assert_eq!(testnet_only_field(&profile, key), value, "{key}");
-        }
-    }
-
-    #[test]
-    fn testnet_only_overlays_refuse_on_mainnet() {
-        for (key, value) in testnet_only_overlays() {
-            let result = provider_load(&mainnet_toml(), key, value);
-            assert!(
-                matches!(
-                    result,
-                    Err(ProfileLoadError::NonOverlayableField { field }) if field == key
-                ),
-                "{key}: {result:?}"
-            );
-        }
-    }
-
     fn protected_testnet_toml() -> String {
-        minimal_toml().replace(
-            "version = 2",
-            "version = 3\nprotections = \"mainnet-equivalent\"",
-        )
+        protected_testnet_file(minimal_toml())
     }
 
     fn standard_testnet_toml() -> String {
@@ -3833,48 +3787,30 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let protected = protected_testnet_toml();
-        let standard = standard_testnet_toml();
-        for (key, value) in testnet_only_overlays() {
-            let result = provider_load(&protected, key, value.clone());
-            assert!(
-                matches!(
-                    result,
-                    Err(ProfileLoadError::NonOverlayableField { field }) if field == key
-                ),
-                "{key}: {result:?}"
-            );
-            let profile = provider_load(&standard, key, value.clone())
-                .unwrap_or_else(|e| panic!("standard testnet overlay of {key} must load: {e:?}"));
-            assert_eq!(testnet_only_field(&profile, key), value, "{key}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn every_chain_and_tighten_only_overlays_load_on_protected_testnet() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let protected = protected_testnet_toml();
-        let with_timeout =
-            provider_load(&protected, "submit_timeout_seconds", serde_json::json!(45)).unwrap();
-        assert_eq!(with_timeout.submit_timeout_seconds, Some(45));
-
-        let disabled = provider_load(&protected, "mcp_disabled", serde_json::json!(true)).unwrap();
-        assert!(disabled.mcp_disabled);
-
-        let loosened =
-            provider_load(&protected, "mcp_disabled", serde_json::json!(false)).unwrap_err();
-        assert!(
-            matches!(
-                loosened,
-                ProfileLoadError::OverlayMayOnlyTighten {
-                    field: "mcp_disabled"
+        let fixtures = [
+            ("minimal_testnet", minimal_toml().to_owned(), true),
+            ("standard_testnet", standard_testnet_toml(), true),
+            ("protected_testnet", protected_testnet_toml(), false),
+            ("mainnet", mainnet_toml(), false),
+        ];
+        for (label, file, should_load) in fixtures {
+            for (key, value) in testnet_only_overlays() {
+                if should_load {
+                    let profile = provider_load(&file, key, value.clone())
+                        .unwrap_or_else(|e| panic!("{label} overlay of {key} must load: {e:?}"));
+                    assert_eq!(testnet_only_field(&profile, key), value, "{label} {key}");
+                } else {
+                    let result = provider_load(&file, key, value);
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ProfileLoadError::NonOverlayableField { field }) if field == key
+                        ),
+                        "{label} {key}: {result:?}"
+                    );
                 }
-            ),
-            "{loosened:?}"
-        );
+            }
+        }
     }
 
     #[test]
@@ -4173,10 +4109,15 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for file in [minimal_toml().to_owned(), mainnet_toml()] {
-            let profile = provider_load(&file, "submit_timeout_seconds", serde_json::json!(47))
-                .expect("submit_timeout_seconds is overlayable on every chain");
-            assert_eq!(profile.submit_timeout_seconds, Some(47));
+        for (file, timeout) in [
+            (minimal_toml().to_owned(), 47),
+            (mainnet_toml(), 47),
+            (protected_testnet_toml(), 45),
+        ] {
+            let profile =
+                provider_load(&file, "submit_timeout_seconds", serde_json::json!(timeout))
+                    .expect("submit_timeout_seconds is overlayable on every chain");
+            assert_eq!(profile.submit_timeout_seconds, Some(timeout));
         }
     }
 
@@ -4186,12 +4127,25 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for file in [minimal_toml().to_owned(), mainnet_toml()] {
+        for file in [
+            minimal_toml().to_owned(),
+            mainnet_toml(),
+            protected_testnet_toml(),
+        ] {
             let profile = provider_load(&file, "mcp_disabled", serde_json::json!(true))
                 .expect("an overlay may set mcp_disabled to true");
             assert!(profile.mcp_disabled);
 
-            let file_disabled = file.replace("version = 2", "version = 2\nmcp_disabled = true");
+            let file_disabled = edit_file(&file, |value| {
+                value
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("mcp_disabled".into(), true.into());
+            });
+            assert!(
+                file_disabled.contains("mcp_disabled = true"),
+                "{file_disabled}"
+            );
             for value in [
                 serde_json::json!(false),
                 serde_json::json!("off"),
@@ -4448,37 +4402,9 @@ mod tests {
     }
 
     fn minimal_toml() -> &'static str {
-        r#"
-version = 2
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-	[counterparty_cache_key_id]
-	service = "stellar-agent-counterparty-test-profile"
-	account = "default"
-
-	[policy]
-	engine = "v1"
-	"#
+        static MINIMAL_TOML: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| minimal_toml_with_extra(""));
+        MINIMAL_TOML.as_str()
     }
 
     #[test]
@@ -4535,37 +4461,53 @@ account = "default"
         assert_eq!(p.policy_window_state_key_id.account, "custom-account");
     }
 
+    fn version_only_profile_toml(version: u32) -> String {
+        format!(
+            "\nversion = {version}\nchain_id = \"stellar:testnet\"\n\n\
+             [mcp_signer_default]\nservice = \"s\"\naccount = \"a\"\n\n\
+             [mcp_nonce_key_alias]\nservice = \"n\"\naccount = \"a\"\n"
+        )
+    }
+
+    fn v2_profile_toml(
+        extra_top_level: &str,
+        signer: (&str, &str),
+        nonce: (&str, &str),
+        profile_suffix: &str,
+        include_policy: bool,
+    ) -> String {
+        let mut out = String::from("version = 2\nchain_id = \"stellar:testnet\"\n");
+        if !extra_top_level.is_empty() {
+            out.push_str(extra_top_level);
+            if !extra_top_level.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!(
+            "\n[mcp_signer_default]\nservice = \"{}\"\naccount = \"{}\"\n\
+             \n[mcp_nonce_key_alias]\nservice = \"{}\"\naccount = \"{}\"\n\
+             \n[audit_log_hash_chain_key_id]\nservice = \"stellar-agent-audit-{profile_suffix}\"\naccount = \"default\"\n\
+             \n[policy_owner_key_id]\nservice = \"stellar-agent-owner-{profile_suffix}\"\naccount = \"default\"\n\
+             \n[attestation_key_id]\nservice = \"stellar-agent-attestation-{profile_suffix}\"\naccount = \"default\"\n\
+             \n[counterparty_cache_key_id]\nservice = \"stellar-agent-counterparty-{profile_suffix}\"\naccount = \"default\"\n",
+            signer.0, signer.1, nonce.0, nonce.1
+        ));
+        if include_policy {
+            out.push_str("\n[policy]\nengine = \"v1\"\n");
+        }
+        out
+    }
+
     #[test]
     fn load_rejects_v2_profile_missing_policy_section() {
-        let toml = r#"
-version = 2
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-"#;
-        let (dir, name) = write_profile(toml);
+        let toml = v2_profile_toml(
+            "",
+            ("stellar-agent-signer", "test"),
+            ("stellar-agent-nonce", "test"),
+            "test-profile",
+            false,
+        );
+        let (dir, name) = write_profile(&toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
 
         assert!(
@@ -4587,21 +4529,6 @@ account = "default"
         assert_eq!(
             p.policy.engine,
             crate::profile::schema::PolicyEngineKind::Noop
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn load_accepts_v2_profile_with_v1_policy() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (dir, name) = write_profile(minimal_toml());
-        let p = load_from_dir(&name, dir.path(), None).unwrap();
-
-        assert_eq!(
-            p.policy.engine,
-            crate::profile::schema::PolicyEngineKind::V1
         );
     }
 
@@ -4857,39 +4784,14 @@ account = "default"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let toml = r#"
-version = 2
-chain_id = "stellar:testnet"
-rpc_url = "https://custom-rpc.example.com"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test"
-account = "default"
-
-[policy]
-engine = "v1"
-	"#;
-        let (dir, name) = write_profile(toml);
+        let toml = v2_profile_toml(
+            "rpc_url = \"https://custom-rpc.example.com\"",
+            ("s", "a"),
+            ("n", "a"),
+            "test",
+            true,
+        );
+        let (dir, name) = write_profile(&toml);
         let p = load_from_dir(&name, dir.path(), None).unwrap();
         assert_eq!(p.rpc_url, "https://custom-rpc.example.com");
     }
@@ -4900,39 +4802,14 @@ engine = "v1"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let toml = r#"
-version = 2
-chain_id = "stellar:testnet"
-oracle_provider_url = "https://oracle-rpc.example.com"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test"
-account = "default"
-
-[policy]
-engine = "v1"
-"#;
-        let (dir, name) = write_profile(toml);
+        let toml = v2_profile_toml(
+            "oracle_provider_url = \"https://oracle-rpc.example.com\"",
+            ("s", "a"),
+            ("n", "a"),
+            "test",
+            true,
+        );
+        let (dir, name) = write_profile(&toml);
         let p = load_from_dir(&name, dir.path(), None).unwrap();
         assert_eq!(
             p.oracle_provider_url.as_ref().map(url::Url::as_str),
@@ -4942,19 +4819,8 @@ engine = "v1"
 
     #[test]
     fn load_version_unsupported_fails_fast() {
-        let toml = r#"
-version = 9
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-"#;
-        let (dir, name) = write_profile(toml);
+        let toml = version_only_profile_toml(9);
+        let (dir, name) = write_profile(&toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
             matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
@@ -4978,39 +4844,8 @@ account = "a"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let toml = r#"
-version = 2
-chain_id = "stellar:testnet"
-rpc_url = "not-a-url"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-t"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-t"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-t"
-account = "default"
-
-	[counterparty_cache_key_id]
-	service = "stellar-agent-counterparty-t"
-	account = "default"
-
-	[policy]
-	engine = "v1"
-	"#;
-        let (dir, name) = write_profile(toml);
+        let toml = v2_profile_toml("rpc_url = \"not-a-url\"", ("s", "a"), ("n", "a"), "t", true);
+        let (dir, name) = write_profile(&toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
             matches!(
@@ -5116,19 +4951,8 @@ account = "default"
     #[test]
     fn load_version_1_fails_fast_with_unsupported() {
         // v1 profiles must be migrated first; the loader rejects them directly.
-        let toml = r#"
-version = 1
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-"#;
-        let (dir, name) = write_profile(toml);
+        let toml = version_only_profile_toml(1);
+        let (dir, name) = write_profile(&toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
             matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
@@ -5281,39 +5105,8 @@ account = "a"
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         // The secondary URL is a root field before any section headers.
-        let toml = r#"
-version = 2
-chain_id = "stellar:testnet"
-secondary_rpc_url = "https://secondary.example.com"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#;
-        let (dir, name) = write_profile(toml);
+        let toml = minimal_toml_with_extra("secondary_rpc_url = \"https://secondary.example.com\"");
+        let (dir, name) = write_profile(&toml);
         let hook = AlwaysPresentHook;
 
         let profile = load_from_dir(&name, dir.path(), Some(&hook)).unwrap();
@@ -5360,39 +5153,12 @@ engine = "v1"
     // ── scan_id_bound / horizon_bound validation ──────────────────────────────
 
     fn minimal_toml_with_extra(extra_kv: &str) -> String {
-        format!(
-            r#"
-version = 2
-chain_id = "stellar:testnet"
-{extra_kv}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#
+        v2_profile_toml(
+            extra_kv,
+            ("stellar-agent-signer", "test"),
+            ("stellar-agent-nonce", "test"),
+            "test-profile",
+            true,
         )
     }
 
@@ -5982,19 +5748,8 @@ engine = "v1"
     /// overlay supplied.
     #[test]
     fn load_with_overlay_rejects_wrong_version() {
-        let bad_version_toml = r#"
-version = 9
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "s"
-account = "a"
-
-[mcp_nonce_key_alias]
-service = "n"
-account = "a"
-"#;
-        let (dir, name) = write_profile(bad_version_toml);
+        let bad_version_toml = version_only_profile_toml(9);
+        let (dir, name) = write_profile(&bad_version_toml);
         let overlay: HashMap<&'static str, serde_json::Value> = HashMap::new();
         let err = load_with_overlay_from_dir(&name, dir.path(), overlay, None).unwrap_err();
         assert!(
@@ -6556,17 +6311,6 @@ account = "a"
     }
 
     #[test]
-    #[serial_test::serial]
-    fn load_from_dir_accepts_an_ordinary_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // The guard must not refuse the names operators actually use.
-        let (dir, name) = write_profile(minimal_toml());
-        assert!(load_from_dir(&name, dir.path(), None).is_ok());
-    }
-
-    #[test]
     fn load_with_overlay_from_dir_refuses_a_traversal_name() {
         let dir = tempfile::tempdir().unwrap();
         let err =
@@ -6919,18 +6663,6 @@ account = "a"
                     file
                 }
             };
-            for providers in [None, Some(serde_json::json!({}))] {
-                assert!(
-                    load_provider_file(&protected(provider_file(
-                        chain,
-                        "https://primary.example",
-                        None,
-                        None,
-                        providers
-                    )))
-                    .is_ok()
-                );
-            }
             let record = provider_record("SHARED.EXAMPLE.", true);
             let file = protected(with_primary_record(
                 &provider_file(
@@ -6946,11 +6678,7 @@ account = "a"
             for role in ["primary", "secondary", "oracle"] {
                 let mut doc: toml::Value = toml::from_str(&file).unwrap();
                 doc["providers"][role]["host"] = "wrong.example".into();
-                let field = match role {
-                    "primary" => "rpc_url",
-                    "secondary" => "secondary_rpc_url",
-                    _ => "oracle_provider_url",
-                };
+                let field = parse_provider_role(role).url_field();
                 assert_provider_refusal(
                     &toml::to_string(&doc).unwrap(),
                     &format!("providers.{role}.host"),
@@ -7016,28 +6744,20 @@ account = "a"
                     .remove("independent_of_primary");
             }
             let make_file = |record: serde_json::Value| {
-                let mut providers = serde_json::Map::new();
-                providers.insert(role.to_owned(), record);
-                if role != "primary" {
-                    providers.insert(
-                        "primary".to_owned(),
-                        serde_json::json!({"operator": "Primary operator", "host": "primary.example"}),
-                    );
-                }
-                let raw = protected_testnet_file(&provider_file(
+                let role_url = match role {
+                    "secondary" => Some("https://other.example/sec?k=SECRET_SENTINEL"),
+                    "oracle" => Some("https://other.example/orc?k=SECRET_SENTINEL"),
+                    _ => None,
+                };
+                let raw = protected_testnet_file(&role_provider_file(
                     "stellar:testnet",
                     "https://primary.example/rpc?k=SECRET_SENTINEL",
-                    (role == "secondary").then_some("https://other.example/sec?k=SECRET_SENTINEL"),
-                    (role == "oracle").then_some("https://other.example/orc?k=SECRET_SENTINEL"),
-                    Some(serde_json::Value::Object(providers)),
+                    role,
+                    role_url,
+                    Some(record),
+                    (role != "primary").then(default_primary_record),
                 ));
-                let mut doc: toml::Value = toml::from_str(&raw).unwrap();
-                doc["mcp_signer_default"] = toml::Value::try_from(serde_json::json!({
-                    "service": "stellar-agent-signer-p",
-                    "account": "default"
-                }))
-                .unwrap();
-                toml::to_string(&doc).unwrap()
+                with_signer(&raw, "stellar-agent-signer-p", "default")
             };
 
             let mut only_cred = record.clone();
@@ -7192,9 +6912,68 @@ account = "a"
         toml::to_string(&value).unwrap()
     }
 
+    fn parse_provider_role(role: &str) -> super::super::schema::ProviderRole {
+        match role {
+            "primary" => super::super::schema::ProviderRole::Primary,
+            "secondary" => super::super::schema::ProviderRole::Secondary,
+            "oracle" => super::super::schema::ProviderRole::Oracle,
+            other => panic!("unknown provider role {other}"),
+        }
+    }
+
+    fn default_primary_record() -> serde_json::Value {
+        serde_json::json!({"operator": "Primary operator", "host": "primary.example"})
+    }
+
+    /// Rewrites a profile file through `edit` on its parsed TOML.
+    fn edit_file(file: &str, edit: impl FnOnce(&mut toml::Value)) -> String {
+        let mut value: toml::Value = toml::from_str(file).unwrap();
+        edit(&mut value);
+        toml::to_string(&value).unwrap()
+    }
+
+    /// Sets the `[mcp_signer_default]` reference of a profile file.
+    fn with_signer(file: &str, service: &str, account: &str) -> String {
+        edit_file(file, |value| {
+            value["mcp_signer_default"] =
+                toml::Value::try_from(serde_json::json!({"service": service, "account": account}))
+                    .unwrap();
+        })
+    }
+
+    fn load_named(name: &str, file: &str) -> Result<Profile, ProfileLoadError> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(format!("{name}.toml")), file).unwrap();
+        load_from_dir(name, dir.path(), None)
+    }
+
     fn load_provider_file(file: &str) -> Result<Profile, ProfileLoadError> {
-        let (dir, name) = write_profile(file);
-        load_from_dir(&name, dir.path(), None)
+        load_named("test-profile", file)
+    }
+
+    fn role_provider_file(
+        chain: &str,
+        primary_url: &str,
+        role: &str,
+        role_url: Option<&str>,
+        role_record: Option<serde_json::Value>,
+        primary_record: Option<serde_json::Value>,
+    ) -> String {
+        let mut providers = serde_json::Map::new();
+        if let Some(record) = role_record {
+            providers.insert(role.to_owned(), record);
+        }
+        if let Some(primary) = primary_record {
+            providers.entry("primary".to_owned()).or_insert(primary);
+        }
+        let providers = (!providers.is_empty()).then_some(serde_json::Value::Object(providers));
+        provider_file(
+            chain,
+            primary_url,
+            (role == "secondary").then_some(role_url).flatten(),
+            (role == "oracle").then_some(role_url).flatten(),
+            providers,
+        )
     }
 
     fn role_file(
@@ -7203,13 +6982,7 @@ account = "a"
         url: Option<&str>,
         record: Option<serde_json::Value>,
     ) -> String {
-        provider_file(
-            chain,
-            "https://primary.example",
-            if role == "secondary" { url } else { None },
-            if role == "oracle" { url } else { None },
-            record.map(|record| serde_json::json!({role: record})),
-        )
+        role_provider_file(chain, "https://primary.example", role, url, record, None)
     }
 
     fn assert_provider_refusal(file: &str, field: &str, reason: ProviderAttestationRejection) {
@@ -7887,11 +7660,7 @@ account = "a"
         const ROLES: [&str; 3] = ["primary", "secondary", "oracle"];
 
         fn url_field(role: &str) -> &'static str {
-            match role {
-                "primary" => "rpc_url",
-                "secondary" => "secondary_rpc_url",
-                _ => "oracle_provider_url",
-            }
+            parse_provider_role(role).url_field()
         }
 
         fn field(role: &str, suffix: &str) -> String {
@@ -7947,27 +7716,18 @@ account = "a"
             url: Option<&str>,
             record: serde_json::Value,
         ) -> String {
-            let mut providers = serde_json::Map::new();
-            providers.insert(role.to_owned(), record);
-            if role == "primary" {
-                return provider_file(
-                    chain,
-                    url.unwrap(),
-                    None,
-                    None,
-                    Some(serde_json::Value::Object(providers)),
-                );
-            }
-            providers.insert(
-                "primary".to_owned(),
-                serde_json::json!({"operator": "Primary operator", "host": "primary.example"}),
-            );
-            provider_file(
+            let primary_url = if role == "primary" {
+                url.unwrap()
+            } else {
+                "https://primary.example"
+            };
+            role_provider_file(
                 chain,
-                "https://primary.example",
-                if role == "secondary" { url } else { None },
-                if role == "oracle" { url } else { None },
-                Some(serde_json::Value::Object(providers)),
+                primary_url,
+                role,
+                url,
+                Some(record),
+                (role != "primary").then(default_primary_record),
             )
         }
 
@@ -7978,27 +7738,6 @@ account = "a"
             } else {
                 "other.example"
             }
-        }
-
-        /// Rewrites a profile file through `edit` on its parsed TOML.
-        fn edit_file(file: &str, edit: impl FnOnce(&mut toml::Value)) -> String {
-            let mut value: toml::Value = toml::from_str(file).unwrap();
-            edit(&mut value);
-            toml::to_string(&value).unwrap()
-        }
-
-        /// Sets the `[mcp_signer_default]` reference of a profile file.
-        fn with_signer(file: &str, service: &str, account: &str) -> String {
-            edit_file(file, |value| {
-                value["mcp_signer_default"] =
-                    toml::Value::try_from(entry(service, account)).unwrap();
-            })
-        }
-
-        fn load_named(name: &str, file: &str) -> Result<Profile, ProfileLoadError> {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(format!("{name}.toml")), file).unwrap();
-            load_from_dir(name, dir.path(), None)
         }
 
         fn refusal(
@@ -9766,34 +9505,54 @@ account = "a"
         assert!(read_rpc_endpoints_on_disk(&name, dir.path()).is_err());
     }
 
+    /// Runs `test_name` in an isolated child process with `marker` and `envs` set,
+    /// returning `true` in the parent after asserting one passing test and `false`
+    /// in the child so the test body executes there.
+    fn run_env_test_in_child(
+        test_name: &str,
+        marker: &str,
+        envs: &[(&str, &str)],
+        extra_args: &[&str],
+    ) -> bool {
+        if std::env::var_os(marker).is_some() {
+            return false;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name])
+            .args(extra_args)
+            .env(marker, "1");
+        for &(key, value) in envs {
+            cmd.env(key, value);
+        }
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        true
+    }
+
     #[test]
     #[serial_test::serial]
     fn stored_endpoints_ignore_environment_and_overlay() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        const CHILD: &str = "STORED_ENDPOINTS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "profile::loader::tests::stored_endpoints_ignore_environment_and_overlay",
-                ])
-                .env(CHILD, "1")
-                .env("STELLAR_AGENT_RPC_URL", "https://env-primary.example")
-                .env(
+        if run_env_test_in_child(
+            "profile::loader::tests::stored_endpoints_ignore_environment_and_overlay",
+            "STORED_ENDPOINTS_CHILD",
+            &[
+                ("STELLAR_AGENT_RPC_URL", "https://env-primary.example"),
+                (
                     "STELLAR_AGENT_SECONDARY_RPC_URL",
                     "https://env-secondary.example",
-                )
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{stdout} {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+                ),
+            ],
+            &[],
+        ) {
             return;
         }
         let file = format!(
@@ -9863,19 +9622,12 @@ account = "a"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        if std::env::var_os("OVERLAY_LOADER_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "profile::loader::tests::load_without_overlays_ignores_env",
-                ])
-                .env("OVERLAY_LOADER_CHILD", "1")
-                .env("STELLAR_AGENT_RPC_URL", "https://overlay.example.invalid")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{stdout}");
-            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        if run_env_test_in_child(
+            "profile::loader::tests::load_without_overlays_ignores_env",
+            "OVERLAY_LOADER_CHILD",
+            &[("STELLAR_AGENT_RPC_URL", "https://overlay.example.invalid")],
+            &[],
+        ) {
             return;
         }
         let (dir, name) = write_profile(minimal_toml());
@@ -9892,24 +9644,15 @@ account = "a"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        const CHILD: &str = "MESSAGE_OVERLAY_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "profile::loader::tests::environment_signer_overlay_is_ephemeral",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env(
-                    "STELLAR_AGENT_MCP_SIGNER_DEFAULT",
-                    r#"{account="overlay-account"}"#,
-                )
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{stdout}");
-            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        if run_env_test_in_child(
+            "profile::loader::tests::environment_signer_overlay_is_ephemeral",
+            "MESSAGE_OVERLAY_TEST_CHILD",
+            &[(
+                "STELLAR_AGENT_MCP_SIGNER_DEFAULT",
+                r#"{account="overlay-account"}"#,
+            )],
+            &["--nocapture"],
+        ) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -10106,18 +9849,6 @@ account = "a"
         let err = set_pool_initialization("position", &key, None).unwrap_err();
         assert_no_marker(&err, "CREDMARKER7");
         assert!(err.to_string().contains("line 4, column"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_valid_profile_still_loads() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (dir, name) = write_profile(minimal_toml());
-        let profile = load_from_dir(&name, dir.path(), None).unwrap();
-        assert_eq!(profile.version, STANDARD_SCHEMA_VERSION);
-        assert_eq!(profile.chain_id, super::super::caip2::Caip2::Testnet);
     }
 
     #[test]

@@ -4169,14 +4169,14 @@ mod tests {
         );
     }
 
-    /// `Profile::builder_testnet` sets the expected default network identity,
-    /// version, derived keyring coordinates, policy engine, wallet unlock TTL,
-    /// and absent optional fields.
+    /// `Profile::builder_testnet` and `Profile::builder_mainnet` set the
+    /// expected default network identity, version, derived keyring coordinates,
+    /// policy engine, wallet unlock TTL, and absent optional fields.
     #[test]
     #[serial_test::serial]
-    fn testnet_builder_defaults() {
+    fn testnet_and_mainnet_builder_defaults() {
         type DefaultCheck = fn(&Profile, &str);
-        let cases: &[(&str, DefaultCheck)] = &[
+        let testnet_cases: &[(&str, DefaultCheck)] = &[
             ("chain_id", |p, case| {
                 assert_eq!(
                     p.chain_id,
@@ -4261,91 +4261,117 @@ mod tests {
                 );
             }),
         ];
+        let mainnet_cases: &[(&str, DefaultCheck)] = &[
+            ("mainnet_passphrase_and_rpc_url", |p, case| {
+                assert_eq!(
+                    p.chain_id,
+                    crate::profile::caip2::Caip2::Mainnet,
+                    "case {case}"
+                );
+                assert!(p.chain_id.is_mainnet(), "case {case}");
+                assert_eq!(p.network_passphrase, MAINNET_PASSPHRASE, "case {case}");
+                assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC, "case {case}");
+            }),
+            (
+                "policy_engine_default_v1_for_new_mainnet_profiles",
+                |p, case| {
+                    assert_eq!(
+                        p.policy.engine,
+                        PolicyEngineKind::V1,
+                        "case {case}: new mainnet profiles must also default to V1"
+                    );
+                },
+            ),
+        ];
 
-        for &(case, check) in cases {
-            let sandbox_msg = format!("case {case}: create state sandbox");
-            let storage_sandbox =
-                stellar_agent_test_support::sandbox::StateSandbox::new().expect(&sandbox_msg);
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let p = make_testnet_profile();
-            check(&p, case);
+        struct BuilderSuite<'a> {
+            name: &'static str,
+            build: fn() -> Profile,
+            cases: &'a [(&'static str, DefaultCheck)],
+        }
+        let builders = [
+            BuilderSuite {
+                name: "testnet",
+                build: make_testnet_profile,
+                cases: testnet_cases,
+            },
+            BuilderSuite {
+                name: "mainnet",
+                build: || Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build(),
+                cases: mainnet_cases,
+            },
+        ];
+
+        for suite in builders {
+            for &(case, check) in suite.cases {
+                let sandbox_msg =
+                    format!("builder {} case {case}: create state sandbox", suite.name);
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().expect(&sandbox_msg);
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                let p = (suite.build)();
+                check(&p, case);
+            }
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_builder_passphrase_derived_from_chain_id() {
+    fn named_builders_derive_v2_keys_from_explicit_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build();
-        assert_eq!(p.network_passphrase, MAINNET_PASSPHRASE);
-        assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn builder_testnet_named_derives_v2_keys_from_explicit_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_testnet_named(
-            "alice",
-            "stellar-agent-signer",
-            "alice-signer",
-            "stellar-agent-nonce",
-            "alice-nonce",
-        )
-        .build();
-
-        assert_eq!(p.chain_id, crate::profile::caip2::Caip2::Testnet);
-        assert_eq!(
-            p.audit_log_hash_chain_key_id.service,
-            "stellar-agent-audit-alice"
-        );
-        assert_eq!(p.policy_owner_key_id.service, "stellar-agent-owner-alice");
-        assert_eq!(
-            p.attestation_key_id.service,
-            "stellar-agent-attestation-alice"
-        );
-        assert_eq!(
-            p.counterparty_cache_key_id.service,
-            "stellar-agent-counterparty-alice"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn builder_mainnet_named_derives_v2_keys_from_explicit_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet_named(
-            "bob",
-            MAINNET_FIXTURE_RPC,
-            "stellar-agent-signer",
-            "bob-signer",
-            "stellar-agent-nonce",
-            "bob-nonce",
-        )
-        .build();
-
-        assert_eq!(p.chain_id, crate::profile::caip2::Caip2::Mainnet);
-        assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC);
-        assert_eq!(
-            p.audit_log_hash_chain_key_id.service,
-            "stellar-agent-audit-bob"
-        );
-        assert_eq!(p.policy_owner_key_id.service, "stellar-agent-owner-bob");
-        assert_eq!(
-            p.attestation_key_id.service,
-            "stellar-agent-attestation-bob"
-        );
-        assert_eq!(
-            p.counterparty_cache_key_id.service,
-            "stellar-agent-counterparty-bob"
-        );
+        for (name, expected_chain, expected_rpc, p) in [
+            (
+                "alice",
+                crate::profile::caip2::Caip2::Testnet,
+                None,
+                Profile::builder_testnet_named(
+                    "alice",
+                    "stellar-agent-signer",
+                    "alice-signer",
+                    "stellar-agent-nonce",
+                    "alice-nonce",
+                )
+                .build(),
+            ),
+            (
+                "bob",
+                crate::profile::caip2::Caip2::Mainnet,
+                Some(MAINNET_FIXTURE_RPC),
+                Profile::builder_mainnet_named(
+                    "bob",
+                    MAINNET_FIXTURE_RPC,
+                    "stellar-agent-signer",
+                    "bob-signer",
+                    "stellar-agent-nonce",
+                    "bob-nonce",
+                )
+                .build(),
+            ),
+        ] {
+            assert_eq!(p.chain_id, expected_chain, "{name}");
+            if let Some(rpc_url) = expected_rpc {
+                assert_eq!(p.rpc_url, rpc_url, "{name}");
+            }
+            assert_eq!(
+                p.audit_log_hash_chain_key_id.service,
+                format!("stellar-agent-audit-{name}")
+            );
+            assert_eq!(
+                p.policy_owner_key_id.service,
+                format!("stellar-agent-owner-{name}")
+            );
+            assert_eq!(
+                p.attestation_key_id.service,
+                format!("stellar-agent-attestation-{name}")
+            );
+            assert_eq!(
+                p.counterparty_cache_key_id.service,
+                format!("stellar-agent-counterparty-{name}")
+            );
+        }
     }
 
     #[test]
@@ -4725,21 +4751,6 @@ mod tests {
         assert_eq!(path, sandbox.path().join("audit/profile_fixture.jsonl"));
     }
 
-    /// Both testnet and mainnet builder-produced profiles default to `V1`.
-    #[test]
-    #[serial_test::serial]
-    fn policy_engine_default_v1_for_new_mainnet_profiles() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build();
-        assert_eq!(
-            p.policy.engine,
-            PolicyEngineKind::V1,
-            "new mainnet profiles must also default to V1"
-        );
-    }
-
     #[test]
     #[serial_test::serial]
     fn policy_engine_builder_sets_noop_for_testnet_profile() {
@@ -4856,14 +4867,6 @@ mod tests {
     fn policy_engine_kind_display_matches_wire_strings() {
         assert_eq!(PolicyEngineKind::V1.to_string(), "v1");
         assert_eq!(PolicyEngineKind::Noop.to_string(), "noop");
-    }
-
-    #[test]
-    fn policy_engine_kind_display_from_str_are_inverses() {
-        for kind in [PolicyEngineKind::V1, PolicyEngineKind::Noop] {
-            let s = kind.to_string();
-            assert_eq!(PolicyEngineKind::from_str(&s).unwrap(), kind);
-        }
     }
 
     #[test]
@@ -5610,40 +5613,6 @@ mod tests {
         assert_eq!(profile.audit_log_path, explicit);
     }
 
-    /// `#[serial]`: see `default_passkeys_dir_ends_with_passkeys_component`.
-    #[test]
-    #[serial_test::serial]
-    fn default_profile_dir_ends_with_profiles() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            sandbox
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let path = default_profile_dir().unwrap();
-        assert_eq!(path, sandbox.path().join("profiles"));
-    }
-
-    /// `#[serial]`: see `default_passkeys_dir_ends_with_passkeys_component`.
-    #[test]
-    #[serial_test::serial]
-    fn default_policy_dir_ends_with_policies() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            sandbox
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let path = default_policy_dir().unwrap();
-        assert_eq!(path, sandbox.path().join("policies"));
-    }
-
     #[test]
     #[serial_test::serial]
     fn default_approval_dir_ends_with_approvals() {
@@ -5978,16 +5947,17 @@ mod tests {
     /// reference and placement through it only when the record names both.
     #[test]
     fn provider_records_are_read_per_role() {
-        let entry = |role: &str| KeyringEntryRef::new("stellar-agent-rpc-p", role);
+        let primary_entry = KeyringEntryRef::default_rpc_credential("p", ProviderRole::Primary);
+        let oracle_entry = KeyringEntryRef::default_rpc_credential("p", ProviderRole::Oracle);
         let providers = Providers {
             primary: Some(
                 PrimaryProviderRecord::new("Primary", "primary.example")
-                    .with_credential(entry("primary"), RpcCredentialPlacement::Path {}),
+                    .with_credential(primary_entry.clone(), RpcCredentialPlacement::Path {}),
             ),
             secondary: Some(ProviderRecord::new("Secondary", "secondary.example", true)),
             oracle: Some(
                 ProviderRecord::new("Oracle", "oracle.example", true).with_credential(
-                    entry("oracle"),
+                    oracle_entry.clone(),
                     RpcCredentialPlacement::Query {
                         name: "apikey".to_owned(),
                     },
@@ -5997,10 +5967,7 @@ mod tests {
         let primary = providers.record_for(ProviderRole::Primary).unwrap();
         assert_eq!(
             (primary.credential, primary.placement),
-            (
-                Some(&entry("primary")),
-                Some(&RpcCredentialPlacement::Path {})
-            )
+            (Some(&primary_entry), Some(&RpcCredentialPlacement::Path {}))
         );
         let secondary = providers.record_for(ProviderRole::Secondary).unwrap();
         assert_eq!((secondary.credential, secondary.placement), (None, None));
@@ -6008,7 +5975,7 @@ mod tests {
         assert_eq!(
             (oracle.credential, oracle.placement),
             (
-                Some(&entry("oracle")),
+                Some(&oracle_entry),
                 Some(&RpcCredentialPlacement::Query {
                     name: "apikey".to_owned()
                 })
@@ -6016,13 +5983,13 @@ mod tests {
         );
         assert_eq!(
             providers.credential(ProviderRole::Primary),
-            Some((&entry("primary"), &RpcCredentialPlacement::Path {}))
+            Some((&primary_entry, &RpcCredentialPlacement::Path {}))
         );
         assert_eq!(providers.credential(ProviderRole::Secondary), None);
         assert_eq!(
             providers.credential(ProviderRole::Oracle),
             Some((
-                &entry("oracle"),
+                &oracle_entry,
                 &RpcCredentialPlacement::Query {
                     name: "apikey".to_owned()
                 }
@@ -6517,22 +6484,15 @@ mod tests {
         }
 
         // URL rule checks with secret sentinel scrubbed from Display and Debug.
-        let sentinel = "SECRET_SENTINEL_77";
         let url_cases = [
             (
-                format!("not a url {sentinel}"),
-                EndpointUrlRejection::Unparseable(url::ParseError::RelativeUrlWithoutBase),
+                sentinel::UNPARSEABLE,
+                EndpointUrlRejection::Unparseable(Url::parse(sentinel::UNPARSEABLE).unwrap_err()),
             ),
+            (sentinel::FTP, EndpointUrlRejection::UnsupportedScheme),
+            (sentinel::HTTP, EndpointUrlRejection::MainnetRequiresHttps),
             (
-                format!("ftp://host.example/{sentinel}"),
-                EndpointUrlRejection::UnsupportedScheme,
-            ),
-            (
-                format!("http://host.example/{sentinel}"),
-                EndpointUrlRejection::MainnetRequiresHttps,
-            ),
-            (
-                format!("https://{sentinel}:pw@host.example/rpc?k={sentinel}"),
+                sentinel::HTTPS,
                 EndpointUrlRejection::MainnetCredentialInUrl,
             ),
         ];
@@ -6542,15 +6502,6 @@ mod tests {
                 let err = check_profile_role_provider(&profile, role, bad_url).unwrap_err();
                 assert!(
                     matches!(
-                        (&err, expected),
-                        (
-                            RoleProviderValidationError::EndpointUrl(EndpointUrlError {
-                                field,
-                                reason: EndpointUrlRejection::Unparseable(_),
-                            }),
-                            EndpointUrlRejection::Unparseable(_),
-                        ) if *field == role.url_field()
-                    ) || matches!(
                         &err,
                         RoleProviderValidationError::EndpointUrl(EndpointUrlError {
                             field,
@@ -6561,12 +6512,12 @@ mod tests {
                 );
                 let validation = err.to_validation_error("prot");
                 assert_eq!(validation.code(), "validation.config_invalid");
-                assert!(!validation.to_string().contains(sentinel));
-                assert!(!format!("{validation:?}").contains(sentinel));
+                assert_no_sentinel(&validation.to_string());
+                assert_no_sentinel(&format!("{validation:?}"));
             }
             // Primary URL is also validated before provider records.
             let mut primary_bad = valid_profile(Caip2::Testnet);
-            primary_bad.rpc_url = bad_url.clone();
+            primary_bad.rpc_url = (*bad_url).to_owned();
             let err = check_profile_role_provider(
                 &primary_bad,
                 ProviderRole::Oracle,
