@@ -292,7 +292,7 @@ impl RecipientClass {
 
     /// Returns the stricter of two optional classes. A present class is
     /// stricter than an absent one.
-    pub(crate) fn stricter(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+    pub(in crate::policy::v1) fn stricter(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (Some(a), Some(b)) => Some(if b.rank() > a.rank() { b } else { a }),
             (a, None) => a,
@@ -1307,7 +1307,7 @@ impl CounterpartyAllowlistCriterion {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Identifies a destination's kind and base address.
-pub(crate) fn destination_form(d: &str) -> Option<(CounterpartyKind, String)> {
+pub(in crate::policy::v1) fn destination_form(d: &str) -> Option<(CounterpartyKind, String)> {
     match Strkey::from_string(d).ok()? {
         Strkey::PublicKeyEd25519(_) => Some((CounterpartyKind::GAccount, d.to_owned())),
         Strkey::MuxedAccountEd25519(m) => Some((

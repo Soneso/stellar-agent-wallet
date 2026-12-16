@@ -491,7 +491,7 @@ pub fn load_signed_policy(
 ///
 /// The detail carries the base name only, never the directory, so a refusal
 /// does not disclose the state-directory layout.
-pub(crate) fn read_policy_file(path: &Path) -> Result<String, PolicyError> {
+pub(super) fn read_policy_file(path: &Path) -> Result<String, PolicyError> {
     std::fs::read_to_string(path).map_err(|e| {
         let basename = path
             .file_name()

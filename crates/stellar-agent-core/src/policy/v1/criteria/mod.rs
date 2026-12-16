@@ -33,7 +33,7 @@ use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
 use crate::policy::{Decision, DenyReason, PolicyError};
 
-pub(crate) mod amount_extract;
+pub(super) mod amount_extract;
 pub mod approval_above;
 /// Restricts every valued leg to pinned asset identities.
 pub mod asset_allowlist;

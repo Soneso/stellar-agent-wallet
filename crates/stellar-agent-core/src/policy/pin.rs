@@ -319,7 +319,7 @@ pub fn entry_present(window_key: &KeyringEntryRef) -> Result<bool, PinError> {
 /// - [`PinError::WrongGuard`] when `lock` does not guard `scope`.
 /// - [`PinError::Keyring`] when the entry cannot be written.
 /// - [`PinError::InstallationKeyCoordinate`] for the reserved installation service.
-pub(crate) fn write(
+pub(super) fn write(
     lock: &WindowStoreLock,
     scope: &PinScope<'_>,
     pin: &Pin,

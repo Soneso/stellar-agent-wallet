@@ -22,26 +22,21 @@ use crate::approval::presence::{
 use crate::policy::PolicyError;
 
 /// The keys of one credential entry, in canonical order.
-pub(crate) const APPROVAL_CREDENTIAL_KEYS: &[&str] =
-    &["credential_id_b64url", "public_key_sec1_b64url"];
+const APPROVAL_CREDENTIAL_KEYS: &[&str] = &["credential_id_b64url", "public_key_sec1_b64url"];
 
 /// The minimum requirement name of the array.
-pub(crate) const REQUIREMENT: &str = "approval_credentials";
+const REQUIREMENT: &str = "approval_credentials";
 
 /// The parse details, fixed so an error never reflects policy content.
-pub(crate) const DETAIL_SHAPE: &str =
-    "mainnet.approval_credentials must be an array of 1 to 16 inline tables";
-pub(crate) const DETAIL_UNKNOWN_FIELD: &str =
-    "mainnet.approval_credentials contains an unknown field";
-pub(crate) const DETAIL_DUPLICATE_ID: &str =
-    "mainnet.approval_credentials contains a duplicate credential id";
-pub(crate) const DETAIL_INVALID_ID: &str =
-    "mainnet.approval_credentials contains an invalid credential id";
-pub(crate) const DETAIL_INVALID_KEY: &str =
+const DETAIL_SHAPE: &str = "mainnet.approval_credentials must be an array of 1 to 16 inline tables";
+const DETAIL_UNKNOWN_FIELD: &str = "mainnet.approval_credentials contains an unknown field";
+const DETAIL_DUPLICATE_ID: &str = "mainnet.approval_credentials contains a duplicate credential id";
+const DETAIL_INVALID_ID: &str = "mainnet.approval_credentials contains an invalid credential id";
+const DETAIL_INVALID_KEY: &str =
     "mainnet.approval_credentials contains an invalid P-256 public key";
 
 /// The minimum report's detail for an absent or empty array.
-pub(crate) const DETAIL_MISSING: &str =
+pub(super) const DETAIL_MISSING: &str =
     "mainnet.approval_credentials must contain at least one approval credential";
 
 fn parse_error(detail: &str) -> PolicyError {
@@ -85,7 +80,7 @@ fn reject_entry_unknown_fields(entry: &InlineTable) -> Result<(), PolicyError> {
 /// # Errors
 ///
 /// `policy.policy_file_parse_failed` with the fixed unknown-field detail.
-pub(crate) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyError> {
+pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyError> {
     let Some(Value::Array(array)) = item.and_then(Item::as_value) else {
         return Ok(());
     };
@@ -156,7 +151,7 @@ pub fn parse_approval_credentials(
 /// # Errors
 ///
 /// The errors of [`parse_approval_credentials`].
-pub(crate) fn canonical_approval_credentials(item: &Item) -> Result<Value, PolicyError> {
+pub(super) fn canonical_approval_credentials(item: &Item) -> Result<Value, PolicyError> {
     let credentials = parse_approval_credentials(Some(item))?;
     let mut array = toml_edit::Array::new();
     for credential in &credentials {

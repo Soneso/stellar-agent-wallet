@@ -110,7 +110,7 @@ impl BundleStateOverlay {
     /// written via [`Self::accumulate`]; `per_period_cap` reads through
     /// [`Self::checked_get`].
     #[must_use]
-    pub(crate) fn get(&self, state_key: &StateKey) -> i128 {
+    pub(super) fn get(&self, state_key: &StateKey) -> i128 {
         self.per_key_accumulated_stroops
             .get(state_key)
             .copied()
@@ -118,7 +118,7 @@ impl BundleStateOverlay {
     }
 
     /// Returns the exact amount, refusing a previously overflowing accumulation.
-    pub(crate) fn checked_get(&self, state_key: &StateKey) -> Option<i128> {
+    pub(super) fn checked_get(&self, state_key: &StateKey) -> Option<i128> {
         (!self.overflowed.contains(state_key)).then(|| self.get(state_key))
     }
 
@@ -128,7 +128,7 @@ impl BundleStateOverlay {
     /// make the saturated projection representable again.
     ///
     /// Criteria populate this overlay during bundle evaluation.
-    pub(crate) fn accumulate(&mut self, state_key: StateKey, attempted_stroops: i128) {
+    pub(super) fn accumulate(&mut self, state_key: StateKey, attempted_stroops: i128) {
         let entry = self
             .per_key_accumulated_stroops
             .entry(state_key.clone())

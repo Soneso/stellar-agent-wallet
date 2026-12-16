@@ -372,7 +372,7 @@ impl FormatChoice {
     /// Parse a string (`"json"` or `"pretty"`, case-insensitive).
     ///
     /// Anything not recognised maps to [`FormatChoice::Json`] as a safe default.
-    pub(crate) fn parse_format_str(s: &str) -> Self {
+    fn parse_format_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "pretty" => FormatChoice::Pretty,
             _ => FormatChoice::Json,
@@ -429,11 +429,11 @@ pub enum InitError {
 ///
 /// 16 KiB is generous for any structured log field; real wallet events are
 /// typically under 512 bytes.
-pub(crate) const MAX_FIELD_BYTES: usize = 16 * 1024;
+const MAX_FIELD_BYTES: usize = 16 * 1024;
 
 /// Collected by the internal `FieldCollector` visitor after all redaction checks
 /// have been applied.
-pub(crate) enum RedactedValue {
+enum RedactedValue {
     /// String value (from `record_str` or `record_debug`), possibly redacted.
     Str(String),
     /// Unsigned 64-bit integer, possibly redacted to `[REDACTED]`.
@@ -457,19 +457,19 @@ pub(crate) enum RedactedValue {
 /// `54ede4d`).  Surfacing them inline would clutter every bridged `log::*`
 /// event.
 #[derive(Default)]
-pub(crate) struct FieldCollector {
+struct FieldCollector {
     /// Collected fields after redaction.  Field names are `&'static str`
     /// because `tracing::field::Field::name()` returns `&'static str`.
-    pub(crate) fields: Vec<(&'static str, RedactedValue)>,
+    fields: Vec<(&'static str, RedactedValue)>,
     /// Set to `true` if any field was redacted during collection.
-    pub(crate) did_redact: bool,
+    did_redact: bool,
     /// Set to `true` if any `Debug` or `Error` field's rendering exceeded
     /// [`MAX_FIELD_BYTES`] and was truncated.  Emits `[TRUNCATED]` suffix.
     ///
     /// This flag is informational: the truncated output was still scanned
     /// for redactable patterns up to the captured length.  The truncated
     /// suffix is never itself a secret.
-    pub(crate) field_truncated_for_redaction: bool,
+    field_truncated_for_redaction: bool,
 }
 
 impl FieldCollector {
@@ -594,14 +594,14 @@ impl tracing::field::Visit for FieldCollector {
 /// Every redaction emits a `tracing::warn!` on the dedicated target
 /// `stellar_agent_core::observability::redaction_fired`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RedactingLayer;
+struct RedactingLayer;
 
 impl RedactingLayer {
     /// Create a new `RedactingLayer` for the pretty (default) field format.
     ///
     /// Use with [`fmt::layer().pretty()`](tracing_subscriber::fmt::layer).
     #[must_use]
-    pub(crate) fn new_pretty() -> Self {
+    fn new_pretty() -> Self {
         Self
     }
 }
@@ -857,7 +857,7 @@ const TRUNCATION_SUFFIX: &str = "...[TRUNCATED]";
 /// A custom [`LimitedWriter`] caps `fmt::Debug` / `fmt::Display` output at
 /// this size, bounding allocation before redaction fires.  1 MiB is generous
 /// for any realistic field value.
-pub(crate) const MAX_PRE_REDACT_BYTES: usize = 1024 * 1024;
+const MAX_PRE_REDACT_BYTES: usize = 1024 * 1024;
 
 /// Initial preallocation cap (64 KiB) for [`LimitedWriter`] buffers so
 /// ordinary fields do not eagerly allocate [`MAX_PRE_REDACT_BYTES`].
@@ -970,7 +970,7 @@ fn format_capped(args: std::fmt::Arguments<'_>, max_bytes: usize) -> (String, bo
 ///    if needed.
 ///
 /// Returns `(formatted_string, truncated)`.
-pub(crate) fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize) -> (String, bool) {
+fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize) -> (String, bool) {
     format_capped(format_args!("{value:?}"), max_bytes)
 }
 
@@ -980,10 +980,7 @@ pub(crate) fn format_debug_capped(value: &dyn std::fmt::Debug, max_bytes: usize)
 /// See [`format_debug_capped`] for the full ordering rationale.
 ///
 /// Returns `(formatted_string, truncated)`.
-pub(crate) fn format_display_capped(
-    value: &dyn std::fmt::Display,
-    max_bytes: usize,
-) -> (String, bool) {
+fn format_display_capped(value: &dyn std::fmt::Display, max_bytes: usize) -> (String, bool) {
     format_capped(format_args!("{value}"), max_bytes)
 }
 
@@ -1331,8 +1328,8 @@ fn redact_strkeys(input: &str) -> (String, bool) {
 /// `G`, `C`, `M`, `P` keys are public identifiers handled by Layer 1 and return
 /// `false` here so Layer-1 rendering is preserved.
 ///
-/// Not public API; callers inside this crate use it via `redact_strkeys`.
-pub(crate) fn is_valid_sensitive_strkey(candidate: &str) -> bool {
+/// Private to this module; called by `redact_strkeys`.
+fn is_valid_sensitive_strkey(candidate: &str) -> bool {
     use stellar_strkey::{Strkey, ed25519};
     ed25519::PrivateKey::from_string(candidate).is_ok()
         || matches!(
@@ -1359,8 +1356,8 @@ pub(crate) fn is_valid_sensitive_strkey(candidate: &str) -> bool {
 /// scan so the two implementations remain independent: a bug in the `bip39`
 /// crate would still be caught by the hand-rolled oracle.
 ///
-/// Not public API; callers inside this crate use it via `redact_value`.
-pub(crate) fn is_bip39_mnemonic(input: &str) -> bool {
+/// Private to this module; called by `redact_value`.
+fn is_bip39_mnemonic(input: &str) -> bool {
     use bip39::{Language, Mnemonic};
     Mnemonic::parse_in_normalized_without_checksum_check(Language::English, input).is_ok()
 }
@@ -1936,7 +1933,7 @@ fn resolve_ansi(is_tty: bool, no_color: bool) -> bool {
 
 /// Maximum byte length of the panic message the panic hook logs, excluding
 /// the `...[TRUNCATED]` marker appended to a longer message.
-pub(crate) const PANIC_MESSAGE_MAX_BYTES: usize = 256;
+const PANIC_MESSAGE_MAX_BYTES: usize = 256;
 
 /// The path component that places a panic in the `soroban-spec-tools` crate.
 const SPEC_TOOLS_SOURCE_DIR: &str = "soroban-spec-tools";

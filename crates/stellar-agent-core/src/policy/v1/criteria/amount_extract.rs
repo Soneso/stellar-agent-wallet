@@ -15,7 +15,7 @@ use crate::asset_id::{AssetIdError, CanonicalAsset};
 /// decimal-string wire encoding and a legacy JSON number (and rejecting a
 /// negative value, since every resolved-key consumer here expects a
 /// non-negative amount).
-pub(crate) use crate::wire_stroops::value_as_stroops_i64;
+use crate::wire_stroops::value_as_stroops_i64;
 
 /// Tool family handled by [`resolve_pay_or_create_account_stroops`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub(crate) enum AmountTool {
 /// match the asset; starting balances use `XLM`.
 ///
 /// Returns `None` when both keys are absent or a present key does not parse.
-pub(crate) fn resolve_pay_or_create_account_stroops(
+pub(in crate::policy::v1) fn resolve_pay_or_create_account_stroops(
     tool: AmountTool,
     args: &serde_json::Value,
 ) -> Option<i64> {

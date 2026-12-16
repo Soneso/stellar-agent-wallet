@@ -141,7 +141,7 @@ pub(crate) const REQUIRED_RULE_KEYS: [&str; 3] = ["match", "criteria", "decision
 ///
 /// Each is emitted only when the rule carries it, with no default inserted, so
 /// the canonical bytes of a rule without them do not depend on this list.
-pub(crate) const OPTIONAL_RULE_KEYS: [&str; 3] = ["reason", "ttl_secs", "allow_opaque_signing"];
+pub(super) const OPTIONAL_RULE_KEYS: [&str; 3] = ["reason", "ttl_secs", "allow_opaque_signing"];
 
 /// Builds the canonical TOML string from the parsed document.
 ///

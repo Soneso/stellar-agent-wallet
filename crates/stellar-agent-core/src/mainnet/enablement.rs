@@ -4,7 +4,7 @@
 //! installation's enablement
 //! nonce, the profile, the endpoint host, the oracle host, and the fee and
 //! authorization limits agree with the verified signed policy. The verifier produces it
-//! through a crate-private constructor, and its fields are private, so
+//! through a private constructor, and its fields are private, so
 //! holding one means that verification succeeded.
 //!
 //! ```compile_fail,E0451
@@ -183,7 +183,7 @@ impl EnablementRecord {
         clippy::too_many_arguments,
         reason = "one constructor records every verified enablement fact"
     )]
-    pub(crate) fn from_verified(
+    fn from_verified(
         profile: String,
         endpoint_host: String,
         oracle_host: String,

@@ -43,7 +43,7 @@ pub struct BucketDescriptor {
 
 impl BucketDescriptor {
     /// A per-call limit of `cap_stroops` in `asset`.
-    pub(crate) fn per_call(kind: BucketKind, asset: &str, cap_stroops: i128) -> Self {
+    pub(super) fn per_call(kind: BucketKind, asset: &str, cap_stroops: i128) -> Self {
         Self {
             kind,
             asset: asset.to_owned(),
@@ -55,7 +55,7 @@ impl BucketDescriptor {
 
     /// An accumulating limit of `cap_stroops` in `asset` that charges `key`.
     /// A zero key window is a total's.
-    pub(crate) fn accumulating(
+    pub(super) fn accumulating(
         kind: BucketKind,
         asset: &str,
         cap_stroops: i128,

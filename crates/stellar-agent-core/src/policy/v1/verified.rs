@@ -104,7 +104,7 @@ pub fn sequence(doc: &DocumentMut) -> Result<i64, PolicyError> {
         .ok_or_else(|| parse_error("v2 sequence must be an integer in 1..=i64::MAX"))
 }
 
-pub(crate) fn parse_thresholds(
+pub(super) fn parse_thresholds(
     item: Option<&Item>,
     passphrase: &str,
 ) -> Result<Option<BTreeMap<String, i128>>, PolicyError> {

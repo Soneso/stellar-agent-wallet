@@ -321,7 +321,7 @@ pub(crate) fn is_canonical_contract(text: &str) -> bool {
 }
 
 /// Whether `text` is a canonical W muxed contract strkey.
-pub(crate) fn is_canonical_muxed_contract(text: &str) -> bool {
+fn is_canonical_muxed_contract(text: &str) -> bool {
     stellar_strkey::MuxedContract::from_string(text).is_ok_and(|key| format!("{key}") == text)
 }
 

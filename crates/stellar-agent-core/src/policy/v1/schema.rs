@@ -40,11 +40,11 @@ pub const LEGACY_PROTECTIONS_TABLE: &str = "mainnet";
 
 /// Detail reported when a policy document carries both `[protections]` and
 /// `[mainnet]`.
-pub(crate) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
+pub(super) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
     "the policy file holds both [protections] and [mainnet]; keep one table";
 
 /// Keys of the signed protections table, in canonical order.
-pub(crate) const PROTECTIONS_KEYS: &[&str] = &[
+pub(super) const PROTECTIONS_KEYS: &[&str] = &[
     "chain",
     "profile",
     "endpoint_host",
@@ -100,7 +100,7 @@ pub fn has_protections_table(doc: &DocumentMut) -> bool {
 }
 
 /// Keys of the previous owner's rotation statement, in canonical order.
-pub(crate) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
+pub(super) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
 
 /// Keys of the `[signature]` envelope.
 const SIGNATURE_KEYS: &[&str] = &["owner_id", "sig"];
@@ -159,7 +159,7 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
 /// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
 /// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
 /// with them.
-pub(crate) const UNLISTED_KEYS: &[&str] = &[
+const UNLISTED_KEYS: &[&str] = &[
     "mode",
     "per_tx_stroops",
     "per_period_stroops",
@@ -168,11 +168,11 @@ pub(crate) const UNLISTED_KEYS: &[&str] = &[
 ];
 
 /// Keys of one element of a `memo_binding` criterion's `bindings` array.
-pub(crate) const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
+const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
 
 /// Returns the closed key set of the criterion kind `kind`, or `None` when the
 /// loader does not support the kind.
-pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
+fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
     CRITERION_KEY_SETS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -439,7 +439,7 @@ fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyErro
 /// `location` prefixes the detail in the loader's form; `owner` names the
 /// container in the list of accepted keys. The rejected key is not part of the
 /// detail: a policy key is operator input and may hold a secret.
-pub(crate) fn reject_unknown_keys(
+pub(super) fn reject_unknown_keys(
     table: &dyn TableLike,
     accepted: &[&str],
     location: Option<&str>,
