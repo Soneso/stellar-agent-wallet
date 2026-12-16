@@ -536,7 +536,7 @@ fn verify_approval_with(
         record,
         kind,
         subject,
-    } = read_mainnet_record(pending, profile, profile_name, nonce)?;
+    } = read_protected_record(pending, profile, profile_name, nonce)?;
     if kind != expected.kind {
         return Err(WalletError::Approval(ApprovalFailure::WrongKind {
             detail: "the approval is for another kind of action".to_owned(),
@@ -717,7 +717,7 @@ fn verify_intent_approval_with(
         record,
         kind,
         subject: _,
-    } = read_mainnet_record(pending, profile, profile_name, nonce)?;
+    } = read_protected_record(pending, profile, profile_name, nonce)?;
     if kind == ApprovedKind::X402Payment {
         return Err(WalletError::Approval(ApprovalFailure::WrongKind {
             detail: "an x402 approval binds no canonical intent".to_owned(),
@@ -848,7 +848,7 @@ struct RecordFacts<'a> {
 /// or consumed record and a kind that is no protected proof refuse. The
 /// subject is recomputed from the record: the envelope text's digest for a
 /// classic kind, the verified x402 subject for an x402 payment.
-fn read_mainnet_record<'a>(
+fn read_protected_record<'a>(
     pending: &'a PendingApprovalStore,
     profile: &'a Profile,
     profile_name: &'a str,
@@ -1029,7 +1029,7 @@ mod tests {
         store
             .insert(entry.clone(), entry.created_at_unix_ms)
             .unwrap();
-        let error = read_mainnet_record(&store, fixture.profile(), NAME, &entry.approval_nonce)
+        let error = read_protected_record(&store, fixture.profile(), NAME, &entry.approval_nonce)
             .err()
             .expect("an opt-in supplies no transaction proof");
         assert!(

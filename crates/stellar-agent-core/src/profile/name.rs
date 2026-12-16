@@ -87,7 +87,7 @@ pub enum ProfileNameSource {
 
 impl ProfileNameSource {
     /// Describes the selection source in a protected profile refusal.
-    pub(crate) fn mainnet_selection_description(self) -> &'static str {
+    pub(crate) fn selection_description(self) -> &'static str {
         match self {
             Self::Flag => "it was selected by `--profile`",
             Self::Env => "it was selected by the `STELLAR_AGENT_PROFILE` environment variable",

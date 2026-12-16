@@ -611,7 +611,7 @@ enum AttestationPersistence<'a> {
     Entry,
     Clawback,
     Rule,
-    Mainnet(&'a super::presence::MainnetPresenceReceipt),
+    Protected(&'a super::presence::MainnetPresenceReceipt),
 }
 
 /// Computes the signed blob, accepts its row, and replaces the pending image.
@@ -631,7 +631,7 @@ fn persist_consent<const STRICT: bool>(
     accept: impl FnOnce() -> Result<(WrittenConsentRow, u64), WalletError>,
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
     let receipt = match &persistence {
-        AttestationPersistence::Mainnet(receipt) => Some(*receipt),
+        AttestationPersistence::Protected(receipt) => Some(*receipt),
         _ => None,
     };
     let lifetime = entry.attested_lifetime();
@@ -715,7 +715,7 @@ fn persist_consent<const STRICT: bool>(
         AttestationPersistence::Rule => store
             .record_rule_proposal_attestation_at(&entry.approval_nonce, blob, approver, now)
             .map_err(|e| record_error(&e))?,
-        AttestationPersistence::Mainnet(receipt) => store
+        AttestationPersistence::Protected(receipt) => store
             .record_mainnet_attestation_at(
                 &entry.approval_nonce,
                 blob,
@@ -972,7 +972,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
         }
         ConsentAuthorization::Standard(approver) => approver,
         ConsentAuthorization::Mainnet { presence, policy } => {
-            let gated_tool = mainnet_gated_tool(&entry.kind)?;
+            let gated_tool = protected_gated_tool(&entry.kind)?;
             return attest_mainnet_presence::<STRICT>(
                 store, entry, key_bytes, binding, surface, &mut audit, presence, policy,
                 gated_tool, None,
@@ -983,7 +983,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             policy,
             admission,
         } => {
-            let gated_tool = mainnet_gated_tool(&entry.kind)?;
+            let gated_tool = protected_gated_tool(&entry.kind)?;
             return attest_mainnet_presence::<STRICT>(
                 store,
                 entry,
@@ -1534,7 +1534,7 @@ fn attest_mainnet_confirmation_impl<const STRICT: bool>(
 }
 
 /// The commit tool a protected consent to `kind` gates.
-fn mainnet_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError> {
+fn protected_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError> {
     match kind {
         ApprovalKind::PaymentSimulated { .. } => Ok("stellar_pay_commit"),
         ApprovalKind::ClaimSimulated { .. } => Ok("stellar_claim_commit"),
@@ -1694,7 +1694,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
         binding,
         subject,
         approver,
-        AttestationPersistence::Mainnet(&parts.receipt),
+        AttestationPersistence::Protected(&parts.receipt),
         || {
             let row_ms = timefmt::now_unix_ms().map_err(|e| map_clock_error(&e))?;
             let row_instant = std::time::Instant::now();

@@ -1582,7 +1582,7 @@ pub enum ValidationError {
     /// A protected profile was selected without an explicit `--profile` flag.
     #[error(
         "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
-        named_by.mainnet_selection_description()
+        named_by.selection_description()
     )]
     MainnetRequiresExplicitProfile {
         /// The selected profile name.

@@ -213,7 +213,7 @@ pub const MAINNET_SIGNATURE_DER_MAX_BYTES: usize = 80;
 /// The largest serialized receipt the pending-store reader accepts, in bytes.
 /// Sixteen KiB covers the bounded fields as TOML byte arrays and leaves room
 /// for field names and whitespace; the reader checks it before receipt decoding.
-pub(super) const MAINNET_PRESENCE_RECEIPT_MAX_BYTES: usize = 16 * 1024;
+pub(super) const PROTECTED_PRESENCE_RECEIPT_MAX_BYTES: usize = 16 * 1024;
 
 /// The byte length of the random value in one presence challenge.
 const CHALLENGE_RANDOM_BYTES: usize = 32;
@@ -1099,7 +1099,7 @@ struct ChallengeFacts<'a> {
 
 /// The challenge of the module documentation in the layout `facts` names;
 /// `None` for a field longer than `u32::MAX` bytes.
-fn mainnet_presence_challenge(facts: &ChallengeFacts<'_>) -> Option<[u8; 32]> {
+fn protected_presence_challenge(facts: &ChallengeFacts<'_>) -> Option<[u8; 32]> {
     let (domain, extension) = match facts.layout {
         ChallengeLayout::Legacy => (CHALLENGE_DOMAIN, None),
         ChallengeLayout::Intent { intent, pin } => (INTENT_CHALLENGE_DOMAIN, Some((intent, pin))),
@@ -1580,7 +1580,7 @@ pub fn issue_mainnet_intent_presence(
     let intent_digest = intent.map(|intent| *intent.digest().as_bytes());
     let version = site.version(intent_digest.is_some());
     let layout = site.layout(intent_digest.as_ref());
-    let challenge = mainnet_presence_challenge(&ChallengeFacts {
+    let challenge = protected_presence_challenge(&ChallengeFacts {
         random: &random,
         request_id: &request_id,
         entry: fields,
@@ -2127,7 +2127,7 @@ impl MainnetPresenceReceipt {
         let subject = entry.consent_subject(binding)?;
         let random = self.random().ok_or_else(presence_invalid)?;
         let layout = site.layout(intent_digest);
-        mainnet_presence_challenge(&ChallengeFacts {
+        protected_presence_challenge(&ChallengeFacts {
             random: &random,
             request_id: &self.request_id,
             entry: fields,

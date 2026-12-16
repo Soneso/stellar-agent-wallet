@@ -1224,7 +1224,7 @@ impl Facts {
 
     fn challenge_with(&self, rp_id: &str, layout: ChallengeLayout<'_>) -> [u8; 32] {
         let binding = AttestationBinding::new(&self.profile, &self.chain);
-        mainnet_presence_challenge(&ChallengeFacts {
+        protected_presence_challenge(&ChallengeFacts {
             random: &self.random,
             request_id: &self.request_id,
             entry: pending_signed_fields(&self.entry),
@@ -1836,7 +1836,7 @@ fn pending_store_caps_serialized_presence_receipt() {
     let (store, _) = fixture.consent(&entry);
     drop(store);
     let raw = std::fs::read_to_string(fixture.store_path()).unwrap();
-    let padding = " ".repeat(MAINNET_PRESENCE_RECEIPT_MAX_BYTES);
+    let padding = " ".repeat(PROTECTED_PRESENCE_RECEIPT_MAX_BYTES);
     let oversized = raw.replace(
         "client_data_json = [",
         &format!("client_data_json = [{padding}"),
@@ -4943,7 +4943,7 @@ fn receipt_binding(
     )
     .unwrap();
     let digest = *intent.digest().as_bytes();
-    pending.challenge = mainnet_presence_challenge(&ChallengeFacts {
+    pending.challenge = protected_presence_challenge(&ChallengeFacts {
         random: &pending.random,
         request_id: &pending.request_id,
         entry: pending_signed_fields(entry),

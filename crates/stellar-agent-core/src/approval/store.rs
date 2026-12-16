@@ -931,8 +931,8 @@ impl ApprovalKind {
     /// Whether a record of this kind can carry a mainnet presence receipt:
     /// a kind with a protected consent path, or the consumed tombstone of one.
     #[must_use]
-    fn admits_mainnet_presence(&self) -> bool {
-        const MAINNET_CONSENT_KINDS: &[&str] = &[
+    fn admits_protected_presence(&self) -> bool {
+        const PROTECTED_CONSENT_KINDS: &[&str] = &[
             "PaymentSimulated",
             "ClaimSimulated",
             "TrustlineSimulated",
@@ -942,8 +942,8 @@ impl ApprovalKind {
         match self {
             Self::Consumed {
                 original_kind_name, ..
-            } => MAINNET_CONSENT_KINDS.contains(&original_kind_name.as_str()),
-            other => MAINNET_CONSENT_KINDS.contains(&other.kind_name()),
+            } => PROTECTED_CONSENT_KINDS.contains(&original_kind_name.as_str()),
+            other => PROTECTED_CONSENT_KINDS.contains(&other.kind_name()),
         }
     }
 
@@ -1576,7 +1576,7 @@ fn check_receipt_lengths(content: &str) -> Result<(), ApprovalError> {
     for entry in spans.pending {
         if entry.mainnet_presence.is_some_and(|receipt| {
             receipt.get_ref().serialized_span(receipt.span()).len()
-                > super::presence::MAINNET_PRESENCE_RECEIPT_MAX_BYTES
+                > super::presence::PROTECTED_PRESENCE_RECEIPT_MAX_BYTES
         }) {
             return Err(ApprovalError::InvalidEntry {
                 detail: "mainnet_presence exceeds its serialized byte bound".to_owned(),
@@ -2999,7 +2999,7 @@ impl PendingApproval {
             }
         };
 
-        if mainnet_presence.is_some() && !kind.admits_mainnet_presence() {
+        if mainnet_presence.is_some() && !kind.admits_protected_presence() {
             return Err(serde::de::Error::custom(
                 "mainnet_presence is present on a kind without a mainnet consent",
             ));
@@ -6012,7 +6012,7 @@ impl PendingApprovalStore {
             return Err(ApprovalError::Expired);
         }
         if matches!(entry.kind, ApprovalKind::Consumed { .. })
-            || !entry.kind.admits_mainnet_presence()
+            || !entry.kind.admits_protected_presence()
         {
             return Err(ApprovalError::WrongKind {
                 expected: "PaymentSimulated, ClaimSimulated, TrustlineSimulated, X402Payment, or \
