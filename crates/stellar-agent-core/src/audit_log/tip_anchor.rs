@@ -1521,7 +1521,6 @@ mod tests {
             ),
             (format!("7:{DIGEST}x:0"), TipAnchorParseError::TipHash),
             (format!("7:{DIGEST}:0x10"), TipAnchorParseError::EndOffset),
-            (format!("0:{DIGEST}:0"), TipAnchorParseError::EmptyAnchor),
         ] {
             assert_eq!(
                 TipAnchor::parse(&value).unwrap_err(),

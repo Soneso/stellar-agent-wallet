@@ -4623,16 +4623,13 @@ mod tests {
         clippy::panic,
         reason = "test-only"
     )]
-    use crate::audit_log::redact::tests::{long_signed_payload_strkey, pre_auth_tx_strkey};
+    use crate::audit_log::redact::tests::{
+        ACCOUNT, MUXED_ACCOUNT, SIGNED_PAYLOAD, long_signed_payload_strkey, pre_auth_tx_strkey,
+    };
     use crate::audit_log::schema::SaInvocationResult;
+    use crate::audit_log::signer_set::tests::vector_b;
 
     use super::*;
-
-    const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const MUXED_ACCOUNT: &str =
-        "MA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAAAAAAAAAPCICBKU";
-    const SIGNED_PAYLOAD: &str =
-        "PA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAACAAAAAABNWS";
 
     #[allow(
         clippy::too_many_arguments,
@@ -4667,11 +4664,6 @@ mod tests {
             None,
             "req-1234",
         )
-    }
-
-    #[test]
-    fn entry_tool_name() {
-        assert_eq!(make_entry().tool, "stellar_pay_commit");
     }
 
     fn fix_kat_ts(entry: &mut AuditEntry) {
@@ -4709,7 +4701,7 @@ mod tests {
         assert_eq!(
             body,
             expected,
-            "canonical body byte mismatch for {name} — field reordering or serialisation drift\ngot:      {}\nexpected: {}",
+            "canonical body byte mismatch for {name}: field reordering or serialisation drift\ngot:      {}\nexpected: {}",
             std::str::from_utf8(&body).unwrap_or("<invalid utf8>"),
             std::str::from_utf8(&expected).unwrap_or("<invalid utf8>"),
         );
@@ -4752,11 +4744,11 @@ mod tests {
         }
     }
 
-    /// Known-answer tests (KATs) pinning exact canonical body bytes for every
-    /// current [`EventKind`] variant plus max-size edge cases.
+    /// Known-answer tests (KATs) pinning exact canonical body bytes for eight
+    /// core [`EventKind`] variants plus the max-arg-keys edge case.
     ///
     /// These tests use byte-exact comparison to catch field-reordering, key
-    /// renaming, or serialisation drift at the byte level — not just at the
+    /// renaming, or serialisation drift at the byte level, not just at the
     /// parsed-value level. Expected bytes are pinned as hex literals.
     #[test]
     fn canonical_body_byte_exact_kat() {
@@ -4770,7 +4762,7 @@ mod tests {
             None,
             "req-kat-tool",
             // previous_entry_hash defaults to "" from the constructor and is set
-            // to "" in the canonical body — neither affects the expected bytes.
+            // to "" in the canonical body; neither affects the expected bytes.
         );
         fix_kat_ts(&mut tool_invocation);
 
@@ -5193,31 +5185,16 @@ mod tests {
             .unwrap(),
             hash
         );
+        // Wire byte length of `,"entry_tag":"sha256:<64 hex>"`.
+        const ENTRY_TAG_FIELD_BYTES: usize = 86;
         let tagged_line = serde_json::to_vec(&tagged_entry).unwrap();
         let untagged_line = serde_json::to_vec(&untagged).unwrap();
-        assert_eq!(tagged_line.len(), untagged_line.len() + 86);
+        assert_eq!(
+            tagged_line.len(),
+            untagged_line.len() + ENTRY_TAG_FIELD_BYTES
+        );
         let back: AuditEntry = serde_json::from_slice(&tagged_line).unwrap();
         assert_eq!(back.entry_tag, tagged_entry.entry_tag);
-    }
-
-    #[test]
-    fn internal_event_omits_absent_chain_id_from_json() {
-        let entry = AuditEntry::new_mlock_failed("default", "ENOMEM", Some(12), "req");
-        let value = serde_json::to_value(entry).unwrap();
-        assert!(
-            value.get("chain_id").is_none(),
-            "internal audit events must omit absent chain_id, got {value:?}"
-        );
-    }
-
-    #[test]
-    fn chain_scoped_event_serialises_chain_id() {
-        let entry = make_entry();
-        let value = serde_json::to_value(entry).unwrap();
-        assert_eq!(
-            value.get("chain_id").and_then(serde_json::Value::as_str),
-            Some("stellar:testnet")
-        );
     }
 
     #[test]
@@ -5226,29 +5203,6 @@ mod tests {
         entry.truncate_arg_keys_if_needed().unwrap();
         assert!(entry.arg_keys_truncated.is_none());
         assert_eq!(entry.arg_keys.len(), 2);
-    }
-
-    #[test]
-    fn truncate_arg_keys_over_max_count() {
-        let mut entry = make_entry();
-        entry.arg_keys = (0..100).map(|i| format!("key_{i}")).collect();
-        entry.truncate_arg_keys_if_needed().unwrap();
-        assert!(entry.arg_keys.len() <= MAX_ARG_KEYS);
-        assert!(entry.arg_keys_truncated.is_some());
-        assert!(entry.truncated, "truncated flag must be set");
-    }
-
-    #[test]
-    fn truncate_sets_truncated_flag() {
-        let mut entry = make_entry();
-        // Large enough key names to force truncation by byte count.
-        let big_key = "k".repeat(200);
-        entry.arg_keys = (0..30).map(|_| big_key.clone()).collect();
-        entry.truncate_arg_keys_if_needed().unwrap();
-        assert!(
-            entry.truncated,
-            "truncated flag must be set when bytes overflow"
-        );
     }
 
     /// When an entry exceeds MAX_ENTRY_BYTES even after dropping all arg_keys,
@@ -5330,26 +5284,6 @@ mod tests {
     }
 
     #[test]
-    fn iso8601_format() {
-        use crate::timefmt::current_iso8601_utc;
-        let ts = current_iso8601_utc();
-        // Should be YYYY-MM-DDTHH:MM:SS.mmmZ
-        assert!(ts.ends_with('Z'), "timestamp must end with Z: {ts}");
-        assert_eq!(ts.len(), 24, "length must be 24: {ts}");
-    }
-
-    #[test]
-    fn redact_tx_hash_in_reason() {
-        // 64 lowercase hex chars.
-        let hash = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-        let reason = format!("tx hash={hash} rejected");
-        let out = redact_decision_reason(&reason);
-        assert!(!out.contains(hash), "full hash must be redacted: {out}");
-        assert!(out.contains("a1b2c3d4"), "first-8 must be present: {out}");
-        assert!(out.contains("6a1b2"), "last-8 chars must be present: {out}");
-    }
-
-    #[test]
     fn rotation_handoff_entry_has_event_kind() {
         let entry = AuditEntry::new_rotation_handoff("default.jsonl.20260428", "req", false);
         assert_eq!(entry.tool, "audit.rotation_handoff_to");
@@ -5369,16 +5303,6 @@ mod tests {
             entry.event_kind,
             EventKind::WalletMlockFailed { .. }
         ));
-        assert!(entry.previous_entry_hash.is_empty());
-    }
-
-    #[test]
-    fn plugin_invoked_constructor() {
-        let entry =
-            AuditEntry::new_plugin_invoked("my-plugin", 0, PolicyDecision::Allow, 42, "req-plugin")
-                .expect("valid plugin name");
-        assert_eq!(entry.tool, "audit.plugin_invoked.my-plugin");
-        assert!(matches!(entry.event_kind, EventKind::PluginInvoked { .. }));
         assert!(entry.previous_entry_hash.is_empty());
     }
 
@@ -5569,21 +5493,10 @@ mod tests {
         );
     }
 
-    /// `redact_first5_last5` produces first-5...last-5 for a typical
-    /// 22-char base64url credential ID.
-    ///
-    /// "AABBCCDDEEFFGGHHIIJJKK" (22 chars): first 5 = "AABBC", last 5 = "IJJKK".
-    #[test]
-    fn redact_credential_id_b64url_typical() {
-        let id = "AABBCCDDEEFFGGHHIIJJKK"; // 22 chars
-        let redacted = redact_first5_last5(id);
-        assert_eq!(redacted, "AABBC...IJJKK");
-    }
-
     /// Short inputs (< 10 chars) are returned unmodified.
     #[test]
     fn redact_credential_id_b64url_short_passthrough() {
-        let id = "ABCD"; // 4 chars — below minimum
+        let id = "ABCD"; // 4 chars: below minimum
         let redacted = redact_first5_last5(id);
         assert_eq!(redacted, "ABCD");
     }
@@ -5870,50 +5783,6 @@ mod tests {
         assert_eq!(result, "success");
     }
 
-    /// `new_passkey_assertion` must apply first-5-last-5 redaction internally;
-    /// callers must NOT pre-redact the `smart_account` argument.
-    ///
-    /// Passing an already-redacted value (e.g. `"CDEPL...LMNO4"`) must produce
-    /// a double-redacted value (e.g. `"CDEPL...MNO4"`), which is incorrect.
-    /// This test documents the expected behaviour: the constructor is the single
-    /// redaction point.
-    #[test]
-    fn passkey_assertion_smart_account_redaction_is_applied_internally() {
-        let raw_smart_account = "CDEPLOY1ABCDE2FGHIJ3KLMNO4PQRST5UVWXY6ZA";
-        let entry = AuditEntry::new_passkey_assertion(
-            "key",
-            "AABBCCDDEEFFGGHHIIJJKK",
-            "localhost",
-            raw_smart_account,
-            "",
-            0,
-            "success",
-            "req-redact-001",
-        );
-        let EventKind::PasskeyAssertion {
-            smart_account_redacted,
-            ..
-        } = &entry.event_kind
-        else {
-            panic!("expected PasskeyAssertion");
-        };
-        // Redaction must produce first-5...last-5 of the raw input.
-        let expected_head = &raw_smart_account[..5];
-        let expected_tail = &raw_smart_account[raw_smart_account.len() - 5..];
-        assert!(
-            smart_account_redacted.starts_with(expected_head),
-            "must start with {expected_head}: {smart_account_redacted}"
-        );
-        assert!(
-            smart_account_redacted.ends_with(expected_tail),
-            "must end with {expected_tail}: {smart_account_redacted}"
-        );
-        assert!(
-            !smart_account_redacted.contains(raw_smart_account),
-            "full smart_account must not appear: {smart_account_redacted}"
-        );
-    }
-
     /// `new_sa_verifier_migrated` must set `tool = "sa.verifier_migrated"` and
     /// produce a `SaVerifierMigrated` event kind with all fields plumbed through.
     #[test]
@@ -6081,14 +5950,14 @@ mod tests {
     }
 
     /// Verify that an oversized `load_warnings` vector
-    /// triggers the sentinel-row fallback — raw fields become `"<oversized>"`,
+    /// triggers the sentinel-row fallback: raw fields become `"<oversized>"`,
     /// `truncated` is set, and the serialised entry fits within `MAX_ENTRY_BYTES`.
     #[test]
     fn new_sa_multicall_unregistered_force_oversized_triggers_sentinel() {
         // Build a warning vector that is large enough to push the entry over
         // MAX_ENTRY_BYTES even after the per-field 32-entry cap.
         // Each warning is 256 bytes (the per-entry cap enforced by MulticallRegistry::load).
-        // 32 warnings × 256 bytes = 8 192 bytes of warning payload alone — well over
+        // 32 warnings × 256 bytes = 8 192 bytes of warning payload alone, well over
         // the 4 096-byte MAX_ENTRY_BYTES limit.
         let oversized_warnings: Vec<String> = (0..WARN_CAP)
             .map(|i| format!("warning-{i:03}-{}", "x".repeat(240)))
@@ -6258,7 +6127,7 @@ mod tests {
         assert_eq!(request_id, "req-vu-upd-002");
     }
 
-    /// Metadata-update rows must survive a JSON round-trip — the log reader
+    /// Metadata-update rows must survive a JSON round-trip: the log reader
     /// deserialises every line back into `AuditEntry`, so a serde failure
     /// silently drops the row.
     #[test]
@@ -6302,7 +6171,7 @@ mod tests {
     }
 
     /// The `SaTimelockDivergencePostSubmit` variant must survive a JSON
-    /// round-trip — the acceptance test log reader deserialises every line back
+    /// round-trip: the acceptance test log reader deserialises every line back
     /// into `AuditEntry`, so a serde failure would silently drop the row.
     ///
     /// Named `audit_request_id` (not `request_id`) inside the variant to
@@ -6526,7 +6395,7 @@ mod tests {
         // Hash at position 0: prev_ok = true (pos == 0 condition).
         let hash = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4";
         assert_eq!(hash.len(), 64);
-        // No leading text — hash starts at byte 0.
+        // No leading text: hash starts at byte 0.
         let out = redact_decision_reason(hash);
         assert!(
             !out.contains(hash),
@@ -7229,39 +7098,6 @@ mod tests {
 
     // ── Version-2 signer-set rows ─────────────────────────────────────────────
 
-    /// The published Vector B snapshot: one External signer over the 40-byte
-    /// key data `00 01 .. 27` and one DelegatedContract signer, with a
-    /// threshold observation.
-    fn vector_b_snapshot() -> crate::audit_log::signer_set::SignerSetSnapshotV2 {
-        use crate::audit_log::signer_set::{
-            SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, ThresholdObservation,
-        };
-        use sha2::{Digest, Sha256};
-        let key_data: Vec<u8> = (0u8..40).collect();
-        SignerSetSnapshotV2 {
-            signers: vec![
-                SignerEntryV2 {
-                    id: 3,
-                    identity: SignerIdentityV2::External {
-                        verifier: [0x33; 32],
-                        key_data_sha256: Sha256::digest(&key_data).into(),
-                        key_data_len: 40,
-                    },
-                },
-                SignerEntryV2 {
-                    id: 7,
-                    identity: SignerIdentityV2::DelegatedContract {
-                        contract: [0x44; 32],
-                    },
-                },
-            ],
-            threshold: Some(ThresholdObservation {
-                policy: [0x55; 32],
-                threshold: 2,
-            }),
-        }
-    }
-
     const VECTOR_ACCOUNT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
     const VECTOR_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
@@ -7269,7 +7105,7 @@ mod tests {
     fn sa_signer_set_baselined_v2_constructor_shape() {
         use crate::audit_log::signer_set::{BaselineReason, account_digest};
 
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let digest = account_digest(VECTOR_PASSPHRASE, VECTOR_ACCOUNT);
         let entry = AuditEntry::new_sa_signer_set_baselined_v2(
             9,
@@ -7326,7 +7162,7 @@ mod tests {
 
         let entry = AuditEntry::new_sa_signer_set_baselined_v2(
             9,
-            &vector_b_snapshot(),
+            &vector_b(),
             1234,
             1_700_000_000_000,
             BaselineReason::ConfirmedInstall,
@@ -7363,7 +7199,7 @@ mod tests {
 
     #[test]
     fn sa_signer_added_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_signer_added_v2(
             7,
             7,
@@ -7398,7 +7234,7 @@ mod tests {
 
     #[test]
     fn sa_signer_removed_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_signer_removed_v2(
             3,
             5,
@@ -7429,7 +7265,7 @@ mod tests {
 
     #[test]
     fn sa_threshold_changed_v2_constructor_shape() {
-        let snapshot = vector_b_snapshot();
+        let snapshot = vector_b();
         let entry = AuditEntry::new_sa_threshold_changed_v2(
             4,
             None,
@@ -7891,7 +7727,7 @@ mod tests {
     #[test]
     fn sa_multicall_unregistered_force_load_warnings_cap_at_32() {
         assert_eq!(WARN_CAP, 32);
-        // 33 warnings — only the first 32 must be kept.
+        // 33 warnings: only the first 32 must be kept.
         let warnings: Vec<String> = (0..WARN_CAP + 1).map(|i| format!("warn-{i}")).collect();
         let entry = AuditEntry::new_sa_multicall_unregistered_force(
             "net",
@@ -8196,7 +8032,7 @@ mod tests {
         ));
     }
 
-    // ── truncate_arg_keys_if_needed — exact count tracking ───────────────────
+    // ── truncate_arg_keys_if_needed: exact count tracking ────────────────────
 
     #[test]
     fn truncate_arg_keys_exact_count_over_max() {
@@ -8217,7 +8053,7 @@ mod tests {
 
     #[test]
     fn truncate_arg_keys_byte_limit_exact_count_tracking() {
-        // Build an entry whose arg_keys overflow MAX_ENTRY_BYTES — verify the
+        // Build an entry whose arg_keys overflow MAX_ENTRY_BYTES; verify the
         // truncated count accurately reflects the number of dropped keys.
         let big_key = "k".repeat(200);
         let num_keys = 25usize;
@@ -8240,32 +8076,6 @@ mod tests {
         );
     }
 
-    // ── looks_like_rfc3339_timestamp (exercised through debug_assert path) ────
-
-    #[test]
-    fn looks_like_rfc3339_timestamp_valid_z_suffix() {
-        // The private function is exercised via debug_assert in
-        // new_sa_verifier_diversification_override. This test validates the
-        // constructor accepts a well-formed RFC 3339 timestamp.
-        let entry = AuditEntry::new_sa_verifier_diversification_override(
-            0u32,
-            RedactedStrkey::from_already_redacted("CDABC...12345"),
-            "aabbccdd",
-            1_000_000_000_i64,
-            "2026-06-20T09:00:00.000Z",
-            "stellar:testnet",
-            "req-ts-valid",
-        );
-        let EventKind::SaVerifierDiversificationOverride {
-            override_acknowledged_at,
-            ..
-        } = &entry.event_kind
-        else {
-            panic!("expected SaVerifierDiversificationOverride");
-        };
-        assert_eq!(override_acknowledged_at, "2026-06-20T09:00:00.000Z");
-    }
-
     // ── Mlock constructor field verification ──────────────────────────────────
 
     #[test]
@@ -8283,7 +8093,6 @@ mod tests {
         assert_eq!(profile, "prod");
         assert_eq!(reason, "EPERM");
         assert!(errno.is_none(), "errno must be None when not supplied");
-        // Verify None errno does not appear in JSON (skip_serializing_if = "Option::is_none").
         let json = serde_json::to_string(&entry).expect("must serialise");
         // Note: the schema uses #[serde(skip_serializing_if = "Option::is_none")] on
         // the outer-entry optional fields, but errno is defined inline in the EventKind
@@ -8593,37 +8402,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sa_context_rule_created_false_overrides_omitted_from_json() {
-        // When both override flags are false they must be omitted from JSON
-        // (skip_serializing_if = "std::ops::Not::not").
-        let entry = AuditEntry::new_sa_context_rule_created(
-            "CDABC...12345",
-            1u32,
-            "call_contract",
-            1u32,
-            0u32,
-            None,
-            "stellar:testnet",
-            "req-crc-omit",
-            vec![],
-            vec![],
-            false,
-            false,
-            vec![],
-            vec![],
-        );
-        let json = serde_json::to_string(&entry).expect("must serialise");
-        assert!(
-            !json.contains("mutable_override"),
-            "false mutable_override must be omitted from JSON: {json}"
-        );
-        assert!(
-            !json.contains("unknown_override"),
-            "false unknown_override must be omitted from JSON: {json}"
-        );
-    }
-
     // ── redact_free_text_name Unicode support ─────────────────────────────────
 
     #[test]
@@ -8631,7 +8409,7 @@ mod tests {
         // "éàü" = 3 Unicode scalar values; len() in bytes = 6.
         let name = "éàüfoo-bar";
         let redacted = redact_free_text_name(name);
-        // First 3 chars: 'é', 'à', 'ü' — 6 bytes of prefix.
+        // First 3 chars: 'é', 'à', 'ü' (6 bytes of prefix).
         let expected_prefix: String = name.chars().take(3).collect();
         assert!(
             redacted.starts_with(&expected_prefix),
@@ -8647,7 +8425,7 @@ mod tests {
 
     #[test]
     fn canonical_json_write_output_matches_body_vec() {
-        // For every entry kind that has a constructor tested above, verify the
+        // For seven representative entry kinds, verify the
         // streaming writer and the Vec-returning helper agree byte-for-byte.
         let entries = vec![
             make_entry(),

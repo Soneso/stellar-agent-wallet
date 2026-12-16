@@ -346,12 +346,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_block_hash_format() {
-        assert!(ZERO_BLOCK_HASH.starts_with("sha256:"));
-        assert_eq!(ZERO_BLOCK_HASH.len(), 71);
-    }
-
-    #[test]
     fn zero_block_hash_value_correct() {
         // Independently verify SHA-256([0u8; 32]).
         let mut hasher = Sha256::new();
@@ -396,18 +390,23 @@ mod tests {
 
     #[test]
     fn hmac_verify_fails_on_wrong_key() {
-        let key1 = [0x42u8; 32];
-        let key2 = [0x43u8; 32];
-        let body = b"body";
-        let tag = sign_chain_root(&key1, body).unwrap();
-        assert!(verify_chain_root(&key2, body, &tag).is_err());
-    }
-
-    #[test]
-    fn hmac_verify_fails_on_tampered_body() {
-        let key = [0x42u8; 32];
-        let tag = sign_chain_root(&key, b"original").unwrap();
-        assert!(verify_chain_root(&key, b"tampered", &tag).is_err());
+        for (sign_key, sign_body, verify_key, verify_body) in [
+            (
+                [0x42u8; 32],
+                b"body".as_slice(),
+                [0x43u8; 32],
+                b"body".as_slice(),
+            ),
+            (
+                [0x42u8; 32],
+                b"original".as_slice(),
+                [0x42u8; 32],
+                b"tampered".as_slice(),
+            ),
+        ] {
+            let tag = sign_chain_root(&sign_key, sign_body).unwrap();
+            assert!(verify_chain_root(&verify_key, verify_body, &tag).is_err());
+        }
     }
 
     #[test]

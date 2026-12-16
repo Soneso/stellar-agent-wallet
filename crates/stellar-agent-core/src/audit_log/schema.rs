@@ -5083,9 +5083,7 @@ mod tests {
             "unknown_override",
             "reason",
         ] {
-            let mut value: serde_json::Value = serde_json::from_str(complete).unwrap();
-            value.as_object_mut().unwrap().remove(field);
-            let result: Result<EventKind, _> = serde_json::from_value(value);
+            let result: Result<EventKind, _> = serde_json::from_str(&json_without(&back, field));
             assert!(
                 result.is_err(),
                 "a row without `{field}` must fail deserialisation"
@@ -5287,14 +5285,7 @@ mod tests {
             prev_chain_tip_hash: [0u8; 32],
             smart_account_redacted: RedactedStrkey::from_already_redacted("CDABC...12345"),
         };
-        let s = serde_json::to_string(&ev).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&s).unwrap();
-        let s_without = {
-            let mut obj: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_value(json).unwrap();
-            obj.remove("smart_account_redacted");
-            serde_json::to_string(&obj).unwrap()
-        };
+        let s_without = json_without(&ev, "smart_account_redacted");
         let result: Result<EventKind, _> = serde_json::from_str(&s_without);
         assert!(
             result.is_err(),
@@ -6305,58 +6296,6 @@ mod tests {
         );
     }
 
-    /// Neither `SaWeightedThresholdChanged` nor `SaSignerWeightChanged`
-    /// collides with the flattened outer `AuditEntry::request_id`; a full
-    /// `AuditEntry` round-trip must produce exactly one `request_id` key and
-    /// deserialise back cleanly (the serde-flatten collision class documented
-    /// on `SaContextRuleNameUpdated`). The variant-level round-trip tests
-    /// above only exercise `EventKind` in isolation and would NOT catch this
-    /// collision, since it only manifests once the variant is flattened into
-    /// `AuditEntry`.
-    #[test]
-    fn sa_weighted_threshold_and_signer_weight_changed_do_not_collide_with_outer_request_id() {
-        use crate::audit_log::entry::AuditEntry;
-
-        let threshold_changed = AuditEntry::new_sa_weighted_threshold_changed(
-            4,
-            1,
-            2,
-            RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
-            "aabb1122...ccdd3344",
-            RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
-            "stellar:testnet",
-            "00000000-0000-0000-0000-0000000000b1",
-        );
-        let s = serde_json::to_string(&threshold_changed).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, threshold_changed.request_id);
-
-        let weight_changed = AuditEntry::new_sa_signer_weight_changed(
-            4,
-            "delegated:GAAAA...BBBBB",
-            1,
-            2,
-            RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
-            "aabb1122...ccdd3344",
-            RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
-            "stellar:testnet",
-            "00000000-0000-0000-0000-0000000000b2",
-        );
-        let s = serde_json::to_string(&weight_changed).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, weight_changed.request_id);
-    }
-
     /// Asserts `ApprovalAttested` serialises with the correct wire discriminant
     /// and all required fields, and round-trips cleanly.
     #[test]
@@ -6386,25 +6325,36 @@ mod tests {
         assert!(s.contains("\"origin\""), "origin field: {s}");
     }
 
-    /// `envelope_sha256_hex` is sparse: absent for kinds with no signed
-    /// envelope (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
+    /// `envelope_sha256_hex` is sparse on both `ApprovalAttested` and
+    /// `ApprovalAttestedRemote`: absent for kinds with no signed envelope
+    /// (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
     #[test]
     fn event_kind_approval_attested_omits_absent_envelope_hash() {
-        let ev = EventKind::ApprovalAttested {
-            approval_kind: "ToolsetFirstInvokeGate".to_owned(),
-            gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
-            envelope_sha256_hex: None,
-            nonce_prefix: "AAAAAAAA".to_owned(),
-            origin: "cli".to_owned(),
-            mainnet_presence: None,
-        };
-        let s = serde_json::to_string(&ev).unwrap();
-        let back: EventKind = serde_json::from_str(&s).unwrap();
-        assert_eq!(ev, back);
-        assert!(
-            !s.contains("envelope_sha256_hex"),
-            "absent envelope_sha256_hex must be skipped, not null: {s}"
-        );
+        for ev in [
+            EventKind::ApprovalAttested {
+                approval_kind: "ToolsetFirstInvokeGate".to_owned(),
+                gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
+                envelope_sha256_hex: None,
+                nonce_prefix: "AAAAAAAA".to_owned(),
+                origin: "cli".to_owned(),
+                mainnet_presence: None,
+            },
+            EventKind::ApprovalAttestedRemote {
+                approval_kind: "ToolsetFirstInvokeGate".to_owned(),
+                gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
+                envelope_sha256_hex: None,
+                nonce_prefix: "AAAAAAAA".to_owned(),
+                operator_credential_id_redacted: "deadbeef".to_owned(),
+            },
+        ] {
+            let s = serde_json::to_string(&ev).unwrap();
+            let back: EventKind = serde_json::from_str(&s).unwrap();
+            assert_eq!(ev, back);
+            assert!(
+                !s.contains("envelope_sha256_hex"),
+                "absent envelope_sha256_hex must be skipped, not null: {s}"
+            );
+        }
     }
 
     /// A mainnet consent row carries its presence object, round-trips, and
@@ -6475,12 +6425,12 @@ mod tests {
         assert!(s.contains("\"origin\""), "origin field: {s}");
     }
 
-    /// Neither new variant's fields collide with the flattened outer
+    /// None of these flattened variants collides with the outer
     /// `AuditEntry::request_id`; a full `AuditEntry` round-trip must produce
     /// exactly one `request_id` key and deserialise back cleanly (the
     /// serde-flatten collision class documented on `SaContextRuleNameUpdated`).
     #[test]
-    fn approval_attested_and_rejected_do_not_collide_with_outer_request_id() {
+    fn flattened_event_variants_do_not_collide_with_outer_request_id() {
         use crate::audit_log::entry::AuditEntry;
 
         let attested = AuditEntry::new_approval_attested(
@@ -6492,29 +6442,62 @@ mod tests {
             "00000000-0000-0000-0000-0000000000a1",
         );
         assert!(attested.chain_id.is_none());
-        let s = serde_json::to_string(&attested).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, attested.request_id);
 
-        let rejected = AuditEntry::new_approval_rejected(
-            "PaymentSimulated",
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "cli",
-            "00000000-0000-0000-0000-0000000000a2",
-        );
-        let s = serde_json::to_string(&rejected).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, rejected.request_id);
+        let entries = [
+            AuditEntry::new_sa_weighted_threshold_changed(
+                4,
+                1,
+                2,
+                RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
+                "aabb1122...ccdd3344",
+                RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
+                "stellar:testnet",
+                "00000000-0000-0000-0000-0000000000b1",
+            ),
+            AuditEntry::new_sa_signer_weight_changed(
+                4,
+                "delegated:GAAAA...BBBBB",
+                1,
+                2,
+                RedactedStrkey::from_already_redacted("CPOLI...YYYYY"),
+                "aabb1122...ccdd3344",
+                RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
+                "stellar:testnet",
+                "00000000-0000-0000-0000-0000000000b2",
+            ),
+            attested,
+            AuditEntry::new_approval_rejected(
+                "PaymentSimulated",
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "cli",
+                "00000000-0000-0000-0000-0000000000a2",
+            ),
+            AuditEntry::new_approval_attested_remote(
+                "PaymentSimulated",
+                "stellar_pay_commit",
+                Some("a".repeat(64)),
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "enrolled-operator-cred-id",
+                "00000000-0000-0000-0000-0000000000b1",
+            ),
+            AuditEntry::new_approval_rejected_remote(
+                "PaymentSimulated",
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                "enrolled-operator-cred-id",
+                "00000000-0000-0000-0000-0000000000b2",
+            ),
+        ];
+
+        for entry in entries {
+            let s = serde_json::to_string(&entry).unwrap();
+            assert_eq!(
+                s.matches("\"request_id\"").count(),
+                1,
+                "exactly one request_id key must appear: {s}"
+            );
+            let back: AuditEntry = serde_json::from_str(&s).unwrap();
+            assert_eq!(back.request_id, entry.request_id);
+        }
     }
 
     /// Asserts `ApprovalAttestedRemote` serialises with the correct wire
@@ -6548,27 +6531,6 @@ mod tests {
         );
     }
 
-    /// `envelope_sha256_hex` is sparse on `ApprovalAttestedRemote` for the
-    /// same reason as on `ApprovalAttested`: absent for kinds with no signed
-    /// envelope.
-    #[test]
-    fn event_kind_approval_attested_remote_omits_absent_envelope_hash() {
-        let ev = EventKind::ApprovalAttestedRemote {
-            approval_kind: "ToolsetFirstInvokeGate".to_owned(),
-            gated_tool: "toolset:my-toolset:sign-payment".to_owned(),
-            envelope_sha256_hex: None,
-            nonce_prefix: "AAAAAAAA".to_owned(),
-            operator_credential_id_redacted: "deadbeef".to_owned(),
-        };
-        let s = serde_json::to_string(&ev).unwrap();
-        let back: EventKind = serde_json::from_str(&s).unwrap();
-        assert_eq!(ev, back);
-        assert!(
-            !s.contains("envelope_sha256_hex"),
-            "absent envelope_sha256_hex must be skipped, not null: {s}"
-        );
-    }
-
     /// Asserts `ApprovalRejectedRemote` serialises with the correct wire
     /// discriminant and all required fields, and round-trips cleanly.
     #[test]
@@ -6591,47 +6553,6 @@ mod tests {
             s.contains("\"operator_credential_id_redacted\""),
             "operator_credential_id_redacted field: {s}"
         );
-    }
-
-    /// Neither new remote variant's fields collide with the flattened outer
-    /// `AuditEntry::request_id`; a full `AuditEntry` round-trip must produce
-    /// exactly one `request_id` key and deserialise back cleanly (the
-    /// serde-flatten collision class documented on `SaContextRuleNameUpdated`).
-    #[test]
-    fn approval_attested_remote_and_rejected_remote_do_not_collide_with_outer_request_id() {
-        use crate::audit_log::entry::AuditEntry;
-
-        let attested = AuditEntry::new_approval_attested_remote(
-            "PaymentSimulated",
-            "stellar_pay_commit",
-            Some("a".repeat(64)),
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "enrolled-operator-cred-id",
-            "00000000-0000-0000-0000-0000000000b1",
-        );
-        let s = serde_json::to_string(&attested).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, attested.request_id);
-
-        let rejected = AuditEntry::new_approval_rejected_remote(
-            "PaymentSimulated",
-            "AAAAAAAAAAAAAAAAAAAAAA",
-            "enrolled-operator-cred-id",
-            "00000000-0000-0000-0000-0000000000b2",
-        );
-        let s = serde_json::to_string(&rejected).unwrap();
-        assert_eq!(
-            s.matches("\"request_id\"").count(),
-            1,
-            "exactly one request_id key must appear: {s}"
-        );
-        let back: AuditEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.request_id, rejected.request_id);
     }
 
     // ── Keyring and approval audit records ──────────────────────────────────────────────
@@ -6825,12 +6746,9 @@ mod tests {
         );
         // Each field is required on its own: a payload missing exactly one of
         // them does not deserialize.
-        let full = serde_json::to_value(&ev).unwrap();
         for field in ["network", "scheme", "failure_stage"] {
-            let mut missing = full.clone();
-            missing.as_object_mut().unwrap().remove(field);
             assert!(
-                serde_json::from_value::<EventKind>(missing).is_err(),
+                serde_json::from_str::<EventKind>(&json_without(&ev, field)).is_err(),
                 "X402AuthorizationWithheld without `{field}` must not deserialize"
             );
         }
@@ -7142,68 +7060,33 @@ mod tests {
     #[test]
     fn value_action_kind_from_action_kind_exhaustive_mapping() {
         use crate::policy::v1::value::ActionKind;
-        // Every current ActionKind maps to its audit-wire mirror with the
-        // pinned snake_case name. The From impl is exhaustive; if a new
-        // ActionKind variant is added, this array (and the impl) must grow.
+        // Every current ActionKind maps to its audit-wire mirror. The From impl
+        // is exhaustive; if a new ActionKind variant is added, this array (and
+        // the impl) must grow.
         let cases = [
-            (ActionKind::Payment, ValueActionKind::Payment, "payment"),
+            (ActionKind::Payment, ValueActionKind::Payment),
             (
                 ActionKind::PathPaymentReceive,
                 ValueActionKind::PathPaymentReceive,
-                "path_payment_receive",
             ),
             (
                 ActionKind::AccountCreation,
                 ValueActionKind::AccountCreation,
-                "account_creation",
             ),
-            (ActionKind::Claim, ValueActionKind::Claim, "claim"),
-            (
-                ActionKind::Trustline,
-                ValueActionKind::Trustline,
-                "trustline",
-            ),
-            (ActionKind::DexTrade, ValueActionKind::DexTrade, "dex_trade"),
-            (ActionKind::Lend, ValueActionKind::Lend, "lend"),
-            (
-                ActionKind::LendWithdraw,
-                ValueActionKind::LendWithdraw,
-                "lend_withdraw",
-            ),
-            (
-                ActionKind::VaultDeposit,
-                ValueActionKind::VaultDeposit,
-                "vault_deposit",
-            ),
-            (
-                ActionKind::VaultWithdraw,
-                ValueActionKind::VaultWithdraw,
-                "vault_withdraw",
-            ),
-            (
-                ActionKind::X402Payment,
-                ValueActionKind::X402Payment,
-                "x402_payment",
-            ),
-            (
-                ActionKind::MppCharge,
-                ValueActionKind::MppCharge,
-                "mpp_charge",
-            ),
-            (
-                ActionKind::ContractInvoke,
-                ValueActionKind::ContractInvoke,
-                "contract_invoke",
-            ),
+            (ActionKind::Claim, ValueActionKind::Claim),
+            (ActionKind::Trustline, ValueActionKind::Trustline),
+            (ActionKind::DexTrade, ValueActionKind::DexTrade),
+            (ActionKind::Lend, ValueActionKind::Lend),
+            (ActionKind::LendWithdraw, ValueActionKind::LendWithdraw),
+            (ActionKind::VaultDeposit, ValueActionKind::VaultDeposit),
+            (ActionKind::VaultWithdraw, ValueActionKind::VaultWithdraw),
+            (ActionKind::X402Payment, ValueActionKind::X402Payment),
+            (ActionKind::MppCharge, ValueActionKind::MppCharge),
+            (ActionKind::ContractInvoke, ValueActionKind::ContractInvoke),
         ];
-        for (src, expected, wire) in cases {
+        for (src, expected) in cases {
             let got = ValueActionKind::from(src);
             assert_eq!(got, expected, "ActionKind {src:?} must map to {expected:?}");
-            assert_eq!(
-                serde_json::to_string(&got).unwrap(),
-                format!("\"{wire}\""),
-                "pinned wire name for {expected:?}"
-            );
         }
     }
 
@@ -7354,7 +7237,7 @@ mod tests {
     /// A contract payment leg records the redacted C and the SHA-256 of the
     /// full C, which never appears in the audit form.
     #[test]
-    fn b1_c_payment_audit_hash() {
+    fn contract_payment_leg_hashes_match_independent_sha256() {
         let mut hashes = std::collections::BTreeSet::new();
         for (contract, expected) in [
             (

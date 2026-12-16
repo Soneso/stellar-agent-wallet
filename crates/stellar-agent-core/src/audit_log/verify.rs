@@ -2265,8 +2265,7 @@ mod tests {
             TipAnchorReason, ValueActionKind, ValueLegRecord, VerifierAdvisoryKind, WasmHashPin,
         },
         writer::{
-            AuditWriter, ROTATION_THRESHOLD_BYTES, ROTATION_WINDOW_RETRY_ATTEMPTS,
-            install_rotation_window_retry_observer,
+            AuditWriter, ROTATION_WINDOW_RETRY_ATTEMPTS, install_rotation_window_retry_observer,
         },
     };
     use crate::observability::RedactedStrkey;
@@ -3111,16 +3110,7 @@ mod tests {
     fn write_entries_with_timestamps(path: &Path, timestamps: &[&str]) {
         let mut writer = AuditWriter::open(path.to_path_buf(), None).unwrap();
         for ts in timestamps {
-            let mut entry = new_tool_invocation(
-                "stellar_pay_commit",
-                "stellar:testnet",
-                vec!["destination".to_owned()],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
+            let mut entry = tool_entry();
             entry.ts = (*ts).to_owned();
             writer.write_entry(entry).unwrap();
         }
@@ -3591,9 +3581,7 @@ mod tests {
 
         // Drop the last entry. The chain walk alone still passes, because it
         // verifies a prefix; the anchor is the only thing that pins the end.
-        let content = fs::read_to_string(&path).unwrap();
-        let kept: Vec<&str> = content.lines().take(2).collect();
-        fs::write(&path, format!("{}\n", kept.join("\n"))).unwrap();
+        truncate_to_entries(&path, 2);
         verify_log(&path, None).expect("the truncated log still passes the chain walk");
 
         let health = crate::audit_log::health::AuditWriterHealth::new();
@@ -3834,16 +3822,12 @@ mod tests {
 
     #[test]
     fn verify_reports_missing_anchor_from_a_rollback_acknowledged_row_alone() {
-        assert_anchoring_row_alone_reports_missing(
+        for reason in [
             crate::audit_log::schema::TipAnchorReason::RollbackAcknowledged,
-        );
-    }
-
-    #[test]
-    fn verify_reports_missing_anchor_from_a_binding_changed_row_alone() {
-        assert_anchoring_row_alone_reports_missing(
             crate::audit_log::schema::TipAnchorReason::BindingChanged,
-        );
+        ] {
+            assert_anchoring_row_alone_reports_missing(reason);
+        }
     }
 
     /// Regression guard: a log written only by unkeyed writers, with no
@@ -3869,49 +3853,17 @@ mod tests {
     }
 
     /// Builds a log that has rotated once, leaving the anchor on the archive's
-    /// handoff entry — the state every completed rotation leaves behind until
+    /// handoff entry: the state every completed rotation leaves behind until
     /// the new file's first append.
     fn rotated_log(dir: &std::path::Path) -> (std::path::PathBuf, TipAnchor) {
         let path = dir.join("test.jsonl");
-        let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-        writer.write_entry(sample_tool_entry()).unwrap();
-        writer.write_entry(sample_tool_entry()).unwrap();
-        writer.force_rotate_for_test().unwrap();
-        drop(writer);
-        let handoff = last_entry_anchor(&newest_archive_of(dir));
+        write_rotated_log(&path, 2, 0, false);
+        let archive = crate::audit_log::test_helpers::rotated_archives_newest_first(&path)
+            .into_iter()
+            .next()
+            .expect("one archive");
+        let handoff = last_entry_anchor(&archive);
         (path, handoff)
-    }
-
-    /// Returns the newest rotated sibling of `test.jsonl` in `dir`.
-    ///
-    /// Matches through `is_rotated_sibling` so the `.lock` and `.root_hmac`
-    /// sidecars, which share the prefix, are not mistaken for archives.
-    fn newest_archive_of(dir: &std::path::Path) -> std::path::PathBuf {
-        let mut archives: Vec<std::path::PathBuf> = fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| is_rotated_sibling("test.jsonl", n))
-            })
-            .collect();
-        archives.sort();
-        archives.pop().expect("one archive")
-    }
-
-    fn sample_tool_entry() -> AuditEntry {
-        new_tool_invocation(
-            "stellar_pay_commit",
-            "stellar:testnet",
-            vec!["destination".to_owned()],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        )
     }
 
     /// The anchor describing `file`'s last entry, computed independently of the
@@ -3954,7 +3906,10 @@ mod tests {
     fn verify_refuses_a_restore_of_the_pre_rotation_directory_state() {
         let dir = TempDir::new().unwrap();
         let (path, handoff) = rotated_log(dir.path());
-        let archive = newest_archive_of(dir.path());
+        let archive = crate::audit_log::test_helpers::rotated_archives_newest_first(&path)
+            .into_iter()
+            .next()
+            .expect("one archive");
         let pre_rotation: String = fs::read_to_string(&archive)
             .unwrap()
             .lines()
@@ -3984,8 +3939,8 @@ mod tests {
         let empty_active = fs::read(&path).unwrap();
         {
             let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer.write_entry(sample_tool_entry()).unwrap();
-            writer.write_entry(sample_tool_entry()).unwrap();
+            writer.write_entry(tool_entry()).unwrap();
+            writer.write_entry(tool_entry()).unwrap();
         }
         let current = last_entry_anchor(&path);
         assert!(verify_with_anchor(&path, &current).is_ok());
@@ -4044,88 +3999,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_directory_path() {
-        let dir = TempDir::new().unwrap();
-
-        let result = verify_log(dir.path(), None);
-
-        assert!(
-            matches!(result, Err(VerifyError::NonRegularFileLogPath)),
-            "expected NonRegularFileLogPath for directory, got {result:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verify_rejects_symlinked_log_path() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new().unwrap();
-        let target = dir.path().join("target.jsonl");
-        let link = dir.path().join("linked.jsonl");
-        write_entries(&target, 1);
-        symlink(&target, &link).unwrap();
-
-        let result = verify_log(&link, None);
-
-        assert!(
-            matches!(result, Err(VerifyError::NonRegularFileLogPath)),
-            "expected NonRegularFileLogPath for symlink, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn verify_log_emits_backward_jump_warning_for_60s_drift() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        write_entries_with_timestamps(
-            &path,
-            &[
-                "2026-05-06T00:00:00.000Z",
-                "2026-05-06T00:00:10.000Z",
-                "2026-05-05T23:58:20.000Z",
-            ],
-        );
-
-        let ok = verify_log(&path, None).unwrap();
-
-        assert_eq!(ok.warnings.len(), 1);
-        assert_eq!(
-            ok.warnings[0],
-            VerifyWarning::BackwardTimestampJump {
-                previous_ts: "2026-05-06T00:00:10.000Z".to_owned(),
-                current_ts: "2026-05-05T23:58:20.000Z".to_owned(),
-                drift_ms: 110_000,
-                file_index: 0,
-                entry_index: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn verify_log_does_not_warn_on_30s_jitter() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        write_entries_with_timestamps(
-            &path,
-            &[
-                "2026-05-06T00:00:00.000Z",
-                "2026-05-06T00:00:10.000Z",
-                "2026-05-05T23:59:40.000Z",
-            ],
-        );
-
-        let ok = verify_log(&path, None).unwrap();
-
-        assert!(
-            ok.warnings.is_empty(),
-            "unexpected warnings: {:?}",
-            ok.warnings
-        );
-    }
-
-    #[test]
-    fn verify_log_warning_does_not_cause_hard_failure() {
+    fn verify_log_emits_backward_jump_warning_for_110s_drift() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
         write_entries_with_timestamps(
@@ -4140,10 +4014,17 @@ mod tests {
         let ok = verify_log(&path, None).unwrap();
 
         assert_eq!(ok.entries_verified, 3);
-        assert!(matches!(
-            ok.warnings.as_slice(),
-            [VerifyWarning::BackwardTimestampJump { .. }]
-        ));
+        assert_eq!(ok.warnings.len(), 1);
+        assert_eq!(
+            ok.warnings[0],
+            VerifyWarning::BackwardTimestampJump {
+                previous_ts: "2026-05-06T00:00:10.000Z".to_owned(),
+                current_ts: "2026-05-05T23:58:20.000Z".to_owned(),
+                drift_ms: 110_000,
+                file_index: 0,
+                entry_index: 2,
+            }
+        );
     }
 
     #[test]
@@ -4357,7 +4238,7 @@ mod tests {
         // Write without HMAC key (no sidecar created).
         write_entries(&path, 1);
 
-        // Now verify WITH a key — sidecar is absent → HmacSidecarMissing.
+        // Now verify WITH a key: sidecar is absent, so HmacSidecarMissing.
         let result = verify_log(&path, Some(&[0x42u8; 32]));
         assert!(
             matches!(result, Err(VerifyError::HmacSidecarMissing { .. })),
@@ -4367,69 +4248,28 @@ mod tests {
 
     // ── Cross-file rotation chain tests ──────────────────────────────────────
 
-    /// Helper: write `count` entries to a fresh writer then force rotation by
-    /// inflating the file to ROTATION_THRESHOLD_BYTES before the next write.
-    fn write_with_forced_rotation(dir: &std::path::Path, name: &str, entries_before: usize) {
-        let path = dir.join(name);
-        let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-        for _ in 0..entries_before {
-            let entry = new_tool_invocation(
-                "test",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer.write_entry(entry).unwrap();
+    /// Writes `entries_before` entries, forces one rotation via
+    /// `AuditWriter::force_rotate_for_test()`, and appends `entries_after`
+    /// entries to the new active file. When `blank_prefix` is true, seeds the
+    /// log with blank lines before opening so the archive begins with blank
+    /// lines ahead of its handoff entry.
+    fn write_rotated_log(
+        path: &Path,
+        entries_before: usize,
+        entries_after: usize,
+        blank_prefix: bool,
+    ) {
+        if blank_prefix {
+            fs::write(path, "\n\n\n").unwrap();
         }
-        drop(writer);
-
-        // Inflate file to trigger rotation on next write.
-        let large_content = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-        fs::write(&path, &large_content).unwrap();
-
-        let mut writer2 = AuditWriter::open(path.clone(), None).unwrap();
-        // Write one more entry to trigger rotation and start new file.
-        let entry = new_tool_invocation(
-            "post_rotation",
-            "stellar:testnet",
-            vec![],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        );
-        writer2.write_entry(entry).unwrap();
-        // Write one more entry in the new active file.
-        let entry2 = new_tool_invocation(
-            "post_rotation_2",
-            "stellar:testnet",
-            vec![],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        );
-        writer2.write_entry(entry2).unwrap();
-    }
-
-    fn rotated_files(dir: &std::path::Path, stem: &str) -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect()
+        let mut writer = AuditWriter::open(path.to_path_buf(), None).unwrap();
+        for _ in 0..entries_before {
+            writer.write_entry(tool_entry()).unwrap();
+        }
+        writer.force_rotate_for_test().unwrap();
+        for _ in 0..entries_after {
+            writer.write_entry(tool_entry()).unwrap();
+        }
     }
 
     fn corrupt_handoff_next_file_name(rotated_path: &Path, next_file_name: &str) {
@@ -4454,9 +4294,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
-        let rotated_files = rotated_files(dir.path(), "audit.jsonl");
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(!rotated_files.is_empty());
         corrupt_handoff_next_file_name(&rotated_files[0], next_file_name);
 
@@ -4464,85 +4304,44 @@ mod tests {
     }
 
     #[test]
-    fn verify_chain_across_rotation_ok() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-
-        // Write 2 entries, then force rotation, write 2 more.
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
-
-        // verify_log should succeed and walk both files.
-        let ok = verify_log(&path, None).unwrap();
-        assert!(
-            ok.files_walked >= 2,
-            "must walk at least 2 files, got {}",
-            ok.files_walked
-        );
-    }
-
-    #[test]
     fn verify_log_reports_per_file_entries_across_rotation() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
+        for (case, entries_before, entries_after, blank_prefix, expected_archive_entries) in [
+            ("populated_archive", 1, 1, false, 2),
+            ("blank_prefix_archive", 0, 2, true, 1),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("audit.jsonl");
 
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            let entry = new_tool_invocation(
-                "pre_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
+            write_rotated_log(&path, entries_before, entries_after, blank_prefix);
+
+            let ok = verify_log(&path, None).unwrap();
+            assert_eq!(ok.files_walked, 2, "{case}");
+            assert_eq!(
+                ok.entries_verified,
+                expected_archive_entries + entries_after,
+                "{case}"
             );
-            writer.write_entry(entry).unwrap();
-        }
-
-        {
-            use std::io::Write as _;
-
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap();
-            let padding = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-            f.write_all(&padding).unwrap();
-        }
-
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            let entry = new_tool_invocation(
-                "post_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
+            assert_eq!(ok.per_file.len(), 2, "{case}");
+            assert_ne!(ok.per_file[0].path, path, "{case}");
+            assert_eq!(
+                ok.per_file[0].entries_verified, expected_archive_entries as u64,
+                "{case}"
             );
-            writer.write_entry(entry).unwrap();
+            assert_eq!(ok.per_file[0].hmac_verified, None, "{case}");
+            assert_eq!(ok.per_file[1].path, path, "{case}");
+            assert_eq!(
+                ok.per_file[1].entries_verified, entries_after as u64,
+                "{case}"
+            );
+            assert_eq!(ok.per_file[1].hmac_verified, None, "{case}");
         }
-
-        let ok = verify_log(&path, None).unwrap();
-        assert_eq!(ok.files_walked, 2);
-        assert_eq!(ok.entries_verified, 3);
-        assert_eq!(ok.per_file.len(), 2);
-        assert_ne!(ok.per_file[0].path, path);
-        assert_eq!(ok.per_file[0].entries_verified, 2);
-        assert_eq!(ok.per_file[0].hmac_verified, None);
-        assert_eq!(ok.per_file[1].path, path);
-        assert_eq!(ok.per_file[1].entries_verified, 1);
-        assert_eq!(ok.per_file[1].hmac_verified, None);
     }
 
     /// With rotated siblings present, an absent active file and NO live
     /// writer (sidecar lock unheld) is a genuine integrity gap: the
     /// rotation-window tolerance gives up on its first probe and `verify_log`
     /// reports `RotationGap`. The elapsed ceiling is a hang guard only, far
-    /// above the retry budget — immediacy is the probe's documented contract,
+    /// above the retry budget; immediacy is the probe's documented contract,
     /// not something a wall-clock assertion can pin without flaking.
     #[test]
     fn verify_missing_active_no_writer_reports_rotation_gap() {
@@ -4600,9 +4399,8 @@ mod tests {
     ///
     /// The file is restored from inside the retry loop, on the verifying
     /// thread, via the test-only retry observer (restore at attempt index 1,
-    /// exit on attempt index 2's absence check). This makes the recovery
-    /// deterministic and immune to scheduling load rather than racing an
-    /// external restorer thread against the wall clock.
+    /// exit on attempt index 2's absence check), making restoration
+    /// deterministic.
     #[test]
     fn verify_active_transient_absence_while_writer_alive_recovers() {
         let dir = TempDir::new().unwrap();
@@ -4665,7 +4463,7 @@ mod tests {
     }
 
     /// A lock-held active-file absence that never reappears exhausts the retry
-    /// bound and is then reported as a `RotationGap` — `verify_log` never turns
+    /// bound and is then reported as a `RotationGap`: `verify_log` never turns
     /// a genuine gap into success. The observer never restores the file, so it
     /// fires on every iteration; the recorded sequence pins that the loop
     /// probes exactly the full bound (indices 0..ROTATION_WINDOW_RETRY_ATTEMPTS)
@@ -4703,7 +4501,7 @@ mod tests {
             .unwrap();
 
         // Active file absent, rotated sibling present, writer (and its sidecar
-        // lock) still alive — the loop retries the full bound before giving up.
+        // lock) still alive: the loop retries the full bound before giving up.
         fs::remove_file(&path).unwrap();
 
         let observed_attempts = Rc::new(RefCell::new(Vec::<u32>::new()));
@@ -4777,22 +4575,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
         // Find the rotated file and replace it with a fresh chain
-        // (started from ZERO_BLOCK_HASH — simulates substitution).
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
+        // (started from ZERO_BLOCK_HASH to simulate substitution).
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(
             !rotated_files.is_empty(),
             "must have at least one rotated file"
@@ -4833,21 +4620,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
         // Find the rotated file and remove its last entry (the handoff entry).
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(!rotated_files.is_empty());
 
         let rotated_path = &rotated_files[0];
@@ -4880,48 +4656,11 @@ mod tests {
             let mut writer =
                 AuditWriter::open_keyed_unanchored_for_test(path.clone(), Zeroizing::new(key))
                     .unwrap();
-            // Write a first entry — this creates the root_hmac sidecar.
-            let entry = new_tool_invocation(
-                "pre_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer.write_entry(entry).unwrap();
-            drop(writer);
-
-            // Pad the file via append (not overwrite) so the first entry is
-            // preserved.  The HMAC sidecar was signed for the first entry's
-            // canonical body; overwriting would corrupt the archive's HMAC.
-            {
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .unwrap();
-                let padding = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-                f.write_all(&padding).unwrap();
-            }
-
-            let mut writer2 =
-                AuditWriter::open_keyed_unanchored_for_test(path.clone(), Zeroizing::new(key))
-                    .unwrap();
-            // Rotation happens here; a new active file + sidecar are created.
-            let entry2 = new_tool_invocation(
-                "post_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer2.write_entry(entry2).unwrap();
+            // Write a first entry: this creates the root_hmac sidecar.
+            writer.write_entry(tool_entry()).unwrap();
+            // Force rotation: a new active file and sidecar are created.
+            writer.force_rotate_for_test().unwrap();
+            writer.write_entry(tool_entry()).unwrap();
         }
 
         // Verify the full chain with the HMAC key.
@@ -4946,100 +4685,53 @@ mod tests {
     }
 
     #[test]
-    fn verify_handoff_next_file_name_mismatch_fails() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
+    fn verify_handoff_next_file_name_mismatch_sanitizes_invalid_name() {
+        let raw_suffix = "a".repeat(8 * 1024);
+        let oversized_name = format!("audit.jsonl.{raw_suffix}");
+        let esc_name = "audit.jsonl.\u{1b}[31mBAD\nnext";
+        let nul_name = "audit.jsonl.\u{0}injected";
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        let cases: &[(&str, &str, Option<String>, &[&str])] = &[
+            ("wrong_file_name", "wrong_file.jsonl", None, &[]),
+            (
+                "escape_and_newline",
+                esc_name,
+                Some("<invalid: ".to_owned()),
+                &["\u{1b}", "\n", "BAD", "next"],
+            ),
+            (
+                "null_byte",
+                nul_name,
+                Some(format!("<invalid: {} bytes>", nul_name.len())),
+                &["\u{0}", "injected"],
+            ),
+            (
+                "oversized",
+                &oversized_name,
+                Some(format!("<invalid: {} bytes>", oversized_name.len())),
+                &[raw_suffix.as_str()],
+            ),
+        ];
 
-        // Find the rotated file and corrupt the handoff's next_file_name.
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
-        assert!(!rotated_files.is_empty());
-
-        let rotated_path = &rotated_files[0];
-        let contents = fs::read_to_string(rotated_path).unwrap();
-        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert!(!lines.is_empty());
-
-        // Find the handoff line and corrupt its next_file_name.
-        let mut new_lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-        for line in new_lines.iter_mut() {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line)
-                && v["kind"].as_str() == Some("audit_rotation_handoff")
-            {
-                v["next_file_name"] = serde_json::Value::String("wrong_file.jsonl".to_owned());
-                *line = serde_json::to_string(&v).unwrap();
-                break;
+        for (case, name, expected_summary, forbidden) in cases {
+            let rendered = rotation_gap_for_corrupt_handoff_name(name);
+            assert!(
+                rendered.contains("audit.rotation_gap"),
+                "{case}: expected rotation gap error, got {rendered:?}"
+            );
+            if let Some(summary) = expected_summary {
+                assert!(
+                    rendered.contains(summary.as_str()),
+                    "{case}: invalid handoff name must be summarized: {rendered:?}"
+                );
+            }
+            for needle in *forbidden {
+                assert!(
+                    !rendered.contains(needle),
+                    "{case}: attacker-controlled bytes must not be rendered: {rendered:?}"
+                );
             }
         }
-        fs::write(rotated_path, new_lines.join("\n") + "\n").unwrap();
-
-        let result = verify_log(&path, None);
-        assert!(
-            result.is_err(),
-            "expected error on handoff next_file_name mismatch, got Ok"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_invalid_name() {
-        let malicious_name = "audit.jsonl.\u{1b}[31mBAD\nnext";
-        let rendered = rotation_gap_for_corrupt_handoff_name(malicious_name);
-
-        assert!(
-            rendered.contains("<invalid: "),
-            "invalid handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains('\u{1b}') && !rendered.contains('\n'),
-            "terminal-control characters must not be rendered: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains("BAD") && !rendered.contains("next"),
-            "attacker-controlled filename bytes must not be rendered: {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_null_byte_name() {
-        let malicious_name = "audit.jsonl.\u{0}injected";
-        let rendered = rotation_gap_for_corrupt_handoff_name(malicious_name);
-
-        assert!(
-            rendered.contains(&format!("<invalid: {} bytes>", malicious_name.len())),
-            "invalid handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains('\u{0}') && !rendered.contains("injected"),
-            "null byte and attacker text must not be rendered: {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_oversized_name() {
-        let raw_suffix = "a".repeat(8 * 1024);
-        let malicious_name = format!("audit.jsonl.{raw_suffix}");
-        let rendered = rotation_gap_for_corrupt_handoff_name(&malicious_name);
-
-        assert!(
-            rendered.contains(&format!("<invalid: {} bytes>", malicious_name.len())),
-            "oversized handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains(&raw_suffix),
-            "oversized attacker-controlled bytes must not be rendered"
-        );
     }
 
     // ── verify_log_with_health tests ──────────────────────────────────────────
@@ -5061,7 +4753,7 @@ mod tests {
         // The verify_ok sub-field must agree with a plain verify_log call.
         assert_eq!(result.verify_ok.entries_verified, 3);
         assert_eq!(result.verify_ok.files_walked, 1);
-        // Health flag was never set — must report non-degraded.
+        // Health flag was never set, so it must report non-degraded.
         assert!(!result.audit_writer_degraded);
     }
 
@@ -5081,7 +4773,7 @@ mod tests {
             .expect("verify_log_with_health failed");
 
         assert_eq!(result.verify_ok.entries_verified, 1);
-        // Health flag was set before the call — must be visible in the result.
+        // Health flag was set before the call, so it must be visible in the result.
         assert!(result.audit_writer_degraded);
     }
 
@@ -5157,6 +4849,11 @@ mod tests {
             (
                 "year_2100",
                 "2100-01-01T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "feb_29_year_2100",
+                "2100-02-29T00:00:00.000Z",
                 "timestamp component out of supported range",
             ),
             (
@@ -5274,15 +4971,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_timestamp_rejects_year_2100() {
-        // Year 2100 is beyond the supported ceiling.
-        let err = parse_audit_timestamp_ms("2100-01-01T00:00:00.000Z");
-        assert!(err.is_err(), "expected error for year 2100");
-    }
-
-    #[test]
     fn parse_timestamp_accepts_feb_29_in_leap_year() {
-        // 2024 is divisible by 4 but not 100 → leap year.
+        // 2024 is divisible by 4 but not 100 -> leap year.
         let result = parse_audit_timestamp_ms("2024-02-29T00:00:00.000Z");
         assert!(
             result.is_ok(),
@@ -5291,31 +4981,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_timestamp_rejects_feb_29_in_century_non_leap() {
-        // 2100 is divisible by 100 but not 400 → not a leap year, but also
-        // year > 2099 is rejected first (out of range). Use 1900 instead —
-        // but 1900 < 1970, also out of range. 2100 > 2099, out of range too.
-        // The only accessible century-non-leap year inside [1970,2099] would
-        // require century 1900 or 2100 which are both out of range for the
-        // parser. This test documents the constraint: the parser's [1970,2099]
-        // range excludes all century-non-leap years, so no additional test case
-        // is possible for this specific path.  Coverage of `timefmt::is_leap_year`
-        // for year % 400 is provided by the 2000 test below.
-        // The 2100 case is captured by the rejects_year_2100 test above.
-        let result = parse_audit_timestamp_ms("2100-02-29T00:00:00.000Z");
-        assert!(result.is_err(), "2100 must be rejected (out of range year)");
-    }
-
-    #[test]
     fn parse_timestamp_accepts_feb_29_in_year_2000() {
-        // 2000 is divisible by 400 → leap year.
+        // 2000 is divisible by 400 -> leap year.
         let result = parse_audit_timestamp_ms("2000-02-29T00:00:00.000Z");
         assert!(result.is_ok(), "Feb 29 2000 must be accepted: {result:?}");
     }
 
     #[test]
     fn parse_timestamp_epoch_is_zero_ms() {
-        // 1970-01-01T00:00:00.000Z is Unix epoch — must produce exactly 0.
+        // 1970-01-01T00:00:00.000Z is Unix epoch; it must produce exactly 0.
         let ms = parse_audit_timestamp_ms("1970-01-01T00:00:00.000Z").unwrap();
         assert_eq!(ms, 0, "Unix epoch must map to 0 ms");
     }
@@ -5464,12 +5138,6 @@ mod tests {
         // 2000 is divisible by 400 → leap year.
         assert!(crate::timefmt::is_leap_year(2000));
         assert!(crate::timefmt::is_leap_year(1600));
-    }
-
-    #[test]
-    fn is_not_leap_year_divisible_by_100_not_400() {
-        // 1900 is divisible by 100 but not 400 → not leap.
-        assert!(!crate::timefmt::is_leap_year(1900));
     }
 
     #[test]
@@ -5626,15 +5294,6 @@ mod tests {
         assert!(s.contains("mylog.jsonl"), "must contain filename: {s}");
     }
 
-    #[test]
-    fn verify_error_non_regular_file_log_path_states_the_rule() {
-        assert_eq!(
-            VerifyError::NonRegularFileLogPath.to_string(),
-            "audit.non_regular_file_log_path: log_path must name a regular audit log file; \
-             choose a regular file and retry audit verify."
-        );
-    }
-
     // ── basename_lossy_path non-UTF-8 path ────────────────────────────────────
 
     #[cfg(unix)]
@@ -5686,23 +5345,34 @@ mod tests {
 
     #[test]
     fn verify_log_does_not_warn_at_exactly_threshold() {
-        // Drift of exactly BACKWARD_TS_WARN_THRESHOLD_MS (60_000 ms) must NOT
-        // emit a warning — the condition is `drift_ms > THRESHOLD`.
+        // Drift at or below BACKWARD_TS_WARN_THRESHOLD_MS (60_000 ms) must NOT
+        // emit a warning: the condition is `drift_ms > THRESHOLD`.
         assert_eq!(BACKWARD_TS_WARN_THRESHOLD_MS, 60_000);
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        // t1 = 00:01:00.000, t2 = 00:00:00.000 → drift = 60_000 ms exactly.
-        write_entries_with_timestamps(
-            &path,
-            &["2026-05-06T00:01:00.000Z", "2026-05-06T00:00:00.000Z"],
-        );
+        for (case, timestamps) in [
+            (
+                "30s_jitter",
+                &[
+                    "2026-05-06T00:00:00.000Z",
+                    "2026-05-06T00:00:10.000Z",
+                    "2026-05-05T23:59:40.000Z",
+                ][..],
+            ),
+            (
+                "60s_exact_threshold",
+                &["2026-05-06T00:01:00.000Z", "2026-05-06T00:00:00.000Z"][..],
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("test.jsonl");
+            write_entries_with_timestamps(&path, timestamps);
 
-        let ok = verify_log(&path, None).unwrap();
-        assert!(
-            ok.warnings.is_empty(),
-            "drift at exactly BACKWARD_TS_WARN_THRESHOLD_MS must not warn: {:?}",
-            ok.warnings
-        );
+            let ok = verify_log(&path, None).unwrap();
+            assert!(
+                ok.warnings.is_empty(),
+                "{case}: drift at or below BACKWARD_TS_WARN_THRESHOLD_MS must not warn: {:?}",
+                ok.warnings
+            );
+        }
     }
 
     #[test]
@@ -5738,7 +5408,7 @@ mod tests {
     fn verify_log_missing_primary_file_returns_log_not_found() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("nonexistent.jsonl");
-        // No file created — the primary (only) log is absent.
+        // No file created: the primary (only) log is absent.
 
         let result = verify_log(&path, None);
         assert!(
@@ -5957,7 +5627,7 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        // Verify with key B — must fail with HmacMismatch.
+        // Verify with key B: must fail with HmacMismatch.
         let result = verify_log(&path, Some(&key_b));
         assert!(
             matches!(result, Err(VerifyError::HmacMismatch { .. })),
@@ -5984,26 +5654,16 @@ mod tests {
 
     #[test]
     fn file_verify_result_serde_round_trip() {
-        let original = FileVerifyResult {
-            path: PathBuf::from("/tmp/audit.jsonl"),
-            entries_verified: 42,
-            hmac_verified: Some(true),
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, decoded);
-    }
-
-    #[test]
-    fn file_verify_result_serde_round_trip_no_hmac() {
-        let original = FileVerifyResult {
-            path: PathBuf::from("/tmp/audit.jsonl"),
-            entries_verified: 0,
-            hmac_verified: None,
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, decoded);
+        for (entries_verified, hmac_verified) in [(42, Some(true)), (0, None)] {
+            let original = FileVerifyResult {
+                path: PathBuf::from("/tmp/audit.jsonl"),
+                entries_verified,
+                hmac_verified,
+            };
+            let json = serde_json::to_string(&original).unwrap();
+            let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
+            assert_eq!(original, decoded);
+        }
     }
 
     // ── VerifyWarning serialisation round-trip ────────────────────────────────

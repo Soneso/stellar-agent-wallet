@@ -4567,8 +4567,9 @@ mod tests {
         entry
     }
 
-    fn keyed_fixture() -> (TempDir, PathBuf, Arc<InMemoryTipAnchorStore>, AuditWriter) {
-        let dir = TempDir::new().unwrap();
+    fn keyed_fixture_in(
+        dir: TempDir,
+    ) -> (TempDir, PathBuf, Arc<InMemoryTipAnchorStore>, AuditWriter) {
         let path = log_path(&dir);
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let writer = AuditWriter::open(
@@ -4580,6 +4581,10 @@ mod tests {
         )
         .unwrap();
         (dir, path, store, writer)
+    }
+
+    fn keyed_fixture() -> (TempDir, PathBuf, Arc<InMemoryTipAnchorStore>, AuditWriter) {
+        keyed_fixture_in(TempDir::new().unwrap())
     }
 
     fn keyed_outbox(path: &Path, store: &Arc<InMemoryTipAnchorStore>) -> AuditOutbox {
@@ -5105,14 +5110,6 @@ mod tests {
         assert_eq!(store.load_outbox_state(1).unwrap(), committed);
     }
 
-    fn unusable(reason: &'static str) -> WriterError {
-        WriterError::OutboxUnusable {
-            line: 1,
-            column: 1,
-            reason,
-        }
-    }
-
     /// Signs exact test body bytes independently of the row encoder.
     fn signed_body(body: &[u8], label: &[u8]) -> Vec<u8> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&ROW_KEY).unwrap();
@@ -5401,7 +5398,7 @@ mod tests {
         assert_eq!(test_seam::next_generation(u64::MAX - 1).unwrap(), u64::MAX);
         assert_eq!(
             format!("{:?}", test_seam::next_generation(u64::MAX).unwrap_err()),
-            format!("{:?}", unusable("queue generation overflows"))
+            format!("{:?}", tagged_refusal(1, "queue generation overflows"))
         );
     }
 
@@ -5550,12 +5547,12 @@ mod tests {
             assert!(line.contains(from));
             assert_tagged_refusal(
                 line.trim_end().replace(from, to).as_bytes(),
-                &unusable("tagged record whose tag does not verify"),
+                &tagged_refusal(1, "tagged record whose tag does not verify"),
             );
         }
         assert_tagged_refusal(
             &signed_body(VECTOR_BODY.as_bytes(), b"another-row-domain"),
-            &unusable("tagged record whose tag does not verify"),
+            &tagged_refusal(1, "tagged record whose tag does not verify"),
         );
     }
 
@@ -5573,25 +5570,28 @@ mod tests {
         );
         let body = VECTOR_BODY.replacen("{", "{ ", 1);
         let valid = signed_body(body.as_bytes(), b"stellar-agent-outbox-row:v2");
-        assert_tagged_refusal(&valid, &unusable("tagged record that is not canonical"));
+        assert_tagged_refusal(
+            &valid,
+            &tagged_refusal(1, "tagged record that is not canonical"),
+        );
         let invalid = signed_body(body.as_bytes(), b"another-row-domain");
         assert_tagged_refusal(
             &invalid,
-            &unusable("tagged record whose tag does not verify"),
+            &tagged_refusal(1, "tagged record whose tag does not verify"),
         );
         let raw = format!("{},\"k\":\"row\"}}", &VECTOR_BODY[..VECTOR_BODY.len() - 1]);
         assert_tagged_refusal(
             raw.as_bytes(),
-            &unusable("tagged record that does not parse"),
+            &tagged_refusal(1, "tagged record that does not parse"),
         );
         let prefixed_raw = format!("{{\"k\":\"row\",{}", &VECTOR_BODY[1..]);
         assert_tagged_refusal(
             prefixed_raw.as_bytes(),
-            &unusable("tagged record that does not parse"),
+            &tagged_refusal(1, "tagged record that does not parse"),
         );
         assert_tagged_refusal(
             line.replacen("\"k\"", "\"\\u006b\"", 1).as_bytes(),
-            &unusable("tagged record that does not parse"),
+            &tagged_refusal(1, "tagged record that does not parse"),
         );
     }
 
@@ -5612,7 +5612,7 @@ mod tests {
         ] {
             assert_tagged_refusal(
                 changed.as_bytes(),
-                &unusable("tagged record that does not parse"),
+                &tagged_refusal(1, "tagged record that does not parse"),
             );
         }
         assert_tagged_refusal(
@@ -5633,7 +5633,7 @@ mod tests {
         ] {
             assert_tagged_refusal(
                 &signed_body(&body, b"stellar-agent-outbox-row:v2"),
-                &unusable("tagged record that is not canonical"),
+                &tagged_refusal(1, "tagged record that is not canonical"),
             );
         }
     }
@@ -6695,18 +6695,8 @@ mod tests {
     /// Every line of the active file and of its numbered archives, archives
     /// first in name order.
     fn every_log_line(path: &Path) -> Vec<String> {
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let mut archives: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|candidate| {
-                let file = candidate.file_name().unwrap().to_str().unwrap();
-                file.strip_prefix(&format!("{name}."))
-                    .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
-                    && !file.ends_with(".root_hmac")
-            })
-            .collect();
-        archives.sort();
+        let mut archives = crate::audit_log::test_helpers::rotated_archives_newest_first(path);
+        archives.reverse();
         archives.push(path.to_path_buf());
         archives
             .iter()
@@ -6834,20 +6824,8 @@ mod tests {
 
     /// The rows of the newest rotated archive of the log at `path`.
     fn archive_rows(path: &Path) -> Vec<serde_json::Value> {
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let mut archives: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|candidate| {
-                let file = candidate.file_name().unwrap().to_str().unwrap();
-                file.strip_prefix(&format!("{name}."))
-                    .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
-                    && !file.ends_with(".root_hmac")
-            })
-            .collect();
-        archives.sort();
-        archives
-            .last()
+        crate::audit_log::test_helpers::rotated_archives_newest_first(path)
+            .first()
             .map(|archive| log_rows(archive))
             .unwrap_or_default()
     }
@@ -8855,7 +8833,7 @@ mod tests {
             format!("{error:?}"),
             format!(
                 "{:?}",
-                unusable("legacy outbox state changed in the owner state")
+                tagged_refusal(1, "legacy outbox state changed in the owner state")
             )
         );
         store
@@ -8916,7 +8894,7 @@ mod tests {
         let error = writer.drain_outbox().unwrap_err();
         assert_eq!(
             format!("{error:?}"),
-            format!("{:?}", unusable("queue generation overflows"))
+            format!("{:?}", tagged_refusal(1, "queue generation overflows"))
         );
         assert_eq!(fs::read(&path).unwrap(), log);
         assert_eq!(outbox_bytes(&path), queued);
@@ -9017,10 +8995,13 @@ mod tests {
             );
         }
         for (reload, expected) in [
-            (Ok(None), unusable("tagged record without an audit key")),
+            (
+                Ok(None),
+                tagged_refusal(1, "tagged record without an audit key"),
+            ),
             (
                 Ok(Some([0x22; 32])),
-                unusable("tagged record whose tag does not verify"),
+                tagged_refusal(1, "tagged record whose tag does not verify"),
             ),
             (
                 Err("backend"),
@@ -9304,7 +9285,7 @@ mod tests {
 
     #[test]
     fn an_old_client_rewrite_refuses_unusable() {
-        let refusal = unusable("legacy outbox state changed in the owner state");
+        let refusal = tagged_refusal(1, "legacy outbox state changed in the owner state");
         // Stopped after the owner store: the commitment still hashes to L.
         let (_dir, path, store, mut writer) = keyed_fixture();
         AuditOutbox::for_log(&path, store.clone())
@@ -9393,7 +9374,7 @@ mod tests {
             (
                 test_seam::generation_line(&[0x11; 32], 1),
                 sign_row(1, 1, 0, &body),
-                unusable("tagged record whose tag does not verify"),
+                tagged_refusal(1, "tagged record whose tag does not verify"),
             ),
             (
                 header(1),
@@ -9709,11 +9690,7 @@ mod tests {
             .commit_evidence_change(path, store, &ROW_KEY, false, |image, _| {
                 image.records = (0..count)
                     .map(|index| {
-                        let mut record = evidence_record(index as u32);
-                        record.state = RecordState::Reserved;
-                        record.digest = [0; 32];
-                        record.generation = 0;
-                        record.sequence = 0;
+                        let mut record = reserved_record(index as u32);
                         if expired && index == 0 {
                             record.expires_at_ms = 10;
                         }
@@ -11040,7 +11017,7 @@ mod tests {
 
         let (_dir, path, store, writer, [first, _]) = pinned();
         drop(writer);
-        rotation_writer(&path, &store)
+        restart_rotation(&path, &store, ROW_KEY)
             .fence_outbox_for_key_change()
             .unwrap();
         let fenced = durable(&path, &store);
@@ -11477,7 +11454,7 @@ mod tests {
         .unwrap()
         .bind_carriers()
         .unwrap();
-        let mut rotation = rotation_writer(&path, &store);
+        let mut rotation = restart_rotation(&path, &store, ROW_KEY);
         rotation.fence_outbox_for_key_change().unwrap();
         test_seam::arm_stop(
             &outbox_path(&path),
@@ -11751,17 +11728,6 @@ mod tests {
             Err(WriterError::OutboxEvidenceUnusable { reason }) => reason,
             other => panic!("expected an evidence refusal, got {other:?}"),
         }
-    }
-
-    fn rotation_writer(path: &Path, store: &Arc<InMemoryTipAnchorStore>) -> AuditWriter {
-        store.set_reload(Ok(Some(ROW_KEY)));
-        AuditWriter::open_for_key_rotation(
-            path.to_path_buf(),
-            Some(Zeroizing::new(ROW_KEY)),
-            store.clone(),
-            crate::audit_log::BindingHistory::NotRecorded,
-        )
-        .unwrap()
     }
 
     #[test]
@@ -12320,7 +12286,7 @@ mod tests {
     fn current_evidence_query_is_write_free_and_lock_aware() {
         let (_dir, path, store, writer) = initialized();
         drop(writer);
-        let rotation = rotation_writer(&path, &store);
+        let rotation = restart_rotation(&path, &store, ROW_KEY);
         let writes = store.outbox_item_writes();
         let images = slots(&path);
         let evidence = rotation.outbox_evidence().unwrap().unwrap();
@@ -12367,17 +12333,7 @@ mod tests {
         AuditWriter,
         Vec<u8>,
     ) {
-        let dir = tempfile::tempdir_in(home).unwrap();
-        let path = log_path(&dir);
-        let store = Arc::new(InMemoryTipAnchorStore::new());
-        let mut writer = AuditWriter::open(
-            path.clone(),
-            Some(KeyedAuditAccess::new(
-                Zeroizing::new(ROW_KEY),
-                store.clone(),
-            )),
-        )
-        .unwrap();
+        let (dir, path, store, mut writer) = keyed_fixture_in(tempfile::tempdir_in(home).unwrap());
         writer.initialize_consent_evidence().unwrap();
         let mut image =
             consent_evidence::decode(slots(&path)[0].as_ref().unwrap(), &ROW_KEY).unwrap();
@@ -12393,7 +12349,7 @@ mod tests {
             .store_outbox_owner_state(1, &owner.to_keyring_value())
             .unwrap();
         drop(writer);
-        let rotation = rotation_writer(&path, &store);
+        let rotation = restart_rotation(&path, &store, ROW_KEY);
         (dir, path, store, rotation, old)
     }
 
@@ -13321,12 +13277,7 @@ mod tests {
         );
     }
 
-    fn reserve_in_process(
-        root: &Path,
-        store: &InMemoryTipAnchorStore,
-        identity: u8,
-        request: &str,
-    ) -> OutboxRowRef {
+    fn write_child_evidence_snapshot(root: &Path, store: &InMemoryTipAnchorStore) -> PathBuf {
         fs::write(
             root.join("owner-1"),
             store.load_outbox_owner_state(1).unwrap().unwrap(),
@@ -13340,6 +13291,16 @@ mod tests {
         fs::write(root.join("scope"), store.outbox_evidence_scope().unwrap()).unwrap();
         let child_home = root.join("child-home");
         stellar_agent_test_support::sandbox::mark_sandbox(&child_home).unwrap();
+        child_home
+    }
+
+    fn reserve_in_process(
+        root: &Path,
+        store: &InMemoryTipAnchorStore,
+        identity: u8,
+        request: &str,
+    ) -> OutboxRowRef {
+        let child_home = write_child_evidence_snapshot(root, store);
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -13445,19 +13406,7 @@ mod tests {
             writer.initialize_consent_evidence().unwrap();
             seed_records(&path, &store, occupied, false);
             let root = dir.path();
-            fs::write(
-                root.join("owner-1"),
-                store.load_outbox_owner_state(1).unwrap().unwrap(),
-            )
-            .unwrap();
-            fs::write(
-                root.join("carrier"),
-                serde_json::to_vec(&store.load_carrier_record().unwrap().unwrap()).unwrap(),
-            )
-            .unwrap();
-            fs::write(root.join("scope"), store.outbox_evidence_scope().unwrap()).unwrap();
-            let child_home = root.join("child-home");
-            stellar_agent_test_support::sandbox::mark_sandbox(&child_home).unwrap();
+            let child_home = write_child_evidence_snapshot(root, &store);
             let mut children = Vec::new();
             for id in [0x77_u8, 0x88] {
                 let mut child = Command::new(std::env::current_exe().unwrap())
@@ -13671,19 +13620,7 @@ mod tests {
         let newest = sealed(&store, 9, &[9]);
         plant(&path, 1, &newest);
         let images = slots(&path);
-        fs::write(
-            root.join("owner-1"),
-            store.load_outbox_owner_state(1).unwrap().unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            root.join("carrier"),
-            serde_json::to_vec(&store.load_carrier_record().unwrap().unwrap()).unwrap(),
-        )
-        .unwrap();
-        fs::write(root.join("scope"), store.outbox_evidence_scope().unwrap()).unwrap();
-        let child_home = root.join("child-home");
-        stellar_agent_test_support::sandbox::mark_sandbox(&child_home).unwrap();
+        let child_home = write_child_evidence_snapshot(root, &store);
         let spawn = |role: &str| {
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -13791,7 +13728,7 @@ mod tests {
         writer.initialize_consent_evidence().unwrap();
         drop(writer);
         store.store_outbox_owner_state(1, &v1).unwrap();
-        let mut rotation = rotation_writer(&path, &store);
+        let mut rotation = restart_rotation(&path, &store, ROW_KEY);
         assert_eq!(
             outbox_bytes(&path),
             header(1),
@@ -14066,44 +14003,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_interrupted_initialization_completes_beside_a_queued_row() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::os::unix::net::UnixListener;
         let (dir, path, store, mut writer) = keyed_fixture();
         let images = interrupt_first_initialization(&path, &store, &mut writer);
 
-        let socket = dir.path().join("evidence.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let record = store
-            .load_carrier_record()
-            .unwrap()
-            .unwrap()
-            .to_keyring_value()
-            .unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "audit_log::outbox::tests::queued_append_process",
-                "--nocapture",
-            ])
-            .env("QUEUED_TEST_LOG", &path)
-            .env("QUEUED_TEST_RECORD", &record)
-            .env("QUEUED_TEST_SOCKET", &socket)
-            .env("QUEUED_TEST_ID", "queued-in-between")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stream = BufReader::new(listener.accept().unwrap().0);
-        let mut wire = String::new();
-        stream.read_line(&mut wire).unwrap();
-        let reference: OutboxRowRef = serde_json::from_str(&wire).unwrap();
-        stream.get_mut().write_all(b"received\n").unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let reference = queue_from_child(&dir, &path, store.as_ref(), "queued-in-between");
         assert_eq!((reference.generation(), reference.sequence()), (0, 1));
 
         writer.initialize_consent_evidence().unwrap();

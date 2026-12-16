@@ -1324,7 +1324,7 @@ impl SignerSetViewPayload {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // clippy::panic covers `panic!(...)` calls in structural match arms
     // (e.g. `other => panic!("expected X, got: {other:?}")`).
     #![allow(
@@ -1869,7 +1869,7 @@ mod tests {
 
     /// Published Vector B: one External and one DelegatedContract signer with
     /// a threshold.
-    fn vector_b() -> SignerSetSnapshotV2 {
+    pub(crate) fn vector_b() -> SignerSetSnapshotV2 {
         SignerSetSnapshotV2 {
             signers: vec![
                 SignerEntryV2 {

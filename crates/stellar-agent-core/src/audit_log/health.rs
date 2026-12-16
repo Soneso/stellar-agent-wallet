@@ -208,26 +208,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_health_starts_non_degraded() {
-        let health = AuditWriterHealth::new();
-        assert!(!health.is_degraded());
-    }
-
-    #[test]
     fn mark_degraded_transitions_flag_to_true() {
         let health = AuditWriterHealth::new();
         health.mark_degraded();
         assert!(health.is_degraded());
-    }
-
-    #[test]
-    fn handle_shares_flag_with_owner() {
-        let health = AuditWriterHealth::new();
-        let handle = health.handle();
-        assert!(!handle.is_degraded());
-        handle.mark_degraded();
-        assert!(health.is_degraded());
-        assert!(handle.is_degraded());
     }
 
     #[test]
@@ -244,6 +228,7 @@ mod tests {
         h1.mark_degraded();
 
         assert!(health.is_degraded());
+        assert!(h1.is_degraded());
         assert!(h2.is_degraded());
         assert!(h3.is_degraded());
     }

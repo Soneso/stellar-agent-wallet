@@ -2936,18 +2936,62 @@ mod tests {
         );
     }
 
-    fn cleared_row() -> AuditEntry {
+    fn cleared_row_with(
+        envelope_hash: &str,
+        status: &str,
+        reservation_released: bool,
+        unbounded_exposure: bool,
+    ) -> AuditEntry {
         AuditEntry::new_submission_receipt_cleared(
             "tx_receipt_clear",
             Some("stellar:testnet".to_owned()),
             "hash...tail",
-            "pending",
-            true,
-            false,
+            status,
+            reservation_released,
+            unbounded_exposure,
             None,
-            Some(SETTLE_ENVELOPE.to_owned()),
+            Some(envelope_hash.to_owned()),
             "clear",
         )
+    }
+
+    fn cleared_row_for(envelope_hash: &str) -> AuditEntry {
+        cleared_row_with(envelope_hash, "pending", true, false)
+    }
+
+    fn cleared_row() -> AuditEntry {
+        cleared_row_for(SETTLE_ENVELOPE)
+    }
+
+    fn invocation_row(envelope_hash: &str, arg_keys: Vec<String>) -> AuditEntry {
+        let mut invocation = AuditEntry::new_tool_invocation(NewToolInvocation::new(
+            "stellar_pay",
+            "stellar:testnet",
+            arg_keys,
+            PolicyDecision::Allow,
+            "req-invocation",
+        ));
+        invocation.envelope_hash = Some(envelope_hash.to_owned());
+        invocation
+    }
+
+    fn failed_row_with(envelope_hash: &str, code: &str, request_id: &str) -> AuditEntry {
+        AuditEntry::new_value_action_failed(
+            "stellar_pay",
+            Some("stellar:testnet".to_owned()),
+            vec![],
+            "6ba7aaac...69060003",
+            code,
+            PolicyDecision::Allow,
+            Some(envelope_hash.to_owned()),
+            None,
+            None,
+            request_id,
+        )
+    }
+
+    fn pool_completion(request_id: &str) -> AuditEntry {
+        AuditEntry::new_channel_pool_initialised("GFUND...FUNDR", 2, "txhash...tail", 1, request_id)
     }
 
     #[test]
@@ -3175,35 +3219,44 @@ mod tests {
     }
 
     /// The only row of a log with no archives is the root of the whole chain,
-    /// so a settled row that names any predecessor but the zero hash refuses.
+    /// so a settled or cleared row that names any predecessor but the zero hash
+    /// refuses both lookups.
     #[test]
     fn a_lone_settled_row_with_a_nonzero_predecessor_refuses_the_settlement_lookup() {
-        let (_root, _rooted, root_writer) =
-            one_row_log(submitted_row(SETTLE_ENVELOPE), ZERO_BLOCK_HASH);
-        assert_eq!(
-            try_value_action_settlement(&root_writer.lock().unwrap(), SETTLE_ENVELOPE).unwrap(),
-            ValueActionSettlement::Settled
-        );
-        let (_dir, _path, writer) = one_row_log(submitted_row(SETTLE_ENVELOPE), &"1".repeat(64));
-        assert!(matches!(
-            try_value_action_settlement(&writer.lock().unwrap(), SETTLE_ENVELOPE),
-            Err(AuditLogIntegrityError::ChainBroken { line: 1, .. })
-        ));
-    }
-
-    /// The clear lookup applies the same root rule as the settlement lookup.
-    #[test]
-    fn a_lone_cleared_row_with_a_nonzero_predecessor_refuses_the_clear_lookup() {
-        let (_root, _rooted, root_writer) = one_row_log(cleared_row(), ZERO_BLOCK_HASH);
-        assert!(
-            try_submission_receipt_cleared_exists(&root_writer.lock().unwrap(), SETTLE_ENVELOPE)
-                .unwrap()
-        );
-        let (_dir, _path, writer) = one_row_log(cleared_row(), &"1".repeat(64));
-        assert!(matches!(
-            try_submission_receipt_cleared_exists(&writer.lock().unwrap(), SETTLE_ENVELOPE),
-            Err(AuditLogIntegrityError::ChainBroken { line: 1, .. })
-        ));
+        for is_clear in [false, true] {
+            let make_row = || {
+                if is_clear {
+                    cleared_row()
+                } else {
+                    submitted_row(SETTLE_ENVELOPE)
+                }
+            };
+            let (_root, _rooted, root_writer) = one_row_log(make_row(), ZERO_BLOCK_HASH);
+            let (_dir, _path, writer) = one_row_log(make_row(), &"1".repeat(64));
+            if is_clear {
+                assert!(
+                    try_submission_receipt_cleared_exists(
+                        &root_writer.lock().unwrap(),
+                        SETTLE_ENVELOPE
+                    )
+                    .unwrap()
+                );
+                assert!(matches!(
+                    try_submission_receipt_cleared_exists(&writer.lock().unwrap(), SETTLE_ENVELOPE),
+                    Err(AuditLogIntegrityError::ChainBroken { line: 1, .. })
+                ));
+            } else {
+                assert_eq!(
+                    try_value_action_settlement(&root_writer.lock().unwrap(), SETTLE_ENVELOPE)
+                        .unwrap(),
+                    ValueActionSettlement::Settled
+                );
+                assert!(matches!(
+                    try_value_action_settlement(&writer.lock().unwrap(), SETTLE_ENVELOPE),
+                    Err(AuditLogIntegrityError::ChainBroken { line: 1, .. })
+                ));
+            }
+        }
     }
 
     /// A walk through every retained file that finds no match answers the
@@ -3263,15 +3316,12 @@ mod tests {
         let mut guard = writer.lock().unwrap();
         guard.write_entry(pending_row(SETTLE_ENVELOPE)).unwrap();
         guard.force_rotate_for_test().unwrap();
-        let mut invocation = AuditEntry::new_tool_invocation(NewToolInvocation::new(
-            "stellar_pay",
-            "stellar:testnet",
-            vec!["destination".to_owned()],
-            PolicyDecision::Allow,
-            "req-invocation",
-        ));
-        invocation.envelope_hash = Some(SETTLE_ENVELOPE.to_owned());
-        guard.write_entry(invocation).unwrap();
+        guard
+            .write_entry(invocation_row(
+                SETTLE_ENVELOPE,
+                vec!["destination".to_owned()],
+            ))
+            .unwrap();
         let ValueActionSettlement::Owed(found) =
             try_value_action_settlement(&guard, SETTLE_ENVELOPE).unwrap()
         else {
@@ -3292,16 +3342,9 @@ mod tests {
         guard.write_entry(cleared_row()).unwrap();
         guard.force_rotate_for_test().unwrap();
         guard
-            .write_entry(AuditEntry::new_value_action_failed(
-                "stellar_pay",
-                Some("stellar:testnet".to_owned()),
-                vec![],
-                "6ba7aaac...69060003",
+            .write_entry(failed_row_with(
+                SETTLE_ENVELOPE,
                 "submission.failed",
-                PolicyDecision::Allow,
-                Some(SETTLE_ENVELOPE.to_owned()),
-                None,
-                None,
                 "req-failed",
             ))
             .unwrap();
@@ -3324,16 +3367,9 @@ mod tests {
         guard.write_entry(pending_row(OTHER_ENVELOPE)).unwrap();
         guard.force_rotate_for_test().unwrap();
         guard
-            .write_entry(AuditEntry::new_value_action_failed(
-                "stellar_pay",
-                Some("stellar:testnet".to_owned()),
-                vec![],
-                "6ba7aaac...69060003",
+            .write_entry(failed_row_with(
+                SETTLE_ENVELOPE,
                 "submission.record_unavailable",
-                PolicyDecision::Allow,
-                Some(SETTLE_ENVELOPE.to_owned()),
-                None,
-                None,
                 "req-failed",
             ))
             .unwrap();
@@ -3352,17 +3388,7 @@ mod tests {
     #[test]
     fn the_unbounded_clear_lookup_answers_the_recorded_release() {
         let row = |released: bool, unbounded: bool, envelope: &str| {
-            AuditEntry::new_submission_receipt_cleared(
-                "tx_receipt_clear",
-                Some("stellar:testnet".to_owned()),
-                "hash...tail",
-                "success",
-                released,
-                unbounded,
-                None,
-                Some(envelope.to_owned()),
-                "clear",
-            )
+            cleared_row_with(envelope, "success", released, unbounded)
         };
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
@@ -3412,13 +3438,8 @@ mod tests {
 
     // ── Helper: build a SaSignerSetBaselined EventKind ────────────────────────
 
-    fn baselined_event(
-        rule_id: u32,
-        sa_redacted: &str,
-        signer_count: u32,
-        threshold: u32,
-    ) -> EventKind {
-        let ids: Vec<u32> = (0..signer_count).collect();
+    fn synthetic_v1_signers(count: u32) -> (Vec<u32>, Vec<SignerPubkey>, Vec<String>) {
+        let ids: Vec<u32> = (0..count).collect();
         let pubkeys: Vec<SignerPubkey> = ids
             .iter()
             .map(|i| SignerPubkey::Ed25519 {
@@ -3436,9 +3457,19 @@ mod tests {
                 SignerPubkey::Ed25519 { pubkey } => {
                     pubkey[..8].iter().map(|b| format!("{b:02x}")).collect()
                 }
-                _ => "0000000000000000".to_owned(),
+                _ => String::new(),
             })
             .collect();
+        (ids, pubkeys, pubkeys_first8)
+    }
+
+    fn baselined_event(
+        rule_id: u32,
+        sa_redacted: &str,
+        signer_count: u32,
+        threshold: u32,
+    ) -> EventKind {
+        let (ids, pubkeys, pubkeys_first8) = synthetic_v1_signers(signer_count);
         EventKind::SaSignerSetBaselined {
             rule_id,
             observed_signer_count: signer_count,
@@ -3468,16 +3499,22 @@ mod tests {
 
     // ── Helper: write an EventKind entry to a writer ──────────────────────────
 
-    fn write_event(writer: &mut AuditWriter, kind: EventKind) {
+    fn event_entry_with_tool(tool: &str, kind: EventKind) -> AuditEntry {
         let mut entry = AuditEntry::new_tool_invocation(NewToolInvocation::new(
-            "smart-account.signers.list",
+            tool,
             Option::<String>::None,
             vec![],
             PolicyDecision::Allow,
             uuid::Uuid::new_v4().to_string(),
         ));
         entry.event_kind = kind;
-        writer.write_entry(entry).unwrap();
+        entry
+    }
+
+    fn write_event(writer: &mut AuditWriter, kind: EventKind) {
+        writer
+            .write_entry(event_entry_with_tool("smart-account.signers.list", kind))
+            .unwrap();
     }
 
     // ── 1. Basic find in active file ──────────────────────────────────────────
@@ -3524,32 +3561,15 @@ mod tests {
         }
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
-        // Different rule_id — should not match.
-        let result = reader
-            .find_latest_signer_set_view(99, "CDABC...12345", &NO_DIGEST)
-            .unwrap();
-        assert!(result.is_none(), "should return None for unmatched rule_id");
-    }
-
-    #[test]
-    fn find_latest_signer_set_view_returns_none_for_unmatched_smart_account() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
+        for (rule_id, sa, label) in [
+            (99, "CDABC...12345", "unmatched rule_id"),
+            (1, "COTHER...OTHER", "unmatched smart_account"),
+        ] {
+            let result = reader
+                .find_latest_signer_set_view(rule_id, sa, &NO_DIGEST)
+                .unwrap();
+            assert!(result.is_none(), "should return None for {label}");
         }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader
-            .find_latest_signer_set_view(1, "COTHER...OTHER", &NO_DIGEST)
-            .unwrap();
-        assert!(
-            result.is_none(),
-            "should return None for unmatched smart_account"
-        );
     }
 
     // ── 3. Finds baseline row in a rotated file ───────────────────────────────
@@ -3593,7 +3613,7 @@ mod tests {
         }
 
         // Capture the actual last-line length at write time, then truncate by
-        // last_line_len / 2 bytes. Self-adapting — works regardless of future
+        // last_line_len / 2 bytes. Self-adapting: works regardless of future
         // schema changes to the entry layout.
         {
             use std::io::{BufRead, BufReader, Seek};
@@ -3636,14 +3656,13 @@ mod tests {
         }
     }
 
-    // ── 5. Concurrent-write race — truly races writers vs reader ─────────
+    // ── 5. Concurrent-write race: races writers against reader ──────────────
 
     #[test]
     fn concurrent_write_and_read_no_torn_state() {
-        // The test truly races writers against a reader rather than
-        // joining the writer thread before reading. The assertion is that the
-        // reader never sees a torn/parse-error state — it sees either a matching
-        // row or no row, never corruption.
+        // Writers and reader run concurrently on the shared mutex. The reader
+        // never sees a torn/parse-error state: it sees either a matching row or
+        // no row, never corruption.
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
         let writer = open_writer(path.clone());
@@ -3695,9 +3714,8 @@ mod tests {
 
     #[test]
     fn audit_log_integrity_error_wire_codes_cover_all_variants() {
-        // Use an exhaustive `match` so adding a new VerifyError variant forces
-        // a compile error (no wildcard arm). A Vec approach would silently miss
-        // new variants.
+        // Exhaustive `match` ensures adding a new VerifyError variant triggers
+        // a compile error (no wildcard arm).
         fn wire_code_by_match(e: &AuditLogIntegrityError) -> &'static str {
             match e {
                 AuditLogIntegrityError::ChainBroken { .. } => "audit.chain_broken",
@@ -3822,60 +3840,145 @@ mod tests {
     #[test]
     fn chain_hash_tampering_returns_chain_broken_not_none() {
         // If a row's `previous_entry_hash` is mutated after writing (simulating
-        // an attacker editing the log), the reader must return
+        // an attacker editing the log), every reader surface must return
         // AuditLogIntegrityError::ChainBroken, NOT Ok(None).
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
+        let op_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let tl_redacted = "CTLLL...TTTTT";
 
-        {
-            let mut w = writer.lock().unwrap();
-            // Write two entries: the first (row 1) is the baseline, the second
-            // (row 2) must reference row 1's hash. We then tamper row 2's
-            // `previous_entry_hash` in the file.
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 3, 2));
-        }
-
-        // Tamper: read the file, locate the second JSON line, and replace its
-        // `"previous_entry_hash":"sha256:..."` with a corrupted prefix to break
-        // the chain link. The replacement targets the SHA-256 prefix so that the
-        // hash value no longer matches `compute_entry_hash` output. The body
-        // (JSON) remains parseable, so the reader reaches the chain-hash check
-        // and returns ChainBroken — not ParseError.
-        {
-            let contents = std::fs::read_to_string(&path).unwrap();
+        let tamper_second_row = |path: &Path, replacement: &str| {
+            // Read the file, locate the second JSON line, and replace its
+            // `"previous_entry_hash":"sha256:..."` with a corrupted prefix to
+            // break the chain link. The body (JSON) remains parseable, so the
+            // reader reaches the chain-hash check and returns ChainBroken, not
+            // ParseError.
+            let contents = std::fs::read_to_string(path).unwrap();
             let mut lines: Vec<String> = contents.lines().map(|l| l.to_owned()).collect();
-            // Row 2 is at index 1 (0-based). If only one row was written, skip.
-            if lines.len() >= 2 {
-                let tampered_row = lines[1].replace(
-                    "\"previous_entry_hash\":\"sha256:",
-                    "\"previous_entry_hash\":\"sha256:AAAA",
-                );
-                // Only write back if the substitution actually changed the line
-                // (i.e. the pattern was found and replaced).
-                if tampered_row != lines[1] {
-                    lines[1] = tampered_row;
-                    let new_contents = lines.join("\n") + "\n";
-                    std::fs::write(&path, new_contents).unwrap();
+            assert!(lines.len() >= 2, "two-row precondition");
+            let tampered_row = lines[1].replace("\"previous_entry_hash\":\"sha256:", replacement);
+            assert_ne!(tampered_row, lines[1], "tamper must modify row 2");
+            lines[1] = tampered_row;
+            std::fs::write(path, lines.join("\n") + "\n").unwrap();
+        };
+
+        for reader_fn in [
+            "signer_set_view",
+            "context_rule_pinned_hashes",
+            "installed_context_rule_ids",
+            "pending_timelock_operations",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+
+            {
+                let mut w = writer.lock().unwrap();
+                match reader_fn {
+                    "signer_set_view" => {
+                        write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
+                        write_event(&mut w, baselined_event(1, "CDABC...12345", 3, 2));
+                    }
+                    "context_rule_pinned_hashes" => {
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                1,
+                                "CDABC...12345",
+                                vec![],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                1,
+                                "CDABC...12345",
+                                vec![],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                    }
+                    "installed_context_rule_ids" => {
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                1,
+                                "CDABC...12345",
+                                vec![],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                2,
+                                "CDABC...12345",
+                                vec![],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                    }
+                    "pending_timelock_operations" => {
+                        write_event(
+                            &mut w,
+                            timelock_scheduled_event(op_id, tl_redacted, "req-chain-break"),
+                        );
+                        write_event(
+                            &mut w,
+                            timelock_scheduled_event(op_id, tl_redacted, "req-chain-break-2"),
+                        );
+                    }
+                    _ => unreachable!(),
                 }
             }
-        }
 
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader.find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST);
+            let prefix = if reader_fn == "signer_set_view" {
+                "\"previous_entry_hash\":\"sha256:AAAA"
+            } else {
+                "\"previous_entry_hash\":\"sha256:FFFF"
+            };
+            tamper_second_row(&path, prefix);
 
-        // Must return exactly ChainBroken: the tamper mutates body bytes that
-        // survive JSON parsing, so the chain-hash check fires — not ParseError.
-        // Wire codes are distinct; ChainBroken is the correct variant for a
-        // hash mismatch that passes parse-level validation.
-        match result {
-            Err(AuditLogIntegrityError::ChainBroken { .. }) => {
-                // Correct: chain-hash mismatch propagated as expected.
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            // Must return exactly ChainBroken: the tamper mutates body bytes
+            // that survive JSON parsing, so the chain-hash check fires, not
+            // ParseError.
+            match reader_fn {
+                "signer_set_view" => {
+                    match reader.find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST) {
+                        Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
+                        Ok(None) => panic!("tampered chain must not return Ok(None)"),
+                        Ok(Some(_)) => panic!("tampered chain must not return Ok(Some(...))"),
+                        Err(other) => panic!("expected ChainBroken, got: {other:?}"),
+                    }
+                }
+                "context_rule_pinned_hashes" => {
+                    match reader.find_latest_context_rule_pinned_hashes(1, "CDABC...12345") {
+                        Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
+                        other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
+                    }
+                }
+                "installed_context_rule_ids" => {
+                    match reader.find_installed_context_rule_ids("CDABC...12345") {
+                        Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
+                        other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
+                    }
+                }
+                "pending_timelock_operations" => {
+                    match reader.find_pending_timelock_operations(tl_redacted) {
+                        Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
+                        other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
+                    }
+                }
+                _ => unreachable!(),
             }
-            Ok(None) => panic!("tampered chain must not return Ok(None)"),
-            Ok(Some(_)) => panic!("tampered chain must not return Ok(Some(...))"),
-            Err(other) => panic!("expected ChainBroken, got: {other:?}"),
         }
     }
 
@@ -3904,7 +4007,7 @@ mod tests {
         // The observer never restores the file, so every retry iteration fires
         // it; the recorded sequence pins that the loop probes exactly the full
         // bound (indices 0..ROTATION_WINDOW_RETRY_ATTEMPTS) before reporting the
-        // gap, rather than giving up early or looping unbounded.
+        // gap.
         std::fs::remove_file(&path).unwrap();
 
         let observed_attempts = Rc::new(RefCell::new(Vec::<u32>::new()));
@@ -3939,8 +4042,8 @@ mod tests {
     /// so waiting would only delay the eventual error. The observer is asserted
     /// to fire ZERO times because the give-up break sits before it.
     ///
-    /// This drives `collect_files_newest_first` directly — the reader's
-    /// tolerance entry point — because the public reader API
+    /// This drives `collect_files_newest_first` directly (the reader's
+    /// tolerance entry point) because the public reader API
     /// (`find_latest_signer_set_view`) requires a live `Arc<Mutex<AuditWriter>>`
     /// for the scan's duration, which necessarily holds the sidecar lock and so
     /// cannot reach the unheld-lock branch.
@@ -4000,9 +4103,9 @@ mod tests {
     /// restoring its real content from inside the retry loop, on the scanning
     /// thread, via the test-only retry observer. Restoring at attempt index 1
     /// means the following rescan observes the file present and the loop exits
-    /// on attempt index 2's absence check — a deterministic sequence that does
+    /// on attempt index 2's absence check: a deterministic sequence that does
     /// not depend on wall-clock timing, so it is immune to scheduling load. The
-    /// writer — and its sidecar lock — stays alive throughout, exactly as a
+    /// writer (and its sidecar lock) stays alive throughout, exactly as a
     /// live writer's rotation would.
     #[test]
     fn active_file_transient_absence_while_writer_alive_recovers() {
@@ -4046,8 +4149,6 @@ mod tests {
         );
     }
 
-    // ── 9. Single-row predecessor-hash tamper → ChainBroken ──────────────────
-
     // ── Helper: build a SaSignerAdded EventKind ───────────────────────────────
 
     fn signer_added_event(
@@ -4056,26 +4157,7 @@ mod tests {
         count: u32,
         threshold: u32,
     ) -> EventKind {
-        let ids: Vec<u32> = (0..count).collect();
-        let pubkeys: Vec<SignerPubkey> = ids
-            .iter()
-            .map(|i| SignerPubkey::Ed25519 {
-                pubkey: {
-                    let mut k = [0u8; 32];
-                    k[0] = *i as u8;
-                    k
-                },
-            })
-            .collect();
-        let pubkeys_first8: Vec<String> = pubkeys
-            .iter()
-            .map(|pk| match pk {
-                SignerPubkey::Ed25519 { pubkey } => {
-                    pubkey[..8].iter().map(|b| format!("{b:02x}")).collect()
-                }
-                _ => "0000000000000000".to_owned(),
-            })
-            .collect();
+        let (ids, pubkeys, pubkeys_first8) = synthetic_v1_signers(count);
         EventKind::SaSignerAdded {
             rule_id,
             signer_id: count.saturating_sub(1),
@@ -4096,26 +4178,7 @@ mod tests {
         count: u32,
         threshold: u32,
     ) -> EventKind {
-        let ids: Vec<u32> = (0..count).collect();
-        let pubkeys: Vec<SignerPubkey> = ids
-            .iter()
-            .map(|i| SignerPubkey::Ed25519 {
-                pubkey: {
-                    let mut k = [0u8; 32];
-                    k[0] = *i as u8;
-                    k
-                },
-            })
-            .collect();
-        let pubkeys_first8: Vec<String> = pubkeys
-            .iter()
-            .map(|pk| match pk {
-                SignerPubkey::Ed25519 { pubkey } => {
-                    pubkey[..8].iter().map(|b| format!("{b:02x}")).collect()
-                }
-                _ => "0000000000000000".to_owned(),
-            })
-            .collect();
+        let (ids, pubkeys, pubkeys_first8) = synthetic_v1_signers(count);
         EventKind::SaSignerRemoved {
             rule_id,
             signer_id: count,
@@ -4136,26 +4199,7 @@ mod tests {
         count: u32,
         new_threshold: u32,
     ) -> EventKind {
-        let ids: Vec<u32> = (0..count).collect();
-        let pubkeys: Vec<SignerPubkey> = ids
-            .iter()
-            .map(|i| SignerPubkey::Ed25519 {
-                pubkey: {
-                    let mut k = [0u8; 32];
-                    k[0] = *i as u8;
-                    k
-                },
-            })
-            .collect();
-        let pubkeys_first8: Vec<String> = pubkeys
-            .iter()
-            .map(|pk| match pk {
-                SignerPubkey::Ed25519 { pubkey } => {
-                    pubkey[..8].iter().map(|b| format!("{b:02x}")).collect()
-                }
-                _ => "0000000000000000".to_owned(),
-            })
-            .collect();
+        let (ids, pubkeys, pubkeys_first8) = synthetic_v1_signers(count);
         EventKind::SaThresholdChanged {
             rule_id,
             old_threshold: 1,
@@ -4276,6 +4320,10 @@ mod tests {
         }
     }
 
+    fn redact_operation_id(op_id_full_hex: &str) -> String {
+        format!("{}...{}", &op_id_full_hex[..8], &op_id_full_hex[56..])
+    }
+
     // ── Helper: build a SaTimelockScheduled EventKind ────────────────────────
 
     fn timelock_scheduled_event(
@@ -4284,7 +4332,7 @@ mod tests {
         request_id: &str,
     ) -> EventKind {
         EventKind::SaTimelockScheduled {
-            operation_id_redacted: format!("{}...{}", &op_id_full_hex[..8], &op_id_full_hex[56..]),
+            operation_id_redacted: redact_operation_id(op_id_full_hex),
             operation_id_full_hex: op_id_full_hex.to_owned(),
             timelock_contract_redacted: RedactedStrkey::from_already_redacted(tl_redacted),
             target_redacted: RedactedStrkey::from_already_redacted("CAAAA...BBBBB"),
@@ -4300,7 +4348,7 @@ mod tests {
 
     fn timelock_cancelled_event(op_id_full_hex: &str, tl_redacted: &str) -> EventKind {
         EventKind::SaTimelockCancelled {
-            operation_id_redacted: format!("{}...{}", &op_id_full_hex[..8], &op_id_full_hex[56..]),
+            operation_id_redacted: redact_operation_id(op_id_full_hex),
             operation_id_full_hex: op_id_full_hex.to_owned(),
             timelock_contract_redacted: RedactedStrkey::from_already_redacted(tl_redacted),
             canceller_redacted: RedactedStrkey::from_already_redacted("GAAA1...22222"),
@@ -4313,7 +4361,7 @@ mod tests {
 
     fn timelock_executed_event(op_id_full_hex: &str, tl_redacted: &str) -> EventKind {
         EventKind::SaTimelockExecuted {
-            operation_id_redacted: format!("{}...{}", &op_id_full_hex[..8], &op_id_full_hex[56..]),
+            operation_id_redacted: redact_operation_id(op_id_full_hex),
             operation_id_full_hex: op_id_full_hex.to_owned(),
             timelock_contract_redacted: RedactedStrkey::from_already_redacted(tl_redacted),
             executor_redacted: None,
@@ -4322,97 +4370,73 @@ mod tests {
         }
     }
 
-    // ── 10. SaSignerAdded is picked up by find_latest_signer_set_view ────────
+    // ── 10. v1 signer-set update events are picked up by find_latest_signer_set_view
 
     #[test]
     fn find_latest_signer_set_view_picks_up_signer_added_event() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
+        let cases = [
+            (
+                "signer-added",
+                baselined_event(1, "CDABC...12345", 2, 2),
+                signer_added_event(1, "CDABC...12345", 3, 2),
+                3,
+                2,
+                Some(3),
+            ),
+            (
+                "signer-removed",
+                baselined_event(1, "CDABC...12345", 3, 2),
+                signer_removed_event(1, "CDABC...12345", 2, 2),
+                2,
+                2,
+                None,
+            ),
+            (
+                "threshold-changed",
+                baselined_event(1, "CDABC...12345", 2, 1),
+                threshold_changed_event(1, "CDABC...12345", 2, 2),
+                2,
+                2,
+                None,
+            ),
+        ];
 
+        for (label, initial, update, expected_count, expected_threshold, expected_ids_len) in cases
         {
-            let mut w = writer.lock().unwrap();
-            // Write a baseline, then a signer-added event that supersedes it.
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
-            write_event(&mut w, signer_added_event(1, "CDABC...12345", 3, 2));
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+
+            {
+                let mut w = writer.lock().unwrap();
+                write_event(&mut w, initial);
+                write_event(&mut w, update);
+            }
+
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            let payload = reader
+                .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
+                .unwrap()
+                .unwrap_or_else(|| panic!("should find {label} event"));
+
+            assert_eq!(
+                v1_state(&payload).signer_count,
+                expected_count,
+                "{label}: resulting signer_count must be returned"
+            );
+            assert_eq!(
+                v1_state(&payload).threshold,
+                expected_threshold,
+                "{label}: resulting threshold must be returned"
+            );
+            if let Some(ids_len) = expected_ids_len {
+                assert_eq!(
+                    v1_state(&payload).signer_ids.len(),
+                    ids_len,
+                    "{label}: signer_ids length must match resulting_signer_count"
+                );
+            }
         }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
-            .unwrap();
-
-        let payload = result.expect("should find signer-added event");
-        assert_eq!(
-            v1_state(&payload).signer_count,
-            3,
-            "SaSignerAdded resulting count must be returned"
-        );
-        assert_eq!(v1_state(&payload).threshold, 2);
-        assert_eq!(
-            v1_state(&payload).signer_ids.len(),
-            3,
-            "signer_ids length must match resulting_signer_count"
-        );
-    }
-
-    // ── 11. SaSignerRemoved is picked up by find_latest_signer_set_view ──────
-
-    #[test]
-    fn find_latest_signer_set_view_picks_up_signer_removed_event() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 3, 2));
-            write_event(&mut w, signer_removed_event(1, "CDABC...12345", 2, 2));
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let payload = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
-            .unwrap()
-            .expect("should find signer-removed event");
-
-        assert_eq!(
-            v1_state(&payload).signer_count,
-            2,
-            "SaSignerRemoved resulting count must be returned"
-        );
-    }
-
-    // ── 12. SaThresholdChanged is picked up by find_latest_signer_set_view ───
-
-    #[test]
-    fn find_latest_signer_set_view_picks_up_threshold_changed_event() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 1));
-            write_event(&mut w, threshold_changed_event(1, "CDABC...12345", 2, 2));
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let payload = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
-            .unwrap()
-            .expect("should find threshold-changed event");
-
-        assert_eq!(
-            v1_state(&payload).threshold,
-            2,
-            "SaThresholdChanged resulting threshold must be returned"
-        );
-        assert_eq!(
-            v1_state(&payload).signer_count,
-            2,
-            "signer count must be unchanged by threshold change"
-        );
     }
 
     // ── 13. find_latest_context_rule_pinned_hashes: basic round-trip ──────────
@@ -4478,43 +4502,25 @@ mod tests {
         policy_hashes: Vec<WasmHashPin>,
         policy_refs: Vec<Option<ExecutableRefPin>>,
     ) -> EventKind {
-        let EventKind::SaContextRuleCreatedV2 {
-            smart_account,
-            rule_id,
-            context_type,
-            signers_count,
-            policies_count,
-            valid_until,
-            pinned_verifier_wasm_hashes,
-            pinned_policy_wasm_hashes,
-            mutable_override,
-            unknown_override,
-            ..
-        } = context_rule_created_event(
+        let mut event = context_rule_created_event(
             rule_id,
             "CDABC...12345",
             verifier_hashes,
             policy_hashes,
             true,
             false,
-        )
+        );
+        let EventKind::SaContextRuleCreatedV2 {
+            pinned_verifier_executable_refs,
+            pinned_policy_executable_refs,
+            ..
+        } = &mut event
         else {
             unreachable!("context_rule_created_event builds SaContextRuleCreatedV2");
         };
-        EventKind::SaContextRuleCreatedV2 {
-            smart_account,
-            rule_id,
-            context_type,
-            signers_count,
-            policies_count,
-            valid_until,
-            pinned_verifier_wasm_hashes,
-            pinned_policy_wasm_hashes,
-            mutable_override,
-            unknown_override,
-            pinned_verifier_executable_refs: verifier_refs,
-            pinned_policy_executable_refs: policy_refs,
-        }
+        *pinned_verifier_executable_refs = verifier_refs;
+        *pinned_policy_executable_refs = policy_refs;
+        event
     }
 
     /// The record carries the executable-reference pins at their positions,
@@ -4937,24 +4943,15 @@ mod tests {
         );
     }
 
-    /// A pins-updated row in the newer file of a rotated chain wins over the
-    /// created row in the older file.
+    /// A newer pin row (pins-updated or created) in the newer file of a rotated
+    /// chain wins over the created row in the older file.
     #[test]
     fn pin_record_reads_a_pins_updated_row_across_rotation() {
         use crate::audit_log::schema::PinsUpdateReason;
 
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![h(0xaa)], vec![], false, false),
-            );
-            w.force_rotate_for_test().unwrap();
-            write_event(
-                &mut w,
+        for (label, newer_row) in [
+            (
+                "pins_updated",
                 pins_updated_event(
                     1,
                     "CDABC...12345",
@@ -4965,21 +4962,46 @@ mod tests {
                     vec![],
                     PinsUpdateReason::VerifierMigrated,
                 ),
+            ),
+            (
+                "created",
+                context_rule_created_event(1, "CDABC...12345", vec![h(0xbb)], vec![], false, false),
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+            {
+                let mut w = writer.lock().unwrap();
+                write_event(
+                    &mut w,
+                    context_rule_created_event(
+                        1,
+                        "CDABC...12345",
+                        vec![h(0xaa)],
+                        vec![],
+                        false,
+                        false,
+                    ),
+                );
+                w.force_rotate_for_test().unwrap();
+                write_event(&mut w, newer_row);
+            }
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            let record = complete(
+                reader
+                    .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                    .unwrap(),
+            );
+            assert_eq!(record.pinned_verifier_hashes, vec![h(0xbb)], "{label}");
+            let all = reader.scan_all_context_rule_pin_records().unwrap();
+            assert_eq!(all.len(), 1, "{label}: deduped to one entry");
+            assert_eq!(
+                complete(Some(all[0].2.clone())).pinned_verifier_hashes,
+                vec![h(0xbb)],
+                "{label}: newer file must win over older file"
             );
         }
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let record = complete(
-            reader
-                .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
-                .unwrap(),
-        );
-        assert_eq!(record.pinned_verifier_hashes, vec![h(0xbb)]);
-        let all = reader.scan_all_context_rule_pin_records().unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(
-            complete(Some(all[0].2.clone())).pinned_verifier_hashes,
-            vec![h(0xbb)]
-        );
     }
 
     /// A malformed pins-updated row written after a valid created row for the
@@ -5262,7 +5284,7 @@ mod tests {
         }
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
-        // Different rule_id — must not match.
+        // Different rule_id: must not match.
         let result = reader
             .find_latest_context_rule_pinned_hashes(99, "CDABC...12345")
             .unwrap();
@@ -5329,7 +5351,7 @@ mod tests {
 
         {
             let mut w = writer.lock().unwrap();
-            // Rule 1 on account A — installed twice; most-recent wins.
+            // Rule 1 on account A: installed twice; most-recent wins.
             write_event(
                 &mut w,
                 context_rule_created_event(1, "CAAA1...11111", vec![h(0xaa)], vec![], false, false),
@@ -5338,7 +5360,7 @@ mod tests {
                 &mut w,
                 context_rule_created_event(1, "CAAA1...11111", vec![h(0xbb)], vec![], false, false),
             );
-            // Rule 2 on account B — installed once.
+            // Rule 2 on account B: installed once.
             write_event(
                 &mut w,
                 context_rule_created_event(
@@ -5376,176 +5398,130 @@ mod tests {
         assert_eq!(r1_rec.pinned_policy_hashes, vec![h(0xdd)]);
     }
 
-    /// A deleted rule is absent from both the anchored and unanchored pin scans,
-    /// leaving only installed rules on the same smart account.
+    /// A deleted rule is absent from both the anchored and unanchored pin scans
+    /// across same-file, other-account, newer-file, and older-file placements.
     #[test]
     fn scan_all_context_rule_pin_records_excludes_deleted_rule() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
         let sa = "CDABC...12345";
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                v1_created_event(1, sa, vec!["4242424242424242".to_owned()], vec![], vec![]),
-            );
-            write_event(&mut w, context_rule_deleted_event(1, sa));
-            write_event(
-                &mut w,
-                context_rule_created_event(2, sa, vec![h(0xaa)], vec![], false, false),
-            );
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let anchored = reader.scan_all_context_rule_pin_records().unwrap();
-        assert_eq!(
-            anchored.len(),
-            1,
-            "deleted rule 1 must be excluded: {anchored:?}"
-        );
-        assert_eq!(anchored[0].0, 2);
-        assert_eq!(anchored[0].1, sa);
-        assert_eq!(
-            complete(Some(anchored[0].2.clone())).pinned_verifier_hashes,
-            vec![h(0xaa)]
-        );
-
-        let unanchored = scan_all_context_rule_pin_records_unanchored(&path).unwrap();
-        assert_eq!(
-            unanchored, anchored,
-            "unanchored scan must return the same installed rules as the anchored scan"
-        );
-    }
-
-    /// A delete row matches on `(rule_id, smart_account)`: deleting rule 1 on
-    /// another smart account leaves this account's rule 1 in the result.
-    #[test]
-    fn scan_all_context_rule_pin_records_delete_on_other_account_keeps_rule() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
         let sa_keep = "CAAA1...11111";
         let sa_delete = "CBBB2...22222";
 
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                context_rule_created_event(1, sa_keep, vec![h(0xaa)], vec![], false, false),
+        for (case, expected_rule, expected_sa, expected_hash) in [
+            ("same-file", 2, sa, h(0xaa)),
+            ("other-account", 1, sa_keep, h(0xaa)),
+            ("delete-in-newer-file", 2, sa, h(0xbb)),
+            ("delete-in-older-file", 2, sa, h(0xbb)),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+
+            {
+                let mut w = writer.lock().unwrap();
+                match case {
+                    "same-file" => {
+                        write_event(
+                            &mut w,
+                            v1_created_event(
+                                1,
+                                sa,
+                                vec!["4242424242424242".to_owned()],
+                                vec![],
+                                vec![],
+                            ),
+                        );
+                        write_event(&mut w, context_rule_deleted_event(1, sa));
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(2, sa, vec![h(0xaa)], vec![], false, false),
+                        );
+                    }
+                    "other-account" => {
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                1,
+                                sa_keep,
+                                vec![h(0xaa)],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(
+                                1,
+                                sa_delete,
+                                vec![h(0xbb)],
+                                vec![],
+                                false,
+                                false,
+                            ),
+                        );
+                        write_event(&mut w, context_rule_deleted_event(1, sa_delete));
+                    }
+                    "delete-in-newer-file" => {
+                        write_event(
+                            &mut w,
+                            v1_created_event(
+                                1,
+                                sa,
+                                vec!["4242424242424242".to_owned()],
+                                vec![],
+                                vec![],
+                            ),
+                        );
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(2, sa, vec![h(0xbb)], vec![], false, false),
+                        );
+                        w.force_rotate_for_test().unwrap();
+                        write_event(&mut w, context_rule_deleted_event(1, sa));
+                    }
+                    "delete-in-older-file" => {
+                        write_event(&mut w, context_rule_deleted_event(1, sa));
+                        w.force_rotate_for_test().unwrap();
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(1, sa, vec![h(0xaa)], vec![], false, false),
+                        );
+                        write_event(
+                            &mut w,
+                            context_rule_created_event(2, sa, vec![h(0xbb)], vec![], false, false),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            let anchored = reader.scan_all_context_rule_pin_records().unwrap();
+            assert_eq!(
+                anchored.len(),
+                1,
+                "{case}: deleted rule must be excluded: {anchored:?}"
             );
-            write_event(
-                &mut w,
-                context_rule_created_event(1, sa_delete, vec![h(0xbb)], vec![], false, false),
+            assert_eq!(anchored[0].0, expected_rule, "{case}");
+            assert_eq!(anchored[0].1, expected_sa, "{case}");
+            assert_eq!(
+                complete(Some(anchored[0].2.clone())).pinned_verifier_hashes,
+                vec![expected_hash],
+                "{case}"
             );
-            write_event(&mut w, context_rule_deleted_event(1, sa_delete));
+
+            let unanchored = scan_all_context_rule_pin_records_unanchored(&path).unwrap();
+            assert_eq!(
+                unanchored, anchored,
+                "{case}: unanchored scan must return the same installed rules as the anchored scan"
+            );
         }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let anchored = reader.scan_all_context_rule_pin_records().unwrap();
-        assert_eq!(
-            anchored.len(),
-            1,
-            "only rule 1 on the deleted account is removed: {anchored:?}"
-        );
-        assert_eq!(anchored[0].0, 1);
-        assert_eq!(anchored[0].1, sa_keep);
-        assert_eq!(
-            complete(Some(anchored[0].2.clone())).pinned_verifier_hashes,
-            vec![h(0xaa)]
-        );
-
-        let unanchored = scan_all_context_rule_pin_records_unanchored(&path).unwrap();
-        assert_eq!(unanchored, anchored);
     }
 
-    /// A pin row in an older rotated file is excluded when a newer file holds
-    /// its delete row, while surviving rules from the older file remain.
-    #[test]
-    fn scan_all_context_rule_pin_records_excludes_rule_deleted_after_rotation() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-        let sa = "CDABC...12345";
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                v1_created_event(1, sa, vec!["4242424242424242".to_owned()], vec![], vec![]),
-            );
-            write_event(
-                &mut w,
-                context_rule_created_event(2, sa, vec![h(0xbb)], vec![], false, false),
-            );
-            w.force_rotate_for_test().unwrap();
-            write_event(&mut w, context_rule_deleted_event(1, sa));
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let anchored = reader.scan_all_context_rule_pin_records().unwrap();
-        assert_eq!(
-            anchored.len(),
-            1,
-            "rule 1 deleted in newer file must be excluded: {anchored:?}"
-        );
-        assert_eq!(anchored[0].0, 2);
-        assert_eq!(anchored[0].1, sa);
-        assert_eq!(
-            complete(Some(anchored[0].2.clone())).pinned_verifier_hashes,
-            vec![h(0xbb)]
-        );
-
-        let unanchored = scan_all_context_rule_pin_records_unanchored(&path).unwrap();
-        assert_eq!(unanchored, anchored);
-    }
-
-    /// A delete row in an older rotated file still excludes a pin row for the
-    /// same `(rule_id, smart_account)` in a newer file.
-    #[test]
-    fn scan_all_context_rule_pin_records_excludes_rule_deleted_in_older_file() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-        let sa = "CDABC...12345";
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(&mut w, context_rule_deleted_event(1, sa));
-            w.force_rotate_for_test().unwrap();
-            write_event(
-                &mut w,
-                context_rule_created_event(1, sa, vec![h(0xaa)], vec![], false, false),
-            );
-            write_event(
-                &mut w,
-                context_rule_created_event(2, sa, vec![h(0xbb)], vec![], false, false),
-            );
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let anchored = reader.scan_all_context_rule_pin_records().unwrap();
-        assert_eq!(
-            anchored.len(),
-            1,
-            "rule 1 deleted in older file must be excluded: {anchored:?}"
-        );
-        assert_eq!(anchored[0].0, 2);
-        assert_eq!(anchored[0].1, sa);
-        assert_eq!(
-            complete(Some(anchored[0].2.clone())).pinned_verifier_hashes,
-            vec![h(0xbb)]
-        );
-
-        let unanchored = scan_all_context_rule_pin_records_unanchored(&path).unwrap();
-        assert_eq!(unanchored, anchored);
-    }
-
-    // ── 18. scan_all_context_rule_pin_records: empty log returns empty vec ─────────
+    // ── 18. scan_all_context_rule_pin_records: nonempty log without pin rows ──
 
     #[test]
-    fn scan_all_context_rule_pin_records_returns_empty_for_empty_log() {
+    fn scan_all_context_rule_pin_records_returns_empty_when_no_pin_rows() {
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
         let writer = open_writer(path.clone());
@@ -5684,66 +5660,48 @@ mod tests {
         assert_eq!(found_tl, tl_redacted, "timelock_redacted must match");
     }
 
-    // ── 23. find_pending_timelock_operations: cancelled removes from pending ───
+    // ── 23. find_pending_timelock_operations: cancelled/executed close op ─────
 
     #[test]
     fn find_pending_timelock_operations_cancelled_op_is_not_pending() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        let op_id = "1111111111111111111111111111111111111111111111111111111111111111";
+        type TerminalEventFn = fn(&str, &str) -> EventKind;
         let tl_redacted = "CTLLL...TTTTT";
+        let cases: [(&str, &str, &str, TerminalEventFn); 2] = [
+            (
+                "cancelled",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                "req-sched-1",
+                timelock_cancelled_event,
+            ),
+            (
+                "executed",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+                "req-sched-2",
+                timelock_executed_event,
+            ),
+        ];
 
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                timelock_scheduled_event(op_id, tl_redacted, "req-sched-1"),
+        for (label, op_id, req_id, terminal_event) in cases {
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+
+            {
+                let mut w = writer.lock().unwrap();
+                write_event(&mut w, timelock_scheduled_event(op_id, tl_redacted, req_id));
+                write_event(&mut w, terminal_event(op_id, tl_redacted));
+            }
+
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            let pending = reader
+                .find_pending_timelock_operations(tl_redacted)
+                .unwrap();
+
+            assert!(
+                pending.is_empty(),
+                "{label} op must not appear in pending list"
             );
-            write_event(&mut w, timelock_cancelled_event(op_id, tl_redacted));
         }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let pending = reader
-            .find_pending_timelock_operations(tl_redacted)
-            .unwrap();
-
-        assert!(
-            pending.is_empty(),
-            "cancelled op must not appear in pending list"
-        );
-    }
-
-    // ── 24. find_pending_timelock_operations: executed removes from pending ────
-
-    #[test]
-    fn find_pending_timelock_operations_executed_op_is_not_pending() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        let op_id = "2222222222222222222222222222222222222222222222222222222222222222";
-        let tl_redacted = "CTLLL...TTTTT";
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                timelock_scheduled_event(op_id, tl_redacted, "req-sched-2"),
-            );
-            write_event(&mut w, timelock_executed_event(op_id, tl_redacted));
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let pending = reader
-            .find_pending_timelock_operations(tl_redacted)
-            .unwrap();
-
-        assert!(
-            pending.is_empty(),
-            "executed op must not appear in pending list"
-        );
     }
 
     // ── 25. find_pending_timelock_operations: two ops; one cancelled ──────────
@@ -5806,151 +5764,13 @@ mod tests {
         );
     }
 
-    // ── 27. find_latest_context_rule_pinned_hashes: chain broken in active file
-
-    #[test]
-    fn find_latest_context_rule_pinned_hashes_chain_broken_propagates() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![], vec![], false, false),
-            );
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![], vec![], false, false),
-            );
-        }
-
-        // Tamper: corrupt the second row's `previous_entry_hash` field.
-        {
-            let contents = std::fs::read_to_string(&path).unwrap();
-            let mut lines: Vec<String> = contents.lines().map(|l| l.to_owned()).collect();
-            if lines.len() >= 2 {
-                let tampered = lines[1].replace(
-                    "\"previous_entry_hash\":\"sha256:",
-                    "\"previous_entry_hash\":\"sha256:FFFF",
-                );
-                if tampered != lines[1] {
-                    lines[1] = tampered;
-                    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-                }
-            }
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader.find_latest_context_rule_pinned_hashes(1, "CDABC...12345");
-
-        match result {
-            Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
-            other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
-        }
-    }
-
-    // ── 28. find_installed_context_rule_ids: chain broken propagates ──────────
-
-    #[test]
-    fn find_installed_context_rule_ids_chain_broken_propagates() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![], vec![], false, false),
-            );
-            write_event(
-                &mut w,
-                context_rule_created_event(2, "CDABC...12345", vec![], vec![], false, false),
-            );
-        }
-
-        // Tamper: corrupt the second row's `previous_entry_hash`.
-        {
-            let contents = std::fs::read_to_string(&path).unwrap();
-            let mut lines: Vec<String> = contents.lines().map(|l| l.to_owned()).collect();
-            if lines.len() >= 2 {
-                let tampered = lines[1].replace(
-                    "\"previous_entry_hash\":\"sha256:",
-                    "\"previous_entry_hash\":\"sha256:FFFF",
-                );
-                if tampered != lines[1] {
-                    lines[1] = tampered;
-                    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-                }
-            }
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader.find_installed_context_rule_ids("CDABC...12345");
-
-        match result {
-            Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
-            other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
-        }
-    }
-
-    // ── 29. find_pending_timelock_operations: chain broken propagates ──────────
-
-    #[test]
-    fn find_pending_timelock_operations_chain_broken_propagates() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        let op_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-        let tl_redacted = "CTLLL...TTTTT";
-
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                timelock_scheduled_event(op_id, tl_redacted, "req-chain-break"),
-            );
-            write_event(
-                &mut w,
-                timelock_scheduled_event(op_id, tl_redacted, "req-chain-break-2"),
-            );
-        }
-
-        // Tamper: corrupt the second row's `previous_entry_hash`.
-        {
-            let contents = std::fs::read_to_string(&path).unwrap();
-            let mut lines: Vec<String> = contents.lines().map(|l| l.to_owned()).collect();
-            if lines.len() >= 2 {
-                let tampered = lines[1].replace(
-                    "\"previous_entry_hash\":\"sha256:",
-                    "\"previous_entry_hash\":\"sha256:FFFF",
-                );
-                if tampered != lines[1] {
-                    lines[1] = tampered;
-                    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-                }
-            }
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader.find_pending_timelock_operations(tl_redacted);
-
-        match result {
-            Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
-            other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
-        }
-    }
-
     // ── 30. Empty active log (no entries yet) → all methods return Ok empty ────
 
     #[test]
     fn empty_log_all_methods_return_ok_empty() {
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
-        // Open writer without writing any entries — creates the file but leaves it empty.
+        // Open writer without writing any entries; creates the file and leaves it empty.
         let writer = open_writer(path.clone());
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
@@ -6003,8 +5823,8 @@ mod tests {
         // the previous_entry_hash bytes. For the first row in a fresh log the
         // chain-link hash equals SHA-256(body || ZERO_BLOCK_HASH_bytes), but the
         // row_hash is SHA-256(body || "") (body-only canonical form).
-        // We can verify by writing two entries for the same key; if both return
-        // distinct row_hashes the second row's hash is NOT the same as the first.
+        // Verify that the returned payload carries a non-zero 32-byte row_hash
+        // for the newest row.
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
         let writer = open_writer(path.clone());
@@ -6035,42 +5855,6 @@ mod tests {
 
         // The state fields must match the most-recent entry's payload.
         assert_eq!(v1_state(&payload).signer_count, 3);
-    }
-
-    // ── 32. scan_all_context_rule_pin_records: newest-file-first ordering ──────────
-
-    #[test]
-    fn scan_all_context_rule_pin_records_newest_file_wins_after_rotation() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-
-        {
-            let mut w = writer.lock().unwrap();
-            // Install rule 1 with an 0xaa verifier hash in the first (to-be-rotated) file.
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![h(0xaa)], vec![], false, false),
-            );
-            w.force_rotate_for_test().unwrap();
-            // Reinstall rule 1 with an 0xbb verifier hash in the new active file.
-            write_event(
-                &mut w,
-                context_rule_created_event(1, "CDABC...12345", vec![h(0xbb)], vec![], false, false),
-            );
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let results = reader.scan_all_context_rule_pin_records().unwrap();
-
-        // Exactly one (rule_id=1, sa) pair, with the most-recent (active-file) hash.
-        assert_eq!(results.len(), 1, "deduped to one entry");
-        let (_, _, rec) = &results[0];
-        assert_eq!(
-            complete(Some(rec.clone())).pinned_verifier_hashes,
-            vec![h(0xbb)],
-            "reinstall in newer file must win over older file's entry"
-        );
     }
 
     // ── 33. find_installed_context_rule_ids: result is sorted ─────────────────
@@ -6106,8 +5890,6 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3], "result must be sorted ascending");
     }
 
-    // ── 34. Non-regular file at log path → NonRegularFileLogPath ──────────────
-
     /// A stored line that fails its schema reports the category and position,
     /// never the refused value.
     #[test]
@@ -6133,6 +5915,8 @@ mod tests {
             "{text}"
         );
     }
+
+    // ── 34. Non-regular file at log path → NonRegularFileLogPath ──────────────
 
     #[cfg(unix)]
     #[test]
@@ -6166,7 +5950,7 @@ mod tests {
     fn collect_files_newest_first_active_only_returns_single_path() {
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
-        // Create the file to satisfy `dir.exists()` in collect_files_newest_first.
+        // Create the active log file in the empty directory.
         std::fs::File::create(&path).unwrap();
 
         let chain = collect_files_newest_first(&path).unwrap();
@@ -6174,61 +5958,27 @@ mod tests {
         assert_eq!(chain[0], path, "first element must be the active path");
     }
 
-    // ── 36. find_latest_signer_set_view: active-file-only, no rotated files ───
-
-    #[test]
-    fn find_latest_signer_set_view_no_rows_no_rotated_files_returns_none() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        // Open writer; do NOT write anything.
-        let writer = open_writer(path.clone());
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let result = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
-            .unwrap();
-
-        assert!(
-            result.is_none(),
-            "fresh wallet with no entries must return None, not an error"
-        );
-    }
-
     #[test]
     fn single_row_active_file_previous_hash_tamper_returns_chain_broken() {
-        // A file with exactly one row has no row-2 chain check to detect
-        // tampering of that row. The first-row check enforces that the single
-        // row's stored `previous_entry_hash` field equals ZERO_BLOCK_HASH (the
-        // only valid predecessor for the first row in a single-file chain).
-        //
-        // What this test covers: `previous_entry_hash` field tampering on a
-        // single-row baseline file. An attacker rewrites the stored
-        // `previous_entry_hash` from ZERO_BLOCK_HASH to an arbitrary hash.
-        // The first-row check in `scan_file_for_signer_set` catches this via
-        // `expected_first_row_prev: Some(ZERO_BLOCK_HASH)` and returns `ChainBroken`.
-        //
-        // What this test does NOT cover: pure body-field tamper (e.g. mutating
-        // `observed_signer_count` while leaving `previous_entry_hash` legitimate).
-        // For a single-row file there is no row-2 chain link to catch body-field
-        // tamper via hash-chain alone. Body-tamper detection for single-row
-        // baseline files is layered: (a) HMAC sidecar when `hmac_key: Some(_)`;
-        // (b) two-RPC divergence check at next-signing time. The audit-log
-        // chain-only primitive does not detect pure body-tamper of a single-row
-        // file; that is a defence-in-depth property of the layered model.
+        // Exercises `previous_entry_hash` tampering on a single-row baseline
+        // file: rewriting the stored predecessor from ZERO_BLOCK_HASH to an
+        // arbitrary hash is caught by `read_file_rows` against the
+        // `WriterBound` segment start and returns `ChainBroken`.
+        // (For writer-bounded active files, `read_active` also checks the
+        // writer-held last entry hash even without HMAC.)
         let dir = TempDir::new().unwrap();
         let path = tmp_log(&dir);
         let writer = open_writer(path.clone());
 
         {
             let mut w = writer.lock().unwrap();
-            // Write exactly ONE baseline row — the fresh-wallet scenario.
+            // Write exactly ONE baseline row (the fresh-wallet scenario).
             write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
         }
 
         // Tamper: rewrite the single row's `previous_entry_hash` field from
-        // ZERO_BLOCK_HASH to an attacker-chosen value. The first-row check in
-        // `scan_file_for_signer_set` must catch this and return ChainBroken.
-        // Without the check, this single-row file would return Ok(Some(...)).
+        // ZERO_BLOCK_HASH to an attacker-chosen value. `read_file_rows` checks
+        // the first row against `WriterBound` and returns `ChainBroken`.
         //
         // ZERO_BLOCK_HASH = sha256:66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925
         let tamper_applied;
@@ -6250,10 +6000,8 @@ mod tests {
             }
         }
 
-        // Assert the tamper was applied. If ZERO_BLOCK_HASH no longer appears
-        // verbatim in the stored row (schema drift), this test must fail loudly
-        // rather than silently no-op. A silent skip would leave the first-row
-        // check unverified for the new schema.
+        // Assert the tamper was applied so schema drift fails the precondition
+        // loudly.
         assert!(
             tamper_applied,
             "schema drift: ZERO_BLOCK_HASH no longer appears verbatim in row; \
@@ -6264,7 +6012,7 @@ mod tests {
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let result = reader.find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST);
 
-            // Must return ChainBroken — NOT Ok(None) (which would hide the tamper)
+            // Must return ChainBroken, NOT Ok(None) (which would hide the tamper)
             // and NOT Ok(Some(...)) (which would return unmodified signer-set state
             // silently ignoring the tampered predecessor hash).
             match result {
@@ -6361,49 +6109,37 @@ mod tests {
 
     #[test]
     fn find_latest_signer_set_view_newer_v2_row_wins_over_older_v1_row() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
-            write_event(
-                &mut w,
-                baselined_v2_event(1, "CDABC...12345", READER_DIGEST, ed25519_snapshot(3, 2)),
-            );
+        for v2_newer in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let path = tmp_log(&dir);
+            let writer = open_writer(path.clone());
+            {
+                let mut w = writer.lock().unwrap();
+                let v1 = baselined_event(1, "CDABC...12345", 2, 2);
+                let v2 =
+                    baselined_v2_event(1, "CDABC...12345", READER_DIGEST, ed25519_snapshot(3, 2));
+                if v2_newer {
+                    write_event(&mut w, v1);
+                    write_event(&mut w, v2);
+                } else {
+                    write_event(&mut w, v2);
+                    write_event(&mut w, v1);
+                }
+            }
+
+            let reader = AuditReader::new(Arc::clone(&writer), None);
+            let payload = reader
+                .find_latest_signer_set_view(1, "CDABC...12345", &READER_DIGEST)
+                .unwrap()
+                .unwrap();
+            if v2_newer {
+                assert_eq!(v2_state(&payload).signer_count(), 3);
+            } else {
+                assert_eq!(payload.view().version(), 1);
+                assert_eq!(v1_state(&payload).signer_count, 2);
+            }
+            assert_eq!(payload.line(), 2);
         }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let payload = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &READER_DIGEST)
-            .unwrap()
-            .unwrap();
-        assert_eq!(v2_state(&payload).signer_count(), 3);
-        assert_eq!(payload.line(), 2);
-    }
-
-    #[test]
-    fn find_latest_signer_set_view_newer_v1_row_wins_over_older_v2_row() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_log(&dir);
-        let writer = open_writer(path.clone());
-        {
-            let mut w = writer.lock().unwrap();
-            write_event(
-                &mut w,
-                baselined_v2_event(1, "CDABC...12345", READER_DIGEST, ed25519_snapshot(3, 2)),
-            );
-            write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
-        }
-
-        let reader = AuditReader::new(Arc::clone(&writer), None);
-        let payload = reader
-            .find_latest_signer_set_view(1, "CDABC...12345", &READER_DIGEST)
-            .unwrap()
-            .unwrap();
-        assert_eq!(payload.view().version(), 1);
-        assert_eq!(v1_state(&payload).signer_count, 2);
-        assert_eq!(payload.line(), 2);
     }
 
     /// A version-2 row is keyed on the account digest: a newer row with the
@@ -6601,15 +6337,7 @@ mod tests {
 
     /// An entry carrying `kind`, as a smart-account verb writes it.
     fn event_entry(kind: EventKind) -> AuditEntry {
-        let mut entry = AuditEntry::new_tool_invocation(NewToolInvocation::new(
-            "smart-account.forged",
-            Option::<String>::None,
-            vec![],
-            PolicyDecision::Allow,
-            uuid::Uuid::new_v4().to_string(),
-        ));
-        entry.event_kind = kind;
-        entry
+        event_entry_with_tool("smart-account.forged", kind)
     }
 
     /// Appends `entry` to `path` past the tip, chained and untagged, as a
@@ -6619,18 +6347,7 @@ mod tests {
     }
 
     fn failed_row(envelope_hash: &str) -> AuditEntry {
-        AuditEntry::new_value_action_failed(
-            "stellar_pay",
-            Some("stellar:testnet".to_owned()),
-            vec![],
-            "6ba7aaac...69060003",
-            "submission.failed",
-            PolicyDecision::Allow,
-            Some(envelope_hash.to_owned()),
-            None,
-            None,
-            "req-forged-failed",
-        )
+        failed_row_with(envelope_hash, "submission.failed", "req-forged-failed")
     }
 
     /// A failed row appended past the writer's verified tip is not read: the
@@ -6745,48 +6462,37 @@ mod tests {
             &path,
             event_entry(timelock_scheduled_event(&op, "CDTLK...54321", "req-forged")),
         );
-        let mut pool = AuditEntry::new_channel_pool_initialised(
-            "GFUND...FUNDR",
-            2,
-            "txhash...tail",
-            1,
-            "pool-forged",
-        );
-        pool.request_id = "pool-forged".to_owned();
-        forge(&path, pool);
+        forge(&path, pool_completion("pool-forged"));
         forge(&path, cleared_row());
 
         // Every scan reads the writer's bound, which ends before the forged rows.
-        let unchanged = || {
-            assert_eq!(
-                reader
-                    .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
-                    .unwrap(),
-                signer_set
-            );
-            assert_eq!(
-                reader.scan_all_context_rule_pin_records().unwrap(),
-                all_pins
-            );
-            assert_eq!(
-                reader
-                    .find_installed_context_rule_ids("CDABC...12345")
-                    .unwrap(),
-                rule_ids
-            );
-            assert!(
-                reader
-                    .find_pending_timelock_operations("CDTLK...54321")
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(!reader.pool_initialization_exists("pool-forged").unwrap());
-            assert!(
-                !try_submission_receipt_cleared_exists(&writer.lock().unwrap(), SETTLE_ENVELOPE)
-                    .unwrap()
-            );
-        };
-        unchanged();
+        assert_eq!(
+            reader
+                .find_latest_signer_set_view(1, "CDABC...12345", &NO_DIGEST)
+                .unwrap(),
+            signer_set
+        );
+        assert_eq!(
+            reader.scan_all_context_rule_pin_records().unwrap(),
+            all_pins
+        );
+        assert_eq!(
+            reader
+                .find_installed_context_rule_ids("CDABC...12345")
+                .unwrap(),
+            rule_ids
+        );
+        assert!(
+            reader
+                .find_pending_timelock_operations("CDTLK...54321")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!reader.pool_initialization_exists("pool-forged").unwrap());
+        assert!(
+            !try_submission_receipt_cleared_exists(&writer.lock().unwrap(), SETTLE_ENVELOPE)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -7349,19 +7055,10 @@ mod tests {
         let path = tmp_log(&dir);
         let store = Arc::new(crate::audit_log::tip_anchor::InMemoryTipAnchorStore::new());
         let writer = Arc::new(Mutex::new(open_keyed_writer(&path, &store)));
-        let completion = |request_id: &str| {
-            AuditEntry::new_channel_pool_initialised(
-                "GFUND...FUNDR",
-                2,
-                "txhash...tail",
-                1,
-                request_id,
-            )
-        };
         writer
             .lock()
             .unwrap()
-            .write_entry(completion("pool-written"))
+            .write_entry(pool_completion("pool-written"))
             .unwrap();
         let reader = AuditReader::new(Arc::clone(&writer), Some(KEYED_READER_KEY));
         let results = |reader: &AuditReader| {
@@ -7373,7 +7070,7 @@ mod tests {
         let before = results(&reader);
         assert_eq!(before, (true, false));
 
-        forge(&path, completion("pool-forged"));
+        forge(&path, pool_completion("pool-forged"));
         assert_eq!(results(&reader), before, "an untagged row past the tip");
         std::fs::OpenOptions::new()
             .append(true)
@@ -7393,6 +7090,7 @@ mod tests {
             LOOKUP_ROW, LOOKUP_WALK, VERIFY_WALK, Visit, observe, observe_io,
         };
         use crate::audit_log::schema::ValueActionKind;
+        use crate::audit_log::test_helpers::assert_index_matches_walk;
         use crate::audit_log::tip_anchor::InMemoryTipAnchorStore;
         use std::io::Write as _;
 
@@ -7438,7 +7136,7 @@ mod tests {
 
         /// The answer for [`tagged_pending`] with `tag`, written out field by
         /// field rather than read through the lookup's own extraction.
-        fn expected_owed(_envelope_hash: &str, tag: u8) -> ValueActionSettlement {
+        fn expected_owed(tag: u8) -> ValueActionSettlement {
             ValueActionSettlement::Owed(PendingValueAction {
                 witness: Some(crate::audit_log::schema::CrossCheckRecord {
                     provider: format!("https://oracle-{tag}.example"),
@@ -7470,7 +7168,7 @@ mod tests {
             let ValueActionSettlement::Owed(actual) = actual else {
                 panic!("{context}: expected an owed answer, got {actual:?}");
             };
-            let ValueActionSettlement::Owed(expected) = expected_owed("", tag) else {
+            let ValueActionSettlement::Owed(expected) = expected_owed(tag) else {
                 unreachable!("expected_owed builds an owed answer");
             };
             assert_eq!(actual.witness, expected.witness, "{context}: witness");
@@ -7489,29 +7187,11 @@ mod tests {
         }
 
         fn same_hash_invocation(envelope_hash: &str) -> AuditEntry {
-            let mut invocation = AuditEntry::new_tool_invocation(NewToolInvocation::new(
-                "stellar_pay",
-                "stellar:testnet",
-                vec![],
-                PolicyDecision::Allow,
-                "req-invocation",
-            ));
-            invocation.envelope_hash = Some(envelope_hash.to_owned());
-            invocation
+            invocation_row(envelope_hash, vec![])
         }
 
         fn same_hash_clear(envelope_hash: &str) -> AuditEntry {
-            AuditEntry::new_submission_receipt_cleared(
-                "tx_receipt_clear",
-                Some("stellar:testnet".to_owned()),
-                "hash...tail",
-                "pending",
-                true,
-                false,
-                None,
-                Some(envelope_hash.to_owned()),
-                "clear",
-            )
+            cleared_row_for(envelope_hash)
         }
 
         /// Every visit of `source`.
@@ -7532,28 +7212,15 @@ mod tests {
                 .collect()
         }
 
-        /// Asserts that the index answers every hash as the walk does.
-        fn assert_index_matches_walk(writer: &AuditWriter, hashes: &[&str]) {
-            for hash in hashes {
-                let indexed = try_value_action_settlement(writer, hash);
-                let walked = settlement_walk(writer, hash);
-                assert_eq!(
-                    indexed.map_err(|e| e.to_string()),
-                    walked.map_err(|e| e.to_string()),
-                    "hash {hash}"
-                );
-            }
-        }
-
         /// A two-archive history: an owed row in the oldest archive, a settled
         /// one in the newer archive, and an unrelated row in the active file.
-        fn two_archive_history(writer: &mut AuditWriter) {
-            writer.write_entry(tagged_pending("a1", 1)).unwrap();
+        fn two_archive_history(writer: &mut AuditWriter, owed: &str, settled: &str, clear: &str) {
+            writer.write_entry(tagged_pending(owed, 1)).unwrap();
             writer.force_rotate_for_test().unwrap();
-            writer.write_entry(tagged_pending("b1", 2)).unwrap();
-            writer.write_entry(submitted_row("b1")).unwrap();
+            writer.write_entry(tagged_pending(settled, 2)).unwrap();
+            writer.write_entry(submitted_row(settled)).unwrap();
             writer.force_rotate_for_test().unwrap();
-            writer.write_entry(same_hash_clear("c1")).unwrap();
+            writer.write_entry(same_hash_clear(clear)).unwrap();
         }
 
         /// Each step's open attempts and parsed rows, and on Linux every byte
@@ -7569,7 +7236,7 @@ mod tests {
             let path = tmp_log(&dir);
             let store = Arc::new(InMemoryTipAnchorStore::new());
             let mut writer = open_keyed_writer(&path, &store);
-            two_archive_history(&mut writer);
+            two_archive_history(&mut writer, "a1", "b1", "c1");
             drop(writer);
             let files = names(&path);
             assert_eq!(files.len(), 3);
@@ -7600,7 +7267,7 @@ mod tests {
             assert_eq!(visits, Vec::new(), "a settled hash reads no row file");
             assert_reads(read, 0, "settled lookup");
             let (answer, visits, read) = observe_io(|| try_value_action_settlement(&writer, "a1"));
-            assert_eq!(answer.unwrap(), expected_owed("a1", 1));
+            assert_eq!(answer.unwrap(), expected_owed(1));
             assert_eq!(
                 visits,
                 vec![Visit {
@@ -7746,7 +7413,7 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let path = tmp_log(&dir);
             let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            two_archive_history(&mut writer);
+            two_archive_history(&mut writer, "a1", "b1", "c1");
             drop(writer);
             let files = names(&path);
 
@@ -7774,7 +7441,7 @@ mod tests {
             assert_eq!(answer.unwrap(), ValueActionSettlement::Settled);
             assert_eq!(visits, Vec::new());
             let (answer, visits) = observe(|| try_value_action_settlement(&writer, "a1"));
-            assert_eq!(answer.unwrap(), expected_owed("a1", 1));
+            assert_eq!(answer.unwrap(), expected_owed(1));
             assert_eq!(of(&visits, LOOKUP_ROW), vec![(files[2].clone(), 1)]);
             assert_eq!(visits.len(), 1);
             drop(writer);
@@ -7793,7 +7460,7 @@ mod tests {
                 files[..2].to_vec()
             );
             let (answer, visits) = observe(|| try_value_action_settlement(&writer, "a1"));
-            assert_eq!(answer.unwrap(), expected_owed("a1", 1));
+            assert_eq!(answer.unwrap(), expected_owed(1));
             assert_eq!(
                 of(&visits, LOOKUP_WALK)
                     .into_iter()
@@ -7848,11 +7515,11 @@ mod tests {
 
                 let writer = open();
                 let expected = [
-                    ("h1", expected_owed("h1", 2)),
-                    ("h2", expected_owed("h2", 7)),
-                    ("h3", expected_owed("h3", 8)),
-                    ("h4", expected_owed("h4", 9)),
-                    ("h5", expected_owed("h5", 5)),
+                    ("h1", expected_owed(2)),
+                    ("h2", expected_owed(7)),
+                    ("h3", expected_owed(8)),
+                    ("h4", expected_owed(9)),
+                    ("h5", expected_owed(5)),
                     ("h6", ValueActionSettlement::Settled),
                     (FRESH, ValueActionSettlement::OwedWithoutLegs),
                 ];
@@ -7898,11 +7565,11 @@ mod tests {
             check_lazy_and_verified(&path, &store, |writer| {
                 assert_eq!(
                     try_value_action_settlement(writer, "q1").unwrap(),
-                    expected_owed("q1", 1)
+                    expected_owed(1)
                 );
                 assert_eq!(
                     try_value_action_settlement(writer, "q2").unwrap(),
-                    expected_owed("q2", 2)
+                    expected_owed(2)
                 );
                 assert_eq!(
                     try_value_action_settlement(writer, "q3").unwrap(),
@@ -7932,7 +7599,7 @@ mod tests {
             check_lazy_and_verified(&path, &store, |writer| {
                 assert_eq!(
                     try_value_action_settlement(writer, "f1").unwrap(),
-                    expected_owed("f1", 1),
+                    expected_owed(1),
                     "the covered directive takes no effect"
                 );
                 assert_index_matches_walk(writer, &["f1", FRESH]);
@@ -8093,43 +7760,18 @@ mod tests {
         #[test]
         fn an_active_file_replaced_after_validation_still_answers_from_the_validated_handle_and_the_next_lookup_refuses()
          {
-            assert_change_after_validation_reaches_the_next_lookup(replace_active);
-        }
-
-        #[test]
-        fn an_active_file_deleted_after_validation_still_answers_from_the_validated_handle_and_the_next_lookup_refuses()
-         {
-            assert_change_after_validation_reaches_the_next_lookup(delete_active);
+            for change in [replace_active, delete_active] {
+                assert_change_after_validation_reaches_the_next_lookup(change);
+            }
         }
 
         #[test]
         fn an_active_file_deleted_under_the_lock_refuses_an_absent_hash() {
-            assert_change_under_the_lock_refuses(FRESH, delete_active);
-        }
-
-        #[test]
-        fn an_active_file_deleted_under_the_lock_refuses_a_settled_hash() {
-            assert_change_under_the_lock_refuses("w2", delete_active);
-        }
-
-        #[test]
-        fn an_active_file_deleted_under_the_lock_refuses_an_owed_hash() {
-            assert_change_under_the_lock_refuses("w1", delete_active);
-        }
-
-        #[test]
-        fn an_active_file_replaced_under_the_lock_refuses_an_absent_hash() {
-            assert_change_under_the_lock_refuses(FRESH, replace_active);
-        }
-
-        #[test]
-        fn an_active_file_replaced_under_the_lock_refuses_a_settled_hash() {
-            assert_change_under_the_lock_refuses("w2", replace_active);
-        }
-
-        #[test]
-        fn an_active_file_replaced_under_the_lock_refuses_an_owed_hash() {
-            assert_change_under_the_lock_refuses("w1", replace_active);
+            for change in [delete_active, replace_active] {
+                for hash in [FRESH, "w2", "w1"] {
+                    assert_change_under_the_lock_refuses(hash, change);
+                }
+            }
         }
 
         /// A keyed writer whose verification walk left a complete index over
@@ -8141,12 +7783,7 @@ mod tests {
             let store = Arc::new(InMemoryTipAnchorStore::new());
             {
                 let mut writer = open_keyed_writer(&path, &store);
-                writer.write_entry(tagged_pending("w1", 1)).unwrap();
-                writer.force_rotate_for_test().unwrap();
-                writer.write_entry(tagged_pending("w2", 2)).unwrap();
-                writer.write_entry(submitted_row("w2")).unwrap();
-                writer.force_rotate_for_test().unwrap();
-                writer.write_entry(same_hash_clear("w3")).unwrap();
+                two_archive_history(&mut writer, "w1", "w2", "w3");
             }
             let writer = open_keyed_writer(&path, &store);
             for hash in ["w1", "w2", FRESH] {
@@ -8171,20 +7808,10 @@ mod tests {
 
         #[test]
         fn a_warm_index_refuses_an_owed_hash_once_the_active_file_is_gone() {
-            let (_dir, writer) = warm_index_without_active_file();
-            assert_refuses_like_the_walk(&writer, "w1");
-        }
-
-        #[test]
-        fn a_warm_index_refuses_a_settled_hash_once_the_active_file_is_gone() {
-            let (_dir, writer) = warm_index_without_active_file();
-            assert_refuses_like_the_walk(&writer, "w2");
-        }
-
-        #[test]
-        fn a_warm_index_refuses_an_absent_hash_once_the_active_file_is_gone() {
-            let (_dir, writer) = warm_index_without_active_file();
-            assert_refuses_like_the_walk(&writer, FRESH);
+            for hash in ["w1", "w2", FRESH] {
+                let (_dir, writer) = warm_index_without_active_file();
+                assert_refuses_like_the_walk(&writer, hash);
+            }
         }
 
         /// A pending row of `envelope_hash` carrying `legs` large legs.

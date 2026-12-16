@@ -8477,7 +8477,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
-    fn make_entry(_prev_hash: &str) -> AuditEntry {
+    fn make_entry() -> AuditEntry {
         AuditEntry::new_tool_invocation(NewToolInvocation::new(
             "stellar_pay_commit",
             "stellar:testnet",
@@ -8488,7 +8488,7 @@ mod tests {
     }
 
     fn serialised_entry_line(previous_hash: &str) -> (Vec<u8>, String) {
-        let mut entry = make_entry(previous_hash);
+        let mut entry = make_entry();
         entry.previous_entry_hash = previous_hash.to_owned();
         let hash = compute_entry_hash_streamed(&entry, previous_hash).unwrap();
         let mut line = serde_json::to_vec(&entry).unwrap();
@@ -8577,10 +8577,10 @@ mod tests {
     }
 
     fn rotate_pruning_fixture(writer: &mut AuditWriter) {
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&writer.path, 1);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
     }
 
     fn pruning_fixture(path: &Path, keyed: bool, rotations: usize) -> AuditWriter {
@@ -8593,7 +8593,7 @@ mod tests {
         } else {
             open_no_key(path.to_path_buf())
         };
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         for _ in 0..rotations {
             rotate_pruning_fixture(&mut writer);
         }
@@ -8603,13 +8603,14 @@ mod tests {
     #[test]
     fn verify_passes_after_twelve_rotations() {
         use super::super::verify::{VerifyWarning, collect_file_chain, verify_log};
+        assert_eq!(MAX_ROTATED_FILES, 10);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let _writer = pruning_fixture(&path, true, 12);
+        let _writer = pruning_fixture(&path, true, MAX_ROTATED_FILES + 2);
         let chain = collect_file_chain(&path).unwrap();
         let ok = verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         assert!(ok.hmac_verified);
-        assert_eq!(ok.files_walked, 11);
+        assert_eq!(ok.files_walked, MAX_ROTATED_FILES + 1);
         assert_eq!(
             ok.warnings,
             vec![VerifyWarning::PrunedPrefix {
@@ -8706,7 +8707,7 @@ mod tests {
         use super::super::verify::{VerifyWarning, collect_file_chain, verify_log};
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let mut writer = pruning_fixture(&path, true, 10);
+        let mut writer = pruning_fixture(&path, true, MAX_ROTATED_FILES);
         let oldest = collect_file_chain(&path).unwrap()[0].clone();
         writer.skip_prune_removal = true;
         rotate_pruning_fixture(&mut writer);
@@ -8720,7 +8721,7 @@ mod tests {
         assert_eq!(marker.data.pruned_files, 1);
         let ok = verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         assert!(ok.hmac_verified);
-        assert_eq!(ok.files_walked, 12);
+        assert_eq!(ok.files_walked, MAX_ROTATED_FILES + 2);
         assert!(
             ok.warnings.is_empty(),
             "the complete prefix is still present"
@@ -8741,12 +8742,12 @@ mod tests {
             verify_log(&path, Some(&PRUNE_TEST_KEY))
                 .unwrap()
                 .files_walked,
-            11
+            MAX_ROTATED_FILES + 1
         );
         rotate_pruning_fixture(&mut writer);
         let ok = verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         assert!(ok.hmac_verified);
-        assert_eq!(ok.files_walked, 11);
+        assert_eq!(ok.files_walked, MAX_ROTATED_FILES + 1);
         assert!(matches!(
             &ok.warnings[..],
             [VerifyWarning::PrunedPrefix {
@@ -8761,7 +8762,7 @@ mod tests {
         use super::super::verify::{VerifyWarning, collect_file_chain, verify_log};
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let mut writer = pruning_fixture(&path, true, 11);
+        let mut writer = pruning_fixture(&path, true, MAX_ROTATED_FILES + 1);
         assert_eq!(
             read_prune_marker(&path).unwrap().unwrap().data.pruned_files,
             1,
@@ -8784,8 +8785,8 @@ mod tests {
         assert_eq!(marker.data.pruned_files, 2);
         let ok = verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         assert!(ok.hmac_verified);
-        // Eleven archives, the unremoved one included, plus the active file.
-        assert_eq!(ok.files_walked, 12);
+        // Retained archives, the unremoved one included, plus the active file.
+        assert_eq!(ok.files_walked, MAX_ROTATED_FILES + 2);
         assert_eq!(
             ok.warnings,
             vec![VerifyWarning::PrunedPrefix {
@@ -8800,7 +8801,7 @@ mod tests {
         let chain = collect_file_chain(&path).unwrap();
         let ok = verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         assert!(ok.hmac_verified);
-        assert_eq!(ok.files_walked, 11);
+        assert_eq!(ok.files_walked, MAX_ROTATED_FILES + 1);
         assert_eq!(
             ok.warnings,
             vec![VerifyWarning::PrunedPrefix {
@@ -8822,18 +8823,11 @@ mod tests {
             Arc::clone(&store) as Arc<dyn TipAnchorStore>,
         );
         let mut writer = AuditWriter::open(path.to_path_buf(), Some(access)).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         for _ in 0..rotations {
             rotate_pruning_fixture(&mut writer);
         }
         (writer, store)
-    }
-
-    fn retained_history_access(store: &Arc<InMemoryTipAnchorStore>) -> KeyedAuditAccess {
-        KeyedAuditAccess::new(
-            Zeroizing::new(PRUNE_TEST_KEY),
-            Arc::clone(store) as Arc<dyn TipAnchorStore>,
-        )
     }
 
     fn cached_history_fixture(
@@ -8843,9 +8837,12 @@ mod tests {
     ) -> (Arc<Mutex<AuditWriter>>, Arc<InMemoryTipAnchorStore>) {
         let (writer, store) = anchored_pruning_fixture(path, rotations);
         drop(writer);
-        let handle =
-            AuditWriterRegistry::get_or_open_keyed(name, path, retained_history_access(&store))
-                .unwrap();
+        let handle = AuditWriterRegistry::get_or_open_keyed(
+            name,
+            path,
+            keyed_access(PRUNE_TEST_KEY, &store),
+        )
+        .unwrap();
         (handle, store)
     }
 
@@ -8864,7 +8861,11 @@ mod tests {
         let (_writer, store) = cached_history_fixture(&path, name, 3);
         remove_oldest_archive(&path);
         assert!(matches!(
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store)),
+            AuditWriterRegistry::get_or_open_keyed(
+                name,
+                &path,
+                keyed_access(PRUNE_TEST_KEY, &store)
+            ),
             Err(WriterError::RetainedHistoryUnverified(_))
         ));
     }
@@ -8877,12 +8878,7 @@ mod tests {
         let (handle, store) = cached_history_fixture(&path, name, 0);
         let registry = Mutex::new(HashMap::from([(
             name.to_owned(),
-            RegistryEntry {
-                log_path: path.clone(),
-                hmac_key_fingerprint: Some([0x11; 32]),
-                handle: Arc::clone(&handle),
-                evicted: None,
-            },
+            keyed_registry_entry(&path, &handle),
         )]));
         let outbox = super::super::outbox::AuditOutbox::for_log(&path, store.clone());
         outbox
@@ -8993,12 +8989,7 @@ mod tests {
         let (handle, store) = cached_history_fixture(&path, name, 0);
         let registry = Mutex::new(HashMap::from([(
             name.to_owned(),
-            RegistryEntry {
-                log_path: path.clone(),
-                hmac_key_fingerprint: Some([0x11; 32]),
-                handle: Arc::clone(&handle),
-                evicted: None,
-            },
+            keyed_registry_entry(&path, &handle),
         )]));
         super::super::outbox::AuditOutbox::for_log(&path, store.clone())
             .append(&AuditEntry::new_profile_halted(
@@ -9264,8 +9255,11 @@ mod tests {
 
         acquiring_tx.send(()).unwrap();
         let started = std::time::Instant::now();
-        let acquired =
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store));
+        let acquired = AuditWriterRegistry::get_or_open_keyed(
+            name,
+            &path,
+            keyed_access(PRUNE_TEST_KEY, &store),
+        );
         let returned_at = std::time::Instant::now();
         let released_at = released_rx
             .recv_timeout(std::time::Duration::from_secs(30))
@@ -9300,7 +9294,7 @@ mod tests {
         drop(writer);
         remove_oldest_archive(&path);
         assert!(matches!(
-            AuditWriter::open(path, Some(retained_history_access(&store))),
+            AuditWriter::open(path, Some(keyed_access(PRUNE_TEST_KEY, &store))),
             Err(WriterError::RetainedHistoryUnverified(_))
         ));
     }
@@ -9349,7 +9343,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store)),
+            AuditWriterRegistry::get_or_open_keyed(
+                name,
+                &path,
+                keyed_access(PRUNE_TEST_KEY, &store)
+            ),
             Err(WriterError::RetainedHistoryUnverified(_))
         ));
     }
@@ -9399,7 +9397,7 @@ mod tests {
                     AuditWriterRegistry::get_or_open_keyed(
                         &name,
                         &path,
-                        retained_history_access(&store)
+                        keyed_access(PRUNE_TEST_KEY, &store)
                     ),
                     Err(WriterError::RetainedHistoryUnverified(_))
                 ),
@@ -9426,9 +9424,12 @@ mod tests {
             .map(|row| format!("{row}\n"))
             .collect::<String>();
         fs::write(&archive, text).unwrap();
-        let error =
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store))
-                .unwrap_err();
+        let error = AuditWriterRegistry::get_or_open_keyed(
+            name,
+            &path,
+            keyed_access(PRUNE_TEST_KEY, &store),
+        )
+        .unwrap_err();
         assert!(matches!(
             &error,
             WriterError::RetainedHistoryUnverified(super::super::verify::VerifyError::ParseError {
@@ -9459,7 +9460,7 @@ mod tests {
                 let handle = AuditWriterRegistry::get_or_open_keyed(
                     &name,
                     &path,
-                    retained_history_access(&store),
+                    keyed_access(PRUNE_TEST_KEY, &store),
                 )
                 .unwrap();
                 let mut writer = handle.lock().unwrap();
@@ -9473,7 +9474,7 @@ mod tests {
             let handle = AuditWriterRegistry::get_or_open_keyed(
                 &name,
                 &path,
-                retained_history_access(&store),
+                keyed_access(PRUNE_TEST_KEY, &store),
             )
             .unwrap();
             let archive = path.with_file_name(pending_name);
@@ -9556,16 +9557,7 @@ mod tests {
         let (writer, store) = anchored_pruning_fixture(&path, 3);
         drop(writer);
         let outbox = super::super::outbox::AuditOutbox::for_log(&path, store.clone());
-        outbox
-            .append(&AuditEntry::new_approval_attested(
-                "PaymentSimulated",
-                "stellar_pay_commit",
-                None,
-                "ABCDEFGHIJKLMNOPQRSTUV",
-                "cli",
-                "missing-consent",
-            ))
-            .unwrap();
+        outbox.append(&consent_row("missing-consent")).unwrap();
         fs::write(outbox.path(), []).unwrap();
         assert!(matches!(
             AuditWriter::open_for_key_rotation(
@@ -9645,17 +9637,17 @@ mod tests {
         let name = "history-registry-facts";
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let (handle, fresh) =
-            AuditWriterRegistry::keyed_tip_facts(name, &path, retained_history_access(&store))
+            AuditWriterRegistry::keyed_tip_facts(name, &path, keyed_access(PRUNE_TEST_KEY, &store))
                 .unwrap();
         assert!(fresh.anchor_covers_tip && fresh.entry_tags_in_force);
         {
             let mut writer = handle.lock().unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.set_rotation_renames_to_fail(1);
             writer.force_rotate_for_test().unwrap_err();
         }
         let (_, cached) =
-            AuditWriterRegistry::keyed_tip_facts(name, &path, retained_history_access(&store))
+            AuditWriterRegistry::keyed_tip_facts(name, &path, keyed_access(PRUNE_TEST_KEY, &store))
                 .unwrap();
         assert!(cached.anchor_covers_tip && cached.entry_tags_in_force);
         assert_eq!(cached.entry_count, 0);
@@ -9663,13 +9655,13 @@ mod tests {
         {
             let mut writer = handle.lock().unwrap();
             for _ in 0..2 {
-                writer.write_entry(make_entry("")).unwrap();
+                writer.write_entry(make_entry()).unwrap();
                 writer.force_rotate_for_test().unwrap();
             }
         }
         remove_oldest_archive(&path);
         assert!(
-            AuditWriterRegistry::keyed_tip_facts(name, &path, retained_history_access(&store))
+            AuditWriterRegistry::keyed_tip_facts(name, &path, keyed_access(PRUNE_TEST_KEY, &store))
                 .is_err()
         );
     }
@@ -9688,7 +9680,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store)),
+            AuditWriterRegistry::get_or_open_keyed(name, &path, keyed_access(PRUNE_TEST_KEY, &store)),
             Err(WriterError::RetainedHistoryUnverified(
                 super::super::verify::VerifyError::HmacMismatch { file }
             )) if file == "audit.jsonl.pruned"
@@ -9706,7 +9698,7 @@ mod tests {
         drop(pruning_fixture(&path, false, 3));
         let store = Arc::new(InMemoryTipAnchorStore::new());
         assert!(matches!(
-            AuditWriter::open(path.clone(), Some(retained_history_access(&store))),
+            AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store))),
             Err(WriterError::RetainedHistoryUnverified(
                 super::super::verify::VerifyError::HmacSidecarMissing { .. }
             ))
@@ -9725,7 +9717,7 @@ mod tests {
         super::super::verify::verify_entry_tags(&path, &PRUNE_TEST_KEY).unwrap();
         crate::audit_log::resign_chain_root_sidecars(&path, &PRUNE_TEST_KEY).unwrap();
         drop(recovery);
-        AuditWriter::open(path, Some(retained_history_access(&store))).unwrap();
+        AuditWriter::open(path, Some(keyed_access(PRUNE_TEST_KEY, &store))).unwrap();
     }
 
     #[test]
@@ -9747,9 +9739,12 @@ mod tests {
         let marker = read_prune_marker(&path).unwrap().unwrap();
         assert!(marker.verify_tag(&PRUNE_TEST_KEY));
         assert_eq!(marker.data.pruned_files, 2);
-        let acquired =
-            AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store))
-                .unwrap();
+        let acquired = AuditWriterRegistry::get_or_open_keyed(
+            name,
+            &path,
+            keyed_access(PRUNE_TEST_KEY, &store),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(&writer, &acquired));
         for key in [None, Some(PRUNE_TEST_KEY)] {
             let reader = super::super::reader::AuditReader::new(Arc::clone(&writer), key);
@@ -9782,7 +9777,7 @@ mod tests {
         archives.pop();
         rotate_pruning_fixture(writer);
         assert!(path.exists(), "the rotation created the new active file");
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.require_anchor_current().unwrap();
         assert_eq!(
             stored_value(store),
@@ -10008,12 +10003,12 @@ mod tests {
         let mut writer = pruning_fixture(&path, keyed, 10);
         let real = real_archives(&path);
         let (planted, last_planted) = plant_handoff_run_after(&real[real.len() - 1]);
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         edit_first_previous_hash(&path, &last_planted);
         wait_for_a_later_archive_name();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_nothing_pruned(&path, &real, &planted);
     }
 
@@ -10035,7 +10030,7 @@ mod tests {
         let (planted, last_planted) = plant_handoff_run_after(&real[real.len() - 1]);
         wait_for_a_later_archive_name();
         writer.after_rotation_rename = Some(Box::new(move |archive: &Path| {
-            let mut row = make_entry("");
+            let mut row = make_entry();
             row.previous_entry_hash = last_planted.clone();
             let row_hash = compute_entry_hash_streamed(&row, &last_planted).unwrap();
             let mut handoff =
@@ -10452,7 +10447,7 @@ mod tests {
     fn an_archive_without_its_root_tag_stalls_a_keyed_prune() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let mut writer = pruning_fixture(&path, true, 10);
+        let mut writer = pruning_fixture(&path, true, MAX_ROTATED_FILES);
         let real = real_archives(&path);
         fs::remove_file(hmac_sidecar_path(&real[3])).unwrap();
         rotate_pruning_fixture(&mut writer);
@@ -10512,10 +10507,10 @@ mod tests {
         // The first entry of the file a rotation created lands without its tag;
         // the anchor still names the archive's handoff.
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
         writer.set_fail_after_entry_before_sidecar(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         drop(writer);
         assert!(!hmac_sidecar_path(&path).exists());
 
@@ -10548,14 +10543,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
-        open_no_key(path.clone())
-            .write_entry(make_entry(""))
-            .unwrap();
+        open_no_key(path.clone()).write_entry(make_entry()).unwrap();
         assert!(
             store.peek().is_none(),
             "the unkeyed append anchored nothing"
         );
-        drop(AuditWriter::open(path.clone(), Some(retained_history_access(&store))).unwrap());
+        drop(AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store))).unwrap());
         assert!(store.peek().is_some(), "the open adopted the file");
         assert!(hmac_sidecar_path(&path).exists());
         super::super::verify::verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
@@ -10573,8 +10566,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let (mut writer, store) = anchored_pruning_fixture(&path, 10);
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         wait_for_a_later_archive_name();
         writer.write_rotation_handoff_for_test().unwrap();
         wait_for_a_later_archive_name();
@@ -10645,7 +10638,7 @@ mod tests {
 
         crate::audit_log::test_helpers::enroll_carriers(&path, store.as_ref()).unwrap();
         assert!(matches!(
-            AuditWriter::open(path.clone(), Some(retained_history_access(&store))),
+            AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store))),
             Err(WriterError::RetainedHistoryUnverified(
                 super::super::verify::VerifyError::HmacSidecarMissing { .. }
             ))
@@ -10683,12 +10676,12 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let (mut writer, store) = anchored_pruning_fixture(&path, 10);
         let real = real_archives(&path);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         wait_for_a_later_archive_name();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         writer.set_rotation_renames_to_fail(2);
-        writer.write_entry(make_entry("")).unwrap_err();
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         assert_eq!(handoff_count(&path), 1);
         writer.set_rotation_renames_to_fail(1);
         assert!(matches!(
@@ -10708,7 +10701,7 @@ mod tests {
 
         drop(writer);
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let archive = path.with_file_name(&pending_name);
         assert!(archive.exists(), "the archive carries the pending name");
         assert_eq!(handoff_count(&archive), 1);
@@ -10716,7 +10709,7 @@ mod tests {
         assert!(!real[0].exists(), "the prune proved the new archive");
 
         wait_for_a_later_archive_name();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(
             !real[1].exists(),
             "the next prune proved it as an older one"
@@ -10775,7 +10768,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let (mut writer, store) = anchored_pruning_fixture(&path, 10);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         let before = directory_snapshot(&path);
         let anchor = stored_value(&store);
@@ -10916,8 +10909,8 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
         let anchor = store.peek().unwrap();
         let mut content = fs::read(&path).unwrap();
@@ -10968,17 +10961,17 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         writer.set_fail_sync_after_handoff_write(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         writer.set_fail_sync_after_handoff_write(false);
         assert_eq!(handoff_count(&path), 1, "the handoff's bytes landed");
         let pending_name = last_handoff_name(&path);
         assert!(real_archives(&path).is_empty());
 
         writer.verify_tip_anchor().unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let archives = real_archives(&path);
         assert_eq!(archives, vec![path.with_file_name(&pending_name)]);
         assert_eq!(
@@ -11001,7 +10994,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut unkeyed = open_no_key(path.clone());
-        unkeyed.write_entry(make_entry("")).unwrap();
+        unkeyed.write_entry(make_entry()).unwrap();
         let handoff = unkeyed.write_rotation_handoff_for_test().unwrap();
         drop(unkeyed);
         let pending_name = last_handoff_name(&path);
@@ -11097,12 +11090,12 @@ mod tests {
         let mut writer = pruning_fixture(&path, true, 2);
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         writer.set_rotation_renames_to_fail(1);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         let pending = path.with_file_name(last_handoff_name(&path));
         fs::write(&pending, b"planted").unwrap();
         let active = fs::read(&path).unwrap();
 
-        let err = writer.write_entry(make_entry("")).unwrap_err();
+        let err = writer.write_entry(make_entry()).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -11124,16 +11117,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut writer = open_no_key(path.clone());
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         writer.set_fail_sync_after_handoff_write(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         writer.set_fail_sync_after_handoff_write(false);
         assert_eq!(handoff_count(&path), 1, "the handoff's bytes landed");
         let pending_name = last_handoff_name(&path);
         assert!(real_archives(&path).is_empty());
 
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let archives = real_archives(&path);
         assert_eq!(archives, vec![path.with_file_name(&pending_name)]);
         assert_eq!(
@@ -11207,7 +11200,7 @@ mod tests {
         )
         .unwrap();
         writer.set_archive_clock_for_test("20260101T120000500");
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let mut created = Vec::new();
         for _ in 0..12 {
             rotate_pruning_fixture(&mut writer);
@@ -11435,7 +11428,7 @@ mod tests {
             Zeroizing::new(PRUNE_TEST_KEY),
         )
         .unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(fs::read(&elsewhere).unwrap(), b"untouched");
         assert!(
             fs::symlink_metadata(hmac_sidecar_path(&path))
@@ -11453,7 +11446,7 @@ mod tests {
     /// once `writer` appends it, its entry tag included when `writer` holds
     /// the audit key.
     fn row_of_len(writer: &AuditWriter, len: u64) -> AuditEntry {
-        let mut entry = make_entry("");
+        let mut entry = make_entry();
         // No argument keys and the oversize flag already set: the append's
         // truncation pass then leaves the row as it is.
         entry.arg_keys.clear();
@@ -11479,7 +11472,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let bytes = fs::read(&path).unwrap();
         let anchor = stored_value(&store);
         let tip = writer.last_entry_hash().to_owned();
@@ -11497,7 +11490,7 @@ mod tests {
         assert_eq!(stored_value(&store), anchor, "the anchor is unchanged");
         assert_eq!(writer.last_entry_hash(), tip);
 
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.require_anchor_current().unwrap();
     }
 
@@ -11562,7 +11555,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
         let mut writer = open_no_key(path.clone());
-        let entry = make_entry(writer.last_entry_hash());
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
         drop(writer);
 
@@ -11579,7 +11572,7 @@ mod tests {
         let mut writer = open_no_key(path.clone());
 
         for _ in 0..5 {
-            let entry = make_entry(writer.last_entry_hash());
+            let entry = make_entry();
             writer.write_entry(entry).unwrap();
         }
         drop(writer);
@@ -11596,7 +11589,7 @@ mod tests {
         let mut writer = open_no_key(path);
 
         let h0 = writer.last_entry_hash().to_owned();
-        let entry = make_entry(&h0);
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
         let h1 = writer.last_entry_hash().to_owned();
         assert_ne!(h0, h1);
@@ -11608,7 +11601,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
 
         let mut writer = open_no_key(path.clone());
-        let entry = make_entry(writer.last_entry_hash());
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
         let hash_after_first = writer.last_entry_hash().to_owned();
         drop(writer);
@@ -11617,38 +11610,27 @@ mod tests {
         assert_eq!(writer2.last_entry_hash(), hash_after_first);
     }
 
-    /// Re-opening a NON-EMPTY audit log and then writing a further entry must
-    /// succeed through a SINGLE handle.
+    /// Re-opening a non-empty audit log and then writing a further entry must
+    /// succeed cleanly.
     ///
     /// `AuditWriter::open` exercises the partial-rotation last-entry scan and
-    /// the chain-recovery read only when the file already has entries —
-    /// exactly the case here. Both reads (and the following write) go through
-    /// the same handle that holds the exclusive lock. On Windows,
-    /// `LockFileEx`'s exclusive lock blocks I/O issued through any OTHER
-    /// handle to the same file, including a second handle opened by the SAME
-    /// process, so a two-handle design would fail this exact sequence with
-    /// `ERROR_ACCESS_DENIED` (raw os error 5). POSIX advisory locks never
-    /// block a second handle's I/O, so this test cannot distinguish a
-    /// single-handle design from a two-handle one on this platform; the
-    /// `windows-storage` CI job runs it on `windows-2025`, where the
-    /// distinction is observable.
+    /// the chain-recovery read only when the file already has entries. The
+    /// exclusive writer lock lives on the `.lock` sidecar rather than on the
+    /// data file, so opening and appending to the non-empty log file works on
+    /// every platform.
     #[test]
     fn reopen_nonempty_log_then_write_succeeds() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         {
             let mut writer = open_no_key(path.clone());
-            writer
-                .write_entry(make_entry(writer.last_entry_hash()))
-                .unwrap();
+            writer.write_entry(make_entry()).unwrap();
         } // Lock released, handle closed.
 
         // Re-open against the now non-empty file: exercises the
         // partial-rotation last-entry scan and the chain-recovery read.
         let mut writer = open_no_key(path.clone());
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
 
         let contents = fs::read_to_string(&path).unwrap();
@@ -11666,7 +11648,7 @@ mod tests {
 
         let mut writer = open_no_key(path.clone());
         for _ in 0..3 {
-            let entry = make_entry(writer.last_entry_hash());
+            let entry = make_entry();
             writer.write_entry(entry).unwrap();
         }
         drop(writer);
@@ -11722,7 +11704,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let key = Zeroizing::new([0x42u8; 32]);
         let mut writer = AuditWriter::open_keyed_unanchored_for_test(path.clone(), key).unwrap();
-        let entry = make_entry(writer.last_entry_hash());
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
         drop(writer);
 
@@ -11743,7 +11725,7 @@ mod tests {
         let mut writer =
             AuditWriter::open_keyed_unanchored_for_test(path.clone(), Zeroizing::new(key)).unwrap();
         writer.set_fail_after_entry_before_sidecar(true);
-        let entry = make_entry(writer.last_entry_hash());
+        let entry = make_entry();
 
         let error = writer
             .write_entry(entry)
@@ -11780,29 +11762,11 @@ mod tests {
         assert_ne!(reopened.last_entry_hash(), ZERO_BLOCK_HASH);
     }
 
-    // ── concurrent_open_returns_filelocked ───────────────────────────────────
-
-    #[test]
-    fn concurrent_open_returns_filelocked() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("locked.jsonl");
-
-        // Open writer 1 — acquires the lock.
-        let _writer1 = open_no_key(path.clone());
-
-        // Attempt writer 2 — must get FileLocked.
-        let result = AuditWriter::open(path.clone(), None);
-        assert!(
-            matches!(result, Err(WriterError::FileLocked)),
-            "second open must return FileLocked, got: {result:?}"
-        );
-    }
-
     // ── sidecar lock: mechanism + cross-process exclusion ────────────────────
 
     /// The sidecar lock file exists at `<path>.lock` (never at `path` itself)
     /// once a writer is open, and a raw second acquire against that exact
-    /// sidecar path — bypassing `AuditWriter` entirely — is excluded while the
+    /// sidecar path (bypassing `AuditWriter` entirely) is excluded while the
     /// writer is alive and succeeds once it drops. This exercises the
     /// exclusion mechanism directly rather than only through `AuditWriter`,
     /// simulating two independent processes racing for the same sidecar file.
@@ -11818,6 +11782,13 @@ mod tests {
             lock_path.exists(),
             "sidecar lock file must exist: {lock_path:?}"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(crate::file_lock::OWNER_READ_WRITE_MODE, 0o600);
         assert_ne!(
             lock_path, path,
             "the log file itself must never be the lock path"
@@ -11832,10 +11803,8 @@ mod tests {
         drop(writer);
 
         let third = crate::audit_log::lock::AuditWriterLock::acquire(&lock_path);
-        assert!(
-            third.is_ok(),
-            "acquire after the writer drops must succeed, got: {third:?}"
-        );
+        let third = third.expect("acquire after the writer drops must succeed");
+        assert!(!format!("{third:?}").contains("audit.jsonl.lock"));
     }
 
     // ── wait_out_transient_rotation_window: closure semantics ─────────────────
@@ -11941,36 +11910,6 @@ mod tests {
         );
     }
 
-    /// Pins the invariant this campaign establishes: a reader with its own,
-    /// completely independent file handle completes successfully while a live
-    /// writer holds its lock — on every platform. This passed on POSIX before
-    /// the sidecar redesign (advisory locks never block a second handle's
-    /// I/O) and is the exact case that failed on Windows under the old
-    /// data-file-locking scheme (`ERROR_LOCK_VIOLATION`/`ERROR_ACCESS_DENIED`
-    /// on any second handle to the locked log file).
-    #[test]
-    fn reader_completes_while_live_writer_holds_lock() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-
-        let mut writer = open_no_key(path.clone());
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
-
-        // `writer` (and its sidecar lock) stays alive for the whole call
-        // below. `verify_log` opens its own independent handles on the log
-        // file — the same code path a separate `audit verify` process would
-        // use against a log a different process's writer is actively holding.
-        let result = crate::audit_log::verify::verify_log(&path, None);
-        assert!(
-            result.is_ok(),
-            "reader must complete while the writer is alive, got: {result:?}"
-        );
-
-        drop(writer);
-    }
-
     // ── hmac_sidecar_renamed_on_rotation ────────────────────────────────────
 
     #[test]
@@ -11981,8 +11920,8 @@ mod tests {
         let key = Zeroizing::new([0x11u8; 32]);
         let mut writer = AuditWriter::open_keyed_unanchored_for_test(path.clone(), key).unwrap();
 
-        // Write the first entry — this creates the root_hmac sidecar.
-        let entry = make_entry(writer.last_entry_hash());
+        // Write the first entry, creating the root_hmac sidecar.
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
 
         // Read the original sidecar tag before rotation.
@@ -11997,36 +11936,18 @@ mod tests {
             "sidecar tag format: {original_tag}"
         );
 
-        // Force rotation by padding the file to exceed the threshold.
-        // We do this by writing a large entry that exceeds ROTATION_THRESHOLD_BYTES.
-        // Simpler: directly rename/truncate to simulate a large file.
-        // Actually, we write enough bytes.  Use a helper that inflates with big arg_keys.
+        // Pad the active file to ROTATION_THRESHOLD_BYTES so the next write rotates.
         let large_content = vec![0u8; ROTATION_THRESHOLD_BYTES as usize];
         fs::write(&path, &large_content).unwrap();
 
         // Write one more entry to trigger rotation.
-        let entry2 = make_entry(writer.last_entry_hash());
+        let entry2 = make_entry();
         writer.write_entry(entry2).unwrap();
 
         // After rotation:
-        // 1. A rotated file `audit.jsonl.<ts>` must exist.
-        // 2. Its sidecar `audit.jsonl.<ts>.root_hmac` must exist with original tag.
-        // 3. The active sidecar `audit.jsonl.root_hmac` must NOT exist yet
-        //    (no new chain root written to the new file yet).
-
-        // Find the rotated file.
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
+        // 1. A rotated file `audit.jsonl.<ts>` exists.
+        // 2. Its sidecar `audit.jsonl.<ts>.root_hmac` exists with the original tag.
+        let rotated_files = rotated_archives_newest_first(&path);
         assert_eq!(
             rotated_files.len(),
             1,
@@ -12216,10 +12137,8 @@ mod tests {
     /// After rotation completes, a second `AuditWriter::open` on the same
     /// active path must still return `FileLocked`.
     ///
-    /// Validates that the new active path is locked before the old lock is
-    /// dropped.  The test cannot deterministically trigger the exact
-    /// interleaving, but it validates the post-rotation state invariant: only
-    /// one writer may hold the lock on the active path at any time.
+    /// Validates that the writer keeps holding the `.lock` sidecar across
+    /// rotation so only one writer can own the active path at any time.
     #[test]
     fn post_rotation_active_path_is_locked() {
         let dir = TempDir::new().unwrap();
@@ -12233,19 +12152,19 @@ mod tests {
         fs::write(&path, &large_content).unwrap();
 
         // Trigger rotation.
-        let entry = make_entry(writer1.last_entry_hash());
+        let entry = make_entry();
         writer1.write_entry(entry).unwrap();
 
-        // After rotation, the new active file at `path` must be locked by writer1.
-        // A second open attempt must return FileLocked.
+        // After rotation, writer1 still holds the sidecar lock for `path`,
+        // so a second open attempt must return FileLocked.
         let result = AuditWriter::open(path.clone(), None);
         assert!(
             matches!(result, Err(WriterError::FileLocked)),
             "active path must remain locked after rotation; got: {result:?}"
         );
 
-        // Writer1 is still functional — write one more entry.
-        let entry2 = make_entry(writer1.last_entry_hash());
+        // Writer1 is still functional; write one more entry.
+        let entry2 = make_entry();
         writer1.write_entry(entry2).unwrap();
     }
 
@@ -12262,17 +12181,13 @@ mod tests {
             matches!(second(), Err(WriterError::FileLocked)),
             "after open"
         );
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(
             matches!(second(), Err(WriterError::FileLocked)),
             "after a write"
         );
         let threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(threshold);
         assert!(
             !rotated_archives_newest_first(&path).is_empty(),
@@ -12307,22 +12222,16 @@ mod tests {
             );
             *seen.lock().unwrap() = Some((absent, refused));
         }));
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(threshold);
         assert_eq!(
             *observed.lock().unwrap(),
             Some((true, true)),
             "the second session ran between the rename and the new file and refused"
         );
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
         assert!(
             verify_log(&path, None).is_ok(),
@@ -12338,9 +12247,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut writer = open_no_key(path.clone());
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let held = verify_log(&path, None);
         assert!(
             held.is_ok(),
@@ -12367,11 +12274,9 @@ mod tests {
         );
     }
 
-    /// `open_create_new_0600` must fail when the target path already exists,
-    /// proving the race-defence helper works as intended.
-    ///
-    /// The race window (rename → create_new) cannot be triggered deterministically
-    /// in a unit test; this test directly validates the underlying helper.
+    /// `open_create_new_0600` fails with `AlreadyExists` when the target path
+    /// already exists, backing rotation's refusal to overwrite a pre-existing
+    /// active file.
     #[test]
     fn pre_created_active_path_fails_on_rotation() {
         let dir = TempDir::new().unwrap();
@@ -12398,9 +12303,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut writer = open_no_key(path.clone());
-        writer
-            .write_entry(make_entry(writer.last_entry_hash()))
-            .unwrap();
+        writer.write_entry(make_entry()).unwrap();
 
         // Force rotation by padding the file to exceed the threshold. The log
         // file carries no lock, so a plain second-handle write is fine on
@@ -12413,7 +12316,7 @@ mod tests {
             *force_path = Some(path.clone());
         }
         let err = writer
-            .write_entry(make_entry(writer.last_entry_hash()))
+            .write_entry(make_entry())
             .expect_err("forced post-rename create failure must be surfaced");
         assert!(
             matches!(
@@ -12434,7 +12337,7 @@ mod tests {
         };
 
         let second_err = writer
-            .write_entry(make_entry(writer.last_entry_hash()))
+            .write_entry(make_entry())
             .expect_err("poisoned writer must refuse future writes");
         assert!(matches!(second_err, WriterError::PartialRotation { .. }));
 
@@ -12486,14 +12389,12 @@ mod tests {
         );
     }
 
-    /// Concurrent callers for the same profile all receive the same `Arc`
-    /// from the cache-hit path (no warmup before the race).
+    /// Concurrent callers racing on a cold profile entry either receive
+    /// `FileLocked` or the winner's `Arc`, and every successful caller
+    /// receives the same `Arc` pointer.
     ///
-    /// Eight threads race on a profile name that has never been opened.  The
-    /// first thread to complete its open wins; all threads must return the same
-    /// `Arc` pointer regardless of which thread won.  This exercises the
-    /// double-checked insert path (MINOR C5 fix: removed pre-race warmup so
-    /// threads actually exercise the cache-miss race, not just cache-hit).
+    /// Eight threads race on an unopened profile name with no pre-race warmup
+    /// so they exercise the cache-miss and double-checked insert path.
     #[test]
     fn registry_concurrent_cache_miss_race_all_return_same_arc() {
         use std::{sync::Barrier, thread};
@@ -12503,15 +12404,14 @@ mod tests {
         let log_path = dir.path().join(format!("{profile}.jsonl"));
 
         // No warmup: all threads race on a cold cache entry.
-        // Because the advisory file lock prevents two threads from
-        // simultaneously holding the open writer, all but one thread will
-        // receive FileLocked from AuditWriter::open and propagate it — OR the
-        // double-checked insert logic returns the winner's Arc.  In practice
-        // threads that see FileLocked are the losers; we allow that outcome and
-        // assert that any successful opener returns the same Arc.
+        // Because the sidecar file lock prevents two threads from
+        // simultaneously holding the open writer, losing threads receive
+        // FileLocked from AuditWriter::open, or receive the winner's Arc from
+        // the double-checked insert. Any successful opener must return the
+        // same Arc.
         const THREADS: usize = 8;
         let barrier = Arc::new(Barrier::new(THREADS));
-        // Collect raw Arc pointers (usize) from successful openers — avoids a
+        // Collect raw Arc pointers (usize) from successful openers to avoid a
         // clippy::type_complexity violation on the result accumulator type.
         let ptrs: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::with_capacity(THREADS)));
 
@@ -12663,26 +12563,6 @@ mod tests {
         stellar_agent_test_support::rejected_value::assert_no_marker(&error, "credmarker7");
     }
 
-    /// A second `get_or_open` call for the same profile with a different path
-    /// returns `WriterError::PathMismatch`.
-    #[test]
-    fn registry_path_mismatch_returns_error() {
-        let dir = TempDir::new().unwrap();
-        let profile = format!("reg-pathmm-{}", uuid::Uuid::new_v4().simple());
-        let path1 = dir.path().join(format!("{profile}.jsonl"));
-        let path2 = dir.path().join(format!("{profile}-other.jsonl"));
-
-        // First open succeeds.
-        let _a = AuditWriterRegistry::get_or_open_unkeyed(&profile, &path1).unwrap();
-
-        // Second open with a different path must return PathMismatch.
-        let result = AuditWriterRegistry::get_or_open_unkeyed(&profile, &path2);
-        assert!(
-            matches!(result, Err(WriterError::PathMismatch { .. })),
-            "registry must return PathMismatch when a different path is supplied, got: {result:?}"
-        );
-    }
-
     /// A second `get_or_open` call for the same profile with a different HMAC
     /// key returns `WriterError::HmacKeyMismatch`.
     #[test]
@@ -12691,17 +12571,23 @@ mod tests {
         let profile = format!("reg-keymmatch-{}", uuid::Uuid::new_v4().simple());
         let log_path = dir.path().join(format!("{profile}.jsonl"));
 
-        let key_a = Zeroizing::new([0x11u8; 32]);
-        let key_b = Zeroizing::new([0x22u8; 32]);
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
 
         // First open with key_a.
-        let _a =
-            AuditWriterRegistry::get_or_open_keyed(&profile, &log_path, test_keyed_access(key_a))
-                .unwrap();
+        let _a = AuditWriterRegistry::get_or_open_keyed(
+            &profile,
+            &log_path,
+            keyed_access(key_a, &Arc::new(InMemoryTipAnchorStore::new())),
+        )
+        .unwrap();
 
         // Second open with key_b must return HmacKeyMismatch.
-        let result =
-            AuditWriterRegistry::get_or_open_keyed(&profile, &log_path, test_keyed_access(key_b));
+        let result = AuditWriterRegistry::get_or_open_keyed(
+            &profile,
+            &log_path,
+            keyed_access(key_b, &Arc::new(InMemoryTipAnchorStore::new())),
+        );
         assert!(
             matches!(result, Err(WriterError::HmacKeyMismatch { .. })),
             "registry must return HmacKeyMismatch when a different HMAC key is supplied, got: {result:?}"
@@ -12716,12 +12602,15 @@ mod tests {
         let profile = format!("reg-keymmatch2-{}", uuid::Uuid::new_v4().simple());
         let log_path = dir.path().join(format!("{profile}.jsonl"));
 
-        let key = Zeroizing::new([0xAAu8; 32]);
+        let key = [0xAAu8; 32];
 
         // First open with a key.
-        let _a =
-            AuditWriterRegistry::get_or_open_keyed(&profile, &log_path, test_keyed_access(key))
-                .unwrap();
+        let _a = AuditWriterRegistry::get_or_open_keyed(
+            &profile,
+            &log_path,
+            keyed_access(key, &Arc::new(InMemoryTipAnchorStore::new())),
+        )
+        .unwrap();
 
         // Second open with no key must return HmacKeyMismatch.
         let result = AuditWriterRegistry::get_or_open_unkeyed(&profile, &log_path);
@@ -12735,40 +12624,7 @@ mod tests {
     //
     // Each test simulates one specific intermediate-state on disk and asserts
     // that `AuditWriter::open` returns `WriterError::IntegrityViolation` wrapping
-    // the correct `VerifyError::PartialRotation` variant.  The happy-path test
-    // asserts that a clean directory opens without error.
-
-    /// Happy path: a clean audit-log directory opens without error.
-    #[test]
-    fn detect_partial_rotation_clean_directory_opens_ok() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        // Fresh open on an empty directory must succeed.
-        let writer = AuditWriter::open(path, None);
-        assert!(
-            writer.is_ok(),
-            "clean directory must open without error; got: {writer:?}"
-        );
-    }
-
-    /// Happy path: existing log with entries (no rotation artefacts) opens.
-    #[test]
-    fn detect_partial_rotation_existing_log_with_entries_opens_ok() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer
-                .write_entry(make_entry(writer.last_entry_hash()))
-                .unwrap();
-        }
-        // Re-open on a clean file with one entry must succeed.
-        let writer2 = AuditWriter::open(path, None);
-        assert!(
-            writer2.is_ok(),
-            "clean file with entries must reopen without error; got: {writer2:?}"
-        );
-    }
+    // the correct `VerifyError::PartialRotation` variant.
 
     /// Orphan sidecar: a `.root_hmac` sidecar for a rotated archive exists but
     /// the corresponding rotated log file is absent.
@@ -12783,8 +12639,7 @@ mod tests {
         let stem = "audit.jsonl";
         let path = dir.path().join(stem);
 
-        // Create the active log file (it must exist for the lock to be
-        // acquired successfully, and it is clean so chain recovery proceeds).
+        // Precreate an empty active log file so chain recovery has a clean file.
         fs::write(&path, b"").unwrap();
 
         // Plant an orphan sidecar: `audit.jsonl.20260101T000000000.root_hmac`
@@ -12822,10 +12677,17 @@ mod tests {
     }
 
     fn assert_lineage_tmp_refused(stem: &str, tmp_name: &str) {
+        assert_lineage_tmp_refused_with_active(stem, tmp_name, false);
+    }
+
+    fn assert_lineage_tmp_refused_with_active(stem: &str, tmp_name: &str, create_active: bool) {
         use crate::audit_log::verify::{PartialRotationState, VerifyError};
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(stem);
+        if create_active {
+            fs::write(&path, b"").unwrap();
+        }
         let tmp_path = dir.path().join(tmp_name);
         fs::write(&tmp_path, b"partial data").unwrap();
         let result = AuditWriter::open(path, None);
@@ -12861,9 +12723,7 @@ mod tests {
             let opened = AuditWriter::open(path.clone(), None);
             assert!(opened.is_ok(), "{tmp_name} must allow {stem}: {opened:?}");
             let mut writer = opened.unwrap();
-            writer
-                .write_entry(make_entry(writer.last_entry_hash()))
-                .unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert_eq!(
             super::super::verify::verify_log(&path, None)
@@ -12957,56 +12817,14 @@ mod tests {
         }
     }
 
-    /// Mid-rename: the active log's own `.tmp` file is detected.
+    /// Mid-rename: the active log's own `.tmp` file is detected when a clean
+    /// active log file already exists.
     ///
     /// Simulates a write-to-tmp pattern that was interrupted before the final
     /// rename.
     #[test]
     fn detect_partial_rotation_mid_rename_tmp_file_detected() {
-        use crate::audit_log::verify::{PartialRotationState, VerifyError};
-
-        let dir = TempDir::new().unwrap();
-        let stem = "audit.jsonl";
-        let path = dir.path().join(stem);
-
-        // Create a clean active log file.
-        fs::write(&path, b"").unwrap();
-
-        // Plant a `.tmp` file (simulating an interrupted atomic write).
-        let tmp_path = dir.path().join("audit.jsonl.tmp");
-        let tmp_content = b"partial data";
-        fs::write(&tmp_path, tmp_content).unwrap();
-
-        let result = AuditWriter::open(path.clone(), None);
-        match result {
-            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
-                state:
-                    PartialRotationState::MidRename {
-                        tmp_path: detected_tmp,
-                        size_bytes,
-                    },
-                recovery_hint,
-            })) => {
-                assert_eq!(
-                    detected_tmp, tmp_path,
-                    "detected tmp_path must match the planted file"
-                );
-                assert_eq!(
-                    size_bytes,
-                    tmp_content.len() as u64,
-                    "size_bytes must reflect the file size"
-                );
-                assert_eq!(
-                    recovery_hint,
-                    "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
-                     Tmp file: audit.jsonl.tmp (12 bytes)."
-                );
-            }
-            other => panic!(
-                "expected WriterError::IntegrityViolation(VerifyError::PartialRotation \
-                 {{ MidRename }}) but got: {other:?}"
-            ),
-        }
+        assert_lineage_tmp_refused_with_active("audit.jsonl", "audit.jsonl.tmp", true);
     }
 
     /// Partial handoff write: the active log file has a truncated (non-JSON)
@@ -13024,9 +12842,7 @@ mod tests {
         // Write one complete JSON entry to the log, then append a truncated line.
         {
             let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer
-                .write_entry(make_entry(writer.last_entry_hash()))
-                .unwrap();
+            writer.write_entry(make_entry()).unwrap();
             drop(writer); // release lock before writing corruption below
         }
         {
@@ -13078,13 +12894,10 @@ mod tests {
         // Write a valid complete entry, then append a second entry whose JSON
         // is larger than 4096 bytes.  We bypass `write_entry`'s arg_keys
         // truncation by directly constructing and serialising the oversized
-        // line — this mimics a log written by a previous wallet version with
-        // different limits, or a log with a very long `tool_name` / `network_id`.
+        // line, mimicking a log with different limits or a very long `tool_name` / `network_id`.
         {
             let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer
-                .write_entry(make_entry(writer.last_entry_hash()))
-                .unwrap();
+            writer.write_entry(make_entry()).unwrap();
             drop(writer);
         }
 
@@ -13121,14 +12934,11 @@ mod tests {
             f.sync_data().unwrap();
         }
 
-        // The open must succeed: a complete JSON line spanning > 4 KiB is NOT
-        // a partial write, and the backward-scan fix must correctly identify it
-        // as parseable.
-        //
-        // Note: chain verification at open will fail because the large entry's
-        // `previous_entry_hash` does not match the preceding entry's hash.
-        // We therefore call `detect_partial_last_entry` directly to isolate
-        // the detection logic from chain-hash verification.
+        // A complete JSON line spanning > 4 KiB is not a partial write, so the
+        // backward chunk scan must identify it as parseable. Chain verification
+        // at open would fail because the synthetic entry's `previous_entry_hash`
+        // does not match the preceding entry's hash, so call
+        // `detect_partial_last_entry` directly to isolate the scan logic.
         let scan_file = fs::File::open(&path).unwrap();
         let result = detect_partial_last_entry(&scan_file, &path);
         assert!(
@@ -13143,7 +12953,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
         let mut writer = open_no_key(path);
-        let entry = make_entry(writer.last_entry_hash());
+        let entry = make_entry();
         writer.write_entry(entry).unwrap();
 
         let debug_str = format!("{writer:?}");
@@ -13180,15 +12990,6 @@ mod tests {
 
     use crate::audit_log::tip_anchor::InMemoryTipAnchorStore;
 
-    /// Pairs a test key with a throwaway in-memory anchor store, so a keyed
-    /// registry open in a test carries a handle exactly as production does.
-    fn test_keyed_access(key: Zeroizing<[u8; 32]>) -> KeyedAuditAccess {
-        KeyedAuditAccess::new(
-            key,
-            Arc::new(InMemoryTipAnchorStore::new()) as Arc<dyn TipAnchorStore>,
-        )
-    }
-
     /// Opens an anchored writer over a shared in-memory store.
     fn open_anchored(
         path: &Path,
@@ -13215,8 +13016,8 @@ mod tests {
 
     /// The anchor that describes `path` exactly as it stands on disk.
     ///
-    /// Computed independently of the writer's own replay — it counts lines and
-    /// hashes the last one — so it is an oracle rather than a restatement of
+    /// Computed independently of the writer's own replay (it counts lines and
+    /// hashes the last one) so it is an oracle rather than a restatement of
     /// the code under test, and it holds for a rotation-created file whose
     /// chain seeds from the handoff hash rather than the zero block.
     fn tip_of(path: &Path) -> TipAnchor {
@@ -13271,7 +13072,7 @@ mod tests {
         );
 
         for expected_count in 1..=3u64 {
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let anchor = store.peek().unwrap();
             assert_eq!(
                 anchor.entry_count, expected_count,
@@ -13300,15 +13101,15 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let anchored_after_first = store.peek().unwrap();
 
         // An unanchored writer appends two entries; the anchor does not move.
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert_eq!(
             store.peek().unwrap(),
@@ -13340,13 +13141,13 @@ mod tests {
 
         let anchor_before = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let anchor_before = store.peek().unwrap();
 
             // The crash window: the entry is appended and fsynced, the anchor
             // write never happens.
             writer.set_skip_tip_anchor_write(true);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             anchor_before
         };
         assert_eq!(
@@ -13373,17 +13174,17 @@ mod tests {
 
         let truncate_to = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let after_two = store.peek().unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             after_two.end_offset
         };
         let anchored = store.peek().unwrap();
         assert_eq!(anchored.entry_count, 3);
 
         // Drop the last entry, leaving a log whose chain and root signature are
-        // both still intact — exactly what the anchor exists to catch.
+        // both still intact: exactly what the anchor exists to catch.
         let content = fs::read(&path).unwrap();
         fs::write(&path, &content[..truncate_to as usize]).unwrap();
         assert!(
@@ -13418,11 +13219,11 @@ mod tests {
 
         let older_copy = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let snapshot = fs::read(&path).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             snapshot
         };
 
@@ -13452,10 +13253,10 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
 
-        let archive_handoff = tip_of(&newest_archive(&path));
+        let archive_handoff = tip_of(&rotated_archives_newest_first(&path).remove(0));
         assert_eq!(
             store.peek().unwrap(),
             archive_handoff,
@@ -13463,7 +13264,7 @@ mod tests {
              an empty-file value that would classify every file as ahead"
         );
 
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchor = store.peek().unwrap();
         assert_eq!(
             anchor.entry_count, 1,
@@ -13487,14 +13288,14 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
         }
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
 
         let mut writer =
             open_anchored(&path, &store).expect("an empty post-rotation file must open cleanly");
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(store.peek().unwrap().entry_count, 1);
     }
 
@@ -13503,12 +13304,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
 
-        // A log written with no anchor at all — the state every profile is in
-        // before the anchor exists.
+        // A log written with no anchor at all: the unanchored starting state.
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let tip_before_adoption = tip_of(&path);
 
@@ -13539,7 +13339,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let outbox = super::super::outbox::outbox_path(&path);
         fs::write(&outbox, b"not an audit entry\n").unwrap();
@@ -13583,16 +13383,16 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let store = Arc::new(InMemoryTipAnchorStore::new());
         ROOT_SIDECAR_FAULT_AT_OPEN
             .lock()
             .unwrap()
             .push(path.clone());
-        let error =
-            AuditWriter::open(path.clone(), Some(retained_history_access(&store))).unwrap_err();
+        let error = AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store)))
+            .unwrap_err();
         assert!(matches!(&error, WriterError::Io(error)
             if error.to_string() == "test fault: chain-root sidecar repair failed"));
         assert!(!hmac_sidecar_path(&path).exists());
@@ -13622,7 +13422,7 @@ mod tests {
         let profile = "cache-hit-anchor-vanished-tagged-log";
 
         let handle = AuditWriterRegistry::get_or_open_keyed(profile, &path, access()).unwrap();
-        handle.lock().unwrap().write_entry(make_entry("")).unwrap();
+        handle.lock().unwrap().write_entry(make_entry()).unwrap();
         store.set(None);
         fs::remove_file(hmac_sidecar_path(&path)).unwrap();
         let before = fs::read(&path).unwrap();
@@ -13650,8 +13450,8 @@ mod tests {
 
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         // Break the second entry's link to the first.
         let content = fs::read_to_string(&path).unwrap();
@@ -13682,10 +13482,10 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let snapshot = fs::read(&path).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
 
         writer
             .verify_tip_anchor()
@@ -13716,10 +13516,10 @@ mod tests {
 
         let snapshot = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let snapshot = fs::read(&path).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             snapshot
         };
         let superseded = store.peek().unwrap();
@@ -13769,24 +13569,15 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let snapshot = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let snapshot = fs::read(&path).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             snapshot
         };
         fs::write(&path, &snapshot).unwrap();
         let outbox = super::super::outbox::AuditOutbox::for_log(&path, store.clone());
         for request_id in ["queued-1", "queued-2", "queued-3"] {
-            outbox
-                .append(&AuditEntry::new_approval_attested(
-                    "PaymentSimulated",
-                    "stellar_pay_commit",
-                    None,
-                    "ABCDEFGHIJKLMNOPQRSTUV",
-                    "cli",
-                    request_id,
-                ))
-                .unwrap();
+            outbox.append(&consent_row(request_id)).unwrap();
         }
         let queued = fs::read(outbox.path()).unwrap();
 
@@ -13825,8 +13616,8 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let content = fs::read_to_string(&path).unwrap();
         let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
@@ -13926,7 +13717,7 @@ mod tests {
         {
             let mut writer = open_anchored(&path, &store).unwrap();
             for _ in 0..3 {
-                writer.write_entry(make_entry("")).unwrap();
+                writer.write_entry(make_entry()).unwrap();
             }
         }
         assert_eq!(store.peek().unwrap().entry_count, 3);
@@ -13959,7 +13750,7 @@ mod tests {
             )
             .unwrap();
             for _ in 0..3 {
-                writer.write_entry(make_entry("")).unwrap();
+                writer.write_entry(make_entry()).unwrap();
             }
         }
         assert!(hmac_sidecar_path(&path).exists());
@@ -13992,14 +13783,12 @@ mod tests {
     fn an_earlier_adoption_row_refuses_to_adopt_a_truncated_log_whose_anchor_was_deleted() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
-        open_no_key(path.clone())
-            .write_entry(make_entry(""))
-            .unwrap();
+        open_no_key(path.clone()).write_entry(make_entry()).unwrap();
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert_eq!(count_tip_anchored_rows(&path, "adopted"), 1);
         store.set(None);
@@ -14035,7 +13824,7 @@ mod tests {
                     uuid::Uuid::new_v4().to_string(),
                 ))
                 .unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         truncate_to_entries(&path, 1);
         assert!(!hmac_sidecar_path(&path).exists());
@@ -14074,7 +13863,7 @@ mod tests {
         let profile = "cache-hit-anchor-deleted";
 
         let handle = AuditWriterRegistry::get_or_open_keyed(profile, &path, access()).unwrap();
-        handle.lock().unwrap().write_entry(make_entry("")).unwrap();
+        handle.lock().unwrap().write_entry(make_entry()).unwrap();
         drop(handle);
         store.set(None);
         let len_before = fs::metadata(&path).unwrap().len();
@@ -14114,7 +13903,7 @@ mod tests {
         )
         .unwrap();
         for _ in 0..3 {
-            handle.lock().unwrap().write_entry(make_entry("")).unwrap();
+            handle.lock().unwrap().write_entry(make_entry()).unwrap();
         }
         store.set(None);
         fs::remove_file(hmac_sidecar_path(&path)).unwrap();
@@ -14150,8 +13939,8 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let store = Arc::new(InMemoryTipAnchorStore::new());
         assert_eq!(
@@ -14175,7 +13964,7 @@ mod tests {
         // sidecar. Adoption anchors the file and signs that root.
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert!(!hmac_sidecar_path(&path).exists());
 
@@ -14202,14 +13991,12 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
 
-        // A value an earlier build of this code could have written, and which
-        // `load_anchor` now refuses. Failing closed is right; being unable to
-        // clear it through the repair verb is not, because the only remedy left
-        // would be deleting the keyring entry by hand.
+        // An unparseable zero-count anchor value that `load_anchor` refuses.
+        // Ordinary opens fail closed, while the repair verb clears and replaces it.
         store.set_raw("0:0000000000000000000000000000000000000000000000000000000000000000:0");
 
         // An ordinary open still refuses: the guard must not read a corrupted
@@ -14261,7 +14048,7 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
 
         store.set_failing(true);
@@ -14280,8 +14067,8 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let anchored = store.peek().unwrap();
 
@@ -14293,7 +14080,7 @@ mod tests {
         writer
             .verify_tip_anchor()
             .expect("a writer with no anchor store checks nothing");
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(
             store.peek().unwrap(),
             anchored,
@@ -14308,15 +14095,15 @@ mod tests {
 
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
 
         // The active file's first entry chains off the archive's handoff entry,
         // not the zero block. Reopening must seed from that bridge.
         let mut writer = open_no_key(path.clone());
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
 
         crate::audit_log::verify::verify_log(&path, None)
@@ -14330,7 +14117,7 @@ mod tests {
 
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
         }
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
@@ -14338,7 +14125,7 @@ mod tests {
         // A restart between the rotation and the first append must still write
         // an entry that chains off the handoff.
         let mut writer = open_no_key(path.clone());
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
 
         crate::audit_log::verify::verify_log(&path, None)
@@ -14348,20 +14135,20 @@ mod tests {
     // ── Tip anchor across a rotation ─────────────────────────────────────────
     //
     // A file a rotation created chains its first entry off the outgoing file's
-    // handoff entry, not off the zero block. Every replay the anchor performs —
-    // full-file and tail alike — has to seed from that bridge. These four pin
+    // handoff entry, not off the zero block. Every replay the anchor performs
+    // (full-file and tail alike) has to seed from that bridge. These four pin
     // the branches that a log which has rotated at least once actually reaches;
     // the anchor-current tests above never leave the first file of a chain.
 
-    /// Builds an alpha.6-shaped log: entries, one rotation, more entries, and
-    /// no anchor. Returns nothing in the store.
+    /// Builds an unanchored rotated log: entries, one rotation, more entries,
+    /// and no anchor. Returns nothing in the store.
     fn rotated_log_without_anchor(path: &Path) {
         let mut writer = open_no_key(path.to_path_buf());
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
     }
 
     #[test]
@@ -14404,18 +14191,18 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
             // The rotation left the anchor on the archive's handoff. The first
             // append into the new file lands in the crash window: entry fsynced,
             // anchor not written, so the anchor still names the PREVIOUS
             // generation while the file holds one entry.
             writer.set_skip_tip_anchor_write(true);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert_eq!(
             store.peek().unwrap(),
-            tip_of(&newest_archive(&path)),
+            tip_of(&rotated_archives_newest_first(&path).remove(0)),
             "the failpoint must leave the anchor on the archive's handoff"
         );
         assert_eq!(tip_of(&path).entry_count, 1, "the entry is on disk");
@@ -14443,12 +14230,12 @@ mod tests {
 
         let snapshot = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let snapshot = fs::read(&path).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             snapshot
         };
         fs::write(&path, &snapshot).unwrap();
@@ -14489,8 +14276,8 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
         let anchored = store.peek().unwrap();
         assert_eq!(anchored.entry_count, 2);
@@ -14524,7 +14311,7 @@ mod tests {
         {
             let other = dir.path().join("other.jsonl");
             let mut w = open_no_key(other.clone());
-            w.write_entry(make_entry("")).unwrap();
+            w.write_entry(make_entry()).unwrap();
             drop(w);
             let content = fs::read(&other).unwrap();
             // Break the first entry's link so the file cannot chain from any
@@ -14554,15 +14341,9 @@ mod tests {
 
         // Replace the archive's trailing handoff with an ordinary entry: the
         // shape a planted sibling would have.
-        let archive = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| is_rotated_sibling("test.jsonl", n))
-            })
+        let archive = rotated_archives_newest_first(&path)
+            .into_iter()
+            .next()
             .expect("one archive exists");
         let content = fs::read_to_string(&archive).unwrap();
         let kept: Vec<&str> = content
@@ -14571,7 +14352,7 @@ mod tests {
             .collect();
         fs::write(&archive, format!("{}\n", kept.join("\n"))).unwrap();
 
-        let err = open_no_key_result(path.clone()).unwrap_err();
+        let err = AuditWriter::open(path.clone(), None).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -14582,10 +14363,6 @@ mod tests {
             ),
             "an archive that cannot supply the bridge must refuse: {err:?}"
         );
-    }
-
-    fn open_no_key_result(path: PathBuf) -> Result<AuditWriter, WriterError> {
-        AuditWriter::open(path, None)
     }
 
     // ── The rotation window ──────────────────────────────────────────────────
@@ -14604,10 +14381,10 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let one_entry = fs::read(&path).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
 
         // The instant before the renames: the handoff is appended and the
         // anchor names it. The rollback guard has to be armed here, not
@@ -14635,23 +14412,6 @@ mod tests {
         );
     }
 
-    /// Returns the newest rotated sibling of `path`.
-    fn newest_archive(path: &Path) -> PathBuf {
-        let stem = path.file_name().and_then(|s| s.to_str()).unwrap();
-        let mut archives: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| is_rotated_sibling(stem, n))
-            })
-            .collect();
-        archives.sort();
-        archives.pop().expect("at least one archive")
-    }
-
     #[test]
     fn a_rotation_whose_new_file_anchor_write_was_lost_opens_and_re_anchors() {
         let dir = TempDir::new().unwrap();
@@ -14660,15 +14420,15 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
         }
 
         // Simulate the post-rename anchor write being lost: put the anchor back
         // to the value the rotation left just before the renames, which names
         // the archive's handoff entry.
-        let stranded = tip_of(&newest_archive(&path));
+        let stranded = tip_of(&rotated_archives_newest_first(&path).remove(0));
         assert_eq!(
             stranded.entry_count, 3,
             "the stranded anchor names the archive's handoff: {stranded:?}"
@@ -14700,7 +14460,7 @@ mod tests {
 
         // The first append moves the anchor onto this file's own first entry.
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(store.peek().unwrap().entry_count, 1);
         assert_eq!(stored_value(&store), tip_of(&path).to_keyring_value());
     }
@@ -14713,18 +14473,20 @@ mod tests {
 
         let one_entry = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let one_entry = fs::read(&path).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.force_rotate_for_test().unwrap();
             one_entry
         };
         // The anchor names the archive's handoff, so the rotation-completed rule
-        // is live — but the path holds a rolled-back prefix of the OLD file, not
+        // is live, but the path holds a rolled-back prefix of the OLD file, not
         // the file the rotation created. The rule re-derives the anchor from the
         // file, and the file's first entry does not chain from the archive's
         // handoff, so the replay refuses.
-        store.set(Some(tip_of(&newest_archive(&path))));
+        store.set(Some(tip_of(
+            &rotated_archives_newest_first(&path).remove(0),
+        )));
         fs::write(&path, &one_entry).unwrap();
         let err = open_anchored(&path, &store).unwrap_err();
         assert!(
@@ -14741,8 +14503,8 @@ mod tests {
 
         let pre_rotation = {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             let pre_rotation = fs::read(&path).unwrap();
             // Rotate and stop. Nothing has appended to the new file, which is
             // the moment an anchor meaning "this file is empty" would leave the
@@ -14750,7 +14512,7 @@ mod tests {
             writer.force_rotate_for_test().unwrap();
             pre_rotation
         };
-        let archive = newest_archive(&path);
+        let archive = rotated_archives_newest_first(&path).remove(0);
 
         // Roll the whole directory back to before the rotation: the archive is
         // gone and the path holds the file as it was. Every entry in it is
@@ -14779,16 +14541,16 @@ mod tests {
         // Rotate twice. The snapshot is the directory as it stood right after
         // the FIRST rotation: one archive and an empty active file.
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
-        let first_archive = newest_archive(&path);
+        let first_archive = rotated_archives_newest_first(&path).remove(0);
         let first_archive_bytes = fs::read(&first_archive).unwrap();
         let empty_active = fs::read(&path).unwrap();
 
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
         drop(writer);
-        let second_archive = newest_archive(&path);
+        let second_archive = rotated_archives_newest_first(&path).remove(0);
         assert_ne!(first_archive, second_archive, "two archives exist");
 
         // Restore the pair to its earlier state. Both files are internally
@@ -14817,8 +14579,8 @@ mod tests {
 
         {
             let mut writer = open_anchored(&path, &store).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
 
         // Bytes every reader in this subsystem tolerates but no writer here
@@ -14842,7 +14604,7 @@ mod tests {
         // The next append lands after the blanks, and the anchor names where it
         // actually ends rather than where arithmetic on the writer's own bytes
         // would have put it.
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchored = store.peek().unwrap();
         assert_eq!(anchored.entry_count, 3);
         assert_eq!(
@@ -14874,7 +14636,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
         store.fail_next_writes(1);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(!writer.anchor_behind());
         assert_eq!(store.peek(), Some(tip_of(&path)));
     }
@@ -14886,13 +14648,13 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
         store.set_failing(true);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(writer.anchor_behind());
         let durable = tip_of(&path);
         assert_eq!(writer.entry_count, durable.entry_count);
         assert_eq!(writer.end_offset, durable.end_offset);
         assert_eq!(writer.last_hash, durable.tip_hash);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(
             tip_of(&path).entry_count,
             3,
@@ -14908,7 +14670,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
         store.set_failing(true);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let bytes = fs::read(&path).unwrap();
         let count = writer.entry_count;
         let error = writer.require_anchor_current().unwrap_err();
@@ -14933,9 +14695,9 @@ mod tests {
             let prepared = writer.prepare_entry().unwrap();
             store.fail_next_writes(3);
             let result = if strict {
-                prepared.write_anchored(make_entry("consent"))
+                prepared.write_anchored(make_entry())
             } else {
-                prepared.write(make_entry("consent"))
+                prepared.write(make_entry())
             };
             if strict {
                 assert!(
@@ -14953,7 +14715,7 @@ mod tests {
             writer
                 .prepare_entry()
                 .unwrap()
-                .write_anchored(make_entry("consent"))
+                .write_anchored(make_entry())
                 .is_ok()
         );
     }
@@ -14966,13 +14728,13 @@ mod tests {
         let mut writer = keyed_anchor_writer(&path, &store);
         let at_open = store.writes().len();
         store.set_failing(true);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let before = fs::read(&path).unwrap();
         assert!(writer.require_anchor_current().is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         let repair = tip_of(&path);
         store.set_failing(false);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(store.writes()[at_open..], [repair, tip_of(&path)]);
         assert!(!writer.anchor_behind());
     }
@@ -14983,7 +14745,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         store.set_failing(true);
         writer.force_rotate_for_test().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
@@ -14992,7 +14754,7 @@ mod tests {
         let handoff = tip_of(&archive);
         let writes = store.writes().len();
         store.set_failing(false);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(store.writes()[writes], handoff);
         assert_eq!(store.peek(), Some(tip_of(&path)));
         writer.verify_tip_anchor().unwrap();
@@ -15004,7 +14766,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         store.fail_next_writes(2);
         writer.force_rotate_for_test().unwrap();
         assert!(writer.anchor_behind());
@@ -15033,10 +14795,10 @@ mod tests {
             )
         };
         let writer = acquire().unwrap();
-        writer.lock().unwrap().write_entry(make_entry("")).unwrap();
+        writer.lock().unwrap().write_entry(make_entry()).unwrap();
         let threshold = set_rotation_threshold(&path, 1);
         store.fail_next_writes(4);
-        writer.lock().unwrap().write_entry(make_entry("")).unwrap();
+        writer.lock().unwrap().write_entry(make_entry()).unwrap();
         drop(threshold);
         assert_eq!(tip_of(&path).entry_count, 1);
         store.fail_next_writes(1);
@@ -15122,7 +14884,7 @@ mod tests {
         store.armed.store(true, Ordering::SeqCst);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                writer.write_entry(make_entry("")).unwrap();
+                writer.write_entry(make_entry()).unwrap();
             }))
             .is_err()
         );
@@ -15137,7 +14899,7 @@ mod tests {
     /// unlinked.
     ///
     /// The writer holds one handle for its whole lifetime, and a rename leaves
-    /// that handle on the previous inode — whose tail is exactly the anchored
+    /// that handle on the previous inode, whose tail is exactly the anchored
     /// one, so every content check passes. Rows would then be appended to a file
     /// no path names, lost when the process exits, while the log an operator
     /// reads stayed behind the anchor with nothing refused. The replacement here
@@ -15159,9 +14921,9 @@ mod tests {
         };
 
         let held = acquire().unwrap();
-        held.lock().unwrap().write_entry(make_entry("")).unwrap();
+        held.lock().unwrap().write_entry(make_entry()).unwrap();
         let after_one_entry = fs::read(&path).unwrap();
-        held.lock().unwrap().write_entry(make_entry("")).unwrap();
+        held.lock().unwrap().write_entry(make_entry()).unwrap();
         let anchored_bytes = fs::read(&path).unwrap();
         acquire().expect("an untouched log must still acquire");
 
@@ -15218,7 +14980,7 @@ mod tests {
     ///
     /// Unix only, because it is the unlink itself that is under test: a delete
     /// there removes the name at once while the writer's handle keeps the file
-    /// alive. The same branch — nothing at the path — is covered on every
+    /// alive. The same branch (nothing at the path) is covered on every
     /// platform by the rename-away pins.
     #[cfg(unix)]
     #[test]
@@ -15237,7 +14999,7 @@ mod tests {
         };
 
         let held = acquire().unwrap();
-        held.lock().unwrap().write_entry(make_entry("")).unwrap();
+        held.lock().unwrap().write_entry(make_entry()).unwrap();
         fs::remove_file(&path).unwrap();
 
         let err = acquire().expect_err("a removed log must refuse");
@@ -15313,7 +15075,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchored_len = fs::metadata(&path).unwrap().len();
 
         // Move the log out from under the writer. The handle still names this
@@ -15322,7 +15084,7 @@ mod tests {
         fs::rename(&path, &moved).unwrap();
 
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("an append onto a path the writer no longer holds must refuse");
         assert!(
             matches!(
@@ -15354,7 +15116,7 @@ mod tests {
         // sit after a gap nothing accounts for.
         fs::rename(&moved, &path).unwrap();
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("a latched writer must refuse every later append");
         assert!(
             matches!(
@@ -15408,7 +15170,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchored_len = fs::metadata(&path).unwrap().len();
         fs::rename(&path, dir.path().join("moved.jsonl")).unwrap();
 
@@ -15416,7 +15178,7 @@ mod tests {
         let err = writer
             .write_built(|_| {
                 builds.set(builds.get() + 1);
-                make_entry("")
+                make_entry()
             })
             .expect_err("an append onto a path the writer no longer holds must refuse");
         assert!(
@@ -15435,7 +15197,7 @@ mod tests {
         writer
             .write_built(|_| {
                 later_builds.set(later_builds.get() + 1);
-                make_entry("")
+                make_entry()
             })
             .expect_err("a latched writer refuses");
         assert_eq!(later_builds.get(), 0, "a latched writer builds no row");
@@ -15454,19 +15216,19 @@ mod tests {
         let path = dir.path().join("test.jsonl");
 
         let mut writer = open_no_key(path.clone());
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let moved = dir.path().join("moved.jsonl");
         fs::rename(&path, &moved).unwrap();
 
         writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect("an unanchored writer has no anchor to protect");
     }
 
     /// The writer's own rotation is not a replacement.
     ///
     /// Rotation renames the active file away and creates a new one at the same
-    /// path, which is exactly the shape the identity check refuses — so the
+    /// path, which is exactly the shape the identity check refuses, so the
     /// check has to run before the rotation decision and never inside the
     /// rotation itself, and the handle has to be on the new file before anything
     /// checks again.
@@ -15477,11 +15239,11 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
 
         writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect("the file a rotation created is the file at the path");
         writer
             .verify_tip_anchor()
@@ -15502,14 +15264,14 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
 
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         if let Ok(mut force_path) = FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH.lock() {
             *force_path = Some(path.clone());
         }
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("the forced post-rename create failure must be surfaced");
         assert!(
             matches!(err, WriterError::PartialRotation { .. }),
@@ -15532,7 +15294,7 @@ mod tests {
     /// Removing the entry outright would make the next acquisition open the path
     /// and collide with a lock this very process holds, which reports
     /// `audit.writer_locked` and tells the operator to stop a server that is the
-    /// one asking — the wrong instruction at the moment a log has been replaced.
+    /// one asking: the wrong instruction at the moment a log has been replaced.
     #[test]
     fn an_evicted_writer_still_referenced_answers_the_replacement_not_the_lock() {
         let dir = TempDir::new().unwrap();
@@ -15549,7 +15311,7 @@ mod tests {
         };
 
         let held = acquire().unwrap();
-        held.lock().unwrap().write_entry(make_entry("")).unwrap();
+        held.lock().unwrap().write_entry(make_entry()).unwrap();
         let anchored_bytes = fs::read(&path).unwrap();
 
         let replacement = dir.path().join("replacement.jsonl");
@@ -15578,7 +15340,7 @@ mod tests {
         let err = held
             .lock()
             .unwrap()
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("the holder's own append must refuse");
         assert!(
             matches!(
@@ -15593,7 +15355,7 @@ mod tests {
             "nothing may be appended at the path"
         );
 
-        // Once nothing references the evicted writer the path is opened again —
+        // Once nothing references the evicted writer the path is opened again,
         // and refused, because the refused append anchored the row the wallet
         // owed and no file at this path holds it.
         drop(held);
@@ -15621,8 +15383,8 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let two_rows = fs::metadata(&path).unwrap().len();
 
         // Same inode, fewer bytes.
@@ -15631,7 +15393,7 @@ mod tests {
         fs::write(&path, &one_row[..first_line_end]).unwrap();
 
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("an append onto a truncated log must refuse");
         assert!(
             matches!(
@@ -15665,7 +15427,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let original = fs::read(&path).unwrap();
         OpenOptions::new()
             .append(true)
@@ -15676,7 +15438,7 @@ mod tests {
         let grown = fs::read(&path).unwrap();
         assert_eq!(grown.len(), original.len() + bytes.len());
         for _ in 0..2 {
-            let err = writer.write_entry(make_entry("")).unwrap_err();
+            let err = writer.write_entry(make_entry()).unwrap_err();
             assert!(matches!(err, WriterError::TipAnchorMismatch { reason, .. }
                 if reason == LOG_GREW_REASON));
             assert_eq!(writer.log_diverged, Some(LOG_GREW_REASON));
@@ -15707,14 +15469,14 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let before = fs::read(&path).unwrap();
         writer.set_fail_sync_after_entry_write(true);
-        assert!(writer.write_entry(make_entry("")).is_err());
+        assert!(writer.write_entry(make_entry()).is_err());
         writer.set_fail_sync_after_entry_write(false);
         let written = fs::read(&path).unwrap();
         assert!(written.len() > before.len() && written.ends_with(b"\n"));
-        let err = writer.write_entry(make_entry("")).unwrap_err();
+        let err = writer.write_entry(make_entry()).unwrap_err();
         assert!(matches!(err, WriterError::TipAnchorMismatch { reason, .. }
             if reason == LOG_GREW_REASON));
         assert_eq!(writer.log_diverged, Some(LOG_GREW_REASON));
@@ -15737,11 +15499,11 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let original = fs::read(&path).unwrap();
 
         // A different chain of the same byte length at the same inode: the
-        // writer's own bytes with one character of the request id changed.
+        // writer's own bytes with one byte of a quoted field name changed.
         let mut forged = original.clone();
         let idx = forged
             .windows(2)
@@ -15752,7 +15514,7 @@ mod tests {
         fs::write(&path, &forged).unwrap();
 
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("an append onto an overwritten log must refuse");
         assert!(
             matches!(
@@ -15777,13 +15539,6 @@ mod tests {
         );
     }
 
-    /// Every `fn open*` declaration in `source` that takes a chain-root key
-    /// without an anchor handle, excluding the ones a `cfg` gate keeps out of
-    /// every shipped binary.
-    ///
-    /// Visibility is not part of the predicate: a `pub(crate)` constructor
-    /// reachable from anywhere in this crate opens exactly the same hole as a
-    /// `pub` one.
     /// Returns `true` when `signature` takes an anchor store the caller cannot
     /// omit.
     ///
@@ -15806,6 +15561,10 @@ mod tests {
         required
     }
 
+    /// Every `pub`, `pub(crate)`, or `pub(super)` `fn open*` declaration in
+    /// `source` that takes a chain-root key without an anchor handle, excluding
+    /// declarations behind `#[cfg(any(test, feature = "test-helpers"))]` and
+    /// private helpers not reachable outside this module.
     fn keyed_constructors_without_an_anchor(source: &str) -> Vec<String> {
         let mut offenders = Vec::new();
         for (idx, _) in source.match_indices("fn open") {
@@ -15981,7 +15740,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
 
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchored_bytes = fs::read(&path).unwrap();
 
         // A replacement that is both a different file and over the threshold.
@@ -15995,7 +15754,7 @@ mod tests {
         fs::rename(&replacement, &path).unwrap();
 
         let err = writer
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .expect_err("a replaced log must refuse before anything is archived");
         assert!(
             matches!(
@@ -16005,12 +15764,7 @@ mod tests {
             "the refusal must name the replacement, not the size: {err:?}"
         );
 
-        let archives: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| is_rotated_sibling("audit.jsonl", name))
-            .collect();
+        let archives = rotated_archives_newest_first(&path);
         assert!(
             archives.is_empty(),
             "a refused append must archive nothing: {archives:?}"
@@ -16034,8 +15788,8 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let facts = writer.verified_tip_facts().unwrap();
         let tip = tip_of(&path);
         assert_eq!(
@@ -16072,9 +15826,9 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_anchored(&path, &store).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
-        let handoff = tip_of(&newest_archive(&path));
+        let handoff = tip_of(&rotated_archives_newest_first(&path).remove(0));
         let facts = writer.verified_tip_facts().unwrap();
         assert_eq!(facts.entry_count, 0, "a rotation resets the count");
         assert!(facts.anchor_covers_tip);
@@ -16088,7 +15842,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
         store.fail_next_writes(2);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(writer.anchor_behind());
         let facts = writer.verified_tip_facts().unwrap();
         assert!(facts.anchor_covers_tip);
@@ -16102,9 +15856,9 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         store.fail_next_writes(usize::MAX);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(matches!(
             writer.verified_tip_facts(),
             Err(WriterError::TipAnchorStore(_))
@@ -16121,16 +15875,9 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         super::super::outbox::AuditOutbox::for_log(&path, store.clone())
-            .append(&AuditEntry::new_approval_attested(
-                "PaymentSimulated",
-                "stellar_pay_commit",
-                None,
-                "ABCDEFGHIJKLMNOPQRSTUV",
-                "cli",
-                "queued",
-            ))
+            .append(&consent_row("queued"))
             .unwrap();
         // The drained append and its immediate retry both fail; the write the
         // facts owe the anchor succeeds.
@@ -16150,16 +15897,9 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         super::super::outbox::AuditOutbox::for_log(&path, store.clone())
-            .append(&AuditEntry::new_approval_attested(
-                "PaymentSimulated",
-                "stellar_pay_commit",
-                None,
-                "ABCDEFGHIJKLMNOPQRSTUV",
-                "cli",
-                "queued",
-            ))
+            .append(&consent_row("queued"))
             .unwrap();
         store.fail_next_writes(usize::MAX);
         let facts = writer.verified_tip_facts().unwrap();
@@ -16178,7 +15918,7 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         store.set_failing(true);
         assert!(writer.verified_tip_facts().is_err());
         store.set_failing(false);
@@ -16191,19 +15931,10 @@ mod tests {
         let path = dir.path().join("test.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let outbox = super::super::outbox::AuditOutbox::for_log(&path, store.clone());
         for request_id in ["queued-1", "queued-2"] {
-            outbox
-                .append(&AuditEntry::new_approval_attested(
-                    "PaymentSimulated",
-                    "stellar_pay_commit",
-                    None,
-                    "ABCDEFGHIJKLMNOPQRSTUV",
-                    "cli",
-                    request_id,
-                ))
-                .unwrap();
+            outbox.append(&consent_row(request_id)).unwrap();
         }
         let facts = writer.verified_tip_facts().unwrap();
         assert_eq!(
@@ -16252,9 +15983,11 @@ mod tests {
         ));
         drop(rotation);
 
-        let mut binding =
-            AuditWriter::open_for_carrier_binding(path.clone(), retained_history_access(&store))
-                .unwrap();
+        let mut binding = AuditWriter::open_for_carrier_binding(
+            path.clone(),
+            keyed_access(PRUNE_TEST_KEY, &store),
+        )
+        .unwrap();
         assert!(matches!(
             binding.verified_tip_facts(),
             Err(WriterError::TipAnchorUnavailable)
@@ -16291,7 +16024,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = keyed_anchor_writer(&path, &store);
         let genesis = writer.verified_tip_facts().unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let before = writer.verified_tip_facts().unwrap();
         assert_eq!(genesis.segment_start_hash, before.segment_start_hash);
         writer.force_rotate_for_test().unwrap();
@@ -16299,7 +16032,7 @@ mod tests {
         assert_ne!(rotated.segment_start_hash, before.segment_start_hash);
         assert_eq!(rotated.segment_start_hash, rotated.tip_hash);
         assert_eq!(rotated.entry_count, 0);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(
             writer.verified_tip_facts().unwrap().segment_start_hash,
             rotated.segment_start_hash
@@ -16356,7 +16089,7 @@ mod tests {
 
     /// Appends an untagged forged row chained from the tip of `path`.
     fn forge_untagged(path: &Path) -> String {
-        crate::audit_log::test_helpers::append_forged_entry(path, make_entry(""), |_| None)
+        crate::audit_log::test_helpers::append_forged_entry(path, make_entry(), |_| None)
     }
 
     fn keyed_access(key: [u8; 32], store: &Arc<InMemoryTipAnchorStore>) -> KeyedAuditAccess {
@@ -16375,10 +16108,10 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         drop(writer);
 
         let archive = rotated_archives_newest_first(&path).remove(0);
@@ -16400,8 +16133,8 @@ mod tests {
         ));
 
         let unkeyed = dir.path().join("unkeyed.jsonl");
-        let mut writer = open_anchored(&unkeyed, &store_for_unkeyed()).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        let mut writer = open_anchored(&unkeyed, &Arc::new(InMemoryTipAnchorStore::new())).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
         drop(writer);
         let archive = rotated_archives_newest_first(&unkeyed).remove(0);
@@ -16413,10 +16146,6 @@ mod tests {
         assert!(handoff.get("entry_tag").is_none(), "{handoff}");
     }
 
-    fn store_for_unkeyed() -> Arc<InMemoryTipAnchorStore> {
-        Arc::new(InMemoryTipAnchorStore::new())
-    }
-
     /// The anchor of the row a refused append owed ends where the tagged row
     /// would have ended.
     #[test]
@@ -16425,7 +16154,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let end = writer.end_offset;
         let row = row_of_len(&writer, 1000);
         OpenOptions::new()
@@ -16451,13 +16180,13 @@ mod tests {
         let unkeyed_dir = TempDir::new().unwrap();
         let unkeyed = unkeyed_dir.path().join("unkeyed.jsonl");
         let mut plain = open_no_key(unkeyed.clone());
-        plain.write_entry(make_entry("")).unwrap();
+        plain.write_entry(make_entry()).unwrap();
         let row = row_of_len(&plain, MAX_ROW_BYTES - 10);
 
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
         let before = directory_snapshot(&path);
         let anchor = stored_value(&store);
@@ -16493,14 +16222,14 @@ mod tests {
         {
             let mut writer = open_anchored(&path, &store).unwrap();
             for _ in 0..3 {
-                writer.write_entry(make_entry("")).unwrap();
+                writer.write_entry(make_entry()).unwrap();
             }
         }
         assert_eq!(store.peek().unwrap().entry_count, 3);
         {
             let mut writer = open_no_key(path.clone());
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
 
         drop(open_keyed_anchored(&path, &store));
@@ -16555,7 +16284,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         forge_untagged(&path);
         let anchor = store.peek();
@@ -16577,7 +16306,7 @@ mod tests {
             keyed_access(PRUNE_TEST_KEY, &cached_store),
         )
         .unwrap();
-        handle.lock().unwrap().write_entry(make_entry("")).unwrap();
+        handle.lock().unwrap().write_entry(make_entry()).unwrap();
         forge_untagged(&cached);
         let anchor = cached_store.peek();
         let err = AuditWriterRegistry::get_or_open_keyed(
@@ -16605,7 +16334,7 @@ mod tests {
             let store = Arc::new(InMemoryTipAnchorStore::new());
             drop(open_keyed_anchored(&path, &store));
             assert_eq!(kinds(&path), ["audit_entry_tags_started"]);
-            crate::audit_log::test_helpers::append_forged_entry(&path, make_entry(""), |hash| {
+            crate::audit_log::test_helpers::append_forged_entry(&path, make_entry(), |hash| {
                 tagged_under_other_key
                     .then(|| crate::audit_log::test_helpers::entry_tag_under(&OTHER_TEST_KEY, hash))
             });
@@ -16628,8 +16357,8 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         let (genuine, _) = hashed_rows(&path).remove(1);
         let tag = genuine.entry_tag.clone();
@@ -16653,9 +16382,9 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
             writer.set_skip_tip_anchor_write(true);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert_ne!(store.peek(), Some(tip_of(&path)));
         drop(open_keyed_anchored(&path, &store));
@@ -16701,14 +16430,14 @@ mod tests {
 
         let with_sidecar = dir.path().join("sidecar").join("audit.jsonl");
         open_no_key(with_sidecar.clone())
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .unwrap();
         fs::write(hmac_sidecar_path(&with_sidecar), b"sha256:00").unwrap();
         refuses(&with_sidecar);
 
         let anchored = dir.path().join("anchored").join("audit.jsonl");
         open_no_key(anchored.clone())
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .unwrap();
         drop(open_anchored(&anchored, &Arc::new(InMemoryTipAnchorStore::new())).unwrap());
         assert_eq!(count_tip_anchored_rows(&anchored, "adopted"), 1);
@@ -16723,10 +16452,10 @@ mod tests {
 
         let zero_config = dir.path().join("plain").join("audit.jsonl");
         open_no_key(zero_config.clone())
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .unwrap();
         let mut reopened = open_no_key(zero_config.clone());
-        reopened.write_entry(make_entry("")).unwrap();
+        reopened.write_entry(make_entry()).unwrap();
         assert_eq!(tip_of(&zero_config).entry_count, 2);
     }
 
@@ -16746,10 +16475,10 @@ mod tests {
 
         let legacy = dir.path().join("legacy").join("audit.jsonl");
         open_no_key(legacy.clone())
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .unwrap();
         let mut writer = open_anchored(&legacy, &Arc::new(InMemoryTipAnchorStore::new())).unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
     }
 
     fn open_repair_keyed(path: &Path, store: &Arc<InMemoryTipAnchorStore>) -> AuditWriter {
@@ -16771,7 +16500,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         forge_untagged(&path);
         forge_untagged(&path);
@@ -16844,7 +16573,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         forge_untagged(&path);
         forge_untagged(&path);
@@ -16883,7 +16612,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         forge_untagged(&path);
         crate::audit_log::test_helpers::append_forged_entry(
@@ -16916,8 +16645,8 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         {
             let mut writer = open_keyed_anchored(&path, &store);
-            writer.write_entry(make_entry("")).unwrap();
-            writer.write_entry(make_entry("")).unwrap();
+            writer.write_entry(make_entry()).unwrap();
+            writer.write_entry(make_entry()).unwrap();
         }
         assert!(matches!(
             AuditWriter::open(path.clone(), Some(keyed_access(OTHER_TEST_KEY, &store))),
@@ -17009,21 +16738,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
-        let consent = |request_id: &str| {
-            AuditEntry::new_approval_attested(
-                "PaymentSimulated",
-                "stellar_pay_commit",
-                None,
-                "ABCDEFGHIJKLMNOPQRSTUV",
-                "cli",
-                request_id,
-            )
-        };
         {
             let mut writer = open_keyed_anchored(&path, &store);
             let outbox = super::super::outbox::AuditOutbox::for_log(&path, store.clone());
-            outbox.append(&consent("queued-1")).unwrap();
-            outbox.append(&consent("queued-2")).unwrap();
+            outbox.append(&consent_row("queued-1")).unwrap();
+            outbox.append(&consent_row("queued-2")).unwrap();
             writer.set_skip_outbox_truncate(true);
             assert_eq!(writer.drain_outbox().unwrap(), 2);
         }
@@ -17046,21 +16765,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
-        let consent = |request_id: &str| {
-            AuditEntry::new_approval_attested(
-                "PaymentSimulated",
-                "stellar_pay_commit",
-                None,
-                "ABCDEFGHIJKLMNOPQRSTUV",
-                "cli",
-                request_id,
-            )
-        };
         drop(open_anchored(&path, &store).unwrap());
         super::super::outbox::AuditOutbox::for_log(&path, store.clone())
-            .append(&consent("committed"))
+            .append(&consent_row("committed"))
             .unwrap();
-        let mut planted = serde_json::to_vec(&consent("planted")).unwrap();
+        let mut planted = serde_json::to_vec(&consent_row("planted")).unwrap();
         planted.push(b'\n');
         OpenOptions::new()
             .append(true)
@@ -17156,7 +16865,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         open_keyed_anchored(&path, &store)
-            .write_entry(make_entry(""))
+            .write_entry(make_entry())
             .unwrap();
         forge_untagged(&path);
         let mut repair = open_repair_keyed(&path, &store);
@@ -17197,10 +16906,10 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         let anchor = store.peek();
         writer.set_fail_sync_after_entry_write(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         writer.set_fail_sync_after_entry_write(false);
         let counters = (writer.entry_count, writer.end_offset);
 
@@ -17231,11 +16940,11 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         writer.force_rotate_for_test().unwrap();
         let anchor = store.peek();
         writer.set_fail_sync_after_entry_write(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         writer.set_fail_sync_after_entry_write(false);
         assert!(!hmac_sidecar_path(&path).exists());
 
@@ -17262,7 +16971,7 @@ mod tests {
         arm_appends_before_fault_at_open(path, 0);
         let mut writer = open_keyed_anchored(path, store);
         writer.set_appends_before_fault(None);
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert!(!writer.entry_tags_in_force);
         writer
     }
@@ -17365,7 +17074,7 @@ mod tests {
         let store = Arc::new(InMemoryTipAnchorStore::new());
         let mut writer = open_keyed_anchored(&path, &store);
         writer.set_fail_sync_after_entry_write(true);
-        writer.write_entry(make_entry("")).unwrap_err();
+        writer.write_entry(make_entry()).unwrap_err();
         writer.set_fail_sync_after_entry_write(false);
         let err = writer.require_anchor_current().unwrap_err();
         assert!(
@@ -17376,7 +17085,7 @@ mod tests {
         assert_eq!(writer.log_diverged, None);
         writer.verify_tip_anchor().unwrap();
         writer.require_anchor_current().unwrap();
-        writer.write_entry(make_entry("")).unwrap();
+        writer.write_entry(make_entry()).unwrap();
         assert_eq!(
             kinds(&path),
             [
@@ -17466,6 +17175,13 @@ mod tests {
         );
     }
 
+    fn outbox_lock_is_held(path: &Path) -> bool {
+        matches!(
+            AuditWriterLock::acquire(&super::super::outbox::outbox_lock_path(path)),
+            Err(WriterError::FileLocked)
+        )
+    }
+
     /// A key rotation runs the production steps: it fences the queue, the
     /// key is persisted, and the switch re-signs the lone line under the new
     /// key. It holds the outbox lock from its open through that re-signing.
@@ -17475,7 +17191,7 @@ mod tests {
     /// line.
     #[test]
     fn key_rotation_resigns_the_generation_line_and_recovers() {
-        use super::super::outbox::{outbox_lock_path, outbox_path, test_seam};
+        use super::super::outbox::{outbox_path, test_seam};
         let generation_line = |key: &[u8; 32], g| test_seam::generation_line(key, g);
         let stale_tag = |error: &WriterError| {
             matches!(
@@ -17485,12 +17201,6 @@ mod tests {
                     column: 1,
                     reason: "tagged record whose tag does not verify"
                 }
-            )
-        };
-        let busy = |path: &Path| {
-            matches!(
-                AuditWriterLock::acquire(&outbox_lock_path(path)),
-                Err(WriterError::FileLocked)
             )
         };
         let rotate = |path: &Path, store: &Arc<InMemoryTipAnchorStore>| {
@@ -17524,15 +17234,18 @@ mod tests {
         // under the old key, the fence, and the key write.
         let fence_and_persist = |path: &Path, store: &Arc<InMemoryTipAnchorStore>| {
             let mut rotation = rotate(path, store);
-            assert!(busy(path), "the open retains the outbox lock");
+            assert!(
+                outbox_lock_is_held(path),
+                "the open retains the outbox lock"
+            );
             rotation.require_anchor_current().unwrap();
-            assert!(busy(path), "the anchor check keeps it");
+            assert!(outbox_lock_is_held(path), "the anchor check keeps it");
             rotation.fence_outbox_for_key_change().unwrap();
             assert_eq!(
                 fs::read(outbox_path(path)).unwrap(),
                 test_seam::fence_line(1)
             );
-            assert!(busy(path), "the fence keeps it");
+            assert!(outbox_lock_is_held(path), "the fence keeps it");
             store.set_reload(Ok(Some(OTHER_TEST_KEY)));
             rotation
         };
@@ -17543,7 +17256,10 @@ mod tests {
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&held);
         rotation.before_generation_resign = Some(Box::new(move || {
-            seen.store(busy(&probe), std::sync::atomic::Ordering::SeqCst);
+            seen.store(
+                outbox_lock_is_held(&probe),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             false
         }));
         rotation
@@ -17555,10 +17271,10 @@ mod tests {
             generation_line(&OTHER_TEST_KEY, 1)
         );
         rotation.verify_tip_anchor().unwrap();
-        assert!(busy(&path), "the drain keeps it");
+        assert!(outbox_lock_is_held(&path), "the drain keeps it");
         crate::audit_log::resign_chain_root_sidecars(&path, &OTHER_TEST_KEY).unwrap();
         drop(rotation);
-        assert!(!busy(&path));
+        assert!(!outbox_lock_is_held(&path));
         let mut writer =
             AuditWriter::open(path.clone(), Some(keyed_access(OTHER_TEST_KEY, &store))).unwrap();
         keyed_queue(&path, &store, OTHER_TEST_KEY)
@@ -17654,12 +17370,6 @@ mod tests {
     #[test]
     fn rotation_keeps_enrollment_and_outbox_wait_behavior() {
         use super::super::outbox::{outbox_lock_path, test_seam};
-        let busy = |path: &Path| {
-            matches!(
-                AuditWriterLock::acquire(&outbox_lock_path(path)),
-                Err(WriterError::FileLocked)
-            )
-        };
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let store = Arc::new(InMemoryTipAnchorStore::new());
@@ -17673,11 +17383,11 @@ mod tests {
         let record = store.load_carrier_record().unwrap().unwrap();
         assert_eq!((record.generation, record.retired), (1, None));
         assert!(
-            busy(&path),
+            outbox_lock_is_held(&path),
             "the enrolling rotation retains the outbox lock"
         );
         drop(rotation);
-        assert!(!busy(&path));
+        assert!(!outbox_lock_is_held(&path));
 
         // The first contended attempt reports through the channel; the holder
         // then releases, and the waiting open takes the lock. An open that
@@ -17704,7 +17414,10 @@ mod tests {
             opened
         })
         .unwrap();
-        assert!(busy(&path), "the waiting rotation took the outbox lock");
+        assert!(
+            outbox_lock_is_held(&path),
+            "the waiting rotation took the outbox lock"
+        );
         drop(rotation);
     }
 
@@ -17714,9 +17427,8 @@ mod tests {
     mod settlement_index {
         use super::*;
         use crate::audit_log::reader::row_file_visits::{LOOKUP_WALK, VERIFY_WALK, observe};
-        use crate::audit_log::reader::{
-            ValueActionSettlement, settlement_walk, try_value_action_settlement,
-        };
+        use crate::audit_log::reader::{ValueActionSettlement, try_value_action_settlement};
+        use crate::audit_log::test_helpers::assert_index_matches_walk;
 
         const FRESH: &str = "ff";
 
@@ -17754,18 +17466,6 @@ mod tests {
 
         fn is_owed(answer: &ValueActionSettlement) -> bool {
             matches!(answer, ValueActionSettlement::Owed(_))
-        }
-
-        /// The index answers every hash as the bounded walk does, error text
-        /// included.
-        fn assert_index_matches_walk(writer: &AuditWriter, hashes: &[&str]) {
-            for hash in hashes {
-                assert_eq!(
-                    try_value_action_settlement(writer, hash).map_err(|e| e.to_string()),
-                    settlement_walk(writer, hash).map_err(|e| e.to_string()),
-                    "hash {hash}"
-                );
-            }
         }
 
         /// The lookups of `hashes` read no row file through a walk.
@@ -17920,7 +17620,8 @@ mod tests {
             // A restart rebuilds the same answers from the verification walk.
             drop(writer);
             let mut writer =
-                AuditWriter::open(path.clone(), Some(retained_history_access(&store))).unwrap();
+                AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store)))
+                    .unwrap();
             assert!(owed(&writer, "r3"));
             assert_no_lookup_walk(&writer, &all);
             assert_index_matches_walk(&writer, &all);
@@ -17940,7 +17641,8 @@ mod tests {
             assert_index_matches_walk(&writer, &all);
             drop(writer);
             let writer =
-                AuditWriter::open(path.clone(), Some(retained_history_access(&store))).unwrap();
+                AuditWriter::open(path.clone(), Some(keyed_access(PRUNE_TEST_KEY, &store)))
+                    .unwrap();
             assert!(owed(&writer, "r3"));
             assert_no_lookup_walk(&writer, &all);
             assert_index_matches_walk(&writer, &all);
@@ -18004,7 +17706,7 @@ mod tests {
                     let archives = rotated_archives_newest_first(path);
                     flip_hex_after(&archives[1], "\"entry_tag\":\"");
                 }),
-                ("prune marker", 12, |path| {
+                ("prune marker", MAX_ROTATED_FILES + 2, |path| {
                     let mut marker = read_prune_marker(path).unwrap().unwrap();
                     marker.tag = Some(ZERO_BLOCK_HASH.to_owned());
                     fs::write(
@@ -18026,7 +17728,7 @@ mod tests {
                             AuditWriterRegistry::get_or_open_keyed(
                                 &name,
                                 &path,
-                                retained_history_access(&store),
+                                keyed_access(PRUNE_TEST_KEY, &store),
                             )
                         });
                         assert!(
@@ -18047,8 +17749,10 @@ mod tests {
                         drop(handle);
                         AuditWriterRegistry::remove_for_test(&name);
                         apply(&path);
-                        let opened =
-                            AuditWriter::open(path.clone(), Some(retained_history_access(&store)));
+                        let opened = AuditWriter::open(
+                            path.clone(),
+                            Some(keyed_access(PRUNE_TEST_KEY, &store)),
+                        );
                         // The open's own replay of the newest archive's
                         // handoff refuses a broken bridge before the walk.
                         assert!(
@@ -18087,7 +17791,11 @@ mod tests {
                 "\"tool\":\"stellar_pay_commiT\"",
             );
             let (acquired, visits) = observe(|| {
-                AuditWriterRegistry::get_or_open_keyed(name, &path, retained_history_access(&store))
+                AuditWriterRegistry::get_or_open_keyed(
+                    name,
+                    &path,
+                    keyed_access(PRUNE_TEST_KEY, &store),
+                )
             });
             assert!(matches!(
                 acquired,

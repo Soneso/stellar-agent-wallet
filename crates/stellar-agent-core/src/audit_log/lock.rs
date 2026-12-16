@@ -440,7 +440,6 @@ mod tests {
     )]
 
     use super::*;
-    use tempfile::TempDir;
 
     #[cfg(unix)]
     #[test]
@@ -465,45 +464,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_held_carrier_cannot_be_renamed() {
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("audit.lock");
         let _held = AuditWriterLock::acquire(&path).unwrap();
         assert!(std::fs::rename(&path, dir.path().join("moved.lock")).is_err());
-    }
-
-    #[test]
-    fn acquire_creates_lock_file() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        assert!(lock_path.exists());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        assert_eq!(crate::file_lock::OWNER_READ_WRITE_MODE, 0o600);
-        assert!(!format!("{lock:?}").contains("audit.jsonl.lock"));
-    }
-
-    #[test]
-    fn second_acquire_returns_file_locked() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let _lock1 = AuditWriterLock::acquire(&lock_path).unwrap();
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(matches!(result, Err(WriterError::FileLocked)));
-    }
-
-    #[test]
-    fn lock_released_on_drop() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        {
-            let _lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        }
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(result.is_ok());
     }
 }

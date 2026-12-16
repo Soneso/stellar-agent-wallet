@@ -10,45 +10,23 @@ use crate::audit_log::{
 #[cfg(unix)]
 use crate::audit_log::{lock::Carrier, outbox::OutboxBatch};
 
-#[test]
-#[serial_test::serial]
-fn concurrent_admission_has_one_winner() {
-    use crate::audit_log::consent_evidence::{MAX_EVIDENCE_ENTRIES, RecordState, tests::delivered};
+fn run_concurrent_reservations(
+    path: &Path,
+    store: &Arc<InMemoryTipAnchorStore>,
+) -> [Result<crate::audit_log::consent_evidence::EvidenceReservation, crate::error::WalletError>; 2]
+{
     use std::sync::mpsc;
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (_dir, path, store) = fixture();
-    let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
-    writer.initialize_consent_evidence().unwrap();
-    drop(writer);
-    let batch = crate::audit_log::outbox::OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
-    batch
-        .commit_evidence_change(&path, store.as_ref(), &[0x42; 32], false, |image, _| {
-            image.records = (0..MAX_EVIDENCE_ENTRIES - 1)
-                .map(|n| {
-                    let mut record = delivered(n as u32);
-                    record.state = RecordState::Reserved;
-                    record.digest = [0; 32];
-                    record.generation = 0;
-                    record.sequence = 0;
-                    record
-                })
-                .collect();
-            Ok(())
-        })
-        .unwrap();
-    drop(batch);
+
     let before = store.outbox_item_writes().len();
     let (loaded_tx, loaded_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    test_seam::on_evidence_loaded(&path, move || {
+    test_seam::on_evidence_loaded(path, move || {
         loaded_tx.send(()).unwrap();
         release_rx.recv().unwrap();
     });
     let worker = |identity, done: mpsc::Sender<()>| {
-        let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
+        let outbox = AuditOutbox::for_log_keyed(path, store.clone(), Zeroizing::new([0x42; 32]));
         std::thread::spawn(move || {
             let result = outbox.reserve_evidence(identity, 9_000, 0);
             let _ = done.send(());
@@ -58,18 +36,40 @@ fn concurrent_admission_has_one_winner() {
     let a = worker([254; 32], done_tx.clone());
     loaded_rx.recv().unwrap();
     let contended = release_tx.clone();
-    test_seam::on_contended(&outbox_lock_path(&path), move || {
+    test_seam::on_contended(&outbox_lock_path(path), move || {
         let _ = contended.send(());
     });
     let watched = store.clone();
-    test_seam::on_evidence_loaded(&path, move || {
+    test_seam::on_evidence_loaded(path, move || {
         if watched.outbox_item_writes().len() == before {
             let _ = release_tx.send(());
             done_rx.recv().unwrap();
         }
     });
     let b = worker([255; 32], done_tx);
-    let results = [a.join().unwrap(), b.join().unwrap()];
+    [a.join().unwrap(), b.join().unwrap()]
+}
+
+#[test]
+#[serial_test::serial]
+fn concurrent_admission_has_one_winner() {
+    use crate::audit_log::consent_evidence::{MAX_EVIDENCE_ENTRIES, tests::delivered};
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (_dir, path, store) = evidence_fixture();
+    let seeded: Vec<[u8; 32]> = (0..MAX_EVIDENCE_ENTRIES - 1)
+        .map(|n| delivered(n as u32).identity)
+        .collect();
+    crate::audit_log::test_helpers::seed_reserved_evidence(
+        &path,
+        store.as_ref(),
+        &[0x42; 32],
+        &seeded,
+        9_000,
+    )
+    .unwrap();
+    let results = run_concurrent_reservations(&path, &store);
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         1,
@@ -94,59 +94,21 @@ fn concurrent_admission_has_one_winner() {
 #[test]
 #[serial_test::serial]
 fn concurrent_admission_retains_both_identities() {
-    use crate::audit_log::consent_evidence::{RecordState, tests::delivered};
-    use std::sync::mpsc;
+    use crate::audit_log::consent_evidence::tests::delivered;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let (_dir, path, store) = evidence_fixture();
-    let batch = crate::audit_log::outbox::OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
-    batch
-        .commit_evidence_change(&path, store.as_ref(), &[0x42; 32], false, |image, _| {
-            image.records = (0..10)
-                .map(|n| crate::audit_log::consent_evidence::EvidenceRecord {
-                    digest: [0; 32],
-                    generation: 0,
-                    sequence: 0,
-                    state: RecordState::Reserved,
-                    ..delivered(n)
-                })
-                .collect();
-            Ok(())
-        })
-        .unwrap();
-    drop(batch);
-    let before = store.outbox_item_writes().len();
-    let (loaded_tx, loaded_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    test_seam::on_evidence_loaded(&path, move || {
-        loaded_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-    });
-    let worker = |identity, done: mpsc::Sender<()>| {
-        let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
-        std::thread::spawn(move || {
-            let result = outbox.reserve_evidence(identity, 9_000, 0);
-            let _ = done.send(());
-            result
-        })
-    };
-    let a = worker([254; 32], done_tx.clone());
-    loaded_rx.recv().unwrap();
-    let contended = release_tx.clone();
-    test_seam::on_contended(&outbox_lock_path(&path), move || {
-        let _ = contended.send(());
-    });
-    let watched = store.clone();
-    test_seam::on_evidence_loaded(&path, move || {
-        if watched.outbox_item_writes().len() == before {
-            let _ = release_tx.send(());
-            done_rx.recv().unwrap();
-        }
-    });
-    let b = worker([255; 32], done_tx);
-    let results = [a.join().unwrap(), b.join().unwrap()];
+    let seeded: Vec<[u8; 32]> = (0..10).map(|n| delivered(n).identity).collect();
+    crate::audit_log::test_helpers::seed_reserved_evidence(
+        &path,
+        store.as_ref(),
+        &[0x42; 32],
+        &seeded,
+        9_000,
+    )
+    .unwrap();
+    let results = run_concurrent_reservations(&path, &store);
     assert!(
         results.iter().all(Result::is_ok),
         "both admissions below capacity succeed: {results:?}"
@@ -1942,13 +1904,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
     bytes.push(b'\n');
     fs::write(outbox.path(), &bytes).unwrap();
     let before = fs::read(&path).unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let mut corrupt = prefix.clone();
     let tag_byte = corrupt.len() - 4;
     corrupt[tag_byte] = if corrupt[tag_byte] == b'0' {
@@ -2080,6 +2036,7 @@ fn an_existing_log_without_a_record_refuses() {
         "anchor",
         "tagged active",
         "commitment",
+        "owner item",
         "outbox file",
         "rotated history",
         "retained archive",
@@ -2105,6 +2062,12 @@ fn an_existing_log_without_a_record_refuses() {
             "commitment" => store
                 .store_outbox_state(0, &OutboxState::default())
                 .unwrap(),
+            "owner item" => store
+                .store_outbox_owner_state(
+                    0,
+                    &crate::audit_log::outbox::test_seam::owner_value(1, None),
+                )
+                .unwrap(),
             "outbox file" => fs::write(outbox_path(&path), []).unwrap(),
             "rotated history" => keep_an_intact_rotated_history(&path),
             "retained archive" => retain_only_a_tagged_archive(&path),
@@ -2112,12 +2075,15 @@ fn an_existing_log_without_a_record_refuses() {
         }
         assert!(
             matches!(
-                AuditWriter::open(path, Some(access(&store))),
+                AuditWriter::open(path.clone(), Some(access(&store))),
                 Err(WriterError::CarriersUnbound)
             ),
             "{history}"
         );
         assert_eq!(store.load_carrier_record().unwrap(), None, "{history}");
+        if history == "owner item" {
+            assert!(!outbox_path(&path).exists(), "{history}");
+        }
     }
 }
 
@@ -2272,13 +2238,9 @@ fn a_stale_drain_loses_no_committed_row() {
         attempted.lock().unwrap().take().unwrap(),
         Err(WriterError::CarrierReplaced { .. })
     ));
-    let rows: Vec<AuditEntry> = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    assert!(rows.iter().any(|r| r.request_id == "R"));
-    assert!(!rows.iter().any(|r| r.request_id == "B"));
+    let ids = request_ids(&path);
+    assert!(ids.iter().any(|id| id == "R"));
+    assert!(!ids.iter().any(|id| id == "B"));
 }
 
 #[cfg(unix)]
@@ -2382,26 +2344,6 @@ fn a_stale_appender_after_rebinding_refuses() {
     assert!(!ids.iter().any(|id| id == "stale"));
 }
 
-/// Owner state of generation 0 is keyed evidence: enrollment refuses.
-#[test]
-fn an_owner_item_counts_as_enrollment_evidence() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("audit.jsonl");
-    let store = Arc::new(InMemoryTipAnchorStore::new());
-    store
-        .store_outbox_owner_state(
-            0,
-            &crate::audit_log::outbox::test_seam::owner_value(1, None),
-        )
-        .unwrap();
-    assert!(matches!(
-        AuditWriter::open(path.clone(), Some(access(&store))),
-        Err(WriterError::CarriersUnbound)
-    ));
-    assert_eq!(store.load_carrier_record().unwrap(), None);
-    assert!(!outbox_path(&path).exists());
-}
-
 #[test]
 fn the_carrier_record_round_trips_and_refuses_unknown_fields() {
     let (_dir, _path, store) = fixture();
@@ -2428,12 +2370,7 @@ fn a_reanchor_with_replaced_carriers_warns_without_draining_or_rebinding() {
     let before = fs::read(outbox.path()).unwrap();
     let record = store.load_carrier_record().unwrap();
     replace(&outbox_lock_path(&path));
-    let mut writer = AuditWriter::open_for_reanchor(
-        path.clone(),
-        Some(Zeroizing::new([0x42; 32])),
-        store.clone(),
-    )
-    .unwrap();
+    let mut writer = AuditWriter::open_for_reanchor(path.clone(), key(), store.clone()).unwrap();
     let report = writer.reanchor().unwrap();
     assert!(
         report
@@ -2461,13 +2398,7 @@ fn acknowledging_a_retired_write_preserves_carrier_identities() {
         .unwrap();
     batch.clear().unwrap();
     let before = store.load_carrier_record().unwrap().unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        Some(Zeroizing::new([0x42; 32])),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
         .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
         .unwrap();
@@ -2510,13 +2441,7 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
     batch.clear().unwrap();
     let queued = fs::read(outbox_path(&path)).unwrap();
     let state = store.load_outbox_state(2).unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     let report = writer
@@ -2540,9 +2465,8 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
         OutboxState::default().to_keyring_value()
     );
     drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
-    let ids = request_ids(&path);
-    assert_eq!(ids.iter().filter(|id| *id == "queued").count(), 1);
-    assert_eq!(ids.iter().filter(|id| *id == "delivered").count(), 1);
+    assert_eq!(count_id(&path, "queued"), 1);
+    assert_eq!(count_id(&path, "delivered"), 1);
 }
 
 #[cfg(unix)]
@@ -2714,32 +2638,16 @@ fn an_interrupted_binding_preserves_a_holder_delivery_source_on_orphan_evidence(
 #[cfg(unix)]
 #[test]
 fn an_interrupted_binding_recognizes_a_holder_delivery_before_its_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R"], true, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_replays_a_holder_delivery_before_its_reset() {
-    assert_interrupted_legacy_holder_delivery(&["R"], false, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_recognizes_a_holder_delivery_after_its_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R"], true, true, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_recognizes_two_holder_rows_before_their_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R", "S"], true, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_keeps_holder_delivery_recognized_across_restage_stops() {
-    for step in 2..=4 {
-        assert_interrupted_legacy_holder_delivery(&["R"], true, false, Some(step));
+    for (ids, reset, clear, restage_stop) in [
+        (&["R"][..], true, false, None),
+        (&["R"][..], false, false, None),
+        (&["R"][..], true, true, None),
+        (&["R", "S"][..], true, false, None),
+        (&["R"][..], true, false, Some(2)),
+        (&["R"][..], true, false, Some(3)),
+        (&["R"][..], true, false, Some(4)),
+    ] {
+        assert_interrupted_legacy_holder_delivery(ids, reset, clear, restage_stop);
     }
 }
 
@@ -2830,13 +2738,9 @@ fn assert_interrupted_legacy_holder_delivery(
 #[cfg(unix)]
 #[test]
 fn an_interrupted_binding_refuses_a_source_with_only_its_prefix_delivered() {
-    assert_interrupted_legacy_partial_delivery(0);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_refuses_a_source_with_only_its_suffix_delivered() {
-    assert_interrupted_legacy_partial_delivery(1);
+    for delivered in [0, 1] {
+        assert_interrupted_legacy_partial_delivery(delivered);
+    }
 }
 
 #[cfg(unix)]
@@ -2923,13 +2827,7 @@ fn a_retained_batch_clearing_during_an_interrupted_binding_is_reported_as_a_loss
             .starts_with("audit.outbox_rows_missing")
     );
 
-    let mut acknowledgement = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut acknowledgement = acknowledge_open(&path, &store).unwrap();
     let loss = acknowledgement
         .acknowledge_outbox_loss("retired holder", RevokedCounts::default())
         .unwrap();
@@ -2937,13 +2835,7 @@ fn a_retained_batch_clearing_during_an_interrupted_binding_is_reported_as_a_loss
     let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
     assert_eq!(writer.drain_outbox().unwrap(), 0);
     drop(writer);
-    assert_eq!(
-        request_ids(&path)
-            .iter()
-            .filter(|id| id.as_str() == "R")
-            .count(),
-        1
-    );
+    assert_eq!(count_id(&path, "R"), 1);
     assert_eq!((report.generation, report.carried_rows), (2, 0));
     assert_eq!(
         (loss.expected_rows, loss.found_rows, loss.drained),
@@ -2965,9 +2857,7 @@ fn a_reanchor_reports_a_changed_retired_commitment_without_draining() {
     store
         .store_outbox_state(1, &OutboxState::default())
         .unwrap();
-    let mut writer =
-        AuditWriter::open_for_reanchor(path, Some(Zeroizing::new([0x42; 32])), store.clone())
-            .unwrap();
+    let mut writer = AuditWriter::open_for_reanchor(path, key(), store.clone()).unwrap();
     let report = writer.reanchor().unwrap();
     assert!(
         report

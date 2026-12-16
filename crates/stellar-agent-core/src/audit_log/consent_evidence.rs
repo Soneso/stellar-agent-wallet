@@ -601,18 +601,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn delivered_membership_requires_generation() {
-        altered_delivery_reference("g");
-    }
-
-    #[test]
-    fn delivered_membership_requires_sequence() {
-        altered_delivery_reference("s");
-    }
-
-    #[test]
-    fn delivered_membership_requires_digest() {
-        altered_delivery_reference("digest");
+    fn delivered_membership_requires_generation_sequence_and_digest() {
+        for field in ["g", "s", "digest"] {
+            altered_delivery_reference(field);
+        }
     }
 
     #[allow(
@@ -627,12 +619,17 @@ pub(crate) mod tests {
         select(&slots, generation, &committed, &SCOPE, &KEY)
     }
 
+    fn snapshot_vector_image() -> EvidenceImage {
+        let mut records = vec![delivered(1), EvidenceRecord::legacy_pin([0xab; 32])];
+        records.sort_by_key(|record| record.identity);
+        image(3, records)
+    }
+
     #[test]
     fn snapshot_wire_vector() {
         let pin = EvidenceRecord::legacy_pin([0xab; 32]);
-        let mut records = vec![delivered(1), pin.clone()];
-        records.sort_by_key(|record| record.identity);
-        let image = image(3, records.clone());
+        let image = snapshot_vector_image();
+        let records = &image.records;
         let slot = image.seal(&KEY);
         assert_eq!(slot.len(), 364_668);
         assert_eq!(&slot[..8], b"SAEV0001");
@@ -685,9 +682,7 @@ pub(crate) mod tests {
         let head_rule = "The head is SHA-256 over ASCII `stellar-agent-consent-evidence:v1`, followed by the whole tagged file.";
         assert!(DOC.contains(tag_rule), "documented tag domain and order");
         assert!(DOC.contains(head_rule), "documented head domain and order");
-        let mut records = vec![delivered(1), EvidenceRecord::legacy_pin([0xab; 32])];
-        records.sort_by_key(|record| record.identity);
-        let slot = image(3, records).seal(&KEY);
+        let slot = snapshot_vector_image().seal(&KEY);
         let mut zeroed = slot.clone();
         zeroed[92..124].fill(0);
         let mut mac = Hmac::<Sha256>::new_from_slice(&KEY).unwrap();
