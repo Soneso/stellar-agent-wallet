@@ -114,6 +114,8 @@ import glob
 import pathlib
 import tomllib
 import sys
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
 root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
 features = set()
 for pattern in root["workspace"]["members"]:
@@ -622,6 +624,8 @@ import importlib.util
 import os
 import sys
 
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
 # Loading the check must not leave a __pycache__ directory in the tree. Its
 # dataclasses resolve their module through sys.modules, so the block
 # registers the module there before running it.
@@ -661,6 +665,8 @@ import shlex
 import sys
 import tomllib
 
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
 offline_features = sys.argv[1].split(",")
 vendored_crate = sys.argv[2]
 test_support_crate = sys.argv[3]

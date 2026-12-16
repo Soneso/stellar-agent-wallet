@@ -82,6 +82,7 @@ CASES+=" changelog-only-script"
 CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs"
 CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
 CASES+=" no-suites-usage no-suites-featureless drift-doctest"
+CASES+=" crlf-python-output"
 
 ALWAYS=(docs-style install-surface gate-tool-versions docs-reads)
 RUST=(fmt machete clippy rustdoc)
@@ -2689,6 +2690,52 @@ case_malformed_manifest() {
     cat "$CASE_DIR.out" "$CASE_DIR.err" >&2
     fail "a malformed manifest exited $rc"
   fi
+}
+
+# Runs preflight.sh --list --base main with the flags $2... and writes the
+# list to $1. Requires exit 0 and empty stderr.
+write_list() {
+  local out=$1 rc=0
+  shift
+  "$REAL_BASH" "$SCRIPT_REL" --list --base main "$@" >"$out" 2>"$CASE_DIR.err" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -s "$CASE_DIR.err" ]; then
+    cat "$CASE_DIR.err" >&2
+    fail "preflight.sh --list --base main $* exited $rc"
+  fi
+}
+
+# Commits an edit of path $2 on branch $1 from main. The list with the flags
+# $3... must have the same bytes with and without the PYTHONPATH in CRLF_PATH.
+expect_same_list() {
+  local branch=$1 path=$2
+  shift 2
+  git checkout -q -b "$branch" main
+  edit "$path"
+  git commit -q -a -m edit
+  write_list "$CASE_DIR.expected" "$@"
+  PYTHONPATH=$CRLF_PATH write_list "$CASE_DIR.actual" "$@"
+  if ! cmp -s "$CASE_DIR.expected" "$CASE_DIR.actual"; then
+    diff -u "$CASE_DIR.expected" "$CASE_DIR.actual" >&2 || true
+    fail "a Python that prints CRLF changes the list for $path"
+  fi
+}
+
+# Python on Windows prints CRLF to a text-mode stdout. A sitecustomize.py that
+# does the same here must not change what preflight.sh reads from its blocks.
+case_crlf_python_output() {
+  local CRLF_PATH
+  start_case
+  mkdir "$CASE_DIR.python"
+  cat >"$CASE_DIR.python/sitecustomize.py" <<'PY'
+import sys
+sys.stdout.reconfigure(newline="\r\n")
+PY
+  CRLF_PATH="$CASE_DIR.python${PYTHONPATH:+:$PYTHONPATH}"
+  PYTHONPATH=$CRLF_PATH python3 -c 'print(1)' >"$CASE_DIR.print"
+  printf '1\r\n' | cmp -s - "$CASE_DIR.print" || fail "the emulated Python does not print CRLF"
+  expect_same_list workspace Cargo.toml
+  expect_same_list package crates/stellar-agent-cli/Cargo.toml --no-suites
+  expect_same_list full CONTRIBUTING.md --full
 }
 
 # A check-install-surface.py that does not load stops the planner, and the
