@@ -71,6 +71,16 @@ where
     (code, capture.captured_str())
 }
 
+/// Writes a malformed profile file under the default profile name in `home`.
+///
+/// A command that loads the default profile instead of the requested one
+/// then refuses with the malformed class, not the not-found class.
+pub(crate) fn write_malformed_default_profile(home: &Path) {
+    let profiles = home.join("profiles");
+    std::fs::create_dir_all(&profiles).expect("profile directory");
+    std::fs::write(profiles.join("default.toml"), "not a profile [").expect("default profile");
+}
+
 /// Asserts that the command refused the absent profile, that the capture
 /// holds the refusal event `message` with the loader's not-found class, and
 /// that no captured event carries the requested name.

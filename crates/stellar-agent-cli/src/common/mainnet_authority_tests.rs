@@ -2112,12 +2112,11 @@ async fn canonical_mint_preserves_delivery_readiness_and_entry_order_on_cli_verb
 async fn revoke_through_the_cli(fixture: &MainnetFixture, nonce: &str) {
     crate::common::render::take_rendered_for_test();
     let exit =
-        crate::commands::approve::revoke::run(crate::commands::approve::revoke::RevokeArgs {
+        crate::commands::approve::revoke::run(&crate::commands::approve::revoke::RevokeArgs {
             id: nonce.to_owned(),
             profile: Some(fixture.name.to_owned()),
             output: stellar_agent_core::envelope::OutputFormat::Json,
-        })
-        .await;
+        });
     let rendered = crate::common::render::take_rendered_for_test();
     assert_eq!(exit, 0, "approve revoke: {rendered:?}");
     assert_eq!(rendered.len(), 1, "{rendered:?}");

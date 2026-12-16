@@ -100,7 +100,6 @@
 
 use clap::Args;
 use serde::Serialize;
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     audit_log::{
         AuditBinding, AuditWriter, BindingHistory, PriorAnchoring, ReanchorAcknowledgement,
@@ -115,14 +114,12 @@ use stellar_agent_network::keyring::{
     KeyringAuditBindingStore, KeyringTipAnchorStore, init_platform_keyring_store,
 };
 
-use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render;
 
 use super::super::profile::audit_emit::load_audit_hmac_key;
 
 /// Arguments for the `audit reanchor` subcommand.
 #[derive(Debug, Args)]
-#[non_exhaustive]
 pub struct ReanchorArgs {
     /// Profile whose audit log should be re-anchored.
     ///
@@ -205,25 +202,31 @@ pub(crate) struct ReanchorData {
 ///
 /// Returns `0` on success, `1` on refusal or failure.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the envelope and exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ReanchorArgs) -> i32 {
-    run_with_dependencies(args, load_profile, init_platform_keyring_store).await
+pub fn run(args: &ReanchorArgs) -> i32 {
+    run_with_dependencies(
+        args,
+        |name| {
+            super::load_profile!(
+                name,
+                "stellar_agent::commands::audit::reanchor",
+                "profile access refused for audit reanchor"
+            )
+        },
+        init_platform_keyring_store,
+    )
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
 /// initialiser injected.
 ///
 /// Production callers use [`run`]. Tests substitute an in-memory profile backed
-/// by a temp-dir audit log and a spy initialiser, so the acknowledgement gate and
-/// the repair itself can be driven against a mock keyring store without touching
-/// the OS keychain or a persisted profile file.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+/// by a temp-dir audit log and a no-op initialiser, so the acknowledgement gate
+/// and the repair itself can be driven against a mock keyring store without
+/// touching the OS keychain or a persisted profile file.
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &ReanchorArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -519,21 +522,12 @@ fn reanchor_data(
     }
 }
 
-/// Loads the named profile, reconciled, mapping the failure into the CLI
-/// envelope model.
-fn load_profile(profile_name: &str) -> Result<Profile, WalletError> {
-    load_profile_reconciled(&ResolvedProfileName::from_flag(profile_name)).map_err(|e| {
-        tracing::debug!(error = %e, "profile access refused for audit reanchor");
-        e.to_wallet_error()
-    })
-}
-
 /// Opens the profile's audit writer with the tip-anchor check SKIPPED.
 ///
 /// An ordinary open would refuse on exactly the logs this verb exists to
 /// repair. The writer still takes the exclusive sidecar lock, and
-/// [`AuditWriter::reanchor`] still replays the whole file before moving the
-/// anchor, so a broken chain is refused on its own merits.
+/// [`AuditWriter::reanchor_acknowledging`] still replays the whole file before
+/// moving the anchor, so a broken chain is refused on its own merits.
 ///
 /// A profile with no chain-root key yet opens unkeyed: the anchor is
 /// independent of that key, and refusing would leave an unkeyed log with no
@@ -550,9 +544,10 @@ fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWrit
 
 /// Maps a writer failure into the CLI envelope model.
 ///
-/// Delegates to [`super::audit_writer_error`], which gives a held writer lock
-/// and a tip-anchor mismatch the codes the documentation names for them; every
-/// other failure carries `audit.reanchor_failed`.
+/// Delegates to [`super::audit_writer_error`], which keeps the `audit.*` and
+/// `auth.*` codes it documents, such as `audit.writer_locked`,
+/// `audit.tip_anchor_mismatch` and `audit.carriers_busy`; every other failure
+/// carries `audit.reanchor_failed`.
 fn writer_error(e: &WriterError, profile_name: &str) -> WalletError {
     super::audit_writer_error(e, "audit.reanchor_failed", profile_name)
 }
@@ -648,9 +643,36 @@ mod tests {
         profile
     }
 
-    #[tokio::test]
+    /// The refusal event for an absent profile names the verb under the
+    /// verb's log target and never the requested profile name. The loader
+    /// receives the requested name, not the default one.
+    #[test]
     #[serial]
-    async fn without_the_acknowledgement_nothing_is_written_and_the_exit_code_is_one() {
+    fn absent_profile_refusal_log_omits_the_requested_name() {
+        use crate::common::refusal_log_fixture::{
+            ABSENT_PROFILE_MARKER, assert_refusal_omits_requested_profile,
+            capture_absent_profile_refusal, write_malformed_default_profile,
+        };
+        let (code, logs) = capture_absent_profile_refusal(|home| {
+            write_malformed_default_profile(home);
+            let args = ReanchorArgs {
+                profile: ABSENT_PROFILE_MARKER.to_owned(),
+                acknowledge_rollback: true,
+                acknowledge_binding_change: false,
+                acknowledge_unauthenticated_tail: false,
+            };
+            async move { run(&args) }
+        });
+        assert_refusal_omits_requested_profile(
+            code,
+            &logs,
+            "stellar_agent::commands::audit::reanchor: profile access refused for audit reanchor",
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn without_the_acknowledgement_nothing_is_written_and_the_exit_code_is_one() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -672,7 +694,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 1, "the verb must refuse without the acknowledgement");
         assert_eq!(
@@ -687,9 +709,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn with_the_acknowledgement_the_log_is_repaired_and_the_counter_advances() {
+    fn with_the_acknowledgement_the_log_is_repaired_and_the_counter_advances() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -710,7 +732,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 0, "the repair must succeed");
         assert_eq!(
@@ -1806,9 +1828,9 @@ mod tests {
         .unwrap_or_default()
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn without_the_acknowledgement_the_log_the_anchor_and_the_outbox_are_unchanged() {
+    fn without_the_acknowledgement_the_log_the_anchor_and_the_outbox_are_unchanged() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1839,7 +1861,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 1);
         assert_eq!(store.load_raw().expect("read anchor"), anchor_before);
@@ -1854,9 +1876,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn with_the_acknowledgement_queued_rows_follow_the_repair_row() {
+    fn with_the_acknowledgement_queued_rows_follow_the_repair_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1891,7 +1913,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
         assert_eq!(code, 0);
 
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(&profile.audit_log_path)

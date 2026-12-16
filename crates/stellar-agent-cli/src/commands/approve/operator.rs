@@ -1,4 +1,4 @@
-//! `stellar-agent approve operator` — operator-approval credential
+//! `stellar-agent approve operator`: operator-approval credential
 //! enrollment and removal.
 //!
 //! Manages the dedicated operator-approval credential store
@@ -11,7 +11,7 @@
 //!
 //! # Two enrollment modes
 //!
-//! `enroll` never runs over the network — it either drives a loopback
+//! `enroll` never runs over the network: it either drives a loopback
 //! ceremony itself or imports the result of one that already ran elsewhere.
 //! A WebAuthn credential is bound to its `rp.id` at creation, and a loopback
 //! HTTP origin can only claim `"localhost"` as an effective domain, so which
@@ -28,13 +28,13 @@
 //!   Always produces a `rp_id: "localhost"` credential.
 //! - `--credential-id` / `--public-key` / `--rp-id` / `--label` (all four
 //!   together): for a domain-configured remote listener. Imports the id and
-//!   public key produced by a WebAuthn ceremony run elsewhere — normally the
+//!   public key produced by a WebAuthn ceremony run elsewhere, normally the
 //!   remote listener's own `GET /enroll` page, which has to serve the
 //!   ceremony from `https://<rp_id>` for the resulting credential to bind to
 //!   that domain. This command's job in that mode is only to validate and
 //!   persist the result.
 //!
-//! Either way, enrollment alone grants nothing — the profile's
+//! Either way, enrollment alone grants nothing: the profile's
 //! `[remote_approval] allowed_credentials` list is the separate,
 //! operator-controlled authorization step.
 //!
@@ -85,17 +85,22 @@ use crate::common::{display_available, interrupted};
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 /// Reminder attached to every successful enrollment, in both modes:
-/// enrollment writes to the credential store only — it never touches the
+/// enrollment writes to the credential store only; it never touches the
 /// profile's authorization allowlist.
 const ALLOWLIST_NOTE: &str = "Enrollment does not by itself authorize this credential. Add its id \
      to this profile's [remote_approval] allowed_credentials list to permit it \
      to consent to remote approvals.";
 
+/// Default `--timeout-seconds` of an enrollment ceremony, operator or
+/// approval credential: five minutes for the browser registration and the
+/// terminal confirmation together.
+pub(super) const DEFAULT_ENROLLMENT_TIMEOUT_SECONDS: u64 = 300;
+
 /// Arguments for `stellar-agent approve operator`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub struct OperatorArgs {
-    /// Nested subcommand (`enroll`).
+    /// Nested subcommand (`enroll` or `remove`).
     #[command(subcommand)]
     pub subcommand: OperatorSubcommand,
 }
@@ -176,7 +181,11 @@ pub struct EnrollArgs {
 
     /// Interactive-ceremony timeout in seconds, covering both the browser
     /// registration and the terminal confirmation. Interactive mode only.
-    #[arg(long = "timeout-seconds", value_name = "SECS", default_value_t = 300)]
+    #[arg(
+        long = "timeout-seconds",
+        value_name = "SECS",
+        default_value_t = DEFAULT_ENROLLMENT_TIMEOUT_SECONDS
+    )]
     pub timeout_seconds: u64,
 
     /// Base64url WebAuthn credential id (16-64 raw bytes), from the
@@ -255,11 +264,10 @@ async fn run_enroll(args: EnrollArgs) -> i32 {
         Ok(resolved) => resolved,
         Err(code) => return code,
     };
-    let profile_name = resolved.name.clone();
     if args.interactive {
         run_enroll_interactive(resolved, args).await
     } else {
-        run_enroll_args(profile_name, args).await
+        run_enroll_args(&resolved.name, args)
     }
 }
 
@@ -290,16 +298,42 @@ fn resolve_store_profile(flag: Option<&str>) -> Result<ResolvedProfileName, i32>
 // Argument-import mode
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn run_enroll_args(profile_name: String, args: EnrollArgs) -> i32 {
-    let store_path = match default_operator_approval_credentials_path(&profile_name) {
-        Ok(p) => p,
-        Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("approve.operator_store_unavailable: {e}"),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            return 1;
+/// The operator-credential store file of `profile_name`.
+///
+/// # Errors
+///
+/// Renders `approve.operator_store_unavailable` and returns exit code `1`.
+fn operator_store_path(profile_name: &str) -> Result<std::path::PathBuf, i32> {
+    default_operator_approval_credentials_path(profile_name).map_err(|e| {
+        let err = WalletError::Internal(InternalError::UnexpectedState {
+            detail: format!("approve.operator_store_unavailable: {e}"),
+        });
+        render_json(&Envelope::<()>::err(&err));
+        1
+    })
+}
+
+/// Renders the refusal of a failed operator-credential enrollment and
+/// returns exit code `1`.
+fn enroll_refusal(error: &ApprovalError) -> i32 {
+    let detail = match error {
+        ApprovalError::DuplicateCredentialId { .. } => {
+            "approve.operator_credential_already_enrolled: a credential with this id is already \
+             enrolled for this profile"
+                .to_owned()
         }
+        e => format!("approve.operator_enroll_failed: {e}"),
+    };
+    render_json(&Envelope::<()>::err(&WalletError::Internal(
+        InternalError::UnexpectedState { detail },
+    )));
+    1
+}
+
+fn run_enroll_args(profile_name: &str, args: EnrollArgs) -> i32 {
+    let store_path = match operator_store_path(profile_name) {
+        Ok(p) => p,
+        Err(code) => return code,
     };
 
     let registered_at_unix_ms = match timefmt::now_unix_ms() {
@@ -315,9 +349,7 @@ async fn run_enroll_args(profile_name: String, args: EnrollArgs) -> i32 {
 
     // The `enroll_mode` ArgGroup plus `credential_id_b64url`'s `requires_all`
     // guarantee all four are present together at parse time whenever this
-    // branch runs. Handled defensively (not via `unreachable!()`) so this
-    // function's "never panics" contract holds even if that clap wiring is
-    // ever loosened by mistake.
+    // branch runs.
     let (Some(credential_id_b64url), Some(public_key_sec1_b64), Some(rp_id), Some(label)) = (
         args.credential_id_b64url,
         args.public_key_sec1_b64,
@@ -353,15 +385,6 @@ async fn run_enroll_args(profile_name: String, args: EnrollArgs) -> i32 {
             }));
             0
         }
-        Err(ApprovalError::DuplicateCredentialId { .. }) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: "approve.operator_credential_already_enrolled: a credential with this id \
-                         is already enrolled for this profile"
-                    .to_owned(),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            1
-        }
         Err(ApprovalError::Invalid { reason }) => {
             let err = WalletError::Internal(InternalError::UnexpectedState {
                 detail: format!("approve.operator_credential_invalid: {reason}"),
@@ -369,13 +392,7 @@ async fn run_enroll_args(profile_name: String, args: EnrollArgs) -> i32 {
             render_json(&Envelope::<()>::err(&err));
             1
         }
-        Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("approve.operator_enroll_failed: {e}"),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            1
-        }
+        Err(e) => enroll_refusal(&e),
     }
 }
 
@@ -404,15 +421,9 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
     }
 
     let profile_name = resolved.name.clone();
-    let store_path = match default_operator_approval_credentials_path(&profile_name) {
+    let store_path = match operator_store_path(&profile_name) {
         Ok(p) => p,
-        Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("approve.operator_store_unavailable: {e}"),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            return 1;
-        }
+        Err(code) => return code,
     };
     let store = OperatorApprovalCredentialStore::new(store_path.clone());
 
@@ -465,19 +476,86 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
     report_enrollment_end(end, &store)
 }
 
-/// How the browser phase of the ceremony ended.
-#[derive(Debug)]
-enum CeremonyEnd {
-    /// The server staged a verified registration, or the wait timed out or
-    /// its server failed.
-    Finished(Result<PendingOperatorEnrollment, OperatorEnrollAwaitError>),
-    /// The operator interrupted the wait (Ctrl-C).
-    Interrupted,
+/// The command that runs the shared ceremony. The ceremony's debug lines
+/// carry that command's log target and prefix.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CeremonyLog {
+    /// `approve operator enroll --interactive`.
+    Operator,
+    /// `approve credential enroll`.
+    Credential,
 }
 
-/// How the whole interactive enrollment ended.
+impl CeremonyLog {
+    /// Logs a server shutdown that did not complete cleanly.
+    fn shutdown_failed(self, error: &str) {
+        match self {
+            Self::Operator => tracing::debug!(
+                target: "stellar_agent::commands::approve::operator",
+                error = %error,
+                "approve operator enroll --interactive: shutdown did not complete cleanly"
+            ),
+            Self::Credential => tracing::debug!(
+                target: "stellar_agent::commands::approve::credential",
+                error = %error,
+                "approval credential enrollment: shutdown did not complete cleanly"
+            ),
+        }
+    }
+
+    /// Logs a redirect file or directory that could not be removed.
+    fn cleanup_failed(self, kind: io::ErrorKind) {
+        match self {
+            Self::Operator => tracing::debug!(
+                target: "stellar_agent::commands::approve::operator",
+                { error.kind = ?kind },
+                "approve operator enroll --interactive: redirect file cleanup failed"
+            ),
+            Self::Credential => tracing::debug!(
+                target: "stellar_agent::commands::approve::credential",
+                { error.kind = ?kind },
+                "approval credential enrollment: redirect file cleanup failed"
+            ),
+        }
+    }
+}
+
+/// The handle operations the shared ceremony loop needs, over both the
+/// loopback server and the signed-origin listener.
+pub(super) trait EnrollCeremony {
+    /// The URL the operator opens.
+    fn enroll_url(&self) -> String;
+    /// Waits for the verified registration until `deadline`.
+    async fn await_completion_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError>;
+    /// Stops the server.
+    async fn shutdown(self) -> Result<(), String>;
+}
+
+impl EnrollCeremony for OperatorEnrollHandle {
+    fn enroll_url(&self) -> String {
+        Self::enroll_url(self)
+    }
+
+    async fn await_completion_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+        Self::await_completion_until(self, deadline).await
+    }
+
+    async fn shutdown(self) -> Result<(), String> {
+        Self::shutdown(self)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// How an enrollment ceremony ended.
 #[derive(Debug)]
-enum EnrollmentEnd {
+pub(super) enum EnrollmentEnd {
     /// The operator typed the page's code before the deadline.
     Confirmed(ConfirmedOperatorEnrollment),
     /// No verified registration arrived before the deadline.
@@ -490,27 +568,21 @@ enum EnrollmentEnd {
     Mismatch,
     /// The deadline passed at the prompt.
     Expired,
-    /// The prompt ended without a code: end of input, a read failure, or
-    /// Ctrl-C.
+    /// The prompt ended without a code: end of input or an interrupt.
     Canceled,
+    /// Reading the typed code failed.
+    ReadFailed(io::Error),
 }
 
 /// Runs the started enrollment server until the ceremony ends, then asks for
 /// the confirmation code.
 ///
 /// When `open_browser` is set, opens the enrollment URL through a private
-/// redirect file first; `opener` receives only the file's URL. One deadline,
-/// `timeout` after the open returns, bounds both the wait for a verified
-/// registration and the prompt. The server stops and the redirect file and
-/// its directory are removed as soon as the browser phase ends, an interrupt
-/// included; when the open fails, the URL printed at startup is the handoff.
-///
-/// `interrupt` is watched across both phases. `read_code` reads the typed
-/// line, `Ok(None)` at end of input; it runs only once a registration is
-/// staged, and its future is dropped at the deadline or an interrupt, so a
-/// line it reads after that confirms nothing.
+/// redirect file first; `opener` receives only the file's URL. When the open
+/// fails, the URL printed at startup is the handoff. The ceremony then runs
+/// as [`confirm_registration`] describes.
 async fn enroll_until_done<Code>(
-    mut handle: OperatorEnrollHandle,
+    handle: OperatorEnrollHandle,
     url: &str,
     open_browser: bool,
     opener: impl FnOnce(&str) -> io::Result<()>,
@@ -521,47 +593,75 @@ async fn enroll_until_done<Code>(
 where
     Code: Future<Output = io::Result<Option<String>>>,
 {
-    let browser_handoff = if open_browser {
+    let handoff = if open_browser {
         private_open::open_or_point_to_handoff(url, opener, "the enrollment URL printed above")
     } else {
         None
     };
+    confirm_registration(
+        handle,
+        handoff,
+        timeout,
+        CeremonyLog::Operator,
+        interrupt,
+        read_code,
+    )
+    .await
+}
+
+/// Waits for the verified registration, then asks for the page's code.
+///
+/// One deadline, `timeout` after the browser handoff, bounds both the wait
+/// for a verified registration and the prompt. The server stops and
+/// `handoff`, the redirect file and its directory, is removed as soon as the
+/// browser phase ends, an interrupt included. `log` names the command whose
+/// debug lines report those cleanups.
+///
+/// `interrupt` is watched across both phases. `read_code` reads the typed
+/// line, `Ok(None)` at end of input; it runs only once a registration is
+/// staged, and its future is dropped at the deadline or an interrupt, so a
+/// line it reads after that confirms nothing.
+pub(super) async fn confirm_registration<Handle, Code>(
+    mut handle: Handle,
+    handoff: Option<private_open::PrivateOpen>,
+    timeout: Duration,
+    log: CeremonyLog,
+    interrupt: impl Future<Output = io::Result<()>>,
+    read_code: impl FnOnce() -> Code,
+) -> EnrollmentEnd
+where
+    Handle: EnrollCeremony,
+    Code: Future<Output = io::Result<Option<String>>>,
+{
     let deadline = Instant::now() + timeout;
+    #[cfg(test)]
+    enroll_trace::arm(deadline);
     let interrupt = interrupted(interrupt);
     tokio::pin!(interrupt);
-
-    let ceremony = tokio::select! {
-        result = handle.await_completion_until(deadline) => CeremonyEnd::Finished(result),
-        () = &mut interrupt => CeremonyEnd::Interrupted,
+    let staged = tokio::select! {
+        result = handle.await_completion_until(deadline) => Some(result),
+        () = &mut interrupt => None,
     };
-
-    if let Err(e) = handle.shutdown().await {
-        // Non-fatal: the browser phase has already ended; shutdown failing
-        // here does not change the outcome, and the server can write nothing.
-        tracing::debug!(
-            error = %e,
-            "approve operator enroll --interactive: shutdown did not complete cleanly"
-        );
+    #[cfg(test)]
+    if matches!(staged, Some(Err(OperatorEnrollAwaitError::Timeout))) {
+        enroll_trace::decide("registration");
     }
-    if let Some(handoff) = browser_handoff
+    stop_enrollment(handle, log).await;
+    if let Some(handoff) = handoff
         && let Err(e) = handoff.close()
     {
-        tracing::debug!(
-            error.kind = ?e.kind(),
-            "approve operator enroll --interactive: redirect file cleanup failed"
-        );
+        log.cleanup_failed(e.kind());
     }
-
-    let pending = match ceremony {
-        CeremonyEnd::Finished(Ok(pending)) => pending,
-        CeremonyEnd::Finished(Err(OperatorEnrollAwaitError::Timeout)) => {
-            return EnrollmentEnd::TimedOut;
-        }
-        CeremonyEnd::Finished(Err(error)) => return EnrollmentEnd::Failed(error),
-        CeremonyEnd::Interrupted => return EnrollmentEnd::Interrupted,
+    let pending = match staged {
+        Some(Ok(pending)) => pending,
+        Some(Err(OperatorEnrollAwaitError::Timeout)) => return EnrollmentEnd::TimedOut,
+        Some(Err(error)) => return EnrollmentEnd::Failed(error),
+        None => return EnrollmentEnd::Interrupted,
     };
 
     print_confirmation_prompt(pending.label());
+    #[cfg(test)]
+    enroll_trace::prompt();
     let typed = tokio::select! {
         typed = tokio::time::timeout_at(tokio::time::Instant::from_std(pending.deadline()), read_code()) => typed,
         () = &mut interrupt => return EnrollmentEnd::Canceled,
@@ -569,26 +669,60 @@ where
     let line = match typed {
         Ok(Ok(Some(line))) => line,
         Ok(Ok(None)) => return EnrollmentEnd::Canceled,
-        Ok(Err(error)) => {
-            tracing::debug!(
-                error.kind = ?error.kind(),
-                "approve operator enroll --interactive: reading the confirmation code failed"
-            );
-            return EnrollmentEnd::Canceled;
+        Ok(Err(error)) => return EnrollmentEnd::ReadFailed(error),
+        Err(_elapsed) => {
+            #[cfg(test)]
+            enroll_trace::decide("prompt");
+            return EnrollmentEnd::Expired;
         }
-        Err(_elapsed) => return EnrollmentEnd::Expired,
     };
     match pending.confirm(&line, Instant::now()) {
         Ok(confirmed) => EnrollmentEnd::Confirmed(confirmed),
-        // The confirmation refuses only with a mismatch or the deadline; the
-        // export refusals belong to the mainnet approval export and refuse
-        // like a mismatch if they arise.
-        Err(
-            OperatorEnrollmentConfirmationError::Mismatch
-            | OperatorEnrollmentConfirmationError::WrongPurpose
-            | OperatorEnrollmentConfirmationError::CredentialInvalid,
-        ) => EnrollmentEnd::Mismatch,
+        Err(OperatorEnrollmentConfirmationError::Mismatch) => EnrollmentEnd::Mismatch,
         Err(OperatorEnrollmentConfirmationError::Expired) => EnrollmentEnd::Expired,
+    }
+}
+
+/// Stops the server; a failed shutdown changes no outcome, since the server
+/// writes nothing.
+pub(super) async fn stop_enrollment(handle: impl EnrollCeremony, log: CeremonyLog) {
+    if let Err(error) = handle.shutdown().await {
+        log.shutdown_failed(&error);
+    }
+}
+
+/// Records the ceremony's deadline, prompt and expiry branch for the tests.
+#[cfg(test)]
+pub(super) mod enroll_trace {
+    use std::{cell::Cell, time::Instant};
+
+    thread_local! {
+        static ARMED: Cell<Option<Instant>> = const { Cell::new(None) };
+        static PROMPTED: Cell<bool> = const { Cell::new(false) };
+        static DECIDED: Cell<Option<(tokio::time::Instant, &'static str)>> = const { Cell::new(None) };
+    }
+    pub(in super::super) fn reset() {
+        ARMED.set(None);
+        PROMPTED.set(false);
+        DECIDED.set(None);
+    }
+    pub(super) fn arm(deadline: Instant) {
+        ARMED.set(Some(deadline));
+    }
+    pub(in super::super) fn armed() -> Option<Instant> {
+        ARMED.get()
+    }
+    pub(super) fn prompt() {
+        PROMPTED.set(true);
+    }
+    pub(in super::super) fn prompted() -> bool {
+        PROMPTED.get()
+    }
+    pub(super) fn decide(branch: &'static str) {
+        DECIDED.set(Some((tokio::time::Instant::now(), branch)));
+    }
+    pub(in super::super) fn decided() -> Option<(tokio::time::Instant, &'static str)> {
+        DECIDED.get()
     }
 }
 
@@ -596,6 +730,13 @@ where
 /// code: `0` for a persisted credential, `1` otherwise. Only a confirmed
 /// enrollment writes the store.
 fn report_enrollment_end(end: EnrollmentEnd, store: &OperatorApprovalCredentialStore) -> i32 {
+    if let EnrollmentEnd::ReadFailed(error) = &end {
+        tracing::debug!(
+            target: "stellar_agent::commands::approve::operator",
+            { error.kind = ?error.kind() },
+            "approve operator enroll --interactive: reading the confirmation code failed"
+        );
+    }
     let (code, message) = match end {
         EnrollmentEnd::Confirmed(confirmed) => return persist_confirmed(confirmed, store),
         EnrollmentEnd::TimedOut => (
@@ -621,7 +762,7 @@ fn report_enrollment_end(end: EnrollmentEnd, store: &OperatorApprovalCredentialS
             "approve.operator_enroll_confirmation_expired",
             "the timeout passed before the confirmation code was typed; nothing was enrolled",
         ),
-        EnrollmentEnd::Canceled => (
+        EnrollmentEnd::Canceled | EnrollmentEnd::ReadFailed(_) => (
             "approve.operator_enroll_confirmation_canceled",
             "no confirmation code was typed; nothing was enrolled",
         ),
@@ -655,22 +796,7 @@ fn persist_confirmed(
             ));
             1
         }
-        Err(ApprovalError::DuplicateCredentialId { .. }) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: "approve.operator_credential_already_enrolled: a credential with this id \
-                         is already enrolled for this profile"
-                    .to_owned(),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            1
-        }
-        Err(e) => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("approve.operator_enroll_failed: {e}"),
-            });
-            render_json(&Envelope::<()>::err(&err));
-            1
-        }
+        Err(e) => enroll_refusal(&e),
     }
 }
 
@@ -712,7 +838,7 @@ pub(super) fn confirmation_prompt(label: &str) -> String {
 }
 
 /// Returns the first 8 characters of `id` (or the whole string if shorter)
-/// followed by an ellipsis marker — a short, non-secret preview for the
+/// followed by an ellipsis marker: a short, non-secret preview for the
 /// interactive-enrollment summary. Distinct from the first-5-last-5
 /// redaction used elsewhere in this crate: a preview for a one-shot success
 /// summary has no tamper-evidence requirement to satisfy.
@@ -793,7 +919,7 @@ impl OperatorArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
@@ -861,6 +987,8 @@ mod tests {
     /// ends the wait; the server stops, the file and its directory are
     /// removed, and the command exits `1`. A failed open makes one attempt
     /// with the file URL and leaves nothing behind; `--no-open` opens nothing.
+    /// A failed redirect cleanup or shutdown is logged under the operator
+    /// command's target.
     #[tokio::test(flavor = "current_thread")]
     async fn operator_enroll_uses_private_open() {
         use crate::common::private_open::handoff_probe::HandoffProbe;
@@ -946,6 +1074,46 @@ mod tests {
         assert!(matches!(end, EnrollmentEnd::Interrupted), "{end:?}");
         assert!(probe.launched().is_empty());
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
+
+        // A redirect directory that cannot be removed and a failed shutdown
+        // change no outcome; both are logged under this command's target.
+        let (handle, url, _token) = start_test_enrollment(&dir).await;
+        let redirect = std::cell::RefCell::new(None);
+        let (end, _, logs) =
+            crate::commands::approve::credential::signed_tests::capture_enroll_output(async {
+                let end = enroll_until_done(
+                    handle,
+                    &url,
+                    true,
+                    |file_url: &str| {
+                        let file = url::Url::parse(file_url).unwrap().to_file_path().unwrap();
+                        std::fs::write(file.with_file_name("stray"), b"").unwrap();
+                        *redirect.borrow_mut() = Some(file);
+                        Ok(())
+                    },
+                    ceremony,
+                    async { Ok(()) },
+                    never_typed,
+                )
+                .await;
+                let failing = crate::commands::approve::credential::tests::FailingShutdown;
+                stop_enrollment(failing, CeremonyLog::Operator).await;
+                end
+            })
+            .await;
+        assert!(matches!(end, EnrollmentEnd::Interrupted), "{end:?}");
+        for event in [
+            "redirect file cleanup failed error.kind=",
+            "shutdown did not complete cleanly error=",
+        ] {
+            let line = format!(
+                "stellar_agent::commands::approve::operator: approve operator enroll --interactive: {event}"
+            );
+            assert!(logs.contains(&line), "{logs}");
+        }
+        let directory = redirect.take().unwrap().parent().unwrap().to_owned();
+        std::fs::remove_file(directory.join("stray")).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
     }
 
     /// A code reader the test never answers.
@@ -1070,7 +1238,9 @@ mod tests {
     /// Only the page's code, typed before the deadline, persists the exact
     /// candidate, once. A different or malformed code, end of input, a
     /// read failure, Ctrl-C at the prompt, and the deadline each write
-    /// nothing and exit `1` with their own code.
+    /// nothing and exit `1` with their own code; a read failure is logged
+    /// under the operator command's target. No registration before the
+    /// deadline and a failed server each exit `1` with their own code.
     #[tokio::test(flavor = "current_thread")]
     async fn interactive_enrollment_requires_matching_terminal_code() {
         for (typing, expected) in [
@@ -1105,14 +1275,67 @@ mod tests {
             } else {
                 Duration::from_secs(30)
             };
+            let read_error = matches!(typing, Typing::ReadError);
             let (end, store, _) = interactive_case(&dir, typing, timeout).await;
             crate::common::render::take_rendered_for_test();
-            assert_eq!(report_enrollment_end(end, &store), 1, "{expected}");
+            let mut exit = None;
+            let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+                exit = Some(report_enrollment_end(end, &store));
+            });
+            assert_eq!(exit, Some(1), "{expected}");
+            let read_failed = "stellar_agent::commands::approve::operator: approve operator enroll \
+                               --interactive: reading the confirmation code failed error.kind=";
+            assert_eq!(logs.contains(read_failed), read_error, "{logs}");
             let rendered = crate::common::render::take_rendered_for_test();
             assert_eq!(rendered.len(), 1, "{rendered:?}");
             assert_eq!(rendered[0]["error"]["code"], expected, "{rendered:?}");
             assert!(store.list().unwrap().is_empty(), "{expected}");
         }
+
+        // No registration before the deadline ends with the timeout code; a
+        // server failure renders its own detail. Neither writes the store.
+        let dir = tempfile::tempdir().unwrap();
+        let store = OperatorApprovalCredentialStore::new(dir.path().join("enroll-test.toml"));
+        let (handle, url, _token) = start_test_enrollment(&dir).await;
+        let end = enroll_until_done(
+            handle,
+            &url,
+            false,
+            |_| Ok(()),
+            Duration::from_secs(1),
+            std::future::pending(),
+            never_typed,
+        )
+        .await;
+        assert!(matches!(end, EnrollmentEnd::TimedOut), "{end:?}");
+        crate::common::render::take_rendered_for_test();
+        assert_eq!(report_enrollment_end(end, &store), 1);
+        let failed = EnrollmentEnd::Failed(OperatorEnrollAwaitError::SenderDropped);
+        assert_eq!(report_enrollment_end(failed, &store), 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 2, "{rendered:?}");
+        assert_eq!(
+            rendered[0]["error"]["code"], "approve.operator_enroll_interactive_timeout",
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered[0]["error"]["message"], "no enrollment completed within the timeout",
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered[1]["error"]["code"], "internal.unexpected_state",
+            "{rendered:?}"
+        );
+        let detail = "approve.operator_enroll_interactive_failed: operator-enroll server exited \
+                      before an enrollment completed";
+        assert!(
+            rendered[1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(detail),
+            "{rendered:?}"
+        );
+        assert!(store.list().unwrap().is_empty());
 
         let dir = tempfile::tempdir().unwrap();
         let (end, store, registrar) =
@@ -1502,6 +1725,31 @@ mod tests {
             0,
             "nothing was created"
         );
+    }
+
+    /// A duplicate credential ID reports
+    /// `approve.operator_credential_already_enrolled`, and any other store
+    /// refusal `approve.operator_enroll_failed`.
+    #[test]
+    fn enroll_refusals_name_their_detail_codes() {
+        for (error, code) in [
+            (
+                ApprovalError::DuplicateCredentialId {
+                    credential_id_redacted: "abcde...vwxyz".to_owned(),
+                },
+                "approve.operator_credential_already_enrolled",
+            ),
+            (
+                ApprovalError::WriterLocked,
+                "approve.operator_enroll_failed",
+            ),
+        ] {
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(enroll_refusal(&error), 1);
+            let rendered = crate::common::render::take_rendered_for_test();
+            let message = rendered[0]["error"]["message"].as_str().unwrap();
+            assert!(message.contains(code), "{message}");
+        }
     }
 
     /// `run_remove` edits the store of the profile it resolves: `--profile`

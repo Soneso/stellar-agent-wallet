@@ -45,8 +45,8 @@ use stellar_agent_approval_remote::enroll_listener::{
     SignedEnrollmentConfig, SignedEnrollmentHandle, start_signed_enrollment,
 };
 use stellar_agent_approval_ui::operator_enroll::{
-    OperatorEnrollAwaitError, OperatorEnrollHandle, OperatorEnrollStartError,
-    OperatorEnrollmentConfirmationError, PendingOperatorEnrollment, start_mainnet_approval_enroll,
+    MainnetCredentialExportError, OperatorEnrollAwaitError, OperatorEnrollStartError,
+    PendingOperatorEnrollment, start_mainnet_approval_enroll,
 };
 use stellar_agent_core::approval::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential};
 use stellar_agent_core::envelope::Envelope;
@@ -55,13 +55,18 @@ use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::ResolvedProfileName;
 
-use super::operator::print_confirmation_prompt;
+#[cfg(test)]
+use super::operator::enroll_trace;
+use super::operator::{
+    CeremonyLog, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS, EnrollCeremony, EnrollmentEnd as CeremonyEnd,
+    confirm_registration, stop_enrollment,
+};
 use crate::common::private_open;
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::render_json;
 use crate::common::served_pages::page_identity_for;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
-use crate::common::{display_available, interrupted, validate_path_component_ascii_safe};
+use crate::common::{display_available, validate_path_component_ascii_safe};
 
 /// Guidance names the authored table, or both accepted spellings for first enrollment.
 fn policy_note(table: Option<&str>) -> String {
@@ -168,7 +173,7 @@ pub struct EnrollApprovalCredentialArgs {
     #[arg(
         long = "timeout-seconds",
         value_name = "SECS",
-        default_value_t = 300,
+        default_value_t = DEFAULT_ENROLLMENT_TIMEOUT_SECONDS,
         value_parser = clap::value_parser!(u64).range(1..=600)
     )]
     pub timeout_seconds: u64,
@@ -387,39 +392,6 @@ fn signed_origin_from(
     }
 }
 
-/// The handle operations the shared ceremony loop needs, over both the
-/// loopback server and the signed-origin listener.
-trait EnrollCeremony {
-    /// The URL the operator opens.
-    fn enroll_url(&self) -> String;
-    /// Waits for the verified registration until `deadline`.
-    async fn await_completion_until(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError>;
-    /// Stops the server.
-    async fn shutdown(self) -> Result<(), String>;
-}
-
-impl EnrollCeremony for OperatorEnrollHandle {
-    fn enroll_url(&self) -> String {
-        Self::enroll_url(self)
-    }
-
-    async fn await_completion_until(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
-        Self::await_completion_until(self, deadline).await
-    }
-
-    async fn shutdown(self) -> Result<(), String> {
-        Self::shutdown(self)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
 impl EnrollCeremony for SignedEnrollmentHandle {
     fn enroll_url(&self) -> String {
         Self::enroll_url(self)
@@ -457,49 +429,14 @@ enum EnrollmentEnd {
     Unavailable,
 }
 
-#[cfg(test)]
-mod enroll_trace {
-    use std::{cell::Cell, time::Instant};
-
-    thread_local! {
-        static ARMED: Cell<Option<Instant>> = const { Cell::new(None) };
-        static PROMPTED: Cell<bool> = const { Cell::new(false) };
-        static DECIDED: Cell<Option<(tokio::time::Instant, &'static str)>> = const { Cell::new(None) };
-    }
-    pub(super) fn reset() {
-        ARMED.set(None);
-        PROMPTED.set(false);
-        DECIDED.set(None);
-    }
-    pub(super) fn arm(deadline: Instant) {
-        ARMED.set(Some(deadline));
-    }
-    pub(super) fn armed() -> Option<Instant> {
-        ARMED.get()
-    }
-    pub(super) fn prompt() {
-        PROMPTED.set(true);
-    }
-    pub(super) fn prompted() -> bool {
-        PROMPTED.get()
-    }
-    pub(super) fn decide(branch: &'static str) {
-        DECIDED.set(Some((tokio::time::Instant::now(), branch)));
-    }
-    pub(super) fn decided() -> Option<(tokio::time::Instant, &'static str)> {
-        DECIDED.get()
-    }
-}
-
 /// Delivers the ceremony URL, waits for registration, then asks for the page's code.
 ///
 /// Private mode gives `opener` a redirect file's URL; operator mode prints the
-/// ceremony URL on stderr. One deadline bounds code entry, registration and
-/// the prompt. The server stops and any private handoff closes when the
-/// browser phase ends. `interrupt` covers both phases; `read_code` runs after
-/// registration is staged.
+/// ceremony URL on stderr. The ceremony then runs as
+/// [`confirm_registration`] describes, and a confirmed credential is exported
+/// in its policy form.
 async fn enroll_until_done<Handle, Code>(
-    mut handle: Handle,
+    handle: Handle,
     mode: crate::common::mainnet_presence::OpenMode,
     opener: impl FnOnce(&str) -> io::Result<()>,
     timeout: Duration,
@@ -517,78 +454,39 @@ where
                 error.kind = ?error.kind(),
                 "approval credential enrollment: the browser did not open"
             );
-            stop(handle).await;
+            stop_enrollment(handle, CeremonyLog::Credential).await;
             return EnrollmentEnd::BrowserRequired;
         }
     };
-    let deadline = Instant::now() + timeout;
-    #[cfg(test)]
-    enroll_trace::arm(deadline);
-    let interrupt = interrupted(interrupt);
-    tokio::pin!(interrupt);
-    let staged = tokio::select! {
-        result = handle.await_completion_until(deadline) => Some(result),
-        () = &mut interrupt => None,
-    };
-    #[cfg(test)]
-    if matches!(staged, Some(Err(OperatorEnrollAwaitError::Timeout))) {
-        enroll_trace::decide("registration");
-    }
-    stop(handle).await;
-    if let Err(error) = handoff.map(private_open::PrivateOpen::close).transpose() {
-        tracing::debug!(
-            error.kind = ?error.kind(),
-            "approval credential enrollment: redirect file cleanup failed"
-        );
-    }
-    let pending = match staged {
-        Some(Ok(pending)) => pending,
-        Some(Err(OperatorEnrollAwaitError::Timeout)) => return EnrollmentEnd::Expired,
-        Some(Err(OperatorEnrollAwaitError::CodeExhausted)) => return EnrollmentEnd::CodeExhausted,
-        Some(Err(error)) => {
-            tracing::debug!(error = %error, "approval credential enrollment server failed");
-            return EnrollmentEnd::Unavailable;
-        }
-        None => return EnrollmentEnd::Canceled,
-    };
-    print_confirmation_prompt(pending.label());
-    #[cfg(test)]
-    enroll_trace::prompt();
-    let typed = tokio::select! {
-        typed = tokio::time::timeout_at(tokio::time::Instant::from_std(pending.deadline()), read_code()) => typed,
-        () = &mut interrupt => return EnrollmentEnd::Canceled,
-    };
-    let line = match typed {
-        Ok(Ok(Some(line))) => line,
-        Ok(Ok(None) | Err(_)) => return EnrollmentEnd::Canceled,
-        Err(_elapsed) => {
-            #[cfg(test)]
-            enroll_trace::decide("prompt");
-            return EnrollmentEnd::Expired;
-        }
-    };
-    match pending
-        .confirm(&line, Instant::now())
-        .and_then(|confirmed| confirmed.into_mainnet_policy_credential())
+    match confirm_registration(
+        handle,
+        handoff,
+        timeout,
+        CeremonyLog::Credential,
+        interrupt,
+        read_code,
+    )
+    .await
     {
-        Ok(credential) => EnrollmentEnd::Exported(credential),
-        Err(OperatorEnrollmentConfirmationError::Mismatch) => EnrollmentEnd::Mismatch,
-        Err(OperatorEnrollmentConfirmationError::Expired) => EnrollmentEnd::Expired,
-        Err(
-            OperatorEnrollmentConfirmationError::WrongPurpose
-            | OperatorEnrollmentConfirmationError::CredentialInvalid,
-        ) => EnrollmentEnd::Unavailable,
-    }
-}
-
-/// Stops the server; a failed shutdown changes no outcome, since the server
-/// writes nothing.
-async fn stop(handle: impl EnrollCeremony) {
-    if let Err(error) = handle.shutdown().await {
-        tracing::debug!(
-            error = %error,
-            "approval credential enrollment: shutdown did not complete cleanly"
-        );
+        CeremonyEnd::Confirmed(confirmed) => match confirmed.into_mainnet_policy_credential() {
+            Ok(credential) => EnrollmentEnd::Exported(credential),
+            Err(
+                MainnetCredentialExportError::WrongPurpose
+                | MainnetCredentialExportError::CredentialInvalid,
+            ) => EnrollmentEnd::Unavailable,
+        },
+        CeremonyEnd::TimedOut | CeremonyEnd::Expired => EnrollmentEnd::Expired,
+        CeremonyEnd::Failed(OperatorEnrollAwaitError::CodeExhausted) => {
+            EnrollmentEnd::CodeExhausted
+        }
+        CeremonyEnd::Failed(error) => {
+            tracing::debug!(error = %error, "approval credential enrollment server failed");
+            EnrollmentEnd::Unavailable
+        }
+        CeremonyEnd::Interrupted | CeremonyEnd::Canceled | CeremonyEnd::ReadFailed(_) => {
+            EnrollmentEnd::Canceled
+        }
+        CeremonyEnd::Mismatch => EnrollmentEnd::Mismatch,
     }
 }
 
@@ -692,6 +590,9 @@ pub(crate) mod tests {
     };
     use stellar_agent_approval_ui::operator_enroll::{
         EnrollmentPurpose, start_operator_enroll_server,
+    };
+    use stellar_agent_approval_ui::operator_enroll::{
+        OperatorEnrollHandle, OperatorEnrollmentConfirmationError,
     };
     use stellar_agent_loopback_http::brand::PageIdentity;
 
@@ -866,6 +767,8 @@ pub(crate) mod tests {
         OtherCode,
         /// End of input.
         EndOfInput,
+        /// A failed terminal read.
+        ReadError,
         /// Nothing until the deadline.
         Nothing,
     }
@@ -949,6 +852,7 @@ pub(crate) mod tests {
                         Some(Ok(Some(String::from_utf8(other).unwrap())))
                     }
                     Typing::EndOfInput => Some(Ok(None)),
+                    Typing::ReadError => Some(Err(io::Error::other("terminal read failed"))),
                     Typing::Nothing => None,
                 };
                 if let Some(typed) = typed {
@@ -1403,6 +1307,7 @@ pub(crate) mod tests {
         for (typing, timeout, expected) in [
             (Typing::OtherCode, 30, CONFIRMATION_MISMATCH),
             (Typing::EndOfInput, 30, CANCELED),
+            (Typing::ReadError, 30, CANCELED),
             (Typing::Nothing, 3, EXPIRED),
         ] {
             let (end, _, code) = case(typing, Duration::from_secs(timeout)).await;
@@ -1518,7 +1423,8 @@ pub(crate) mod tests {
     /// holds the bearer URL while the ceremony waits; an interrupt cancels,
     /// stops the server and removes the file and its directory. A failed
     /// open refuses with the browser code, leaves nothing behind, stops the
-    /// server and exports nothing.
+    /// server and exports nothing. A failed shutdown or redirect cleanup is
+    /// logged under the credential command's target.
     #[tokio::test(flavor = "current_thread")]
     async fn credential_enrollment_uses_private_open() {
         let never_typed = || std::future::pending::<io::Result<Option<String>>>();
@@ -1576,6 +1482,75 @@ pub(crate) mod tests {
             "Mainnet consent requires a local browser with WebAuthn user verification; no \
              approval is recorded."
         );
+
+        // A failed shutdown and a redirect directory that cannot be removed
+        // change no outcome; both are logged under this command's target.
+        let redirect = std::cell::RefCell::new(None);
+        let (end, _, logs) = signed_tests::capture_enroll_output(enroll_until_done(
+            FailingShutdown,
+            crate::common::mainnet_presence::OpenMode::Private,
+            |file_url: &str| {
+                let file = url::Url::parse(file_url).unwrap().to_file_path().unwrap();
+                std::fs::write(file.with_file_name("stray"), b"").unwrap();
+                *redirect.borrow_mut() = Some(file);
+                Ok(())
+            },
+            Duration::from_secs(3600),
+            std::future::pending(),
+            never_typed,
+        ))
+        .await;
+        assert!(matches!(end, EnrollmentEnd::Expired), "{end:?}");
+        for event in [
+            "shutdown did not complete cleanly error=",
+            "redirect file cleanup failed error.kind=",
+        ] {
+            let line = format!(
+                "stellar_agent::commands::approve::credential: approval credential enrollment: {event}"
+            );
+            assert!(logs.contains(&line), "{logs}");
+        }
+        let directory = redirect.take().unwrap().parent().unwrap().to_owned();
+        std::fs::remove_file(directory.join("stray")).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+        let (end, _, logs) = signed_tests::capture_enroll_output(enroll_until_done(
+            FailingShutdown,
+            crate::common::mainnet_presence::OpenMode::Private,
+            |_: &str| Err(io::Error::other("no browser")),
+            Duration::from_secs(3600),
+            std::future::pending(),
+            never_typed,
+        ))
+        .await;
+        assert!(matches!(end, EnrollmentEnd::BrowserRequired), "{end:?}");
+        assert!(
+            logs.contains(
+                "stellar_agent::commands::approve::credential: approval credential enrollment: \
+                 shutdown did not complete cleanly"
+            ),
+            "{logs}"
+        );
+    }
+
+    /// A ceremony handle whose registration wait times out at once and whose
+    /// shutdown fails.
+    pub(crate) struct FailingShutdown;
+
+    impl EnrollCeremony for FailingShutdown {
+        fn enroll_url(&self) -> String {
+            "http://localhost:65535/enroll".to_owned()
+        }
+
+        async fn await_completion_until(
+            &mut self,
+            _deadline: Instant,
+        ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+            Err(OperatorEnrollAwaitError::Timeout)
+        }
+
+        async fn shutdown(self) -> Result<(), String> {
+            Err("the listener task did not stop".to_owned())
+        }
     }
 
     /// Registrations over another challenge, from another origin, without
@@ -1757,4 +1732,4 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 #[path = "credential_signed_tests.rs"]
-mod signed_tests;
+pub(super) mod signed_tests;

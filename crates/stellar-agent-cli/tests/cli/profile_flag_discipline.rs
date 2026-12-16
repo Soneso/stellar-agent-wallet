@@ -696,10 +696,8 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         ("commands/profile/halt.rs", "run_resume"),
         ("commands/fees/stats.rs", "resolve_rpc_url"),
         ("commands/mpp.rs", "prune"),
-        ("commands/audit/verify.rs", "resolve_profile_inputs"),
+        ("commands/audit/mod.rs", "load_profile"),
         ("commands/audit/bind_carriers.rs", "run"),
-        ("commands/audit/reanchor.rs", "load_profile"),
-        ("commands/audit/acknowledge_outbox_loss.rs", "load_profile"),
         ("commands/approve/credential.rs", "run_enroll"),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -715,6 +713,9 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         for (index, line) in production.lines().enumerate() {
             if let Some((_, rest)) = line.split_once("fn ") {
                 function = rest.split(['(', '<', ' ']).next().expect("function name");
+            }
+            if let Some((_, rest)) = line.split_once("macro_rules! ") {
+                function = rest.split([' ', '{']).next().expect("macro name");
             }
             let calls = line.matches("::from_flag(").count();
             if calls == 0 {

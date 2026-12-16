@@ -13,7 +13,7 @@ use stellar_agent_smart_account::deployment::{DeployerKeypair, ResolvedFeePerOp}
 use super::common::smart_account_error;
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_error, render_json};
 use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::resolve_deployer_keypair;
 
@@ -60,22 +60,13 @@ impl From<&SaError> for Refusal {
 }
 
 impl Refusal {
-    /// Prints the refusal as an error envelope, or as one line under
-    /// `--output table`, and returns exit code `1`.
+    /// Prints the refusal through [`print_error`]: an error envelope, or one
+    /// line under `--output table`. Returns exit code `1`.
     pub(super) fn print(&self, format: OutputFormat) -> i32 {
-        match format {
-            OutputFormat::Table => {
-                #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-                {
-                    println!(
-                        "Error: {} — {}",
-                        self.code,
-                        sanitize_for_table(&self.message)
-                    );
-                }
-            }
-            _ => render_json(&Envelope::<()>::err_raw(self.code, self.message.as_str())),
-        }
+        print_error(
+            &Envelope::<()>::err_raw(self.code, self.message.as_str()),
+            format,
+        );
         1
     }
 }

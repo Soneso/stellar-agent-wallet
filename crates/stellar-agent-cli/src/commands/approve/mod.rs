@@ -1,6 +1,6 @@
 //! `stellar-agent approve` subcommand group.
 //!
-//! Wallet-owned approval spine — CLI half.
+//! Wallet-owned approval spine: CLI half.
 //!
 //! Provides:
 //! - `stellar-agent approve --id <approval-nonce> --profile <name>`: interactive y/n for a
@@ -137,16 +137,12 @@ pub enum ApproveSubcommand {
 ///
 /// Returns `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
 pub async fn dispatch(args: ApproveArgs) -> i32 {
     match args.subcommand {
-        Some(ApproveSubcommand::Revoke(args)) => revoke::run(args).await,
+        Some(ApproveSubcommand::Revoke(args)) => revoke::run(&args),
         Some(ApproveSubcommand::Gc(gc_args)) => gc::run(gc_args).await,
         Some(ApproveSubcommand::List(list_args)) => list::run(list_args).await,
         Some(ApproveSubcommand::Status(args)) => status::run(args).await,
@@ -165,7 +161,7 @@ impl ApproveArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {

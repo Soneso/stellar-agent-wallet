@@ -1,15 +1,15 @@
-//! `stellar-agent accounts deploy-c` subcommand — smart-account deployment.
+//! `stellar-agent accounts deploy-c` subcommand: smart-account deployment.
 //!
 //! Deploys a new OpenZeppelin smart-account (C-account) contract instance on Soroban
 //! via `CreateContractV2`. Supports two mutually-exclusive deployer-source modes:
 //!
-//! ## Mode A — `--deployer-secret-env <VAR>`
+//! ## Mode A: `--deployer-secret-env <VAR>`
 //!
 //! Reads the deployer S-strkey from the named environment variable. The deployer
 //! G-strkey is derived from the secret; must be pre-funded with at least the
 //! deployment fee.
 //!
-//! ## Mode B — `--sign-with-ledger`
+//! ## Mode B: `--sign-with-ledger`
 //!
 //! Uses a Ledger hardware wallet at the specified `--account-index`. The Ledger
 //! device must have the Stellar app open.
@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Args};
 use rand_core::{OsRng, RngCore};
+use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, NetworkError, ValidationError, WalletError};
@@ -69,21 +70,13 @@ use crate::common::network::{
 use crate::common::profile_access::{
     injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_error, render_json};
 use crate::common::signer_ceremony::{record_mlock_degradation, resolve_deployer_keypair};
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Default base fee per operation in stroops.
-///
-/// 100 stroops is the universal Stellar SDK default for the profile-default choice.
-/// Soroban resource fees are computed by simulation and added by `prepare_transaction`;
-/// this constant is only the base fee applied before simulation. Pass `--fee auto`
-/// to select a fee via `getFeeStats` percentile (p95 default).
-const DEFAULT_FEE_STROOPS: u32 = 100;
 
 /// Default submission timeout in seconds.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
@@ -94,14 +87,14 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 /// Arguments for the `accounts deploy-c` subcommand.
 ///
-/// Three mutually-exclusive deployer-source modes; one required (clap enforces).
+/// Two mutually-exclusive deployer-source modes; one required (clap enforces).
 /// One required initial-signer flag. Optional salt override; default is fresh-random.
 ///
 /// # Clap arg-groups
 ///
-/// - `deployer_group` — exactly one of `--deployer-secret-env`,
+/// - `deployer_group`: exactly one of `--deployer-secret-env`,
 ///   `--sign-with-ledger`. Required.
-/// - `salt_group` — at most one of `--salt-hex`, `--salt-random`
+/// - `salt_group`: at most one of `--salt-hex`, `--salt-random`
 ///   (default `--salt-random` if neither is specified).
 #[non_exhaustive]
 #[derive(Debug, Args)]
@@ -280,7 +273,7 @@ pub struct DeployCArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// run — main dispatch
+// run: main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the `accounts deploy-c` subcommand.
@@ -289,10 +282,6 @@ pub struct DeployCArgs {
 /// delegates to `deploy_smart_account`. Renders the result per `args.output`.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns `Err` — all errors are captured into the envelope and the exit code.
 ///
 /// # Panics
 ///
@@ -352,7 +341,7 @@ where
     // directly against the args (before any registry/credential resolution)
     // so the refusal fires fast and independent of whether the referenced
     // verifier/credential actually resolves. Mirrors the `smart-account
-    // rules create` external-only refusal precedent — a hard refusal, not a
+    // rules create` external-only refusal precedent: a hard refusal, not a
     // warning.
     let genesis_is_external_shaped = args.signer_webauthn.is_some()
         || args.signer_ed25519.is_some()
@@ -372,7 +361,7 @@ where
     // `signer_external` is non-None, enforced by the `genesis_signer_source`
     // ArgGroup at parse time.
     let (initial_signer_display, genesis_signer_scval_override) =
-        match resolve_genesis_signer_source(args, &context, &resolved.name).await {
+        match resolve_genesis_signer_source(args, &context, &resolved.name) {
             Ok(pair) => pair,
             Err(e) => {
                 let envelope = Envelope::<()>::err(&e);
@@ -430,7 +419,7 @@ where
     let resolved_fee = if args.dry_run {
         // dry-run: no network access; fee resolution skipped.
         ResolvedFeePerOp {
-            stroops: DEFAULT_FEE_STROOPS,
+            stroops: DEFAULT_CLASSIC_FEE_STROOPS,
             percentile_label: "profile_default".to_owned(),
         }
     } else {
@@ -454,7 +443,9 @@ where
             }
         };
 
-        match resolve_classic_fee_selection(&fee_client, DEFAULT_FEE_STROOPS, fee_choice).await {
+        match resolve_classic_fee_selection(&fee_client, DEFAULT_CLASSIC_FEE_STROOPS, fee_choice)
+            .await
+        {
             Ok(sel) => ResolvedFeePerOp {
                 stroops: sel.per_op_stroops,
                 percentile_label: sel.selected_fee_percentile,
@@ -517,17 +508,15 @@ where
                 dry_run = args.dry_run,
                 "deploy-c: smart-account deployment complete"
             );
-            let envelope = Envelope::ok(result.clone());
-            print_success(&result, &envelope, args.output);
+            print_success(result, args.output);
             0
         }
         Err(e) => {
             // Map SaError to WalletError::SmartAccount, preserving the typed
             // wire code in the JSON envelope. WalletError::SmartAccount carries
-            // wire_code: &'static str from SaError::wire_code() so the envelope
+            // wire_code: &'static str from SaError::wire_code(), so the envelope
             // emits "sa.deployment_failed" (or any other sa.* code) in the
-            // "error.code" field, rather than collapsing all SaError variants
-            // into a single validation code and losing the discriminant.
+            // "error.code" field.
             let err = WalletError::SmartAccount {
                 wire_code: e.wire_code(),
                 message: e.to_string(),
@@ -618,7 +607,7 @@ fn open_profile_audit_writer_via_registry(
 /// lookup failure, or missing verifier registration; wraps
 /// [`SaError`](stellar_agent_smart_account::error::SaError) encode failures
 /// as [`WalletError::SmartAccount`].
-async fn resolve_genesis_signer_source(
+fn resolve_genesis_signer_source(
     args: &DeployCArgs,
     context: &NetworkContext,
     profile_name: &str,
@@ -648,14 +637,13 @@ async fn resolve_genesis_signer_source(
                 }
             })?;
 
-        let profile = profile_name;
-        validate_path_component_ascii_safe(profile).map_err(|reason| {
+        validate_path_component_ascii_safe(profile_name).map_err(|reason| {
             WalletError::Validation(ValidationError::address_check(format!(
                 "the profile name is not a valid profile name: {reason}"
             )))
         })?;
-        let creds_mgr =
-            CredentialsManager::from_defaults_readonly(profile, "localhost").map_err(|e| {
+        let creds_mgr = CredentialsManager::from_defaults_readonly(profile_name, "localhost")
+            .map_err(|e| {
                 WalletError::Validation(ValidationError::address_check(format!(
                     "could not open passkeys registry: {e}"
                 )))
@@ -768,7 +756,7 @@ async fn resolve_genesis_signer_source(
 /// if `--salt-hex` is provided but is not valid 64-char lowercase hex.
 fn resolve_salt(args: &DeployCArgs) -> Result<[u8; 32], WalletError> {
     if let Some(hex) = &args.salt_hex {
-        decode_hex32(hex).map_err(|()| {
+        stellar_agent_core::hex::decode_hex32(hex).map_err(|_| {
             WalletError::Validation(ValidationError::ConfigInvalid {
                 component: "--salt-hex",
                 reason: format!(
@@ -785,24 +773,11 @@ fn resolve_salt(args: &DeployCArgs) -> Result<[u8; 32], WalletError> {
     }
 }
 
-/// Decodes a 64-char hex string into exactly 32 bytes.
-///
-/// Delegates to [`stellar_agent_core::hex::decode_hex32`].
-///
-/// Returns `Err(())` for backwards compatibility with `resolve_salt`'s error mapping.
-fn decode_hex32(hex: &str) -> Result<[u8; 32], ()> {
-    stellar_agent_core::hex::decode_hex32(hex).map_err(|_| ())
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn print_success(
-    result: &DeploymentResult,
-    envelope: &Envelope<DeploymentResult>,
-    format: OutputFormat,
-) {
+fn print_success(result: DeploymentResult, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
             use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -847,21 +822,7 @@ fn print_success(
                 );
             }
         }
-        _ => render_json(envelope),
-    }
-}
-
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(err) = &envelope.error {
-                let safe_msg = sanitize_for_table(&err.message);
-                println!("Error: {} — {}", err.code, safe_msg);
-            }
-        }
-        _ => render_json(envelope),
+        _ => render_json(&Envelope::ok(result)),
     }
 }
 
@@ -1088,6 +1049,18 @@ mod tests {
         );
     }
 
+    /// A `--salt-hex` of 64 hex characters decodes to its 32 bytes; any other
+    /// value refuses with `validation.config_invalid`.
+    #[test]
+    #[serial]
+    fn resolve_salt_decodes_or_refuses_the_salt_hex() {
+        let (mut args, _env_guard) = deploy_args(None, true);
+        assert_eq!(resolve_salt(&args).unwrap(), [0x11; 32]);
+        args.salt_hex = Some("zz".repeat(32));
+        let error = resolve_salt(&args).unwrap_err();
+        assert_eq!(error.code(), "validation.config_invalid");
+    }
+
     /// `--signer-external` without `--signer-key-data` is a clap grammar
     /// error (the `requires` constraint), not a runtime refusal.
     #[test]
@@ -1234,6 +1207,7 @@ mod tests {
 
         let (args, _env_guard) = deploy_args(Some("deploy-c-audit-dry-run-test".to_owned()), true);
         let profile_for_loader = profile.clone();
+        crate::common::render::take_rendered_for_test();
         let code = run_with_dependencies(
             &args,
             move |name| {
@@ -1245,6 +1219,9 @@ mod tests {
         .await;
 
         assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert_eq!(rendered[0]["data"]["salt_hex"], "11".repeat(32));
         assert!(
             profile.audit_log_path.exists(),
             "profile-backed dry-run should still open the audit writer"
@@ -1341,9 +1318,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn deploy_c_webauthn_source_enforces_key_and_id_bounds() {
+    fn deploy_c_webauthn_source_enforces_key_and_id_bounds() {
         use stellar_agent_smart_account::verifiers::VerifierRegistry;
         use stellar_xdr::{ScBytes, ScVal, ScVec};
 
@@ -1391,9 +1368,8 @@ mod tests {
             let expected_bytes = [valid_key.as_slice(), id.as_slice()].concat();
             write_cred(Some(&valid_key_b64), &id_b64);
 
-            let (label, scval_opt) = resolve_genesis_signer_source(&args, &net_ctx, profile_name)
-                .await
-                .unwrap();
+            let (label, scval_opt) =
+                resolve_genesis_signer_source(&args, &net_ctx, profile_name).unwrap();
             assert_eq!(label, "genesis-pk");
             let elems = match scval_opt.expect("External ScVal") {
                 ScVal::Vec(Some(ScVec(elems))) => Some(elems),
@@ -1441,7 +1417,6 @@ mod tests {
         ] {
             write_cred(key_b64, id_b64);
             let err = resolve_genesis_signer_source(&args, &net_ctx, profile_name)
-                .await
                 .expect_err("deploy-c must reject malformed passkey");
             assert_eq!(err.code(), "validation.address_invalid");
             assert_eq!(

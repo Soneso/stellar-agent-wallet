@@ -479,6 +479,47 @@ fn approval_reports_hold_no_unsaved_profile() {
     );
 }
 
+/// An approval store that does not open refuses `approve list` and `approve
+/// gc` with the store-open code; `approve list --output table` prints the
+/// refusal as one `Error:` line.
+#[test]
+#[serial]
+fn approval_reports_refuse_a_store_that_does_not_open() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), "http://127.0.0.1:1");
+    let approvals = home.path().join("approvals");
+    std::fs::create_dir_all(&approvals).expect("approval directory");
+    let store = approvals.join(format!("{PROFILE}.toml"));
+    std::fs::write(&store, "not an approval store [").expect("store file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+    for verb in ["list", "gc"] {
+        let output = run(
+            home.path(),
+            &["approve", verb, "--profile", PROFILE],
+            "pretty",
+        );
+        let error = error_of(&output);
+        assert_eq!(error["code"], "approval.store_open_failed", "{verb}");
+    }
+    let table = run(
+        home.path(),
+        &["approve", "list", "--profile", PROFILE, "--output", "table"],
+        "pretty",
+    );
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert_eq!(table.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.starts_with("Error: approval.store_open_failed — "),
+        "{stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
 /// A refused asset stays out of the trustline refusal event.
 #[test]
 #[serial]
@@ -1095,6 +1136,73 @@ fn deploy_c_audit_event_holds_no_path() {
             "{log_format}"
         );
     }
+}
+
+/// `deploy-c --output table` prints a dry-run deployment as redacted lines
+/// and a refusal as one `Error:` line with the envelope's code and message.
+#[test]
+#[serial]
+fn deploy_c_table_output_prints_the_result_and_the_refusal() {
+    use stellar_agent_core::hex::redact_hex_first8_last8;
+    use stellar_agent_core::observability::redact_strkey_first5_last5;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), "http://127.0.0.1:1");
+    let signer = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+    let deploy = |salt: &str, output: &str| {
+        run(
+            home.path(),
+            &[
+                "accounts",
+                "deploy-c",
+                "--profile",
+                PROFILE,
+                "--initial-signer",
+                signer.as_str(),
+                "--deployer-secret-env",
+                SECRET_VAR,
+                "--salt-hex",
+                salt,
+                "--dry-run",
+                "--output",
+                output,
+            ],
+            "pretty",
+        )
+    };
+    let salt = "11".repeat(32);
+    let data = data_of(&deploy(&salt, "json"));
+    let text = |field: &str| data[field].as_str().expect(field).to_owned();
+    let uploaded = if data["wasm_uploaded"] == true {
+        "yes"
+    } else {
+        "no"
+    };
+    let expected = format!(
+        "Smart account deployed: {}  (deployer {})\n  salt_hex   {}\n  wasm_hash  {}  \
+         (uploaded: {uploaded})\n  tx_hash    (dry-run)\n  ledger     (dry-run)\n  fee/op     \
+         {} stroops  ({})\n",
+        redact_strkey_first5_last5(&text("smart_account")),
+        redact_strkey_first5_last5(&text("deployer_pubkey")),
+        redact_hex_first8_last8(&salt),
+        redact_hex_first8_last8(&text("wasm_hash")),
+        data["selected_fee_per_op_stroops"],
+        text("selected_fee_percentile"),
+    );
+    let table = deploy(&salt, "table");
+    assert_eq!(table.status.code(), Some(0), "{table:?}");
+    assert_eq!(String::from_utf8_lossy(&table.stdout), expected);
+
+    let error = error_of(&deploy("zz", "json"));
+    let table = deploy("zz", "table");
+    assert_eq!(table.status.code(), Some(1), "{table:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&table.stdout),
+        format!(
+            "Error: {} — {}\n",
+            error["code"].as_str().expect("code"),
+            error["message"].as_str().expect("message")
+        )
+    );
 }
 
 const UNUSED_RULE_SIGNER: &str = "RULE_CREATE_SIGNER_SENTINEL_REMOVED";

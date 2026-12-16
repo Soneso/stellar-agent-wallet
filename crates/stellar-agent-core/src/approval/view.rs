@@ -17,6 +17,10 @@ use super::attest::{ClassicEntry, classic_summary_for_entry};
 use super::rule_proposal::ContextRuleProposalSnapshot;
 use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_hash};
 
+/// Number of leading hex characters of a toolset package's SHA-256 that an
+/// approval summary shows.
+pub const PACKAGE_SHASUM_DISPLAY_LEN: usize = 12;
+
 /// Read-only, non-secret view of a single pending approval entry.
 ///
 /// Never carries raw secret material: `SignWithPasskey` / `RegisterPasskey`
@@ -911,7 +915,10 @@ impl PendingApprovalView {
                     toolset_name: toolset_name.clone(),
                     install_id: install_id.clone(),
                     package_version: package_version.clone(),
-                    package_shasum_short: package_shasum.chars().take(12).collect(),
+                    package_shasum_short: package_shasum
+                        .chars()
+                        .take(PACKAGE_SHASUM_DISPLAY_LEN)
+                        .collect(),
                     capability: capability.clone(),
                     destination: destination.clone(),
                     destination_redacted: redact_g_strkey(destination),

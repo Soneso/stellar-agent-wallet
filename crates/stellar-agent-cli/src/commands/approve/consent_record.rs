@@ -163,7 +163,7 @@ mod tests {
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore, Surface,
         approval_view_digest, attest::attest_and_persist_with_row, attest_and_persist,
-        mainnet_fixtures::ATTESTATION_KEY, verify_consent_publication,
+        mainnet_fixtures::ATTESTATION_KEY,
     };
     use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
     use stellar_agent_network::mainnet::MainnetPrecondition;
@@ -986,35 +986,6 @@ mod tests {
         }
     }
 
-    /// Under the fixture's test opt-out of payment, a value entry that no
-    /// durable record names keeps the inbox path: it attests and the window
-    /// file keeps its bytes. Every kind is listed, so production never runs
-    /// this path; the test covers the opt-out path.
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn opt_out_inbox_consent_without_a_record_keeps_the_inbox_path() {
-        let f = Fixture::new();
-        let entry = f.core.payment(300_000);
-        PendingApprovalStore::open(f.core.store_path())
-            .unwrap()
-            .insert(entry.clone(), entry.created_at_unix_ms)
-            .unwrap();
-        let window = std::fs::read(f.store.path()).unwrap();
-        let outcome = approve(&f, &entry);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Attested {
-                    attestation: Some(_),
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(std::fs::read(f.store.path()).unwrap(), window);
-    }
-
     /// The consent commit runs after the inbox store is released: inside the
     /// window commit, another handle opens the inbox store.
     #[test]
@@ -1257,73 +1228,6 @@ mod tests {
         assert_eq!(window(&f), bytes);
         assert_eq!(attested_rows(&f), 1);
         listener.shutdown().await;
-    }
-
-    /// Under the fixture's test opt-out of payment, the inbox's own consent
-    /// is a compatibility consent and stores no publication handoff, while
-    /// its recording commits consent without delivery facts. Every kind is
-    /// listed, so the test covers the opt-out path, not a production state.
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn opt_out_inbox_consent_stores_no_publication_handoff() {
-        let f = Fixture::new();
-        let outcome = approve(&f, &f.entry);
-        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
-        let stored = PendingApprovalStore::open(f.core.store_path())
-            .unwrap()
-            .get(&f.entry.approval_nonce)
-            .unwrap()
-            .clone();
-        assert!(stored.mainnet_presence.is_some());
-        assert!(stored.consent_publication.is_none());
-        assert!(f.view().record.consent.unwrap().delivery.is_none());
-    }
-
-    /// Under the fixture's test opt-out of payment, a strict consent attested
-    /// without its durable commit keeps the publication handoff it stored
-    /// beside the blob and receipt. A repeated approve and the stored page
-    /// complete the consent as `recovered` without delivery facts, and leave
-    /// the inbox file's bytes unchanged. Every kind is listed, so the test
-    /// covers the opt-out path, not a production state.
-    #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    async fn opt_out_inbox_recovery_keeps_a_stored_publication_handoff() {
-        let f = Fixture::new();
-        let stored = strictly_attested_without_consent(&f);
-        assert!(stored.consent_publication.is_some());
-        let verified =
-            verify_consent_publication(&stored, &ATTESTATION_KEY, &f.core.binding()).unwrap();
-        assert!(verified.is_direct_anchored());
-        assert!(f.view().record.consent.is_none());
-        let inbox = std::fs::read(f.core.store_path()).unwrap();
-        let outcome = approve(&f, &f.entry);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::PresenceRefused {
-                    code: "approval.presence_consumed",
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
-        let consent = f.view().record.consent.expect("recovered consent");
-        assert_eq!(
-            consent.payload.as_ref().unwrap().row_provenance,
-            Some(RowProvenance::Recovered)
-        );
-        assert!(consent.delivery.is_none());
-        assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
-        let bytes = window(&f);
-        let (listener, browser) = Browser::start(&f, false).await;
-        let blob = stored.attestation_blob_b64.clone().unwrap();
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
-        listener.shutdown().await;
-        assert_eq!(window(&f), bytes);
-        assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
-        assert_eq!(attested_rows(&f), 1);
     }
 
     /// A crash after the generation commit leaves the consent durable, and

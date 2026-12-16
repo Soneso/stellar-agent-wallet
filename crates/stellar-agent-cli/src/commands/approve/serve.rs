@@ -1,4 +1,4 @@
-//! `stellar-agent approve serve` — local web UI for the pending-approval queue.
+//! `stellar-agent approve serve`: local web UI for the pending-approval queue.
 //!
 //! Starts a loopback HTTP server (crate `stellar-agent-approval-ui`) that lets
 //! the operator review and approve/reject pending approvals in a browser
@@ -39,13 +39,13 @@
 //! - The attestation key is read from the platform keyring only inside the
 //!   decision seam; it never passes through the HTTP layer.
 //! - The server must run as the same OS user as the wallet's MCP server
-//!   process — the attestation binds that user's id, so a different user cannot
+//!   process: the attestation binds that user's id, so a different user cannot
 //!   attest.
 //!
 //! # Exit codes
 //!
-//! - `0` — clean shutdown after Ctrl-C.
-//! - `1` — failure to start (profile not found, keyring init, port in use).
+//! - `0`: clean shutdown after Ctrl-C.
+//! - `1`: failure to start (profile not found, keyring init, port in use).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -148,11 +148,6 @@ pub struct ServeArgs {
 /// Returns `1` on any failure to start; once the server is running it awaits
 /// Ctrl-C and returns `0` on clean shutdown.
 ///
-/// # Errors
-///
-/// Never returns `Err` — start failures are captured into the exit code and a
-/// JSON error envelope.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -191,8 +186,8 @@ pub async fn run(args: ServeArgs) -> i32 {
         render_json(&envelope);
         return 1;
     }
-    let store_path = match super::common::approval_store_dir() {
-        Ok(dir) => dir.join(format!("{profile_name}.toml")),
+    let store_path = match super::common::approval_store_path(&profile_name) {
+        Ok(path) => path,
         Err(err) => {
             render_json(&Envelope::<()>::err(&err));
             return 1;
@@ -446,7 +441,7 @@ async fn serve_until_shutdown(
 ///
 /// Refuses to start (exit `1`) unless BOTH the profile carries a
 /// `[remote_approval]` block with `enabled = true` AND
-/// `--confirm-remote-exposure` was passed — the profile block alone can
+/// `--confirm-remote-exposure` was passed: the profile block alone can
 /// never silently turn on network exposure. Validates `bind` and `rp_id`
 /// fail-closed before touching TLS or the network: `rp_id` must be a DNS
 /// hostname, never an IP literal; `bind` must parse as a `SocketAddr`.
@@ -571,7 +566,7 @@ fn print_signed_remote_startup(origin: &str) {
 fn print_remote_startup(rp_id: &str, port: u16, fingerprint_sha256_hex: &str) {
     #[allow(
         clippy::print_stdout,
-        reason = "CLI binary intentional user output — remote-approval startup"
+        reason = "CLI binary intentional user output: remote-approval startup"
     )]
     {
         println!("Remote approval inbox: https://{rp_id}:{port}/");
@@ -596,9 +591,6 @@ fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
         return WalletError::Approval(failure);
     }
     let detail = match e {
-        ServeStartError::NonLoopbackBind { .. } => {
-            format!("approve.serve_bind: {e}")
-        }
         ServeStartError::Bind { .. } => {
             format!("approve.serve_bind: could not bind the requested port ({e})")
         }
@@ -606,8 +598,7 @@ fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
             crate::common::log_pair_refusal("approval inbox", pair);
             format!("approve.serve_bind: {e}")
         }
-        // `ServeStartError` is `#[non_exhaustive]`; a future variant maps to the
-        // same generic serve-start error code.
+        // Every other start failure maps to the generic serve-start code.
         _ => format!("approve.serve_start: {e}"),
     };
     WalletError::Internal(InternalError::UnexpectedState { detail })
@@ -617,7 +608,7 @@ fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
 fn print_startup(bootstrap_url: &str, port: u16, port_was_explicit: bool) {
     #[allow(
         clippy::print_stdout,
-        reason = "CLI binary intentional user output — approval-inbox startup"
+        reason = "CLI binary intentional user output: approval-inbox startup"
     )]
     {
         println!("Approval inbox: {bootstrap_url}");
@@ -635,7 +626,7 @@ fn print_startup(bootstrap_url: &str, port: u16, port_was_explicit: bool) {
 fn print_pending_notice(count: usize, bell: bool) {
     #[allow(
         clippy::print_stderr,
-        reason = "CLI binary intentional user output — pending-approval notice"
+        reason = "CLI binary intentional user output: pending-approval notice"
     )]
     {
         if bell {
@@ -1365,11 +1356,9 @@ pub(crate) mod tests {
         assert!(!w.args.confirm_remote_exposure);
     }
 
-    /// `serve::run` with an explicit already-bound port must fail cleanly with
-    /// exit 1 rather than panicking. The profile is absent, so the command
-    /// exits 1 at profile resolution without reaching the bind; either way the
-    /// contract is a clean non-panicking exit-1. The bind-conflict path itself
-    /// is covered at the library level in `stellar-agent-approval-ui`.
+    /// `serve::run` with an absent profile and an explicit already-bound port
+    /// exits 1 at profile resolution with `validation.profile_not_found`,
+    /// before it reaches the bind.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn run_with_bound_port_and_absent_profile_exits_1_without_panic() {

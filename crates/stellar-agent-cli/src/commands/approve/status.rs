@@ -65,10 +65,7 @@ fn inspect(
     let store = PersistedWindowStore::for_profile(name);
     let snapshot = ApprovalStatusSnapshot::read(&store, profile, name, now)
         .map_err(|error| status_read_error(&error))?;
-    snapshot.inspect(
-        nonce,
-        &super::approval_store_dir()?.join(format!("{name}.toml")),
-    )
+    snapshot.inspect(nonce, &super::common::approval_store_path(name)?)
 }
 
 #[cfg(test)]

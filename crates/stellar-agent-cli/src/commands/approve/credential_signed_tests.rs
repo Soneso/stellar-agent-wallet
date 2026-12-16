@@ -205,7 +205,7 @@ struct SignedRun {
 /// Runs `run` under a debug-level tracing capture on this thread and
 /// returns its output, the envelopes it renders and the captured log
 /// text.
-async fn capture_enroll_output<T>(
+pub(in crate::commands::approve) async fn capture_enroll_output<T>(
     run: impl Future<Output = T>,
 ) -> (T, Vec<serde_json::Value>, String) {
     let capture = stellar_agent_test_support::log_capture::CaptureWriter::new();
@@ -1102,7 +1102,7 @@ async fn origin_from_accepts_wrapper_argv() {
         Some(std::path::Path::new("policy/body.toml"))
     );
     assert!(!args.open_by_operator);
-    assert_eq!(args.timeout_seconds, 300);
+    assert_eq!(args.timeout_seconds, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS);
 
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
@@ -1119,7 +1119,10 @@ async fn origin_from_accepts_wrapper_argv() {
     )
     .await
     .unwrap();
-    assert_eq!(handle.code_lifetime(), Duration::from_secs(300));
+    assert_eq!(
+        handle.code_lifetime(),
+        Duration::from_secs(DEFAULT_ENROLLMENT_TIMEOUT_SECONDS)
+    );
     handle.shutdown().await.unwrap();
 }
 

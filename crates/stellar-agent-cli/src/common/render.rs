@@ -20,7 +20,7 @@
 
 use std::io::Write;
 
-use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::envelope::{Envelope, OutputFormat};
 
 /// Renders an `Envelope<T>` as compact JSON to stdout.
 ///
@@ -268,6 +268,39 @@ pub(crate) fn write_table_error(
         sanitize_for_table(message)
     )
     .and_then(|()| out.flush())
+}
+
+/// Prints a failure envelope: the [`write_table_error`] line with the ` — `
+/// separator for `--output table`, the JSON envelope for every other format.
+/// A table envelope without an error prints nothing.
+///
+/// # Panics
+///
+/// When the table line cannot be written to stdout, with the message
+/// `println!` panics with.
+pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
+    match format {
+        OutputFormat::Table => {
+            let Some(err) = &envelope.error else {
+                return;
+            };
+            if let Err(e) = write_table_error(
+                &mut std::io::stdout().lock(),
+                &err.code,
+                &err.message,
+                " — ",
+            ) {
+                #[allow(
+                    clippy::panic,
+                    reason = "an unwritable stdout panics as the `println!` this line replaced"
+                )]
+                {
+                    panic!("failed printing to stdout: {e}");
+                }
+            }
+        }
+        _ => render_json(envelope),
+    }
 }
 
 /// Renders untrusted text for a terminal with every control character shown

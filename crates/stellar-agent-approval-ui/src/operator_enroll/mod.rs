@@ -162,7 +162,8 @@ mod web;
 mod router_tests;
 
 pub use confirmation::{
-    ConfirmedOperatorEnrollment, OperatorEnrollmentConfirmationError, PendingOperatorEnrollment,
+    ConfirmedOperatorEnrollment, MainnetCredentialExportError, OperatorEnrollmentConfirmationError,
+    PendingOperatorEnrollment,
 };
 pub use error::{OperatorEnrollAwaitError, OperatorEnrollShutdownError, OperatorEnrollStartError};
 

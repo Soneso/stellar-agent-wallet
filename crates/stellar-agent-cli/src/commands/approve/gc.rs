@@ -1,4 +1,4 @@
-//! `stellar-agent approve gc` — garbage-collect expired pending approvals.
+//! `stellar-agent approve gc`: garbage-collect expired pending approvals.
 //!
 //! Opens the pending-approvals store for the specified (or default) profile
 //! and collects expired pending, attested and rejected payloads without evidence.
@@ -33,19 +33,16 @@
 //! - `0` on success (zero or more entries evicted).
 //! - `1` when the store cannot be opened (I/O error, locked, no approval dir).
 //!
-//! Part of the wallet-owned approval spine — `approve gc` subcommand.
+//! Part of the wallet-owned approval spine: `approve gc` subcommand.
 
 use clap::Args;
 use serde::Serialize;
 
-use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
-};
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
-use stellar_agent_core::timefmt;
+use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
-use crate::common::{render, resolve_profile_name, validate_path_component_ascii_safe};
+use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use crate::common::{render, resolve_profile_name};
 
 /// Arguments for `stellar-agent approve gc`.
 ///
@@ -86,60 +83,23 @@ struct GcData {
 /// consumed payloads with that evidence when `include_consumed` is set.
 /// Returns `0` on success, `1` if the store cannot be opened.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: GcArgs) -> i32 {
-    // ── 1. Resolve profile name ───────────────────────────────────────────────
-    let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-
-    // The name becomes a path component below without passing through the
-    // loader, so it is validated here: these two commands build the approval
-    // path directly and would otherwise write outside the data root.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile_name) {
-        let err = WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "profile",
-            reason: format!("the profile name is not a valid profile name: {reason}"),
-        });
-        render::render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
-
-    // ── 2. Resolve store path ─────────────────────────────────────────────────
-    let store_path = match super::common::approval_store_dir() {
-        Ok(dir) => dir.join(format!("{profile_name}.toml")),
+    let opened = store_profile_name(args.profile.as_deref()).and_then(|profile_name| {
+        let store = open_profile_store(&profile_name)?;
+        Ok((profile_name, store, approval_now_unix_ms()?))
+    });
+    let (profile_name, mut store, now_ms) = match opened {
+        Ok(opened) => opened,
         Err(err) => {
             render::render_json(&Envelope::<()>::err(&err));
             return 1;
         }
     };
 
-    // ── 3. Open the store ─────────────────────────────────────────────────────
-    let mut store =
-        match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = super::common::approval_store_open_error(&e);
-                render::render_json(&Envelope::<()>::err(&err));
-                return 1;
-            }
-        };
-
-    // ── 4. Compute current time ───────────────────────────────────────────────
-    let now_ms = match approval_gc_now_unix_ms() {
-        Ok(n) => n,
-        Err(e) => {
-            render::render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
-
-    // ── 5. GC expired (and, when asked, consumed) entries ────────────────────
+    // Independent evidence decides which consumed tombstones may go.
     add_protected_evidence(&mut store, &profile_name);
     let collected = if args.include_consumed {
         store.gc_expired_and_consumed(now_ms)
@@ -157,7 +117,6 @@ pub async fn run(args: GcArgs) -> i32 {
         }
     };
 
-    // ── 6. Emit success envelope ──────────────────────────────────────────────
     tracing::debug!(evicted = evicted_count, "approval gc completed");
     render::render_json(&Envelope::ok(GcData {
         profile: super::common::saved_profile_name(profile_name),
@@ -277,19 +236,6 @@ fn allow_completed_authorizations(
                 )
             )
     });
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns current Unix time in milliseconds for approval GC.
-fn approval_gc_now_unix_ms() -> Result<u64, WalletError> {
-    timefmt::now_unix_ms().map_err(|e| {
-        WalletError::Approval(ApprovalFailure::ClockError {
-            detail: format!("system clock error: {e}"),
-        })
-    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -427,7 +373,7 @@ mod tests {
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store
-                .insert(entry, approval_gc_now_unix_ms().unwrap())
+                .insert(entry, approval_now_unix_ms().unwrap())
                 .unwrap();
             store
                 .consume(
@@ -515,7 +461,7 @@ mod tests {
         // Insert one long-lived entry and one immediately-expiring entry.
         let live = make_entry(DEFAULT_TTL_MS);
         let live_nonce = live.approval_nonce.clone();
-        let now_ms = approval_gc_now_unix_ms().unwrap();
+        let now_ms = approval_now_unix_ms().unwrap();
         store.insert(live, now_ms).unwrap();
 
         let dead = make_entry(1); // TTL=1ms
@@ -525,7 +471,7 @@ mod tests {
         // Wait for the TTL-1ms entry to expire.
         std::thread::sleep(std::time::Duration::from_millis(5));
 
-        let now = approval_gc_now_unix_ms().unwrap();
+        let now = approval_now_unix_ms().unwrap();
         let removed = store.gc_expired(now).unwrap();
         assert_eq!(removed, 1, "only the expired entry should be evicted");
         assert!(store.get(&live_nonce).is_some(), "live entry must survive");
@@ -583,7 +529,7 @@ mod tests {
 
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-            let now_ms = approval_gc_now_unix_ms().unwrap();
+            let now_ms = approval_now_unix_ms().unwrap();
             store.insert(make_entry(1), now_ms).unwrap(); // will expire
             store.insert(make_entry(DEFAULT_TTL_MS), now_ms).unwrap(); // stays
         } // lock released
@@ -623,7 +569,7 @@ mod tests {
         let path = default_approval_dir().unwrap().join(format!("{name}.toml"));
         let entry = make_entry(DEFAULT_TTL_MS);
         let nonce = entry.approval_nonce.clone();
-        let now = approval_gc_now_unix_ms().unwrap();
+        let now = approval_now_unix_ms().unwrap();
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store.insert(entry, now).unwrap();
@@ -781,7 +727,7 @@ mod tests {
         // Creation, insertion and collection share a local clock so scheduler
         // delays cannot expire the short-lived payload before insertion.
         let time = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-            approval_gc_now_unix_ms().unwrap(),
+            approval_now_unix_ms().unwrap(),
         ));
         let observed = time.clone();
         let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
@@ -806,7 +752,7 @@ mod tests {
         let nonces = [&past, &lapsed, &live].map(|entry| entry.approval_nonce.clone());
         let blob = {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-            let now = approval_gc_now_unix_ms().unwrap();
+            let now = approval_now_unix_ms().unwrap();
             for entry in [past, lapsed.clone(), live] {
                 store.insert(entry, now).unwrap();
             }
@@ -1237,7 +1183,7 @@ mod tests {
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store
-                .insert(entry, approval_gc_now_unix_ms().unwrap())
+                .insert(entry, approval_now_unix_ms().unwrap())
                 .unwrap();
             assert!(
                 store
