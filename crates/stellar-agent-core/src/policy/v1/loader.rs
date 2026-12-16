@@ -733,7 +733,7 @@ fn decode_hex_sig(hex: &str, profile_name: &str) -> Result<[u8; 64], PolicyError
 
 /// Decodes a hex string to bytes.  Returns `None` on invalid hex.
 fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -1347,7 +1347,14 @@ fn parse_criterion(
             Ok(Box::new(InnerInvocationCountCapCriterion { max_count }))
         }
         "bundle_aggregate_cap" => {
-            let asset = optional_str(table, "asset");
+            let asset = match table.get("asset") {
+                None => None,
+                Some(value) => Some(value.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                    PolicyError::PolicyFileParseFailed {
+                        detail: format!("{loc}: `asset` must be a string"),
+                    }
+                })?),
+            };
             // `max_amount` is string-encoded to allow values that exceed TOML's
             // i64 range (i128 can represent sums of many inner transfers).
             let max_amount_str = require_str(table, "max_amount", &loc)?;
@@ -1683,18 +1690,6 @@ fn require_bool(table: &toml_edit::InlineTable, key: &str, loc: &str) -> Result<
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!("{loc}: missing or non-boolean required field `{key}`"),
         })
-}
-
-/// Extracts an optional string field from a criterion inline table.
-///
-/// Returns `None` when the key is absent; returns `Some(s)` when present and a
-/// string.  Returns `None` (rather than an error) when the value is not a
-/// string; callers that need strict validation should use [`require_str`].
-fn optional_str(table: &toml_edit::InlineTable, key: &str) -> Option<String> {
-    table
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
 }
 
 /// Extracts a required array-of-strings field from a criterion inline table.
@@ -4379,5 +4374,48 @@ decision = "deny"
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn hex_to_bytes_refuses_non_ascii_signature() {
+        let (_sk, pk) = make_keypair();
+        let bad_sig = format!("aé{}", "0".repeat(125));
+        assert_eq!(bad_sig.len(), 128);
+        let raw =
+            format!("{MINIMAL_BODY}\n[signature]\nowner_id = \"GABCDE\"\nsig = \"{bad_sig}\"\n");
+        let err = load_signed_policy_text(&raw, "alice", &pk, TESTNET_PASSPHRASE).unwrap_err();
+        assert!(
+            matches!(err, PolicyError::OwnerSignatureInvalid { .. }),
+            "expected OwnerSignatureInvalid, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn bundle_aggregate_cap_refuses_non_string_asset() {
+        for (case, value) in [
+            ("integer", "123"),
+            ("boolean", "true"),
+            ("float", "1.5"),
+            ("array", r#"["native"]"#),
+            ("inline_table", r#"{ code = "USDC" }"#),
+            ("datetime", "2026-05-06T00:00:00Z"),
+        ] {
+            let criterion = format!(
+                r#"{{ kind = "bundle_aggregate_cap", asset = {value}, max_amount = "100" }}"#
+            );
+            let body = single_rule_body(&criterion, "decision = \"allow\"");
+            let err = validate_unsigned_policy(&body, "alice", TESTNET_PASSPHRASE)
+                .expect_err("non-string asset in bundle_aggregate_cap must fail to parse");
+            assert!(
+                matches!(err, PolicyError::PolicyFileParseFailed { .. }),
+                "case {case}: expected PolicyFileParseFailed, got {err:?}"
+            );
+            if let PolicyError::PolicyFileParseFailed { detail } = err {
+                assert_eq!(
+                    detail, "rule[0].criteria[0]: `asset` must be a string",
+                    "case {case}: unexpected parse failure detail"
+                );
+            }
+        }
     }
 }

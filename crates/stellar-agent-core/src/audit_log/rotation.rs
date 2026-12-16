@@ -72,7 +72,7 @@ use serde::{Deserialize, Serialize};
 use super::chain::{ZERO_BLOCK_HASH, sign_chain_root, verify_chain_root};
 use super::entry::AuditEntry;
 use super::verify::{SIDECAR_READ_CAP, VerifyError, collect_file_chain, read_small_regular_file};
-use super::writer::{hmac_sidecar_path, prune_marker_path};
+use super::writer::{hmac_sidecar_path, prune_marker_path, utf8_log_file_name};
 use crate::redact::describe_json_error;
 
 /// Current schema version of the `<log>.pruned` retention marker.
@@ -286,12 +286,16 @@ impl std::error::Error for SidecarResignError {}
 ///
 /// # Errors
 ///
-/// [`SidecarResignError`] naming the file whose sidecar could not be re-signed.
-/// The operation is safe to re-run.
+/// [`SidecarResignError::Discovery`] when `log_path` has no UTF-8 file name or
+/// the file chain cannot be enumerated, and [`SidecarResignError::File`] naming
+/// the file whose sidecar could not be re-signed. The operation is safe to
+/// re-run.
 pub fn resign_chain_root_sidecars(
     log_path: &Path,
     new_key: &[u8; 32],
 ) -> Result<usize, SidecarResignError> {
+    utf8_log_file_name(log_path)
+        .map_err(|detail| SidecarResignError::Discovery(detail.to_owned()))?;
     let chain =
         collect_file_chain(log_path).map_err(|e| SidecarResignError::Discovery(e.to_string()))?;
     let mut resigned = 0usize;

@@ -80,9 +80,9 @@
 //!   Rust panic hook after routing the payload through `tracing::error!`. See
 //!   [`SubscriberConfig::install_panic_hook`] for the redaction rationale.
 //! * Neither `RedactingLayer` nor [`RedactingJsonFormatter`] skips events with
-//!   the target `stellar_agent_core::observability::redaction_fired`. The
-//!   emitted warning uses a static literal that matches no event-field redaction
-//!   rule, so `did_redact` stays `false` and the event formats normally.
+//!   the target `stellar_agent_core::observability::redaction_fired`. A
+//!   thread-local re-entry guard suppresses nested warnings while the warning
+//!   event formats, so active spans still redact normally without recursing.
 //! * Fields whose names start with `log.` (injected by the `tracing-log` bridge)
 //!   are silently skipped in `FieldCollector` so they do not appear in output.
 
@@ -111,8 +111,8 @@ use tracing_subscriber::{
 
 /// Target string used for the "Layer 2 fired" warning.
 ///
-/// Redacting formatters do not skip this target; the static warning message
-/// matches no event-field redaction rule, so `did_redact` stays `false`.
+/// Redacting formatters do not skip this target; a thread-local re-entry guard
+/// suppresses nested warnings while the warning event formats.
 const REDACTION_FIRED_TARGET: &str = "stellar_agent_core::observability::redaction_fired";
 
 /// Redacts a string to first-5-last-5 char form.
@@ -735,15 +735,14 @@ where
         mut writer: Writer<'_>,
         event: &tracing::Event<'_>,
     ) -> std::fmt::Result {
-        // Do NOT return early for REDACTION_FIRED_TARGET events.
-        // The warning message is a static literal and will not match any
-        // redaction pattern, so no infinite recursion occurs.  Serialising
-        // this event normally ensures the warning is visible in JSON output.
+        // REDACTION_FIRED_TARGET events are serialized like other events, so
+        // the warning stays visible in JSON output and active span fields stay
+        // redacted; emit_redaction_warning's thread-local guard suppresses
+        // nested warnings.
 
         // Collect and redact event fields.
         let mut collector = FieldCollector::default();
         event.record(&mut collector);
-        emit_redaction_warning(collector.did_redact);
 
         // Collect span chain (innermost to outermost) for later emission.
         // Each entry is (span_name, redacted_fields_string).
@@ -751,6 +750,7 @@ where
         // Apply sensitive S/T/X masking first, then shorten remaining public
         // strkey classes via redact_account_strkeys_first5_last5. Per-field
         // name-based redaction is unavailable on pre-formatted strings.
+        let mut span_redacted = false;
         let span_chain: Vec<(String, String)> = ctx
             .parent_span()
             .map(|span| {
@@ -769,7 +769,7 @@ where
                                 let (after_gc, gc_redacted) =
                                     redact_account_strkeys_first5_last5(&after_stx);
                                 if stx_redacted || gc_redacted {
-                                    emit_redaction_warning(true);
+                                    span_redacted = true;
                                 }
                                 after_gc
                             })
@@ -779,6 +779,10 @@ where
                     .collect()
             })
             .unwrap_or_default();
+
+        // Emit at most one warning per formatted event, after every span
+        // extensions lock has been released.
+        emit_redaction_warning(collector.did_redact || span_redacted);
 
         // Write the JSON object.
         write!(writer, "{{")?;
@@ -1139,18 +1143,44 @@ fn write_json_str(writer: &mut Writer<'_>, s: &str) -> std::fmt::Result {
     write!(writer, "\"")
 }
 
+thread_local! {
+    static IN_REDACTION_WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RedactionWarningGuard;
+
+impl Drop for RedactionWarningGuard {
+    fn drop(&mut self) {
+        IN_REDACTION_WARNING.with(|flag| flag.set(false));
+    }
+}
+
 /// Emit the Layer 2 "redaction fired" warning if `did_redact` is `true`.
 ///
-/// Uses the dedicated [`REDACTION_FIRED_TARGET`] target. Redacting formatters
-/// do not guard on this target; the static message matches no event-field
-/// redaction rule, so `did_redact` stays `false`.
+/// Uses the dedicated [`REDACTION_FIRED_TARGET`] target. A thread-local
+/// re-entry guard suppresses nested warnings while the warning event formats,
+/// so active spans still format with redacted fields and emit no further
+/// warning.
 fn emit_redaction_warning(did_redact: bool) {
-    if did_redact {
-        tracing::warn!(
-            target: REDACTION_FIRED_TARGET,
-            "Layer 2 redaction fired — audit callers for unguarded secret material"
-        );
+    if !did_redact {
+        return;
     }
+    let entered = IN_REDACTION_WARNING.with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
+    });
+    if !entered {
+        return;
+    }
+    let _guard = RedactionWarningGuard;
+    tracing::warn!(
+        target: REDACTION_FIRED_TARGET,
+        "Layer 2 redaction fired — audit callers for unguarded secret material"
+    );
 }
 
 // ── Redaction logic ───────────────────────────────────────────────────────────

@@ -36,6 +36,9 @@
 //! { kind = "bundle_aggregate_cap", max_amount = "100000000000" }
 //! ```
 //!
+//! `asset` is optional; omitting it applies the cap across all assets, and a
+//! present non-string `asset` value fails to parse.
+//!
 //! `max_amount` is serialised as a decimal string because it is `i128` and TOML
 //! integers are limited to i64 range.
 //!

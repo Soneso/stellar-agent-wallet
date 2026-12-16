@@ -1122,6 +1122,8 @@ impl AuditWriter {
     ///
     /// - [`WriterError::PathContract`] if `path.parent()` is `None` (a root or
     ///   empty path; a bare filename has an empty parent and passes).
+    /// - [`WriterError::PathContract`] if `path` has no UTF-8 file name
+    ///   (missing or non-UTF-8).
     /// - [`WriterError::Io`] on I/O failure.
     /// - [`WriterError::FileLocked`] if another process holds the exclusive
     ///   advisory lock on the sidecar lock file (`<log>.lock`).
@@ -1393,6 +1395,9 @@ impl AuditWriter {
             detail: "audit log path must have a parent directory component \
                      (e.g. /path/to/audit/default.jsonl, not a bare filename)"
                 .to_owned(),
+        })?;
+        utf8_log_file_name(&path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
         })?;
 
         // Create parent directories with restricted permissions on Unix so
@@ -5424,20 +5429,36 @@ pub(super) fn prune_marker_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".pruned")
 }
 
+/// Detail text returned when a log path has no UTF-8 file name.
+pub(super) const NO_UTF8_FILE_NAME_DETAIL: &str = "audit log path has no UTF-8 file name";
+
+/// Returns the file name of `log_path` as valid UTF-8, or
+/// [`NO_UTF8_FILE_NAME_DETAIL`] when the file name is missing or not valid
+/// UTF-8.
+pub(super) fn utf8_log_file_name(log_path: &Path) -> Result<&str, &'static str> {
+    log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(NO_UTF8_FILE_NAME_DETAIL)
+}
+
 /// Returns the path beside `log_path` with `suffix` appended to the file name
-/// when the file name is valid UTF-8; a missing or non-UTF-8 file name yields
-/// `suffix` alone.
+/// as an [`std::ffi::OsString`].
+///
+/// Non-UTF-8 file names keep their raw bytes, so distinct logs never collapse
+/// onto the bare `suffix`. If `log_path` has no file name component, `suffix`
+/// is pushed onto the path.
 ///
 /// For `audit.jsonl` and `.lock` -> `audit.jsonl.lock`. The log's own
 /// extension is kept: `suffix` is appended, never substituted.
 pub(super) fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = log_path.to_path_buf();
-    let existing = sidecar
+    let mut name = sidecar
         .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    sidecar.set_file_name(format!("{existing}{suffix}"));
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(suffix);
+    sidecar.set_file_name(name);
     sidecar
 }
 
@@ -6901,8 +6922,9 @@ pub enum WriterError {
     ///
     /// Returned when `Path::parent()` is `None`, which holds for a root or
     /// empty path; a bare filename has an empty parent (`Some("")`) and passes.
-    /// Supply a path with an explicit parent directory, e.g.
-    /// `~/.local/share/stellar-agent/audit/default.jsonl`.
+    /// Also returned when the path has no UTF-8 file name (missing or
+    /// non-UTF-8). Supply a path with an explicit parent directory and a valid
+    /// UTF-8 file name, e.g. `~/.local/share/stellar-agent/audit/default.jsonl`.
     #[error("audit log path contract violated: {detail}")]
     PathContract {
         /// Human-readable description of the contract violation.
@@ -7706,8 +7728,12 @@ fn detect_partial_last_entry(
             buf.pop();
         }
         if buf.is_empty() {
-            // The scanned tail window contains only newlines.
-            return Ok(None);
+            if chunk_start == 0 {
+                // The entire file contains only newlines.
+                return Ok(None);
+            }
+            scan_end = chunk_start;
+            continue;
         }
 
         // Look for a newline that precedes the last non-empty content.
@@ -8018,8 +8044,9 @@ impl AuditWriterRegistry {
     /// - [`WriterError::HmacKeyMismatch`] if the cached writer for
     ///   `profile_name` was opened with an HMAC key while this unkeyed call
     ///   passes none.
-    /// - [`WriterError::PathContract`] if `log_path` has no parent directory
-    ///   component.
+    /// - [`WriterError::PathContract`] if `log_path` has no UTF-8 file name
+    ///   (checked before cache lookup, even when `profile_name` is already
+    ///   cached), or if `log_path` has no parent directory component.
     /// - [`WriterError::Io`] on I/O failure during `AuditWriter::open`, or if
     ///   the process-global registry mutex is poisoned.
     /// - Other [`WriterError`] variants propagated from [`AuditWriter::open`].
@@ -8216,6 +8243,9 @@ impl AuditWriterRegistry {
         access: Option<KeyedAuditAccess>,
         collect_facts: bool,
     ) -> Result<RegistryAcquisition, WriterError> {
+        utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         let incoming_fingerprint = access.as_ref().map(KeyedAuditAccess::key_fingerprint);
 
         // ── Phase 1: cache lookup under lock ────────────────────────────────
@@ -17888,6 +17918,190 @@ mod tests {
             );
             assert_index_matches_walk(&writer, &all);
             assert_no_lookup_walk(&writer, &all);
+        }
+
+        #[test]
+        fn detect_partial_last_entry_skips_trailing_newlines_across_windows() {
+            use crate::audit_log::verify::{PartialRotationState, VerifyError};
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            let mut content = Vec::with_capacity(4097);
+            content.push(b'{');
+            content.resize(4097, b'\n');
+            fs::write(&path, content).unwrap();
+
+            let err = AuditWriter::open(path, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WriterError::IntegrityViolation(VerifyError::PartialRotation {
+                        state: PartialRotationState::PartialHandoffWrite { .. },
+                        ..
+                    })
+                ),
+                "expected PartialHandoffWrite, got {err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sidecar_path_preserves_distinct_non_utf8_log_names() {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+            let a = Path::new("/tmp/audit").join(OsStr::from_bytes(b"log_a_\xff.jsonl"));
+            let b = Path::new("/tmp/audit").join(OsStr::from_bytes(b"log_b_\xfe.jsonl"));
+            assert_ne!(
+                sidecar_path(&a, ".lock"),
+                sidecar_path(&b, ".lock"),
+                "distinct non-UTF-8 logs must not collide on the same sidecar path"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn open_refuses_non_utf8_filename_without_creating_files() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let dir = TempDir::new().unwrap();
+            let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
+            let path = dir.path().join(PathBuf::from(bad_name));
+
+            let err = AuditWriter::open(path, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WriterError::PathContract { ref detail }
+                        if detail == "audit log path has no UTF-8 file name"
+                ),
+                "expected PathContract for non-UTF-8 filename, got {err:?}"
+            );
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "refused open must leave the directory untouched"
+            );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn open_refuses_non_utf16_filename_without_creating_files() {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt as _;
+
+            let dir = TempDir::new().unwrap();
+            let bad_name = OsString::from_wide(&[
+                0x0061, // 'a'
+                0xD800, // unpaired surrogate
+                0x002E, // '.'
+                0x006A, // 'j'
+                0x0073, // 's'
+                0x006F, // 'o'
+                0x006E, // 'n'
+            ]);
+            let path = dir.path().join(PathBuf::from(bad_name));
+
+            let err = AuditWriter::open(path, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WriterError::PathContract { ref detail }
+                        if detail == "audit log path has no UTF-8 file name"
+                ),
+                "expected PathContract for non-UTF-16 filename, got {err:?}"
+            );
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "refused open must leave the directory untouched"
+            );
+        }
+
+        #[test]
+        fn open_refuses_path_ending_in_parent_dir_without_creating_files() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("sub").join("..");
+            assert!(path.parent().is_some());
+            assert!(path.file_name().is_none());
+
+            let err = AuditWriter::open(path, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WriterError::PathContract { ref detail }
+                        if detail == "audit log path has no UTF-8 file name"
+                ),
+                "expected PathContract for path ending in .., got {err:?}"
+            );
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "refused open must not create parent directories or sidecars"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn registry_refuses_non_utf8_filename_even_when_profile_is_cached() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let dir = TempDir::new().unwrap();
+            let valid_path = dir.path().join("valid.jsonl");
+            let profile = format!("registry-non-utf8-{}", uuid::Uuid::new_v4());
+
+            let handle = AuditWriterRegistry::get_or_open_unkeyed(&profile, &valid_path).unwrap();
+            let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
+            let bad_path = dir.path().join(PathBuf::from(bad_name));
+
+            let err = AuditWriterRegistry::get_or_open_unkeyed(&profile, &bad_path).unwrap_err();
+            drop(handle);
+            AuditWriterRegistry::remove_for_test(&profile);
+
+            assert!(
+                matches!(
+                    err,
+                    WriterError::PathContract { ref detail }
+                        if detail == "audit log path has no UTF-8 file name"
+                ),
+                "expected PathContract for non-UTF-8 filename on cached profile, got {err:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn registry_refuses_non_utf16_filename_even_when_profile_is_cached() {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt as _;
+
+            let dir = TempDir::new().unwrap();
+            let valid_path = dir.path().join("valid.jsonl");
+            let profile = format!("registry-non-utf16-{}", uuid::Uuid::new_v4());
+
+            let handle = AuditWriterRegistry::get_or_open_unkeyed(&profile, &valid_path).unwrap();
+            let bad_name = OsString::from_wide(&[
+                0x0061, // 'a'
+                0xD800, // unpaired surrogate
+                0x002E, // '.'
+                0x006A, // 'j'
+                0x0073, // 's'
+                0x006F, // 'o'
+                0x006E, // 'n'
+            ]);
+            let bad_path = dir.path().join(PathBuf::from(bad_name));
+
+            let err = AuditWriterRegistry::get_or_open_unkeyed(&profile, &bad_path).unwrap_err();
+            drop(handle);
+            AuditWriterRegistry::remove_for_test(&profile);
+
+            assert!(
+                matches!(
+                    err,
+                    WriterError::PathContract { ref detail }
+                        if detail == "audit log path has no UTF-8 file name"
+                ),
+                "expected PathContract for non-UTF-16 filename on cached profile, got {err:?}"
+            );
         }
     }
 }

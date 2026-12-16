@@ -184,7 +184,8 @@ pub enum WasmHashPinParseError {
     /// The string is not 64 characters long.
     #[error("a Wasm hash pin is 64 lowercase hex characters, got {actual} characters")]
     InvalidLength {
-        /// The length of the refused string, in bytes.
+        /// The length of the refused string in characters, or twice the byte
+        /// length (the length of its hexadecimal form) for `TryFrom<&[u8]>`.
         actual: usize,
     },
     /// A character is not a lowercase hexadecimal digit.
@@ -235,11 +236,19 @@ impl WasmHashPin {
     /// characters, and [`WasmHashPinParseError::InvalidChar`] at the first
     /// character that is not a lowercase hexadecimal digit.
     pub fn parse(text: &str) -> Result<Self, WasmHashPinParseError> {
+        let char_len = text.chars().count();
+        if char_len != crate::hex::SHA256_HEX_LEN {
+            return Err(WasmHashPinParseError::InvalidLength { actual: char_len });
+        }
         crate::hex::decode_lower_hex32(text)
             .map(Self)
             .map_err(|error| match error {
-                crate::hex::HexDecodeError::InvalidLength { actual, .. } => {
-                    WasmHashPinParseError::InvalidLength { actual }
+                crate::hex::HexDecodeError::InvalidLength { .. } => {
+                    let offset = text
+                        .bytes()
+                        .position(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        .unwrap_or(0);
+                    WasmHashPinParseError::InvalidChar { offset }
                 }
                 crate::hex::HexDecodeError::InvalidChar { offset } => {
                     WasmHashPinParseError::InvalidChar { offset }
@@ -2787,9 +2796,10 @@ pub enum EventKind {
     ///
     /// This is the corruption-recovery path. The raw string values from the TOML
     /// file are included without validation; they may be invalid strkeys or hex
-    /// strings. Each raw field is truncated to 64 bytes if longer; if the
-    /// full entry still exceeds `MAX_ENTRY_BYTES` after truncation, sentinel
-    /// `"<oversized>"` placeholders replace the raw fields.
+    /// strings. Each raw field is truncated at the last UTF-8 character boundary
+    /// at or below 64 bytes if longer; if the full entry still exceeds
+    /// `MAX_ENTRY_BYTES` after truncation, sentinel `"<oversized>"` placeholders
+    /// replace the raw fields.
     ///
     /// # Audit-row emission discipline
     ///
@@ -2799,9 +2809,11 @@ pub enum EventKind {
     ///
     /// # Field truncation
     ///
-    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated = true`
-    ///   when the raw value was longer.
-    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes; `prior_wasm_sha256_raw_truncated = true`.
+    /// - `prior_address_raw`, truncated at the last UTF-8 character boundary at
+    ///   or below 64 bytes; `prior_address_raw_truncated = true` when the raw
+    ///   value was longer.
+    /// - `prior_wasm_sha256_raw`, truncated at the last UTF-8 character boundary
+    ///   at or below 64 bytes; `prior_wasm_sha256_raw_truncated = true`.
     /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated = true` when more.
     ///   Each warning string is already capped at 256 bytes by `MulticallRegistry::load`.
     ///
@@ -2811,11 +2823,13 @@ pub enum EventKind {
     SaMulticallUnregisteredForce {
         /// Network safename (TOML section key).
         network_safename: String,
-        /// Raw address string from TOML (possibly invalid strkey); truncated to 64 bytes.
+        /// Raw address string from TOML (possibly invalid strkey); truncated at
+        /// the last UTF-8 character boundary at or below 64 bytes.
         prior_address_raw: String,
         /// `true` when `prior_address_raw` was longer than 64 bytes and was truncated.
         prior_address_raw_truncated: bool,
-        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated to 64 bytes.
+        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated at
+        /// the last UTF-8 character boundary at or below 64 bytes.
         prior_wasm_sha256_raw: String,
         /// `true` when `prior_wasm_sha256_raw` was longer than 64 bytes and was truncated.
         prior_wasm_sha256_raw_truncated: bool,
@@ -7775,6 +7789,40 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<EventKind>(&json).unwrap(),
             with_evidence
+        );
+    }
+
+    #[test]
+    fn wasm_hash_pin_parse_reports_character_count_for_non_ascii_length() {
+        let sixty_three_chars = format!("{}é", "a".repeat(62));
+        assert_eq!(sixty_three_chars.chars().count(), 63);
+        assert_eq!(sixty_three_chars.len(), 64);
+        let err = WasmHashPin::parse(&sixty_three_chars).unwrap_err();
+        assert_eq!(err, WasmHashPinParseError::InvalidLength { actual: 63 });
+        assert_eq!(
+            err.to_string(),
+            "a Wasm hash pin is 64 lowercase hex characters, got 63 characters"
+        );
+
+        let short_non_ascii = "é".repeat(5);
+        assert_eq!(short_non_ascii.chars().count(), 5);
+        assert_eq!(short_non_ascii.len(), 10);
+        assert_eq!(
+            WasmHashPin::parse(&short_non_ascii),
+            Err(WasmHashPinParseError::InvalidLength { actual: 5 })
+        );
+
+        let sixty_four_chars = format!("{}é", "a".repeat(63));
+        assert_eq!(sixty_four_chars.chars().count(), 64);
+        assert_eq!(sixty_four_chars.len(), 65);
+        assert_eq!(
+            WasmHashPin::parse(&sixty_four_chars),
+            Err(WasmHashPinParseError::InvalidChar { offset: 63 })
+        );
+
+        assert_eq!(
+            WasmHashPin::try_from(&[0u8; 31][..]),
+            Err(WasmHashPinParseError::InvalidLength { actual: 62 })
         );
     }
 }

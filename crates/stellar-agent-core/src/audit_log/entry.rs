@@ -3656,14 +3656,17 @@ impl AuditEntry {
     ///
     /// Emitted by `smart-account unregister-multicall --force` before any file
     /// mutation. Raw field values from the TOML file are included without
-    /// validation; each is truncated to 64 bytes.
+    /// validation; each is truncated at the last UTF-8 character boundary at or
+    /// below 64 bytes.
     ///
     /// # Truncation (per-field cap)
     ///
-    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated`
-    ///   indicates whether truncation occurred.
-    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes;
-    ///   `prior_wasm_sha256_raw_truncated` indicates whether truncation occurred.
+    /// - `prior_address_raw`, truncated at the last UTF-8 character boundary at
+    ///   or below 64 bytes; `prior_address_raw_truncated` indicates whether
+    ///   truncation occurred.
+    /// - `prior_wasm_sha256_raw`, truncated at the last UTF-8 character boundary
+    ///   at or below 64 bytes; `prior_wasm_sha256_raw_truncated` indicates
+    ///   whether truncation occurred.
     /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated` is set
     ///   when more were supplied.
     ///
@@ -3675,19 +3678,13 @@ impl AuditEntry {
     ///
     /// 1. `prior_address_raw` and `prior_wasm_sha256_raw` are replaced by
     ///    `"<oversized>"`, and their `_truncated` flags are set to `true`.
-    /// 2. `load_warnings` is drained from the end until the serialized row fits
+    /// 2. The outer `AuditEntry::truncated` flag is set to `true`.
+    /// 3. `load_warnings` is drained from the end until the serialized row fits
     ///    within [`MAX_ENTRY_BYTES`] or no warnings remain.
-    /// 3. The outer `AuditEntry::truncated` flag is set to `true`.
     ///
     /// The returned row can still exceed [`MAX_ENTRY_BYTES`], because this
     /// constructor does not bound `network_safename` or `request_id`. Callers
     /// must not pre-truncate; this constructor applies all truncation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `prior_address_raw_full` or `prior_wasm_sha256_raw_full` exceeds
-    /// 64 bytes and byte 64 lies inside a multi-byte UTF-8 character, because the
-    /// cut is a byte slice.
     #[must_use]
     pub fn new_sa_multicall_unregistered_force(
         network_safename: impl Into<String>,
@@ -3699,20 +3696,19 @@ impl AuditEntry {
     ) -> Self {
         const OVERSIZED_SENTINEL: &str = "<oversized>";
 
-        let addr = prior_address_raw_full.as_ref();
-        let (prior_address_raw, prior_address_raw_truncated) = if addr.len() > RAW_FIELD_CAP {
-            (addr[..RAW_FIELD_CAP].to_owned(), true)
-        } else {
-            (addr.to_owned(), false)
+        let truncate_raw = |raw: &str| {
+            if raw.len() > RAW_FIELD_CAP {
+                let cut = raw.floor_char_boundary(RAW_FIELD_CAP);
+                (raw[..cut].to_owned(), true)
+            } else {
+                (raw.to_owned(), false)
+            }
         };
 
-        let sha = prior_wasm_sha256_raw_full.as_ref();
-        let (prior_wasm_sha256_raw, prior_wasm_sha256_raw_truncated) = if sha.len() > RAW_FIELD_CAP
-        {
-            (sha[..RAW_FIELD_CAP].to_owned(), true)
-        } else {
-            (sha.to_owned(), false)
-        };
+        let (prior_address_raw, prior_address_raw_truncated) =
+            truncate_raw(prior_address_raw_full.as_ref());
+        let (prior_wasm_sha256_raw, prior_wasm_sha256_raw_truncated) =
+            truncate_raw(prior_wasm_sha256_raw_full.as_ref());
 
         let warnings_truncated_by_cap = load_warnings_full.len() > WARN_CAP;
         let load_warnings: Vec<String> = load_warnings_full.into_iter().take(WARN_CAP).collect();
@@ -3728,13 +3724,14 @@ impl AuditEntry {
                      hash: &str,
                      hash_truncated,
                      warnings: &[String],
-                     warnings_truncated| Self {
+                     warnings_truncated,
+                     truncated| Self {
             ts: ts.clone(),
             tool: "sa.multicall_unregistered_force".to_owned(),
             chain_id: chain_id.clone(),
             arg_keys: vec![],
             arg_keys_truncated: None,
-            truncated: false,
+            truncated,
             envelope_hash: None,
             nonce_id: None,
             policy_decision: PolicyDecision::Allow,
@@ -3759,6 +3756,7 @@ impl AuditEntry {
             prior_wasm_sha256_raw_truncated,
             &load_warnings,
             warnings_truncated_by_cap,
+            false,
         );
         if serde_json::to_vec(&entry)
             .map(|v| v.len() > MAX_ENTRY_BYTES)
@@ -3774,6 +3772,7 @@ impl AuditEntry {
                     true,
                     &load_warnings,
                     warnings_truncated,
+                    true,
                 );
                 let size = serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
                 if size <= MAX_ENTRY_BYTES || load_warnings.is_empty() {
@@ -3782,7 +3781,6 @@ impl AuditEntry {
                 load_warnings.pop();
                 warnings_truncated = true;
             }
-            entry.truncated = true;
         }
 
         entry
@@ -7677,51 +7675,64 @@ mod tests {
 
     #[test]
     fn sa_multicall_unregistered_force_per_field_truncation_over_64() {
-        // 65-char inputs: both raw fields must be truncated to 64 chars.
-        let addr_65 = "C".repeat(RAW_FIELD_CAP + 1);
-        let sha_65 = "a".repeat(RAW_FIELD_CAP + 1);
-        let entry = AuditEntry::new_sa_multicall_unregistered_force(
-            "net",
-            &addr_65,
-            &sha_65,
-            vec![],
-            None::<String>,
-            "req-over-cap",
-        );
-        if let EventKind::SaMulticallUnregisteredForce {
-            prior_address_raw,
-            prior_address_raw_truncated,
-            prior_wasm_sha256_raw,
-            prior_wasm_sha256_raw_truncated,
-            ..
-        } = &entry.event_kind
-        {
-            assert_eq!(
-                prior_address_raw.len(),
-                RAW_FIELD_CAP,
-                "over-cap address must be truncated to 64"
-            );
+        let cases = [
+            ("two_byte_char_at_63", 63usize, "é", 63usize),
+            ("three_byte_char_at_62", 62usize, "€", 62usize),
+            ("four_byte_char_at_61", 61usize, "😀", 61usize),
+            ("ascii_70", 70usize, "", 64usize),
+        ];
+
+        for (case, ascii_prefix_len, suffix, expected_kept_bytes) in cases {
+            let addr_input = format!("{}{suffix}", "C".repeat(ascii_prefix_len));
+            let sha_input = format!("{}{suffix}", "a".repeat(ascii_prefix_len));
             assert!(
+                addr_input.len() > RAW_FIELD_CAP && sha_input.len() > RAW_FIELD_CAP,
+                "case {case}: test input must exceed RAW_FIELD_CAP"
+            );
+
+            let entry = AuditEntry::new_sa_multicall_unregistered_force(
+                "net",
+                &addr_input,
+                &sha_input,
+                vec![],
+                None::<String>,
+                "req-over-cap",
+            );
+            if let EventKind::SaMulticallUnregisteredForce {
+                prior_address_raw,
                 prior_address_raw_truncated,
-                "address truncation flag must be set"
-            );
-            assert_eq!(
-                prior_wasm_sha256_raw.len(),
-                RAW_FIELD_CAP,
-                "over-cap sha must be truncated to 64"
-            );
-            assert!(
+                prior_wasm_sha256_raw,
                 prior_wasm_sha256_raw_truncated,
-                "sha truncation flag must be set"
+                ..
+            } = &entry.event_kind
+            {
+                assert_eq!(
+                    prior_address_raw,
+                    &"C".repeat(expected_kept_bytes),
+                    "case {case}: unexpected truncated address"
+                );
+                assert!(
+                    *prior_address_raw_truncated,
+                    "case {case}: address truncation flag must be set"
+                );
+                assert_eq!(
+                    prior_wasm_sha256_raw,
+                    &"a".repeat(expected_kept_bytes),
+                    "case {case}: unexpected truncated sha"
+                );
+                assert!(
+                    *prior_wasm_sha256_raw_truncated,
+                    "case {case}: sha truncation flag must be set"
+                );
+            } else {
+                panic!("case {case}: expected SaMulticallUnregisteredForce");
+            }
+            // The entry itself is small enough not to need the sentinel fallback.
+            assert!(
+                !entry.truncated,
+                "case {case}: small-payload over-cap fields must not trigger sentinel"
             );
-        } else {
-            panic!("expected SaMulticallUnregisteredForce");
         }
-        // The entry itself is small enough not to need the sentinel fallback.
-        assert!(
-            !entry.truncated,
-            "small-payload over-cap fields must not trigger sentinel"
-        );
     }
 
     #[test]
@@ -8758,5 +8769,26 @@ mod tests {
             }
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+    }
+
+    #[test]
+    fn sa_multicall_unregistered_force_respects_entry_byte_budget() {
+        let over_budget = (3200..4000).step_by(8).find_map(|pad| {
+            let entry = AuditEntry::new_sa_multicall_unregistered_force(
+                "testnet",
+                "a",
+                "b",
+                vec!["w".repeat(pad), "overflow".repeat(200)],
+                "stellar:testnet",
+                "req-5a",
+            );
+            let len = serde_json::to_vec(&entry).unwrap().len();
+            (entry.truncated && len > MAX_ENTRY_BYTES).then_some(len)
+        });
+
+        assert!(
+            over_budget.is_none(),
+            "expected <= {MAX_ENTRY_BYTES} bytes after sentinel fallback; got over_budget={over_budget:?}"
+        );
     }
 }

@@ -165,11 +165,12 @@ pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
 /// ```
 #[must_use]
 pub fn redact_hex_first8_last8(hex: &str) -> String {
-    if hex.len() >= 16 {
-        format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
-    } else {
-        "<short>".to_owned()
+    if hex.chars().nth(15).is_none() {
+        return "<short>".to_owned();
     }
+    let prefix_end = hex.char_indices().nth(8).map_or(hex.len(), |(idx, _)| idx);
+    let suffix_start = hex.char_indices().rev().nth(7).map_or(0, |(idx, _)| idx);
+    format!("{}...{}", &hex[..prefix_end], &hex[suffix_start..])
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -431,5 +432,20 @@ mod tests {
             assert_no_marker(&error, CREDENTIAL_MARKER);
             assert_no_marker(&error, "'R'");
         }
+    }
+
+    #[test]
+    fn redact_hex_first8_last8_counts_characters_not_bytes() {
+        let input = "aaaaaaaéaaaaaaaa";
+        assert!(input.len() >= 16);
+        assert_eq!(redact_hex_first8_last8(input), "aaaaaaaé...aaaaaaaa");
+
+        let multibyte = "éabcdefghijklmno界";
+        assert_eq!(redact_hex_first8_last8(multibyte), "éabcdefg...ijklmno界");
+
+        let short_non_ascii = "é".repeat(8);
+        assert_eq!(short_non_ascii.len(), 16);
+        assert_eq!(short_non_ascii.chars().count(), 8);
+        assert_eq!(redact_hex_first8_last8(&short_non_ascii), "<short>");
     }
 }
