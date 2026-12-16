@@ -1,0 +1,1 @@
+- The user guides describe profiles, policies, approvals, and the audit log as the wallet handles them.

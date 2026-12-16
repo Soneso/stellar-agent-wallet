@@ -1,0 +1,1 @@
+- The core crate exports named constants for limits the wallet crates share, such as `MAX_TRANSACTION_OPERATIONS` for the operations in one transaction and `SHA256_HEX_LEN` for a hex SHA-256 digest.
