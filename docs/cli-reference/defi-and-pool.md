@@ -23,7 +23,7 @@ These commands do not accept `--output`; they always emit JSON. The `pool` subco
 
 ### Network constraint
 
-The default network is testnet (`stellar:testnet`). `vault deposit`, `vault withdraw`, `trade`, and `pool init` refuse a mainnet profile with `network.mainnet_write_forbidden` before signer access and any RPC call. Of the `pool` commands, only `pool init` signs. Per-network contract pins constrain the DeFi commands as well. Soroswap resolves a different pinned router per network. The DeFindex vault WASM hash is identical on testnet and mainnet. `trade` rejects a network it has no pinned router for with `dex.unrecognised_network`. Friendbot funding remains testnet-only. For the contract-pinning and venue model, see [Protocols and venues](../protocols.md).
+The default network is testnet (`stellar:testnet`). `vault deposit`, `vault withdraw`, `trade`, and `pool init` refuse a mainnet profile with `network.mainnet_write_forbidden` before signer access and any RPC call. Of the `pool` commands, only `pool init` signs. Per-network contract pins constrain the DeFi commands as well. Soroswap pins a different router per network, and `trade` signs against the testnet router. The DeFindex vault WASM hash is identical on testnet and mainnet. Friendbot funding remains testnet-only. For the contract-pinning and venue model, see [Protocols and venues](../protocols.md).
 
 ## `stellar-agent vault deposit`
 
@@ -88,7 +88,7 @@ stellar-agent vault withdraw \
 
 Swap tokens via the Soroswap router (`swap_exact_tokens_for_tokens`) through the wallet smart-account. Venue: Soroswap.
 
-The router address and WASM hash are resolved per-network; a network with no pinned router is refused with `dex.unrecognised_network`. The adapter's trust gate runs the venue allowlist check, the two-RPC router WASM-hash pin, and an on-chain `router_get_amounts_out` slippage re-check immediately before signing.
+The router address and WASM hash are the testnet pins, because a mainnet profile is refused before any RPC call. The adapter's trust gate runs the venue allowlist check, the two-RPC router WASM-hash pin, and an on-chain `router_get_amounts_out` slippage re-check immediately before signing.
 
 `--amount-out-min` is an absolute minimum-output floor in base units, not a slippage percentage. You supply the concrete floor; the command does not derive one for you.
 

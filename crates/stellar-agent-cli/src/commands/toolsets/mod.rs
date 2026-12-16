@@ -2,14 +2,14 @@
 //!
 //! Install / uninstall:
 //!
-//! - `toolsets install <pkg>@<version> --shasum <hex> [--force] [--allow-downgrade]`
-//!   — install a toolset from a local `.tar.gz` file.
-//! - `toolsets uninstall <pkg>` — uninstall a toolset.
+//! - `toolsets install <pkg>@<version> --shasum <hex> [--force] [--allow-downgrade]`:
+//!   install a toolset from a local `.tar.gz` file.
+//! - `toolsets uninstall <pkg>`: uninstall a toolset.
 //!
 //! List / run:
 //!
-//! - `toolsets list` — enumerate installed toolsets + their declared actions (JSON).
-//! - `toolsets run <name> <action>` — run the four-part capability enforcement check
+//! - `toolsets list`: enumerate installed toolsets + their declared actions (JSON).
+//! - `toolsets run <name> <action>`: run the four-part capability enforcement check
 //!   and report the resolved trusted tool name.  Note: the binary subcommand is
 //!   `toolsets run` (plural `toolsets`), not `toolset run`.
 //!
@@ -103,7 +103,7 @@ impl ToolsetsArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     ///

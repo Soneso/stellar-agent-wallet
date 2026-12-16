@@ -349,6 +349,33 @@ pub enum BeforeSignError {
     Accounting(MppError),
 }
 
+/// Retains a typed policy refusal, a denial or a total-budget epoch refusal,
+/// across the service's MPP error boundary.
+///
+/// A denial or an epoch refusal is stored in `refusal` and returns
+/// [`BeforeSignError::PolicyRefused`]; every other accounting failure returns
+/// [`BeforeSignError::Accounting`]. Both carry the uniform state refusal.
+pub fn accounting_error(
+    error: stellar_agent_network::policy_state::WindowStoreError,
+    refusal: &std::sync::Mutex<Option<stellar_agent_core::error::WalletError>>,
+) -> BeforeSignError {
+    use stellar_agent_core::error::WalletError;
+    let typed = match error {
+        stellar_agent_network::policy_state::WindowStoreError::PolicyDenied { reason } => {
+            Some(WalletError::PolicyDenied { reason })
+        }
+        other => other.total_epoch_error().map(WalletError::Validation),
+    };
+    if let Some(typed) = typed {
+        if let Ok(mut slot) = refusal.lock() {
+            *slot = Some(typed);
+        }
+        BeforeSignError::PolicyRefused(state_error())
+    } else {
+        BeforeSignError::Accounting(state_error())
+    }
+}
+
 /// Claims, accounts, signs, audits, and releases one credential.
 ///
 /// `before_sign` must re-evaluate policy and durably record window usage for

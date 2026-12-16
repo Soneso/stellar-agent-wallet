@@ -1,6 +1,8 @@
 //! Startup advisory check for revoked/retired verifier wasm hashes.
 //!
-//! On every CLI invocation, after profile load and before subcommand dispatch,
+//! On every CLI invocation except the commands `defers_startup_advisory` in
+//! `main.rs` selects (`profile init`, `profile enable-protections` and the
+//! `profile policy` verbs), after profile load and before subcommand dispatch,
 //! scan the local audit log for rules referencing verifier wasm hashes flagged
 //! as `Revoked` or `Retired` in [`VERIFIER_ALLOWLIST`]. Emit one stderr
 //! advisory line per affected rule. A pin is matched against an allowlist
@@ -28,11 +30,12 @@
 //! returns an empty [`AdvisoryResult`] silently. A scan failure logs a warning
 //! and returns an empty result. CLI startup continues normally.
 //!
-//! The scan reads without a writer or its verified-tip bound. A finding
-//! opens the caller-supplied writer once and appends an advisory row. The
-//! caller supplies the profile's audit key when available. A failed open or
-//! append leaves the stderr advisory intact. A scan without findings opens
-//! no writer and logs nothing.
+//! The scan reads without a writer or its verified-tip bound. The first
+//! complete pin equal to a `Revoked` or `Retired` allowlist entry opens the
+//! caller-supplied writer once, and each such pin appends an advisory row. An
+//! incomplete pin record gets its stderr line only. The caller supplies the
+//! profile's audit key when available. A failed open or append leaves the
+//! stderr advisory intact. A scan without such a pin opens no writer.
 //!
 //! # Test-helpers feature gate
 //!
@@ -86,9 +89,8 @@ pub struct AdvisoryResult {
 /// Runs the startup advisory scan against the local audit log using the
 /// production [`VERIFIER_ALLOWLIST`].
 ///
-/// This is a thin wrapper around `run_startup_advisory_with_allowlist` that
-/// passes the compile-time constant allowlist. All I/O, error handling, and
-/// audit-row emission are handled by the inner function.
+/// It passes the compile-time constant allowlist to `advisory_impl`, which
+/// handles all I/O, error handling, and audit-row emission.
 ///
 /// # Non-fatal
 ///
@@ -335,14 +337,14 @@ fn write_advisory_row(
 ///
 /// # Returns
 ///
-/// - `Some(Revoked)` — entry found with `Revoked` status.
-/// - `Some(Retired)` — entry found with `Retired` status.
-/// - `Some(Revoked)` — entry found with an unrecognised future status
+/// - `Some(Revoked)`: entry found with `Revoked` status.
+/// - `Some(Retired)`: entry found with `Retired` status.
+/// - `Some(Revoked)`: entry found with an unrecognised future status
 ///   (default-emit on unknown).
-/// - `None` — entry found with `Audited`, `Provisional`, or `Unaudited` status
+/// - `None`: entry found with `Audited`, `Provisional`, or `Unaudited` status
 ///   (no advisory needed; `Provisional` is a normal healthy state for a young
 ///   allowlist, not a disclosed vulnerability).
-/// - `None` — hash not in allowlist (unknown hashes are not flagged; the
+/// - `None`: hash not in allowlist (unknown hashes are not flagged; the
 ///   install-time gate already rejected them without `--accept-unknown-verifier`).
 pub(crate) fn find_advisory_kind_in(
     hash: &WasmHashPin,
@@ -364,7 +366,6 @@ pub(crate) fn find_advisory_kind_in(
             };
         }
     }
-    // Hash not in allowlist — not flagged.
     None
 }
 
@@ -543,9 +544,10 @@ mod tests {
         assert_eq!(std::fs::read(&default_path).unwrap(), default_bytes);
     }
 
-    /// `profile init` and `profile enable-mainnet` skip the startup scan. No
-    /// startup advisory precedes the spending preview, and no advisory row
-    /// precedes their first write. Every other command still scans.
+    /// `profile init`, `profile enable-protections` (alias `enable-mainnet`)
+    /// and the `profile policy` verbs skip the startup scan. No startup
+    /// advisory precedes the spending preview, and no advisory row precedes
+    /// their first write. Every other command still scans.
     #[test]
     #[serial_test::serial]
     fn startup_advisory_skips_preview_commands() {
@@ -1078,7 +1080,7 @@ mod tests {
         let writer = open_writer(path.clone());
         {
             let mut w = writer.lock().unwrap();
-            // Write a ToolInvocation row only — no SaContextRuleCreated.
+            // Write a ToolInvocation row only, with no SaContextRuleCreated.
             let entry = AuditEntry::new_tool_invocation(NewToolInvocation::new(
                 "smart-account.rules.list",
                 Option::<String>::None,
@@ -1098,9 +1100,6 @@ mod tests {
     }
 
     // ── Test 3: no trigger for hash not in VERIFIER_ALLOWLIST ────────────────
-    //
-    // The name reflects the behavior under test: a hash absent from the
-    // allowlist must not produce a positive trigger.
 
     #[test]
     fn advisory_returns_empty_when_hash_not_in_allowlist() {
@@ -1151,10 +1150,6 @@ mod tests {
     }
 
     // ── Test 5: no trigger when hash is unknown (Retired-path negative case) ────
-    //
-    // The name reflects the behavior under test: the no-trigger path for a hash
-    // not in the allowlist. The positive Retired trigger is tested below via
-    // `run_startup_advisory_with_allowlist`.
 
     #[test]
     fn advisory_returns_empty_when_hash_not_in_allowlist_retired_path() {
@@ -1208,8 +1203,8 @@ mod tests {
 
     #[test]
     fn find_advisory_kind_in_returns_none_for_provisional_status() {
-        // Synthetic Provisional entry, independent of production allowlist
-        // contents — pins the explicit arm against the alarming `_` wildcard.
+        // A synthetic Provisional entry (independent of the production
+        // allowlist contents) pins the explicit arm against the `_` wildcard.
         let allowlist = [VerifierAllowlistEntry::new_for_test(
             [0x12u8; 32],
             VerifierAuditStatus::Provisional {
@@ -1540,7 +1535,7 @@ mod tests {
             Ok(open_writer(path.clone()))
         });
 
-        // (a) AdvisoryResult.triggered_rule_ids contains rule_id 4.
+        // AdvisoryResult.triggered_rule_ids contains rule_id 4.
         assert_eq!(
             result.triggered_rule_ids,
             vec![4],
@@ -1548,7 +1543,8 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // (c) SaVerifierAllowlistAdvisory audit row emitted — verify by raw file scan.
+        // The SaVerifierAllowlistAdvisory audit row is emitted; a raw file
+        // scan verifies it.
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.contains("sa_verifier_allowlist_advisory"),
@@ -1608,7 +1604,7 @@ mod tests {
             Ok(open_writer(path.clone()))
         });
 
-        // (a) AdvisoryResult.triggered_rule_ids contains rule_id 7.
+        // AdvisoryResult.triggered_rule_ids contains rule_id 7.
         assert_eq!(
             result.triggered_rule_ids,
             vec![7],
@@ -1616,7 +1612,7 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // (c) Audit row emitted with advised_status "retired".
+        // The audit row is emitted with advised_status "retired".
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.contains("sa_verifier_allowlist_advisory"),
@@ -1814,7 +1810,7 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // Audit log must contain two advisory rows — one per affected rule.
+        // Audit log must contain two advisory rows, one per affected rule.
         let content = std::fs::read_to_string(&path).unwrap();
         let advisory_count = content
             .lines()

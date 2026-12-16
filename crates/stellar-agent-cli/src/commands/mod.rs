@@ -19,16 +19,16 @@ pub mod pool;
 pub mod profile;
 pub mod smart_account;
 pub mod toolsets;
-// DeFindex vault adapter — vault verb.
+// DeFindex vault adapter: vault verb.
 pub mod vault;
-// Soroswap DEX swap adapter — trade verb.
+// Soroswap DEX swap adapter: trade verb.
 pub mod trade;
 // Shared value-action audit emission for value-moving CLI verbs.
 pub(crate) mod submission_record;
 pub(crate) mod value_audit;
-// Stablecoin substrate — trustline verb.
+// Stablecoin substrate: trustline verb.
 pub mod trustline;
 
 pub mod tx;
-// Claimable-balance substrate — claim verb.
+// Claimable-balance substrate: claim verb.
 pub mod claim;

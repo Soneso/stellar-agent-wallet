@@ -180,8 +180,9 @@ shared policy codes.
 ## Soroswap: `stellar-agent trade` / `stellar_dex_trade`
 
 Swap tokens via the Soroswap router (`swap_exact_tokens_for_tokens`) through the
-wallet smart-account. The router address and WASM hash are resolved per-network;
-a network with no pinned router is refused with `dex.unrecognised_network`.
+wallet smart-account. The CLI uses the testnet router pins, because it refuses a
+mainnet profile first. The MCP tool resolves the router per `chain_id` and
+refuses a network with no pinned router with `dex.unrecognised_network`.
 Soroswap is the only wired venue; routes through an un-allowlisted venue are
 refused. The adapter's trust gate runs the venue allowlist check, the two-RPC
 router WASM-hash pin, and an on-chain `router_get_amounts_out` slippage re-check
@@ -360,5 +361,5 @@ stellar-agent pool status --profile default
 | `policy.engine_unavailable` | all signing verbs | Policy engine configured but cannot be built, when the failure has no code of its own |
 | `vault.upgradable_refused` | `vault` | Vault `upgradable:true`, not self-managed, and not overridden |
 | `vault.asset_count_mismatch` | `vault` | Slippage-vector length differs from pinned asset count |
-| `dex.unrecognised_network` | `trade` | No pinned Soroswap router for the network |
+| `dex.unrecognised_network` | `stellar_dex_trade` | No pinned Soroswap router for the network |
 | `internal.unexpected_state` (msg `pool.*:`) | `pool` | Pool reason carried in `error.message` |

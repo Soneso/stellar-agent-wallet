@@ -18,9 +18,9 @@
 //! # Exit codes
 //!
 //! - 0 on success.
-//! - 1 on any [`WalletError`] — the envelope's `error.code` is the diagnostic.
+//! - 1 on any [`WalletError`]; the envelope's `error.code` is the diagnostic.
 //!
-//! # Security note — mainnet rejection
+//! # Security note: mainnet rejection
 //!
 //! The [`FriendbotNetwork::Mainnet`] variant exists in the type system so that
 //! the structural rejection is an explicit, testable code path rather than
@@ -31,7 +31,7 @@ use std::str::FromStr;
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
+use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
 use stellar_agent_network::{
     FriendbotResult, default_friendbot_url, fund_with_friendbot,
@@ -61,11 +61,11 @@ const FUTURENET_RPC_URL: &str = "https://rpc-futurenet.stellar.org";
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendbotNetwork {
-    /// Stellar public testnet — the default.
+    /// Stellar public testnet, the default.
     Testnet,
     /// Stellar Futurenet (next-protocol preview network).
     Futurenet,
-    /// Stellar mainnet. **Structurally rejected at `run` time** — no HTTP call
+    /// Stellar mainnet. **Structurally rejected at `run` time**: no HTTP call
     /// is ever issued for this variant. Kept as a first-class variant so the
     /// rejection is a concrete code path with test coverage.
     Mainnet,
@@ -166,66 +166,32 @@ pub struct FriendbotArgs {
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns an `Err` variant — all errors are captured into the envelope
-/// and the exit code; the caller simply exits with the returned integer.
-///
 /// # Panics
 ///
-/// Only if UUID generation or `serde_json` serialisation panics
+/// Only if UUID generation or `serde_json` serialization panics
 /// (effectively never in practice).
 pub async fn run(args: &FriendbotArgs) -> i32 {
-    // ── Structural mainnet rejection ──────────────────────────────────────────
-    // This check fires BEFORE any reqwest::Client is constructed or any
-    // network request is issued. The FriendbotNetwork::Mainnet variant exists
-    // in the type system so this is a concrete, test-exercisable code path.
-    if args.network == FriendbotNetwork::Mainnet {
-        let err = WalletError::Network(NetworkError::FriendbotMainnetForbidden);
-        let envelope = Envelope::<()>::err(&err);
-        print_error(&envelope, args.output);
-        return 1;
-    }
-
-    // ── Friendbot URL resolution ──────────────────────────────────────────────
-    let friendbot_url = match &args.friendbot_url {
-        Some(url) => url.clone(),
-        None => match default_friendbot_url(Caip2::Testnet) {
-            Some(url) => url.to_owned(),
-            None => {
-                let err = WalletError::Internal(InternalError::UnexpectedState {
-                    detail: "missing default Friendbot URL for stellar:testnet".to_owned(),
-                });
-                let envelope = Envelope::<()>::err(&err);
-                print_error(&envelope, args.output);
-                return 1;
-            }
-        },
-    };
-
     let (network_passphrase, default_rpc_url) = match args.network {
         FriendbotNetwork::Testnet => (TESTNET_PASSPHRASE, TESTNET_RPC_URL),
         FriendbotNetwork::Futurenet => (FUTURENET_PASSPHRASE, FUTURENET_RPC_URL),
-        // The mainnet arm above returned early, so reaching this branch
-        // means a new `FriendbotNetwork` variant was added without updating
-        // this match. `#[non_exhaustive]` applies across crate boundaries;
-        // the wildcard here is forward-compatibility for future variants,
-        // not a same-crate exhaustiveness requirement. Surface as an
-        // internal state error rather than the mainnet-forbidden code —
-        // the two conditions are not the same and consumers parsing the
-        // error taxonomy deserve the distinction.
-        _ => {
-            let err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!(
-                    "friendbot dispatch reached unreachable FriendbotNetwork variant: {:?}",
-                    args.network
-                ),
-            });
-            let envelope = Envelope::<()>::err(&err);
-            print_error(&envelope, args.output);
+        // Structural mainnet rejection, before any reqwest::Client is
+        // constructed or any network request is issued.
+        FriendbotNetwork::Mainnet => {
+            print_error(
+                &WalletError::Network(NetworkError::FriendbotMainnetForbidden),
+                args.output,
+            );
             return 1;
         }
     };
+
+    // The testnet default always exists; `default_friendbot_url` returns an
+    // `Option` because other chains have none.
+    let friendbot_url = args.friendbot_url.clone().unwrap_or_else(|| {
+        default_friendbot_url(Caip2::Testnet)
+            .unwrap_or_default()
+            .to_owned()
+    });
 
     // Explicit --rpc-url wins; otherwise the default follows --network so the
     // verification always queries the network the funding targeted.
@@ -252,110 +218,61 @@ pub async fn run(args: &FriendbotArgs) -> i32 {
 
     match funding {
         Ok(result) => {
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
+            print_success(result, args.output);
             0
         }
         Err(err) => {
-            let envelope = Envelope::<()>::err(&err);
-            print_error(&envelope, args.output);
+            print_error(&err, args.output);
             1
         }
     }
 }
 
-/// Redacts a transaction hash to first-8-last-8.
+/// Writes the funding result to stdout in the requested format.
 ///
-/// E.g. `"abcdef01…98765432"`. If the hash is shorter than 16 characters,
-/// the full hash is returned without truncation.
-fn redact_tx_hash(tx_hash: &str) -> String {
-    if tx_hash.len() > 16 {
-        format!("{}...{}", &tx_hash[..8], &tx_hash[tx_hash.len() - 8..])
-    } else {
-        tx_hash.to_owned()
-    }
-}
-
-/// Writes a success envelope to stdout in the requested format.
-fn print_success(envelope: &Envelope<FriendbotResult>, format: OutputFormat) {
+/// The table line shows the transaction hash as first-8-last-8.
+fn print_success(result: FriendbotResult, format: OutputFormat) {
     match format {
-        OutputFormat::Json =>
-        {
+        OutputFormat::Table => {
             #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            match envelope.to_json_compact() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-                    {
-                        eprintln!("stellar-agent: JSON serialisation failed: {e}");
-                    }
-                }
-            }
-        }
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(result) = &envelope.data {
-                let redacted_hash = redact_tx_hash(&result.tx_hash);
+            {
                 println!(
                     "Funded {} via {}; tx_hash {}",
-                    result.account_id, result.friendbot_url_used, redacted_hash
+                    result.account_id,
+                    result.friendbot_url_used,
+                    stellar_agent_network::redact_tx_hash(&result.tx_hash)
                 );
             }
         }
-        // Wildcard required because OutputFormat is #[non_exhaustive].
-        _ =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            match envelope.to_json_compact() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-                    {
-                        eprintln!("stellar-agent: JSON serialisation failed: {e}");
-                    }
-                }
-            }
-        }
+        // `OutputFormat` is `#[non_exhaustive]`; every other format is JSON.
+        _ => print_json(&Envelope::ok(result)),
     }
 }
 
-/// Writes an error envelope to stdout in the requested format.
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
+/// Writes `err` to stdout in the requested format.
+fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
-        OutputFormat::Json =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            match envelope.to_json_compact() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-                    {
-                        eprintln!("stellar-agent: JSON serialisation failed: {e}");
-                    }
-                }
-            }
-        }
         OutputFormat::Table => {
-            // On error, table mode falls back to a plain message.
             #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(err) = &envelope.error {
-                println!("Error: {} — {}", err.code, err.message);
+            {
+                println!("Error: {} — {}", err.code(), err.message());
             }
         }
-        // `#[non_exhaustive]` on `OutputFormat` requires a wildcard arm;
-        // future variants default to JSON.
-        _ =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            match envelope.to_json_compact() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-                    {
-                        eprintln!("stellar-agent: JSON serialisation failed: {e}");
-                    }
-                }
+        // `OutputFormat` is `#[non_exhaustive]`; every other format is JSON.
+        _ => print_json(&Envelope::<()>::err(err)),
+    }
+}
+
+/// Writes `envelope` as one line of compact JSON to stdout, or reports a
+/// serialization failure on stderr.
+fn print_json<T: serde::Serialize>(envelope: &Envelope<T>) {
+    match envelope.to_json_compact() {
+        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            #[allow(clippy::print_stderr, reason = "fatal serialization failure")]
+            {
+                eprintln!("stellar-agent: JSON serialisation failed: {e}");
             }
         }
     }
@@ -497,22 +414,6 @@ mod tests {
             FriendbotNetwork::Mainnet
         );
         assert!(FriendbotNetwork::from_str("unknown").is_err());
-    }
-
-    /// redact_tx_hash trims long hashes to first-8-last-8.
-    #[test]
-    fn redact_tx_hash_long() {
-        let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        let redacted = redact_tx_hash(hash);
-        assert_eq!(redacted, "abcdef01...23456789");
-    }
-
-    /// redact_tx_hash passes through short hashes unchanged.
-    #[test]
-    fn redact_tx_hash_short() {
-        let hash = "abcd1234";
-        let redacted = redact_tx_hash(hash);
-        assert_eq!(redacted, "abcd1234");
     }
 
     #[test]

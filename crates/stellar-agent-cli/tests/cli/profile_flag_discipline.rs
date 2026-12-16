@@ -892,7 +892,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         std::fs::read_to_string(root.join("common/signer_ceremony.rs")).expect("ceremony source");
     for entry in [
         "pub(crate) fn runtime_env_signer_preflight(",
-        "pub(crate) fn from_flags_for(",
+        "pub(crate) fn from_flags(",
     ] {
         stellar_agent_test_support::source_order::assert_calls_in_order(
             "common/signer_ceremony.rs",

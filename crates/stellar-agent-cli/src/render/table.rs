@@ -1,22 +1,27 @@
-//! Table renderer for the `balances` command.
+//! Text renderers for `--output table`.
 //!
-//! Renders an [`AccountView`] as a fixed-column text table for `--output table`.
-//! The column order is stable across versions: `Asset`, `Balance`, `Limit`,
-//! `BuyingLiabilities`, `SellingLiabilities`.
+//! - [`render_balances_table`] renders an [`AccountView`] as a fixed-column
+//!   table. The column order is stable across versions: `Asset`, `Balance`,
+//!   `Limit`, `BuyingLiabilities`, `SellingLiabilities`. The `Asset` column
+//!   width stretches to the longest asset identifier
+//!   (`"{code}:{issuer_first4...last4}"`) with a minimum of 20 characters.
+//!   Other columns have a minimum of 16 characters.
+//! - [`render_fee_stats_table`] renders a [`FeeStatsView`] as a percentile
+//!   table of the classic and Soroban inclusion fees.
+//! - [`render_selected_fee_line`] renders the selected classic fee.
 //!
-//! The `Asset` column width stretches to the longest asset identifier
-//! (`"{code}:{issuer_first4}"`) with a minimum of 20 characters.
-//! Other columns have a minimum of 16 characters.
-//!
-//! This renderer does not depend on any external table-rendering crate: only
-//! the balance shape is needed here, and each future command adds its own
-//! renderer.
+//! The renderers depend on no external table-rendering crate.
 
 use stellar_agent_network::{AccountView, AssetView, FeeStatsView};
 
 // Minimum column widths (characters).
 const MIN_ASSET_COL: usize = 20;
 const MIN_NUM_COL: usize = 16;
+
+/// Width of the fee table's class column (`Class`, `classic`, `soroban`).
+const FEE_CLASS_COL: usize = 10;
+/// Width of each fee table statistic column.
+const FEE_STAT_COL: usize = 8;
 
 /// Renders the balances from an [`AccountView`] as a human-readable table.
 ///
@@ -35,7 +40,6 @@ const MIN_NUM_COL: usize = 16;
 /// ```
 #[must_use]
 pub fn render_balances_table(view: &AccountView) -> String {
-    // Compute the Asset column width from the longest entry.
     let asset_col_width = view
         .balances
         .iter()
@@ -147,22 +151,37 @@ fn format_row(
 
 fn format_fee_header() -> String {
     format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        "Class", "min", "p50", "p90", "p95", "p99", "max"
+        "{:<class$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}",
+        "Class",
+        "min",
+        "p50",
+        "p90",
+        "p95",
+        "p99",
+        "max",
+        class = FEE_CLASS_COL,
+        stat = FEE_STAT_COL,
     )
 }
 
 fn format_fee_separator() -> String {
-    format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        "----------", "--------", "--------", "--------", "--------", "--------", "--------"
-    )
+    let class = "-".repeat(FEE_CLASS_COL);
+    let stat = "-".repeat(FEE_STAT_COL);
+    format!("{class}  {stat}  {stat}  {stat}  {stat}  {stat}  {stat}")
 }
 
 fn format_fee_row(label: &str, fee: &stellar_agent_network::FeeDistribution) -> String {
     format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        label, fee.min, fee.p50, fee.p90, fee.p95, fee.p99, fee.max
+        "{:<class$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}",
+        label,
+        fee.min,
+        fee.p50,
+        fee.p90,
+        fee.p95,
+        fee.p99,
+        fee.max,
+        class = FEE_CLASS_COL,
+        stat = FEE_STAT_COL,
     )
 }
 
@@ -249,13 +268,43 @@ mod tests {
             "2.0000000".to_owned(),
         )]);
         let table = render_balances_table(&view);
-        // Find positions of each value in the output.
         let balance_pos = table.find("10.0000000").expect("balance in table");
         let buying_pos = table.find("1.0000000").expect("buying in table");
         let selling_pos = table.find("2.0000000").expect("selling in table");
         assert!(
             balance_pos < buying_pos && buying_pos < selling_pos,
             "column order must be Balance < BuyingLiabilities < SellingLiabilities"
+        );
+    }
+
+    /// The fee table's class column is 10 characters wide, left-aligned, and
+    /// each statistic column 8 characters wide, right-aligned.
+    #[test]
+    fn fee_table_header_and_separator_layout() {
+        assert_eq!(
+            format_fee_header(),
+            concat!(
+                "Class     ",
+                "  ",
+                "     min",
+                "  ",
+                "     p50",
+                "  ",
+                "     p90",
+                "  ",
+                "     p95",
+                "  ",
+                "     p99",
+                "  ",
+                "     max"
+            )
+        );
+        assert_eq!(
+            format_fee_separator(),
+            concat!(
+                "----------",
+                "  --------  --------  --------  --------  --------  --------"
+            )
         );
     }
 

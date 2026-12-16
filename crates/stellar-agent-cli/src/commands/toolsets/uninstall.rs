@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::profile::schema::default_toolsets_dir;
 use stellar_agent_toolsets_install::{lock_toolsets, uninstall_toolset};
+use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
 use crate::common::render::render_json;
 
@@ -58,12 +58,8 @@ pub async fn run(args: &ToolsetUninstallArgs) -> i32 {
 }
 
 fn run_inner(args: &ToolsetUninstallArgs) -> Result<UninstallSuccess, (&'static str, String)> {
-    let toolsets_root = match &args.toolsets_dir {
-        Some(p) => p.clone(),
-        None => {
-            default_toolsets_dir().map_err(|e| ("toolsets.dir_resolve_failed", e.to_string()))?
-        }
-    };
+    let toolsets_root = resolve_toolsets_root(args.toolsets_dir.as_deref())
+        .map_err(|e| ("toolsets.dir_resolve_failed", e.to_string()))?;
 
     let lock =
         lock_toolsets(&toolsets_root).map_err(|e| ("toolsets.uninstall_failed", e.to_string()))?;

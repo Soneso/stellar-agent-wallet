@@ -19,9 +19,6 @@
 //! The capabilities come from the install record, which must verify under the
 //! installation's toolset pin key; a record that does not verify refuses with
 //! `toolset.pin_unverifiable`.
-//!
-//! Note: this command performs the enforcement check and resolves the routed
-//! tool but does NOT execute it; use the MCP surface for execution.
 
 use clap::Args;
 use serde::Serialize;
@@ -62,7 +59,7 @@ struct RunResult {
     action: String,
     routed_to: String,
     /// Human-readable note explaining that enforcement passed but execution
-    /// is not wired in this command — prevents misreading `ok: true` as a
+    /// is not wired in this command, so `ok: true` is not read as a
     /// completed tool invocation.
     note: &'static str,
 }
@@ -80,8 +77,8 @@ struct RunResult {
 ///
 /// ## Exit codes
 ///
-/// - `0` — enforcement passed (`{ ok: true, data: {...}, request_id }`).
-/// - `1` — enforcement failure or I/O error (`{ ok: false, error: { code,
+/// - `0`: enforcement passed (`{ ok: true, data: {...}, request_id }`).
+/// - `1`: enforcement failure or I/O error (`{ ok: false, error: { code,
 ///   message }, request_id }`), `code` one of the `toolset.*` enforcement
 ///   codes shared with the MCP `stellar_toolset_invoke` tool,
 ///   `toolsets.dir_resolve_failed`, or a keyring error code when the pin key

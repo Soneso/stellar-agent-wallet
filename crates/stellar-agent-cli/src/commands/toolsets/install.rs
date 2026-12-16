@@ -16,14 +16,13 @@ use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::schema::{
-    KeyringEntryRef, canonical_data_root, default_toolsets_dir,
-};
+use stellar_agent_core::profile::schema::{KeyringEntryRef, canonical_data_root};
 use stellar_agent_network::keyring::{init_platform_keyring_store, load_or_mint_secret_32};
 use stellar_agent_toolsets_install::{
     InstallOptions, MAX_ATTESTATION_BYTES, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME,
     ToolsetAttestation, install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
 };
+use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
 use crate::common::render::render_json;
 
@@ -115,11 +114,11 @@ struct InstallResult {
     version: String,
     /// Attestation gate outcome.
     ///
-    /// - `"attested"` — a valid attestation from a trusted auditor was verified.
-    /// - `"overridden"` — the gate was bypassed via `--override-attestation`
+    /// - `"attested"`: a valid attestation from a trusted auditor was verified.
+    /// - `"overridden"`: the gate was bypassed via `--override-attestation`
     ///   (only set when the override actually suppressed a firing gate, i.e. the
     ///   toolset is key-touching).
-    /// - `"not-required"` — the toolset has no key-touching capabilities (the gate
+    /// - `"not-required"`: the toolset has no key-touching capabilities (the gate
     ///   never fired, regardless of flags).
     ///
     /// This field reflects the ACTUAL gate decision returned by
@@ -163,28 +162,16 @@ fn install_failure_envelope(error: &(dyn std::error::Error + 'static)) -> Envelo
 }
 
 fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::error::Error>> {
-    // Parse `<name>@<version>`.
     let (package, version) = parse_pkg_at_version(&args.pkg_at_version)?;
-
-    // Decode the publisher signature (128 hex chars → 64 bytes).
     let sig_bytes = decode_sig_hex(&args.signature)?;
-
-    // Decode the publisher public key from G-strkey.
     let pk_bytes = decode_publisher_key(&args.publisher)?;
-
-    // Resolve toolsets root.
-    let toolsets_root = match &args.toolsets_dir {
-        Some(p) => p.clone(),
-        None => default_toolsets_dir().map_err(|_| "cannot resolve toolsets directory")?,
-    };
-
-    // Resolve publisher trust-set path.
+    let toolsets_root = resolve_toolsets_root(args.toolsets_dir.as_deref())
+        .map_err(|_| "cannot resolve toolsets directory")?;
     let trust_set_path = match &args.trust_set {
         Some(p) => p.clone(),
         None => toolsets_root.join("trust.txt"),
     };
-
-    // Resolve auditor trust-set path (distinct from publisher trust.txt).
+    // The auditor trust set is distinct from the publisher trust.txt.
     let auditor_trust_set_path = match &args.auditor_trust_set {
         Some(p) => p.clone(),
         None => toolsets_root.join("auditor-trust.txt"),
@@ -250,7 +237,7 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
     };
 
     // Use install_toolset_from_path so the streaming cap (MAX_PACKAGE_BYTES) is
-    // applied on the OS file handle BEFORE materialising the buffer — a
+    // applied on the OS file handle BEFORE materialising the buffer, so a
     // multi-GB or FIFO source cannot OOM the process.
     let outcome = install_toolset_from_path(
         &package,
@@ -302,12 +289,10 @@ fn decode_sig_hex(hex_str: &str) -> Result<[u8; 64], String> {
             hex_str.len()
         ));
     }
-    let bytes = hex::decode(hex_str)
+    let mut signature = [0u8; 64];
+    hex::decode_to_slice(hex_str, &mut signature)
         .map_err(|_| "signature must be 128 hex chars (64 bytes)".to_owned())?;
-    let arr: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| "signature hex does not decode to 64 bytes".to_owned())?;
-    Ok(arr)
+    Ok(signature)
 }
 
 /// Decodes a Stellar G-strkey into 32 raw ed25519 public key bytes.

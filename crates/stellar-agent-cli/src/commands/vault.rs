@@ -1,4 +1,4 @@
-//! `stellar-agent vault` subcommand — DeFindex vault deposit and withdraw.
+//! `stellar-agent vault` subcommand: DeFindex vault deposit and withdraw.
 //!
 //! # What this command does
 //!
@@ -8,10 +8,10 @@
 //!
 //! # Ordered trust gate (LOAD-BEARING)
 //!
-//! 1. `verify_defindex_vault_wasm` — two-RPC pin check against the pinned
+//! 1. `verify_defindex_vault_wasm`: two-RPC pin check against the pinned
 //!    DeFindex vault WASM hash (same hash for testnet and pubnet).
-//! 2. `read_vault_upgradable_flag` — refuse if `upgradable:true`.
-//! 3. `read_vault_roles` — read the four role addresses; compute
+//! 2. `read_vault_upgradable_flag`: refuse if `upgradable:true`.
+//! 3. `read_vault_roles`: read the four role addresses; compute
 //!    self-managed vs delegated management mode.
 //!
 //! Only after all three steps pass, the `vault` verb is dispatched via
@@ -43,7 +43,7 @@
 //! Before the signer is loaded or the deposit/withdraw is submitted, both
 //! actions require the profile's audit chain-root HMAC key to be acquirable
 //! via [`crate::commands::value_audit::require_value_audit_writer`], refusing
-//! with `audit.chain_key_unavailable` if not — `vault` always loads a
+//! with `audit.chain_key_unavailable` if not. `vault` always loads a
 //! persisted `<name>.toml` profile (no zero-config synthesis), so the
 //! pre-flight fails closed unconditionally, unlike `pay` / `claim` /
 //! `accounts create`. The acquired writer is reused (not re-acquired) for
@@ -57,7 +57,7 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
+use stellar_agent_core::policy::v1::{ValueClass, ValueEffects, ValueLeg};
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::schema::Profile;
 
@@ -65,12 +65,12 @@ use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate, require_approval_error};
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_defindex::{
-    abi::{VaultDepositArgs, VaultWithdrawArgs},
+    abi::{VaultAbiError, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet},
     adapter::DefindexVaultAdapter,
     criteria::upgradable::UpgradableEvalExt,
     pins::{DEFINDEX_VAULT_WASM_HASH, is_blend_strategy, verify_defindex_vault_wasm},
     preview::VaultOperationPreview,
-    roles::read_vault_roles,
+    roles::{VaultRolesSnapshot, read_vault_roles},
     storage::{read_vault_assets, read_vault_upgradable_flag},
     value::{vault_deposit_value_legs, vault_withdraw_value_leg},
 };
@@ -228,7 +228,7 @@ pub async fn run(args: &VaultArgs) -> i32 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Deposit path
+// Deposit and withdraw paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 async fn run_deposit(args: &VaultDepositCliArgs) -> i32 {
@@ -251,14 +251,184 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
+    let flags = VaultFlags {
+        profile: args.profile.as_deref(),
+        vault: &args.vault,
+        from: &args.from,
+        override_upgradable: args.override_upgradable,
+        secondary_rpc_url: args.secondary_rpc_url.as_deref(),
+    };
+    let operation = VaultDepositArgs {
+        vault_address: args.vault.clone(),
+        amounts_desired: args.amounts_desired.clone(),
+        amounts_min: args.amounts_min.clone(),
+        from_address: args.from.clone(),
+        invest: args.invest,
+        override_upgradable: args.override_upgradable,
+    };
+    run_operation_with_dependencies(&flags, &operation, load_profile, init_keyring).await
+}
+
+async fn run_withdraw(args: &VaultWithdrawCliArgs) -> i32 {
+    run_withdraw_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+}
+
+/// Testable core of [`run_withdraw`] with the profile loader and the
+/// platform-keyring initialiser injected.
+///
+/// Production callers use [`run_withdraw`], which supplies the real profile
+/// loader and [`init_platform_keyring_store`]. Tests substitute an in-memory
+/// profile and a spy initialiser to assert the keyring store is registered
+/// before signer resolution without touching the OS keychain.
+async fn run_withdraw_with_dependencies<LoadProfile, InitKeyring>(
+    args: &VaultWithdrawCliArgs,
+    load_profile: LoadProfile,
+    init_keyring: InitKeyring,
+) -> i32
+where
+    LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
+    let flags = VaultFlags {
+        profile: args.profile.as_deref(),
+        vault: &args.vault,
+        from: &args.from,
+        override_upgradable: args.override_upgradable,
+        secondary_rpc_url: args.secondary_rpc_url.as_deref(),
+    };
+    let operation = VaultWithdrawArgs {
+        vault_address: args.vault.clone(),
+        withdraw_shares: args.shares,
+        min_amounts_out: args.min_amounts_out.clone(),
+        from_address: args.from.clone(),
+        override_upgradable: args.override_upgradable,
+    };
+    run_operation_with_dependencies(&flags, &operation, load_profile, init_keyring).await
+}
+
+/// The flags `vault deposit` and `vault withdraw` share.
+struct VaultFlags<'a> {
+    profile: Option<&'a str>,
+    vault: &'a str,
+    from: &'a str,
+    override_upgradable: bool,
+    secondary_rpc_url: Option<&'a str>,
+}
+
+/// What `vault deposit` and `vault withdraw` do differently inside the
+/// pipeline of [`run_operation_with_dependencies`].
+trait VaultOperation: std::any::Any + Send + Sync {
+    /// The tool name the policy gate, the audit context and the submission
+    /// record carry.
+    const TOOL: &'static str;
+    /// The verb the policy gate and the submission record carry.
+    const VERB: &'static str;
+    /// The `action` the success data reports.
+    const ACTION: &'static str;
+
+    /// Checks the arguments before any RPC request.
+    fn check_structure(&self) -> Result<(), VaultAbiError>;
+
+    /// Checks the argument lengths against the pin-verified asset count.
+    fn check_asset_count(&self, asset_count: usize) -> Result<(), VaultAbiError>;
+
+    /// The value legs the policy gate sizes, derived from the pin-verified
+    /// `assets` and the arguments the adapter submits.
+    fn value_legs(&self, assets: &[WalletAssetStrategySet]) -> Vec<ValueLeg>;
+
+    /// The operation preview the success data summarizes.
+    fn preview(
+        &self,
+        chain_id: &str,
+        is_upgradable: bool,
+        roles: VaultRolesSnapshot,
+        assets: Vec<WalletAssetStrategySet>,
+    ) -> VaultOperationPreview;
+}
+
+impl VaultOperation for VaultDepositArgs {
+    const TOOL: &'static str = "stellar_defindex_vault_deposit";
+    const VERB: &'static str = "vault_deposit";
+    const ACTION: &'static str = "deposit";
+
+    fn check_structure(&self) -> Result<(), VaultAbiError> {
+        self.validate_structure()
+    }
+
+    fn check_asset_count(&self, asset_count: usize) -> Result<(), VaultAbiError> {
+        self.validate_against_asset_count(asset_count)
+    }
+
+    /// One leg per asset, zipping the asset addresses 1:1 against the
+    /// `amounts_desired` the adapter submits.
+    fn value_legs(&self, assets: &[WalletAssetStrategySet]) -> Vec<ValueLeg> {
+        let asset_addresses: Vec<String> = assets.iter().map(|a| a.address.clone()).collect();
+        vault_deposit_value_legs(&self.amounts_desired, &asset_addresses, &self.vault_address)
+    }
+
+    fn preview(
+        &self,
+        chain_id: &str,
+        is_upgradable: bool,
+        roles: VaultRolesSnapshot,
+        assets: Vec<WalletAssetStrategySet>,
+    ) -> VaultOperationPreview {
+        VaultOperationPreview::from_deposit(self, chain_id, is_upgradable, roles, assets)
+    }
+}
+
+impl VaultOperation for VaultWithdrawArgs {
+    const TOOL: &'static str = "stellar_defindex_vault_withdraw";
+    const VERB: &'static str = "vault_withdraw";
+    const ACTION: &'static str = "withdraw";
+
+    fn check_structure(&self) -> Result<(), VaultAbiError> {
+        self.validate_structure()
+    }
+
+    fn check_asset_count(&self, asset_count: usize) -> Result<(), VaultAbiError> {
+        self.validate_against_asset_count(asset_count)
+    }
+
+    fn value_legs(&self, _assets: &[WalletAssetStrategySet]) -> Vec<ValueLeg> {
+        vec![vault_withdraw_value_leg(
+            self.withdraw_shares,
+            &self.vault_address,
+        )]
+    }
+
+    fn preview(
+        &self,
+        chain_id: &str,
+        is_upgradable: bool,
+        roles: VaultRolesSnapshot,
+        assets: Vec<WalletAssetStrategySet>,
+    ) -> VaultOperationPreview {
+        VaultOperationPreview::from_withdraw(self, chain_id, is_upgradable, roles, assets)
+    }
+}
+
+/// The pipeline of `vault deposit` and `vault withdraw`, with the profile
+/// loader and the platform-keyring initializer injected.
+async fn run_operation_with_dependencies<Operation, LoadProfile, InitKeyring>(
+    args: &VaultFlags<'_>,
+    vault_args: &Operation,
+    load_profile: LoadProfile,
+    init_keyring: InitKeyring,
+) -> i32
+where
+    Operation: VaultOperation,
+    LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
     // ── Resolve the profile name ──────────────────────────────────────────────
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
-    let resolved = resolve_profile_name(args.profile.as_deref());
+    let resolved = resolve_profile_name(args.profile);
     let profile_name = resolved.name.clone();
 
     // ── Load profile ──────────────────────────────────────────────────────────
-    // Reconciled in the CALLER of the injected loader: a check placed inside
-    // the closure would be bypassed by every test that supplies its own.
+    // Reconciliation runs here, after either the production loader or an
+    // injected test loader returns.
     let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -283,7 +453,7 @@ where
         EndpointFlags {
             network: None,
             rpc_url: None,
-            secondary_rpc_url: args.secondary_rpc_url.as_deref(),
+            secondary_rpc_url: args.secondary_rpc_url,
         },
     ) {
         Ok(context) => context,
@@ -314,15 +484,7 @@ where
     let chain_id = context.chain_id.caip2_str();
 
     // ── Structural validation ─────────────────────────────────────────────────
-    let vault_args = VaultDepositArgs {
-        vault_address: args.vault.clone(),
-        amounts_desired: args.amounts_desired.clone(),
-        amounts_min: args.amounts_min.clone(),
-        from_address: args.from.clone(),
-        invest: args.invest,
-        override_upgradable: args.override_upgradable,
-    };
-    if let Err(e) = vault_args.validate_structure() {
+    if let Err(e) = vault_args.check_structure() {
         render_json(&Envelope::<()>::err_raw(
             "vault.invalid_args",
             format!("{e}"),
@@ -357,7 +519,7 @@ where
     // ── ORDERED TRUST GATE step 1: verify vault WASM hash ────────────────────
     // The vault WASM hash is identical on testnet and pubnet.
     if let Err(e) =
-        verify_defindex_vault_wasm(&args.vault, &primary_rpc, secondary_rpc.as_ref()).await
+        verify_defindex_vault_wasm(args.vault, &primary_rpc, secondary_rpc.as_ref()).await
     {
         render_json(&Envelope::<()>::err_raw(
             "vault.wasm_pin_failed",
@@ -367,7 +529,7 @@ where
     }
 
     // ── ORDERED TRUST GATE step 2: read upgradable flag ──────────────────────
-    let is_upgradable = match read_vault_upgradable_flag(&args.vault, &primary_rpc).await {
+    let is_upgradable = match read_vault_upgradable_flag(args.vault, &primary_rpc).await {
         Ok(v) => v,
         Err(e) => {
             render_json(&Envelope::<()>::err_raw(
@@ -379,7 +541,7 @@ where
     };
 
     // ── ORDERED TRUST GATE step 3: read roles ────────────────────────────────
-    let roles = match read_vault_roles(&args.vault, &primary_rpc).await {
+    let roles = match read_vault_roles(args.vault, &primary_rpc).await {
         Ok(r) => r,
         Err(e) => {
             render_json(&Envelope::<()>::err_raw(
@@ -390,11 +552,11 @@ where
         }
     };
 
-    let management_mode = roles.management_mode(&args.from);
+    let management_mode = roles.management_mode(args.from);
     let roles_summary = roles.disclosure_summary();
 
     // ── ORDERED TRUST GATE step 4: read assets + validate count + strategy ───
-    let mut assets = match read_vault_assets(&args.vault, &primary_rpc).await {
+    let mut assets = match read_vault_assets(args.vault, &primary_rpc).await {
         Ok(a) => a,
         Err(e) => {
             render_json(&Envelope::<()>::err_raw(
@@ -405,8 +567,8 @@ where
         }
     };
 
-    // Validate amounts_min length against the PIN-VERIFIED on-chain asset count.
-    if let Err(e) = vault_args.validate_against_asset_count(assets.len()) {
+    // Validate the amount lengths against the PIN-VERIFIED on-chain asset count.
+    if let Err(e) = vault_args.check_asset_count(assets.len()) {
         render_json(&Envelope::<()>::err_raw(
             "vault.asset_count_mismatch",
             e.to_string(),
@@ -441,10 +603,10 @@ where
         return 1;
     }
 
-    // Settle the spending-window reservations that have stood long enough to
-    // be settleable, before the gate below counts them. A reservation the
-    // chain has since answered for should not hold the operator's cap, and one
-    // the chain has not is counted as spend.
+    // Run the bounded reconciliation pass before the gate below counts the
+    // spending-window reservations: it expires the accounting holds past
+    // their horizon and records the outcomes it observes, while an unexpired
+    // reservation keeps its exposure.
     let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
         Ok(v) => v,
         Err(e) => {
@@ -467,12 +629,11 @@ where
     .await;
 
     // ── Operator policy evaluation (value-carrying; mirrors the MCP
-    // `stellar_defindex_vault_deposit` twin's `dispatch_gate_with_value`
+    // vault deposit and withdraw twins' `dispatch_gate_with_value`
     // mechanism) ──────────────────────────────────────────────────────────
-    // `asset_addresses` is derived from the SAME PIN-VERIFIED `assets` result
-    // used to validate the amounts length above, and zips 1:1 against the
-    // SAME `vault_args.amounts_desired` vector later placed into
-    // `VaultDepositArgs` (single-decode invariant).
+    // The legs come from the SAME PIN-VERIFIED `assets` result used to
+    // validate the amounts length above and from the SAME `vault_args` the
+    // adapter submits (single-decode invariant).
     crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
     let policy_engine =
         match build_v1_policy_engine("vault", &profile.policy.engine, &profile, &profile_name) {
@@ -482,9 +643,7 @@ where
                 return 1;
             }
         };
-    let asset_addresses: Vec<String> = assets.iter().map(|a| a.address.clone()).collect();
-    let value_legs =
-        vault_deposit_value_legs(&vault_args.amounts_desired, &asset_addresses, &args.vault);
+    let value_legs = vault_args.value_legs(&assets);
     // Capture the gate-derived legs as audit records before the descriptor
     // moves into the gate, so the emitted row carries exactly what the gate
     // sized (single-derivation invariant).
@@ -492,7 +651,7 @@ where
         value_legs.iter().map(Into::into).collect();
     // The SAME effects the gate is about to size, kept for the submission
     // record (single-derivation invariant).
-    let deposit_effects = ValueEffects::new(value_legs);
+    let effects = ValueEffects::new(value_legs);
     let policy_args = json!({
         "vault_address": args.vault,
         "from_address": args.from,
@@ -500,18 +659,18 @@ where
     if let Err(envelope) = evaluate_value_moving_policy_with_value(
         policy_engine.as_ref(),
         &profile,
-        "stellar_defindex_vault_deposit",
+        Operation::TOOL,
         chain_id,
         &policy_args,
-        ValueClass::Value(deposit_effects.clone()),
-        "vault_deposit",
+        ValueClass::Value(effects.clone()),
+        Operation::VERB,
     ) {
         render_json(&envelope);
         return 1;
     }
 
     // ── DeFi dispatch gate (capability-witness seam) ──────────────────────────
-    let witness = match dispatch_gate("vault", &args.vault) {
+    let witness = match dispatch_gate("vault", args.vault) {
         Ok(GateOutcome::Allow(w)) => w,
         Ok(GateOutcome::RequireApproval) => {
             render_json(&Envelope::<()>::err_raw(
@@ -528,7 +687,7 @@ where
 
     // ── Audit pre-flight (fail-closed) ────────────────────────────────────────
     // Proves the profile's audit chain-root key is acquirable BEFORE the
-    // signer is loaded (below) or the deposit is submitted. Reused (not
+    // signer is loaded (below) or the operation is submitted. Reused (not
     // re-acquired) for `DefiAdapterCtx::audit_writer`.
     let audit_writer =
         match crate::commands::value_audit::require_value_audit_writer(&profile, &profile_name) {
@@ -552,13 +711,7 @@ where
         };
 
     // ── Build VaultOperationPreview ───────────────────────────────────────────
-    let preview = VaultOperationPreview::from_deposit(
-        &vault_args,
-        chain_id,
-        is_upgradable,
-        roles.clone(),
-        assets,
-    );
+    let preview = vault_args.preview(chain_id, is_upgradable, roles.clone(), assets);
     let preview_summary = preview.summary();
 
     // ── Build submit context ──────────────────────────────────────────────────
@@ -567,11 +720,11 @@ where
         "v1",
         "default",
         chain_id,
-        &args.vault,
+        args.vault,
         DEFINDEX_VAULT_WASM_HASH,
         "f8b5c61",
     );
-    let timeout = std::time::Duration::from_secs(60);
+    // No timeout: the adapter applies its default submit timeout.
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
         "default",
         &vault_pin,
@@ -580,7 +733,7 @@ where
         Some(network_passphrase),
         Some(chain_id),
         secondary_rpc.as_ref(),
-        Some(timeout),
+        None,
     );
     // Thread the pre-flight-acquired audit writer and the gate-derived legs into
     // the context. With a recorder attached, the adapter emits no
@@ -589,7 +742,7 @@ where
     // fails closed.
     ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
     ctx.audit_legs = Some(&audit_legs);
-    ctx.audit_tool = Some("stellar_defindex_vault_deposit");
+    ctx.audit_tool = Some(Operation::TOOL);
 
     // Record the submission before the bytes leave: the receipt, the pending
     // audit row and the spending-window reservation. A reported success
@@ -602,10 +755,10 @@ where
             policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
             profile: &profile,
             profile_name: profile_name.clone(),
-            verb: "vault_deposit",
-            tool: "stellar_defindex_vault_deposit",
+            verb: Operation::VERB,
+            tool: Operation::TOOL,
             chain_id,
-            effects: Some(&deposit_effects),
+            effects: Some(&effects),
             audit: Some(std::sync::Arc::clone(&audit_writer)),
             now_ms,
         },
@@ -624,7 +777,7 @@ where
     let adapter = DefindexVaultAdapter::new();
     let submit_result = adapter
         .submit(
-            &vault_args as &(dyn std::any::Any + Send + Sync),
+            vault_args as &(dyn std::any::Any + Send + Sync),
             &ctx,
             witness,
         )
@@ -634,9 +787,9 @@ where
         Ok(()) => {
             render_json(&Envelope::ok(json!({
                 "status": "submitted",
-                "action": "deposit",
-                "vault_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(&args.vault),
-                "from_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(&args.from),
+                "action": Operation::ACTION,
+                "vault_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(args.vault),
+                "from_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(args.from),
                 "preview": preview_summary,
                 "roles": roles_summary,
                 "management_mode": format!("{management_mode:?}"),
@@ -651,428 +804,6 @@ where
         ),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Withdraw path
-// ─────────────────────────────────────────────────────────────────────────────
-
-async fn run_withdraw(args: &VaultWithdrawCliArgs) -> i32 {
-    run_withdraw_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
-}
-
-/// Testable core of [`run_withdraw`] with the profile loader and the
-/// platform-keyring initialiser injected.
-///
-/// Production callers use [`run_withdraw`], which supplies the real profile
-/// loader and [`init_platform_keyring_store`]. Tests substitute an in-memory
-/// profile and a spy initialiser to assert the keyring store is registered
-/// before signer resolution without touching the OS keychain.
-async fn run_withdraw_with_dependencies<LoadProfile, InitKeyring>(
-    args: &VaultWithdrawCliArgs,
-    load_profile: LoadProfile,
-    init_keyring: InitKeyring,
-) -> i32
-where
-    LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    // ── Resolve the profile name ──────────────────────────────────────────────
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
-    let resolved = resolve_profile_name(args.profile.as_deref());
-    let profile_name = resolved.name.clone();
-
-    // ── Load profile ──────────────────────────────────────────────────────────
-    // Reconciled in the CALLER of the injected loader: a check placed inside
-    // the closure would be bypassed by every test that supplies its own.
-    let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
-        Ok(p) => p,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(e.code(), e.message()));
-            return 1;
-        }
-    };
-
-    // ── Halt check ────────────────────────────────────────────────────────────
-    // Before the keyring store, the signer, and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-
-    // ── Network context ───────────────────────────────────────────────────────
-    // Built from the loaded profile before the keyring store is registered, so
-    // a refused endpoint input never initialises it.
-    let context = match network_context_for_command(
-        &profile,
-        &profile_name,
-        EndpointFlags {
-            network: None,
-            rpc_url: None,
-            secondary_rpc_url: args.secondary_rpc_url.as_deref(),
-        },
-    ) {
-        Ok(context) => context,
-        Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
-
-    // ── Structural mainnet refusal ────────────────────────────────────────────
-    // Before the keyring store, the signer, and any RPC request.
-    if let Some(err) = mainnet_write_refusal(context.chain_id) {
-        render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
-
-    // ── Initialise platform keyring store ─────────────────────────────────────
-    // The keyring signer loaded before signing requires the process-global
-    // default store.  Ordered after the profile load so a missing profile never
-    // triggers the store registration.
-    if let Err(e) = init_keyring() {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-
-    let rpc_url = context.rpc_url.as_str();
-    let network_passphrase = context.network_passphrase();
-    let chain_id = context.chain_id.caip2_str();
-
-    // ── Structural validation ─────────────────────────────────────────────────
-    let vault_args = VaultWithdrawArgs {
-        vault_address: args.vault.clone(),
-        withdraw_shares: args.shares,
-        min_amounts_out: args.min_amounts_out.clone(),
-        from_address: args.from.clone(),
-        override_upgradable: args.override_upgradable,
-    };
-    if let Err(e) = vault_args.validate_structure() {
-        render_json(&Envelope::<()>::err_raw(
-            "vault.invalid_args",
-            format!("{e}"),
-        ));
-        return 1;
-    }
-
-    // ── Build RPCs ────────────────────────────────────────────────────────────
-    let primary_rpc = match StellarRpcClient::new(rpc_url) {
-        Ok(r) => r,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw("rpc.init_failed", format!("{e}")));
-            return 1;
-        }
-    };
-    let secondary_rpc: Option<StellarRpcClient> = match context
-        .secondary_rpc_url
-        .as_deref()
-        .map(StellarRpcClient::new)
-        .transpose()
-    {
-        Ok(s) => s,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "rpc.secondary_init_failed",
-                format!("{e}"),
-            ));
-            return 1;
-        }
-    };
-
-    // ── ORDERED TRUST GATE step 1: verify vault WASM hash ────────────────────
-    if let Err(e) =
-        verify_defindex_vault_wasm(&args.vault, &primary_rpc, secondary_rpc.as_ref()).await
-    {
-        render_json(&Envelope::<()>::err_raw(
-            "vault.wasm_pin_failed",
-            format!("vault WASM hash mismatch: {e}"),
-        ));
-        return 1;
-    }
-
-    // ── ORDERED TRUST GATE step 2: read upgradable flag ──────────────────────
-    let is_upgradable = match read_vault_upgradable_flag(&args.vault, &primary_rpc).await {
-        Ok(v) => v,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "vault.upgradable_read_failed",
-                format!("could not read upgradable flag: {e}"),
-            ));
-            return 1;
-        }
-    };
-
-    // ── ORDERED TRUST GATE step 3: read roles ────────────────────────────────
-    let roles = match read_vault_roles(&args.vault, &primary_rpc).await {
-        Ok(r) => r,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "vault.roles_read_failed",
-                format!("could not read vault roles: {e}"),
-            ));
-            return 1;
-        }
-    };
-
-    let management_mode = roles.management_mode(&args.from);
-    let roles_summary = roles.disclosure_summary();
-
-    // ── ORDERED TRUST GATE step 4: read assets + validate count + strategy ───
-    let mut assets = match read_vault_assets(&args.vault, &primary_rpc).await {
-        Ok(a) => a,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "vault.assets_read_failed",
-                format!("could not read vault assets: {e}"),
-            ));
-            return 1;
-        }
-    };
-
-    // Validate min_amounts_out length against the PIN-VERIFIED on-chain asset count.
-    if let Err(e) = vault_args.validate_against_asset_count(assets.len()) {
-        render_json(&Envelope::<()>::err_raw(
-            "vault.asset_count_mismatch",
-            e.to_string(),
-        ));
-        return 1;
-    }
-
-    // Blend-strategy detection via WASM-hash match.
-    for asset in &mut assets {
-        for strategy in &mut asset.strategies {
-            match fetch_contract_wasm_hash(&primary_rpc, secondary_rpc.as_ref(), &strategy.address)
-                .await
-            {
-                Ok(WasmHashFetch::Wasm(hash)) => {
-                    strategy.is_blend_strategy = is_blend_strategy(&hash, chain_id);
-                }
-                Ok(_) | Err(_) => {
-                    strategy.is_blend_strategy = false;
-                }
-            }
-        }
-    }
-
-    // ── ORDERED TRUST GATE step 5: mode-aware upgradable evaluation ──────────
-    if let Err(reason) =
-        UpgradableEvalExt::evaluate(is_upgradable, args.override_upgradable, &management_mode)
-    {
-        render_json(&Envelope::<()>::err_raw(
-            "vault.upgradable_refused",
-            reason.to_string(),
-        ));
-        return 1;
-    }
-
-    // Settle the spending-window reservations that have stood long enough to
-    // be settleable, before the gate below counts them. A reservation the
-    // chain has since answered for should not hold the operator's cap, and one
-    // the chain has not is counted as spend.
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "wallet.clock_error",
-                e.to_string(),
-            ));
-            return 1;
-        }
-    };
-    crate::commands::submission_record::reconcile_open_reservations(
-        &profile,
-        &profile_name,
-        crate::common::profile_access::ProfileOrigin::Persisted,
-        &primary_rpc,
-        crate::commands::submission_record::settlement_oracle(&profile).as_ref(),
-        now_ms,
-        None,
-    )
-    .await;
-
-    // ── Operator policy evaluation (value-carrying; mirrors the MCP
-    // `stellar_defindex_vault_withdraw` twin's `dispatch_gate_with_value`
-    // mechanism) ──────────────────────────────────────────────────────────
-    crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
-    let policy_engine =
-        match build_v1_policy_engine("vault", &profile.policy.engine, &profile, &profile_name) {
-            Ok(pe) => pe,
-            Err(msg) => {
-                render_json(&Envelope::<()>::err_raw(msg.code(), msg.to_string()));
-                return 1;
-            }
-        };
-    let value_leg = vault_withdraw_value_leg(vault_args.withdraw_shares, &args.vault);
-    // Capture the gate-derived leg as an audit record before the descriptor
-    // moves into the gate, so the emitted row carries exactly what the gate
-    // sized (single-derivation invariant).
-    let audit_legs = vec![stellar_agent_core::audit_log::ValueLegRecord::from(
-        &value_leg,
-    )];
-    // The SAME effects the gate is about to size, kept for the submission
-    // record (single-derivation invariant).
-    let withdraw_effects = ValueEffects::new(vec![value_leg]);
-    let policy_args = json!({
-        "vault_address": args.vault,
-        "from_address": args.from,
-    });
-    if let Err(envelope) = evaluate_value_moving_policy_with_value(
-        policy_engine.as_ref(),
-        &profile,
-        "stellar_defindex_vault_withdraw",
-        chain_id,
-        &policy_args,
-        ValueClass::Value(withdraw_effects.clone()),
-        "vault_withdraw",
-    ) {
-        render_json(&envelope);
-        return 1;
-    }
-
-    // ── DeFi dispatch gate ────────────────────────────────────────────────────
-    let witness = match dispatch_gate("vault", &args.vault) {
-        Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            render_json(&Envelope::<()>::err_raw(
-                "policy.approval_required",
-                require_approval_error(),
-            ));
-            return 1;
-        }
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw("vault.gate_error", format!("{e}")));
-            return 1;
-        }
-    };
-
-    // ── Audit pre-flight (fail-closed) ────────────────────────────────────────
-    // Proves the profile's audit chain-root key is acquirable BEFORE the
-    // signer is loaded (below) or the withdrawal is submitted. Reused (not
-    // re-acquired) for `DefiAdapterCtx::audit_writer`.
-    let audit_writer =
-        match crate::commands::value_audit::require_value_audit_writer(&profile, &profile_name) {
-            Ok(w) => w,
-            Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
-                return 1;
-            }
-        };
-
-    // ── Load signer ───────────────────────────────────────────────────────────
-    let signer_entry_ref = &profile.mcp_signer_default;
-    let expected_g = signer_entry_ref.account.as_str();
-    let signer_handle =
-        match enrolled_keyring_signer(&profile_name, &profile, expected_g, None).await {
-            Ok(s) => s,
-            Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
-                return 1;
-            }
-        };
-
-    // ── Build VaultOperationPreview ───────────────────────────────────────────
-    let preview = VaultOperationPreview::from_withdraw(
-        &vault_args,
-        chain_id,
-        is_upgradable,
-        roles.clone(),
-        assets,
-    );
-    let preview_summary = preview.summary();
-
-    // ── Build submit context ──────────────────────────────────────────────────
-    let vault_pin = DefiContractPin::new(
-        "defindex",
-        "v1",
-        "default",
-        chain_id,
-        &args.vault,
-        DEFINDEX_VAULT_WASM_HASH,
-        "f8b5c61",
-    );
-    let timeout = std::time::Duration::from_secs(60);
-    let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
-        &vault_pin,
-        &primary_rpc,
-        Some(&signer_handle as &(dyn stellar_agent_network::Signer + Send + Sync)),
-        Some(network_passphrase),
-        Some(chain_id),
-        secondary_rpc.as_ref(),
-        Some(timeout),
-    );
-    // Thread the pre-flight-acquired audit writer and the gate-derived leg into
-    // the context. With a recorder attached, the adapter emits no
-    // `ValueActionSubmitted` row on success. Failure paths emit
-    // `SaRawInvocation` when an audit writer is available. The audit pre-flight
-    // fails closed.
-    ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-    ctx.audit_legs = Some(&audit_legs);
-    ctx.audit_tool = Some("stellar_defindex_vault_withdraw");
-
-    // Record the submission before the bytes leave: the receipt, the pending
-    // audit row and the spending-window reservation. A reported success
-    // updates the receipt and keeps the exposure open through its accounting
-    // horizon or, without a time bound, until an operator clears it. The
-    // pending audit row stays open.
-    let recorder = match crate::commands::submission_record::build_recorder(
-        crate::commands::submission_record::SubmitRecord {
-            unvalued: None,
-            policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-            profile: &profile,
-            profile_name: profile_name.clone(),
-            verb: "vault_withdraw",
-            tool: "stellar_defindex_vault_withdraw",
-            chain_id,
-            effects: Some(&withdraw_effects),
-            audit: Some(std::sync::Arc::clone(&audit_writer)),
-            now_ms,
-        },
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            render_json(&crate::commands::submission_record::error_envelope(
-                &e, "", "vault",
-            ));
-            return 1;
-        }
-    };
-    ctx.submission_recorder = Some(&recorder);
-
-    // ── Delegate to DefindexVaultAdapter::submit ──────────────────────────────
-    let adapter = DefindexVaultAdapter::new();
-    let submit_result = adapter
-        .submit(
-            &vault_args as &(dyn std::any::Any + Send + Sync),
-            &ctx,
-            witness,
-        )
-        .await;
-
-    match submit_result {
-        Ok(()) => {
-            render_json(&Envelope::ok(json!({
-                "status": "submitted",
-                "action": "withdraw",
-                "vault_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(&args.vault),
-                "from_address_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(&args.from),
-                "preview": preview_summary,
-                "roles": roles_summary,
-                "management_mode": format!("{management_mode:?}"),
-                "upgradable": is_upgradable,
-            })));
-            0
-        }
-        Err(e) => crate::commands::submission_record::render_defi_submit_error(
-            &e,
-            "vault",
-            "vault.submit_failed",
-        ),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 impl VaultArgs {
     /// The profile name this invocation operates on, as the selected subcommand
@@ -1080,7 +811,7 @@ impl VaultArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
@@ -1090,6 +821,10 @@ impl VaultArgs {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1349,14 +1084,14 @@ mod tests {
     //
     // `vault`'s audit pre-flight (module doc: "Audit pre-flight (fail-closed)")
     // runs AFTER the ordered trust gate's four `getLedgerEntries` round trips
-    // (vault WASM-hash pin, upgradable-flag read, roles read, assets read —
+    // (vault WASM-hash pin, upgradable-flag read, roles read, assets read;
     // see the module doc's "Ordered trust gate" section and the call sequence
-    // in `run_deposit_with_dependencies` / `run_withdraw_with_dependencies`
-    // above), so a `server.received_requests().is_empty()` assertion would be
+    // in `run_operation_with_dependencies` above), so a
+    // `server.received_requests().is_empty()` assertion would be
     // structurally wrong here (see cycle-2 brief item B). These helpers mock
-    // the ordered trust gate to a genuine PASS — a matching pinned WASM hash,
+    // the ordered trust gate to a genuine PASS (a matching pinned WASM hash,
     // `upgradable:false` (never refused regardless of role data), and a single
-    // well-formed asset with no strategies — so deposit and withdraw both
+    // well-formed asset with no strategies), so deposit and withdraw both
     // reach the real production pre-flight call site instead of refusing
     // earlier for an unrelated reason. Both `read_vault_roles` calls resolve
     // every role to absent (`None`); this is harmless because
@@ -1366,7 +1101,7 @@ mod tests {
     /// Builds the base64 XDR `(key, entry)` pair for a DeFindex vault's
     /// contract instance ledger entry, carrying a pinned WASM executable hash
     /// and instance-storage entries for `Upgradable`, `TotalAssets`, and a
-    /// single `AssetStrategySet(0)` with no strategies — the SAME single
+    /// single `AssetStrategySet(0)` with no strategies: the SAME single
     /// instance entry `verify_defindex_vault_wasm`, `read_vault_upgradable_flag`,
     /// `read_vault_roles`, and `read_vault_assets` each independently decode via
     /// their own `getLedgerEntries` call against `LedgerKeyContractInstance`.
@@ -1485,7 +1220,7 @@ mod tests {
 
     /// Answers every `getLedgerEntries` request with the same fixed vault
     /// instance entry under its own instance key, so the ordered trust gate's
-    /// four independent reads (WASM-pin, upgradable-flag, roles, assets — all
+    /// four independent reads (WASM-pin, upgradable-flag, roles, assets, all
     /// against the SAME `LedgerKeyContractInstance`) all resolve successfully.
     struct VaultInstanceResponder {
         key_xdr: String,
@@ -1530,7 +1265,7 @@ mod tests {
 
     /// Proves the deposit audit pre-flight is still wired into
     /// `run_deposit_with_dependencies`'s production path AFTER the ordered
-    /// trust gate — not merely unit-tested in isolation. Mocks the ordered
+    /// trust gate, not merely unit-tested in isolation. Mocks the ordered
     /// gate to a genuine PASS so the run reaches the real pre-flight call site
     /// and refuses there (`audit.chain_key_unavailable`) because the profile's
     /// audit chain-root key was never minted at its unique keyring coordinate.
@@ -1608,7 +1343,7 @@ mod tests {
             4,
             "the ordered trust gate must complete (WASM-pin + upgradable-flag + \
              roles + assets, each one getLedgerEntries call) BEFORE the audit \
-             pre-flight refuses — a different count means the gate was \
+             pre-flight refuses; a different count means the gate was \
              bypassed, short-circuited, or the pre-flight fired at the wrong \
              point"
         );
@@ -1617,10 +1352,8 @@ mod tests {
     /// Withdraw counterpart of
     /// `run_deposit_refuses_after_ordered_trust_gate_when_audit_key_unminted`;
     /// see that test's doc comment for the full rationale. Proves
-    /// `run_withdraw_with_dependencies`'s own audit pre-flight call site is
-    /// independently wired — the deposit and withdraw paths are separate
-    /// functions with separate `require_value_audit_writer` call sites, so
-    /// proving one wired does not prove the other.
+    /// `run_withdraw_with_dependencies` reaches the audit pre-flight call site
+    /// of the pipeline it shares with deposit.
     #[tokio::test]
     #[serial_test::serial]
     async fn run_withdraw_refuses_after_ordered_trust_gate_when_audit_key_unminted() {
@@ -1689,11 +1422,86 @@ mod tests {
             4,
             "the ordered trust gate must complete (WASM-pin + upgradable-flag + \
              roles + assets, each one getLedgerEntries call) BEFORE the audit \
-             pre-flight refuses — a different count means the gate was \
+             pre-flight refuses; a different count means the gate was \
              bypassed, short-circuited, or the pre-flight fired at the wrong \
              point"
         );
     }
+    /// Deposit and withdraw each carry their own tool, verb and action, size
+    /// their own value legs, and build their own preview.
+    #[test]
+    fn each_vault_operation_carries_its_own_identity() {
+        use stellar_agent_core::policy::v1::ActionKind;
+        let vault = stellar_strkey::Contract([1; 32]).to_string().to_string();
+        let asset = stellar_strkey::Contract([2; 32]).to_string().to_string();
+        let assets = vec![WalletAssetStrategySet {
+            address: asset.clone(),
+            strategies: vec![],
+        }];
+        let roles = VaultRolesSnapshot {
+            manager: None,
+            manager_redacted: None,
+            emergency_manager: None,
+            emergency_manager_redacted: None,
+            rebalance_manager: None,
+            rebalance_manager_redacted: None,
+            vault_fee_receiver: None,
+            vault_fee_receiver_redacted: None,
+        };
+        let deposit = VaultDepositArgs {
+            vault_address: vault.clone(),
+            amounts_desired: vec![7],
+            amounts_min: vec![5],
+            from_address: asset.clone(),
+            invest: false,
+            override_upgradable: false,
+        };
+        let withdraw = VaultWithdrawArgs {
+            vault_address: vault.clone(),
+            withdraw_shares: 9,
+            min_amounts_out: vec![3],
+            from_address: asset.clone(),
+            override_upgradable: false,
+        };
+        assert_eq!(
+            (
+                VaultDepositArgs::TOOL,
+                VaultDepositArgs::VERB,
+                VaultDepositArgs::ACTION
+            ),
+            ("stellar_defindex_vault_deposit", "vault_deposit", "deposit")
+        );
+        assert_eq!(
+            (
+                VaultWithdrawArgs::TOOL,
+                VaultWithdrawArgs::VERB,
+                VaultWithdrawArgs::ACTION
+            ),
+            (
+                "stellar_defindex_vault_withdraw",
+                "vault_withdraw",
+                "withdraw"
+            )
+        );
+        let legs = deposit.value_legs(&assets);
+        assert_eq!(legs.len(), 1);
+        assert!(matches!(legs[0].kind, ActionKind::VaultDeposit));
+        assert_eq!(legs[0].amount, Some(7));
+        assert_eq!(legs[0].asset.as_deref(), Some(asset.as_str()));
+        assert_eq!(legs[0].destination.as_deref(), Some(vault.as_str()));
+        let legs = withdraw.value_legs(&assets);
+        assert_eq!(legs.len(), 1);
+        assert!(matches!(legs[0].kind, ActionKind::VaultWithdraw));
+        assert_eq!(legs[0].amount, Some(9));
+        assert_eq!(legs[0].destination.as_deref(), Some(vault.as_str()));
+        let preview = deposit.preview("stellar:testnet", false, roles.clone(), assets.clone());
+        assert_eq!(preview.operation.to_string(), "deposit");
+        assert_eq!(preview.amounts, vec![7]);
+        let preview = withdraw.preview("stellar:testnet", false, roles, assets);
+        assert_eq!(preview.operation.to_string(), "withdraw");
+        assert_eq!(preview.withdraw_shares, Some(9));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]

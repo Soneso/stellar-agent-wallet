@@ -209,7 +209,7 @@ pub(crate) fn no_value_admission(
     chain_id: &str,
     now_ms: u64,
 ) -> Result<Arc<stellar_agent_network::NoValueAdmission>, WalletError> {
-    let unavailable = |_| {
+    let unavailable = || {
         WalletError::Submission(SubmissionError::IntentRecordUnavailable {
             class: "policy_unavailable",
         })
@@ -220,18 +220,14 @@ pub(crate) fn no_value_admission(
         profile,
         profile_name,
     )
-    .map_err(|_| {
-        WalletError::Submission(SubmissionError::IntentRecordUnavailable {
-            class: "policy_unavailable",
-        })
-    })?;
+    .map_err(|_| unavailable())?;
     let sizing = engine
         .size_no_value(
             &descriptor_for(tool, chain_id, ToolValueKind::ReadOnly),
             profile,
             now_ms,
         )
-        .map_err(unavailable)?;
+        .map_err(|_| unavailable())?;
     stellar_agent_network::NoValueAdmission::new(profile.clone(), profile_name, sizing)
         .map(Arc::new)
 }
@@ -1525,6 +1521,29 @@ mod tests {
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.record_unavailable");
         assert!(rendered.details.is_none());
+    }
+
+    /// A profile whose policy engine cannot be built refuses no-value
+    /// admission as an unavailable intent record of class
+    /// `policy_unavailable`.
+    #[test]
+    #[serial_test::serial]
+    fn no_value_admission_refuses_an_unbuildable_engine() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet_named("unbuilt", "s", "a", "n", "a").build();
+        let refused = no_value_admission(&profile, "unbuilt", "stellar_pay", "stellar:testnet", 0)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                WalletError::Submission(SubmissionError::IntentRecordUnavailable {
+                    class: "policy_unavailable"
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     /// A total-budget overflow the recorder reports keeps its code, and a
