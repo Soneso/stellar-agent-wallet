@@ -290,7 +290,9 @@ use super::consent_evidence::{
 use super::entry::AuditEntry;
 use super::lock::{AuditWriterLock, BoundCarrierLock, Carrier};
 use super::schema::EventKind;
-use super::writer::{WriterError, basename_lossy_path as basename, sidecar_path};
+use super::writer::{
+    WriterError, basename_lossy_path as basename, sidecar_path, utf8_log_file_name,
+};
 use crate::error::{ApprovalFailure, WalletError};
 
 /// Commitment to the complete lines queued in one outbox.
@@ -1128,6 +1130,7 @@ fn load_state(store: &dyn TipAnchorStore, generation: u64) -> Result<OutboxState
 ///
 /// # Errors
 ///
+/// - [`WriterError::PathContract`] when `log_path` has no UTF-8 file name.
 /// - [`WriterError::OutboxBusy`] when the outbox lock stays held.
 /// - The carrier refusals of the acquisition: [`WriterError::CarrierReplaced`],
 ///   [`WriterError::CarrierGenerationChanged`], [`WriterError::CarriersUnbound`],
@@ -1158,6 +1161,9 @@ pub fn check_outbox_commitment(
     log_path: &Path,
     store: &dyn TipAnchorStore,
 ) -> Result<(), WriterError> {
+    utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     let batch = OutboxBatch::read_locked(log_path, store)?;
     let key = if store.reads_audit_key() {
         reload_stored_key(store)?
@@ -1261,6 +1267,7 @@ pub(super) fn drain_lock_path(log_path: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
+/// - [`WriterError::PathContract`] when `log_path` has no UTF-8 file name.
 /// - [`WriterError::CarrierReplaced`], [`WriterError::CarriersUnbound`] and
 ///   [`WriterError::CarrierIdentityUnavailable`] when a free lock file does
 ///   not match the record.
@@ -1271,6 +1278,9 @@ pub fn drain_lock_is_held(
     log_path: &Path,
     store: &dyn TipAnchorStore,
 ) -> Result<bool, WriterError> {
+    utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     match AuditWriterLock::acquire_bound(&drain_lock_path(log_path), Carrier::Drain, store) {
         Ok(lock) => {
             drop(lock);
@@ -1457,7 +1467,8 @@ impl AuditOutbox {
     /// Finish the policy-window transaction before calling this method.
     ///
     /// # Errors
-    /// Refuses unkeyed, uninitialized, expired, conflicting, or unusable evidence.
+    /// Refuses a log path with no UTF-8 file name, or unkeyed, uninitialized, expired,
+    /// conflicting, or unusable evidence.
     /// Full capacity returns `approval.evidence_capacity`; storage errors retain their codes.
     pub fn reserve_evidence(
         &self,
@@ -1527,7 +1538,8 @@ impl AuditOutbox {
     /// and removes no expired record.
     ///
     /// # Errors
-    /// Refuses unkeyed, uninitialized, fenced, or unusable evidence, an expiry
+    /// Refuses a log path with no UTF-8 file name, unkeyed, uninitialized, fenced, or
+    /// unusable evidence, an expiry
     /// at or below the floor, and an identity that holds other facts. Without
     /// a pin of the digest it refuses with `missing migration pin`. At the
     /// last evidence generation an exact retry refuses with
@@ -1604,7 +1616,8 @@ impl AuditOutbox {
     /// Call outside the policy-window lock; retry an interrupted release safely.
     ///
     /// # Errors
-    /// Returns carrier, evidence, key, and storage refusals. Migration pins cannot be released.
+    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and carrier, evidence, key, and storage refusals. Migration pins cannot be released.
     pub fn release_evidence(&self, identity: [u8; 32]) -> Result<(), WriterError> {
         let (batch, key) = self.evidence_batch()?;
         batch.commit_evidence_change(
@@ -1629,7 +1642,8 @@ impl AuditOutbox {
     /// Approval mints and uses of an enforced kind decide at `max(wall_clock, evidence_floor)`.
     ///
     /// # Errors
-    /// Returns carrier, evidence, key, and storage refusals.
+    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and carrier, evidence, key, and storage refusals.
     pub fn advance_evidence_floor(&self, now_ms: u64) -> Result<u64, WriterError> {
         let (batch, key) = self.evidence_batch()?;
         let loaded = batch.commit_evidence_change(
@@ -1649,7 +1663,8 @@ impl AuditOutbox {
     /// Missing or version 1 ownership returns zero only when neither slot exists.
     ///
     /// # Errors
-    /// Returns carrier, evidence, key, and storage refusals, including a rotation fence.
+    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and carrier, evidence, key, and storage refusals, including a rotation fence.
     pub fn evidence_time_floor(&self) -> Result<u64, WriterError> {
         Ok(self
             .evidence()?
@@ -1660,13 +1675,17 @@ impl AuditOutbox {
     /// newer committed image. Absence never initializes an owner.
     ///
     /// # Errors
-    /// Returns carrier, evidence, key, and storage refusals.
+    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and carrier, evidence, key, and storage refusals.
     pub fn evidence(&self) -> Result<Option<super::OutboxEvidence>, WriterError> {
         let (batch, key) = self.evidence_batch()?;
         read_owner_evidence(&self.log_path, self.state.as_ref(), &batch, Some(&key))
     }
 
     fn evidence_batch(&self) -> Result<(OutboxBatch, Zeroizing<[u8; 32]>), WriterError> {
+        utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         let held = self.key.as_ref().ok_or_else(queued_key_required)?;
         let batch = OutboxBatch::read_locked(&self.log_path, self.state.as_ref())?;
         let key = match first_generation(&parse_lines(&batch.bytes).lines)? {
@@ -1686,6 +1705,7 @@ impl AuditOutbox {
     ///
     /// # Errors
     ///
+    /// - [`WriterError::PathContract`] when the log path has no UTF-8 file name.
     /// - [`WriterError::OutboxBusy`] when the outbox lock stays held.
     /// - [`WriterError::CarrierReplaced`], [`WriterError::CarriersUnbound`] or
     ///   [`WriterError::CarrierIdentityUnavailable`] when the outbox lock file
@@ -1718,9 +1738,13 @@ impl AuditOutbox {
     /// and is delivered later, so a consumer keys on the reference.
     ///
     /// # Errors
-    /// Returns [`WriterError::KeyedLogNeedsKey`] before locking an unkeyed outbox.
+    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and [`WriterError::KeyedLogNeedsKey`] before locking an unkeyed outbox.
     /// Other refusals follow [`Self::append`], and return no reference.
     pub fn append_queued(&self, entry: &AuditEntry) -> Result<OutboxRowRef, WriterError> {
+        utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         if !self.is_keyed() {
             return Err(queued_key_required());
         }
@@ -1729,6 +1753,9 @@ impl AuditOutbox {
 
     /// Acquires the outbox lock and loads the state needed for one append.
     pub(crate) fn prepare_append(&self) -> Result<PreparedOutboxAppend<'_>, WriterError> {
+        utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         if let Some(parent) = self.path.parent() {
             create_private_dir(parent)?;
         }
@@ -1748,6 +1775,9 @@ impl AuditOutbox {
         &self,
         lock: BoundCarrierLock,
     ) -> Result<PreparedOutboxAppend<'_>, WriterError> {
+        utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         if let Some(key) = &self.key {
             return self.prepare_keyed(lock, key);
         }
@@ -2286,6 +2316,7 @@ impl OutboxBatch {
     ///
     /// # Errors
     ///
+    /// - [`WriterError::PathContract`] when the log path has no UTF-8 file name.
     /// - [`WriterError::OutboxBusy`] when the outbox lock stays held.
     /// - The carrier refusals of [`lock_outbox`], and
     ///   [`WriterError::CarrierGenerationChanged`] when a binding started a
@@ -2297,6 +2328,9 @@ impl OutboxBatch {
         log_path: &Path,
         store: &dyn TipAnchorStore,
     ) -> Result<Self, WriterError> {
+        utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
+            detail: detail.to_owned(),
+        })?;
         let lock = lock_outbox(&outbox_lock_path(log_path), store)?;
         let generation = lock.generation();
         Self::read_generation(
@@ -4012,8 +4046,12 @@ pub struct OutboxInspection {
 ///
 /// # Errors
 ///
-/// [`io::Error`] when the outbox exists and cannot be read.
+/// [`io::Error`] of kind [`io::ErrorKind::InvalidInput`] when `log_path` has
+/// no UTF-8 file name, or an I/O error when the outbox exists and cannot be
+/// read.
 pub fn inspect_outbox(log_path: &Path) -> io::Result<OutboxInspection> {
+    utf8_log_file_name(log_path)
+        .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;
     let bytes = match fs::read(outbox_path(log_path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(OutboxInspection::default()),
@@ -14044,5 +14082,101 @@ mod tests {
             assert_eq!(store.outbox_item_writes(), writes);
             assert_eq!(slots(&path), [Some(b"foreign evidence".to_vec()), None]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_outbox_refuses_non_utf8_filename() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
+        let path = dir.path().join(PathBuf::from(bad_name));
+
+        let err = inspect_outbox(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "audit log path has no UTF-8 file name");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_outbox_refuses_non_utf16_filename() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bad_name = OsString::from_wide(&[
+            0x0061, // 'a'
+            0xD800, // unpaired surrogate
+            0x002E, // '.'
+            0x006A, // 'j'
+            0x0073, // 's'
+            0x006F, // 'o'
+            0x006E, // 'n'
+        ]);
+        let path = dir.path().join(PathBuf::from(bad_name));
+
+        let err = inspect_outbox(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "audit log path has no UTF-8 file name");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outbox_append_refuses_non_utf8_filename_without_creating_files() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
+        let path = dir.path().join(PathBuf::from(bad_name));
+        let store = Arc::new(InMemoryTipAnchorStore::new());
+        let outbox = AuditOutbox::for_log(&path, store);
+
+        let err = outbox.append(&row("non-utf8")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WriterError::PathContract { ref detail }
+                    if detail == "audit log path has no UTF-8 file name"
+            ),
+            "expected PathContract for non-UTF-8 outbox append, got {err:?}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn outbox_append_refuses_non_utf16_filename_without_creating_files() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bad_name = OsString::from_wide(&[
+            0x0061, // 'a'
+            0xD800, // unpaired surrogate
+            0x002E, // '.'
+            0x006A, // 'j'
+            0x0073, // 's'
+            0x006F, // 'o'
+            0x006E, // 'n'
+        ]);
+        let path = dir.path().join(PathBuf::from(bad_name));
+        let store = Arc::new(InMemoryTipAnchorStore::new());
+        let outbox = AuditOutbox::for_log(&path, store);
+
+        let err = outbox.append(&row("non-utf16")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WriterError::PathContract { ref detail }
+                    if detail == "audit log path has no UTF-8 file name"
+            ),
+            "expected PathContract for non-UTF-16 outbox append, got {err:?}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -69,7 +69,7 @@ use super::{
     tip_anchor::{PriorAnchoring, TipAnchor},
     writer::{
         MAX_ROTATED_FILES, basename_lossy_path, collect_sorted_rotated_siblings, hmac_sidecar_path,
-        is_rotated_sibling, prune_marker_path, strip_line_terminator,
+        is_rotated_sibling, prune_marker_path, strip_line_terminator, utf8_log_file_name,
         wait_out_transient_rotation_window,
     },
 };
@@ -290,7 +290,8 @@ pub enum VerifyWarning {
 ///
 /// # Errors
 ///
-/// Returns a [`VerifyError`] on path validation failure or on the first
+/// Returns [`VerifyError::PathContract`] when `log_path` has no parent
+/// directory or no UTF-8 file name, or another [`VerifyError`] on the first
 /// integrity violation found.
 ///
 /// # Examples
@@ -442,23 +443,17 @@ fn verify_walk(
     // file is genuinely missing (see `reader`'s "Reader consistency
     // posture" docs, which this mirrors for the writer-independent
     // entrypoint).
-    let (rotated, active) = collect_nonempty_chain(log_path)?;
+    let (rotated, active, active_stem) = collect_nonempty_chain(log_path)?;
     let (rotated, active) = if !rotated.is_empty() && !active.exists() {
         wait_out_transient_rotation_window(
             log_path,
             (rotated, active),
             |(_, active)| !active.exists(),
-            || collect_nonempty_chain(log_path),
+            || collect_nonempty_chain(log_path).map(|(r, a, _)| (r, a)),
         )?
     } else {
         (rotated, active)
     };
-    let active_stem = log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| VerifyError::PathContract {
-            detail: "log path has no UTF-8 file name".to_owned(),
-        })?;
 
     let marker = read_prune_marker(log_path)?;
     if let (Some(marker), Some(key)) = (&marker, sidecar_key)
@@ -698,6 +693,7 @@ pub fn verify_log_with_health(
 ///
 /// # Errors
 ///
+/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name,
 /// [`VerifyError::TipAnchorMismatch`] when the anchor disagrees with the walk,
 /// and [`VerifyError`] I/O variants when the anchored entry cannot be read.
 pub fn check_anchor_against_walk(
@@ -705,6 +701,9 @@ pub fn check_anchor_against_walk(
     anchor: &TipAnchor,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<(), VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     let Some(tip) = active_tip else {
         return Err(VerifyError::TipAnchorMismatch {
             expected_count: anchor.entry_count,
@@ -765,12 +764,16 @@ pub fn check_anchor_against_walk(
 ///
 /// # Errors
 ///
+/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name, and
 /// [`VerifyError::TipAnchorMissing`] naming the evidence.
 pub fn check_missing_anchor(
     log_path: &Path,
     binding: BindingHistory,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<(), VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     let (entry_count, holds_anchoring_row) =
         active_tip.map_or((0, false), |tip| (tip.entry_count, tip.holds_anchoring_row));
     match PriorAnchoring::find(binding, log_path, entry_count, holds_anchoring_row) {
@@ -793,6 +796,7 @@ pub fn check_missing_anchor(
 ///
 /// # Errors
 ///
+/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name, and
 /// [`VerifyError`] when the anchored entry cannot be read for a reason other
 /// than a disagreement.
 pub fn stored_anchor_disagrees_with_walk(
@@ -800,6 +804,9 @@ pub fn stored_anchor_disagrees_with_walk(
     stored: &crate::audit_log::writer::StoredTipAnchor,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<bool, VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     use crate::audit_log::writer::StoredTipAnchor;
     match stored {
         StoredTipAnchor::Absent => Ok(false),
@@ -917,25 +924,25 @@ struct VerifySingleFileContext<'a> {
 ///
 /// Returns [`VerifyError::PathContract`] when `log_path.parent()` is `None`,
 /// which holds for a root or empty path; a bare filename has an empty parent
-/// (`Some("")`) and passes this check. The wire code `audit.path_contract`
+/// (`Some("")`) and passes this check. Also returns [`VerifyError::PathContract`]
+/// when `log_path` has no UTF-8 file name. The wire code `audit.path_contract`
 /// separates structural path rejection from ambient filesystem failures in
 /// `audit.io_error`.
 pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
-    let (mut chain, active) = collect_nonempty_chain(log_path)?;
+    let (mut chain, active, _) = collect_nonempty_chain(log_path)?;
     chain.push(active);
     Ok(chain)
 }
 
-fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf), VerifyError> {
+fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &str), VerifyError> {
     let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
         detail: "audit log path must have a parent directory component \
                  (e.g. /path/to/audit/default.jsonl, not a bare filename)"
             .to_owned(),
     })?;
-    let stem = log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audit.jsonl");
+    let stem = utf8_log_file_name(log_path).map_err(|_| VerifyError::PathContract {
+        detail: "log path has no UTF-8 file name".to_owned(),
+    })?;
 
     let rotated = if dir.exists() {
         let entries = fs::read_dir(dir)
@@ -946,7 +953,7 @@ fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf), Ve
         Vec::new()
     };
 
-    Ok((rotated, log_path.to_path_buf()))
+    Ok((rotated, log_path.to_path_buf(), stem))
 }
 
 fn collect_rotated_siblings_for_verify(
@@ -3283,7 +3290,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
-        let path = dir.path().join(PathBuf::from(bad_name));
+        let path = dir.path().join(PathBuf::from(&bad_name));
 
         let result = verify_log(&path, None);
 
@@ -3294,6 +3301,19 @@ mod tests {
                     if detail == "log path has no UTF-8 file name"
             ),
             "expected PathContract for non-UTF8 filename, got {result:?}"
+        );
+
+        let file_parent = dir.path().join("not_a_dir");
+        fs::write(&file_parent, b"regular file").unwrap();
+        let blocked_path = file_parent.join(PathBuf::from(&bad_name));
+        let blocked_result = verify_log(&blocked_path, None);
+        assert!(
+            matches!(
+                blocked_result,
+                Err(VerifyError::PathContract { ref detail })
+                    if detail == "log path has no UTF-8 file name"
+            ),
+            "expected PathContract before filesystem access when parent is a regular file, got {blocked_result:?}"
         );
     }
 
@@ -3313,7 +3333,7 @@ mod tests {
             0x006F, // 'o'
             0x006E, // 'n'
         ]);
-        let path = dir.path().join(PathBuf::from(bad_name));
+        let path = dir.path().join(PathBuf::from(&bad_name));
 
         let result = verify_log(&path, None);
 
@@ -3324,6 +3344,19 @@ mod tests {
                     if detail == "log path has no UTF-8 file name"
             ),
             "expected PathContract for non-UTF16 filename, got {result:?}"
+        );
+
+        let file_parent = dir.path().join("not_a_dir");
+        fs::write(&file_parent, b"regular file").unwrap();
+        let blocked_path = file_parent.join(PathBuf::from(&bad_name));
+        let blocked_result = verify_log(&blocked_path, None);
+        assert!(
+            matches!(
+                blocked_result,
+                Err(VerifyError::PathContract { ref detail })
+                    if detail == "log path has no UTF-8 file name"
+            ),
+            "expected PathContract before filesystem access when parent is a regular file, got {blocked_result:?}"
         );
     }
 

@@ -2379,3 +2379,81 @@ fn rejected_input_filter_helper_has_fixed_diagnostics() {
     assert_eq!(format!("{error:?}"), "Filter");
     assert!(std::error::Error::source(&error).is_none());
 }
+
+#[test]
+fn json_span_redaction_emits_exactly_one_warning() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CHILD_MARKER: &str = "STELLAR_AGENT_JSON_SPAN_REDACTION_CHILD";
+    if std::env::var(CHILD_MARKER).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "observability::tests::json_span_redaction_emits_exactly_one_warning",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "global JSON subscriber warned recursively on span redaction: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+            "child process must run and pass exactly one test: stdout={stdout} stderr={stderr}"
+        );
+        return;
+    }
+
+    struct RecursionGuardLayer(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecursionGuardLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == REDACTION_FIRED_TARGET {
+                let count = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(
+                    count <= 5,
+                    "recursive span redaction warning fired {count} times with no re-entry guard"
+                );
+            }
+        }
+    }
+
+    let public_strkey = stellar_strkey::ed25519::PublicKey([0x42; 32]).to_string();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let capture = CaptureWriter::new();
+    let sink = capture.clone();
+    let subscriber = tracing_subscriber::registry()
+        .with(RecursionGuardLayer(Arc::clone(&counter)))
+        .with(
+            fmt::layer()
+                .event_format(RedactingJsonFormatter::without_time())
+                .with_writer(move || sink.clone()),
+        );
+
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let span = tracing::info_span!("span_with_strkey", account = public_strkey.as_str());
+    let _guard = span.enter();
+    tracing::info!("event inside span");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "span redaction must emit exactly one warning"
+    );
+
+    counter.store(0, Ordering::SeqCst);
+    tracing::info!(secret = "top-secret", "event and span both need redaction");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "combined event and span redaction must emit exactly one warning"
+    );
+}

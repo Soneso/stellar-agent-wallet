@@ -106,7 +106,7 @@ use super::{
     signer_set::{ObservedSignerSet, SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload},
     verify::{VerifyError, WalkedRows},
     writer::{
-        AuditWriter, collect_sorted_rotated_siblings, prune_marker_path,
+        AuditWriter, collect_sorted_rotated_siblings, prune_marker_path, utf8_log_file_name,
         wait_out_transient_rotation_window,
     },
 };
@@ -1016,11 +1016,9 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
         .ok_or_else(|| AuditLogIntegrityError::PathContract {
             detail: "audit log path must have a parent directory component".to_owned(),
         })?;
-    let stem = log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| AuditLogIntegrityError::PathContract {
-            detail: "audit log path has no UTF-8 file name".to_owned(),
+    let stem =
+        utf8_log_file_name(log_path).map_err(|detail| AuditLogIntegrityError::PathContract {
+            detail: detail.to_owned(),
         })?;
 
     let mut rotated: Vec<PathBuf> = if dir.exists() {
