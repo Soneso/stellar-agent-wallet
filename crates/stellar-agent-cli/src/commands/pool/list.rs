@@ -13,14 +13,13 @@
 use std::io::Write;
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::fetch_account;
 use stellar_agent_pool::PoolError;
 
-use super::{print_error, print_success};
+use super::{pool_err_to_wallet_err, print_error, print_success};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::escape_for_terminal;
 use crate::common::resolve_profile_name;
@@ -41,8 +40,7 @@ pub struct PoolListArgs {
 }
 
 /// Per-channel entry in the `pool list` output.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Debug, Serialize)]
 pub struct PoolChannelEntry {
     /// BIP-44 derivation index (`m/44'/148'/index'`).
     pub index: u32,
@@ -54,31 +52,14 @@ pub struct PoolChannelEntry {
 }
 
 /// Result of `pool list`.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Debug, Serialize)]
 pub struct PoolListResult {
     /// Total pool size.
     pub pool_size: usize,
-    /// Per-channel entries.
-    ///
-    /// Sequence numbers are fetched live from the network; `in_flight` is
-    /// always `false` in a stateless CLI invocation.  Live per-channel
-    /// in-flight status is available from the concurrent-submission allocator.
+    /// Per-channel entries with live sequence numbers fetched from the network.
     pub channels: Vec<PoolChannelEntry>,
-    /// Interpretation note.
-    ///
-    /// Channel sequence numbers reflect the live on-chain state fetched at
-    /// list time.  In-flight status reflects the persisted config of a
-    /// stateless CLI process — `in_flight: false` does NOT mean "safe to
-    /// flood"; live utilisation is tracked by the concurrent-submission
-    /// allocator.
+    /// Interpretation note describing the stateless CLI snapshot.
     pub note: &'static str,
-}
-
-fn pool_err_to_wallet_err(e: &PoolError) -> WalletError {
-    WalletError::Internal(InternalError::UnexpectedState {
-        detail: e.to_string(),
-    })
 }
 
 fn render_table(result: &PoolListResult) -> String {

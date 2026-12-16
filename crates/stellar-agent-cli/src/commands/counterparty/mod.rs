@@ -2,11 +2,11 @@
 //!
 //! Parent module for all counterparty-resolution CLI subcommands.  Provides:
 //!
-//! - [`list`] — list cached `stellar.toml` bindings for a profile.
-//! - [`refresh`] — force-refresh the cached `stellar.toml` for a home domain.
-//! - [`evict`] — delete one cached home-domain binding.
-//! - [`warm_up`] — refresh all HOME_DOMAIN policy allowlist entries.
-//! - [`rotate_hmac_key`] — rotate the per-profile cache HMAC key.
+//! - [`list`]: list cached `stellar.toml` bindings for a profile.
+//! - [`refresh`]: force-refresh the cached `stellar.toml` for a home domain.
+//! - [`evict`]: delete one cached home-domain binding.
+//! - [`warm_up`]: refresh all HOME_DOMAIN policy allowlist entries.
+//! - [`rotate_hmac_key`]: rotate the per-profile cache HMAC key.
 //!
 //! # Dispatch
 //!
@@ -32,7 +32,13 @@ pub mod refresh;
 pub mod rotate_hmac_key;
 pub mod warm_up;
 
+use std::path::Path;
+
 use clap::{Args, Subcommand};
+use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 
 /// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
@@ -101,10 +107,6 @@ pub enum CounterpartySubcommand {
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -118,13 +120,63 @@ pub async fn run(args: &CounterpartyArgs) -> i32 {
     }
 }
 
+/// Constructs a [`StellarTomlResolver`] for an existing `cache_dir`.
+fn build_resolver(
+    profile_name: &str,
+    profile: &Profile,
+    cache_dir: &Path,
+) -> Result<StellarTomlResolver, Envelope<()>> {
+    StellarTomlResolver::new(
+        profile_name,
+        profile.counterparty_cache_key_id.clone(),
+        cache_dir,
+        DEFAULT_TTL,
+    )
+    .map_err(|e| envelope::to_counterparty_envelope(&e))
+}
+
+/// Resolves and creates the per-profile cache directory, then constructs a
+/// [`StellarTomlResolver`].
+///
+/// With `harden` set, it also sets the directory's mode to `0o700` on Unix as
+/// best effort. This function logs nothing itself: it passes a failed
+/// directory creation to `log_create_error` and a failed mode change to
+/// `harden`. Each caller supplies those functions, so their `tracing` events
+/// keep the caller's module as their target.
+fn prepare_resolver(
+    profile_name: &str,
+    profile: &Profile,
+    log_create_error: fn(&std::io::Error),
+    harden: Option<fn(&std::io::Error)>,
+) -> Result<StellarTomlResolver, Envelope<()>> {
+    let cache_dir = list::counterparty_cache_dir(profile_name).map_err(|e| Envelope::err(&e))?;
+    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+        log_create_error(&e);
+        return Err(Envelope::err_raw(
+            "counterparty.io",
+            "could not create cache directory".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(log_harden_error) = harden {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))
+        {
+            log_harden_error(&e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = harden;
+    build_resolver(profile_name, profile, &cache_dir)
+}
+
 impl CounterpartyArgs {
     /// The profile name this invocation operates on, as the selected subcommand
     /// resolves it.
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
@@ -176,5 +228,61 @@ mod tests {
             rotate.args.subcommand,
             CounterpartySubcommand::RotateHmacKey(_)
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test-only")]
+    async fn prepare_resolver_creates_dir_and_hardens_mode_only_when_requested() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet_named("cpty-prep", "s", "a", "n", "a").build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            "cpty-prep",
+            &profile,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+
+        let cache_dir = home.path().join("counterparty").join("cpty-prep");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // `warm-up` with no policy file completes without network and leaves mode untouched.
+        let warm_up_args = warm_up::WarmUpArgs {
+            profile: Some("cpty-prep".to_owned()),
+        };
+        assert_eq!(warm_up::run(&warm_up_args).await, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "warm-up must not chmod the cache directory");
+        }
+
+        // `refresh` passes a `harden` hook and sets `0o700` on Unix before
+        // `validate_home_domain` rejects the domain (no network required).
+        let refresh_args = refresh::RefreshArgs {
+            home_domain: "Not_A_Domain".into(),
+            profile: Some("cpty-prep".into()),
+        };
+        assert_eq!(refresh::run(&refresh_args).await, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "refresh must harden cache directory to 0o700");
+        }
+
+        // A file blocking directory creation fails with `counterparty.io`.
+        let blocked = home.path().join("counterparty").join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        let err = prepare_resolver("blocked", &profile, |_| {}, None)
+            .expect_err("file at cache_dir path must fail");
+        assert_eq!(err.error.unwrap().code, "counterparty.io");
     }
 }

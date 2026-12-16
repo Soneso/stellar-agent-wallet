@@ -18,7 +18,9 @@ use stellar_agent_core::audit_log::{AuditWriter, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::{CheckedSizing, SizingOutcome};
-use stellar_agent_core::profile::receipt::{ReceiptStore, ReceiptStoreError, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::{
+    ReceiptStatus, ReceiptStore, ReceiptStoreError, ReleaseEvidence, SubmissionReceipt,
+};
 use stellar_agent_core::profile::schema::{Profile, StateDirError};
 use stellar_agent_core::wallet::WalletLifecycleError;
 
@@ -1030,6 +1032,89 @@ pub enum StatusFailure {
     ChainQueryFailed(NetworkError),
     /// The selectors name no retained operation or two different ones.
     SelectorRefused(WalletError),
+}
+
+impl StatusFailure {
+    /// Maps this failure to its `(code, message)` wire pair, using the caller's
+    /// overrides for the two surface-specific variants (`ClockUnavailable` and
+    /// `ChainQueryFailed`).
+    pub fn to_wire_error(
+        self,
+        clock_message: impl FnOnce(WalletLifecycleError) -> String,
+        chain_error: impl FnOnce(NetworkError) -> (&'static str, String),
+    ) -> (&'static str, String) {
+        match self {
+            Self::WindowUnreadable(e) => (
+                e.submission_code(),
+                format!("the spending-window file could not be read: {e}"),
+            ),
+            Self::ReceiptStoreOpen { detail } => ("submission.record_unavailable", detail),
+            Self::ApprovalDirUnavailable(e) => ("submission.record_unavailable", e.to_string()),
+            Self::ReceiptStoreRead(e) => (
+                "submission.record_unavailable",
+                format!("the submission receipt store could not be read: {e}"),
+            ),
+            Self::ClockUnavailable(e) => ("wallet.clock_error", clock_message(e)),
+            Self::ReconcileRefused(e) => (e.submission_code(), e.to_string()),
+            Self::RepairRefused(e) | Self::SelectorRefused(e) => (e.code(), e.message()),
+            Self::ChainQueryFailed(e) => chain_error(e),
+        }
+    }
+}
+
+/// Common derived fields of a [`SubmissionReceipt`] projected for `tx status`
+/// and `stellar_transaction_status`.
+///
+/// Callers apply their own serialization wrappers and destination handling.
+#[derive(Debug, Clone)]
+pub struct ReceiptStatusProjection {
+    /// The envelope hash the record is stored under.
+    pub envelope_hash: String,
+    /// The receipt's settled status label.
+    pub status: &'static str,
+    /// Stable wire code for a failed submission.
+    pub failure_code: Option<String>,
+    /// The ledger the transaction confirmed in.
+    pub ledger: Option<u32>,
+    /// The source account, redacted first-5-last-5.
+    pub source_redacted: String,
+    /// The sequence number the transaction consumes.
+    pub sequence: i64,
+    /// Whether the transaction was sent.
+    pub submitted: bool,
+    /// Whether a spending-window reservation is still open for it.
+    pub reservation_open: bool,
+    /// A display observation or accounting disposition code.
+    pub release_code: Option<&'static str>,
+    /// Always `"unavailable"`: no receipt field authenticates a settlement.
+    pub settlement_evidence: &'static str,
+    /// The authenticated accounting decision identifier a projection recorded.
+    pub settlement_decision_id: Option<String>,
+}
+
+impl ReceiptStatusProjection {
+    /// Projects the common display fields from `receipt` and `reservation_open`.
+    #[must_use]
+    pub fn from_receipt(receipt: &SubmissionReceipt, reservation_open: bool) -> Self {
+        Self {
+            envelope_hash: receipt.envelope_hash.clone(),
+            status: receipt.status.label(),
+            failure_code: match &receipt.status {
+                ReceiptStatus::Failed { code } => Some(code.clone()),
+                _ => None,
+            },
+            ledger: receipt.ledger,
+            source_redacted: stellar_agent_core::observability::redact_strkey_first5_last5(
+                &receipt.source,
+            ),
+            sequence: receipt.sequence,
+            submitted: receipt.submitted,
+            reservation_open,
+            release_code: receipt.release_code.map(ReleaseEvidence::code),
+            settlement_evidence: "unavailable",
+            settlement_decision_id: receipt.settlement_decision_id.clone(),
+        }
+    }
 }
 
 /// Resolves a status call's selectors from the authenticated window, on

@@ -70,7 +70,7 @@ use rmcp::{
 };
 use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::policy_state::{
     OperationProjection, PersistedWindowStore, StatusSelectors,
@@ -376,55 +376,34 @@ impl WalletServer {
 /// nothing. A reported failure or missing transaction does not release
 /// possible spending.
 fn receipt_view(receipt: &SubmissionReceipt, reservation_open: bool) -> serde_json::Value {
+    let projected =
+        submission_flow::ReceiptStatusProjection::from_receipt(receipt, reservation_open);
     json!({
-        "settlement_evidence": "unavailable",
-        "settlement_decision_id": receipt.settlement_decision_id,
-        "reservation_open": reservation_open,
-        "envelope_hash": receipt.envelope_hash,
-        "status": receipt.status.label(),
-        "failure_code": match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        "release_code": receipt.release_code.map(ReleaseEvidence::code),
-        "ledger": receipt.ledger,
-        "source_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        "sequence": receipt.sequence,
-        "submitted": receipt.submitted,
+        "settlement_evidence": projected.settlement_evidence,
+        "settlement_decision_id": projected.settlement_decision_id,
+        "reservation_open": projected.reservation_open,
+        "envelope_hash": projected.envelope_hash,
+        "status": projected.status,
+        "failure_code": projected.failure_code,
+        "release_code": projected.release_code,
+        "ledger": projected.ledger,
+        "source_redacted": projected.source_redacted,
+        "sequence": projected.sequence,
+        "submitted": projected.submitted,
     })
 }
 
 fn status_error_result(error: StatusFailure) -> CallToolResult {
-    match error {
-        StatusFailure::WindowUnreadable(e) => business_error_result(
-            e.submission_code(),
-            format!("the spending-window file could not be read: {e}"),
-        ),
-        StatusFailure::ReceiptStoreOpen { detail } => {
-            business_error_result("submission.record_unavailable", detail)
-        }
-        StatusFailure::ApprovalDirUnavailable(e) => {
-            business_error_result("submission.record_unavailable", e.to_string())
-        }
-        StatusFailure::ReceiptStoreRead(e) => business_error_result(
-            "submission.record_unavailable",
-            format!("the submission receipt store could not be read: {e}"),
-        ),
-        StatusFailure::ClockUnavailable(_) => {
-            business_error_result("wallet.clock_error", "the system clock is unavailable")
-        }
-        StatusFailure::ReconcileRefused(e) => {
-            business_error_result(e.submission_code(), e.to_string())
-        }
-        StatusFailure::RepairRefused(e) => business_error_result(e.code(), e.message()),
-        StatusFailure::ChainQueryFailed(e) => business_error_result(
-            "network.rpc_unreachable",
-            format!("the endpoint could not be asked about this transaction: {e}"),
-        ),
-        StatusFailure::SelectorRefused(e) => business_error_result(e.code(), e.message()),
-    }
+    let (code, message) = error.to_wire_error(
+        |_| "the system clock is unavailable".to_owned(),
+        |e| {
+            (
+                "network.rpc_unreachable",
+                format!("the endpoint could not be asked about this transaction: {e}"),
+            )
+        },
+    );
+    business_error_result(code, message)
 }
 
 #[cfg(test)]

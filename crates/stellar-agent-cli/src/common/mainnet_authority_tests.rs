@@ -1023,12 +1023,12 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 &mainnet_profiles_dir().unwrap(),
             )
             .unwrap();
-            let args = match verb {
+            let args = Value::Object(match verb {
                 Verb::Pay => pay_policy_args(10_000_000, "native", DESTINATION),
                 Verb::Claim => claim_policy_args("00000000"),
                 Verb::Create => create_policy_args(20_000_000, NEW_ACCOUNT),
                 Verb::Trustline => trustline_policy_args(&fixture.agent.g, TRUSTLINE_ASSET),
-            };
+            });
             let _clock = (case == 2).then(stellar_agent_core::policy::v1::criteria::state_store::set_policy_clock_error_for_test);
             let Err(refusal) = evaluate_mainnet_policy(
                 &policy.verified,

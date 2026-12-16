@@ -738,7 +738,10 @@ async fn completion_audit_is_not_duplicated_after_restart() {
         requests_before,
         "a checkpoint with its completion ledger resumes without any request"
     );
-    assert_eq!(event_count(home.path(), "channel_pool_initialised"), 1);
+    let rows = rows_of(home.path(), "channel_pool_initialised");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ledger"], 2000, "{rows:?}");
+    assert_eq!(output["data"]["ledger"], 2000, "{output}");
     assert_eq!(rpc.0.lock().unwrap().send_count, 1);
     assert!(profile(home.path()).pool_initialization.is_none());
 }

@@ -1,10 +1,10 @@
 //! Channel-account pool CLI subcommand group.
 //!
 //! Provides:
-//! - `pool init --size N [--profile P]` — build and submit the CAP-33
+//! - `pool init --size N [--profile P]`: build and submit the CAP-33
 //!   sponsored-reserve sandwich for N channels.
-//! - `pool list [--profile P]` — list channels with cached sequence + status.
-//! - `pool status [--profile P]` — utilisation: free/in-flight/total.
+//! - `pool list [--profile P]`: list channels with cached sequence + status.
+//! - `pool status [--profile P]`: utilisation: free/in-flight/total.
 //!
 //! JSON output by default. `pool list` and `pool status` also print tables.
 
@@ -19,6 +19,8 @@ use std::io::Write;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::error::{InternalError, WalletError};
+use stellar_agent_pool::PoolError;
 
 use crate::common::render::{escape_for_terminal, exit_code_after_output, write_envelope};
 
@@ -73,6 +75,12 @@ pub async fn run(args: &PoolArgs) -> i32 {
     }
 }
 
+fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
+    WalletError::Internal(InternalError::UnexpectedState {
+        detail: error.to_string(),
+    })
+}
+
 /// Writes `data` in the selected format and returns the exit code.
 fn print_success<T: Serialize>(
     out: &mut dyn Write,
@@ -113,7 +121,7 @@ impl PoolArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {

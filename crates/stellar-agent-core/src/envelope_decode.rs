@@ -608,6 +608,78 @@ pub fn decode_authoritative_args(
     Ok(args)
 }
 
+/// Typed decoded fields of a classic `stellar_pay_commit` envelope paired with
+/// its authoritative policy-evaluation JSON arguments.
+#[derive(Debug, Clone)]
+pub struct DecodedPayEnvelope {
+    /// Authoritative JSON arguments for policy evaluation.
+    pub args: serde_json::Value,
+    /// Decoded transaction source G-strkey.
+    pub source: String,
+    /// Decoded destination display strkey (G or M address).
+    pub destination: String,
+    /// Decoded send-side asset descriptor (`"native"` or `"CODE:ISSUER"`).
+    pub asset: String,
+    /// Decoded send-side debit amount in stroops.
+    pub amount_stroops: i64,
+    /// Decoded transaction fee in stroops (`tx.fee`).
+    pub total_fee_stroops: u32,
+}
+
+/// Decodes a `stellar_pay_commit` envelope into typed fields and authoritative
+/// policy arguments.
+///
+/// # Errors
+///
+/// Returns the same [`EnvelopeDecodeError`] variants as
+/// [`decode_authoritative_args`].
+pub fn decode_pay_envelope(
+    envelope_xdr_b64: &str,
+) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
+    let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
+    let mut decoded = decode_pay_fields(
+        tx.fee,
+        tx.seq_num.0,
+        &op,
+        source_strkey,
+        "stellar_pay_commit",
+    )?;
+    ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut decoded.args);
+    Ok(decoded)
+}
+
+/// Typed decoded fields of a classic `stellar_claim_commit` envelope paired
+/// with its authoritative policy-evaluation JSON arguments.
+#[derive(Debug, Clone)]
+pub struct DecodedClaimEnvelope {
+    /// Authoritative JSON arguments for policy evaluation.
+    pub args: serde_json::Value,
+    /// Decoded transaction source G-strkey.
+    pub source: String,
+    /// Decoded transaction fee in stroops (`tx.fee`).
+    pub total_fee_stroops: u32,
+}
+
+/// Decodes a `stellar_claim_commit` envelope into typed fields and
+/// authoritative policy arguments.
+///
+/// # Errors
+///
+/// Returns the same [`EnvelopeDecodeError`] variants as
+/// [`decode_authoritative_args`].
+pub fn decode_claim_envelope(
+    envelope_xdr_b64: &str,
+) -> Result<DecodedClaimEnvelope, EnvelopeDecodeError> {
+    let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
+    let mut args = decode_claim_args(tx.fee, &op, &source_strkey, "stellar_claim_commit")?;
+    ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut args);
+    Ok(DecodedClaimEnvelope {
+        args,
+        source: source_strkey,
+        total_fee_stroops: tx.fee,
+    })
+}
+
 /// Decodes the authoritative `stellar_pay_commit` facts of a classic or
 /// contract payment envelope.
 ///
@@ -669,6 +741,23 @@ fn decode_pay_args(
     source_strkey: &str,
     tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
+    decode_pay_fields(
+        total_fee_stroops,
+        sequence_number,
+        op,
+        source_strkey.to_owned(),
+        tool,
+    )
+    .map(|decoded| decoded.args)
+}
+
+fn decode_pay_fields(
+    total_fee_stroops: u32,
+    sequence_number: i64,
+    op: &stellar_xdr::Operation,
+    source_strkey: String,
+    tool: &'static str,
+) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
     use stellar_xdr::OperationBody;
 
     enum PayShape<'a> {
@@ -727,7 +816,7 @@ fn decode_pay_args(
         }
     };
 
-    let mut args = match shape {
+    let (destination, asset, amount_stroops, mut args) = match shape {
         PayShape::Simple {
             dest,
             asset,
@@ -735,13 +824,14 @@ fn decode_pay_args(
         } => {
             let dest_strkey = muxed_account_to_display_strkey(dest);
             let asset_str = xdr_asset_to_string(asset);
-            serde_json::json!({
-                "source": source_strkey,
+            let args = serde_json::json!({
+                "source": &source_strkey,
                 "total_fee_stroops": total_fee_stroops,
-                "destination": dest_strkey,
+                "destination": &dest_strkey,
                 "amount_stroops": amount.to_string(),
-                "asset": asset_str,
-            })
+                "asset": &asset_str,
+            });
+            (dest_strkey, asset_str, amount, args)
         }
         PayShape::PathPayment {
             dest,
@@ -753,19 +843,27 @@ fn decode_pay_args(
             let dest_strkey = muxed_account_to_display_strkey(dest);
             let send_asset_str = xdr_asset_to_string(send_asset);
             let dest_asset_str = xdr_asset_to_string(dest_asset);
-            serde_json::json!({
-                "source": source_strkey,
+            let args = serde_json::json!({
+                "source": &source_strkey,
                 "total_fee_stroops": total_fee_stroops,
-                "destination": dest_strkey,
+                "destination": &dest_strkey,
                 "amount_stroops": send_debit_ceiling.to_string(),
-                "asset": send_asset_str,
+                "asset": &send_asset_str,
                 "dest_amount_stroops": dest_amount.to_string(),
                 "dest_asset": dest_asset_str,
-            })
+            });
+            (dest_strkey, send_asset_str, send_debit_ceiling, args)
         }
     };
     args["sequence_number"] = sequence_number.into();
-    Ok(args)
+    Ok(DecodedPayEnvelope {
+        args,
+        source: source_strkey,
+        destination,
+        asset,
+        amount_stroops,
+        total_fee_stroops,
+    })
 }
 
 /// Extracts `stellar_create_account` policy-engine args from a `CreateAccount`
@@ -1596,6 +1694,14 @@ mod tests {
         assert_eq!(result["memo"], "test-memo");
         assert!(result.get("memo_hash").is_none());
         assert!(result.get("memo_return").is_none());
+
+        let decoded = decode_pay_envelope(&xdr_b64).unwrap();
+        assert_eq!(decoded.args, result);
+        assert_eq!(decoded.source, SOURCE_G);
+        assert_eq!(decoded.destination, DEST_G);
+        assert_eq!(decoded.asset, "XLM");
+        assert_eq!(decoded.amount_stroops, 10_000_000);
+        assert_eq!(decoded.total_fee_stroops, 100);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2510,6 +2616,11 @@ mod tests {
             strkey.starts_with('B'),
             "expected B... strkey, got: {strkey}"
         );
+
+        let decoded = decode_claim_envelope(&xdr_b64).unwrap();
+        assert_eq!(decoded.args, result);
+        assert_eq!(decoded.source, SOURCE_G);
+        assert_eq!(decoded.total_fee_stroops, 100);
     }
 
     /// Error path: Payment operation presented as stellar_claim_commit →

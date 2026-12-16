@@ -1,7 +1,7 @@
 //! `stellar-agent counterparty list [--profile <name>]`: list live cached
 //! `stellar.toml` bindings for the named profile.
 //!
-//! Instantiates a [`StellarTomlResolver`] for the profile's cache directory,
+//! Instantiates a [`StellarTomlResolver`](stellar_agent_network::StellarTomlResolver) for the profile's cache directory,
 //! calls `CounterpartyResolver::list_cached`, and emits a structured JSON
 //! envelope. Expired entries are skipped.
 //!
@@ -47,9 +47,8 @@ use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
-use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -94,47 +93,28 @@ struct ListData {
     entries: Vec<CachedEntryView>,
 }
 
-/// Thin wrapper around [`stellar_agent_core::timefmt::format_rfc3339_utc`].
-///
-/// Formats a [`std::time::SystemTime`] as an RFC 3339 UTC string
-/// (`YYYY-MM-DDThh:mm:ssZ`) using the shared implementation in
-/// `stellar-agent-core::timefmt`.
-///
-/// # Panics
-///
-/// Never panics.
-#[must_use]
-pub(crate) fn format_system_time(t: std::time::SystemTime) -> String {
-    stellar_agent_core::timefmt::format_rfc3339_utc(t)
-}
-
 /// Builds the OS-conventional counterparty cache directory for a profile.
 ///
-/// Path: `<canonical_data_root>/counterparty/<profile>` — see
-/// [`stellar_agent_core::profile::schema::canonical_data_root`] for the
-/// per-platform root.
+/// Path: `<canonical_data_root>/counterparty/<profile>` (see
+/// [`stellar_agent_core::profile::schema::default_counterparty_cache_dir`]).
 ///
 /// # Errors
 ///
 /// Returns a [`WalletError`] when the OS-conventional state directory cannot
 /// be determined.
 pub(crate) fn counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, WalletError> {
-    stellar_agent_core::profile::schema::canonical_data_root()
-        .map(|root| root.join("counterparty").join(profile_name))
-        .map_err(|_| {
+    stellar_agent_core::profile::schema::default_counterparty_cache_dir(profile_name).map_err(
+        |_| {
             WalletError::Internal(InternalError::UnexpectedState {
                 detail: "OS-conventional state directory cannot be determined".to_owned(),
             })
-        })
+        },
+    )
 }
 
 /// Runs `stellar-agent counterparty list [--profile <name>]`.
 ///
 /// Returns `0` on success (including empty cache), `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
 ///
 /// # Panics
 ///
@@ -143,8 +123,6 @@ pub async fn run(args: &ListArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
-
-    let _json_output_requested = args.json;
 
     // ── Step 1: load profile (fails fast on nonexistent profile).
     // Reconciled: a profile file whose owner-key coordinate names a
@@ -168,7 +146,7 @@ pub async fn run(args: &ListArgs) -> i32 {
     };
 
     // ── Step 3: if the cache dir does not exist yet, return an empty list
-    // rather than an error — the operator has simply not yet run refresh.
+    // rather than an error, because no binding has been refreshed yet.
     if !cache_dir.exists() {
         render::render_json(&Envelope::ok(ListData {
             profile: profile_name.clone(),
@@ -178,15 +156,10 @@ pub async fn run(args: &ListArgs) -> i32 {
     }
 
     // ── Step 4: construct the resolver.
-    let resolver = match StellarTomlResolver::new(
-        &profile_name,
-        profile.counterparty_cache_key_id.clone(),
-        &cache_dir,
-        DEFAULT_TTL,
-    ) {
+    let resolver = match super::build_resolver(&profile_name, &profile, &cache_dir) {
         Ok(r) => r,
-        Err(e) => {
-            render::render_json(&to_counterparty_envelope(&e));
+        Err(envelope) => {
+            render::render_json(&envelope);
             return 1;
         }
     };
@@ -198,8 +171,8 @@ pub async fn run(args: &ListArgs) -> i32 {
                 .into_iter()
                 .map(|b| CachedEntryView {
                     home_domain: b.home_domain,
-                    fetched_at: format_system_time(b.fetched_at),
-                    expires_at: format_system_time(b.expires_at),
+                    fetched_at: format_rfc3339_utc(b.fetched_at),
+                    expires_at: format_rfc3339_utc(b.expires_at),
                 })
                 .collect();
             render::render_json(&Envelope::ok(ListData {
@@ -239,23 +212,6 @@ mod tests {
     struct ListArgsHarness {
         #[command(flatten)]
         args: ListArgs,
-    }
-
-    /// Verifies the wrapper delegates to timefmt correctly.
-    #[test]
-    fn format_system_time_unix_epoch() {
-        use std::time::UNIX_EPOCH;
-        assert_eq!(format_system_time(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-    }
-
-    /// Verifies the wrapper delegates a known timestamp to
-    /// `stellar_agent_core::timefmt::format_rfc3339_utc`.
-    #[test]
-    fn format_system_time_known_timestamp() {
-        use std::time::{Duration, UNIX_EPOCH};
-        // 2026-04-30T12:34:56Z = 1_777_552_496 s since epoch.
-        let t = UNIX_EPOCH + Duration::from_secs(1_777_552_496);
-        assert_eq!(format_system_time(t), "2026-04-30T12:34:56Z");
     }
 
     #[tokio::test(flavor = "current_thread")]

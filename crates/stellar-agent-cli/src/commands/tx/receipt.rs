@@ -253,8 +253,7 @@ use stellar_agent_core::profile::receipt::{
 use stellar_agent_network::ReadOracle;
 use stellar_agent_network::policy_state::{
     AccountingDecision, ClearForm, OperationId, OperationRecorder, OperationState, OperationStatus,
-    PersistedWindowStore, ReconcileFailureKind, ReconcileReport, ReportedAnswer, SubmissionHold,
-    TransitionEvidence,
+    PersistedWindowStore, ReconcileReport, ReportedAnswer, SubmissionHold, TransitionEvidence,
 };
 
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
@@ -345,6 +344,48 @@ struct ClearData {
     destinations: stellar_agent_core::profile::receipt::DestinationFields,
 }
 
+impl ClearData {
+    fn from_receipt(
+        receipt: &SubmissionReceipt,
+        tx_hash_redacted: String,
+        cleared_from: String,
+        reservation_released: bool,
+    ) -> Self {
+        Self {
+            envelope_hash: receipt.envelope_hash.clone(),
+            tx_hash_redacted,
+            cleared_from,
+            reservation_released,
+            destinations: stellar_agent_core::profile::receipt::DestinationFields(
+                receipt.destinations.clone(),
+            ),
+        }
+    }
+}
+
+/// Non-empty target pair of an existing receipt and/or authenticated hold.
+enum ClearTarget<'a> {
+    ReceiptOnly(&'a SubmissionReceipt),
+    HoldOnly(&'a SubmissionHold),
+    Both(&'a SubmissionReceipt, &'a SubmissionHold),
+}
+
+impl<'a> ClearTarget<'a> {
+    fn receipt(&self) -> Option<&'a SubmissionReceipt> {
+        match self {
+            Self::ReceiptOnly(r) | Self::Both(r, _) => Some(r),
+            Self::HoldOnly(_) => None,
+        }
+    }
+
+    fn hold(&self) -> Option<&'a SubmissionHold> {
+        match self {
+            Self::HoldOnly(h) | Self::Both(_, h) => Some(h),
+            Self::ReceiptOnly(_) => None,
+        }
+    }
+}
+
 /// Runs the `tx receipt` subcommand group.
 pub async fn run(args: &ReceiptArgs) -> i32 {
     match &args.subcommand {
@@ -362,11 +403,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     }
 
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // The same origin rule the value verbs use. A zero-config operator's
-    // submission is recorded on a synthesized profile, and the verb that
-    // settles it has to be runnable on that same profile: refusing here would
-    // leave a dropped submission holding its sequence with nothing able to
-    // free it.
+    // Uses the same profile-loading origin rule as the value verbs so a
+    // submission recorded on a synthesized testnet profile can be settled on
+    // that profile.
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -414,19 +453,24 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         Ok(held) => held,
         Err(code) => return code,
     };
-    if existing.is_none() && held.is_none() {
-        render_json(&Envelope::<()>::err_raw(
-            "submission.record_unavailable",
-            "no receipt or authenticated reservation exists for this envelope hash",
-        ));
-        return 1;
-    }
-    let recovered_identity = existing
-        .as_ref()
+    let target = match (&existing, &held) {
+        (Some(record), Some(reservation)) => ClearTarget::Both(record, reservation),
+        (Some(record), None) => ClearTarget::ReceiptOnly(record),
+        (None, Some(reservation)) => ClearTarget::HoldOnly(reservation),
+        (None, None) => {
+            render_json(&Envelope::<()>::err_raw(
+                "submission.record_unavailable",
+                "no receipt or authenticated reservation exists for this envelope hash",
+            ));
+            return 1;
+        }
+    };
+    let recovered_identity = target
+        .receipt()
         .is_none_or(|r| r.recovered_from_reservation);
-    let tx_hash = match (&existing, &held) {
-        (Some(record), _) => record.tx_hash.clone(),
-        (None, Some(reservation)) => {
+    let tx_hash = match target {
+        ClearTarget::ReceiptOnly(record) | ClearTarget::Both(record, _) => record.tx_hash.clone(),
+        ClearTarget::HoldOnly(reservation) => {
             if !stellar_agent_network::submission_flow::is_tx_hash(&reservation.tx_hash)
                 || stellar_strkey::ed25519::PublicKey::from_string(&reservation.source).is_err()
                 || reservation.sequence <= 0
@@ -440,7 +484,6 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             }
             reservation.tx_hash.clone()
         }
-        (None, None) => return 1,
     };
 
     // An authenticated hold without an execution bound stays clearable with
@@ -688,14 +731,18 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // A FAILED for a submission without a held reservation is an
-    // unauthenticated report reconciliation records nothing on. It goes on to
-    // the acknowledged unknown outcome and its time-bound guard rather than
-    // being refused here.
-    let unconfirmable_failure = chain.status == "FAILED" && held.is_none();
-    if !unbounded_hold
-        && (chain.status == "SUCCESS" || (chain.status == "FAILED" && !unconfirmable_failure))
-    {
+    // The endpoint and oracle are refused on the same terms. A FAILED for a
+    // submission without a held reservation is an unauthenticated report
+    // reconciliation records nothing on; it goes on to the acknowledged
+    // unknown outcome and its time-bound guard rather than being refused here.
+    let veto = if unbounded_hold {
+        OracleVeto::Nothing
+    } else if target.hold().is_none() {
+        OracleVeto::Success
+    } else {
+        OracleVeto::SuccessAndFailure
+    };
+    if veto.refuses(&chain.status) {
         render_json(&settled_by_reconciliation(
             "the endpoint",
             &chain.status.to_lowercase(),
@@ -704,17 +751,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // The oracle is refused on the same terms as the endpoint, and only an
-    // oracle that reports the exposure's chain under its protocol rule
+    // Only an oracle that reports the exposure's chain under its protocol rule
     // answers at all. The legacy reconciliation pass below sends no chain
     // request for a protected exposure.
-    let veto = if unbounded_hold {
-        OracleVeto::Nothing
-    } else if held.is_none() {
-        OracleVeto::Success
-    } else {
-        OracleVeto::SuccessAndFailure
-    };
     let checked_oracle = match &oracle {
         Some(oracle) => {
             match oracle_precheck(oracle, requirements, &tx_hash, oracle_deadline, veto).await {
@@ -834,10 +873,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // restored receipt is the durable checkpoint a re-run resumes from, and it
     // is what reconciliation records a retention-window answer on, so no
     // marker write on the window file is needed for it.
-    if existing.is_none() {
-        let Some(held) = &held else {
-            return 1;
-        };
+    if let ClearTarget::HoldOnly(held) = target {
         match receipts.recover_from_reservation(
             &held.id,
             &held.tx_hash,
@@ -944,9 +980,50 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     };
 
-    let decision = if held_now.is_some() {
+    commit_operator_clear(
+        args,
+        &resolved.name,
+        &profile,
+        audit_writer.as_ref(),
+        &window,
+        &receipts,
+        &receipt,
+        held_now.as_ref(),
+        evidence,
+        exposure,
+        ClearMark::for_hold(held_now.as_ref()),
+        context.chain_id.caip2_str(),
+        op_clear.map(op_context),
+    )
+}
+
+/// Computes any held accounting decision, records the clear row, applies the
+/// decision, marks the receipt, cancels any linked operation, and renders the
+/// result envelope.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "commits a decided clear across window, receipt, audit, and operation stores"
+)]
+fn commit_operator_clear(
+    args: &ClearArgs,
+    profile_name: &str,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    audit_writer: Option<
+        &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
+    >,
+    window: &PersistedWindowStore,
+    receipts: &ReceiptStore,
+    receipt: &SubmissionReceipt,
+    held: Option<&SubmissionHold>,
+    evidence: Option<ClearEvidence>,
+    unbounded_exposure: bool,
+    mark: ClearMark,
+    chain_id: &str,
+    op_clear: Option<OperationClearContext<'_>>,
+) -> i32 {
+    let decision = if held.is_some() {
         match window.operator_clear_decision(
-            &profile,
+            profile,
             &args.envelope_hash,
             args.acknowledge,
             args.acknowledge_unbounded,
@@ -973,19 +1050,19 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         .as_ref()
         .is_some_and(AccountingDecision::releases_capacity);
     let data = match record_and_mark_clear_with(
-        &resolved.name,
-        audit_writer.as_ref(),
-        &receipts,
-        &receipt,
+        profile_name,
+        audit_writer,
+        receipts,
+        receipt,
         evidence,
         reservation_released,
-        exposure,
-        ClearMark::for_hold(held_now.as_ref()),
-        context.chain_id.caip2_str(),
+        unbounded_exposure,
+        mark,
+        chain_id,
         || {
             if let Some(decision) = decision {
                 window
-                    .apply_accounting_decision(&profile, decision)
+                    .apply_accounting_decision(profile, decision)
                     .map_err(|error| {
                         Envelope::<()>::err_raw(error.submission_code(), error.to_string())
                     })?;
@@ -999,9 +1076,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    if let Some(clear) = op_clear
-        && let Err(envelope) =
-            apply_operation_clear(&resolved.name, audit_writer.as_ref(), op_context(clear))
+    if let Some(ctx) = op_clear
+        && let Err(envelope) = apply_operation_clear(profile_name, audit_writer, ctx)
     {
         render_json(&envelope);
         return 1;
@@ -1120,15 +1196,12 @@ fn record_and_mark_clear_with(
         )
     })?;
 
-    Ok(ClearData {
-        envelope_hash: receipt.envelope_hash.clone(),
+    Ok(ClearData::from_receipt(
+        receipt,
         tx_hash_redacted,
         cleared_from,
         reservation_released,
-        destinations: stellar_agent_core::profile::receipt::DestinationFields(
-            receipt.destinations.clone(),
-        ),
-    })
+    ))
 }
 
 /// Finishes the clear of an untimed hold that a run interrupted after its
@@ -1357,68 +1430,26 @@ fn resolve_ambiguous_with_writer(
         ));
         return 1;
     }
-    let decision = if held.is_some() {
-        match window.operator_clear_decision(
-            profile,
-            &args.envelope_hash,
-            args.acknowledge,
-            args.acknowledge_unbounded,
-        ) {
-            Ok(decision) => Some(decision),
-            Err(error) => {
-                render_json(&Envelope::<()>::err_raw(
-                    error.submission_code(),
-                    error.to_string(),
-                ));
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-    let reservation_released = decision
-        .as_ref()
-        .is_some_and(AccountingDecision::releases_capacity);
     let mark = if unbounded_released.is_some() {
         ClearMark::UntimedHold
     } else {
         ClearMark::for_hold(held)
     };
-    let data = match record_and_mark_clear_with(
+    commit_operator_clear(
+        args,
         profile_name,
+        profile,
         Some(writer),
+        window,
         receipts,
         record,
+        held,
         None,
-        reservation_released,
         unbounded_released.is_some(),
         mark,
         profile.chain_id.caip2_str(),
-        || {
-            if let Some(decision) = decision {
-                window
-                    .apply_accounting_decision(profile, decision)
-                    .map_err(|error| {
-                        Envelope::<()>::err_raw(error.submission_code(), error.to_string())
-                    })?;
-            }
-            Ok(())
-        },
-    ) {
-        Ok(data) => data,
-        Err(envelope) => {
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    if let Some(ctx) = op_clear
-        && let Err(envelope) = apply_operation_clear(profile_name, Some(writer), ctx)
-    {
-        render_json(&envelope);
-        return 1;
-    }
-    render_json(&Envelope::ok(data));
-    0
+        op_clear,
+    )
 }
 
 /// Authenticated `SentOutcomeUnknown` operation target for an operator clear.
@@ -1582,15 +1613,12 @@ fn finish_recorded_operation_clear(
         render_json(&envelope);
         return Some(1);
     }
-    render_json(&Envelope::ok(ClearData {
-        envelope_hash: record.envelope_hash.clone(),
-        tx_hash_redacted: stellar_agent_network::redact_tx_hash(&record.tx_hash),
-        cleared_from: record.status.label().to_owned(),
-        reservation_released: false,
-        destinations: stellar_agent_core::profile::receipt::DestinationFields(
-            record.destinations.clone(),
-        ),
-    }));
+    render_json(&Envelope::ok(ClearData::from_receipt(
+        record,
+        stellar_agent_network::redact_tx_hash(&record.tx_hash),
+        record.status.label().to_owned(),
+        false,
+    )));
     Some(0)
 }
 
@@ -1718,12 +1746,6 @@ impl ClearEvidence {
             Self::Disposition(evidence) => evidence.code(),
             Self::Answer(answer) => answer.code(),
         }
-    }
-}
-
-impl From<ReleaseEvidence> for ClearEvidence {
-    fn from(evidence: ReleaseEvidence) -> Self {
-        Self::Disposition(evidence)
     }
 }
 
@@ -1886,7 +1908,6 @@ fn clear_decision(
     op_untimed: bool,
     acknowledge_unbounded: bool,
 ) -> ClearDecision {
-    let unbounded_hold = held_now.is_some_and(|hold| hold.max_time == 0);
     let max_time = held_now.map_or(receipt.max_time, |hold| hold.max_time);
     // A terminal receipt report is not operator-clearable under a bounded hold,
     // and a receipt already cleared by an operator is never clearable again.
@@ -1942,11 +1963,9 @@ fn clear_decision(
     }
     // An authenticated accounting expiry ended the hold. The clear row
     // records that disposition; it creates no definitive chain outcome row.
-    if !unbounded_hold
-        && held_now.is_none()
+    if held_now.is_none()
         && receipt.status == ReceiptStatus::Ambiguous
-        && let Some(decision_id) = verified_decision
-        && projected(decision_id)
+        && verified_decision.is_some()
     {
         return ClearDecision::Clear {
             evidence: Some(ClearEvidence::Disposition(
@@ -1955,15 +1974,9 @@ fn clear_decision(
             unbounded_exposure: false,
         };
     }
-    // A supplied missing-oracle report leaves the acknowledgement to decide; the legacy mainnet pass does not emit this variant.
-    let unwitnessed = report
-        .endpoint_failure
-        .as_ref()
-        .is_some_and(|failure| failure.kind == ReconcileFailureKind::OracleNotConfigured);
     // A reservation the endpoint could not answer for stood: nothing about
     // the transaction was established, so nothing is cleared on it.
     if report.kept_pending > 0
-        && !unwitnessed
         && let Some(failure) = &report.endpoint_failure
     {
         return ClearDecision::Refuse(Envelope::<()>::err(
@@ -1983,31 +1996,8 @@ fn clear_decision(
             unbounded_exposure: true,
         };
     }
-    // Without a witness nothing establishes whether a timed transaction can
-    // still apply, so its time bound is read on the host clock: it can apply
-    // until the bound passes.
-    if unwitnessed
-        && (held_now.is_some() || receipt.submitted)
-        && max_time > 0
-        && now_ms / 1_000 <= max_time
-    {
-        return ClearDecision::Refuse(Envelope::<()>::err_raw(
-            "submission.still_pending",
-            format!(
-                "transaction {} can still apply: its time bound (maxTime {}) has not passed on \
-                 this host's clock, and the profile names no oracle to establish more; wait for \
-                 the bound to pass and run this command again",
-                stellar_agent_network::redact_tx_hash(&receipt.tx_hash),
-                max_time,
-            ),
-        ));
-    }
     // A sent transaction can still apply through its signed bound on the host clock.
-    if !unwitnessed
-        && now_ms / 1000 <= held_now.map_or(max_time, |hold| hold.max_time)
-        && (held_now.is_some() || receipt.submitted)
-        && max_time > 0
-    {
+    if now_ms / 1_000 <= max_time && (held_now.is_some() || receipt.submitted) && max_time > 0 {
         return ClearDecision::Refuse(Envelope::<()>::err_raw(
             "submission.still_pending",
             format!(
@@ -2465,7 +2455,9 @@ mod tests {
             Some(&broken),
             &receipts,
             &receipt,
-            Some(ReleaseEvidence::SequenceConsumed.into()),
+            Some(ClearEvidence::Disposition(
+                ReleaseEvidence::SequenceConsumed,
+            )),
             false,
             false,
             "stellar:testnet",
@@ -2497,7 +2489,9 @@ mod tests {
             Some(&writer),
             &receipts,
             &receipt,
-            Some(ReleaseEvidence::SequenceConsumed.into()),
+            Some(ClearEvidence::Disposition(
+                ReleaseEvidence::SequenceConsumed,
+            )),
             false,
             false,
             "stellar:testnet",
@@ -3312,66 +3306,24 @@ mod tests {
         assert!(no_evidence(decision));
     }
 
-    /// Without an oracle a timed submission is decided on the host clock: it
-    /// can apply until its time bound passes, and the acknowledgement decides
-    /// after. An endpoint that could not answer refuses whatever the clock.
+    /// An endpoint that could not answer refuses whatever the clock.
     #[test]
-    fn an_unwitnessed_timed_submission_waits_for_its_bound_on_the_host_clock() {
-        use stellar_agent_network::policy_state::ReconcileFailure;
+    fn an_unreachable_endpoint_refuses_the_clear_past_the_bound() {
+        use stellar_agent_network::policy_state::{ReconcileFailure, ReconcileFailureKind};
 
         let max_time = 1_700_000_000;
         let receipt = submitted_receipt(max_time);
         let held = held_for(&receipt);
-        let report = |kind| ReconcileReport {
+        let unreachable = ReconcileReport {
             examined: 1,
             kept_pending: 1,
             endpoint_failure: Some(ReconcileFailure {
                 endpoint: String::new(),
                 reason: "no witness".to_owned(),
-                kind,
+                kind: ReconcileFailureKind::Unreachable,
             }),
             ..ReconcileReport::default()
         };
-        let unwitnessed = report(ReconcileFailureKind::OracleNotConfigured);
-
-        for now_s in [max_time - 60, max_time] {
-            let decision = clear_decision(
-                &receipt,
-                &unwitnessed,
-                Some(&held),
-                None,
-                now_s * 1_000,
-                false,
-                false,
-                false,
-            );
-            let (code, message) = refusal_of(decision).expect("a bound not yet passed refuses");
-            assert_eq!(code, "submission.still_pending");
-            assert!(message.contains("host's clock"), "{message}");
-        }
-
-        let decision = clear_decision(
-            &receipt,
-            &unwitnessed,
-            Some(&held),
-            None,
-            (max_time + 1) * 1_000,
-            false,
-            false,
-            false,
-        );
-        assert!(
-            matches!(
-                decision,
-                ClearDecision::Clear {
-                    evidence: None,
-                    unbounded_exposure: false
-                }
-            ),
-            "{decision:?}"
-        );
-
-        let unreachable = report(ReconcileFailureKind::Unreachable);
         let decision = clear_decision(
             &receipt,
             &unreachable,
@@ -4131,7 +4083,9 @@ mod tests {
             Some(&writer),
             &receipts,
             &receipt_a,
-            Some(ReleaseEvidence::SequenceConsumed.into()),
+            Some(ClearEvidence::Disposition(
+                ReleaseEvidence::SequenceConsumed,
+            )),
             true,
             true,
             ClearMark::UntimedHold,
