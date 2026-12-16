@@ -1014,9 +1014,14 @@ pub struct MainnetPresenceAudit {
 ///
 /// # Stability
 ///
-/// `#[non_exhaustive]` because future releases may add more event kinds.
-/// Callers that match on this enum in `audit verify` must include a wildcard
-/// arm to handle unknown future kinds gracefully.
+/// `#[non_exhaustive]` requires external crates to include a wildcard arm when
+/// matching on `EventKind`. Within this crate, `audit verify`
+/// (`verify::verify_single_file`) matches every variant exhaustively without a
+/// wildcard. `EventKind` has no `#[serde(other)]` fallback, so unknown
+/// serialized `kind` tags fail deserialization with `ParseError`. Optional
+/// fields added to an existing variant use
+/// `#[serde(default, skip_serializing_if = ...)]` so older rows deserialize
+/// and re-serialize byte-identically to preserve their chain hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1061,10 +1066,9 @@ pub enum EventKind {
 
     /// Smart-account raw invocation boundary event.
     ///
-    /// Emitted at the on-chain auth boundary. The full field set is defined
-    /// up-front because the hash-chained log forbids silent field additions to
-    /// an existing variant; only NEW variants can land additively due to
-    /// `#[non_exhaustive]`.
+    /// Emitted at the on-chain auth boundary. Required fields are defined up
+    /// front so older rows keep their serialized bytes; any additive optional
+    /// field must default and skip serialization when absent.
     ///
     SaRawInvocation {
         /// Smart-account C-strkey, redacted first-5-last-5
@@ -1076,16 +1080,11 @@ pub enum EventKind {
         /// would require lifetime parameters that propagate through every
         /// consumer's match arm.
         wire_code: String,
-        /// First-8 hex chars of the auth-digest the wallet computed for this
-        /// invocation. Truncation rationale: the audit log is not a cryptographic
-        /// integrity store for the digest itself (the on-chain ledger is); the
-        /// prefix is sufficient for forensic correlation across log entries
-        /// without leaking the full preimage commitment.
+        /// Optional correlation field carried on smart-account invocation rows.
         ///
-        /// `None` for operations that do not compute a smart-account auth-digest
-        /// (e.g. deployment ops where the deployer's source-account signature is
-        /// the auth; no `compute_auth_digest` invocation is in scope). Auth-
-        /// bearing invocations set `Some("16-char-hex-prefix")`.
+        /// Smart-account managers write the `"sa_ok___"` placeholder when
+        /// emitting `sa.ok`. Deployment operations and CLI `smart-account
+        /// execute` pass `None`, omitting the field on the wire.
         #[serde(skip_serializing_if = "Option::is_none")]
         auth_digest_prefix: Option<String>,
         /// Length of the `context_rule_ids` vector at signing time. A divergence
@@ -1139,9 +1138,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing; existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     /// # Field redaction
     ///
@@ -1172,8 +1170,8 @@ pub enum EventKind {
         /// the rule is permanent (no `valid_until` set).
         #[serde(skip_serializing_if = "Option::is_none")]
         valid_until: Option<u32>,
-        /// First-8-hex projections of wasm hashes pinned at install time for
-        /// each referenced verifier contract.
+        /// First eight bytes (16 lowercase hex characters) of each verifier
+        /// wasm hash pinned at install time.
         ///
         /// Empty if the rule has no `External` signers. `#[serde(default)]`
         /// provides backward-compatibility with older log entries that predate
@@ -1181,8 +1179,8 @@ pub enum EventKind {
         /// variants require all fields to be present).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pinned_verifier_wasm_hashes_first8: Vec<String>,
-        /// First-8-hex projections of wasm hashes pinned at install time for
-        /// each referenced policy contract.
+        /// First eight bytes (16 lowercase hex characters) of each policy wasm
+        /// hash pinned at install time.
         ///
         /// Empty if the rule has no policies. Same `#[serde(default)]`
         /// rationale as `pinned_verifier_wasm_hashes_first8`.
@@ -1277,33 +1275,25 @@ pub enum EventKind {
     /// A pinned context rule's pin record, version 1, rewritten after a
     /// wallet mutation changed the rule's live verifier or policy set.
     ///
-    /// Its pin lists hold the first eight bytes of each pinned hash. No
-    /// production code writes this row: the mutations write
-    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader reads it from
-    /// existing logs; a selected version-1 record that holds a hash is
-    /// incomplete and refuses signing. Its serialization is unchanged.
-    ///
-    /// Written by `smart-account migrate-verifier` after each confirmed
-    /// `add_signer` step, by `smart-account signers add` / `signers batch-add`
-    /// after an External signer is added, and by `smart-account rules
-    /// add-policy` / `rules remove-policy` after a policy is attached or
-    /// detached, only when the rule already has a pin record. The signing-time drift check reads the
-    /// newest `SaContextRuleCreated` or `SaContextRulePinsUpdated` row for
-    /// `(rule_id, smart_account)` as the rule's pin record, so this row
-    /// carries the whole record: both first-8 lists, their aligned
-    /// executable-reference lists and the override flags. The outer entry's
-    /// `request_id` correlates it with the mutation's other rows.
+    /// Its pin lists hold the first eight bytes (16 lowercase hex characters)
+    /// of each pinned hash. No production code writes this row: mutations write
+    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader selects the newest
+    /// pin row across both version-1 and version-2 variants for
+    /// `(rule_id, smart_account)`. A selected version-1 record holding any hash
+    /// is incomplete and refuses signing. Its serialization is unchanged, and
+    /// each row carries both first-8 lists, their aligned executable-reference
+    /// lists, the override flags, and `reason`.
     ///
     /// # Field redaction
     ///
     /// `smart_account` is the C-strkey form, redacted first-5-last-5. The
-    /// first-8 hashes are public on-chain identifiers.
+    /// first-8-byte hashes are public on-chain identifiers.
     ///
     /// # Backward compatibility
     ///
     /// Every field except the two executable-reference lists is required: no
     /// older row of this kind exists, and a row missing one fails
-    /// deserialisation. The executable-reference lists follow the
+    /// deserialization. The executable-reference lists follow the
     /// `SaContextRuleCreated` shape, written empty when no pinned contract is
     /// an external reference.
     SaContextRulePinsUpdated {
@@ -1311,10 +1301,11 @@ pub enum EventKind {
         smart_account: String,
         /// Public on-chain rule identifier.
         rule_id: u32,
-        /// First-8-hex of each pinned verifier hash, one entry per distinct
-        /// verifier address.
+        /// First eight bytes (16 lowercase hex characters) of each pinned
+        /// verifier hash, one entry per distinct verifier address.
         pinned_verifier_wasm_hashes_first8: Vec<String>,
-        /// First-8-hex of each pinned policy hash.
+        /// First eight bytes (16 lowercase hex characters) of each pinned
+        /// policy hash.
         pinned_policy_wasm_hashes_first8: Vec<String>,
         /// `true` when any pin in the record was established under
         /// `--accept-mutable-verifier`.
@@ -1411,9 +1402,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing; existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     #[non_exhaustive]
     SaContextRuleNameUpdated {
@@ -1423,10 +1413,9 @@ pub enum EventKind {
         rule_id: u32,
         /// New rule name, redacted to first-3-chars + `" len=N"`.
         ///
-        /// The previous name is intentionally NOT recorded: the update flow
-        /// never fetches it, and a fabricated "old" value would corrupt the
-        /// forensic record.  The prior name is recoverable from the preceding
-        /// rule-install row or from chain history.
+        /// The previous name is not recorded because the update flow never
+        /// fetches it. The prior name is recoverable only from a preceding
+        /// `SaContextRuleNameUpdated` row (redacted) or from on-chain history.
         new_name_redacted: String,
         /// Request-id for forensic correlation with the `SaRawInvocation` row.
         ///
@@ -1481,28 +1470,28 @@ pub enum EventKind {
     ///
     /// # Redaction
     ///
-    /// `credential_id_redacted` carries only the first-5-last-5 base64url
-    /// characters (`<head>...<tail>` with literal `...`).  The full `credential_id`
-    /// and all public-key bytes are never written to the audit log.
+    /// `credential_id_redacted` applies `redact_first5_last5`: a credential ID
+    /// of ten or more characters is stored as its first five and last five
+    /// characters around `...`, and a shorter value is stored unchanged.
+    /// Public-key bytes are not stored in this row.
     ///
     /// `rp_id` is not secret and is logged unredacted to support incident
     /// correlation across log entries.
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing; existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     PasskeyRegistered {
         /// Credential name chosen by the operator (verbatim, non-sensitive).
         credential_name: String,
 
-        /// Credential-ID, redacted to first-5-last-5 base64url characters.
+        /// Credential ID redacted with `redact_first5_last5`.
         ///
-        /// Format: `"<head>...<tail>"` where `<head>` is the first 5 base64url
-        /// chars and `<tail>` is the last 5. The literal `...` separates them.
-        /// Analogous to strkey first-5-last-5 redaction.
+        /// Values of ten or more characters are stored as `"<head>...<tail>"`
+        /// (first five and last five base64url characters); shorter values are
+        /// stored unchanged.
         credential_id_redacted: String,
 
         /// RP-ID used for this registration (e.g. `"127.0.0.1"` or a custom
@@ -1545,18 +1534,21 @@ pub enum EventKind {
     /// characters.  `auth_digest_redacted` carries only the first-5-last-5 hex
     /// characters of the 32-byte auth digest.  `smart_account_redacted` carries
     /// only the first-5-last-5 characters of the target smart account C-strkey.
-    /// Neither the full credential ID, any signature bytes, nor the full
-    /// smart account strkey appear in the log.
+    /// No signature bytes appear in the log. A credential ID of ten or more
+    /// characters appears only in first-5-last-5 form, and a shorter one is
+    /// stored unchanged. A smart account strkey longer than ten characters
+    /// appears only in first-5-last-5 form, and one of ten or fewer characters
+    /// is stored as `G...?`.
     ///
     /// `rp_id` is non-sensitive (a public hostname/domain) and is logged
     /// unredacted to support incident correlation across entries.
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing; existing match-with-wildcard arms in `audit verify` continue
-    /// to compile.  Older entries without `smart_account_redacted` deserialise
-    /// to the default (empty string) via `#[serde(default)]`.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// Older entries without `smart_account_redacted` deserialise to the
+    /// default (empty string) via `#[serde(default)]`.
     ///
     PasskeyAssertion {
         /// Credential name from the passkeys registry (verbatim, non-sensitive).
@@ -1659,25 +1651,24 @@ pub enum EventKind {
         result: String,
     },
 
-    /// A signer was added to a context rule.
+    /// Retained version-1 record of a signer added to a context rule.
     ///
-    /// Emitted by `SignersManager::add_signer` after a successful on-chain
-    /// `add_signer` invocation. Carries the full post-operation signer set in
-    /// `resulting_signer_pubkeys` for audit-log baseline reconstruction.
+    /// Current signer additions write [`EventKind::SaSignerAddedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs,
+    /// using `resulting_signer_pubkeys` for baseline reconstruction.
     ///
     /// # Redaction
     ///
     /// `smart_account_redacted` carries first-5-last-5 of the C-strkey.
     /// `resulting_signer_pubkeys_first8` carries info-level redacted pubkey
-    /// summaries; `resulting_signer_pubkeys` carries the full set for
-    /// reconstruction (written only to the local audit log, never to a network
-    /// endpoint).
+    /// summaries; `resulting_signer_pubkeys` carries the version-1 signer set
+    /// for reconstruction (written only to the local audit log, never to a
+    /// network endpoint).
     ///
     /// # Schema additivity
     ///
-    /// The `#[non_exhaustive]` posture on `EventKind` guarantees additive
-    /// landing; existing wildcard-match arms in `audit verify` continue to
-    /// compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ///
     SaSignerAdded {
         /// Context rule ID this signer was added to (non-sensitive on-chain ID).
@@ -1704,10 +1695,10 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
     },
 
-    /// A signer was removed from a context rule.
+    /// Retained version-1 record of a signer removed from a context rule.
     ///
-    /// Emitted by `SignersManager::remove_signer` after a successful on-chain
-    /// `remove_signer` invocation. Carries the full post-operation signer set.
+    /// Current signer removals write [`EventKind::SaSignerRemovedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs.
     ///
     /// # Redaction
     ///
@@ -1735,11 +1726,10 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
     },
 
-    /// The threshold of a context rule was changed.
+    /// Retained version-1 record of a context-rule threshold change.
     ///
-    /// Emitted by `SignersManager::set_threshold` after a successful on-chain
-    /// `set_threshold` invocation. Carries both old and new threshold values for
-    /// forensic correlation.
+    /// Current threshold updates write [`EventKind::SaThresholdChangedV2`]. The
+    /// reader still reads this retained version-1 variant from existing logs.
     ///
     /// # Redaction
     ///
@@ -2041,9 +2031,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `deploy_address_redacted` are first-5-last-5
-    /// C-strkey.  `pinned_hash_first8` and `observed_hash_first8` are the first-8
-    /// hex characters of the respective 32-byte wasm hashes, sufficient for
-    /// forensic correlation without leaking the full hash preimage.
+    /// C-strkeys. `pinned_hash_first8` and `observed_hash_first8` are the first
+    /// eight bytes (16 lowercase hex characters) of the respective 32-byte wasm
+    /// hashes, or `"none"` when the contract carries no wasm hash.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2052,9 +2042,9 @@ pub enum EventKind {
     ///
     /// `observed_executable` is the only field with a default: rows without it
     /// read as `None`. Every other field carries no `#[serde(default)]`, so a
-    /// row missing one fails to deserialise instead of silently producing an
-    /// empty string. The `#[non_exhaustive]` attribute on `EventKind` provides
-    /// the schema-additivity guarantee for new variants.
+    /// row missing one fails to deserialize instead of silently producing an
+    /// empty string. The `#[non_exhaustive]` attribute on `EventKind` preserves
+    /// source compatibility for external-crate matches when new variants land.
     ///
     SaVerifierHashDrift {
         /// Context-rule identifier for which drift was detected (non-sensitive on-chain ID).
@@ -2063,12 +2053,13 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
         /// Redacted deploy address of the drifted verifier contract, first-5-last-5 C-strkey.
         deploy_address_redacted: RedactedStrkey,
-        /// First-8 hex chars of the wasm hash pinned at rule-install time.
+        /// First eight bytes (16 lowercase hex characters) of the wasm hash
+        /// pinned at rule-install time.
         pinned_hash_first8: String,
-        /// First-8 hex chars of the effective hash observed via two-RPC
-        /// re-fetch: the Wasm hash or the hash an external reference
-        /// resolved to; `none` for no Wasm code or an unresolved reference, which
-        /// have no hash.
+        /// First eight bytes (16 lowercase hex characters) of the effective
+        /// hash observed via two-RPC re-fetch: the wasm hash or the hash an
+        /// external reference resolved to; `"none"` for no wasm code or an
+        /// unresolved reference, which have no hash.
         observed_hash_first8: String,
         /// Bounded summary of the observed executable: `wasm`, `no code`, or
         /// `external reference owner <redacted> tag "<bounded>" resolved
@@ -2088,8 +2079,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `deploy_address_redacted` are first-5-last-5
-    /// C-strkey.  `pinned_hash_first8` and `observed_hash_first8` are first-8
-    /// hex chars of the respective 32-byte wasm hashes.
+    /// C-strkeys. `pinned_hash_first8` and `observed_hash_first8` are the first
+    /// eight bytes (16 lowercase hex characters) of the respective 32-byte wasm
+    /// hashes, or `"none"` when the contract carries no wasm hash.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2098,7 +2090,7 @@ pub enum EventKind {
     ///
     /// `observed_executable` is the only field with a default: rows without it
     /// read as `None`. Tampered or malformed wire input missing any other
-    /// field MUST fail deserialisation, not silently default.
+    /// field must fail deserialization, not silently default.
     ///
     SaPolicyHashDrift {
         /// Context-rule identifier for which drift was detected.
@@ -2107,10 +2099,12 @@ pub enum EventKind {
         smart_account_redacted: RedactedStrkey,
         /// Redacted deploy address of the drifted policy contract, first-5-last-5 C-strkey.
         deploy_address_redacted: RedactedStrkey,
-        /// First-8 hex chars of the pinned wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the pinned wasm
+        /// hash.
         pinned_hash_first8: String,
-        /// First-8 hex chars of the observed effective hash, with the same
-        /// meaning as on [`EventKind::SaVerifierHashDrift`].
+        /// First eight bytes (16 lowercase hex characters) of the observed
+        /// effective hash, or `"none"`, with the same meaning as on
+        /// [`EventKind::SaVerifierHashDrift`].
         observed_hash_first8: String,
         /// Bounded summary of the observed executable, in the form described
         /// on [`EventKind::SaVerifierHashDrift`].
@@ -2197,9 +2191,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` and `contract_address_redacted` are
-    /// first-5-last-5 C-strkey.  `observed_hash_first8` carries the first-8
-    /// hex chars of the unrecognised wasm hash (not secret; it's an on-chain
-    /// identifier).
+    /// first-5-last-5 C-strkeys. `observed_hash_first8` carries the first eight
+    /// bytes (16 lowercase hex characters) of the unrecognized wasm hash (not
+    /// secret; it is an on-chain identifier).
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// `AuditEntry::request_id` field (common to all event kinds).
@@ -2233,7 +2227,8 @@ pub enum EventKind {
         contract_kind: ContractKind,
         /// ISO-8601 UTC timestamp (RFC 3339) of when the override was acknowledged.
         override_acknowledged_at: String,
-        /// First-8 hex chars of the unrecognised wasm hash for forensic correlation.
+        /// First eight bytes (16 lowercase hex characters) of the unrecognized
+        /// wasm hash for forensic correlation.
         ///
         /// Not secret; it is an on-chain identifier (the hash is public on the
         /// ledger).  Included to allow operators to identify the exact contract
@@ -2263,10 +2258,12 @@ pub enum EventKind {
         ///
         /// # Wire-format invariant
         ///
-        /// The basename MUST match `<stem>.<YYYYMMDDTHHMMSS[mmm]>` exactly
-        /// (the compact-timestamp format produced by `writer::compact_timestamp()`).
-        /// Renaming or moving the archive file after rotation will cause
-        /// `audit verify` to report `RotationGap`.
+        /// The basename is `<stem>.` followed by a rotation timestamp at
+        /// second (`YYYYMMDDTHHMMSS`) or millisecond (`YYYYMMDDTHHMMSSmmm`)
+        /// precision, and a millisecond name can carry a `-<digits>` collision
+        /// suffix; `writer::is_rotated_sibling` checks it. Renaming or moving
+        /// the archive file after rotation causes `audit verify` to report
+        /// `RotationGap`.
         next_file_name: String,
         /// Entry tags are in force when this handoff is written; every later
         /// file carries them.
@@ -2287,25 +2284,27 @@ pub enum EventKind {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `from_hash_first8` and `to_hash_first8` are the first-8 hex chars of
-    /// the respective 32-byte wasm hashes (not secret, on-chain identifiers).
+    /// `smart_account_redacted` is first-5-last-5 C-strkey. `from_hash_first8`
+    /// and `to_hash_first8` are the first eight bytes (16 lowercase hex
+    /// characters) of the respective 32-byte wasm hashes, or `"none"`.
     /// `tx_hash_redacted` is first-8-last-8 of the Stellar transaction hash,
     /// matching the `wasm_hash_prefix` / `tx_hash_redacted` discipline.
     ///
     /// # Backward compatibility
     ///
     /// No `#[serde(default)]` on fields; this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input (missing field) MUST fail
-    /// deserialisation, not silently default.
+    /// predate it. Tampered or malformed wire input (missing field) must fail
+    /// deserialization, not silently default.
     SaVerifierMigrated {
         /// Context-rule identifier that was migrated (non-sensitive on-chain ID).
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the pre-migration verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the
+        /// pre-migration verifier wasm hash, or `"none"`.
         from_hash_first8: String,
-        /// First-8 hex chars of the post-migration verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the
+        /// post-migration verifier wasm hash, or `"none"`.
         to_hash_first8: String,
         /// Stellar transaction hash of the migration submission.
         ///
@@ -2327,21 +2326,22 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `verifier_hash_first8` is the first-8 hex chars of the single verifier
-    /// wasm hash (not secret).  `observed_value_threshold_stroops` is a
-    /// numeric policy-criteria value (not secret).
+    /// `verifier_hash_first8` is the first eight bytes (16 lowercase hex
+    /// characters) of the single verifier wasm hash, or `""` when none is
+    /// available. `observed_value_threshold_stroops` is a numeric
+    /// policy-criteria value (not secret).
     ///
     /// # Backward compatibility
     ///
     /// No `#[serde(default)]` on fields; this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input MUST fail deserialisation.
+    /// predate it. Tampered or malformed wire input must fail deserialization.
     SaVerifierDiversificationOverride {
         /// Context-rule identifier for which the opt-in was acknowledged.
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the single verifier wasm hash the rule
-        /// references (not secret, on-chain identifier).
+        /// First eight bytes (16 lowercase hex characters) of the single
+        /// verifier wasm hash the rule references, or `""` when unavailable.
         verifier_hash_first8: String,
         /// Observed `value_threshold` from the active policy criteria (stroops).
         ///
@@ -2366,9 +2366,9 @@ pub enum EventKind {
     /// # Redaction
     ///
     /// `smart_account_redacted` is first-5-last-5 C-strkey.
-    /// `revoked_hash_first8` is the first-8 hex chars of the advisory hash
-    /// (not secret, on-chain identifier).  `advised_status` is a typed closed
-    /// set.
+    /// `revoked_hash_first8` is the first eight bytes (16 lowercase hex
+    /// characters) of the advisory hash (not secret, on-chain identifier).
+    /// `advised_status` is a typed closed set.
     ///
     /// Per-invocation request correlation ID is carried by the top-level
     /// [`AuditEntry::request_id`](super::entry::AuditEntry::request_id) field
@@ -2377,13 +2377,14 @@ pub enum EventKind {
     /// # Backward compatibility
     ///
     /// No `#[serde(default)]` on fields; this variant has no legacy entries that
-    /// predate it. Tampered or malformed wire input MUST fail deserialisation.
+    /// predate it. Tampered or malformed wire input must fail deserialization.
     SaVerifierAllowlistAdvisory {
         /// Context-rule identifier referencing the revoked or retired verifier.
         rule_id: u32,
         /// Target smart-account C-strkey, redacted first-5-last-5.
         smart_account_redacted: RedactedStrkey,
-        /// First-8 hex chars of the revoked or retired verifier wasm hash.
+        /// First eight bytes (16 lowercase hex characters) of the revoked or
+        /// retired verifier wasm hash.
         revoked_hash_first8: String,
         /// Closed-set classification of the offending allowlist status.
         ///
@@ -2411,8 +2412,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile. Hash-chain integrity is preserved.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     SaPolicyAdded {
         /// On-chain context rule ID the policy was added to (non-sensitive).
         rule_id: u32,
@@ -2786,7 +2787,7 @@ pub enum EventKind {
     ///
     /// This is the corruption-recovery path. The raw string values from the TOML
     /// file are included without validation; they may be invalid strkeys or hex
-    /// strings. Each raw field is truncated to 64 characters if longer; if the
+    /// strings. Each raw field is truncated to 64 bytes if longer; if the
     /// full entry still exceeds `MAX_ENTRY_BYTES` after truncation, sentinel
     /// `"<oversized>"` placeholders replace the raw fields.
     ///
@@ -2798,9 +2799,9 @@ pub enum EventKind {
     ///
     /// # Field truncation
     ///
-    /// - `prior_address_raw`, truncated to 64 characters; `prior_address_raw_truncated = true`
+    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated = true`
     ///   when the raw value was longer.
-    /// - `prior_wasm_sha256_raw`, truncated to 64 characters; `prior_wasm_sha256_raw_truncated = true`.
+    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes; `prior_wasm_sha256_raw_truncated = true`.
     /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated = true` when more.
     ///   Each warning string is already capped at 256 bytes by `MulticallRegistry::load`.
     ///
@@ -2810,13 +2811,13 @@ pub enum EventKind {
     SaMulticallUnregisteredForce {
         /// Network safename (TOML section key).
         network_safename: String,
-        /// Raw address string from TOML (possibly invalid strkey); truncated to 64 chars.
+        /// Raw address string from TOML (possibly invalid strkey); truncated to 64 bytes.
         prior_address_raw: String,
-        /// `true` when `prior_address_raw` was longer than 64 chars and was truncated.
+        /// `true` when `prior_address_raw` was longer than 64 bytes and was truncated.
         prior_address_raw_truncated: bool,
-        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated to 64 chars.
+        /// Raw wasm_sha256 string from TOML (possibly invalid hex); truncated to 64 bytes.
         prior_wasm_sha256_raw: String,
-        /// `true` when `prior_wasm_sha256_raw` was longer than 64 chars and was truncated.
+        /// `true` when `prior_wasm_sha256_raw` was longer than 64 bytes and was truncated.
         prior_wasm_sha256_raw_truncated: bool,
         /// Load warnings accumulated during `MulticallRegistry::load` for this network;
         /// capped at 32 entries.
@@ -3022,9 +3023,8 @@ pub enum EventKind {
 
     /// A pool channel was acquired (allocated to an in-flight submission).
     ///
-    /// Schema variant defined ahead of its emitter so that the hash-chained log
-    /// can recognise it without a retroactive schema change once the concurrent
-    /// allocator is live.
+    /// Emitted by `stellar_agent_pool::allocator::acquire` when an audit
+    /// writer is supplied.
     ///
     /// # Field redaction
     ///
@@ -3040,9 +3040,8 @@ pub enum EventKind {
 
     /// A pool channel was released back to the free pool.
     ///
-    /// Schema variant defined ahead of its emitter so that the hash-chained log
-    /// can recognise it without a retroactive schema change once the concurrent
-    /// allocator is live.
+    /// Emitted by `stellar_agent_pool::allocator::release` when an audit
+    /// writer is supplied.
     ///
     /// # Field redaction
     ///
@@ -3054,7 +3053,7 @@ pub enum EventKind {
         index: u32,
         /// The terminal outcome that caused the release.
         ///
-        /// String-serialised: `"success"`, `"tx_bad_seq"`, or `"failed"`.
+        /// String-serialized: `"success"`, `"tx_bad_seq"`, or `"failed"`.
         outcome: String,
     },
 
@@ -3085,8 +3084,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     SubmissionAuthMismatch {
         /// Smart-account C-strkey, redacted first-5-last-5.
         ///
@@ -3130,8 +3129,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalAttested {
         /// `ApprovalKind::kind_name()` of the attested entry (e.g.
         /// `"PaymentSimulated"`).
@@ -3162,14 +3161,14 @@ pub enum EventKind {
     ///
     /// Emitted after the entry is replaced by a short-TTL
     /// `ApprovalKind::Rejected` tombstone (`crate::approval::store`).
-    /// Additive schema: the field set mirrors `ApprovalAttested` minus the
-    /// attestation-specific fields, defined up front alongside it because the
-    /// hash-chained log forbids adding fields to an existing variant later.
+    /// Its required fields mirror `ApprovalAttested` without the
+    /// attestation-specific fields; any later optional field must default and
+    /// skip serialization when absent so older rows keep their hashes.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalRejected {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
@@ -3198,13 +3197,10 @@ pub enum EventKind {
     /// authenticated over the remote-approval HTTP surface via a WebAuthn
     /// passkey assertion, rather than the OS process boundary.
     ///
-    /// `ApprovalAttested` carries an `origin` string but no attribution of
-    /// which credential consented; a remote approval MUST additionally
-    /// record which operator credential attested, which is a new field on a
-    /// hash-chained event that forbids adding fields to an existing variant
-    /// after it has shipped. This variant exists instead of widening
-    /// `ApprovalAttested` for that reason; see `EventKind`'s module-level
-    /// additivity rule.
+    /// `ApprovalAttested` carries an `origin` string without a required
+    /// credential-pseudonym field; a remote approval requires recording which
+    /// operator credential attested, so this distinct variant carries
+    /// `operator_credential_id_redacted` as a required field.
     ///
     /// # Field redaction
     ///
@@ -3219,8 +3215,8 @@ pub enum EventKind {
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalAttestedRemote {
         /// `ApprovalKind::kind_name()` of the attested entry.
         approval_kind: String,
@@ -3241,15 +3237,14 @@ pub enum EventKind {
     /// A pending approval was rejected by an operator authenticated over the
     /// remote-approval HTTP surface via a WebAuthn passkey assertion.
     ///
-    /// Additive schema: the field set mirrors `ApprovalAttestedRemote` minus
-    /// the attestation-specific fields, defined up front alongside it
-    /// because the hash-chained log forbids adding fields to an existing
-    /// variant later.
+    /// Its required fields mirror `ApprovalAttestedRemote` without the
+    /// attestation-specific fields; any later optional field must default and
+    /// skip serialization when absent so older rows keep their hashes.
     ///
     /// # Schema additivity
     ///
-    /// Additive under `#[non_exhaustive]`; existing wildcard-match arms in
-    /// `audit verify` continue to compile.
+    /// `#[non_exhaustive]` preserves source compatibility for external-crate
+    /// matches; in-crate `audit verify` matches every variant exhaustively.
     ApprovalRejectedRemote {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
@@ -3778,12 +3773,10 @@ pub enum EventKind {
 
     /// Long-lived key material was written to the platform keyring.
     ///
-    /// Emitted after a successful keyring write by a key-writing profile
-    /// command (`enroll-signer`, `enroll-owner-key`, and the
-    /// `rotate-{nonce,attestation,audit,counterparty}-key` commands). Records
-    /// only WHICH key slot was written and its keyring coordinates, NEVER any
-    /// key value, seed, base64 key material, or derived secret. This no-secret
-    /// property is load-bearing.
+    /// Emitted after a successful keyring write of long-lived key material;
+    /// `key_purpose` names the slot written. Records only which key slot was
+    /// written and its keyring coordinates, never any key value, seed, base64
+    /// key material, or derived secret. This no-secret property is load-bearing.
     ///
     /// # Field redaction
     ///
@@ -3981,7 +3974,9 @@ pub enum EventKind {
     /// Appended and tagged by the first acquisition of a writer that holds
     /// both the audit key and a tip-anchor store. Its tag covers every entry
     /// before it, through its chain hash. Every keyed writer and the keyed
-    /// `audit verify` then require a valid tag on every later entry.
+    /// `audit verify` then require a valid tag on every later entry, except
+    /// where an `audit_entries_quarantined` row or an open-repair
+    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
     AuditEntryTagsStarted {
         /// Entry count of the stored anchor the acquisition found, or zero
         /// when it adopted the log.
@@ -3995,7 +3990,8 @@ pub enum EventKind {
     ///
     /// Tagged under the new key, and its tag covers every entry before it.
     /// `audit verify` requires every later entry to carry a tag under that
-    /// key.
+    /// key, except where a later `audit_entries_quarantined` row or open-repair
+    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
     AuditEntryTagsRekeyed {
         /// Why the key changed.
         cause: EntryTagsRekeyCause,

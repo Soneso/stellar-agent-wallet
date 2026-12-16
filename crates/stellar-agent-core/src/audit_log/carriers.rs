@@ -261,16 +261,19 @@ pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
 
 /// Installs the staged file of `generation` as the outbox.
 ///
-/// Renames the current outbox to `retired` unless a directory entry of any
-/// kind already holds that name, a dangling link included. A rerun finds its
-/// own retired file there and skips the move. The move itself never replaces
-/// an entry: a name created after the check refuses it with `AlreadyExists`.
-/// Then the staged file takes the outbox's place, and the directory is
-/// synced. Each step is skipped or repeated safely, so a rerun converges.
+/// When `retired` is `Some`, renames the current outbox to `retired` if the
+/// outbox exists and no directory entry holds `retired`, including a dangling
+/// link. That rename never replaces an existing entry and fails with
+/// `AlreadyExists` if one appears concurrently. The staged file must exist:
+/// this function then unconditionally renames the staged generation file onto
+/// the outbox path and syncs the parent directory. Callers resuming a binding
+/// detect the staged file before calling `finish`, so a completed install is
+/// not re-entered without a stage.
 ///
 /// # Errors
 ///
-/// [`WriterError::Io`] when a rename or the directory sync fails.
+/// [`WriterError::Io`] when a rename or the directory sync fails, including
+/// `NotFound` if the staged file is absent.
 pub(super) fn finish(
     log: &Path,
     generation: u64,

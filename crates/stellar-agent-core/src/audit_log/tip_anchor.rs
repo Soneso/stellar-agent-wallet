@@ -57,14 +57,12 @@
 //! the first anchor. This is what an audit log written only by unkeyed writers
 //! does on its first keyed use, with no operator action.
 //!
-//! An absent anchor is refused with `audit.tip_anchor_missing` when the log
-//! holds entries and [`PriorAnchoring`] finds evidence that it was anchored
-//! before: the profile's audit binding was recorded before this use, the
-//! active file carries a chain-root sidecar, or the active file holds an
-//! `audit_tip_anchored` row. Deleting the anchor and truncating the log would
-//! otherwise remove rows without a trace. An empty active file that carries a
-//! chain-root sidecar is refused the same way, because the sidecar signs a
-//! first entry the file no longer holds. The way out is
+//! An absent anchor is refused with `audit.tip_anchor_missing` when
+//! [`PriorAnchoring`] finds evidence that the log was anchored before; its
+//! variants define that evidence. Deleting the anchor and truncating the log
+//! would otherwise remove rows without a trace. An empty active file that
+//! carries a chain-root sidecar is refused the same way, because the sidecar
+//! signs a first entry the file no longer holds. The way out is
 //! `audit reanchor --acknowledge-rollback`, which records the repair in a
 //! permanent row.
 //!
@@ -73,9 +71,9 @@
 //! There is no anchor value meaning "this file is empty". Offset 0 is a prefix
 //! of every file, so such an anchor would classify every file at the path as
 //! ahead of it, and a rollback would be absorbed instead of refused (the exact
-//! outcome the anchor exists to prevent). An absent anchor says the same thing
-//! honestly: no entry has ever been anchored at this path, which the adoption
-//! rule already handles.
+//! outcome the anchor exists to prevent). An absent anchor means no anchor is
+//! currently stored for this path; the adoption rule checks [`PriorAnchoring`]
+//! before adopting the log.
 //!
 //! A file a rotation created therefore keeps the anchor its outgoing generation
 //! ended on (the handoff entry) until its own first append advances it. The
@@ -88,8 +86,10 @@
 //! chain hash is unkeyed, so an attacker who can write the file can append
 //! well-formed entries that chain from the tip. The keyed entry tag is what
 //! detects that: once a log holds its `audit_entry_tags_started` row, every
-//! entry carries a tag under a key derived from the audit key, and keyed
-//! writers and `audit verify --profile` refuse an entry without a valid one.
+//! later entry carries a tag under a key derived from the audit key, and keyed
+//! writers and `audit verify --profile` refuse untagged or invalid entries
+//! unless an `audit_entries_quarantined` row or open-repair
+//! `audit_entry_tags_rekeyed` row covers them with warnings.
 //! Entries before that row, logs no keyed writer has reached, and code that
 //! can read the audit key are outside that check. See
 //! `docs/maintainers/security-internals.md`.
@@ -535,8 +535,8 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
         true
     }
 
-    /// Reads the anchor. `Ok(None)` means no anchor has ever been written for
-    /// this path (the adoption path).
+    /// Reads the anchor. `Ok(None)` means no anchor is currently stored for
+    /// this path; callers check [`PriorAnchoring`] before adopting the log.
     ///
     /// # Errors
     ///
@@ -755,10 +755,10 @@ impl KeyedAuditAccess {
     /// SHA-256 of the chain-root key.
     ///
     /// The writer registry pins one key per profile name for the process
-    /// lifetime and refuses a later acquisition presenting a different one. It
-    /// compares fingerprints rather than keys so nothing outside this type ever
-    /// holds the key material, and so the registry entry that outlives the
-    /// acquisition carries no secret.
+    /// lifetime and refuses a later acquisition presenting a different one. The
+    /// registry stores this fingerprint as its comparison metadata, and the
+    /// writer constructors receive the key through
+    /// [`KeyedAuditAccess::into_parts`].
     ///
     /// Module-visible (`pub(super)`): the registry is its only caller, and the
     /// audit log's published API commits to nothing here.

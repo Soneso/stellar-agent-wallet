@@ -18,11 +18,9 @@
 //! `Ordering::Relaxed` is correct for both the `swap` in `mark_degraded` and
 //! the `load` in `is_degraded` because:
 //!
-//! 1. The underlying `Mutex::lock()` result that precedes every call to
-//!    `mark_degraded` already carries its own happens-before ordering.
-//! 2. The flag is a **write-once monotone latch**. No other shared state is
+//! 1. The flag is a **write-once monotone latch**. No other shared state is
 //!    published through it; it is a pure observability signal.
-//! 3. The `swap`-and-warn idiom in `mark_degraded` uses the prior-value return
+//! 2. The `swap`-and-warn idiom in `mark_degraded` uses the prior-value return
 //!    of `swap` to make the warning one-shot independent of memory ordering.
 
 use std::sync::{

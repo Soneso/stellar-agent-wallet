@@ -1,9 +1,7 @@
-//! Audit-log reader that reconstructs signer-set state from the hash-chained log.
+//! Audit-log readers for verified-tip bounded scans and recovery lookups.
 //!
-//! Provides [`AuditReader`], a read-side companion to [`AuditWriter`] that
-//! scans the rotated log-file chain in reverse-chronological order to find the
-//! most-recent signer-set state row for a rule of a smart account, of either
-//! row version.
+//! Provides [`AuditReader`] and bounded lookup functions that reconstruct
+//! state from the retained, verified active and rotated log chain.
 //!
 //! # Shared-mutex discipline
 //!
@@ -37,11 +35,12 @@
 //!
 //! # Scan order
 //!
-//! The active file is scanned first (most-recent entries), then rotated files
-//! from newest to oldest. Within each file, entries are scanned from first to
-//! last (oldest-to-newest within that file) and the most-recent match across all
-//! files is captured. This implements "newest overall" semantics without
-//! reversing within a file.
+//! Scans visit the active file first, then rotated files from newest to
+//! oldest. Signer-set and context-rule pin scans read entries first to last
+//! within each file and keep the latest match. Value-action settlement and
+//! index lookups scan rows in reverse order within a file, and settlement
+//! queries can answer from the writer's settlement index without re-reading
+//! older files.
 //!
 //! # Integrity contract
 //!
@@ -79,11 +78,14 @@
 //!   more likely to be this transient window than out-of-band tampering. If
 //!   the file reappears, the scan proceeds normally with the fresh file
 //!   listing. If the bound is exhausted, or no writer is alive to begin with,
-//!   the absence is treated exactly as before: [`AuditLogIntegrityError::RotationGap`]
-//!   for a non-active missing file, or "empty log" for an active file absent
-//!   with no rotated siblings. This bounded tolerance never turns a genuine
-//!   integrity violation into `Ok`; it only delays, by a few milliseconds at
-//!   most, the point at which a still-absent file is reported as a gap.
+//!   a missing archive or an absent active file with rotated siblings returns
+//!   [`AuditLogIntegrityError::RotationGap`]. An absent active file with no
+//!   rotated siblings returns [`AuditLogIntegrityError::ChainBroken`] with
+//!   reason `tip_mismatch` when the bound writer expects entries
+//!   (`end_offset != 0` or `last_hash != segment_start`), and an empty log
+//!   otherwise. This bounded tolerance never turns a genuine integrity
+//!   violation into `Ok`; it only delays, by a few milliseconds at most, the
+//!   point at which a still-absent file is reported as a gap.
 
 use std::{
     collections::HashMap,
@@ -478,26 +480,18 @@ impl<'a> PinRow<'a> {
     }
 }
 
-/// Re-export of [`VerifyError`] under a reader-oriented name.
+/// Type alias of [`VerifyError`] for audit-log read paths.
 ///
-/// Integrity error returned by audit-log read paths.
-///
-/// Wire codes are preserved verbatim (`audit.chain_broken`,
-/// `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.hmac_sidecar_missing`,
-/// `audit.parse_error`, `audit.too_many_rotated_files`,
-/// `audit.non_regular_file_log_path`, `audit.path_contract`,
-/// `audit.io_error`, `audit.signer_set_canonical_body`).
+/// [`VerifyError::wire_code`] defines the stable wire code of each variant.
 pub type AuditLogIntegrityError = VerifyError;
 
 // ── AuditReader ───────────────────────────────────────────────────────────────
 
-/// Read-side companion to [`AuditWriter`] for signer-set baseline reconstruction.
+/// Read-side companion to [`AuditWriter`] for verified-tip bounded scans.
 ///
-/// Holds a clone of the shared `Arc<Mutex<AuditWriter>>` to eliminate
-/// intra-process reader/writer races.
-///
-/// Obtain via [`AuditReader::new`]; then call
-/// [`AuditReader::find_latest_signer_set_view`] to scan the rotated log chain.
+/// Holds a clone of the shared `Arc<Mutex<AuditWriter>>` to serialize scans
+/// with intra-process writes. Obtain via [`AuditReader::new`] and call its
+/// scan methods.
 pub struct AuditReader {
     /// Shared writer mutex, acquired for the full duration of each scan.
     ///
@@ -590,8 +584,9 @@ impl AuditReader {
     /// the account only by its first-5-last-5 redacted strkey, which many
     /// accounts share and which names no network, while a version-2 row
     /// carries the account digest of the network passphrase and the full
-    /// strkey (`signer_set::account_digest`), which binds exactly one account
-    /// on one network.
+    /// strkey (`signer_set::account_digest`), whose domain-separated,
+    /// length-prefixed preimage distinguishes `(network, account)` pairs under
+    /// SHA-256 collision resistance.
     ///
     /// Every version-2 state row the scan reads, for any rule or account,
     /// must pass [`super::signer_set::SignerSetSnapshotV2::validate`]; a row
@@ -630,6 +625,11 @@ impl AuditReader {
     /// - [`AuditLogIntegrityError::ParseError`]: a log line inside the bound
     ///   could not be parsed as an [`AuditEntry`], or a version-2 state row
     ///   carries a malformed snapshot.
+    /// - [`AuditLogIntegrityError::PathContract`]: the log path has no parent
+    ///   directory or no valid UTF-8 file name.
+    /// - [`AuditLogIntegrityError::NonRegularFileLogPath`]: the active log or a
+    ///   rotated sibling is not a regular file (for example, a directory or
+    ///   symlink).
     /// - [`AuditLogIntegrityError::Io`]: ambient filesystem failure, or a
     ///   poisoned writer mutex (a prior writer thread panicked while holding
     ///   the lock; process restart is the only safe recovery).
@@ -684,9 +684,9 @@ impl AuditReader {
     ///
     /// # Errors
     ///
-    /// Same error variants as [`AuditReader::find_latest_signer_set_view`]:
-    /// `ChainBroken`, `RotationGap`, `HmacMismatch`, `HmacSidecarMissing`,
-    /// `ParseError`, `Io`.
+    /// Returns the bounded-walk errors listed in
+    /// [`AuditReader::find_latest_signer_set_view`], validating context-rule
+    /// pin rows instead of signer-set snapshots.
     pub fn find_latest_context_rule_pinned_hashes(
         &self,
         rule_id: u32,
@@ -732,9 +732,9 @@ impl AuditReader {
     ///
     /// # Errors
     ///
-    /// Same integrity error variants as [`AuditReader::find_latest_signer_set_view`]:
-    /// `ChainBroken`, `RotationGap`, `HmacMismatch`, `HmacSidecarMissing`,
-    /// `ParseError`, `Io`.
+    /// Returns the bounded-walk errors listed in
+    /// [`AuditReader::find_latest_signer_set_view`], validating context-rule
+    /// pin rows instead of signer-set snapshots.
     pub fn scan_all_context_rule_pin_records(
         &self,
     ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
@@ -768,7 +768,9 @@ impl AuditReader {
     ///
     /// # Errors
     ///
-    /// Same variants as [`AuditReader::find_latest_signer_set_view`].
+    /// Returns the bounded-walk errors listed in
+    /// [`AuditReader::find_latest_signer_set_view`], without signer-set
+    /// snapshot validation.
     pub fn find_installed_context_rule_ids(
         &self,
         sa_address_redacted: &str,
@@ -814,7 +816,7 @@ impl AuditReader {
     /// no corresponding `SaTimelockCancelled` or `SaTimelockExecuted` row with
     /// the same `operation_id_full_hex`, inside the writer's bounded walk.
     ///
-    /// The `timelock_contract_strkey` parameter is matched against the
+    /// The `timelock_contract_redacted` parameter is matched against the
     /// `timelock_contract_redacted` field in each row. Because the audit log
     /// stores the redacted form, callers MUST supply the redacted form of the
     /// timelock contract address (first-5-last-5 C-strkey).
@@ -827,9 +829,10 @@ impl AuditReader {
     ///
     /// # Errors
     ///
-    /// - [`AuditLogIntegrityError::ParseError`]: a log line could not be parsed.
-    /// - [`AuditLogIntegrityError::ChainBroken`]: hash chain break detected.
-    /// - [`AuditLogIntegrityError::Io`]: filesystem or mutex-poison error.
+    /// Returns the bounded-walk errors listed in the `# Errors` section of
+    /// [`AuditReader::find_latest_signer_set_view`], excluding the `ParseError`
+    /// that scan raises for malformed signer-set state rows, because this scan
+    /// matches rows by event kind and decodes no snapshot.
     pub fn find_pending_timelock_operations(
         &self,
         timelock_contract_redacted: &str,
@@ -947,8 +950,10 @@ fn all_pin_records(
 ///
 /// # Errors
 ///
-/// The integrity errors of the reader's walk: `ChainBroken`, `RotationGap`,
-/// `ParseError`, `Io`.
+/// Returns the integrity, path-contract, non-regular-file, parse, and I/O
+/// errors of the unkeyed file walk (as
+/// [`AuditReader::find_latest_signer_set_view`] documents them, excluding HMAC
+/// sidecar checks and signer-set snapshot validation).
 pub fn scan_all_context_rule_pin_records_unanchored(
     log_path: &Path,
 ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
@@ -1769,10 +1774,11 @@ pub struct PendingValueAction {
 
 /// What a submission's value action still owes the retained audit history.
 ///
-/// A settled row anywhere in the retained history means the submission is
-/// already accounted for, so no caller appends a second row for one spend.
-/// [`try_value_action_settlement`] states which files the lookup reads and the
-/// limits of that read.
+/// The newest retained row for the submission (`value_action_pending`,
+/// `value_action_submitted`, or `value_action_failed`) determines the result:
+/// a newer pending row yields [`Self::Owed`] even if an older settled row
+/// appears earlier in the history. [`try_value_action_settlement`] states
+/// which files the lookup reads and the limits of that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
@@ -2587,11 +2593,13 @@ pub fn try_value_action_settled_row(
 /// hash, a receipt status, or a settled value-action row acknowledges no
 /// expiry.
 ///
-/// Unlike [`try_value_action_settlement`], the walk visits every retained
-/// file, newest first, through the writer's bounded walk under the caller's
-/// guard: the active file up to the writer's verified tip, each archive
-/// bridged to the file after it, and quarantined rows dropped. A row in an
-/// archive that retention already deleted is not read.
+/// Unlike [`try_value_action_settlement`], this lookup uses no settlement
+/// index. It walks retained files newest first through the writer's bounded
+/// walk under the caller's guard, stopping at the first file holding a
+/// matching `decision_id` and visiting every retained file only when none
+/// matches. The walk reads the active file up to the writer's verified tip,
+/// bridges each archive to the next newer file, and drops quarantined rows. A
+/// row in an archive that retention already deleted is not read.
 ///
 /// # Errors
 ///

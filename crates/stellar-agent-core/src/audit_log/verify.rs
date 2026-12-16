@@ -8,13 +8,14 @@
 //! 2. The cross-file chain bridge: the first entry of each non-first file must
 //!    chain off the last entry of the preceding file.
 //! 3. The `AuditRotationHandoff.next_file_name` of each rotated file's last
-//!    entry matches the basename of the next file in the chain (validates
-//!    that no file was substituted in the chain).
+//!    entry matches that rotated file's own archive basename (detecting file
+//!    substitution in the chain).
 //! 4. The chain-root HMAC tag (in the `<file>.root_hmac` sidecar) verifies
-//!    against the chain root entry (if an HMAC key is supplied).
-//!    If `hmac_key` is `Some` and the sidecar is missing,
-//!    [`VerifyError::HmacSidecarMissing`] is returned. The root tag covers
-//!    each file's first entry only.
+//!    against the chain root entry for each non-empty file when an HMAC key is
+//!    supplied. If `hmac_key` is `Some` and the sidecar is missing for a
+//!    non-empty file, [`VerifyError::HmacSidecarMissing`] is returned; empty or
+//!    whitespace-only files skip sidecar verification. The root tag covers each
+//!    non-empty file's first entry only.
 //! 5. With a key, the entry-tag walk: once tags are in force, every entry
 //!    carries a valid entry tag, or is covered by a valid keyed start or a
 //!    valid quarantine row after it. A failure is
@@ -34,21 +35,16 @@
 //!
 //! # Wire codes (closed set)
 //!
-//! Error variant wire codes use a closed set: `audit.chain_broken`,
-//! `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.hmac_sidecar_missing`,
-//! `audit.too_many_rotated_files`, `audit.non_regular_file_log_path`,
-//! `audit.parse_error`, `audit.path_contract`, `audit.io_error`,
-//! `audit.signer_set_canonical_body`, `audit.tip_anchor_mismatch`,
-//! `audit.tip_anchor_missing`, `audit.entry_tag_invalid`.  The line
-//! number / file basename is in
-//! the envelope `detail` field, not the wire code itself, ensuring cardinality
+//! [`VerifyError::wire_code`] defines the closed set of error wire codes for
+//! every [`VerifyError`] variant. The line number and file basename go in the
+//! envelope `detail` field, not the wire code itself, ensuring cardinality
 //! stays bounded.
 //!
 //! # Wire guarantees
 //!
-//! Every error produced by [`verify_log`] carries a wire code from the closed
-//! set above.  The `audit verify` CLI emits these codes in a deterministic JSON
-//! envelope.
+//! Every error produced by [`verify_log`] carries a wire code from
+//! [`VerifyError::wire_code`]. The `audit verify` CLI emits these codes in a
+//! deterministic JSON envelope.
 
 use std::{
     fs::{self, File},
@@ -108,10 +104,12 @@ pub struct VerifyOk {
     pub per_file: Vec<FileVerifyResult>,
     /// Informational warnings discovered during verification.
     pub warnings: Vec<VerifyWarning>,
-    /// Whether every file's chain-root HMAC sidecar was verified.
+    /// Whether chain-root HMAC verification ran and succeeded for every
+    /// non-empty walked file.
     ///
-    /// `true` only when the caller supplied an HMAC key and each file in the
-    /// walked chain had a sidecar that verified successfully.
+    /// `true` when the caller supplied an HMAC key and each non-empty file in
+    /// the walked chain had a verifying sidecar (empty or whitespace-only files
+    /// skip sidecar verification and still yield `true`).
     pub hmac_verified: bool,
     /// Coordinates of the last file's chain tip, for comparison against a
     /// keyring-held [`TipAnchor`].
@@ -171,7 +169,9 @@ pub struct FileVerifyResult {
     /// audit key.
     ///
     /// `None` means no audit key was supplied and verification performed a
-    /// structural chain walk only.
+    /// structural chain walk only. `Some(true)` is returned when a key was
+    /// supplied and either the file's sidecar verified or the file was empty or
+    /// whitespace-only (which skips sidecar verification).
     pub hmac_verified: Option<bool>,
 }
 
@@ -279,10 +279,11 @@ pub enum VerifyWarning {
 /// - `log_path`: path to the active log file (e.g.
 ///   `~/.local/share/stellar-agent/audit/default.jsonl`).
 /// - `hmac_key`: optional 32-byte key for verifying the chain-root HMAC tag
-///   on each file and the entry tags.  If `None`, HMAC verification is skipped
-///   (the hash chain is still verified) and no entry tag is checked.  If
-///   `Some` and the sidecar is missing, returns
-///   [`VerifyError::HmacSidecarMissing`].
+///   on each non-empty file and the entry tags. If `None`, HMAC verification is
+///   skipped (the hash chain is still verified) and no entry tag is checked. If
+///   `Some` and a non-empty file's sidecar is missing, returns
+///   [`VerifyError::HmacSidecarMissing`]; empty or whitespace-only files skip
+///   sidecar verification.
 ///
 /// With a key, the entry-tag walk runs over every walked entry; see
 /// [`VerifyError::EntryTagInvalid`] for when it fails.
@@ -629,7 +630,9 @@ fn verify_walk(
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`verify_log`].
+/// Returns the errors of [`verify_log`], plus
+/// [`VerifyError::TipAnchorMismatch`] (or I/O errors while reading the anchored
+/// entry) when `anchor` is `Some`.
 ///
 /// # Examples
 ///
@@ -751,13 +754,12 @@ pub fn check_anchor_against_walk(
 
 /// Refuses a log with no stored anchor that shows it was anchored before.
 ///
-/// The verifier's half of the writer's adoption rule, decided by the same
-/// [`PriorAnchoring::find`]: an audit binding recorded for the profile, a
-/// chain-root sidecar on the active file, or an `audit_tip_anchored` row in
-/// it, for a file with entries; the sidecar alone for an empty file. `binding`
-/// is what the caller read from the keyring without writing it. A log none of
-/// these facts describe was never anchored and passes, so a log written only by
-/// unkeyed writers verifies before its first keyed use.
+/// The verifier's half of the writer's adoption rule, decided by
+/// [`PriorAnchoring::find`]. The variants of [`PriorAnchoring`] define the
+/// evidence for a file with entries; a file with no entries counts the
+/// chain-root sidecar alone. `binding` is what the caller read from the
+/// keyring without writing it. A log with no such evidence passes, so a log
+/// written only by unkeyed writers verifies before its first keyed use.
 ///
 /// Call this only when no anchor is stored for the path the walk verified.
 ///
@@ -883,7 +885,8 @@ struct SingleFileResult {
     /// Byte offset just past the last entry in this file, which is the length of
     /// the verified prefix that the tip anchor records.
     end_offset: u64,
-    /// Last parsed timestamp in this file, if the file contained any entries.
+    /// Last parsed timestamp seen across the walk through this file, inherited
+    /// unchanged from `ctx.previous_timestamp` when this file has no entries.
     last_timestamp: Option<(String, u64)>,
     warnings: Vec<VerifyWarning>,
 }
@@ -912,13 +915,11 @@ struct VerifySingleFileContext<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] if `log_path` has no parent directory
-/// component (bare filename).  Supply an explicit parent directory, e.g.
-/// `~/.local/share/stellar-agent/audit/default.jsonl`.  This shares the wire
-/// code `audit.path_contract` with the non-UTF-8 file-name rejection so that
-/// operators see one error class for "the supplied path is structurally
-/// unusable", rather than conflating it into `audit.io_error`
-/// (which covers permission-denied, ENOSPC, etc.).
+/// Returns [`VerifyError::PathContract`] when `log_path.parent()` is `None`,
+/// which holds for a root or empty path; a bare filename has an empty parent
+/// (`Some("")`) and passes this check. The wire code `audit.path_contract`
+/// separates structural path rejection from ambient filesystem failures in
+/// `audit.io_error`.
 pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
     let (mut chain, active) = collect_nonempty_chain(log_path)?;
     chain.push(active);
@@ -1964,15 +1965,15 @@ pub enum PartialRotationState {
     },
 }
 
-/// Errors returned by [`verify_log`].
+/// Errors of audit-log verification.
 ///
-/// Each variant maps to a closed-set typed wire code.  Line numbers and file
-/// basenames are in the `detail` field of the error envelope, not embedded in
-/// the wire code itself, keeping wire-code cardinality bounded.
+/// Each variant maps to a closed-set typed wire code through
+/// [`VerifyError::wire_code`]. Line numbers and file basenames go in the
+/// `detail` field of the error envelope, not in the wire code itself, keeping
+/// wire-code cardinality bounded.
 ///
-/// All integrity violations (`ChainBroken`, `RotationGap`, `HmacMismatch`,
-/// `HmacSidecarMissing`) indicate that the tamper-evidence substrate itself
-/// has been compromised, not an auth-flow error.
+/// A variant that reports a failed verification check means the log's tamper
+/// evidence does not hold, not an auth-flow error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VerifyError {
@@ -2011,8 +2012,9 @@ pub enum VerifyError {
     ///
     /// Wire code: `audit.hmac_sidecar_missing`.  Detail: file basename.
     ///
-    /// This is an integrity violation: if a key is configured, a sidecar
-    /// MUST exist for every file in the chain.
+    /// This is an integrity violation: when a key is supplied, a sidecar must
+    /// exist for every non-empty file in the chain (empty or whitespace-only
+    /// files skip sidecar verification).
     #[error("audit.hmac_sidecar_missing: .root_hmac sidecar missing for {file}")]
     HmacSidecarMissing {
         /// Basename of the file whose sidecar is absent.
@@ -2034,15 +2036,19 @@ pub enum VerifyError {
 
     /// The supplied log path or HMAC sidecar path is not a regular file.
     ///
-    /// Rejecting directories and symlinks before open closes the symlink-redirect
-    /// attack surface where `audit verify` could be pointed at an arbitrary file.
+    /// Wire code: `audit.non_regular_file_log_path`. On Unix,
+    /// `open_regular_file` opens with `O_NOFOLLOW | O_NONBLOCK` and checks
+    /// `is_file()` on the opened descriptor. On Windows, it checks
+    /// `symlink_metadata()` before opening with `FILE_FLAG_OPEN_REPARSE_POINT`
+    /// and rechecks `is_file()` after open. This closes the symlink-redirect
+    /// surface where `audit verify` could follow a link to an arbitrary file.
     #[error(
         "audit.non_regular_file_log_path: log_path must name a regular audit log file; choose a \
          regular file and retry audit verify."
     )]
     NonRegularFileLogPath,
 
-    /// A JSON line could not be parsed.
+    /// Reports a line whose entry cannot be decoded, validated, or hashed.
     ///
     /// Wire code: `audit.parse_error`.  Detail: line number + description.
     #[error("audit.parse_error: line {line}: {detail}")]
@@ -2092,9 +2098,9 @@ pub enum VerifyError {
     /// Wraps a [`super::signer_set::SignerSetCanonicalBodyError`] from the
     /// signer-set primitive (`compute_signer_set_digest` / `canonical_scaddress`).
     ///
-    /// Distinct from [`VerifyError::ParseError`], which signals JSON decode
-    /// failure on an audit-log file row.  This variant signals malformed
-    /// canonical-body computation on signer-set state that can fire from a code
+    /// Distinct from [`VerifyError::ParseError`], which reports a line whose
+    /// entry cannot be decoded, validated, or hashed. This variant signals
+    /// malformed canonical-body computation on signer-set state that can fire
     /// path with no associated audit-log line number.  Using a dedicated variant
     /// rather than routing through `ParseError { line: 0, ... }` prevents the
     /// two integrity classes from being indistinguishable in wire logs.
@@ -2169,11 +2175,10 @@ pub enum VerifyError {
 
     /// No anchor is stored for the log path, and the log shows one was.
     ///
-    /// The chain walk succeeded, and it verifies a prefix only. The evidence
-    /// is a fact that outlives the anchor: an audit binding recorded for the
-    /// profile, a chain-root sidecar on the active file, or an
-    /// `audit_tip_anchored` row in it. A log with its anchor deleted and its
-    /// tail truncated would otherwise verify as a log that was never anchored.
+    /// The chain walk succeeded, and it verifies a prefix only. The variants of
+    /// [`PriorAnchoring`] define the evidence that outlives the anchor. A log
+    /// with its anchor deleted and its tail truncated would otherwise verify as
+    /// a log that was never anchored.
     ///
     /// Counts and offsets only: no digest appears in the message.
     ///

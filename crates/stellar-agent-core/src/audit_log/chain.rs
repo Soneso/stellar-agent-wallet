@@ -14,11 +14,14 @@
 //! # Hash chain mechanism
 //!
 //! ```text
-//! current_entry_hash = SHA-256(canonical_json(entry \ {previous_entry_hash, entry_tag})
-//!                              || previous_entry_hash)
+//! current_entry_hash = SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))
 //! ```
 //!
-//! The first entry uses `previous_entry_hash = SHA-256([0u8; 32])`.
+//! `canonical_json_body` serializes the entry with `previous_entry_hash` set to
+//! `""` and `entry_tag` omitted. `decode_hash` decodes the `sha256:<hex>`
+//! predecessor hash string into 32 raw bytes.
+//!
+//! The very first file's first entry uses `previous_entry_hash = SHA-256([0u8; 32])`.
 //!
 //! # HMAC root signature
 //!

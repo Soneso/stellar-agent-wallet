@@ -97,12 +97,13 @@
 //!
 //! # Rotation
 //!
-//! When the file exceeds [`ROTATION_THRESHOLD_BYTES`] (10 MiB), the writer:
+//! When the file size is at or above the rotation threshold
+//! ([`ROTATION_THRESHOLD_BYTES`], 10 MiB), the writer:
 //! 1. Writes an [`AuditRotationHandoff`](crate::audit_log::entry::AuditEntry::new_rotation_handoff)
-//!    entry naming the new active filename.
-//! 2. Renames the active file to `<stem>.<compact-ts>`.
-//! 3. Renames the active file's `.root_hmac` sidecar (if present) to
+//!    entry naming the archive filename the outgoing file will be renamed to.
+//! 2. Renames the active file's `.root_hmac` sidecar (if present) to
 //!    `<stem>.<compact-ts>.root_hmac`.
+//! 3. Renames the active file to `<stem>.<compact-ts>`.
 //! 4. Opens a fresh active file; its first entry uses the rotation handoff's
 //!    hash as `previous_entry_hash` (cross-file chain bridge).
 //! 5. Retains at most [`MAX_ROTATED_FILES`] (10) rotated copies.
@@ -282,8 +283,9 @@ const LOG_UNAUTHENTICATED_TAIL_REASON: &str =
 
 /// Single-writer append-only audit log with hash-chained entries.
 ///
-/// Holds an exclusive `std::fs::File::lock()` advisory lock on the log file
-/// for its entire lifetime.  Drop to release the lock and close the file.
+/// Holds an exclusive `std::fs::File::try_lock()` advisory lock on the sidecar
+/// lock file (`<log>.lock`), never on the log file itself. Drop to release the
+/// lock and close the files.
 ///
 /// Obtain via [`AuditWriter::open`]; then call [`AuditWriter::write_entry`]
 /// to append entries.
@@ -916,7 +918,8 @@ impl Reconciled {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoredTipAnchor {
-    /// Nothing has ever been anchored at this path.
+    /// No anchor is currently stored for this path; adoption checks
+    /// [`PriorAnchoring`] before adopting.
     Absent,
     /// A usable anchor.
     Usable(TipAnchor),
@@ -1092,10 +1095,10 @@ impl AuditWriter {
     /// (owner-read-write only) on POSIX.  Opens in `O_APPEND` mode so all
     /// writes are kernel-enforced appends.
     ///
-    /// The log path **must** have an explicit parent directory component.  A
-    /// bare filename (e.g. `audit.jsonl` with no directory prefix) is rejected
-    /// with [`WriterError::PathContract`] because the rotated-sibling placement
-    /// and directory-mode invariants require a known parent directory.
+    /// `Path::parent()` must return `Some`. A root or empty path has
+    /// `Path::parent() == None` and is rejected with
+    /// [`WriterError::PathContract`]; a bare filename has an empty parent
+    /// (`Some("")`) and passes this guard.
     ///
     /// The lock is acquired BEFORE reading the existing file for chain recovery
     /// so that no other process can append entries between the read and the
@@ -1117,11 +1120,11 @@ impl AuditWriter {
     ///
     /// # Errors
     ///
-    /// - [`WriterError::PathContract`] if `path` has no parent directory
-    ///   component (bare filename).
+    /// - [`WriterError::PathContract`] if `path.parent()` is `None` (a root or
+    ///   empty path; a bare filename has an empty parent and passes).
     /// - [`WriterError::Io`] on I/O failure.
     /// - [`WriterError::FileLocked`] if another process holds the exclusive
-    ///   lock on the log file.
+    ///   advisory lock on the sidecar lock file (`<log>.lock`).
     /// - [`WriterError::TipAnchorMismatch`] / [`WriterError::TipAnchorStore`]
     ///   from the anchor reconciliation when `access` is supplied; see
     ///   [`AuditWriter::open_with_tip_anchor`].
@@ -1384,10 +1387,8 @@ impl AuditWriter {
         binding: BindingHistory,
         anchor_mode: TipAnchorOpenMode,
     ) -> Result<Self, WriterError> {
-        // Enforce parent-component contract: a bare filename has no known
-        // parent directory, making rotated-sibling placement and directory-mode
-        // enforcement impossible.  Callers must supply an explicit parent, e.g.
-        // `~/.local/share/stellar-agent/audit/default.jsonl`.
+        // Guard: Path::parent() is None only for a root or empty path; a bare
+        // filename has an empty parent (Some("")) and passes this check.
         let parent = path.parent().ok_or_else(|| WriterError::PathContract {
             detail: "audit log path must have a parent directory component \
                      (e.g. /path/to/audit/default.jsonl, not a bare filename)"
@@ -1749,8 +1750,9 @@ impl AuditWriter {
 
     /// Returns the SHA-256 hash of the last entry written to the current file.
     ///
-    /// Callers constructing a new [`AuditEntry`] should use this value as the
-    /// `previous_entry_hash`.
+    /// Informational accessor for callers inspecting the current chain tip;
+    /// `commit_append` overwrites `entry.previous_entry_hash` with the writer's
+    /// `last_hash` at append time.
     #[must_use]
     pub fn last_entry_hash(&self) -> &str {
         &self.last_hash
@@ -1801,11 +1803,11 @@ impl AuditWriter {
     ///
     /// # Returns
     ///
-    /// A 32-byte raw SHA-256 digest. Returns `[0u8; 32]` when no entry has
-    /// been written yet (the writer's initial hash is the zero-block hash
-    /// `SHA-256([0u8; 32])`; decoding it to bytes and returning that would be
-    /// equivalent, but returning `[0u8; 32]` directly is a more explicit
-    /// "no prior entry" sentinel at the call site).
+    /// A 32-byte raw SHA-256 digest decoded from `self.last_hash`. Before any
+    /// entry is written to a fresh log, `self.last_hash` holds
+    /// [`ZERO_BLOCK_HASH`] (`SHA-256([0u8; 32])`), so this method returns
+    /// `SHA-256([0u8; 32])`, not `[0u8; 32]`; `[0u8; 32]` is returned only as
+    /// a fallback if `decode_hash` fails.
     #[must_use]
     pub fn current_chain_tip(&self) -> [u8; 32] {
         use super::chain::decode_hash;
@@ -1814,15 +1816,18 @@ impl AuditWriter {
 
     /// Appends `entry` to the audit log.
     ///
-    /// A draining writer first drains the audit outbox, so every queued
-    /// consent row precedes this entry. A writer that does not drain appends
-    /// directly.
+    /// A draining writer first drains the audit outbox, so queued rows precede
+    /// this entry unless a consent batch is deferred under the
+    /// `"owner rollback"` or `"evidence image without owner"` condition
+    /// described on [`Self::drain_outbox`]. A writer that does not drain
+    /// appends directly.
     ///
     /// Steps of the append itself:
-    /// 1. Rotate if needed (file size exceeds [`ROTATION_THRESHOLD_BYTES`]).
+    /// 1. Rotate if needed (file size is at or above the rotation threshold,
+    ///    [`ROTATION_THRESHOLD_BYTES`]).
     /// 2. Truncate arg_keys if needed to stay within the 4096-byte limit.
     /// 3. Set `entry.previous_entry_hash` to the writer's `last_hash`.
-    /// 4. Compute `current_hash = SHA-256(canonical_body || prev_hash)`.
+    /// 4. Compute `current_hash = SHA-256(canonical_json_body(entry) || decode_hash(prev_hash))`.
     /// 5. Serialise to JSON + `\n`.
     /// 6. Write via `O_APPEND`.
     /// 7. `fsync(2)`.
@@ -1929,15 +1934,18 @@ impl AuditWriter {
         self.drains
     }
 
-    /// Appends every row queued in the audit outbox to the log, then empties
-    /// the outbox.
+    /// Appends rows queued in the audit outbox to the log, then empties the
+    /// outbox.
     ///
     /// Requires an attached tip-anchor store, which holds the outbox
     /// commitment and owner state. A queue with a tagged line, or any queue
     /// under owner state, drains through the owner protocol of the
     /// [`outbox`](super::outbox) module. Every row is validated, appended,
-    /// covered by the anchor, and committed in the owner state. Only then
-    /// does the next generation line replace the queue.
+    /// covered by the anchor, and committed in the owner state before the next
+    /// generation line replaces the queue. When `prepare_delivery_evidence`
+    /// returns [`WriterError::OutboxEvidenceUnusable`] with reason
+    /// `"owner rollback"` or `"evidence image without owner"`, `drain_outbox`
+    /// defers the consent batch, leaves the queue intact, and returns `Ok(0)`.
     ///
     /// An untagged legacy queue drains as follows. Under the outbox lock it
     /// reads the file and the commitment, and checks that the complete lines
@@ -4695,7 +4703,7 @@ impl AuditWriter {
 
     // ── Private helpers ──────────────────────────────────────────────────────
 
-    /// Returns `true` if the file size exceeds the rotation threshold.
+    /// Returns `true` if the file size is at or above the rotation threshold.
     ///
     /// # Errors
     ///
@@ -4712,9 +4720,9 @@ impl AuditWriter {
 
     /// Rotates the active log file.
     ///
-    /// Writes a handoff entry, renames the current file + its HMAC sidecar,
-    /// opens a fresh active file, and then prunes excess rotated files. A
-    /// prune that stops is logged and never fails the rotation.
+    /// Writes a handoff entry, renames the HMAC sidecar (if present) then the
+    /// current file, opens a fresh active file, and then prunes excess rotated
+    /// files. A prune that stops is logged and never fails the rotation.
     ///
     /// # Errors
     ///
@@ -4737,11 +4745,11 @@ impl AuditWriter {
     /// **Potentially unrecoverable (`fs::rename` succeeded,
     /// `create_new_active_file_after_rotation` failed):**
     /// The active file has been archived but the new active path could not be
-    /// created.  The writer is left in an inconsistent state (`self.file`
-    /// still refers to the now-archived file, though it holds no lock on it,
-    /// so any reader may open it freely) and the current `AuditWriter` instance
-    /// cannot be used again.  The next `AuditWriter::open` on the same path
-    /// will create a fresh chain, losing the cross-file chain bridge.
+    /// created. The writer records `partial_rotation_archive`, so subsequent
+    /// writes refuse with [`WriterError::PartialRotation`] and this instance
+    /// must be discarded. The next `AuditWriter::open` on the same path calls
+    /// `initial_chain_seed`, reading the newest archive's handoff and
+    /// preserving the cross-file chain bridge.
     fn rotate(&mut self) -> Result<(), WriterError> {
         let stem = self
             .path
@@ -5416,10 +5424,11 @@ pub(super) fn prune_marker_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".pruned")
 }
 
-/// Returns the path beside `log_path` whose file name is the log's full file
-/// name followed by `suffix`.
+/// Returns the path beside `log_path` with `suffix` appended to the file name
+/// when the file name is valid UTF-8; a missing or non-UTF-8 file name yields
+/// `suffix` alone.
 ///
-/// For `audit.jsonl` and `.lock` → `audit.jsonl.lock`. The log's own
+/// For `audit.jsonl` and `.lock` -> `audit.jsonl.lock`. The log's own
 /// extension is kept: `suffix` is appended, never substituted.
 pub(super) fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = log_path.to_path_buf();
@@ -6890,10 +6899,9 @@ pub enum WriterError {
 
     /// The supplied path violates a structural contract.
     ///
-    /// Currently raised when the audit log path has no parent directory
-    /// component (i.e. is a bare filename resolved against CWD, which makes
-    /// rotated-sibling placement and directory-mode enforcement impossible).
-    /// Always supply a path with an explicit parent directory, e.g.
+    /// Returned when `Path::parent()` is `None`, which holds for a root or
+    /// empty path; a bare filename has an empty parent (`Some("")`) and passes.
+    /// Supply a path with an explicit parent directory, e.g.
     /// `~/.local/share/stellar-agent/audit/default.jsonl`.
     #[error("audit log path contract violated: {detail}")]
     PathContract {
@@ -6920,11 +6928,12 @@ pub enum WriterError {
     /// Rotation archived the old file but could not create the new active
     /// file.
     ///
-    /// The caller must discard the current writer. Reusing it could append a
-    /// second handoff entry to the archived file and corrupt the rotation tail.
-    /// The writer's sidecar lock (see `lock.rs`) remains held throughout;
-    /// this variant is never caused by a lock conflict, since no lock is
-    /// acquired when establishing the new active file.
+    /// The writer latches `partial_rotation_archive`, so every subsequent write
+    /// attempt on this instance is refused with `PartialRotation` rather than
+    /// appending a second handoff entry; the caller must discard the instance.
+    /// The writer's sidecar lock (see `lock.rs`) remains held throughout; this
+    /// variant is never caused by a lock conflict, since no lock is acquired
+    /// when establishing the new active file.
     #[error(
         "audit log partial rotation: archived {archive_name:?}, new active file could not be created (lock holder if known: {active_locked_by:?})"
     )]
@@ -7044,11 +7053,10 @@ pub enum WriterError {
 
     /// No anchor is stored for the log path, and the log shows one was.
     ///
-    /// The evidence is a fact that outlives the anchor itself: an audit binding
-    /// recorded before this open, a chain-root sidecar on the active file, or
-    /// an `audit_tip_anchored` row in it. Deleting the anchor and truncating
-    /// the log would otherwise be adopted as a fresh log, and the removed rows
-    /// would leave no trace.
+    /// The variants of [`PriorAnchoring`] define the evidence that outlives the
+    /// anchor itself. Deleting the anchor and truncating the log would
+    /// otherwise be adopted as a fresh log, and the removed rows would leave no
+    /// trace.
     ///
     /// Wire code: `audit.tip_anchor_missing`. Recovery:
     /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`
@@ -7075,26 +7083,24 @@ pub enum WriterError {
     #[error("audit.tip_anchor_unavailable: audit log tip anchor unavailable: {0}")]
     TipAnchorStore(#[from] TipAnchorStoreError),
 
-    /// A tip-anchor operation was requested on a writer that has no anchor
-    /// store attached.
-    ///
-    /// Produced only by [`AuditWriter::reanchor`], whose caller is expected to
-    /// have opened the writer through [`AuditWriter::open_for_reanchor`].
+    /// A writer method that needs the anchor store returns this error when the
+    /// writer has none attached or was opened in a mode that does not allow the
+    /// operation.
     #[error("audit log tip anchor repair requested on a writer with no anchor store")]
     TipAnchorUnavailable,
 
-    /// The newest rotated archive cannot supply the cross-file chain seed.
+    /// The rotation bridge or rotation archive target is unusable.
     ///
-    /// A file created by a rotation chains its first entry off the outgoing
-    /// file's rotation-handoff entry, so opening the active file means reading
-    /// that handoff out of the newest archive. This variant means the archive's
-    /// last entry is not a handoff naming that archive: the file was truncated
-    /// mid-entry, or something that is not a rotated sibling of this log was
-    /// placed in the audit directory under a rotated sibling's name.
+    /// Returned when the newest archive's last row or its rotation handoff
+    /// fails validation, when the archive naming space for the rotation is
+    /// exhausted, or when the chosen archive or sidecar target already exists.
+    /// An empty or unopenable newest archive supplies no handoff and does not
+    /// return this error.
     ///
-    /// Fail-closed: the writer refuses rather than seeding the replay from an
-    /// unverified hash. Recovery is to move the offending file out of the audit
-    /// directory; see `docs/maintainers/audit-log-recovery.md`.
+    /// Fail-closed: the writer refuses rather than seeding from an unverified
+    /// hash or overwriting an existing archive or sidecar. Inspect the audit
+    /// directory and resolve the offending archive or conflicting target path;
+    /// see `docs/maintainers/audit-log-recovery.md`.
     #[error("audit.rotation_bridge_unusable: {reason} (archive {archive_name})")]
     RotationBridgeUnusable {
         /// Basename of the archive that cannot supply the seed.
@@ -7307,16 +7313,15 @@ pub enum WriterError {
     },
 }
 
-/// Returns the condition an audit-writer acquisition failure describes, led by
-/// its `audit.*` sub-code, for callers that surface it to an operator.
+/// Returns the condition an audit-writer acquisition failure describes, with its
+/// `audit.*` sub-code, for callers that surface it to an operator.
 ///
-/// `None` means the failure is a registry path or key registration conflict,
-/// which the caller's own "writer open failed" wording already covers. Every
-/// other variant names a condition about the LOG, whose remedy is neither
-/// minting a key nor resolving a registration, so the caller must not tell the
-/// operator to do either.
-///
-/// Each sub-code identifies the documented recovery procedure for its condition.
+/// `None` means the caller reports the failure in its own words.
+/// [`audit_writer_refusal`] gives an anchor mismatch and a missing anchor their
+/// own errors; a writer without an anchor store and the registry path and key
+/// conflicts fall to its open-failed wording. Every `Some` value carries the
+/// detail of a condition about the log; the writer's own context can precede
+/// its sub-code.
 #[must_use]
 pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
     match e {
@@ -7388,8 +7393,7 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
 /// condition, for a caller that refuses because a required audit row cannot
 /// be written.
 ///
-/// Four outcomes, because four different things are wrong and four
-/// different things fix them:
+/// The mapping routes failures by cause:
 ///
 /// - A tip-anchor mismatch is [`ValidationError::AuditTipAnchorMismatch`], and
 ///   an absent anchor the log shows was written is
@@ -7398,18 +7402,24 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
 /// - A full outbox is [`ValidationError::AuditOutboxFull`], code
 ///   `audit.outbox_full`. An outbox row over the writer's byte cap is
 ///   [`ValidationError::AuditOutboxRowTooLarge`], code
-///   `audit.outbox_row_too_large`. The queue refuses the row; the next drain
-///   or a smaller row addresses that.
+///   `audit.outbox_row_too_large`. Unusable consent evidence
+///   ([`WriterError::OutboxEvidenceUnusable`]) is
+///   [`ValidationError::AuditOutboxEvidenceUnusable`], code
+///   `audit.outbox_evidence_unusable`.
 /// - A condition about the log, as [`audit_log_unusable_detail`] names it, is
-///   [`ValidationError::AuditLogUnusable`], led by its `audit.*` sub-code.
-/// - Everything left is a registry path or key registration conflict, which
-///   is what [`ValidationError::AuditWriterOpenFailed`] describes.
+///   [`ValidationError::AuditLogUnusable`], with its `audit.*` sub-code in the
+///   detail.
+/// - The last entry covers whatever the earlier ones leave, including registry
+///   path or key conflicts and a writer without an anchor store
+///   ([`WriterError::TipAnchorUnavailable`]), returning
+///   [`ValidationError::AuditWriterOpenFailed`].
 ///
 /// [`WalletError`]: crate::error::WalletError
 /// [`ValidationError::AuditTipAnchorMismatch`]: crate::error::ValidationError::AuditTipAnchorMismatch
 /// [`ValidationError::AuditTipAnchorMissing`]: crate::error::ValidationError::AuditTipAnchorMissing
 /// [`ValidationError::AuditOutboxFull`]: crate::error::ValidationError::AuditOutboxFull
 /// [`ValidationError::AuditOutboxRowTooLarge`]: crate::error::ValidationError::AuditOutboxRowTooLarge
+/// [`ValidationError::AuditOutboxEvidenceUnusable`]: crate::error::ValidationError::AuditOutboxEvidenceUnusable
 /// [`ValidationError::AuditLogUnusable`]: crate::error::ValidationError::AuditLogUnusable
 /// [`ValidationError::AuditWriterOpenFailed`]: crate::error::ValidationError::AuditWriterOpenFailed
 #[must_use]
@@ -7522,8 +7532,8 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
 
     let parent = match log_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        // No parent means a bare filename: the PathContract check in open()
-        // already rejects this before we are called.
+        // Empty parent (for example, a bare filename) or None skips the
+        // directory scan; open() only rejects None with PathContract.
         _ => return Ok(()),
     };
     let stem = match log_path.file_name().and_then(|s| s.to_str()) {
@@ -7765,10 +7775,13 @@ fn classify_last_line(
 ///
 /// # Singleton invariant
 ///
-/// `get_or_open(profile_name, log_path, hmac_key)` always returns the same
-/// `Arc<Mutex<AuditWriter>>` for the same `profile_name` within a process.
-/// The underlying file is opened on the first call and the handle is reused on
-/// subsequent calls.  Different profile names produce independent writers.
+/// [`AuditWriterRegistry::get_or_open_unkeyed`] and
+/// [`AuditWriterRegistry::get_or_open_keyed`] return the same
+/// `Arc<Mutex<AuditWriter>>` for the same `profile_name` within a process
+/// while the cached entry remains live and unevicted. Once an evicted
+/// tombstone's last external holder drops, the next acquisition removes the
+/// tombstone and opens a fresh writer at the path. Different profile names
+/// produce independent writers.
 ///
 /// # Mismatch detection
 ///
@@ -7816,20 +7829,23 @@ fn classify_last_line(
 ///
 /// Two `Mutex` layers are involved:
 ///
-/// 1. **Registry lock** (`Mutex<HashMap<…>>`): held only for the cache lookup
-///    and insert steps.  `AuditWriter::open` runs outside this lock.
-///    If a thread panics while holding this lock, the next call to
-///    `get_or_open` returns [`WriterError::Io`] wrapping the poison context
-///    rather than propagating an unexpected `PoisonError` across an API
-///    boundary.  The registry is considered permanently degraded after a poison,
-///    and callers must treat the error as fatal for audit-log operations.
+/// 1. **Registry lock** (`Mutex<HashMap<...>>`): held only for the cache
+///    lookup and insert steps. `AuditWriter::open` runs outside this lock. If
+///    a thread panics while holding this lock, the next call to
+///    [`AuditWriterRegistry::get_or_open_unkeyed`] or
+///    [`AuditWriterRegistry::get_or_open_keyed`] returns [`WriterError::Io`]
+///    wrapping the poison context rather than propagating an unexpected
+///    `PoisonError` across an API boundary. The registry is considered
+///    permanently degraded after a poison, and callers must treat the error as
+///    fatal for audit-log operations.
 ///
-/// 2. **Writer lock** (`Mutex<AuditWriter>`): held only by the *caller* while
-///    it writes a log entry.  The registry itself never holds this inner lock.
-///    A panic inside a `write_entry` call poisons this mutex; the
-///    `SignersManager::emit_baseline` and similar helpers already handle
-///    inner-mutex poison by marking the audit writer degraded and logging a
-///    warning instead of propagating the panic.
+/// 2. **Writer lock** (`Mutex<AuditWriter>`): held by callers while writing or
+///    reading entries, and also acquired by the registry itself for cached
+///    tip-anchor reconciliation, fact collection, and exit outbox draining. A
+///    panic inside a `write_entry` call poisons this mutex;
+///    `SignersManager::emit_baseline` and similar helpers handle inner-mutex
+///    poison by marking the audit writer degraded and logging a warning instead
+///    of propagating the panic.
 ///
 /// `AuditWriterRegistry` is a wallet-side observability primitive.  On-chain
 /// smart-account contracts have no audit-log surface.
@@ -7874,8 +7890,9 @@ impl PreparedAuditEntry<'_> {
 
 /// Metadata stored alongside each `Arc<Mutex<AuditWriter>>` in the registry.
 ///
-/// Used to detect path/HMAC-key mismatches on subsequent `get_or_open` calls
-/// for the same profile name.
+/// Used to detect path/HMAC-key mismatches on subsequent
+/// `get_or_open_unkeyed` and `get_or_open_keyed` calls for the same profile
+/// name.
 struct RegistryEntry {
     /// Canonical path the writer was opened at.
     log_path: PathBuf,
@@ -7967,10 +7984,10 @@ impl AuditWriterRegistry {
     /// Returns the shared `Arc<Mutex<AuditWriter>>` for `profile_name`,
     /// opening it the first time it is requested.
     ///
-    /// On the first call for a given `profile_name` the writer is opened at
-    /// `log_path` with the supplied `hmac_key`.  On subsequent calls the
-    /// existing handle is returned after validating that `log_path` and the
-    /// HMAC key fingerprint match the first-open values.
+    /// On the first call for a given `profile_name` the writer is opened
+    /// unkeyed at `log_path`. On subsequent calls while the entry stays cached,
+    /// the existing handle is returned after validating that `log_path` matches
+    /// and that the cached writer was also opened unkeyed.
     ///
     /// # Double-checked insert
     ///
@@ -7994,12 +8011,13 @@ impl AuditWriterRegistry {
     /// # Errors
     ///
     /// - [`WriterError::FileLocked`] if another *process* holds the exclusive
-    ///   advisory lock on the log file.  (Within a process, the registry
-    ///   prevents this by reusing the same handle.)
+    ///   advisory lock on the sidecar lock file (`<log>.lock`). (Within a
+    ///   process, the registry prevents this by reusing the same handle.)
     /// - [`WriterError::PathMismatch`] if a subsequent caller supplies a
     ///   different `log_path` for the same `profile_name`.
-    /// - [`WriterError::HmacKeyMismatch`] if a subsequent caller presents a key
-    ///   for the same `profile_name` this writer was not opened with.
+    /// - [`WriterError::HmacKeyMismatch`] if the cached writer for
+    ///   `profile_name` was opened with an HMAC key while this unkeyed call
+    ///   passes none.
     /// - [`WriterError::PathContract`] if `log_path` has no parent directory
     ///   component.
     /// - [`WriterError::Io`] on I/O failure during `AuditWriter::open`, or if
@@ -8045,8 +8063,10 @@ impl AuditWriterRegistry {
     ///
     /// A keyed writer drains the audit outbox. A cache miss drains at open,
     /// after anchor reconciliation. A cache hit drains after its anchor check,
-    /// under the same writer-mutex guard. Either way, a consent row queued
-    /// before this call is in the log when the handle is returned.
+    /// under the same writer-mutex guard. Queued rows are in the log when the
+    /// handle is returned, except when [`AuditWriter::drain_outbox`] returns
+    /// `Ok(0)` leaving a deferred consent batch queued for `"owner rollback"`
+    /// or `"evidence image without owner"`.
     ///
     /// # Errors
     ///
@@ -8374,9 +8394,10 @@ fn drain_cached_outboxes_in(registry: &Mutex<HashMap<String, RegistryEntry>>) ->
 /// Runs the anchor check on a writer the registry is about to hand out, which
 /// for a draining writer also drains the audit outbox, under one guard.
 ///
-/// The drain is a drain point of every keyed acquisition: a caller that read
-/// an approval and then acquires the writer gets it back only after any
-/// queued consent row is in the log. Holding one guard for both steps keeps
+/// The drain is a drain point of every keyed acquisition: queued rows are
+/// drained before returning the handle, except when `drain_outbox` returns
+/// `Ok(0)` leaving a deferred consent batch queued under `"owner rollback"` or
+/// `"evidence image without owner"`. Holding one guard for both steps keeps
 /// another holder of the handle from appending between them.
 ///
 /// A poisoned writer mutex is surfaced as an I/O error rather than unwound, the

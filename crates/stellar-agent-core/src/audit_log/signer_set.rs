@@ -125,12 +125,12 @@ pub const DOMAIN_SA_SIGNER_SET_V1: [u8; 16] = {
 
 /// Public-key envelope for audit-log signer-set payloads.
 ///
-/// Mirrors the OZ `Signer` storage enum with truncation for `External` and
-/// `WebAuthn` variants for forensic correlation.  Lossy first-16 comparison is
-/// acceptable for divergence detection because `signer_id: u32` is also part
-/// of the comparison tuple; the combination `(signer_id, pubkey_first16)` is
-/// sufficient to detect a signer-set replacement without leaking full credential
-/// data to the audit log.
+/// Mirrors the OZ `Signer` storage enum for version-1 audit rows, truncating
+/// `External` and `WebAuthn` payloads to their first 16 bytes for forensic
+/// correlation. Because bytes past index 16 are discarded, version-1
+/// comparison detects only changes visible in `(signer_id, pubkey_first16)`
+/// and cannot detect swaps that share the same 16-byte prefix; use
+/// [`SignerSetSnapshotV2`] for full-identity equality.
 ///
 /// # Debug discipline
 ///
@@ -168,8 +168,9 @@ pub enum SignerPubkey {
         /// First 16 bytes of the signer's `key_data` blob.
         ///
         /// Truncated to bound audit-log size and avoid storing unbounded
-        /// external verifier payloads. Sufficient for forensic correlation
-        /// when combined with `signer_id`.
+        /// external verifier payloads. Correlates recorded prefix fields with
+        /// `signer_id` without distinguishing payloads that share the same
+        /// first 16 bytes.
         key_data_first16: [u8; 16],
     },
 
@@ -182,8 +183,9 @@ pub enum SignerPubkey {
     WebAuthn {
         /// First 16 bytes of the WebAuthn credential ID.
         ///
-        /// Sufficient for forensic correlation with `signer_id`; full
-        /// credential_id is in the passkeys registry (not the audit log).
+        /// Correlates recorded prefix fields with `signer_id` without
+        /// distinguishing credential IDs that share the same first 16 bytes;
+        /// the full credential ID lives in the passkeys registry.
         credential_id_first16: [u8; 16],
     },
 }
@@ -284,8 +286,8 @@ pub fn canonical_scaddress(c_strkey: &str) -> Result<Vec<u8>, SignerSetCanonical
 /// deserialization time (only structural JSON field shapes are checked).
 /// The validation happens here, downstream, when the canonical body is computed.
 /// Consumers calling this on `ObservedSignerSet` values read from the audit log
-/// must handle the `Err` path. See `extract_observed_signer_set` in
-/// `reader.rs` for the downstream validation contract.
+/// must handle the `Err` path. See `extract_signer_set_view` in `reader.rs`
+/// for the downstream validation contract.
 ///
 /// # Examples
 ///
@@ -339,8 +341,10 @@ pub fn signer_pubkey_canonical_body(
 /// `(rule_id, smart_account)` pair. Used both as the audit-log payload for
 /// reconstruction and as the comparison target in divergence detection.
 ///
-/// The four fields together uniquely identify the signer-set state at a point in
-/// time. `signer_ids` and `signer_pubkeys` are parallel slices (index N of
+/// The four fields record the version-1 observation at a point in time,
+/// subject to the 16-byte prefix truncation on `External` and `WebAuthn`
+/// signers (use [`SignerSetSnapshotV2`] for full-identity equality).
+/// `signer_ids` and `signer_pubkeys` are parallel slices (index N of
 /// `signer_ids` corresponds to index N of `signer_pubkeys`).
 ///
 /// # Examples
@@ -409,13 +413,13 @@ impl std::fmt::Display for ObservedSignerSet {
 /// hash (which includes the previous entry hash); it is the body-only digest
 /// suitable for out-of-band cross-checking without requiring the full chain.
 ///
-/// # Sealed-field discipline
+/// # Construction discipline
 ///
-/// Fields are private to prevent consumers from cloning `row_hash` bytes
-/// and forging a binding on a later signing call. Public accessor methods return
-/// borrowed references. The only constructor is `SignerSetStatePayload::new`
-/// (also private), keeping construction authority exclusively within the
-/// audit-log reader path.
+/// Fields are private and `SignerSetStatePayload::new` is private; callers
+/// obtain values through [`SignerSetViewPayload::into_v1`] from an
+/// [`AuditReader`](super::reader::AuditReader) scan. Accessors return borrowed
+/// references; `[u8; 32]` is `Copy` and this type derives `Clone`, so callers
+/// can still copy `row_hash` bytes once they hold a payload.
 ///
 /// # Note on `PartialEq`
 ///
@@ -438,8 +442,8 @@ pub struct SignerSetStatePayload {
 impl SignerSetStatePayload {
     /// Constructs a new `SignerSetStatePayload`.
     ///
-    /// Private: only the audit-log reader path constructs these.
-    /// Callers receive payloads through the `AuditReader` return value only.
+    /// Private: called only by [`SignerSetViewPayload::into_v1`] to unwrap a
+    /// version-1 view returned by `AuditReader`.
     #[must_use]
     fn new(state: ObservedSignerSet, row_hash: [u8; 32]) -> Self {
         Self { state, row_hash }
@@ -453,9 +457,7 @@ impl SignerSetStatePayload {
 
     /// Returns a reference to the SHA-256 row-hash TOCTOU anchor.
     ///
-    /// Returns `&[u8; 32]` (borrowed) so a caller cannot persist the hash
-    /// beyond the payload's lifetime and forge an anchor binding on a later
-    /// signing call.
+    /// Borrowed from the payload; callers can copy the 32-byte array if needed.
     #[must_use]
     pub fn row_hash(&self) -> &[u8; 32] {
         &self.row_hash
@@ -682,9 +684,9 @@ pub fn format_digest_first8_last8(digest: &[u8; 32]) -> String {
 /// Domain separator for the version-2 signer-set snapshot digest.
 ///
 /// The first 16 bytes of `SHA-256("sa.signer_set.v2.divergence")`. Used by
-/// [`compute_signer_set_digest_v2`]; a version-2 digest can never equal a
-/// version-1 digest or a digest from any other protocol context because the
-/// preimages start with different separators.
+/// [`compute_signer_set_digest_v2`]; distinct domain separators make
+/// version-2 preimages disjoint from version-1 and other protocol contexts,
+/// separating their digests under SHA-256 collision resistance.
 ///
 /// # Examples
 ///
@@ -734,7 +736,9 @@ pub const DOMAIN_SA_ACCOUNT_ID_V1: [u8; 16] = {
 /// A 32-byte field serializes as a 64-character lowercase hex string. The
 /// deserializer refuses an uppercase hex digit so every value has exactly
 /// one accepted spelling, and a row re-serializes to the text it was read
-/// from; the audit chain hashes that text.
+/// from; the audit chain hashes that text. The module also holds
+/// `required_threshold`, which makes the threshold-observation field required
+/// on read: `null` is `None`, and a row without the key is refused.
 pub(super) mod hex32 {
     use super::ThresholdObservation;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -782,10 +786,10 @@ pub(super) mod hex32 {
 
 /// Full identity of one signer in a version-2 signer-set snapshot.
 ///
-/// Every variant is fixed width and keeps the whole identity: two signers
-/// that differ in any byte have different identities, and so different
-/// snapshot digests. A passkey signer is an `External` identity whose
-/// verifier is the WebAuthn verifier contract.
+/// Every variant is fixed width and preserves the full identity: two signers
+/// that differ in any byte produce distinct preimages, and distinct snapshot
+/// digests under SHA-256 collision resistance. A passkey signer is an
+/// `External` identity whose verifier is the WebAuthn verifier contract.
 ///
 /// # Serialization
 ///
@@ -819,9 +823,9 @@ pub enum SignerIdentityV2 {
 
     /// A signer checked by a verifier contract over opaque key data.
     ///
-    /// The key data is recorded as its SHA-256 and its length, which keeps
-    /// the row fixed width while still distinguishing any two key-data
-    /// values. The length is carried beside the hash so the digest binds it
+    /// The key data is recorded as its SHA-256 and its length, keeping the row
+    /// fixed width while distinguishing key-data values under SHA-256 collision
+    /// resistance. The length is carried beside the hash so the digest binds it
     /// directly.
     External {
         /// The verifier contract id.
@@ -1137,10 +1141,11 @@ fn signer_set_preimage_v2(snapshot: &SignerSetSnapshotV2) -> Vec<u8> {
 ///
 /// SHA-256 over `DOMAIN_SA_ACCOUNT_ID_V1 ‖ u32_be(passphrase byte length) ‖
 /// passphrase bytes ‖ smart_account bytes`. The length prefix makes the
-/// split between passphrase and account unambiguous, so the digest names
-/// exactly one `(network, account)` pair. Version-2 state rows carry it as
-/// the account key: a redacted strkey names many accounts and no network,
-/// the digest names one account on one network.
+/// split between passphrase and account unambiguous, so distinct
+/// `(network, account)` pairs have distinct preimages and distinct digests
+/// under SHA-256 collision resistance. Version-2 state rows carry it as the
+/// account key: a redacted strkey names many accounts and no network, while
+/// the digest binds one `(network, account)` pair.
 ///
 /// `smart_account` is the full C-strkey. A passphrase longer than
 /// `u32::MAX` bytes saturates the length prefix; network passphrases are a
@@ -1248,11 +1253,11 @@ impl std::fmt::Display for SignerSetView {
 /// the row it was read from, and where that row is: the basename of the log
 /// file and the 1-based line number, so a refusal can name the row.
 ///
-/// # Sealed-field discipline
+/// # Construction discipline
 ///
-/// Fields are private and the constructor is `pub(super)`: only the
-/// audit-log reader constructs a payload, and accessors return borrowed
-/// references so a caller cannot forge a `row_hash` binding.
+/// Fields are private and the constructor is `pub(super)`, so only the
+/// audit-log reader constructs a payload directly. Accessors return borrowed
+/// references; `[u8; 32]` is `Copy` and this type derives `Clone`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerSetViewPayload {
     /// The versioned signer-set state.

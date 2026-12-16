@@ -6,11 +6,12 @@
 //! # Canonical JSON
 //!
 //! The hash chain is computed over
-//! `SHA-256(canonical_json(entry without previous_entry_hash and entry_tag) || previous_entry_hash)`.
-//! "Canonical JSON" here means the entry serialised with fields in a fixed
+//! `SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))`.
+//! "Canonical JSON" here means the entry serialized with fields in a fixed
 //! insertion order using `serde_json::to_vec` (struct field order is
-//! declaration order in Rust, which is stable).  The `previous_entry_hash`
-//! and `entry_tag` fields are excluded from the hash-input body.
+//! declaration order in Rust, which is stable). `canonical_json_body` sets
+//! `previous_entry_hash` to `""` and omits `entry_tag`. `decode_hash` decodes
+//! the `sha256:<hex>` predecessor string into 32 raw bytes.
 //!
 //! # Canonical-form contract
 //!
@@ -40,8 +41,9 @@
 //!
 //! - Argument VALUES are never logged at any level; only key names in
 //!   `arg_keys`.
-//! - Public/account-like strkeys (`G...` / `C...` / `T...` / `M...` / `P...`) in
-//!   `decision_reason`: first-5-last-5 redaction.
+//! - A strkey in `decision_reason` that `audit_log::redact` validates as one
+//!   of the kinds it accepts is reduced to its first and last five characters;
+//!   prefix-only text stays unchanged.
 //! - Tx-hashes in `decision_reason`: first-8-last-8 redaction.
 //! - `envelope_hash` is included unredacted (SHA-256 digest; no user data).
 
@@ -160,7 +162,7 @@ pub struct NewToolInvocation {
     pub arg_keys: Vec<String>,
     /// SHA-256 hash of the signed transaction envelope, when present.
     pub envelope_hash: Option<String>,
-    /// First-8 identifier derived from the nonce, when present.
+    /// Optional correlation value supplied by the caller and stored unchecked.
     pub nonce_id: Option<String>,
     /// Policy-engine decision for the tool invocation.
     pub policy_decision: PolicyDecision,
@@ -204,11 +206,11 @@ impl NewToolInvocation {
 ///
 /// # Hash-chain mechanism
 ///
-/// `current_entry_hash = SHA-256(canonical_json_body || previous_entry_hash)`
+/// `current_entry_hash = SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))`
 ///
-/// where `canonical_json_body` is the JSON serialisation of the entry with the
-/// `previous_entry_hash` field set to `""` (empty string, excluded from the
-/// hash-input body) and without the `entry_tag` field.
+/// `canonical_json_body` serializes the entry with `previous_entry_hash` set to
+/// `""` and `entry_tag` omitted. `decode_hash` decodes the `sha256:<hex>`
+/// predecessor string into 32 raw bytes.
 ///
 /// The very first file's first entry uses
 /// `previous_entry_hash = SHA-256(zero_block)` (32 zero bytes).
@@ -265,21 +267,20 @@ pub struct AuditEntry {
     /// `arg_keys_truncated`.
     pub arg_keys: Vec<String>,
 
-    /// Number of arg keys that were dropped to stay within the byte limit.
+    /// Number of arg keys dropped by [`MAX_ARG_KEYS`] or [`MAX_ENTRY_BYTES`].
     ///
-    /// `None` when no truncation occurred.
+    /// `None` when no key was dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arg_keys_truncated: Option<usize>,
 
-    /// Set to `true` when any arg_key was dropped or the entry was truncated.
+    /// Records truncation performed by the paths described below.
     ///
     /// Emitted only when `true` to keep the schema sparse. `#[serde(default)]`
     /// supplies `false` when the field is absent from older entries, maintaining
-    /// backwards-compatibility. The redact-then-truncate pipeline in
-    /// [`AuditEntry::truncate_arg_keys_if_needed`] is the only production writer
-    /// that sets this flag. It is set after redaction if dropped `arg_keys` or an
-    /// oversized fixed field exceed [`MAX_ENTRY_BYTES`], so secret values are
-    /// never preserved by truncation.
+    /// backwards-compatibility. [`AuditEntry::truncate_arg_keys_if_needed`] sets
+    /// this flag when it drops a key or when the entry still exceeds
+    /// [`MAX_ENTRY_BYTES`] with no key left, and a constructor sets it only where
+    /// its own rustdoc says so. That function performs no redaction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 
@@ -290,10 +291,11 @@ pub struct AuditEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope_hash: Option<String>,
 
-    /// First-8 hex characters of the base64-decoded nonce value.
+    /// Optional correlation value supplied by the caller and stored unchecked.
     ///
-    /// Used to correlate simulate → approve → commit triplets.  `None` for
-    /// events that have no associated nonce.
+    /// Used to correlate simulate, approve, and commit triplets. The MCP tools
+    /// pass up to the first eight characters of the nonce's base64 text. `None`
+    /// for events without an associated nonce.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce_id: Option<String>,
 
@@ -434,7 +436,9 @@ impl AuditEntry {
     /// Constructs an `AuditRotationHandoff` entry (last entry in a rotated file).
     ///
     /// Written as the last entry in the outgoing log file before rotation.
-    /// `audit verify` uses `next_file_name` to follow rotation boundaries.
+    /// `next_file_name` records the archive basename that the outgoing file is
+    /// renamed to; `audit verify` checks it against each rotated file's actual
+    /// basename to detect file substitution.
     ///
     /// `entry_tags` records that entry tags are in force when the handoff is
     /// written; every later file then carries them. A handoff with `false`
@@ -511,9 +515,9 @@ impl AuditEntry {
     /// Constructs a `SaRawInvocation` audit entry for smart-account operations.
     ///
     /// Emitted at smart-account operation boundaries (success and failure).
-    /// `auth_digest_prefix` is `None` for deployment operations (where the
-    /// deployer's source-account signature is the auth); it is `Some("16-char-hex-prefix")`
-    /// for post-deployment invocations with Soroban auth.
+    /// `auth_digest_prefix` is an optional correlation field. Smart-account
+    /// managers pass the `"sa_ok___"` placeholder when emitting `sa.ok`, while
+    /// deployment operations and CLI `smart-account execute` pass `None`.
     ///
     /// The `previous_entry_hash` field is initialised to an empty string.
     /// [`AuditWriter::write_entry`](super::writer::AuditWriter::write_entry)
@@ -977,11 +981,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaSignerAdded` audit entry.
+    /// Constructs a retained version-1 `SaSignerAdded` audit entry.
     ///
-    /// Emitted by `SignersManager::add_signer` after a successful on-chain
-    /// `add_signer` invocation. `smart_account_redacted` MUST be the result of
-    /// `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current signer additions write [`Self::new_sa_signer_added_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[must_use]
     pub fn new_sa_signer_added(
         rule_id: u32,
@@ -1019,11 +1023,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaSignerRemoved` audit entry.
+    /// Constructs a retained version-1 `SaSignerRemoved` audit entry.
     ///
-    /// Emitted by `SignersManager::remove_signer` after a successful on-chain
-    /// `remove_signer` invocation. `smart_account_redacted` MUST be the result
-    /// of `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current signer removals write [`Self::new_sa_signer_removed_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[must_use]
     pub fn new_sa_signer_removed(
         rule_id: u32,
@@ -1061,11 +1065,11 @@ impl AuditEntry {
         }
     }
 
-    /// Constructs a `SaThresholdChanged` audit entry.
+    /// Constructs a retained version-1 `SaThresholdChanged` audit entry.
     ///
-    /// Emitted by `SignersManager::set_threshold` after a successful on-chain
-    /// `set_threshold` invocation. `smart_account_redacted` MUST be the result
-    /// of `redact_strkey_first5_last5` applied before calling this constructor.
+    /// Current threshold updates write [`Self::new_sa_threshold_changed_v2`].
+    /// `smart_account_redacted` must be pre-redacted via
+    /// `redact_strkey_first5_last5` before calling this constructor.
     #[allow(
         clippy::too_many_arguments,
         reason = "irreducible per-entry constructor surface"
@@ -1492,11 +1496,12 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` and `deploy_address_redacted` MUST be
-    /// pre-redacted (first-5-last-5) at the call site.  `pinned_hash_first8`
-    /// and `observed_hash_first8` are the first-8 hex chars of the respective
-    /// 32-byte wasm hashes. `observed_executable` is the bounded summary of the
-    /// observed executable kind.
+    /// `smart_account_redacted` and `deploy_address_redacted` must be
+    /// pre-redacted (first-5-last-5) at the call site. `pinned_hash_first8` and
+    /// `observed_hash_first8` are the first eight bytes (16 lowercase hex
+    /// characters) of the respective 32-byte wasm hashes, or `"none"` when the
+    /// contract carries no wasm hash. `observed_executable` is the bounded
+    /// summary of the observed executable kind.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -1592,15 +1597,17 @@ impl AuditEntry {
     /// Constructs a `SaVerifierMigrated` audit entry.
     ///
     /// Emitted by `managers::verifiers::migrate_verifier` after a successful
-    /// on-chain verifier contract migration.  Records the source and destination
-    /// wasm hashes (first-8 hex chars each) and the redacted transaction hash.
+    /// on-chain verifier contract migration. Records the source and destination
+    /// wasm hashes (first eight bytes, 16 lowercase hex characters, or `"none"`)
+    /// and the redacted transaction hash.
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `from_hash_first8` and `to_hash_first8` are the first-8 hex
-    /// chars of the respective 32-byte wasm hashes.  `tx_hash_redacted` MUST be
-    /// pre-redacted (first-8-last-8) at the call site.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `from_hash_first8` and `to_hash_first8` are the first eight
+    /// bytes (16 lowercase hex characters) of the respective 32-byte wasm hashes,
+    /// or `"none"`. `tx_hash_redacted` must be pre-redacted (first-8-last-8) at
+    /// the call site.
     #[must_use]
     pub fn new_sa_verifier_migrated(
         rule_id: u32,
@@ -1644,9 +1651,10 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `verifier_hash_first8` is the first-8 hex chars of the
-    /// 32-byte verifier wasm hash.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `verifier_hash_first8` is the first eight bytes (16 lowercase
+    /// hex characters) of the 32-byte verifier wasm hash, or `""` when none is
+    /// available.
     #[must_use]
     pub fn new_sa_verifier_diversification_override(
         rule_id: u32,
@@ -1695,9 +1703,9 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5) at the
-    /// call site.  `revoked_hash_first8` is the first-8 hex chars of the
-    /// 32-byte wasm hash.
+    /// `smart_account_redacted` must be pre-redacted (first-5-last-5) at the
+    /// call site. `revoked_hash_first8` is the first eight bytes (16 lowercase
+    /// hex characters) of the 32-byte wasm hash.
     #[must_use]
     pub fn new_sa_verifier_allowlist_advisory(
         rule_id: u32,
@@ -1991,16 +1999,16 @@ impl AuditEntry {
     /// Constructs a `PasskeyRegistered` audit entry.
     ///
     /// Emitted by `CredentialsManager::add_passkey` on completion (success or
-    /// non-success) of a WebAuthn registration ceremony. The constructor accepts
-    /// the raw `credential_id` bytes and applies the audit-log redaction
-    /// (first-5-last-5 base64url) internally; callers MUST NOT pre-redact.
+    /// non-success) of a WebAuthn registration ceremony. The constructor takes
+    /// the credential ID as a base64url string and redacts it itself, so callers
+    /// pass it unredacted.
     ///
     /// # Redaction
     ///
-    /// The `credential_id_redacted` field stores `"<head>...<tail>"` where
-    /// `<head>` is the first 5 base64url characters of the credential ID and
-    /// `<tail>` is the last 5. The full credential ID and public-key bytes are
-    /// never written to the audit log.
+    /// `credential_id_redacted` applies `redact_first5_last5`: an ID of ten or
+    /// more characters is stored as its first five and last five characters
+    /// around `...`, and a shorter value is stored unchanged. Public-key bytes
+    /// are not stored in this entry.
     #[must_use]
     pub fn new_passkey_registered(
         credential_name: impl Into<String>,
@@ -2066,12 +2074,14 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `credential_id_redacted`: first-5-last-5 of `credential_id_b64url`.
-    /// `smart_account_redacted`: first-5-last-5 of `smart_account`.
-    /// `auth_digest_redacted`: first-5-last-5 of `auth_digest_hex`.
-    /// Neither full credential ID, smart account strkey, nor signature bytes
-    /// appear in the log.  Callers MUST pass the raw (non-pre-redacted) values;
-    /// this constructor is the single redaction point.
+    /// `credential_id_redacted` and `auth_digest_redacted` apply
+    /// `redact_first5_last5`: values of ten or more characters are stored as
+    /// their first five and last five characters around `...`, and shorter
+    /// values are stored unchanged. `smart_account_redacted` applies
+    /// [`RedactedStrkey::from_full`]: a strkey longer than ten characters is
+    /// stored as its first five and last five characters around `...`, and one
+    /// of ten or fewer characters as `G...?`. Signature bytes are not stored.
+    /// Callers pass unredacted values; this constructor performs the redaction.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -3270,6 +3280,9 @@ impl AuditEntry {
     }
 
     /// Constructs the forensic record of an acknowledged outbox loss.
+    ///
+    /// Sets `truncated` to `true` when `reason` is shortened to the
+    /// recorded-string bound.
     #[must_use]
     pub fn new_audit_outbox_loss_acknowledged(
         expected_rows: u64,
@@ -3641,31 +3654,40 @@ impl AuditEntry {
 
     /// Constructs a `SaMulticallUnregisteredForce` audit entry.
     ///
-    /// Emitted by `smart-account unregister-multicall --force` BEFORE any file mutation.
-    /// Raw field values from the TOML file are included without validation; each is
-    /// truncated to 64 characters.
+    /// Emitted by `smart-account unregister-multicall --force` before any file
+    /// mutation. Raw field values from the TOML file are included without
+    /// validation; each is truncated to 64 bytes.
     ///
     /// # Truncation (per-field cap)
     ///
-    /// - `prior_address_raw`, truncated to 64 chars; `prior_address_raw_truncated`
+    /// - `prior_address_raw`, truncated to 64 bytes; `prior_address_raw_truncated`
     ///   indicates whether truncation occurred.
-    /// - `prior_wasm_sha256_raw`, truncated to 64 chars; `prior_wasm_sha256_raw_truncated`
-    ///   indicates whether truncation occurred.
-    /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated` set when more.
+    /// - `prior_wasm_sha256_raw`, truncated to 64 bytes;
+    ///   `prior_wasm_sha256_raw_truncated` indicates whether truncation occurred.
+    /// - `load_warnings`, capped at 32 entries; `load_warnings_truncated` is set
+    ///   when more were supplied.
     ///
-    /// # Post-serialisation size guard (sentinel-row fallback)
+    /// # Post-serialization size guard (sentinel-row fallback)
     ///
-    /// After per-field truncation the constructor serialises the entry and checks
+    /// After per-field truncation the constructor serializes the entry and checks
     /// whether its JSON length exceeds [`MAX_ENTRY_BYTES`] (4 096 bytes). If it
     /// does, the entry is rebuilt as a sentinel row:
     ///
     /// 1. `prior_address_raw` and `prior_wasm_sha256_raw` are replaced by
-    ///    `"<oversized>"`, and the `_truncated` flags are set `true`.
-    /// 2. `load_warnings` is iteratively drained (last entry per iteration)
-    ///    until the serialised size fits within `MAX_ENTRY_BYTES`.
-    /// 3. The outer `AuditEntry::truncated` flag is set `true`.
+    ///    `"<oversized>"`, and their `_truncated` flags are set to `true`.
+    /// 2. `load_warnings` is drained from the end until the serialized row fits
+    ///    within [`MAX_ENTRY_BYTES`] or no warnings remain.
+    /// 3. The outer `AuditEntry::truncated` flag is set to `true`.
     ///
-    /// Callers MUST NOT pre-truncate; this constructor applies all truncation.
+    /// The returned row can still exceed [`MAX_ENTRY_BYTES`], because this
+    /// constructor does not bound `network_safename` or `request_id`. Callers
+    /// must not pre-truncate; this constructor applies all truncation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prior_address_raw_full` or `prior_wasm_sha256_raw_full` exceeds
+    /// 64 bytes and byte 64 lies inside a multi-byte UTF-8 character, because the
+    /// cut is a byte slice.
     #[must_use]
     pub fn new_sa_multicall_unregistered_force(
         network_safename: impl Into<String>,
@@ -4360,20 +4382,20 @@ impl AuditEntry {
         serde_json::to_writer(writer, &body)
     }
 
-    /// Truncates `arg_keys` to fit within the `MAX_ENTRY_BYTES` budget.
+    /// Caps `arg_keys` at [`MAX_ARG_KEYS`] and trims it toward [`MAX_ENTRY_BYTES`].
     ///
-    /// Called by the writer before serialising if the initial estimate exceeds
-    /// the per-entry byte limit.  Sets `arg_keys_truncated` when truncation
-    /// occurs.  Sets `truncated = true` if any key was dropped.
-    ///
-    /// Distinguishes serialisation errors (returned as `Err`) from oversized
-    /// entries (handled by dropping keys).
+    /// `commit_append` calls this function for every row it appends. It first
+    /// caps the key count at [`MAX_ARG_KEYS`], then drops keys from the end
+    /// while the serialized entry exceeds [`MAX_ENTRY_BYTES`].
+    /// `arg_keys_truncated` counts keys dropped by either limit, and `truncated`
+    /// is set whenever any key is dropped. When no key is left and the entry
+    /// still exceeds [`MAX_ENTRY_BYTES`], it sets `truncated` to `true`, logs a
+    /// warning, and returns `Ok(())`.
     ///
     /// # Errors
     ///
     /// Returns a `serde_json::Error` only when `serde_json::to_vec` fails for
-    /// a reason other than the entry being too large (e.g. a non-serialisable
-    /// value in the entry).
+    /// a reason other than size.
     pub fn truncate_arg_keys_if_needed(&mut self) -> Result<(), serde_json::Error> {
         // First apply the hard cap on count.
         if self.arg_keys.len() > MAX_ARG_KEYS {
@@ -4480,8 +4502,10 @@ fn validate_plugin_name(plugin_name: &str) -> Result<(), ValidationError> {
 
 /// Apply `decision_reason` redaction.
 ///
-/// - Stellar G/C/T/M/P strkeys: first-5-last-5.
-/// - 64-char hex transaction hashes: first-8-last-8.
+/// - Any strkey that `audit_log::redact` validates as one of the kinds it
+///   accepts is reduced to its first and last five characters; prefix-only text
+///   stays unchanged.
+/// - 64-char lowercase hex transaction hashes: first-8-last-8.
 ///
 /// Returns the redacted string.
 #[must_use]

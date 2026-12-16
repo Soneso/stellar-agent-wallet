@@ -8,10 +8,17 @@
 //!
 //! # Files
 //!
-//! Three files sit beside `<audit_log_path>`:
+//! Six files sit beside `<audit_log_path>` during normal operation:
 //!
-//! - `<audit_log_path>.outbox`: JSON lines, mode `0600` on Unix. A line holds
-//!   a serialized [`AuditEntry`] or a tagged row. Each entry keeps its timestamp.
+//! - `<audit_log_path>.outbox`: JSON lines, mode `0600` on Unix. Holds
+//!   generation lines (`{"k":"gen",...}`), all-zero-tag drain fence lines,
+//!   serialized [`AuditEntry`] rows, or tagged operator rows. Each entry keeps
+//!   its timestamp.
+//! - `<audit_log_path>.outbox.next`: temporary staging file written and synced
+//!   before replacing `<audit_log_path>.outbox` during compaction and drain.
+//! - `<audit_log_path>.outbox.evidence.0` and
+//!   `<audit_log_path>.outbox.evidence.1`: dual-slot tagged consent-evidence
+//!   image files maintained under owner state.
 //! - `<audit_log_path>.outbox.lock`: the lock every append and every drain
 //!   holds while it touches the outbox.
 //! - `<audit_log_path>.drain.lock`: held for its whole life by every writer
@@ -13764,8 +13771,8 @@ mod tests {
     fn storage_protocol_documents_owner_recovery() {
         const DOC: &str = include_str!("../../../../docs/maintainers/audit-log-recovery.md");
         for sentence in [
-            "Any authenticated image above the committed generation proves an older owner entry, and the next keyed read recommits the newest one.",
-            "Two distinct authenticated images of that generation refuse with `owner rollback`.",
+            "Any authenticated image of the owner's scope above the committed generation proves an older owner entry, and the next keyed read recommits the newest one.",
+            "Two distinct authenticated images of the owner's scope at that generation refuse with `owner rollback`.",
             "Restore the most recent trusted owner value at its `-owner` account with the platform keyring tool, then retry a keyed acquisition.",
             "Never fabricate an owner value or erase an evidence file.",
         ] {

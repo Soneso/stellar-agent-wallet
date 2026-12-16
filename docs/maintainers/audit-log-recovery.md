@@ -566,8 +566,8 @@ Its `e` commits the evidence generation and the head of one file, and the value 
 Initialization turns each recent digest of a version 1 owner into a migration pin, and a pin never counts as delivery.
 Both files receive the initial image, written and synced, before the owner value is stored.
 A read of the committed image writes nothing.
-Any authenticated image above the committed generation proves an older owner entry, and the next keyed read recommits the newest one.
-Two distinct authenticated images of that generation refuse with `owner rollback`.
+Any authenticated image of the owner's scope above the committed generation proves an older owner entry, and the next keyed read recommits the newest one.
+Two distinct authenticated images of the owner's scope at that generation refuse with `owner rollback`.
 An image that matches no committed head refuses with `head`, and an older image never stands in for it.
 A missing or version 1 owner beside either evidence file refuses with `evidence image without owner`.
 A drain under such an owner defers a selected batch that holds a consent row and leaves its bytes unchanged; a batch without consent rows still delivers.
@@ -696,7 +696,7 @@ A newer authenticated source image is committed to the source owner first, while
 The successor then receives the complete source owner, so records, floor, slot paths, and scope carry over unchanged.
 Ordinary evidence reads and mutations refuse with the detail sub-code `audit.carrier_binding_incomplete` while a stage exists or successor owner state waits.
 `audit verify` authenticates both evidence files under the one stored key it reads and changes no file or protected item.
-Verification reports a newer authenticated image with `owner recommit required`; the next keyed evidence query or drain recommits it.
+Verification reports a newer authenticated image of the owner's scope with `owner recommit required`; the next keyed evidence query or drain recommits it.
 Neither binding nor verification uses the old-key exception of the rotation fence.
 An uninitialized log refuses evidence mutations with `evidence not initialized`.
 
@@ -745,8 +745,8 @@ No command restores an owner value. Never fabricate an owner value or erase an e
 `audit acknowledge-outbox-loss` handles a classified queue loss and cannot clear an evidence refusal.
 `audit reanchor` repairs the log anchor, not the owner value.
 
-**Consumer boundary.** The active trusted owner selects the authenticated evidence image; a unique newest authenticated image can be recommitted across generation gaps.
-Distinct images at the highest newer generation refuse as `owner rollback`.
+**Consumer boundary.** The active trusted owner selects the authenticated evidence image; a unique newest authenticated image of the owner's scope can be recommitted across generation gaps.
+Distinct images of the owner's scope at the highest newer generation refuse as `owner rollback`.
 An absent owner or an editable inbox never proves delivery.
 The authenticated window retains the full approval identity and explicit direct or queued provenance outside the releasable payload.
 Classification binds these facts, signed clocks, subject convention, and receipt digest to an already verified witness.

@@ -175,7 +175,8 @@ impl EvidenceImage {
     }
 
     /// The first image of a scope: generation one, zero predecessor, floor
-    /// zero, and `records` sorted by identity with duplicates merged.
+    /// zero, and `records` stably sorted by identity with later duplicate
+    /// identities discarded without merging fields.
     pub(super) fn initial(scope: [u8; 32], mut records: Vec<EvidenceRecord>) -> Self {
         records.sort_by_key(|record| record.identity);
         records.dedup_by(|a, b| a.identity == b.identity);
@@ -407,10 +408,12 @@ pub(super) enum Selected {
 ///
 /// # Errors
 ///
-/// The static reason: `owner rollback` for two distinct newest images,
-/// `scope` for a committed image of another scope, `head` when tag-valid
-/// images exist but none is committed, the first slot's own reason, or
-/// `missing image`.
+/// Returns `owner rollback` when distinct authenticated images of the owner's
+/// scope share the highest generation above `generation`, or `scope` for a
+/// committed image of another scope. Returns `head` when tag-valid images
+/// exist with none committed. Otherwise returns the first non-missing slot's
+/// decode error (`length`, `tag`, or `layout`), or `missing image` when both
+/// slots are absent.
 pub(super) fn select(
     slots: &[Option<Vec<u8>>; 2],
     generation: u64,

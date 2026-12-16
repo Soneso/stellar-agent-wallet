@@ -11,8 +11,9 @@
 const STANDARD_STRKEY_LEN: usize = 56;
 const MUXED_STRKEY_LEN: usize = 69;
 
-/// Replace public, contract, pre-auth-tx, muxed-account, and signed-payload
-/// strkeys with first-5 + `...` + last-5 redaction in `input`.
+/// Replaces each substring in `input` that `stellar_strkey` validates as one of
+/// the kinds this function's match accepts with its first five characters,
+/// `...`, and its last five.
 ///
 /// # Returns
 ///
