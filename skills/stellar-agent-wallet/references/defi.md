@@ -81,7 +81,8 @@ Before signing, each one:
    for the ledger rules.
 
 These commands do not accept `--output`; they always emit JSON. The `pool`
-subcommands accept `--output` (`json` or `table`) and emit JSON for both values.
+subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both
+values.
 
 Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
@@ -236,7 +237,7 @@ seed, used to submit transactions concurrently. It is not a DeFi venue. Channel
 accounts derive deterministically at the SEP-5 path `m/44'/148'/<index>'`. The
 pool master seed lives only in the OS keyring; channel private keys are never
 persisted and are re-derived on demand. The `pool` subcommands accept
-`--output` (`json` or `table`) and emit JSON for both values.
+`--output` (`json` or `table`). `pool init` emits JSON for both values.
 
 ### `stellar-agent pool init`
 
@@ -313,11 +314,13 @@ initialized pool; otherwise refuses with `error.code` `internal.unexpected_state
 and message `pool.not_initialised:`. A channel whose sequence fetch fails omits
 the `sequence_number` field for that channel rather than failing the whole
 command. The result carries a `note` with the caveat stated under `pool status`.
+With `--output table`, the command prints a header and one line per channel,
+then the pool size and the note. An unread sequence number prints as `-`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--profile <NAME>` | Profile to load | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--output <FORMAT>` | `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | `json` or `table` | Optional | `json` |
 
 ```bash
 stellar-agent pool list --profile default
@@ -335,12 +338,13 @@ retry; resume retries only once the verified audit history holds its clear row.
 In a fresh CLI invocation `free == pool_size` and `in_flight == 0`. The result
 carries a note that `free` and `in_flight` reflect the persisted config of a
 stateless process, not a live allocator; do not read `in_flight: 0` as "safe to
-flood".
+flood". With `--output table`, the command prints one `name: value` line per
+field, with the fields of `pending` as `pending.<key>` and a null value as `-`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--profile <NAME>` | Profile to load | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--output <FORMAT>` | `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | `json` or `table` | Optional | `json` |
 
 ```bash
 stellar-agent pool status --profile default

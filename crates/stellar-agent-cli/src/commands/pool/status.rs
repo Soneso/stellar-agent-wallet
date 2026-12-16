@@ -13,15 +13,21 @@
 //! optional `pending` checkpoint naming the transaction hash and resume command.
 //! A pending checkpoint whose receipt is ambiguous also names the
 //! acknowledgement command that releases it.
+//!
+//! `--output table` prints one `name: value` line per field, with the fields of
+//! `pending` as `pending.<key>`. A null value prints as `-`.
+
+use std::io::Write;
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::envelope::OutputFormat;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::PoolInitialization;
 
+use super::{print_error, print_success};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::render_json;
+use crate::common::render::escape_for_terminal;
 use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool status`.
@@ -110,7 +116,30 @@ fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> O
     })
 }
 
+fn render_table(result: &PoolStatusResult) -> String {
+    let mut lines = vec![format!("initialised: {}", result.initialised)];
+    let pending = result.pending.as_ref().and_then(|value| value.as_object());
+    for (key, value) in pending.into_iter().flatten() {
+        let value = match value {
+            serde_json::Value::Null => "-".to_owned(),
+            serde_json::Value::String(text) => escape_for_terminal(text),
+            other => escape_for_terminal(&other.to_string()),
+        };
+        lines.push(format!("pending.{key}: {value}"));
+    }
+    lines.push(format!("pool_size: {}", result.pool_size));
+    lines.push(format!("free: {}", result.free));
+    lines.push(format!("in_flight: {}", result.in_flight));
+    lines.push(format!("note: {}", escape_for_terminal(result.note)));
+    lines.join("\n")
+}
+
 pub async fn run(args: &PoolStatusArgs) -> i32 {
+    run_to(args, &mut std::io::stdout()).await
+}
+
+/// [`run`] with its output stream injected, so a test can read the output.
+pub(super) async fn run_to(args: &PoolStatusArgs, out: &mut (dyn Write + Send)) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
@@ -120,8 +149,7 @@ pub async fn run(args: &PoolStatusArgs) -> i32 {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!(error = %e, "profile access refused");
-            render_json(&profile_access_envelope(&e));
-            return 1;
+            return print_error(out, &profile_access_envelope(&e), args.output);
         }
     };
 
@@ -155,6 +183,5 @@ pub async fn run(args: &PoolStatusArgs) -> i32 {
                concurrent-submission allocator",
     };
 
-    render_json(&Envelope::ok(result));
-    0
+    print_success(out, result, args.output, render_table)
 }
