@@ -2,12 +2,12 @@
 //!
 //! This module provides:
 //!
-//! - [`MlockRequired`] — the three-posture config enum (`true` / `"warn"` / `false`)
+//! - [`MlockRequired`]: the three-posture config enum (`true` / `"warn"` / `false`)
 //!   controlling how `mlock` failures are handled.
 //! - [`LockedSeed`]: a seed and its signing key in one page, pinned in RAM via
 //!   `region::lock` when the lock succeeds, with both zeroized on drop.
 //! - [`Wallet`]: clock-checked seed access, ownership transfer, and RAII disposal.
-//! - [`WalletLifecycleError`] — typed error taxonomy for all lifecycle failure
+//! - [`WalletLifecycleError`]: typed error taxonomy for all lifecycle failure
 //!   modes.
 //!
 //! # Mechanism overview
@@ -46,7 +46,7 @@
 //! [wallet]
 //! mlock_required = true      # default on Linux/macOS
 //! mlock_required = "warn"    # default on Windows; opt-in elsewhere
-//! mlock_required = false     # operator opt-out (accepts T6 swap-disclosure risk)
+//! mlock_required = false     # operator opt-out (accepts swap-disclosure risk)
 //! ```
 //!
 //! # Audit-log integration

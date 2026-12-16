@@ -1,6 +1,6 @@
 //! `MlockRequired` configuration enum for the short-in-memory-unlock window.
 //!
-//! Provides [`MlockRequired`] — the typed form of the TOML profile field
+//! Provides [`MlockRequired`]: the typed form of the TOML profile field
 //! `wallet.mlock_required = true | false | "warn"`.  Platform defaults differ:
 //! Linux and macOS default to `True` (fail-closed); Windows defaults to `Warn`
 //! (degraded-but-operable) because `VirtualLock` semantics on Windows impose
@@ -54,7 +54,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 /// // The default on the current platform:
 /// let default_posture = MlockRequired::default();
 ///
-/// // Round-trip through TOML strings:
+/// // JSON serialization and deserialization:
 /// let as_json = serde_json::to_string(&MlockRequired::True).unwrap();
 /// assert_eq!(as_json, "true");
 ///
@@ -86,7 +86,7 @@ pub enum MlockRequired {
     /// `mlock` is not attempted at all (operator opt-out).
     ///
     /// Use only on platforms where memory locking is unavailable AND the
-    /// operator explicitly accepts the residual T6 swap-disclosure risk.
+    /// operator explicitly accepts the residual swap-disclosure risk.
     /// The posture is set in the profile file and is not overlayable.
     False,
 }
@@ -118,11 +118,8 @@ impl Default for MlockRequired {
 // as the string "warn".  serde's standard enum deserialiser does not handle
 // that mixed shape, so we implement a custom visitor.
 //
-// The Serialize impl above handles the reverse direction: True → true (JSON
-// boolean), Warn → "warn" (JSON string), False → false (JSON boolean).
-// However, `#[serde(rename = "true")]` on an enum variant only affects string
-// tag serialisation, not native boolean serialisation.  To emit proper JSON
-// booleans we implement Serialize manually below.
+// The Serialize implementation below emits native booleans for True and False,
+// and the string "warn" for Warn.
 
 impl Serialize for MlockRequired {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>

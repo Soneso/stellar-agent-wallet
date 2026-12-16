@@ -43,3 +43,6 @@ pub const POOL_SHARE_TRUSTLINE_SUBENTRIES: i64 = 2;
 /// sub-stroop precision is not representable in the Stellar protocol.
 ///
 pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
+
+/// Maximum operations in a classic transaction, from Stellar-transaction.x `Transaction.operations<100>`.
+pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;

@@ -71,9 +71,7 @@ pub const MINIMUM_FLOOR: u64 = 10_000_000_000; // 1 000 XLM in stroops
 /// each of them.
 pub const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 60;
 
-// Compile-time assertion: locks MINIMUM_FLOOR to the correct value so that an
-// accidental change to the constant fails the build immediately rather than
-// silently raising the cross-check threshold and making it unreachable.
+// The cross-check floor is 1,000 XLM in stroops.
 const _: () = {
     assert!(
         MINIMUM_FLOOR == 10_000_000_000,
@@ -92,7 +90,7 @@ const _: () = {
 /// Manager).  The actual lookup is performed by
 /// `stellar-agent-network::keyring::load_entry`.
 ///
-/// **Never** includes the secret itself — only the addressing coordinates.
+/// **Never** includes the secret itself: only the addressing coordinates.
 /// This type is safe to persist in the profile TOML.
 ///
 /// # Examples
@@ -221,12 +219,8 @@ impl KeyringEntryRef {
     ///
     /// Entry name: `stellar-agent-owner-<profile>` / `default`.
     ///
-    /// This is the only writer of the coordinate both binaries invert to
-    /// recover a profile's own name, so the prefix comes from
-    /// [`OWNER_KEY_SERVICE_PREFIX`]
-    /// rather than a local literal. The example below pins the resulting value,
-    /// so a change to the constant surfaces here as a failing doctest rather
-    /// than as profiles the reconciliation refuses.
+    /// Both binaries recover the profile name from this coordinate using
+    /// [`OWNER_KEY_SERVICE_PREFIX`].
     ///
     /// # Examples
     ///
@@ -461,7 +455,7 @@ pub(crate) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PolicyEngineKind {
-    /// No-op policy engine — refuses all mainnet destructive operations.
+    /// No-op policy engine: refuses all mainnet destructive operations.
     ///
     /// Assigned explicitly by `migrate_v1_to_v2` so that profiles migrated
     /// from schema v1 retain the mainnet gate until the operator opts in to V1
@@ -485,7 +479,7 @@ pub enum PolicyEngineKind {
 }
 
 impl fmt::Display for PolicyEngineKind {
-    /// Renders the wire-format engine name (`"noop"` or `"v1"`) — the same
+    /// Renders the wire-format engine name (`"noop"` or `"v1"`): the same
     /// strings the TOML `[policy] engine` field and [`FromStr::from_str`]
     /// accept.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -574,7 +568,7 @@ pub struct PolicyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WalletConfig {
-    /// `mlock(2)` failure posture — see [`crate::wallet::MlockRequired`].
+    /// `mlock(2)` failure posture: see [`crate::wallet::MlockRequired`].
     ///
     /// Linux/macOS default to `True` (fail-closed); Windows defaults to
     /// `Warn` (degraded-but-operable).  Operators opting out of memory
@@ -640,7 +634,7 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// # Secret-material note
 ///
 /// No field in this struct holds a secret.  All `*_key_id` fields are
-/// [`KeyringEntryRef`] values — they name a keyring entry but never contain
+/// [`KeyringEntryRef`] values: they name a keyring entry but never contain
 /// the secret itself.
 ///
 /// # Examples
@@ -813,7 +807,7 @@ pub struct Profile {
     ///
     /// Lazy-mint semantics: migration populates this field with a
     /// default-derived name (`stellar-agent-audit-<profile>`).  No key
-    /// material is minted at migration time — key material is minted on the
+    /// material is minted at migration time: key material is minted on the
     /// first `rotate-audit-key` call (or on first write to the audit log if
     /// no rotation has occurred).
     pub audit_log_hash_chain_key_id: KeyringEntryRef,
@@ -846,7 +840,7 @@ pub struct Profile {
     ///
     /// A per-profile 32-byte HMAC key used to protect the local
     /// `stellar.toml` cache against post-fetch file-write tampering.
-    /// Rotating this key invalidates all cached `stellar.toml` entries —
+    /// Rotating this key invalidates all cached `stellar.toml` entries,
     /// operator must re-fetch after rotation.
     ///
     /// Lazy-mint semantics: `profile init` and migration populate this field
@@ -988,7 +982,7 @@ pub struct Profile {
     /// `None` (the default) means remote approval is off: `approve serve`
     /// stays bound to loopback regardless of any other flag. Configuring
     /// this block is necessary but not sufficient to expose the surface
-    /// beyond loopback — `approve serve --remote` additionally requires an
+    /// beyond loopback: `approve serve --remote` additionally requires an
     /// explicit process-level consent flag at start time, matching the
     /// `--confirm-*` pattern used for other risky-write exceptions. A
     /// profile alone cannot silently turn on network exposure.
@@ -1002,7 +996,7 @@ pub struct Profile {
     /// runtime, so an identity default would put the project's name and mark
     /// inside a third party's deployment.
     ///
-    /// This block cannot change what a page SAYS about a transaction — see
+    /// This block cannot change what a page SAYS about a transaction: see
     /// [`ServedPagesConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_pages: Option<ServedPagesConfig>,
@@ -1016,13 +1010,12 @@ pub struct Profile {
     /// rotate-policy-state-key` re-signs the file under the new key so
     /// accumulated history is not lost.
     ///
-    /// Absent from profiles written before this field existed: the loader
-    /// derives the conventional coordinate (`stellar-agent-policy-window-<profile>`)
-    /// from the profile name when the TOML omits it, so existing profile files
-    /// keep loading unchanged. Key material mints lazily on first store write.
+    /// Optional in TOML. When omitted, the loader derives the keyring coordinate
+    /// `stellar-agent-policy-window-<profile>` from the profile name.
+    /// Key material is created on the first store write.
     ///
     /// Resolved by the loader (mirroring `rpc_url` / `audit_log_path`), not by
-    /// a serde field default — the conventional coordinate is derived from the
+    /// a serde field default: the conventional coordinate is derived from the
     /// profile name, which is not available to a per-field serde default.
     pub policy_window_state_key_id: KeyringEntryRef,
 }
@@ -1266,7 +1259,7 @@ pub struct PoolInitSubmission {
 /// credential ID absent from this list is refused by the in-core gate
 /// regardless of what the HTTP layer verified.
 ///
-/// `rp_id` MUST be a DNS hostname, never an IP literal — WebAuthn Level 2
+/// `rp_id` MUST be a DNS hostname, never an IP literal: WebAuthn Level 2
 /// §5.1.2 forbids IP-literal Relying Party IDs.
 ///
 /// # Debug redaction
@@ -1338,7 +1331,7 @@ impl std::fmt::Debug for RemoteApprovalConfig {
 ///
 /// Stored as `[served_pages]` in the profile TOML via
 /// `Profile.served_pages: Option<ServedPagesConfig>`. Absent by default, and
-/// absent means neutral pages — never a fallback to the project's own name or
+/// absent means neutral pages: never a fallback to the project's own name or
 /// mark.
 ///
 /// ```toml
@@ -1351,7 +1344,7 @@ impl std::fmt::Debug for RemoteApprovalConfig {
 ///
 /// It changes the identity block only: the page title, the name above a card's
 /// heading, and the header bar's left-hand cell. It cannot change the page
-/// design, and it cannot reach the transaction-detail block — the amount, the
+/// design, and it cannot reach the transaction-detail block: the amount, the
 /// destination, the facts grid, the approve and reject controls, the caution
 /// line, and the expiry sentence are rendered from the approval entry alone.
 ///
@@ -1678,11 +1671,11 @@ impl Profile {
     /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     /// use std::time::Duration;
-    /// use stellar_agent_core::profile::schema::Profile;
+    /// use stellar_agent_core::profile::schema::{Profile, DEFAULT_SUBMIT_TIMEOUT_SECS};
     ///
     /// let mut p = Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct").build();
     /// p.submit_timeout_seconds = None;
-    /// assert_eq!(p.submit_timeout(), Duration::from_secs(60));
+    /// assert_eq!(p.submit_timeout(), Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS));
     ///
     /// p.submit_timeout_seconds = Some(15);
     /// assert_eq!(p.submit_timeout(), Duration::from_secs(15));
@@ -2834,25 +2827,21 @@ pub fn check_rpc_credential_endpoint(
     url: &str,
     placement: &RpcCredentialPlacement,
 ) -> Result<(), ProviderAttestationError> {
-    let reject = |field, reason| ProviderAttestationError { field, reason };
-    // Both callers parse the URL before: the loader through its endpoint
-    // checks, the write check through the loaded profile's merged URL. The
-    // branch is defensive, and it reports the insecure-endpoint reason
-    // because a URL that does not parse cannot show that it uses https.
+    // An unparseable URL cannot establish an HTTPS endpoint.
     let Ok(parsed) = Url::parse(url) else {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::InsecureCredentialEndpoint,
         ));
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::UserinfoWithCredential,
         ));
     }
     if parsed.scheme() != "https" && !is_loopback_endpoint(&parsed) {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::InsecureCredentialEndpoint,
         ));
@@ -2860,7 +2849,7 @@ pub fn check_rpc_credential_endpoint(
     if let RpcCredentialPlacement::Query { name } = placement
         && parsed.query_pairs().any(|(key, _)| key == name.as_str())
     {
-        return Err(reject(
+        return Err(attestation_err(
             role.placement_name_field(),
             ProviderAttestationRejection::InvalidQueryParameterName,
         ));
@@ -2891,13 +2880,12 @@ pub(crate) fn check_provider_credential(
     role_url: &str,
     wallet_refs: &[&KeyringEntryRef],
 ) -> Result<(), ProviderAttestationError> {
-    let reject = |field, reason| ProviderAttestationError { field, reason };
     check_rpc_credential_entry(credential)
-        .map_err(|reason| reject(role.credential_field(), reason))?;
+        .map_err(|reason| attestation_err(role.credential_field(), reason))?;
     check_rpc_credential_placement(placement)
-        .map_err(|reason| reject(role.placement_name_field(), reason))?;
+        .map_err(|reason| attestation_err(role.placement_name_field(), reason))?;
     if rpc_credential_entry_is_reserved(credential, wallet_refs) {
-        return Err(reject(
+        return Err(attestation_err(
             role.credential_field(),
             ProviderAttestationRejection::ReservedCredentialEntry,
         ));
@@ -3309,7 +3297,7 @@ impl ProfileBuilder {
     /// contract (refuses destructive operations on mainnet); it does NOT
     /// evaluate per-tx caps, per-period caps, counterparty allowlists,
     /// oracle staleness, or owner-signature validation.  Use this method only
-    /// when the `Noop` contract is sufficient for the deployment — see
+    /// when the `Noop` contract is sufficient for the deployment: see
     /// `crates/stellar-agent-core/src/policy/v1.rs` for the V1 evaluator's
     /// typed criteria.
     ///
@@ -3342,10 +3330,7 @@ impl ProfileBuilder {
 
     /// Overrides the `policy.engine` field to the supplied [`PolicyEngineKind`].
     ///
-    /// This is the general-purpose setter that complements [`Self::with_noop_engine`]
-    /// (which is retained as a convenience).  Prefer this method when callers want
-    /// to self-document their engine choice or be explicit against future default
-    /// changes.
+    /// [`Self::with_noop_engine`] sets the Noop engine.
     ///
     /// # Examples
     ///
@@ -3525,12 +3510,12 @@ pub struct StateDirError;
 /// Isolated builds require an absolute, marked `STELLAR_AGENT_HOME` directory and never consult the platform resolver.
 ///
 /// Platform roots (`directories` v6.0.0; verified against
-/// `directories-6.0.0/src/{lin,mac,win}.rs` — `ProjectDirs::from("", "Soneso",
+/// `directories-6.0.0/src/{lin,mac,win}.rs`: `ProjectDirs::from("", "Soneso",
 /// "stellar-agent").data_local_dir()`):
 ///
 /// - Linux: `$XDG_DATA_HOME/stellar-agent` (default
 ///   `~/.local/share/stellar-agent`). The `organization` qualifier
-///   (`"Soneso"`) is dropped by `directories` on Linux — only `application`
+///   (`"Soneso"`) is dropped by `directories` on Linux: only `application`
 ///   (`"stellar-agent"`) appears in the path.
 /// - macOS: `~/Library/Application Support/Soneso.stellar-agent`.
 /// - Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data`.
@@ -3569,7 +3554,9 @@ fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
+        // Windows File Attribute Constants: FILE_ATTRIBUTE_REPARSE_POINT.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return None;
         }
     }
@@ -3614,7 +3601,7 @@ pub fn sandboxed_override(variable: &str) -> Option<PathBuf> {
 
 /// Returns the OS-conventional audit-log file path for `profile_name`.
 ///
-/// `<canonical_data_root>/audit/<profile_name>.jsonl` — see
+/// `<canonical_data_root>/audit/<profile_name>.jsonl`: see
 /// [`canonical_data_root`] for the per-platform root.
 ///
 /// Production falls back to `./stellar-agent/audit/<profile_name>.jsonl` if the
@@ -3633,35 +3620,19 @@ pub fn sandboxed_override(variable: &str) -> Option<PathBuf> {
 /// # Panics
 /// Isolated builds panic when the marked sandbox is missing.
 #[must_use]
-#[allow(
-    clippy::panic,
-    reason = "isolated wallet paths require a marked sandbox"
-)]
 pub fn default_audit_log_path_for(profile_name: &str) -> PathBuf {
-    let file_name = format!("{}.jsonl", audit_log_file_stem(profile_name));
-    default_audit_log_dir()
-        .map(|dir| dir.join(&file_name))
-        .unwrap_or_else(|| {
-            #[cfg(any(test, feature = "test-helpers"))]
-            panic!("STELLAR_AGENT_TEST_STORAGE_ISOLATED: wallet state requires a marked STELLAR_AGENT_HOME");
-            #[cfg(not(any(test, feature = "test-helpers")))]
-            PathBuf::from("stellar-agent/audit").join(file_name)
-        })
-}
-
-fn default_audit_log_dir() -> Option<PathBuf> {
-    canonical_data_root().ok().map(|root| root.join("audit"))
+    default_profile_state_path("audit", profile_name, "jsonl")
 }
 
 /// Returns the OS-conventional policy-window-state file path for
 /// `profile_name`.
 ///
-/// `<canonical_data_root>/policy/<profile_name>.window` — see
-/// [`canonical_data_root`] for the per-platform root — mirroring
+/// `<canonical_data_root>/policy/<profile_name>.window`: see
+/// [`canonical_data_root`] for the per-platform root (mirroring
 /// [`default_audit_log_path_for`]'s per-profile file-naming convention (same
 /// `profile_name` sanitisation) with a sibling `policy/` leaf distinct from
 /// the `policies/` directory [`default_policy_dir`] returns for signed policy
-/// rule-set TOML files — this path holds accumulated runtime window state,
+/// rule-set TOML files): this path holds accumulated runtime window state,
 /// not policy configuration.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3670,24 +3641,25 @@ fn default_audit_log_dir() -> Option<PathBuf> {
 /// # Panics
 /// Isolated builds panic when the marked sandbox is missing.
 #[must_use]
+pub fn default_policy_window_state_path_for(profile_name: &str) -> PathBuf {
+    default_profile_state_path("policy", profile_name, "window")
+}
+
 #[allow(
     clippy::panic,
     reason = "isolated wallet paths require a marked sandbox"
 )]
-pub fn default_policy_window_state_path_for(profile_name: &str) -> PathBuf {
-    let file_name = format!("{}.window", audit_log_file_stem(profile_name));
-    default_policy_window_state_dir()
-        .map(|dir| dir.join(&file_name))
+fn default_profile_state_path(subdir: &str, profile_name: &str, ext: &str) -> PathBuf {
+    let file_name = format!("{}.{ext}", audit_log_file_stem(profile_name));
+    canonical_data_root()
+        .ok()
+        .map(|root| root.join(subdir).join(&file_name))
         .unwrap_or_else(|| {
             #[cfg(any(test, feature = "test-helpers"))]
             panic!("STELLAR_AGENT_TEST_STORAGE_ISOLATED: wallet state requires a marked STELLAR_AGENT_HOME");
             #[cfg(not(any(test, feature = "test-helpers")))]
-            PathBuf::from("stellar-agent/policy").join(file_name)
+            PathBuf::from(format!("stellar-agent/{subdir}")).join(file_name)
         })
-}
-
-fn default_policy_window_state_dir() -> Option<PathBuf> {
-    canonical_data_root().ok().map(|root| root.join("policy"))
 }
 
 /// Reduces `profile_name` to a file stem that is safe on every platform.
@@ -3730,7 +3702,7 @@ fn audit_log_file_stem(profile_name: &str) -> String {
 ///
 /// Profile TOML files are stored as `<profile_dir>/<name>.toml`.
 ///
-/// `<canonical_data_root>/profiles` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/profiles`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3748,7 +3720,7 @@ pub fn default_profile_dir() -> Result<PathBuf, StateDirError> {
 ///
 /// Owner-signed policy TOML files are stored as `<policy_dir>/<profile_name>.toml`.
 ///
-/// `<canonical_data_root>/policies` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/policies`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3768,11 +3740,11 @@ pub fn default_policy_dir() -> Result<PathBuf, StateDirError> {
 /// `<approvals_dir>/<profile_name>.toml`.  The sidecar lock files are stored
 /// alongside as `<profile_name>.toml.lock`.
 ///
-/// `<canonical_data_root>/approvals` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/approvals`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
-/// In test builds or with `test-helpers`, [`canonical_data_root`] honours
-/// `STELLAR_AGENT_HOME`, placing approvals under `$STELLAR_AGENT_HOME/approvals`.
+/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
+/// see [`canonical_data_root`].
 ///
 /// # Errors
 ///
@@ -3784,10 +3756,17 @@ pub fn default_policy_dir() -> Result<PathBuf, StateDirError> {
 /// ```
 /// use stellar_agent_core::profile::schema::default_approval_dir;
 ///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
+/// # #[serial_test::serial]
+/// # fn main() {
+/// // Production resolves the platform data directory; isolated builds use a marked sandbox.
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
 /// if let Ok(dir) = default_approval_dir() {
 ///     assert!(dir.ends_with("approvals"));
 /// }
+/// # }
 /// ```
 pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("approvals"))
@@ -3798,7 +3777,7 @@ pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
 /// Per-profile passkey credential registries are stored as
 /// `<passkeys_dir>/<profile_name>.toml`.
 ///
-/// `<canonical_data_root>/passkeys` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/passkeys`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3814,10 +3793,17 @@ pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
 /// ```
 /// use stellar_agent_core::profile::schema::default_passkeys_dir;
 ///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
+/// # #[serial_test::serial]
+/// # fn main() {
+/// // Production resolves the platform data directory; isolated builds use a marked sandbox.
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
 /// if let Ok(dir) = default_passkeys_dir() {
 ///     assert!(dir.ends_with("passkeys"));
 /// }
+/// # }
 /// ```
 pub fn default_passkeys_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("passkeys"))
@@ -3825,13 +3811,16 @@ pub fn default_passkeys_dir() -> Result<PathBuf, StateDirError> {
 
 /// Returns the OS-conventional toolsets root directory.
 ///
-/// `<canonical_data_root>/toolsets` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/toolsets`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
 /// Toolset packages are installed as one sub-directory per package under this
 /// root.  The `stellar-agent-toolsets-install` crate resolves this path once
 /// per install/uninstall operation and never trusts caller-supplied path
 /// arguments for the root.
+///
+/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
+/// see [`canonical_data_root`].
 ///
 /// # Errors
 ///
@@ -3843,10 +3832,17 @@ pub fn default_passkeys_dir() -> Result<PathBuf, StateDirError> {
 /// ```
 /// use stellar_agent_core::profile::schema::default_toolsets_dir;
 ///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
+/// # #[serial_test::serial]
+/// # fn main() {
+/// // Production resolves the platform data directory; isolated builds use a marked sandbox.
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
 /// if let Ok(dir) = default_toolsets_dir() {
 ///     assert!(dir.ends_with("toolsets"));
 /// }
+/// # }
 /// ```
 pub fn default_toolsets_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("toolsets"))
@@ -3862,7 +3858,7 @@ pub fn default_toolsets_dir() -> Result<PathBuf, StateDirError> {
 /// to a pending wallet-controlled approval from a remote device) and must
 /// never be conflated by sharing storage.
 ///
-/// `<canonical_data_root>/operator-approval-credentials` — see
+/// `<canonical_data_root>/operator-approval-credentials`: see
 /// [`canonical_data_root`] for the per-platform root.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3878,10 +3874,17 @@ pub fn default_toolsets_dir() -> Result<PathBuf, StateDirError> {
 /// ```
 /// use stellar_agent_core::profile::schema::default_operator_approval_credentials_dir;
 ///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
+/// # #[serial_test::serial]
+/// # fn main() {
+/// // Production resolves the platform data directory; isolated builds use a marked sandbox.
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
 /// if let Ok(dir) = default_operator_approval_credentials_dir() {
 ///     assert!(dir.ends_with("operator-approval-credentials"));
 /// }
+/// # }
 /// ```
 pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("operator-approval-credentials"))
@@ -3890,16 +3893,6 @@ pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirEr
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
-
-// Compile-time assertion: MINIMUM_FLOOR must equal 1 000 XLM in stroops
-// (10^10 = 10_000_000 stroops/XLM × 1_000 XLM).  Guards against accidental
-// changes to the constant that would silently raise the cross-check threshold.
-const _: () = {
-    assert!(
-        MINIMUM_FLOOR == 10_000_000_000,
-        "MINIMUM_FLOOR must be 10_000_000_000 (1 000 XLM in stroops = 10^10)"
-    );
-};
 
 /// Sentinel URLs for the endpoint-rule tests of the profile modules.
 ///
@@ -4649,7 +4642,10 @@ mod tests {
         let mut p = make_testnet_profile();
         p.submit_timeout_seconds = None;
         assert_eq!(DEFAULT_SUBMIT_TIMEOUT_SECS, 60);
-        assert_eq!(p.submit_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(
+            p.submit_timeout(),
+            std::time::Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS)
+        );
 
         p.submit_timeout_seconds = Some(7);
         assert_eq!(p.submit_timeout(), std::time::Duration::from_secs(7));
@@ -4899,8 +4895,7 @@ mod tests {
         assert_eq!(policy_dir, dir.path().join("policies"));
     }
 
-    /// `default_passkeys_dir` returns a path ending with the `passkeys`
-    /// component and uses the OS-conventional project-dirs base.
+    /// The marked sandbox supplies the root; the directory has a `passkeys` leaf.
     ///
     /// `#[serial]`: `default_passkeys_dir` honours the process-global
     /// `STELLAR_AGENT_HOME` override; serialising avoids a race against
@@ -5087,7 +5082,6 @@ mod tests {
 
         let dbg = format!("{p:?}");
 
-        // The raw credential-bearing URLs must not appear.
         assert!(
             !dbg.contains("secret-password"),
             "rpc_url credentials must be redacted from Debug output; got: {dbg}"
@@ -5100,7 +5094,7 @@ mod tests {
             !dbg.contains("SENTINEL-ORACLE"),
             "oracle URL must be redacted: {dbg}"
         );
-        // The redaction placeholder must appear.
+
         assert!(
             dbg.contains("[redacted]"),
             "Debug output must contain '[redacted]' placeholder; got: {dbg}"
@@ -5114,9 +5108,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let p = make_testnet_profile();
-        // secondary_rpc_url is None on a freshly built profile.
         let dbg = format!("{p:?}");
-        // Debug for Option<_>.map(|_| "[redacted]") when None renders as None.
         assert!(
             dbg.contains("secondary_rpc_url: None"),
             "secondary_rpc_url None must render as None in Debug; got: {dbg}"
@@ -5151,7 +5143,7 @@ mod tests {
         }
     }
 
-    // ── ProfileBuilder setters not yet tested ─────────────────────────────────
+    // ── ProfileBuilder setters ────────────────────────────────────────────────
 
     #[test]
     #[serial_test::serial]
@@ -5563,7 +5555,7 @@ mod tests {
     // ── OS-conventional directory helpers ─────────────────────────────────────
 
     /// An unset `audit_log_path` resolves to the PER-PROFILE location the
-    /// field's contract documents — never a host-global shared file whose
+    /// field's contract documents: never a host-global shared file whose
     /// hash-chained rows would interleave across profiles.
     #[test]
     #[serial_test::serial]
@@ -5733,7 +5725,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // Lowercase forms must also be treated as reserved.
+
         for name in &["con", "prn", "aux", "nul", "com1", "lpt9"] {
             let path = default_audit_log_path_for(name);
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -5753,7 +5745,7 @@ mod tests {
         // `$` is outside `[A-Za-z0-9_-]`, so `CONIN$` sanitises to `CONIN_`,
         // which names no device on any platform. The validator's exact-match
         // console refusal therefore has nothing to answer on this path, and
-        // this pins that the sanitiser — not that refusal — is what makes it so.
+        // this pins the sanitiser's result.
         for (name, expected) in [("CONIN$", "CONIN_"), ("CONOUT$", "CONOUT_")] {
             let path = default_audit_log_path_for(name);
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -5771,7 +5763,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // Names that look similar but are not reserved must not be prefixed.
+
         for name in &[
             "connect",
             "prolog",
@@ -6221,17 +6213,21 @@ mod tests {
 
     #[test]
     fn rpc_credential_value_rules_apply_in_order() {
+        assert_eq!(MAX_RPC_CREDENTIAL_BYTES, 1024);
         assert_eq!(
             check_rpc_credential_value(""),
             Err(RpcCredentialDefect::Empty)
         );
-        assert_eq!(check_rpc_credential_value(&"a".repeat(1024)), Ok(()));
         assert_eq!(
-            check_rpc_credential_value(&"a".repeat(1025)),
+            check_rpc_credential_value(&"a".repeat(MAX_RPC_CREDENTIAL_BYTES)),
+            Ok(())
+        );
+        assert_eq!(
+            check_rpc_credential_value(&"a".repeat(MAX_RPC_CREDENTIAL_BYTES + 1)),
             Err(RpcCredentialDefect::TooLong)
         );
         assert_eq!(
-            check_rpc_credential_value(&format!("{}\n", "a".repeat(1100))),
+            check_rpc_credential_value(&format!("{}\n", "a".repeat(MAX_RPC_CREDENTIAL_BYTES + 76))),
             Err(RpcCredentialDefect::TooLong)
         );
         for value in ["a\nb", "a\tb", "\u{7f}", "a\u{0}", "\r"] {

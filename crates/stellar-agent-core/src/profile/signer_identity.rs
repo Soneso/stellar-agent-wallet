@@ -19,6 +19,9 @@ pub const SIGNER_IDENTITY_VERSION: u32 = 2;
 /// The identity record's supported signing role.
 pub const SIGNER_IDENTITY_ROLE_AGENT: &str = "agent";
 
+// A version 1 record holds exactly the fields v, public_key, and role.
+const SIGNER_IDENTITY_V1_FIELD_COUNT: usize = 3;
+
 /// The profile and optional owner served by the enrolled signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerBinding {
@@ -186,7 +189,9 @@ impl SignerIdentityRecord {
         }
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(raw.trim()).map_err(|_| Error::Malformed)?;
-        if (wire.v == 1 && object.len() != 3) || object.values().any(serde_json::Value::is_null) {
+        if (wire.v == 1 && object.len() != SIGNER_IDENTITY_V1_FIELD_COUNT)
+            || object.values().any(serde_json::Value::is_null)
+        {
             return Err(Error::Malformed);
         }
         let public_key = stellar_strkey::ed25519::PublicKey::from_string(&wire.public_key)

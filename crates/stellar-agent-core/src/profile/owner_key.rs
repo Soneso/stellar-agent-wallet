@@ -42,19 +42,10 @@ pub enum OwnerKeyDecodeError {
 /// Returns [`OwnerKeyDecodeError::OlderForm`] for 32-byte URL-safe base64,
 /// or [`OwnerKeyDecodeError::Undecodable`] for any other value.
 pub fn decode_owner_public_key(raw: &str) -> Result<[u8; 32], OwnerKeyDecodeError> {
-    let trimmed = raw.trim();
-    if let Ok(strkey) = stellar_strkey::ed25519::PublicKey::from_string(trimmed) {
-        return Ok(strkey.0);
+    match parse_owner_key(raw)? {
+        OwnerKeyWire::Strkey(key) => Ok(key),
+        OwnerKeyWire::OlderBase64(_) => Err(OwnerKeyDecodeError::OlderForm),
     }
-    let bytes = zeroize::Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(trimmed)
-            .map_err(|_| OwnerKeyDecodeError::Undecodable)?,
-    );
-    if bytes.len() == 32 {
-        return Err(OwnerKeyDecodeError::OlderForm);
-    }
-    Err(OwnerKeyDecodeError::Undecodable)
 }
 
 /// Reads an enrolled owner, distinguishing absence from unusable state.
@@ -98,14 +89,36 @@ pub fn read_enrolled_owner(profile: &Profile) -> Result<Option<[u8; 32]>, Wallet
     })
 }
 
-/// Reads either form for symmetric-key comparisons.
-fn owner_key_bytes_in_either_form(raw: &str) -> Option<[u8; 32]> {
+enum OwnerKeyWire {
+    Strkey([u8; 32]),
+    OlderBase64([u8; 32]),
+}
+
+fn parse_owner_key(raw: &str) -> Result<OwnerKeyWire, OwnerKeyDecodeError> {
     let trimmed = raw.trim();
     if let Ok(strkey) = stellar_strkey::ed25519::PublicKey::from_string(trimmed) {
-        return Some(strkey.0);
+        return Ok(OwnerKeyWire::Strkey(strkey.0));
     }
-    let bytes = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(trimmed).ok()?);
-    bytes.as_slice().try_into().ok()
+    let bytes = zeroize::Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| OwnerKeyDecodeError::Undecodable)?,
+    );
+    bytes
+        .as_slice()
+        .try_into()
+        .map(OwnerKeyWire::OlderBase64)
+        .map_err(|_| OwnerKeyDecodeError::Undecodable)
+}
+
+// The wallet's fingerprint format uses the first 16 bytes of its domain-separated SHA-256.
+const OWNER_KEY_FINGERPRINT_BYTES: usize = 16;
+
+/// Reads either form for symmetric-key comparisons.
+fn owner_key_bytes_in_either_form(raw: &str) -> Option<[u8; 32]> {
+    match parse_owner_key(raw).ok()? {
+        OwnerKeyWire::Strkey(key) | OwnerKeyWire::OlderBase64(key) => Some(key),
+    }
 }
 
 /// Identifies stored owner bytes without rendering a reversible encoding.
@@ -114,7 +127,10 @@ pub fn owner_key_fingerprint(key: &[u8; 32]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"stellar-agent-owner-key-fingerprint:v1");
     hash.update(key);
-    format!("sha256:{}", crate::hex::encode(&hash.finalize()[..16]))
+    format!(
+        "sha256:{}",
+        crate::hex::encode(&hash.finalize()[..OWNER_KEY_FINGERPRINT_BYTES])
+    )
 }
 
 /// Renders the stored form of an owner public key: its G-strkey.
@@ -328,6 +344,14 @@ mod tests {
     #[test]
     fn only_the_strkey_form_decodes() {
         assert_eq!(
+            decode_owner_public_key(&format!("  {}\n", encode_owner_public_key(&OWNER))),
+            Ok(OWNER)
+        );
+        assert_eq!(
+            decode_owner_public_key(&format!("  {}\n", URL_SAFE_NO_PAD.encode(OWNER))),
+            Err(OwnerKeyDecodeError::OlderForm)
+        );
+        assert_eq!(
             decode_owner_public_key(&encode_owner_public_key(&OWNER)),
             Ok(OWNER)
         );
@@ -359,7 +383,7 @@ mod tests {
         assert_ne!(fingerprint, owner_key_fingerprint(&[0x11; 32]));
         assert_ne!(
             fingerprint[7..],
-            crate::hex::encode(&Sha256::digest(OWNER)[..16])
+            crate::hex::encode(&Sha256::digest(OWNER)[..OWNER_KEY_FINGERPRINT_BYTES])
         );
     }
 

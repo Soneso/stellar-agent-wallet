@@ -293,12 +293,10 @@ pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<P
         path: path.clone(),
         source,
     };
-    let dir = path
-        .parent()
-        .ok_or_else(|| io(std::io::Error::other("marker path has no parent")))?;
-    std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = data_root.join("profiles");
+    std::fs::create_dir_all(&dir).map_err(io)?;
     let text = toml::to_string(marker)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(io)?;
     std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(io)?;
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(&path).map_err(|error| io(error.error))?;

@@ -2867,6 +2867,7 @@ mod tests {
     }
 
     use stellar_agent_core::error::WalletError;
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
     use stellar_agent_network::WebAuthnAssertion;
     use stellar_xdr::{
         AccountId, BytesM, ContractExecutable, ContractId, ContractIdPreimage,
@@ -3392,7 +3393,7 @@ mod tests {
                 auth: auth_vecm,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![op].try_into().unwrap();
         let tx = Transaction {
             source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
             fee: 100,

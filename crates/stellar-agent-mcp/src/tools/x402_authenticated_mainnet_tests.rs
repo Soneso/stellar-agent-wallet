@@ -22,6 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use rmcp::model::CallToolResult;
@@ -661,7 +662,7 @@ fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize
     let value = |bytes: &[u8]| DataValue(BytesM::<64>::try_from(bytes.to_vec()).unwrap());
     let server_account = MuxedAccount::Ed25519(Uint256(server.verifying_key().to_bytes()));
     let nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 48]);
-    let operations: VecM<Operation, 100> = vec![
+    let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
         Operation {
             source_account: Some(MuxedAccount::Ed25519(Uint256(client_key))),
             body: OperationBody::ManageData(ManageDataOp {

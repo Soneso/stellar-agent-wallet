@@ -647,6 +647,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
     use stellar_xdr::{
         BytesM, DataValue, DecoratedSignature, Hash, Limits, ManageDataOp, Memo, MuxedAccount,
         Operation, OperationBody, Preconditions, SequenceNumber, Signature, SignatureHint, StringM,
@@ -779,7 +780,7 @@ mod tests {
             ops.push(op);
         }
 
-        let operations: VecM<Operation, 100> = ops.try_into().unwrap();
+        let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = ops.try_into().unwrap();
 
         let tx = Transaction {
             source_account: server_muxed,
@@ -1519,7 +1520,7 @@ mod tests {
         let client_muxed = MuxedAccount::Ed25519(Uint256(client.0));
         let server_muxed_src = MuxedAccount::Ed25519(Uint256(server.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -1633,7 +1634,7 @@ mod tests {
         // Build a fixture using extra_ops but put the bad op first manually.
         // Since build_fixture always builds the first op as ManageData, we
         // construct the full envelope directly.
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             // First op: BumpSequence — not ManageData
             Operation {
                 source_account: Some(server_muxed.clone()),
@@ -1718,7 +1719,7 @@ mod tests {
         let server_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
         let server_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             // source_account = None
             Operation {
                 source_account: None,
@@ -1913,7 +1914,7 @@ mod tests {
         let server_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
         let client_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(client.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -2000,7 +2001,7 @@ mod tests {
         let client_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(client.0));
         let server_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -2087,7 +2088,7 @@ mod tests {
         let client_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(client.0));
         let server_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -2182,7 +2183,7 @@ mod tests {
         let server_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
         let client_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(client.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -2320,7 +2321,7 @@ mod tests {
             ed25519: Uint256(client.0),
         });
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(muxed_client),
                 body: OperationBody::ManageData(ManageDataOp {
@@ -2416,7 +2417,7 @@ mod tests {
         let server_muxed2 = MuxedAccount::Ed25519(stellar_xdr::Uint256(server.0));
         let client_muxed = MuxedAccount::Ed25519(stellar_xdr::Uint256(client.0));
 
-        let ops: VecM<Operation, 100> = vec![
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
             Operation {
                 source_account: Some(client_muxed),
                 body: OperationBody::ManageData(ManageDataOp {

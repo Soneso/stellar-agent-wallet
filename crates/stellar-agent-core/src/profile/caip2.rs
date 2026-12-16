@@ -57,7 +57,6 @@ pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 
 /// assert_eq!(c.to_string(), "stellar:testnet");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Caip2 {
     /// Stellar testnet (`stellar:testnet`).
@@ -215,9 +214,9 @@ pub enum Caip2ParseError {
 ///
 /// # Errors
 ///
-/// - [`ChainIdValidationError::ParseError`] — `chain_id_arg` is not a
+/// - [`ChainIdValidationError::ParseError`]: `chain_id_arg` is not a
 ///   recognised CAIP-2 string.
-/// - [`ChainIdValidationError::Mismatch`] — the parsed chain ID does not
+/// - [`ChainIdValidationError::Mismatch`]: the parsed chain ID does not
 ///   match `profile.chain_id`.
 ///
 /// # Examples

@@ -35,6 +35,7 @@
 //! simulate response, which that scaffold does not surface.  It does NOT touch
 //! the `stellar-agent-smart-account` submit path or any shared primitive.
 
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
     ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount,
@@ -193,12 +194,11 @@ pub async fn count_wallet_auth_entries(
     // Dummy source account for the simulate.
     // G-strkey GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF decodes
     // to 32 zero bytes; confirmed via stellar-strkey's base32-checksum round-trip.
-    let operations: VecM<Operation, 100> =
-        vec![operation]
-            .try_into()
-            .map_err(|_| AuthGuardError::SimulateFailed {
-                reason: "operations VecM conversion failed (unexpected)".to_owned(),
-            })?;
+    let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![operation]
+        .try_into()
+        .map_err(|_| AuthGuardError::SimulateFailed {
+            reason: "operations VecM conversion failed (unexpected)".to_owned(),
+        })?;
 
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),

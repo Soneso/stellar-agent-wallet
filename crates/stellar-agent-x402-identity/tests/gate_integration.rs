@@ -39,6 +39,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -173,7 +174,7 @@ fn build_challenge_xdr(
         }),
     };
 
-    let ops: VecM<Operation, 100> = vec![first_op, web_auth_op]
+    let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![first_op, web_auth_op]
         .try_into()
         .expect("ops VecM<100>");
 

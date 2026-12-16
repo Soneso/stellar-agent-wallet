@@ -1,6 +1,6 @@
 //! Profile-name resolution, reconciliation, and path-component validation.
 //!
-//! Both binaries — `stellar-agent` and `stellar-agent-mcp` — select the profile
+//! Both binaries, `stellar-agent` and `stellar-agent-mcp`, select the profile
 //! they operate on from the same two inputs, in the same order, and both turn
 //! the resulting name into a filesystem path component. Keeping the resolver
 //! and the validator here means neither the resolution order nor the safe-name
@@ -16,8 +16,8 @@
 //!
 //! The resolver returns [`ResolvedProfileName`], carrying the name **and** the
 //! [`ProfileNameSource`] it came from. Callers that must behave differently for
-//! an explicitly-named profile — the MCP server refuses to fall back to its
-//! synthesised first-run profile when a name was given — key on the variant.
+//! an explicitly-named profile (the MCP server refuses to fall back to its
+//! synthesized first-run profile when a name was given) key on the variant.
 //! Comparing the resolved name against `"default"` is not equivalent: an
 //! explicit `--profile default` is a named profile, and treating it as
 //! unnamed reintroduces the fallback the refusal exists to prevent.
@@ -36,7 +36,7 @@
 //! apply. It lives here, beside the constructor of the coordinate it inverts,
 //! so the two cannot drift. The refusal is independent of
 //! `profile.policy.engine`: the derivations it guards run for every engine
-//! kind, so attaching it to a V1-only path would skip `Noop` profiles — the
+//! kind, so attaching it to a V1-only path would skip `Noop` profiles: the
 //! zero-ceremony configuration the getting-started flow recommends.
 //!
 //! The two surfaces do not lay their per-profile state out identically, so the
@@ -110,7 +110,7 @@ impl ProfileNameSource {
     ///
     /// Both [`Self::Flag`] and [`Self::Env`] are explicit; only [`Self::Default`]
     /// is not. This is the predicate the MCP server uses to decide whether a
-    /// missing profile file may be replaced by the synthesised first-run
+    /// missing profile file may be replaced by the synthesized first-run
     /// profile.
     #[must_use]
     pub fn is_explicit(self) -> bool {
@@ -200,6 +200,9 @@ pub fn resolve_profile_name(arg: Option<&str>) -> ResolvedProfileName {
 /// supplied.
 pub const PROFILE_ENV_VAR: &str = "STELLAR_AGENT_PROFILE";
 
+// The wallet's own bound for a profile name used as a path component.
+const MAX_PATH_COMPONENT_BYTES: usize = 64;
+
 /// Resolution table for [`resolve_profile_name`], with the environment read
 /// lifted out.
 ///
@@ -208,10 +211,7 @@ pub const PROFILE_ENV_VAR: &str = "STELLAR_AGENT_PROFILE";
 /// code under Rust 2024. Only the seed-page allocation module may allow it.
 fn resolve_from_parts(arg: Option<&str>, env_value: Option<String>) -> ResolvedProfileName {
     if let Some(name) = arg {
-        return ResolvedProfileName {
-            name: name.to_owned(),
-            source: ProfileNameSource::Flag,
-        };
+        return ResolvedProfileName::from_flag(name);
     }
     match env_value {
         Some(name) => ResolvedProfileName {
@@ -270,18 +270,18 @@ fn resolve_from_parts(arg: Option<&str>, env_value: Option<String>) -> ResolvedP
 /// ```text
 /// validate_path_component_ascii_safe("default")   // Ok(())
 /// validate_path_component_ascii_safe("alice-prod") // Ok(())
-/// validate_path_component_ascii_safe("../etc")    // Err — path traversal
-/// validate_path_component_ascii_safe("..")        // Err — reserved name
-/// validate_path_component_ascii_safe("")          // Err — empty
-/// validate_path_component_ascii_safe("-x")        // Err — leading '-'
-/// validate_path_component_ascii_safe("nul.toml")  // Err — Windows device
-/// validate_path_component_ascii_safe("CONIN$")    // Err — console device
+/// validate_path_component_ascii_safe("../etc")    // Err: path traversal
+/// validate_path_component_ascii_safe("..")        // Err: reserved name
+/// validate_path_component_ascii_safe("")          // Err: empty
+/// validate_path_component_ascii_safe("-x")        // Err: leading '-'
+/// validate_path_component_ascii_safe("nul.toml")  // Err: Windows device
+/// validate_path_component_ascii_safe("CONIN$")    // Err: console device
 /// ```
 pub fn validate_path_component_ascii_safe(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Err("must not be empty");
     }
-    if s.len() > 64 {
+    if s.len() > MAX_PATH_COMPONENT_BYTES {
         return Err("must be at most 64 characters");
     }
     if s == "." || s == ".." {
@@ -329,14 +329,14 @@ macro_rules! windows_device_table {
 ///
 /// `COM0`, `COM10`, and `LPT0` are absent because NT does not reserve them. The
 /// superscript `COM¹` / `COM²` / `COM³` forms are absent because both consumers
-/// of this table exclude non-ASCII input before reaching it — the validator by
+/// of this table exclude non-ASCII input before reaching it: the validator by
 /// its printable-ASCII rule, the path builders by mapping every character
 /// outside `[A-Za-z0-9_-]` to `_`.
 ///
 /// `CONIN$` and `CONOUT$` are not here. NT's DOS-device rule does not name them:
 /// the console layer resolves them on an exact, unprefixed name, with no
 /// truncation at `.` and no trailing-space trim, so matching them by stem would
-/// refuse `CONIN$.toml` — a name Windows treats as an ordinary file.
+/// refuse `CONIN$.toml`: a name Windows treats as an ordinary file.
 /// [`WINDOWS_CONSOLE_DEVICES`] carries them under the rule they actually follow.
 const WINDOWS_RESERVED_DEVICES: [(&str, &str); 22] = windows_device_table![
     "reserved";
@@ -347,7 +347,7 @@ const WINDOWS_RESERVED_DEVICES: [(&str, &str); 22] = windows_device_table![
 /// The console device names, paired with the refusal naming each one.
 ///
 /// Separate from [`WINDOWS_RESERVED_DEVICES`] because they resolve under a
-/// different rule — exact name, no truncation, no trimming — not because they
+/// different rule (exact name, no truncation, no trimming), not because they
 /// are a lesser class of device.
 const WINDOWS_CONSOLE_DEVICES: [(&str, &str); 2] =
     windows_device_table!["console"; "CONIN$", "CONOUT$"];
@@ -356,32 +356,29 @@ const WINDOWS_CONSOLE_DEVICES: [(&str, &str); 2] =
 /// `None` when it resolves to none.
 ///
 /// Windows resolves a reserved name to a device in any letter case and wherever
-/// the name sits in a path. NT reduces the name to the device it names by
-/// truncating at the first `.` or `:` and then stripping trailing spaces from
-/// what is left, and this comparison applies the two steps in that order.
+/// the name sits in a path. This comparison truncates at the first `.` and
+/// then strips trailing spaces from what is left, in that order.
 ///
 /// The order is the whole point. `"nul .toml"` ends in `l`, so trimming first
 /// would change nothing and the split would then yield `"nul "`, which matches
-/// no device — yet NT truncates it to `"nul "`, strips the space, and opens the
+/// no device: yet NT truncates it to `"nul "`, strips the space, and opens the
 /// device. Splitting first and trimming second answers every case a
 /// trim-then-split reading catches, plus that one.
 ///
-/// `:` is in the split set for the same parity reason. The validator refuses `:`
-/// earlier under its path-separator rule, so it can only be reached through the
-/// path builders, but a predicate that claims to answer "does NT resolve this to
-/// a device" has to truncate where NT truncates.
+/// [`validate_path_component_ascii_safe`] rejects `:` before this comparison.
+/// The path sanitizers replace `:` with `_` before consulting this table.
 ///
 /// This is the crate's single reserved-name table, and its two consumers answer
 /// differently: [`validate_path_component_ascii_safe`] refuses the name, while
 /// the audit-log and policy-window path builders in
-/// [`crate::profile::schema`] sanitise it by prefixing `_`. Reading one table is
+/// [`crate::profile::schema`] sanitize it by prefixing `_`. Reading one table is
 /// what keeps the two from disagreeing about what is reserved. The path builders
 /// pass a stem in which every character outside `[A-Za-z0-9_-]` has already
 /// become `_`, so for them neither the split nor the trim can fire.
 #[must_use]
 pub(crate) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str> {
     let truncated = name
-        .split_once(['.', ':'])
+        .split_once('.')
         .map_or(name, |(head, _)| head)
         .trim_end_matches(' ');
     WINDOWS_RESERVED_DEVICES
@@ -393,16 +390,16 @@ pub(crate) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str
 /// Returns the refusal for the Windows console device `name` IS, or `None` when
 /// it is neither.
 ///
-/// The whole name is compared, in any letter case, with no truncation at `.` or
-/// `:` and no trailing-space trim: that is how the console layer resolves
+/// The whole name is compared, in any letter case, with no truncation at `.`
+/// and no trailing-space trim: that is how the console layer resolves
 /// `CONIN$` and `CONOUT$`, and it is the difference from
 /// [`windows_reserved_device_refusal`]. `CONIN$.toml`, `CONIN$ `, and `myconin$`
 /// are ordinary files on Windows and stay valid profile names.
 ///
 /// The shape this guards is `<data_root>/counterparty/<profile>`, the one path a
 /// profile name reaches as a bare component. Every other derived path appends an
-/// extension — `<name>.toml`, `<stem>.jsonl`, `<stem>.window`,
-/// `<profile>-cert.pem` — which is exactly why a stem match would be the wrong
+/// extension (`<name>.toml`, `<stem>.jsonl`, `<stem>.window`,
+/// `<profile>-cert.pem`), which is exactly why a stem match would be the wrong
 /// rule here: it would refuse names that are unreachable as devices.
 ///
 /// The path builders in [`crate::profile::schema`] do not consult this and do
@@ -427,9 +424,6 @@ pub(crate) fn windows_console_device_refusal(name: &str) -> Option<&'static str>
 /// binaries recover the profile name by stripping this prefix, because the
 /// coordinate's `account` half is always the literal `"default"` and is
 /// therefore useless as a discriminator.
-///
-/// This is the single definition. A second copy in either binary would be a
-/// silent trust-anchor split the moment one of them changed.
 pub const OWNER_KEY_SERVICE_PREFIX: &str = "stellar-agent-owner-";
 
 /// Returns the profile name `profile`'s owner-key coordinate names, or `None`
@@ -475,7 +469,7 @@ pub fn derive_profile_name_from_owner_key(profile: &Profile) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProfileStateLayout {
-    /// Every per-profile store resolves through the derived name — the signed
+    /// Every per-profile store resolves through the derived name: the signed
     /// policy file, the pending-approval store, and the policy-window state
     /// among them. `stellar-agent-mcp`'s layout.
     DerivedThroughout,
@@ -585,8 +579,8 @@ impl std::fmt::Display for ProfileNameMismatch {
 /// derived from the loaded profile's `policy_owner_key_id.service`, or `None`
 /// when the two agree.
 ///
-/// Both binaries derive the name they use for per-profile state — the signed
-/// policy file, the pending-approval store, the policy-window state — from the
+/// Both binaries derive the name they use for per-profile state (the signed
+/// policy file, the pending-approval store, the policy-window state) from the
 /// profile's *contents* rather than from the name it was loaded under. When
 /// those two disagree, a profile loaded as `alice` reads `default`'s signed
 /// policy. Reconciling them before any of those derivations run is what keeps
@@ -598,7 +592,7 @@ impl std::fmt::Display for ProfileNameMismatch {
 ///
 /// The check is independent of `profile.policy.engine`. The name derivations it
 /// guards run for every engine kind, so attaching it to a V1 policy-engine path
-/// would skip `Noop` profiles — the zero-ceremony configuration the
+/// would skip `Noop` profiles: the zero-ceremony configuration the
 /// getting-started flow recommends, and precisely the case that reaches the
 /// approval-store derivation with no other guard in front of it.
 ///
@@ -968,8 +962,8 @@ mod tests {
 
     #[test]
     fn only_the_exact_console_device_name_is_rejected() {
-        // The console layer matches the whole name — no truncation at `.`, no
-        // trailing-space trim — so each of these is an ordinary file on Windows.
+        // The console layer matches the whole name (no truncation at `.`, no
+        // trailing-space trim), so each of these is an ordinary file on Windows.
         // They pass only if the console check is exact rather than stem-matched.
         for name in ["conin$.toml", "conin$ ", "myconin$", "conin$x", "conout$.x"] {
             assert!(
@@ -1022,7 +1016,7 @@ mod tests {
     fn the_path_builders_never_see_a_console_device_name() {
         // `audit_log_file_stem` maps `$` to `_`, so `CONIN$` reaches the path
         // builders as `CONIN_`. The console check is therefore the validator's
-        // alone, and the sanitising consumers cannot be affected by it.
+        // alone, and the sanitizing consumers cannot be affected by it.
         assert!(windows_console_device_refusal("CONIN$").is_some());
         assert!(windows_console_device_refusal("CONIN_").is_none());
         assert!(windows_reserved_device_refusal("CONIN$").is_none());
@@ -1058,14 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn the_predicate_truncates_at_a_colon_the_way_nt_does() {
-        // NT truncates at `:` as well as `.`, so an alternate-data-stream name
-        // resolves to the device in front of it. The validator refuses `:` under
-        // its path-separator rule before this runs, so the parity is pinned on
-        // the predicate itself — the surface the path builders share.
-        assert!(windows_reserved_device_refusal("nul:stream").is_some());
-        assert!(windows_reserved_device_refusal("nul :stream").is_some());
-        assert!(windows_reserved_device_refusal("connect:stream").is_none());
+    fn the_validator_refuses_colons_before_the_device_table() {
         assert!(
             validate_path_component_ascii_safe("nul:stream")
                 .expect_err("a name carrying ':' must be refused")
@@ -1122,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn public_entry_point_honours_the_arg_without_reading_the_environment() {
+    fn public_entry_point_gives_the_argument_precedence() {
         // Covers the wiring from `resolve_profile_name` into the table above
         // for the one arm that is independent of ambient environment state.
         let resolved = resolve_profile_name(Some("acme"));
@@ -1280,8 +1267,8 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         // The check must not be attached to the V1 policy-engine derivation:
-        // Noop profiles never reach it, yet the approval-store derivation —
-        // which resolves a mismatch to `default` — runs for every engine.
+        // Noop profiles never reach it, yet the approval-store derivation,
+        // which resolves a mismatch to `default`, runs for every engine.
         let mut profile = named_profile("default");
         profile.policy.engine = crate::profile::schema::PolicyEngineKind::Noop;
         let refusal = profile_name_mismatch_refusal(&profile, "alice")
@@ -1351,7 +1338,7 @@ mod tests {
             stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // The zero-config startup path loads or synthesises `default`; that
+        // The zero-config startup path loads or synthesizes `default`; that
         // profile must pass the reconciliation check unchanged.
         let profile = named_profile("default");
         assert_eq!(profile_name_mismatch_refusal(&profile, "default"), None);

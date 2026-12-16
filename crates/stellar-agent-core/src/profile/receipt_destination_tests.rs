@@ -24,6 +24,8 @@ fn destination_list() -> PaymentDestinations {
 #[test]
 fn payment_destinations_validate_their_shape() {
     use serde_json::json;
+    use crate::protocol_consts::MAX_TRANSACTION_OPERATIONS;
+    assert_eq!(MAX_TRANSACTION_OPERATIONS, 100);
     assert!(PaymentDestinations::None.is_valid());
     let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
     assert_eq!(PaymentDestinations::from_stored(&json!(contract)), PaymentDestinations::Single(contract.into()));
@@ -36,9 +38,9 @@ fn payment_destinations_validate_their_shape() {
         unreachable!()
     };
     assert!(PaymentDestinations::PerOperation(entries.clone()).is_valid());
-    entries[1].operation = 99;
+    entries[1].operation = MAX_TRANSACTION_OPERATIONS - 1;
     assert!(PaymentDestinations::PerOperation(entries.clone()).is_valid());
-    entries[1].operation = 100;
+    entries[1].operation = MAX_TRANSACTION_OPERATIONS;
     assert!(!PaymentDestinations::PerOperation(entries.clone()).is_valid());
     entries[1].operation = 0;
     assert!(!PaymentDestinations::PerOperation(entries.clone()).is_valid());
@@ -48,7 +50,7 @@ fn payment_destinations_validate_their_shape() {
     entries[0].destination = destination_muxed(0);
     entries[1].destination = destination_muxed(0);
     assert!(!PaymentDestinations::PerOperation(entries).is_valid());
-    let entries: Vec<_> = (0..100)
+    let entries: Vec<_> = (0..MAX_TRANSACTION_OPERATIONS)
         .map(|operation| OperationDestination {
             operation,
             destination: destination_muxed(u64::from(operation)),
@@ -57,7 +59,7 @@ fn payment_destinations_validate_their_shape() {
     assert!(PaymentDestinations::PerOperation(entries.clone()).is_valid());
     let mut too_many = entries;
     too_many.push(OperationDestination {
-        operation: 100,
+        operation: MAX_TRANSACTION_OPERATIONS,
         destination: destination_muxed(100),
     });
     assert!(!PaymentDestinations::PerOperation(too_many).is_valid());

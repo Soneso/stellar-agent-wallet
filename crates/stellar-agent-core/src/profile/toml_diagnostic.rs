@@ -10,9 +10,15 @@
 /// of the parser's error prints the offending line, which can hold a
 /// credential, so it is not used.
 pub fn toml_error_position(body: &str, start: Option<usize>) -> String {
-    let Some(prefix) = start.and_then(|start| body.get(..start)) else {
-        return "position unknown".to_owned();
-    };
+    match toml_error_coordinates(body, start) {
+        Some((line, column)) => format!("line {line}, column {column}"),
+        None => "position unknown".to_owned(),
+    }
+}
+
+/// Returns the one-based line and character column at a valid byte boundary.
+pub(crate) fn toml_error_coordinates(body: &str, start: Option<usize>) -> Option<(usize, usize)> {
+    let prefix = body.get(..start?)?;
     let line = prefix.matches('\n').count() + 1;
     let column = prefix
         .rsplit_once('\n')
@@ -20,7 +26,7 @@ pub fn toml_error_position(body: &str, start: Option<usize>) -> String {
         .chars()
         .count()
         + 1;
-    format!("line {line}, column {column}")
+    Some((line, column))
 }
 
 #[cfg(test)]
@@ -54,6 +60,7 @@ mod tests {
             "line 2, column 5"
         );
         assert_eq!(toml_error_position("", Some(0)), "line 1, column 1");
+        assert_eq!(toml_error_position("abc", Some(2)), "line 1, column 3");
     }
 
     #[test]

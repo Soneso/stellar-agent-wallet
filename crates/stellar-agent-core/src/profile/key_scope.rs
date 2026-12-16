@@ -146,6 +146,18 @@ pub struct KeyScopeFinding {
 }
 
 impl KeyScopeFinding {
+    fn into_conflict(self, name: &str) -> KeyScopeConflict {
+        KeyScopeConflict {
+            profile: if self.resolved_profile {
+                name.to_owned()
+            } else {
+                String::new()
+            },
+            kind: self.kind.as_str(),
+            detail: self.message(name),
+        }
+    }
+
     /// Renders the finding with the selected profile's name.
     #[must_use]
     pub fn message(&self, name: &str) -> String {
@@ -222,12 +234,18 @@ impl KeyScopeFinding {
     }
 }
 
+// The wallet bounds each rendered diagnostic coordinate to 128 characters.
+const MAX_RENDERED_PART_CHARS: usize = 128;
+
 pub(crate) fn render_part(s: &str) -> String {
     let rendered = redact_path_in_message(s);
-    if rendered.chars().count() <= 128 {
+    if rendered.chars().count() <= MAX_RENDERED_PART_CHARS {
         rendered
     } else {
-        let mut bounded: String = rendered.chars().take(125).collect();
+        let mut bounded: String = rendered
+            .chars()
+            .take(MAX_RENDERED_PART_CHARS - "...".len())
+            .collect();
         bounded.push_str("...");
         bounded
     }
@@ -258,10 +276,10 @@ impl ExplicitFields {
     }
 }
 
-const ROLES: [(ProviderRole, &str); 3] = [
-    (ProviderRole::Primary, "providers.primary.credential"),
-    (ProviderRole::Secondary, "providers.secondary.credential"),
-    (ProviderRole::Oracle, "providers.oracle.credential"),
+const ROLES: [ProviderRole; 3] = [
+    ProviderRole::Primary,
+    ProviderRole::Secondary,
+    ProviderRole::Oracle,
 ];
 
 // Positions in `WALLET_KEY_REFERENCE_FIELDS`, which orders the first eight
@@ -322,12 +340,12 @@ fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
     }
     if let Some(providers) = fields.get("providers") {
         let providers = providers.as_table().ok_or(())?;
-        for (role, label) in ROLES {
+        for role in ROLES {
             if let Some(record) = providers.get(role.as_str()) {
                 let record = record.as_table().ok_or(())?;
                 if let Some(value) = record.get("credential") {
                     let entry = value.clone().try_into().map_err(|_| ())?;
-                    document.credentials.push((label, entry));
+                    document.credentials.push((role.credential_field(), entry));
                 }
             }
         }
@@ -370,14 +388,14 @@ fn effective_coordinates(
     }
     entries.push((OWNER_CANONICAL, KeyringEntryRef::default_owner_key(name)));
     if let Some(profile) = merged {
-        for (role, label) in ROLES {
+        for role in ROLES {
             if let Some(entry) = profile
                 .providers
                 .as_ref()
                 .and_then(|p| p.record_for(role))
                 .and_then(|r| r.credential)
             {
-                entries.push((label, entry.clone()));
+                entries.push((role.credential_field(), entry.clone()));
             }
         }
     } else if let Some(document) = document {
@@ -459,10 +477,11 @@ fn owns_entry(profile: &Profile, name: &str, field: &str, entry: &KeyringEntryRe
         audit_log_path: Some(profile.audit_log_path.clone()),
         ..ExplicitFields::default()
     };
-    for (role, label) in ROLES {
-        canonical_doc
-            .credentials
-            .push((label, KeyringEntryRef::default_rpc_credential(name, role)));
+    for role in ROLES {
+        canonical_doc.credentials.push((
+            role.credential_field(),
+            KeyringEntryRef::default_rpc_credential(name, role),
+        ));
     }
     effective_coordinates(name, Some(&canonical_doc), None)
         .iter()
@@ -724,22 +743,15 @@ pub fn enforce_key_scope(profile: &Profile, name: &str) -> Result<(), KeyScopeCo
     let findings = key_scope_findings(profile, name);
     let mut refusal = None;
     for finding in findings {
-        let detail = finding.message(name);
         let skipped = matches!(finding.kind, KeyScopeKind::SiblingUnreadable { .. });
         let refuses = profile.protection_requirements().is_protected() && !skipped;
         if refuses && refusal.is_none() {
-            refusal = Some(KeyScopeConflict {
-                profile: if finding.resolved_profile {
-                    name.to_owned()
-                } else {
-                    String::new()
-                },
-                kind: finding.kind.as_str(),
-                detail,
-            });
+            refusal = Some(finding.into_conflict(name));
         } else if skipped {
+            let detail = finding.message(name);
             tracing::warn!(target: "profile.key_scope", "{detail} and is skipped");
         } else {
+            let detail = finding.message(name);
             tracing::warn!(target: "profile.key_scope", "{detail}");
         }
     }
@@ -800,15 +812,7 @@ pub fn enforce_message_signing_scope_in_dir(
             }
         };
         if refuses {
-            return Err(KeyScopeConflict {
-                profile: if finding.resolved_profile {
-                    name.to_owned()
-                } else {
-                    String::new()
-                },
-                kind: finding.kind.as_str(),
-                detail: finding.message(name),
-            });
+            return Err(finding.into_conflict(name));
         }
     }
     Ok(())
@@ -1160,8 +1164,8 @@ mod tests {
         assert!(enforce_key_scope(&a, "alice").is_ok());
     }
 
-    /// A testnet profile keeps loading with a window-state key of its own
-    /// choice: the finding applies to mainnet only.
+    /// A standard testnet profile keeps loading with a window-state key of its
+    /// own choice; the finding applies to protected profiles on both chains.
     #[test]
     #[serial_test::serial]
     fn testnet_window_state_key_override_still_loads() {
@@ -1390,6 +1394,7 @@ mod tests {
         f.save("alice", &a);
         let (result, output) = capture_enforce(&a, "alice");
         let refusal = result.unwrap_err();
+        assert_eq!(refusal.profile, "alice");
         assert_eq!(refusal.kind, "owner_account_override");
         assert!(
             refusal
@@ -1722,6 +1727,13 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn rendered_findings_omit_the_coordinate_at_envelopes_and_warns() {
+        assert_eq!(MAX_RENDERED_PART_CHARS, 128);
+        let boundary = "x".repeat(MAX_RENDERED_PART_CHARS);
+        assert_eq!(render_part(&boundary), boundary);
+        assert_eq!(
+            render_part(&"x".repeat(MAX_RENDERED_PART_CHARS + 1)),
+            format!("{}...", "x".repeat(MAX_RENDERED_PART_CHARS - 3))
+        );
         let f = Fixture::new();
         if std::env::var("KEY_SCOPE_RENDER_CHILD").as_deref() != Ok("1") {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1774,7 +1786,10 @@ mod tests {
                 assert!(!rendered.contains("<HOME>"), "{rendered}");
                 assert!(!rendered.contains("synthetic-home"), "{rendered}");
                 assert!(!rendered.contains("HIDDEN_MARKER"), "{rendered}");
-                assert!(!rendered.contains(&"x".repeat(128)), "{rendered}");
+                assert!(
+                    !rendered.contains(&"x".repeat(MAX_RENDERED_PART_CHARS)),
+                    "{rendered}"
+                );
             }
         }
     }
@@ -2102,7 +2117,7 @@ mod tests {
             assert!(enforce_key_scope(&loaded, "alice").is_ok());
         }
 
-        // Every finding class refuses on protected testnet while standard testnet warns.
+        // Protected testnet returns the first refusal and warns about later findings.
         {
             let f = Fixture::new();
             let mut a = protected_testnet_profile("alice");
@@ -2182,8 +2197,8 @@ mod tests {
             let actual_labels: Vec<&str> = coords.iter().map(|(label, _)| *label).collect();
             assert_eq!(actual_labels, expected_labels);
 
-            // Check a sibling colliding with each derived/explicit entry, plus outbox generation alias
-            // and joined case-folded alias.
+            // Check one sibling per enumerated entry, using a generation alias
+            // instead of the base outbox entry.
             for (label, entry) in &coords {
                 if *label == OWNER_CANONICAL {
                     continue;

@@ -1,6 +1,6 @@
 //! Error taxonomy for the wallet lifecycle.
 //!
-//! Provides [`WalletLifecycleError`] — the typed error surface for every
+//! Provides [`WalletLifecycleError`]: the typed error surface for every
 //! failure mode that can occur during wallet unlock, memory locking, TTL
 //! enforcement, and dispose.  No error variant surfaces secret material.
 
@@ -51,7 +51,7 @@ pub enum WalletLifecycleError {
     /// A dispose operation was attempted on a wallet that has already been
     /// disposed.
     ///
-    /// `dispose()` is idempotent — callers may ignore this error or use it
+    /// `dispose()` is idempotent: callers may ignore this error or use it
     /// to detect accidental double-dispose at a higher layer.
     #[error("wallet was already disposed")]
     AlreadyDisposed,
@@ -61,7 +61,7 @@ pub enum WalletLifecycleError {
     /// Returned when `SystemTime::now().duration_since(UNIX_EPOCH)` fails
     /// (system clock is before the Unix epoch) or when the millisecond
     /// count overflows `u64`.  Both cases are essentially impossible on
-    /// production hardware but must be handled explicitly — silently falling
+    /// production hardware but must be handled explicitly: silently falling
     /// back to epoch 0 would make an expiry check treat every wallet as
     /// immediately TTL-expired.
     ///
@@ -193,7 +193,7 @@ mod tests {
             },
         ];
         for v in variants {
-            // Debug must not expose secret material — just verify it compiles
+            // Debug must not expose secret material: just verify it compiles
             // and produces a non-empty string.
             assert!(!format!("{v:?}").is_empty());
         }

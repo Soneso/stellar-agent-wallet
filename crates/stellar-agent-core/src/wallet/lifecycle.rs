@@ -239,11 +239,16 @@ impl Wallet {
     /// Returns [`WalletLifecycleError::Disposed`] if the wallet is disposed
     /// or TTL-expired.
     pub fn seed(&self) -> Result<&[u8; 32], WalletLifecycleError> {
+        self.live_seed().map(LockedSeed::seed)
+    }
+
+    #[allow(clippy::expect_used, reason = "live state retains its seed")]
+    fn live_seed(&self) -> Result<&LockedSeed, WalletLifecycleError> {
         if self.disposed.load(Ordering::Acquire) {
             return Err(WalletLifecycleError::Disposed);
         }
         // TTL check: if the current time is past expires_at_unix_ms, treat as
-        // disposed.  On clock error, fail closed (return Disposed) so a broken
+        // disposed. On clock error, propagate ClockError so a broken
         // clock cannot keep a past-TTL window open indefinitely.
         let now_ms = match self.clock.now_unix_ms() {
             Ok(ms) => ms,
@@ -259,10 +264,8 @@ impl Wallet {
         if now_ms >= self.expires_at_unix_ms {
             return Err(WalletLifecycleError::Disposed);
         }
-        match &self.locked_seed {
-            None => Err(WalletLifecycleError::Disposed),
-            Some(locked) => Ok(locked.seed()),
-        }
+        // A live wallet retains its seed until disposal or consuming transfer.
+        Ok(self.locked_seed.as_ref().expect("live wallet has a seed"))
     }
 
     /// Borrow the signing key from the seed's home while the wallet is active.
@@ -273,11 +276,7 @@ impl Wallet {
     ///
     /// Returns the same disposed, expiry, and clock errors as [`Wallet::seed`].
     pub fn signing_key(&self) -> Result<&ed25519_dalek::SigningKey, WalletLifecycleError> {
-        self.seed()?;
-        self.locked_seed
-            .as_ref()
-            .map(LockedSeed::signing_key)
-            .ok_or(WalletLifecycleError::Disposed)
+        self.live_seed().map(LockedSeed::signing_key)
     }
 
     /// Transfer the seed's stable home to another owner during the unlock window.
@@ -287,12 +286,15 @@ impl Wallet {
     /// # Errors
     ///
     /// Returns the same disposed, expiry, and clock errors as [`Wallet::seed`].
+    #[allow(clippy::expect_used, reason = "live state retains its seed")]
+    #[allow(clippy::missing_panics_doc, reason = "live state owns its seed")]
     pub fn into_locked_seed(mut self) -> Result<LockedSeed, WalletLifecycleError> {
         self.seed()?;
         let seed = self
             .locked_seed
             .take()
-            .ok_or(WalletLifecycleError::Disposed)?;
+            // seed() established ownership; transfer consumes this wallet.
+            .expect("live wallet has a seed");
         self.disposed.store(true, Ordering::Release);
         Ok(seed)
     }
@@ -332,7 +334,7 @@ impl Wallet {
     }
 
     /// Returns the `mlock` degradation details when `mlock` was attempted
-    /// and failed under `MlockRequired::Warn` — this wallet's unlock window
+    /// and failed under `MlockRequired::Warn`: this wallet's unlock window
     /// proceeded with unprotected (unpinned) memory.
     ///
     /// Returns `None` both when `mlock` succeeded and when

@@ -17,12 +17,12 @@
 //! have weaker rename semantics; NFSv4 typically provides atomic rename but
 //! client-cache races can still occur.  Operators using such mounts for the
 //! stellar-agent state directory assume the same threat regime as the unchained
-//! audit log — the keyring, not the TOML file, is the actual defence for
+//! audit log: the keyring, not the TOML file, is the actual defense for
 //! secret material.  On Windows, `tempfile::persist` uses
 //! `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` which is not strictly atomic
 //! against a crash between write and rename; see also the identical caveat on
 //! [`super::loader::save`](`crate::profile::loader::save`) which documents the
-//! Windows NTFS behaviour and the secret-material mitigating note.
+//! Windows NTFS behavior and the secret-material mitigating note.
 //!
 //! # TOCTOU accepted limitation
 //!
@@ -63,12 +63,6 @@ use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
 #[derive(serde::Deserialize)]
 struct PartialV1Profile {
-    // figment accepts unknown keys; `version` is not used after deserialization
-    // because `peek_version` already extracted it.  The field is retained so
-    // serde round-trips cleanly without a custom Deserialize impl, but is
-    // intentionally unnamed at call sites.
-    #[serde(rename = "version")]
-    _version: u32,
     chain_id: super::caip2::Caip2,
     rpc_url: Option<String>,
     mcp_signer_default: KeyringEntryRef,
@@ -193,8 +187,8 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 ///   [`check_endpoint_url`](super::schema::check_endpoint_url)
 ///   ([`ProfileLoadError::InvalidEndpointUrl`]).  Nothing is written, and the
 ///   file stays as it was.
-/// - [`MigrateError::Save`] — the migrated profile could not be saved.
-/// - [`MigrateError::UnknownVersion`] — no migration path exists from the
+/// - [`MigrateError::Save`]: the migrated profile could not be saved.
+/// - [`MigrateError::UnknownVersion`]: no migration path exists from the
 ///   profile's current version (can only happen when the profile is at a
 ///   version the wallet does not know how to migrate from).
 pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, MigrateError> {
@@ -223,7 +217,6 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
 
     let from_version = raw_version;
 
-    // Dispatch on the from-version.
     let migrated = apply_migrations(name, &body, from_version)?;
 
     let dest = save_to_dir(name, &migrated, profile_dir)
@@ -286,7 +279,7 @@ fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile
 /// All v1 fields are preserved unchanged.  The lazy-mint v2 fields are
 /// populated with default-derived keyring entry references and unset values.
 /// `classic_fee_per_op_stroops` and `classic_max_fee_per_op_stroops` are
-/// initialised to `None` so migrated profiles keep using the protocol default
+/// initialized to `None` so migrated profiles keep using the protocol default
 /// per-operation classic fee with no cap. No key material is created here;
 /// actual key material is created by the rotate-key CLI commands.
 ///
@@ -372,7 +365,7 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
         smart_account_max_context_rule_scan_id: None,
         session_rule_max_horizon_ledgers: None,
         secondary_rpc_url: None,
-        // Pool not yet initialised in v1→v2 migrations.
+        // Pool not yet initialized in v1→v2 migrations.
         pool_master_key_id: None,
         pool_config: None,
         pool_initialization: None,
@@ -838,7 +831,6 @@ account = "{name}"
     #[test]
     fn migrate_unknown_version_returns_error() {
         let dir = tempfile::tempdir().unwrap();
-        // Write a TOML with version = 99.
         let toml = r#"version = 99
 chain_id = "stellar:testnet"
 
