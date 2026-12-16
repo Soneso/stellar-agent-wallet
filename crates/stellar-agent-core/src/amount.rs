@@ -147,8 +147,8 @@ impl StellarAmount {
     /// case-insensitive (`"xlm"`, `"Xlm"`, and `"XLM"` are all accepted).
     ///
     /// Bare numbers without a unit (e.g. `"100"`) are rejected with
-    /// [`ValidationError::AmountUnitsRequired`] to close threat T3
-    /// (hallucinated amount units).
+    /// [`ValidationError::AmountUnitsRequired`] so that a hallucinated unit
+    /// cannot pass.
     ///
     /// # Parsing rules
     ///
@@ -162,9 +162,8 @@ impl StellarAmount {
     /// - Leading `-` produces a negative stroop value.
     /// - Fractional digits beyond seven are rejected with
     ///   [`ValidationError::AmountPrecisionExceeded`].
-    /// - Integer overflow is detected with `checked_mul` / `checked_add` /
-    ///   `checked_neg` and reported as
-    ///   [`ValidationError::AmountOutOfRange`].
+    /// - Integer overflow is detected with `checked_mul` / `checked_add` and
+    ///   reported as [`ValidationError::AmountOutOfRange`].
     ///
     /// # Errors
     ///
@@ -265,9 +264,9 @@ impl StellarAmount {
     ///
     /// # Errors
     ///
-    /// - [`ValidationError::AmountMalformed`] — the string is not a valid
+    /// - [`ValidationError::AmountMalformed`]: the string is not a valid
     ///   decimal integer.
-    /// - [`ValidationError::AmountOutOfRange`] — the value overflows `i64`.
+    /// - [`ValidationError::AmountOutOfRange`]: the value overflows `i64`.
     ///
     /// # Examples
     ///
@@ -306,8 +305,8 @@ impl StellarAmount {
         let abs_val: u64 = parse_digits_to_u64(digits)?;
 
         if negative {
-            // The valid range for a negative i64 stroop is
-            // -i64::MAX .. i64::MIN (inclusive), i.e. abs_val <= 2^63.
+            // A negative input is accepted when its magnitude is at most 2^63,
+            // which covers `i64::MIN` through zero, `-0` included.
             let min_abs = (i64::MAX as u64) + 1; // |i64::MIN| = 2^63
             if abs_val > min_abs {
                 return Err(ValidationError::AmountOutOfRange {
@@ -379,7 +378,7 @@ impl fmt::Display for StellarAmount {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// McpAmountArgument — T3 boundary type for MCP tool arguments
+// McpAmountArgument: unit-enforcing type for MCP tool arguments
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// A typed wrapper around [`StellarAmount`] for use as an MCP tool argument.
@@ -414,13 +413,6 @@ impl serde::Serialize for McpAmountArgument {
     /// This is intentional: the struct is only ever deserialized from
     /// agent-supplied string inputs; serialization is for audit-log / envelope
     /// output where the stroop value is the authoritative representation.
-    ///
-    // This Serialize impl writes stroops as i64; the Deserialize impl reads a
-    // unit-bearing string. The asymmetry is safe because the audit log hashes
-    // neither the pre-deserialise string nor the post-deserialise i64. If the
-    // audit log is extended to hash-chain entries, revisit this asymmetry: the
-    // hash should commit to the agent-supplied string (the integrity-chain
-    // principle).
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -532,7 +524,7 @@ impl<'de> serde::Deserialize<'de> for McpAmountArgument {
 /// ```
 ///
 /// The `x-amount-unit` and `x-amount-decimals` extension fields are consumed by
-/// codegen tooling to enforce the T3 boundary at schema-generation time.
+/// codegen tooling to enforce the unit requirement at schema generation.
 impl schemars::JsonSchema for McpAmountArgument {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "McpAmountArgument".into()
@@ -549,7 +541,7 @@ impl schemars::JsonSchema for McpAmountArgument {
                             For base units (stroops), a dedicated base-unit arg type \
                             is not yet available.",
             "x-amount-unit": "ui",
-            "x-amount-decimals": 7
+            "x-amount-decimals": STELLAR_DECIMALS
         })
     }
 }
@@ -708,7 +700,7 @@ impl schemars::JsonSchema for McpMemoTextArgument {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// AnchorAmount — asset-agnostic validated decimal for SEP-24 anchor params
+// AnchorAmount: asset-agnostic validated decimal for SEP-24 anchor params
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Maximum total string length accepted by [`AnchorAmount::parse`].
@@ -801,7 +793,7 @@ pub enum AnchorAmountError {
     ///
     /// A deposit hint of zero is meaningless to an anchor: the anchor's
     /// interactive UI would pre-fill the amount field with `"0"`, which the user
-    /// would have to erase before entering the real amount — worse UX than
+    /// would have to erase before entering the real amount; this is worse UX than
     /// omitting the field entirely.
     #[error("anchor amount must be greater than zero; omit the field to let the anchor collect it")]
     Zero,
@@ -858,7 +850,7 @@ pub enum AnchorAmountError {
 /// ```
 /// use stellar_agent_core::amount::AnchorAmount;
 ///
-/// // USDC-style (2 dp) — common fiat anchor
+/// // USDC-style (2 dp), common fiat anchor
 /// let a = AnchorAmount::parse("100.50").unwrap();
 /// assert_eq!(a.as_str(), "100.50");
 /// assert_eq!(a.to_string(), "100.50");
@@ -905,7 +897,7 @@ impl AnchorAmount {
     ///
     /// # Errors
     ///
-    /// Returns [`AnchorAmountError`] — see the variant documentation for each
+    /// Returns [`AnchorAmountError`]; see the variant documentation for each
     /// rejection case.
     ///
     /// # Examples
@@ -943,23 +935,19 @@ impl AnchorAmount {
             return Err(AnchorAmountError::LeadingSign);
         }
 
-        // Rules 3, 4, 5 — single character scan.
-        // Track dot count and position for rules 5, 6, 7.
-        let mut dot_count: usize = 0;
-        let mut last_is_dot = false;
+        // Rules 3, 4, 5: single character scan.
+        // Track dot position for rules 5, 6, 7, 10.
+        let mut dot_pos: Option<usize> = None;
         for (offset, ch) in s.char_indices() {
             match ch {
                 'e' | 'E' => return Err(AnchorAmountError::ScientificNotation),
                 '.' => {
-                    dot_count += 1;
-                    if dot_count > 1 {
+                    if dot_pos.is_some() {
                         return Err(AnchorAmountError::MultipleDots);
                     }
-                    last_is_dot = true;
+                    dot_pos = Some(offset);
                 }
-                '0'..='9' => {
-                    last_is_dot = false;
-                }
+                '0'..='9' => {}
                 _ => {
                     return Err(AnchorAmountError::InvalidChar { offset });
                 }
@@ -968,19 +956,18 @@ impl AnchorAmount {
 
         // Rule 6: leading dot.
         // INVARIANT: s is non-empty (checked at top) and s.len() ≤ 40 (ASCII only here).
-        if s.starts_with('.') {
+        if dot_pos == Some(0) {
             return Err(AnchorAmountError::LeadingDot);
         }
 
         // Rule 7: trailing dot.
-        if last_is_dot {
+        if dot_pos == Some(s.len() - 1) {
             return Err(AnchorAmountError::TrailingDot);
         }
 
         // Rule 10: decimal precision bound.
-        if dot_count > 0 {
-            // INVARIANT: we verified exactly one '.' exists in s.
-            let frac_part = s.split('.').nth(1).unwrap_or("");
+        if let Some(pos) = dot_pos {
+            let frac_part = &s[pos + 1..];
             let dp = frac_part.len();
             if dp > ANCHOR_AMOUNT_MAX_DECIMAL_PLACES {
                 return Err(AnchorAmountError::TooManyDecimals {
@@ -1107,7 +1094,7 @@ impl schemars::JsonSchema for AnchorAmount {
             // Advisory superset of `AnchorAmount::parse`: structural shape only
             // (>=1 leading digit, optional single dot + 1..=18 fractional digits,
             // no sign/exponent). It intentionally does NOT encode the all-zero
-            // rejection (a regex cannot express "not all-zero" cleanly) — `parse`
+            // rejection (a regex cannot express "not all-zero" cleanly); `parse`
             // is the authoritative validator and additionally rejects all-zero
             // values. Kept a SUPERSET (never narrower than `parse`) so a
             // schema-validating client never pre-rejects an amount the wallet
@@ -1134,9 +1121,6 @@ impl schemars::JsonSchema for AnchorAmount {
 /// error rather than a generic "malformed" one.  Callers who need a
 /// stricter numeric check must run their own validation.
 fn looks_like_bare_number(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
     let s = s.strip_prefix('-').unwrap_or(s);
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
@@ -1162,12 +1146,6 @@ fn format_stroops_as_xlm(stroops: i64) -> String {
 
 /// Parses a signed decimal string into stroops, validating precision and range.
 fn parse_decimal_to_stroops(numeric_str: &str) -> Result<StellarAmount, ValidationError> {
-    if numeric_str.is_empty() {
-        return Err(ValidationError::AmountMalformed {
-            field: AMOUNT_FIELD.into(),
-        });
-    }
-
     // Handle leading sign (only `-` is allowed; `+` is rejected).
     let (negative, unsigned_str) = if let Some(rest) = numeric_str.strip_prefix('-') {
         (true, rest)
@@ -1216,7 +1194,6 @@ fn parse_decimal_to_stroops(numeric_str: &str) -> Result<StellarAmount, Validati
         });
     }
 
-    // Check fractional precision.
     if frac_part_raw.len() > STELLAR_DECIMALS as usize {
         return Err(ValidationError::AmountPrecisionExceeded {
             field: AMOUNT_FIELD.into(),
@@ -1234,14 +1211,9 @@ fn parse_decimal_to_stroops(numeric_str: &str) -> Result<StellarAmount, Validati
 
     // Compute absolute stroop value: integer_part * 10^7 + frac_padded.
     // Use checked arithmetic throughout.
-
-    // Parse integer part.
     let int_val: i64 = parse_digits_to_i64(integer_part)?;
-
-    // Parse fractional part (already padded to 7 digits).
     let frac_val: i64 = parse_digits_to_i64(&frac_padded)?;
 
-    // Combine: int_val * STROOPS_PER_XLM + frac_val.
     let abs_stroops = int_val
         .checked_mul(STROOPS_PER_XLM)
         .and_then(|v| v.checked_add(frac_val))
@@ -1249,82 +1221,42 @@ fn parse_decimal_to_stroops(numeric_str: &str) -> Result<StellarAmount, Validati
             field: AMOUNT_FIELD.into(),
         })?;
 
-    if negative {
-        abs_stroops
-            .checked_neg()
-            .ok_or_else(|| ValidationError::AmountOutOfRange {
-                field: AMOUNT_FIELD.into(),
-            })
-            .map(StellarAmount::from_stroops)
+    // `abs_stroops` is in `0..=i64::MAX`, so the negation cannot overflow.
+    Ok(StellarAmount::from_stroops(if negative {
+        -abs_stroops
     } else {
-        Ok(StellarAmount::from_stroops(abs_stroops))
-    }
+        abs_stroops
+    }))
 }
 
-/// Parses a string of ASCII decimal digits into an `i64`.
+/// Parses a validated non-empty string of ASCII decimal digits into an `i64`.
 ///
 /// Returns [`ValidationError::AmountOutOfRange`] if the value exceeds
-/// `i64::MAX` and [`ValidationError::AmountMalformed`] if any non-digit
-/// character is encountered.
+/// `i64::MAX`. Callers validate non-empty ASCII digits before calling.
 ///
 /// Note: does not accept values for `i64::MIN` (whose absolute value exceeds
-/// `i64::MAX`).  For `parse_stroops` which must handle `i64::MIN`, use
+/// `i64::MAX`). For `parse_stroops` which must handle `i64::MIN`, use
 /// [`parse_digits_to_u64`] instead.
 fn parse_digits_to_i64(digits: &str) -> Result<i64, ValidationError> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ValidationError::AmountMalformed {
-            field: AMOUNT_FIELD.into(),
-        });
-    }
-
-    // Use i128 accumulation to detect overflow past i64::MAX cleanly.
-    let mut acc: i128 = 0;
-    for b in digits.bytes() {
-        let digit = i128::from(b - b'0');
-        acc = acc
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| ValidationError::AmountOutOfRange {
-                field: AMOUNT_FIELD.into(),
-            })?;
-        // Reject once we exceed i64::MAX to give a good error before
-        // converting back to i64 at the end.
-        if acc > i128::from(i64::MAX) {
-            return Err(ValidationError::AmountOutOfRange {
-                field: AMOUNT_FIELD.into(),
-            });
-        }
-    }
-
-    // Safe: we've guarded acc <= i64::MAX above.
-    Ok(acc as i64)
+    i64::try_from(parse_digits_to_u64(digits)?).map_err(|_| ValidationError::AmountOutOfRange {
+        field: AMOUNT_FIELD.into(),
+    })
 }
 
-/// Parses a string of ASCII decimal digits into a `u64`.
+/// Parses a validated non-empty string of ASCII decimal digits into a `u64`.
 ///
 /// Returns [`ValidationError::AmountOutOfRange`] if the value exceeds
-/// `u64::MAX` and [`ValidationError::AmountMalformed`] if any non-digit
-/// character is encountered.
+/// `u64::MAX`. Callers validate non-empty ASCII digits before calling.
 ///
 /// Used by [`StellarAmount::parse_stroops`] to handle `i64::MIN` whose
 /// absolute value (2^63) exceeds `i64::MAX` (2^63 - 1) but fits in `u64`.
 fn parse_digits_to_u64(digits: &str) -> Result<u64, ValidationError> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ValidationError::AmountMalformed {
-            field: AMOUNT_FIELD.into(),
-        });
-    }
-
     // Use u128 accumulation to detect overflow past u64::MAX cleanly.
     let mut acc: u128 = 0;
     for b in digits.bytes() {
         let digit = u128::from(b - b'0');
-        acc = acc
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| ValidationError::AmountOutOfRange {
-                field: AMOUNT_FIELD.into(),
-            })?;
+        // `acc` is at most `u64::MAX` before each step, so the sum fits `u128`.
+        acc = acc * 10 + digit;
         if acc > u128::from(u64::MAX) {
             return Err(ValidationError::AmountOutOfRange {
                 field: AMOUNT_FIELD.into(),
@@ -1387,7 +1319,7 @@ mod tests {
         assert_eq!(amt.as_stroops(), 1);
     }
 
-    /// Criterion 3b: 0.00000001 XLM has 8 fractional digits — rejected as
+    /// Criterion 3b: 0.00000001 XLM has 8 fractional digits; rejected as
     /// AmountPrecisionExceeded.
     #[test]
     fn eight_decimal_places_rejected_as_precision_exceeded() {
@@ -1694,13 +1626,15 @@ mod tests {
 
     #[test]
     fn parse_with_unit_xlm_overflow_is_out_of_range() {
-        assert!(
-            matches!(
-                StellarAmount::parse_with_unit("99999999999999999999 XLM"),
-                Err(ValidationError::AmountOutOfRange { .. }),
-            ),
-            "expected AmountOutOfRange for '99999999999999999999 XLM'"
-        );
+        for input in ["99999999999999999999 XLM", "9223372036854775808 XLM"] {
+            assert!(
+                matches!(
+                    StellarAmount::parse_with_unit(input),
+                    Err(ValidationError::AmountOutOfRange { .. }),
+                ),
+                "expected AmountOutOfRange for '{input}'"
+            );
+        }
     }
 
     #[test]
@@ -2192,7 +2126,7 @@ mod tests {
     /// Acceptance: high-precision amounts within the 18 dp bound are accepted.
     #[test]
     fn anchor_amount_high_precision_accepted() {
-        // 18 decimal places — the exact limit.
+        // 18 decimal places (the exact limit).
         let a = AnchorAmount::parse("0.000000000000000001")
             .expect("18 dp should be accepted (at the limit)");
         assert_eq!(a.as_str(), "0.000000000000000001");
@@ -2339,7 +2273,7 @@ mod tests {
         }
     }
 
-    /// Rejection: whitespace (leading / trailing / internal) — `AnchorAmount`
+    /// Rejection: whitespace (leading / trailing / internal). `AnchorAmount`
     /// intentionally does NOT trim, so whitespace is an `InvalidChar`.
     #[test]
     fn anchor_amount_whitespace_rejected() {
@@ -2436,7 +2370,7 @@ mod tests {
             "schema pattern must be the relaxed superset of parse: {json}"
         );
         // Cross-check: a few values `parse` accepts must satisfy the schema shape
-        // (verified structurally — leading digit + optional <=18dp fraction).
+        // (verified structurally: leading digit + optional <=18dp fraction).
         for v in ["100.50", "100.00", "0.50", "0.10", "100"] {
             assert!(
                 AnchorAmount::parse(v).is_ok(),

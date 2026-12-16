@@ -1107,10 +1107,7 @@ pub async fn submit_signed_invoke(
     // Rule-expiry and multicall hash reads carry their own budgets.
     // The secondary simulation consumes the remaining pre-submit budget.
     // An in-flight send and confirmation polling use their separate timeout.
-    let pre_submit_budget = PreSubmitBudget {
-        deadline: tokio::time::Instant::now() + args.timeout,
-        total: args.timeout,
-    };
+    let pre_submit_budget = PreSubmitBudget::new(args.timeout);
 
     // ── Step 1: rule locks and rule checks, before anything is simulated ──
     // `validate_submit_invoke_args` refused a submission naming a non-zero
@@ -2939,10 +2936,10 @@ mod tests {
     /// anything was sent maps as the pre-submit refusal of its stage.
     #[tokio::test]
     async fn a_resend_refused_at_the_deadline_is_an_unresolved_submission() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(5),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(5),
+        );
         let tx_hash = "ab".repeat(32);
 
         let mapped = map_sent_by_error(
@@ -4311,10 +4308,10 @@ mod tests {
                     )
                     .await;
                     if delayed {
-                        let budget = crate::managers::auth_entry::PreSubmitBudget {
-                            deadline: tokio::time::Instant::now(),
-                            total: timeout,
-                        };
+                        let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                            tokio::time::Instant::now(),
+                            timeout,
+                        );
                         assert_eq!(
                             serde_json::to_value(result.unwrap_err()).unwrap(),
                             serde_json::to_value(budget.elapsed(
@@ -4433,10 +4430,10 @@ mod tests {
                 timeout,
             )
             .await;
-            let budget = crate::managers::auth_entry::PreSubmitBudget {
-                deadline: start + timeout,
-                total: timeout,
-            };
+            let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                start + timeout,
+                timeout,
+            );
             assert_eq!(
                 serde_json::to_value(result.unwrap_err()).unwrap(),
                 serde_json::to_value(budget.elapsed("simulate_initial", "auth_payload")).unwrap()

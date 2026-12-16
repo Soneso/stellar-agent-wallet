@@ -524,15 +524,17 @@ fn contract_keys(envelope: &mut TransactionV1Envelope) -> (LedgerKey, LedgerKey)
 }
 
 fn trustline(code: &str, issuer: u8, payer: u8) -> LedgerKey {
-    let asset = if code.len() <= 4 {
-        let mut bytes = [0; 4];
+    use crate::asset_id::{CLASSIC_ASSET_CODE_SHORT_MAX_LEN, MAX_CLASSIC_ASSET_CODE_LEN};
+
+    let asset = if code.len() <= CLASSIC_ASSET_CODE_SHORT_MAX_LEN {
+        let mut bytes = [0; CLASSIC_ASSET_CODE_SHORT_MAX_LEN];
         bytes[..code.len()].copy_from_slice(code.as_bytes());
         TrustLineAsset::CreditAlphanum4(AlphaNum4 {
             asset_code: AssetCode4(bytes),
             issuer: account(issuer),
         })
     } else {
-        let mut bytes = [0; 12];
+        let mut bytes = [0; MAX_CLASSIC_ASSET_CODE_LEN];
         bytes[..code.len()].copy_from_slice(code.as_bytes());
         TrustLineAsset::CreditAlphanum12(AlphaNum12 {
             asset_code: AssetCode12(bytes),

@@ -23,7 +23,7 @@ use stellar_agent_core::{
     policy::{
         PolicyError,
         pin::{self, Pin, PinScope, PinState},
-        state_lock::{StateLockError, WindowStoreLock},
+        state_lock::{LOCK_ATTEMPTS, LOCK_RETRY_DELAY, StateLockError, WindowStoreLock},
         v1::{
             PolicyStateStore,
             canonical::canonical_bytes,
@@ -37,7 +37,7 @@ use stellar_agent_core::{
     profile::{
         loader,
         name::ProfileNameSource,
-        schema::{Profile, policy_pin_entry_ref},
+        schema::{MINIMUM_FLOOR, Profile, policy_pin_entry_ref},
     },
 };
 use stellar_agent_test_support::keyring_mock::{self, ReadHook};
@@ -1632,7 +1632,8 @@ fn mainnet_minimum_rejects_unmet_policy_requirements() {
                 .remove("classic_max_fee_per_op_stroops");
         }),
         ("native_floor", "thresholds", |d, _| {
-            d["mainnet"]["cross_check_thresholds"]["native"] = value("9999999999");
+            d["mainnet"]["cross_check_thresholds"]["native"] =
+                value((MINIMUM_FLOOR - 1).to_string());
         }),
         ("positive_threshold", "thresholds", |d, _| {
             d["mainnet"]["cross_check_thresholds"]["native"] = value("0");
@@ -2100,7 +2101,7 @@ fn held_lock_refuses_with_busy_and_no_proof() {
         load(dir.path(), FULL, &profile, &key, PinMode::Advance),
         Err(PolicyError::StateLockBusy)
     ));
-    assert!(start.elapsed() >= std::time::Duration::from_millis(100));
+    assert!(start.elapsed() >= LOCK_RETRY_DELAY * (LOCK_ATTEMPTS - 1));
 }
 #[test]
 #[serial]
@@ -2140,18 +2141,11 @@ fn pin_read_is_guarded_against_interleaving() {
         key.verifying_key().to_bytes(),
     );
     let result = load(dir.path(), FULL, &profile, &key, PinMode::Advance);
-    if wrote.load(Ordering::SeqCst) {
-        assert!(matches!(result, Err(PolicyError::SequenceRollback)));
-        assert!(
-            matches!(pinned(dir.path(), &profile), PinState::Present(pin) if pin.sequence() == 9)
-        );
-    } else {
-        assert_eq!(result.unwrap().sequence(), 7);
-    }
     assert!(
         !wrote.load(Ordering::SeqCst),
         "pin reads must hold the state lock"
     );
+    assert_eq!(result.unwrap().sequence(), 7);
 }
 /// An advance compares the pin again under the exclusive lock it writes
 /// under. A pin that another writer advanced after the shared comparison
@@ -2882,32 +2876,23 @@ fn bundle_caps_and_accounting_use_classic_sac_identity() {
 /// fixture policy names.
 const ORACLE_URL: &str = "https://oracle.example.invalid";
 
-/// `profile` with the oracle of [`ORACLE_URL`] and the provider records a
-/// mainnet profile with an oracle needs.
+/// Clones `profile` with `oracle_url` and the primary and oracle provider records.
 fn with_oracle(profile: &Profile, oracle_url: &str) -> Profile {
-    use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
-    let mut profile = profile.clone();
-    let built = Profile::builder_mainnet_named(
-        "operator",
-        "https://rpc.example.invalid",
-        "s",
-        "a",
-        "n",
-        "a",
-    )
-    .primary_provider(PrimaryProviderRecord::new(
+    use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord, Providers};
+    let url = url::Url::parse(oracle_url).unwrap();
+    let mut providers = Providers::default();
+    providers.primary = Some(PrimaryProviderRecord::new(
         "Primary operator",
         "rpc.example.invalid",
-    ))
-    .oracle_provider_url(url::Url::parse(oracle_url).unwrap())
-    .oracle_provider(ProviderRecord::new(
+    ));
+    providers.oracle = Some(ProviderRecord::new(
         "Oracle operator",
-        url::Url::parse(oracle_url).unwrap().host_str().unwrap(),
+        url.host_str().unwrap(),
         true,
-    ))
-    .build();
-    profile.oracle_provider_url = built.oracle_provider_url;
-    profile.providers = built.providers;
+    ));
+    let mut profile = profile.clone();
+    profile.oracle_provider_url = Some(url);
+    profile.providers = Some(providers);
     profile
 }
 
@@ -3382,7 +3367,10 @@ fn state_lock_retries_then_succeeds() {
     let held = WindowStoreLock::acquire_for(&path, &profile.policy_window_state_key_id).unwrap();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            // The holder releases the lock after half of one retry delay, so
+            // the lock is free before the retries run out; the release is not
+            // synchronized with the first attempt.
+            std::thread::sleep(LOCK_RETRY_DELAY / 2);
             drop(held);
         });
         assert!(
@@ -3424,7 +3412,7 @@ fn signed_threshold_precedence_and_wide_values() {
         cross_check::{
             CrossCheckThresholds, CrossCheckValue, ThresholdSet, cross_check_requirement,
         },
-        profile::{caip2::Caip2, schema::MINIMUM_FLOOR},
+        profile::caip2::Caip2,
     };
     let mut profile = profile(true);
     let (classic, sac) = classic_and_sac(&profile);
@@ -3548,7 +3536,7 @@ fn threshold_aliases_and_duplicate_identities_refuse() {
     let native_sac = stellar_agent_core::asset_id::CanonicalAsset::Native
         .sac_contract_id(&profile.network_passphrase)
         .unwrap();
-    doc["mainnet"]["cross_check_thresholds"][&native_sac] = value("10000000000");
+    doc["mainnet"]["cross_check_thresholds"][&native_sac] = value(MINIMUM_FLOOR.to_string());
     let error = refusal(&doc);
     assert_eq!(
         error,
@@ -4107,7 +4095,10 @@ fn integer_threshold_is_accepted() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let (dir, profile, key) = fixture();
-    let body = FULL.replace("native = \"10000000000\"", "native = 10000000000");
+    let body = FULL.replace(
+        &format!("native = \"{MINIMUM_FLOOR}\""),
+        &format!("native = {MINIMUM_FLOOR}"),
+    );
     assert_ne!(body, FULL, "the threshold edit must apply");
     let doc = body.parse::<DocumentMut>().unwrap();
     assert!(mainnet_minimum::failures(&doc, &profile, "operator").is_empty());
@@ -4119,7 +4110,7 @@ fn integer_threshold_is_accepted() {
         .cross_check_thresholds
         .clone()
         .unwrap();
-    assert_eq!(thresholds.get("native"), Some(&10_000_000_000));
+    assert_eq!(thresholds.get("native"), Some(&i128::from(MINIMUM_FLOOR)));
 }
 
 #[test]
@@ -4212,7 +4203,8 @@ fn bootstrap(doc: &DocumentMut) -> Bootstrap {
     )
 }
 
-/// Asserts that the grammar of `field` refused `result` with its fixed detail.
+/// Asserts that `result` is a `PolicyFileParseFailed` error whose detail starts
+/// with `mainnet.{field} must be`.
 fn assert_field_refused(result: &Bootstrap, field: &str, case: &str) {
     assert!(result.is_err(), "{case}: {result:?}");
     if let Err(error) = result {
@@ -4220,7 +4212,8 @@ fn assert_field_refused(result: &Bootstrap, field: &str, case: &str) {
     }
 }
 
-/// Asserts that `error` is the fixed grammar refusal of `field`.
+/// Asserts that `error` is a `PolicyFileParseFailed` error whose detail starts
+/// with `mainnet.{field} must be`.
 fn assert_field_error(error: &PolicyError, field: &str, case: &str) {
     let prefix = format!("mainnet.{field} must be");
     assert!(
@@ -4395,8 +4388,8 @@ fn remote_approval_fields_are_signed_and_canonical() {
         blake3::hash(&canonical).to_hex().as_str(),
         "bcb50aa361202b94a799b83b5207fed92adbadd08cfbc3b181ee57b0b53bc8ab"
     );
-    // Without its `oracle_host` line the document has the canonical bytes
-    // and digest of a document that names no oracle host.
+    // `oracle_host` is optional and signed; omitting it drops its line and
+    // changes the pinned digest.
     let oracle_line = "oracle_host = \"oracle.example.invalid\"\n";
     let without = canonical_bytes(&REMOTE.replace(oracle_line, "")).unwrap();
     assert_eq!(

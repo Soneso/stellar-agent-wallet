@@ -19,8 +19,8 @@ pub const SIMULATE_SENTINEL_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 /// `Undetermined` from the value-threshold extractor are also treated as
 /// above this threshold (fail-closed).
 ///
-/// Derived from USD 10,000 at XLM = USD 0.10 (conservative — actual XLM
-/// price is typically higher, so this threshold is lenient and minimises false
+/// Derived from USD 10,000 at XLM = USD 0.10 (conservative; actual XLM
+/// price is typically higher, so this threshold is lenient and minimizes false
 /// positives on legitimate low-value single-verifier rules):
 ///
 /// 100,000 XLM × 10,000,000 stroops/XLM = 1,000,000,000,000 stroops.

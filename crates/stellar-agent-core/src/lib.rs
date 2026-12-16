@@ -1,9 +1,9 @@
-//! Stellar agent wallet — core library.
+//! Stellar agent wallet: core library.
 //!
 //! Primary public API for the synchronous, runtime-free layer of the Stellar
 //! agent wallet.  External consumers embed this crate alongside
 //! `stellar-agent-network` to sign and submit transactions without spawning
-//! the CLI subprocess — see `examples/embed/` for a complete walkthrough.
+//! the CLI subprocess; see `examples/embed/` for a complete walkthrough.
 //!
 //! # What this crate does
 //!
@@ -17,9 +17,9 @@
 //!
 //! # Primary consumers
 //!
-//! - `stellar-agent-cli` — the command-line binary.
-//! - `stellar-agent-mcp` — the MCP server binary.
-//! - External embedders — pair with `stellar-agent-network`; see
+//! - `stellar-agent-cli`: the command-line binary.
+//! - `stellar-agent-mcp`: the MCP server binary.
+//! - External embedders: pair with `stellar-agent-network`; see
 //!   `examples/embed/` for the recommended import pattern.
 //!
 //! # Non-goals
@@ -30,8 +30,8 @@
 //!
 //! # Related crates
 //!
-//! - `stellar-agent-network` — async signing, transaction builder, RPC client.
-//! - `stellar-agent-cli` — CLI binary; thin dispatch layer over both library crates.
+//! - `stellar-agent-network`: async signing, transaction builder, RPC client.
+//! - `stellar-agent-cli`: CLI binary; thin dispatch layer over both library crates.
 //!
 //! See the [research record](https://github.com/christian-rogobete/stellar-cli-wallet-agents-research)
 //! for architecture, threat model, and requirements.
@@ -39,7 +39,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Wallet-owned approval spine — storage and cryptographic substrate.
+/// Wallet-owned approval spine: storage and cryptographic substrate.
 ///
 /// Provides [`approval::PendingApprovalStore`] (TOML-file-backed, single-writer
 /// store with exclusive advisory lock), the HMAC-SHA256 attestation primitive
@@ -111,10 +111,9 @@ pub mod envelope;
 pub mod observability;
 
 /// Total wall-clock budget for a sequence of RPC round-trips (a loop, a poll,
-/// or a multi-stage flow), shared by crates that do not depend on
-/// `stellar-agent-smart-account`. See the module documentation for the
-/// single-call-vs-sequence distinction and the relationship to
-/// `stellar-agent-smart-account`'s `PreSubmitBudget`.
+/// or a multi-stage flow), shared across workspace crates. See the module
+/// documentation for the single-call-vs-sequence distinction and
+/// `stellar-agent-smart-account`'s `PreSubmitBudget` adapter.
 pub mod rpc_budget;
 
 /// Policy engine trait, no-op implementation, and typed decision surface.
@@ -234,7 +233,7 @@ pub use observability::{
 // `NoopPolicyEngine` is intentionally NOT re-exported flat at the crate root:
 // callers import it via the explicit
 // `stellar_agent_core::policy::NoopPolicyEngine` path so each construction site
-// is individually auditable. A flat re-export here would obscure that.
+// is individually auditable.
 pub use constants::HIGH_VALUE_THRESHOLD_STROOPS;
 pub use policy::{
     ApprovalRequest, BuildRegistryError, Decision, DenyReason, McpToolRegistration, PolicyEngine,

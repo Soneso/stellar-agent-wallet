@@ -453,10 +453,7 @@ pub(crate) async fn submit_timelock_invoke_described(
     // The witness, optional unsigned recovery, account re-fetches, signed
     // re-simulation, signatures and pre-send steps share its remaining budget.
     // Recovery uses this deadline and the same observation pair.
-    let pre_submit_budget = PreSubmitBudget {
-        deadline: tokio::time::Instant::now() + args.timeout,
-        total: args.timeout,
-    };
+    let pre_submit_budget = PreSubmitBudget::new(args.timeout);
     let witness_request = WitnessRequest {
         primary: &primary_rpc_client,
         secondary_rpc_url,
@@ -2789,10 +2786,10 @@ mod tests {
                             Duration::from_secs(2),
                         )
                         .await;
-                        let budget = crate::managers::auth_entry::PreSubmitBudget {
-                            deadline: tokio::time::Instant::now(),
-                            total: Duration::from_secs(2),
-                        };
+                        let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                            tokio::time::Instant::now(),
+                            Duration::from_secs(2),
+                        );
                         let error = outcome.result.unwrap_err();
                         assert_eq!(
                             serde_json::to_value(error).unwrap(),

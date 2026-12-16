@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use stellar_xdr::*;
 
 use crate::approval::IntentAsset;
-use crate::asset_id::CanonicalAsset;
+use crate::asset_id::{CanonicalAsset, ClassicAssetPayload, pack_classic_asset};
 use crate::error::{ValidationError, WalletError};
 use crate::profile::caip2::Caip2;
 
@@ -255,9 +255,7 @@ impl VerifiedSacPayment {
         use crate::envelope_decode::{ClassicMemo, ClassicOperation, ClassicSummary};
         let tx = &self.transaction;
         let split = match &tx.ext {
-            TransactionExt::V1(data) => u32::try_from(data.resource_fee)
-                .ok()
-                .and_then(|resource| Some((tx.fee.checked_sub(resource)?, resource))),
+            TransactionExt::V1(data) => decompose_sac_fee(tx.fee, data.resource_fee),
             TransactionExt::V0 => None,
         };
         ClassicSummary {
@@ -269,8 +267,8 @@ impl VerifiedSacPayment {
                 destination: self.destination(),
                 asset: self.asset_text(),
                 amount_stroops: self.amount,
-                inclusion_fee_stroops: split.map(|(inclusion, _)| inclusion),
-                resource_fee_stroops: split.map(|(_, resource)| resource),
+                inclusion_fee_stroops: split.map(|fee| fee.inclusion_bid_stroops),
+                resource_fee_stroops: split.map(|fee| fee.resource_stroops),
             },
         }
     }
@@ -532,20 +530,9 @@ impl AllowedKeys {
                 account_id: issuer.clone(),
             }));
             if issuer != payment.payer {
-                let asset = if code.len() <= 4 {
-                    let mut bytes = [0; 4];
-                    bytes[..code.len()].copy_from_slice(code.as_bytes());
-                    TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-                        asset_code: AssetCode4(bytes),
-                        issuer,
-                    })
-                } else {
-                    let mut bytes = [0; 12];
-                    bytes[..code.len()].copy_from_slice(code.as_bytes());
-                    TrustLineAsset::CreditAlphanum12(AlphaNum12 {
-                        asset_code: AssetCode12(bytes),
-                        issuer,
-                    })
+                let asset = match pack_classic_asset(code, issuer) {
+                    ClassicAssetPayload::AlphaNum4(a) => TrustLineAsset::CreditAlphanum4(a),
+                    ClassicAssetPayload::AlphaNum12(a) => TrustLineAsset::CreditAlphanum12(a),
                 };
                 keys.trustline = Some(LedgerKey::Trustline(LedgerKeyTrustLine {
                     account_id: payment.payer.clone(),
@@ -608,6 +595,16 @@ impl AllowedKeys {
     }
 }
 
+fn decompose_sac_fee(total_stroops: u32, resource_fee: i64) -> Option<SacTransferFee> {
+    let resource_stroops = u32::try_from(resource_fee).ok()?;
+    let inclusion_bid_stroops = total_stroops.checked_sub(resource_stroops)?;
+    Some(SacTransferFee {
+        total_stroops,
+        inclusion_bid_stroops,
+        resource_stroops,
+    })
+}
+
 /// Checks forward footprint permissions, atomic restoration and the full fee.
 ///
 /// Keys are optional allowances. Supplied footprint and restoration order are
@@ -628,23 +625,15 @@ pub fn validate_sac_payment_data(
     let keys = AllowedKeys::derive(payment)?;
     keys.check_footprint(&data.resources.footprint)?;
     keys.check_restoration(data)?;
-    let resource_stroops =
-        u32::try_from(data.resource_fee).map_err(|_| SacPaymentError::Invalid)?;
-    let total_stroops = payment.transaction.fee;
-    let inclusion_bid_stroops = total_stroops
-        .checked_sub(resource_stroops)
+    let fee = decompose_sac_fee(payment.transaction.fee, data.resource_fee)
         .ok_or(SacPaymentError::Invalid)?;
-    if explicit_inclusion_bid_stroops.is_some_and(|bid| bid != inclusion_bid_stroops) {
+    if explicit_inclusion_bid_stroops.is_some_and(|bid| bid != fee.inclusion_bid_stroops) {
         return Err(SacPaymentError::Invalid.into());
     }
-    if total_stroops > limits.total.stroops {
+    if fee.total_stroops > limits.total.stroops {
         return Err(SacPaymentError::FeeExceeded.into());
     }
-    Ok(SacTransferFee {
-        total_stroops,
-        inclusion_bid_stroops,
-        resource_stroops,
-    })
+    Ok(fee)
 }
 
 #[cfg(test)]

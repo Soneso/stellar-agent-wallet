@@ -2,7 +2,7 @@
 //!
 //! # Overview
 //!
-//! Every response produced by the wallet — success or error — is wrapped in an
+//! Every response produced by the wallet (success or error) is wrapped in an
 //! [`Envelope<T>`] that carries three fields in stable key order:
 //!
 //! ```json
@@ -13,23 +13,23 @@
 //!
 //! The `ok` flag appears first, followed by `data` (on success) or `error` (on
 //! failure), and finally `request_id`.  Absent fields (`data` on error,
-//! `error` on success) are omitted entirely — not serialised as `null` — via
+//! `error` on success) are omitted entirely (not serialized as `null`) via
 //! `#[serde(skip_serializing_if = "Option::is_none")]`.  This keeps the output
 //! clean and predictable for `jq` pipelines.
 //!
 //! # Key types
 //!
-//! - [`Envelope<T>`] — the outer response wrapper; `T` is the payload type for
+//! - [`Envelope<T>`]: the outer response wrapper; `T` is the payload type for
 //!   success responses.
-//! - [`EnvelopeError`] — the error payload carried by a failure envelope.
-//! - [`OutputFormat`] — the `--output` flag value; parsed by CLI commands.
+//! - [`EnvelopeError`]: the error payload carried by a failure envelope.
+//! - [`OutputFormat`]: the `--output` flag value; parsed by CLI commands.
 //!
 //! # Invariants enforced
 //!
 //! - `ok: true` implies `data` is `Some`, `error` is `None`.
 //! - `ok: false` implies `error` is `Some`, `data` is `None`.
 //! - `request_id` is always present and is a valid UUIDv4 string.
-//! - JSON key order is stable across serialisations (struct field order).
+//! - JSON key order is stable across serializations (struct field order).
 //!
 //! # Wire-format stability policy
 //!
@@ -38,7 +38,7 @@
 //! guarantees:
 //!
 //! - **Key order** is `ok`, then `data` or `error`, then `request_id`.
-//!   Order is stable across `serde_json` serialisations because the struct
+//!   Order is stable across `serde_json` serializations because the struct
 //!   fields are written in declaration order.
 //! - **Adding a new field** to [`Envelope<T>`] or [`EnvelopeError`] is
 //!   non-breaking via `#[non_exhaustive]` (external match arms must carry
@@ -51,7 +51,7 @@
 //!   invocations; two calls with the same inputs produce byte-identical
 //!   JSON apart from that field.
 //! - **`Envelope::<()>::ok(())` emits `"data": null`** because the unit
-//!   success payload is intentionally serialised rather than omitted.  The
+//!   success payload is intentionally serialized rather than omitted.  The
 //!   error envelope omits `"data"` entirely (no key) via
 //!   `skip_serializing_if`.  Callers that want a data-less success without
 //!   the `null` key should either use a dedicated marker type or post-process
@@ -74,7 +74,7 @@ use crate::error::{ValidationError, WalletError};
 /// success (e.g. a fire-and-forget operation), use `Envelope<()>` and call
 /// [`Envelope::ok`] with `()`.
 ///
-/// The `ok` field appears first in the serialised JSON, followed by `data` or
+/// The `ok` field appears first in the serialized JSON, followed by `data` or
 /// `error`, then `request_id`.  Absent optional fields are omitted (not
 /// emitted as `null`).
 ///
@@ -87,7 +87,7 @@ use crate::error::{ValidationError, WalletError};
 /// struct grow fields in future minor versions without breaking downstream match
 /// arms.  The intended construction path is the typed constructors
 /// [`Envelope::ok`], [`Envelope::ok_with_request_id`], [`Envelope::err`],
-/// and [`Envelope::err_with_request_id`] — using a constructor ensures the
+/// and [`Envelope::err_with_request_id`]; using a constructor ensures the
 /// `request_id` generation is not skipped.
 ///
 /// # Examples
@@ -136,7 +136,7 @@ impl<T: Serialize> Envelope<T> {
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable — see
+    /// Only if the OS randomness source is unavailable; see
     /// [`uuid::Uuid::new_v4`].  UUID generation delegates to `getrandom`,
     /// which panics on systems that cannot provide entropy (extremely rare
     /// in the deployment targets this wallet supports).  Call
@@ -182,7 +182,7 @@ impl<T: Serialize> Envelope<T> {
         }
     }
 
-    /// Serialises the envelope to a single-line (compact) JSON string.
+    /// Serializes the envelope to a single-line (compact) JSON string.
     ///
     /// The output is a valid JSON object whose key order is stable and
     /// matches the struct field order: `ok`, then `data` or `error`, then
@@ -194,7 +194,7 @@ impl<T: Serialize> Envelope<T> {
     ///
     /// Returns [`WalletError`] wrapping
     /// [`crate::error::InternalError::SerialisationFailed`] if `serde_json` fails to
-    /// serialise the value.  In practice this can only happen if `T`'s
+    /// serialize the value.  In practice this can only happen if `T`'s
     /// `Serialize` impl panics or if the value contains a floating-point
     /// `NaN`/`Infinity` (neither applies to the wallet's payload types).
     ///
@@ -213,7 +213,7 @@ impl<T: Serialize> Envelope<T> {
         serde_json::to_string(self).map_err(|e| WalletError::Internal(e.into()))
     }
 
-    /// Serialises the envelope to an indented (pretty-printed) JSON string.
+    /// Serializes the envelope to an indented (pretty-printed) JSON string.
     ///
     /// Output uses two-space indentation as produced by `serde_json`'s
     /// default pretty printer.  Suitable for human inspection.
@@ -222,7 +222,7 @@ impl<T: Serialize> Envelope<T> {
     ///
     /// Returns [`WalletError`] wrapping
     /// [`crate::error::InternalError::SerialisationFailed`] if `serde_json` fails to
-    /// serialise the value.
+    /// serialize the value.
     ///
     /// # Examples
     ///
@@ -244,7 +244,7 @@ impl<T: Serialize> Envelope<T> {
 /// This `impl` block provides [`Envelope::partial_failure_with_request_id`],
 /// which emits `ok: false` alongside a populated `data` field.  The shape is
 /// used when some steps of an operation succeed before the overall operation
-/// fails — the partial result is forensically valuable and must appear in the
+/// fails; the partial result is forensically valuable and must appear in the
 /// same JSON root as the error.
 ///
 /// # Wire-format note
@@ -265,7 +265,7 @@ impl<T: Serialize> Envelope<T> {
     /// `request_id: request_id`.
     ///
     /// Use this constructor when an operation makes partial progress (some steps
-    /// succeed) but ultimately fails — the partial result is forensically
+    /// succeed) but ultimately fails; the partial result is forensically
     /// important and must appear alongside the error in a single JSON root.
     ///
     /// # Examples
@@ -301,12 +301,12 @@ impl<T: Serialize> Envelope<T> {
     }
 }
 
-/// Error-envelope constructors and unit-specialisation notes.
+/// Error-envelope constructors and unit-specialization notes.
 ///
 /// `Envelope<()>` is the canonical error-envelope type because an error
 /// envelope never carries data.  The unit payload is intentionally
 /// overloaded: `Envelope::<()>::ok(())` produces a data-less success envelope
-/// (serialised as `"data": null`; see the module-level wire-format stability
+/// (serialized as `"data": null`; see the module-level wire-format stability
 /// policy), while `Envelope::<()>::err(&err)` produces the error envelope.
 /// Callers wanting a data-less success should prefer a dedicated marker
 /// type if the trailing `"data": null` is undesirable in their wire
@@ -324,7 +324,7 @@ impl Envelope<()> {
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable — see
+    /// Only if the OS randomness source is unavailable; see
     /// [`uuid::Uuid::new_v4`].  Call
     /// [`Envelope::err_with_request_id`] to avoid this path.
     ///
@@ -368,16 +368,7 @@ impl Envelope<()> {
     /// ```
     #[must_use]
     pub fn err_with_request_id(err: &WalletError, request_id: String) -> Self {
-        Self {
-            ok: false,
-            data: None,
-            error: Some(EnvelopeError {
-                code: err.code().to_owned(),
-                message: err.message(),
-                details: None,
-            }),
-            request_id,
-        }
+        Self::err_raw_with_request_id(err.code(), err.message(), request_id)
     }
 
     /// Constructs an error envelope from a [`WalletError`] carrying a
@@ -390,7 +381,7 @@ impl Envelope<()> {
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable — see
+    /// Only if the OS randomness source is unavailable; see
     /// [`uuid::Uuid::new_v4`]. Call [`Envelope::err_with_details_and_request_id`]
     /// to avoid this path.
     ///
@@ -470,7 +461,7 @@ impl Envelope<()> {
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable — see
+    /// Only if the OS randomness source is unavailable; see
     /// [`uuid::Uuid::new_v4`].  Call [`Envelope::err_raw_with_request_id`] to
     /// avoid this path.
     ///
@@ -617,7 +608,7 @@ pub struct EnvelopeError {
     /// Machine-readable detail for the error codes whose recovery protocol
     /// needs a value the redacted `message` cannot carry.
     ///
-    /// Absent on every other code, and absent from the serialised JSON when
+    /// Absent on every other code, and absent from the serialized JSON when
     /// absent here. A caller that needs the value reads this field; the
     /// `message` stays redacted whatever is set here.
     ///
@@ -667,7 +658,7 @@ impl OutputFormat {
     /// Parses a string into an [`OutputFormat`].
     ///
     /// Accepted values are `"json"` and `"table"`, case-insensitive.
-    /// Leading or trailing whitespace is **not** trimmed — `" json"` is
+    /// Leading or trailing whitespace is **not** trimmed; `" json"` is
     /// rejected.
     ///
     /// # Errors
@@ -860,7 +851,6 @@ mod tests {
     fn key_order_success() {
         let env = Envelope::ok_with_request_id(42_i32, "order-test-id".to_owned());
         let json = env.to_json_compact().expect("serialisation must succeed");
-        // ok comes first.
         assert!(
             json.starts_with(r#"{"ok":true,"data":"#),
             "expected ok first, data second; got: {json}"
@@ -870,7 +860,6 @@ mod tests {
             json.ends_with(r#","request_id":"order-test-id"}"#),
             "expected request_id last; got: {json}"
         );
-        // error key is absent.
         assert!(
             !json.contains(r#""error""#),
             "error key must be absent on success; got: {json}"
@@ -1014,7 +1003,7 @@ mod tests {
         );
     }
 
-    // ── 7. Empty data case — Envelope<()> ────────────────────────────────────
+    // ── 7. Empty data case: Envelope<()> ─────────────────────────────────────
 
     /// `Envelope::ok(())` serialises with `"data":null` (serde serialises
     /// `Some(())` as `null`).  This is the degenerate no-payload success
@@ -1037,7 +1026,7 @@ mod tests {
         );
     }
 
-    // ── 8. skip_serializing_if behaviour ─────────────────────────────────────
+    // ── 8. skip_serializing_if behavior ──────────────────────────────────────
 
     /// `error: None` must not appear in a success envelope's JSON output.
     /// `data: None` must not appear in an error envelope's JSON output.
@@ -1087,7 +1076,6 @@ mod tests {
             .to_json_compact()
             .expect("serialisation must succeed");
 
-        // Replace request_id values and compare the rest.
         let a_stripped = a.replace("id-a", "ID");
         let b_stripped = b.replace("id-b", "ID");
         assert_eq!(
@@ -1157,7 +1145,6 @@ mod tests {
             "partial-id".to_owned(),
         );
 
-        // Invariant: ok is false, both data and error are present.
         assert!(!env.ok, "partial-failure envelope must have ok: false");
         assert_eq!(
             env.data.as_ref(),
@@ -1170,7 +1157,6 @@ mod tests {
         );
         assert_eq!(env.request_id, "partial-id");
 
-        // Wire format: both "data" and "error" keys must appear.
         let json = env.to_json_compact().expect("serialisation must succeed");
         assert!(
             json.starts_with(r#"{"ok":false,"data":"#),

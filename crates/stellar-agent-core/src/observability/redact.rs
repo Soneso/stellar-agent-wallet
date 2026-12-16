@@ -90,7 +90,7 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
     let input_cut = prefix_len < bytes.len();
     let decoded = String::from_utf8_lossy(&bytes[..prefix_len]);
 
-    let mut rendered = String::with_capacity(UNTRUSTED_DISPLAY_MAX_BYTES + 8);
+    let mut rendered = String::with_capacity(prefix_len);
     // Byte offset after each rendered character or escape sequence; the
     // truncation point is always one of these, so no escape is split.
     let mut boundaries: Vec<usize> = Vec::with_capacity(prefix_len);

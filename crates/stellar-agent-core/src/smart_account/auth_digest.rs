@@ -14,7 +14,7 @@
 //! [`super::rule_id::encode_context_rule_ids`], which produces the exact
 //! byte layout the on-chain contract hashes
 //! (`ScVal::Vec(Some(ScVec([ScVal::U32(...)])))`).  Hand-assembling these
-//! bytes is a known silent-failure footgun — see the rustdoc on
+//! bytes is a known silent-failure footgun; see the rustdoc on
 //! [`compute_auth_digest`] for the byte-layout description.
 
 use std::fmt;
@@ -91,7 +91,7 @@ impl fmt::Display for AuthDigest {
 ///
 /// This is the preimage that off-chain signers MUST sign when authorising a
 /// smart-account transaction governed by one or more context rules.  Signing
-/// the raw `signature_payload` instead—without binding the rule IDs—is the
+/// the raw `signature_payload` instead (without binding the rule IDs) is the
 /// rule-ID downgrade vulnerability (exploited by a malicious
 /// transaction sponsor).
 ///
@@ -100,7 +100,7 @@ impl fmt::Display for AuthDigest {
 /// A signer that signs the raw `signature_payload` instead of this digest
 /// produces a signature the v0.7+ `stellar-accounts` contract rejects as
 /// invalid during `__check_auth`.  The failure is on-chain at submission
-/// time, not at digest-computation time — silent off-chain successes that
+/// time, not at digest-computation time; silent off-chain successes that
 /// break on mainnet are the exact failure this primitive exists to prevent.
 ///
 /// # Arguments
@@ -112,7 +112,7 @@ impl fmt::Display for AuthDigest {
 ///   `AuthPayload::context_rule_ids` (a Soroban `Vec<u32>`).  MUST be the
 ///   exact bytes produced by `Vec<u32>::to_xdr(env)` in the Soroban guest
 ///   environment, which on the host side is the XDR encoding of an
-///   `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ScVal::U32(id1), ...])))` —
+///   `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ScVal::U32(id1), ...])))`:
 ///   a 4-byte `SCV_VEC` discriminant (`0x00000010`), a 4-byte
 ///   `Option::Some` marker (`0x00000001`), a 4-byte big-endian element
 ///   count, then per element 4 bytes of `SCV_U32` discriminant

@@ -13,7 +13,7 @@
 //!
 //! The [`encode_context_rule_ids`] function produces the exact byte
 //! layout that the on-chain contract consumes when computing the auth
-//! digest — an `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ...])))` in
+//! digest: an `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ...])))` in
 //! Stellar XDR.  Pass the result to
 //! [`super::auth_digest::compute_auth_digest`] as the
 //! `context_rule_ids_xdr` argument.
@@ -234,10 +234,7 @@ impl FromStr for ContextRuleId {
 /// `Vec<ScVal>` does not fit into the XDR `VecM` length cap
 /// (`u32::MAX` elements). On 64-bit targets the input slice length is
 /// bounded by `isize::MAX`, which is well below `u32::MAX`, so this
-/// variant cannot fire for any realistic caller. The `Result` return
-/// preserves future-proofing if `stellar-xdr` adds encoder limits in
-/// a future major version, and to match the `#[non_exhaustive]` enum
-/// shape.
+/// variant cannot fire for any realistic caller.
 ///
 /// # Examples
 ///
@@ -281,7 +278,7 @@ pub fn encode_context_rule_ids(
     // to a different byte layout the contract does not match.
     let scval = ScVal::Vec(Some(scvec));
 
-    // `Limits::none()` disables all encoder limits — safe because we just
+    // `Limits::none()` disables all encoder limits; safe because we just
     // built the value from a bounded slice of `u32`s; no string or
     // recursion limits apply. The underlying writer is an in-memory
     // `Vec<u8>`, so write failures cannot occur.

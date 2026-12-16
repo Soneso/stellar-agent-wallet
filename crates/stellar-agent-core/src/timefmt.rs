@@ -8,7 +8,7 @@
 //! # Why not use `chrono` or `time`?
 //!
 //! Neither crate is in the workspace.  The functionality needed here is a
-//! simple decomposition of a Unix epoch second into calendar fields — nothing
+//! simple decomposition of a Unix epoch second into calendar fields; nothing
 //! that justifies a heavyweight dependency.  The implementation is valid for
 //! years 1970–2099, which covers all plausible audit-log timestamps.
 
@@ -150,27 +150,14 @@ pub fn parse_rfc3339_utc(text: &str) -> Option<u64> {
     if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    let days_in_month = [
-        31,
-        if is_leap_year(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if day == 0 || day > days_in_month[month - 1] {
+    let month_days = days_in_month(year);
+    if day == 0 || day > month_days[month - 1] {
         return None;
     }
     let prior_year_days: u64 = (1970..year)
         .map(|y| if is_leap_year(y) { 366 } else { 365 })
         .sum();
-    let prior_month_days: u32 = days_in_month[..month - 1].iter().sum();
+    let prior_month_days: u32 = month_days[..month - 1].iter().sum();
     let days = prior_year_days + u64::from(prior_month_days + day - 1);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
@@ -211,7 +198,7 @@ pub fn current_iso8601_utc() -> String {
 ///
 /// # Notes
 ///
-/// Returns wall-clock milliseconds. Not monotonic — successive calls may return
+/// Returns wall-clock milliseconds. Not monotonic: successive calls may return
 /// decreasing values across NTP steps or manual clock changes. Code that needs
 /// monotonic timing (e.g. duration measurement, deadline tracking) should use
 /// `std::time::Instant::now()` instead. Approval-GC TTL comparison
@@ -322,23 +309,9 @@ pub fn epoch_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
         year += 1;
     }
 
-    let leap = is_leap_year(year);
-    let days_in_month: [u32; 12] = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
+    let month_days = days_in_month(year);
     let mut month = 0u32;
-    for &dim in &days_in_month {
+    for &dim in &month_days {
         if days < dim {
             break;
         }
@@ -346,6 +319,23 @@ pub fn epoch_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
         month += 1;
     }
     (year, month + 1, days + 1, hour, min, sec)
+}
+
+fn days_in_month(year: u32) -> [u32; 12] {
+    [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
 }
 
 /// Returns `true` if `year` is a Gregorian leap year.

@@ -33,7 +33,9 @@ use stellar_agent_core::{
                     CounterpartyAllowlistCriterion, CounterpartyKind, RecipientClass, UnlistedMode,
                 },
                 memo_binding::{MemoBinding, MemoBindingCriterion, MemoRequirement},
+                per_period_cap::Window,
                 state_store::{StateKey, WindowLimit, set_query_time_for_test},
+                total_budget::TOTAL_BUDGET_SCOPE_SPECIFICITY,
             },
             loader::{PolicyDocument, load_signed_policy_text},
             mainnet_minimum, validate_unsigned_policy,
@@ -41,6 +43,7 @@ use stellar_agent_core::{
         },
     },
     profile::{caip2::TESTNET_PASSPHRASE, schema::Profile},
+    protocol_consts::BASE_RESERVE_STROOPS,
 };
 use toml_edit::DocumentMut;
 
@@ -60,6 +63,10 @@ fn instant() -> u64 {
 }
 /// One week in milliseconds.
 const WEEK_MS: u64 = 7 * 86_400_000;
+
+fn window_secs(name: &str) -> u64 {
+    Window::parse(name).unwrap().as_secs()
+}
 
 #[test]
 #[serial_test::serial]
@@ -379,7 +386,6 @@ fn missing_destination(tool: &str) -> String {
 
 #[test]
 fn window_grammar_keeps_five_values_and_rejects_30d() {
-    use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
     for (name, seconds) in [
         ("1m", 60),
         ("5m", 300),
@@ -393,7 +399,13 @@ fn window_grammar_keeps_five_values_and_rejects_30d() {
     for zero in ["0", "0s", "0m", "0h", "0d", "0w"] {
         assert!(Window::parse(zero).is_err());
     }
-    let total = StateKey::new("operator", 1, "total:native", 0);
+    assert_eq!(TOTAL_BUDGET_SCOPE_SPECIFICITY, 1);
+    let total = StateKey::new(
+        "operator",
+        TOTAL_BUDGET_SCOPE_SPECIFICITY,
+        "total:native",
+        0,
+    );
     assert_eq!(total.window_secs(), 0);
 }
 
@@ -672,7 +684,8 @@ impl CounterpartyCacheView for Cache {
 // Canonical form and signature
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Every new field and nested key is covered by the owner signature, and the
+/// Every v2 criterion field and nested key (unlisted mode, total budget,
+/// balance floor, and memo binding) is covered by the owner signature, and the
 /// order of nested keys does not change the canonical bytes.
 #[test]
 fn new_policy_fields_are_signed() {
@@ -1106,7 +1119,7 @@ fn unlisted_modes_validate_closed_grammar() {
 }
 
 #[test]
-fn second_unlisted_criterion_refuses_policy() {
+fn unlisted_tables_require_per_rule_uniqueness_and_cross_rule_equality() {
     let plain = format!(
         "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{LISTED}\"] }}"
     );
@@ -2218,7 +2231,7 @@ fn confirm(engine: &PolicyEngineV1, value: ValueClass) {
 }
 
 fn unlisted_key() -> StateKey {
-    StateKey::new("operator", 1, "unlisted:native", 86_400)
+    StateKey::new("operator", 1, "unlisted:native", window_secs("1d"))
 }
 
 #[test]
@@ -2425,7 +2438,12 @@ fn strictest_recipient_class_is_carried_in_any_criterion_order() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn total_key() -> StateKey {
-    StateKey::new("operator", 1, "total:native", 0)
+    StateKey::new(
+        "operator",
+        TOTAL_BUDGET_SCOPE_SPECIFICITY,
+        "total:native",
+        0,
+    )
 }
 
 /// Evaluates a native `total_budget` of `max` over `store` for a payment of
@@ -2667,7 +2685,7 @@ fn amount_caps() -> Vec<(String, StateKey, &'static str)> {
             format!(
                 "{{ kind = \"per_period_cap\", asset = \"native\", window = \"1d\", max_stroops = {max} }}"
             ),
-            StateKey::new("operator", 1, "native", 86_400),
+            StateKey::new("operator", 1, "native", window_secs("1d")),
             "policy.deny.per_period_cap_exceeded",
         ),
         (
@@ -2846,40 +2864,41 @@ fn per_transaction_limits_refuse_an_overflowing_leg_sum() {
 #[test]
 fn window_and_fallback_queries_refuse_overflow() {
     use stellar_agent_core::policy::v1::criteria::state_store::StateStoreError;
-    let key = StateKey::new("operator", 1, "native", 3600);
-    let other_window = StateKey::new("operator", 1, "native", 60);
-    for mode in 0..3 {
+    let hour_secs = window_secs("1h");
+    let key = StateKey::new("operator", 1, "native", hour_secs);
+    let other_window = StateKey::new("operator", 1, "native", window_secs("1m"));
+    for (case, exposure_ids) in [
+        ("ordinary entries", None),
+        ("same-id exposures", Some(["first", "first"])),
+        ("distinct-id exposures", Some(["first", "second"])),
+    ] {
         let store = PolicyStateStore::new();
         for (index, amount) in [i128::MAX, 1].into_iter().enumerate() {
-            if mode == 0 {
-                store.append(&key, NOW_MS, amount).unwrap();
-            } else {
-                let id = if mode == 1 || index == 0 {
-                    "first"
-                } else {
-                    "second"
-                };
-                store
-                    .append_exposure(&other_window, NOW_MS, amount, id, None, None)
-                    .unwrap();
+            match exposure_ids {
+                None => store.append(&key, NOW_MS, amount).unwrap(),
+                Some(ids) => store
+                    .append_exposure(&other_window, NOW_MS, amount, ids[index], None, None)
+                    .unwrap(),
             }
         }
         assert_eq!(
             store.query_window(&key, NOW_MS),
             Err(StateStoreError::SumOverflow),
-            "mode {mode}"
+            "{case}"
         );
         assert_eq!(
             store.query_window(&key, NOW_MS),
             Err(StateStoreError::SumOverflow),
             "overflow keeps history"
         );
-        let unrelated = StateKey::new("operator", 1, "unlisted:native", 3600);
+        let unrelated = StateKey::new("operator", 1, "unlisted:native", hour_secs);
         store.append(&unrelated, NOW_MS, 7).unwrap();
         assert_eq!(store.query_window(&unrelated, NOW_MS).unwrap(), (7, 1));
-        if mode == 0 {
+        if exposure_ids.is_none() {
             assert_eq!(
-                store.query_window(&key, NOW_MS + 3_600_001).unwrap(),
+                store
+                    .query_window(&key, NOW_MS + hour_secs * 1_000 + 1)
+                    .unwrap(),
                 (0, 0)
             );
             assert_eq!(
@@ -2970,7 +2989,10 @@ fn total_epochs_ignore_time_and_isolate_resigning() {
     let prune = |now_ms| {
         first
             .state_store()
-            .query_window(&StateKey::new("operator", 1, "native", 86_400), now_ms)
+            .query_window(
+                &StateKey::new("operator", 1, "native", window_secs("1d")),
+                now_ms,
+            )
             .unwrap()
     };
     prune(NOW_MS);
@@ -3010,7 +3032,7 @@ fn total_epochs_ignore_time_and_isolate_resigning() {
         (90, 2)
     );
 
-    // A re-signed policy starts another allocation at zero.
+    // A different canonical-policy digest starts another allocation at zero.
     let resigned =
         PolicyEngineV1::new_with_store(load(&raw), "operator".to_owned(), PolicyStateStore::new())
             .with_policy_digest_for_test([6; 32]);
@@ -3399,14 +3421,15 @@ fn final_evaluation_runs_deferred_checks() {
     let first = provisional(&reserve, payment(60, LISTED)).unwrap();
     assert!(matches!(first.decision, Decision::RequireApproval(_)));
     assert!(first.provisional);
-    let low = Balance(10_000_000);
+    let min_account_reserve = 2 * BASE_RESERVE_STROOPS;
+    let low = Balance(min_account_reserve);
     let last = strict(&reserve, payment(60, LISTED), Some(&low)).unwrap();
     assert!(!last.provisional);
     assert_eq!(
         last.decision,
         Decision::Deny(DenyReason::MinimumReserveBreached {
-            reserve_required_stroops: 10_000_000,
-            balance_stroops: 10_000_000,
+            reserve_required_stroops: i128::from(min_account_reserve),
+            balance_stroops: i128::from(min_account_reserve),
         })
     );
 
@@ -3807,11 +3830,13 @@ fn floor_native_identity_fee_and_reserve_matrix() {
             NOW_MS,
             Decision::Deny(DenyReason::AccountUnread),
         ),
-        (NOW_MS, NOW_MS + 120_000, Decision::Allow),
+        (NOW_MS, NOW_MS + MAX_OBSERVATION_AGE_MS, Decision::Allow),
         (
             NOW_MS,
-            NOW_MS + 120_001,
-            Decision::Deny(DenyReason::AccountStale { age_ms: 120_001 }),
+            NOW_MS + MAX_OBSERVATION_AGE_MS + 1,
+            Decision::Deny(DenyReason::AccountStale {
+                age_ms: MAX_OBSERVATION_AGE_MS + 1,
+            }),
         ),
     ] {
         assert_eq!(
@@ -4522,7 +4547,8 @@ fn window_entry_refusals_for_unlisted_and_total_limits() {
     }
 }
 
-/// Each new refusal serializes its amounts as decimal strings and names no
+/// Each v2 policy refusal (total budget, unlisted budget, memo binding, and
+/// balance floor) serializes its amounts as decimal strings and names no
 /// recipient and no memo value.
 #[test]
 #[serial_test::serial]
@@ -4688,7 +4714,8 @@ fn muxed_explicit_memo() {
     );
 }
 
-/// An identity view for the base account `account`, verified by `listed`.
+/// An identity view whose account id is the wrapped string and whose home
+/// domain is always `example.com`.
 struct MuxIdentity(String);
 
 impl AccountIdentityView for MuxIdentity {
@@ -4734,8 +4761,9 @@ fn same_on_both(engine: &PolicyEngineV1, destination: &str) -> Decision {
 
 /// The signed entry decides. An exact M entry lists only that key and
 /// ID; a G entry lists the G and every M on its key; other IDs, other keys,
-/// a missing entry and an unselected kind are unlisted under each mode; the
-/// issuer and domain conjunctions apply to M as to G.
+/// a missing entry and an unselected kind are unlisted under each mode;
+/// independent issuer allowlist checks and identity-account home-domain
+/// verification apply to M as to G.
 #[test]
 #[serial_test::serial]
 fn muxed_signed_policy_matrix() {
@@ -4809,7 +4837,7 @@ fn muxed_signed_policy_matrix() {
     }
     assert_eq!(same_on_both(&budget_mode, &m17), Decision::Allow);
 
-    // Issuer conjunction: a listed M with an unlisted issuer is not listed.
+    // Independent KnownIssuer check: a listed issuer passes and an unlisted issuer is unlisted.
     let issuer_list = allowlist(CounterpartyKind::KnownIssuer, &[&usd()]);
     let issued_to = |asset: &str, destination: &str| {
         ValueClass::single(leg(ActionKind::Payment, 1, asset, Some(destination)))
@@ -4829,8 +4857,8 @@ fn muxed_signed_policy_matrix() {
         Some(RecipientClass::Unlisted)
     );
 
-    // Domain conjunction: the domain lists the base account; an M on it
-    // passes as the base passes, and an M on an unlisted base does not.
+    // Independent HomeDomain check: verification checks the identity view's
+    // account id against the domain's listed account.
     let domain = allowlist(CounterpartyKind::HomeDomain, &["example.com"]);
     let lists_base = ListsAccount(g.clone());
     for destination in [&g, &m0, &m17] {
@@ -5507,7 +5535,12 @@ fn unlisted_aliases_share_one_canonical_bucket() {
     };
     confirm(&engine, debit(&classic, 100));
     confirm(&engine, debit(&contract, 100));
-    let key = StateKey::new("operator", 1, &format!("unlisted:{contract}"), 86_400);
+    let key = StateKey::new(
+        "operator",
+        1,
+        &format!("unlisted:{contract}"),
+        window_secs("1d"),
+    );
     assert_eq!(
         engine.state_store().query_window(&key, NOW_MS).unwrap(),
         (200, 2)

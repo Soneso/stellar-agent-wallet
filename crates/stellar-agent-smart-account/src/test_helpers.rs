@@ -196,14 +196,7 @@ pub async fn hold_rule_lock(
     budget: Duration,
 ) -> Result<HeldRuleLock, SaError> {
     manager
-        .acquire_rule_lock(
-            smart_account_strkey,
-            rule_id,
-            PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + budget,
-                total: budget,
-            },
-        )
+        .acquire_rule_lock(smart_account_strkey, rule_id, PreSubmitBudget::new(budget))
         .await
         .map(HeldRuleLock)
 }

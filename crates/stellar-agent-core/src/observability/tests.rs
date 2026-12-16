@@ -16,7 +16,7 @@ use super::*;
 fn redact_path_in_message_strips_home_prefix() {
     let out = redact_path_in_message_with_home(
         "open: /tmp/wallet-test/.config/stellar-agent/testnet/secrets.json: Permission denied",
-        Some("/tmp/wallet-test"),
+        "/tmp/wallet-test",
     );
 
     assert!(out.contains("<HOME>/.config/stellar-agent/testnet/secrets.json"));
@@ -26,15 +26,31 @@ fn redact_path_in_message_strips_home_prefix() {
 #[test]
 fn redact_path_in_message_passthrough_when_no_home_match() {
     assert_eq!(
-        redact_path_in_message_with_home("connection refused", Some("/tmp/wallet-test")),
+        redact_path_in_message_with_home("connection refused", "/tmp/wallet-test"),
         "connection refused"
     );
 }
 
 #[test]
 fn redact_path_in_message_passthrough_when_home_unset() {
+    const CHILD_MARKER: &str = "STELLAR_AGENT_OBSERVABILITY_HOME_UNSET_CHILD";
+    if std::env::var(CHILD_MARKER).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "observability::tests::redact_path_in_message_passthrough_when_home_unset",
+            ])
+            .env(CHILD_MARKER, "1")
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        return;
+    }
     assert_eq!(
-        redact_path_in_message_with_home("open: /tmp/x: ENOENT", None),
+        redact_path_in_message("open: /tmp/x: ENOENT"),
         "open: /tmp/x: ENOENT"
     );
 }
@@ -46,7 +62,7 @@ fn redact_path_in_message_passthrough_when_home_is_root() {
     assert_eq!(
         redact_path_in_message_with_home(
             "open: /tmp/wallet-test/.config/stellar-agent/testnet/secrets.json: Permission denied",
-            Some("/"),
+            "/",
         ),
         "open: /tmp/wallet-test/.config/stellar-agent/testnet/secrets.json: Permission denied"
     );
@@ -1176,7 +1192,8 @@ fn pre_redaction_cap_boundary_redacts_partial_sensitive_strkey_fragments() {
     }
 
     let strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
-    for overlap in 16..=55 {
+    assert_eq!(MIN_PARTIAL_STRKEY_FRAGMENT_BYTES, 16);
+    for overlap in MIN_PARTIAL_STRKEY_FRAGMENT_BYTES..SENSITIVE_STRKEY_LEN {
         let prefix = "x".repeat(MAX_PRE_REDACT_BYTES - overlap);
         let input = RawDebug(format!("{prefix}{strkey}{}", "z".repeat(64)));
 
@@ -1208,8 +1225,12 @@ fn pre_redaction_cap_boundary_redacts_internal_sensitive_strkey_markers() {
     }
 
     for marker in ['S', 'T', 'X'] {
-        for offset in 0..=15 {
-            let fragment = format!("{}{marker}{}", "A".repeat(offset), "B".repeat(55 - offset));
+        for offset in 0..MIN_PARTIAL_STRKEY_FRAGMENT_BYTES {
+            let fragment = format!(
+                "{}{marker}{}",
+                "A".repeat(offset),
+                "B".repeat(SENSITIVE_STRKEY_LEN - 1 - offset)
+            );
             let prefix = "x".repeat(MAX_PRE_REDACT_BYTES - fragment.len());
             let input = RawDebug(format!("{prefix}{fragment}{}", "z".repeat(64)));
 
@@ -1237,7 +1258,8 @@ fn contains_sensitive_base32_fragment(value: &str) -> bool {
         .as_bytes()
         .split(|b| !matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
         .any(|fragment| {
-            fragment.len() >= 16 && fragment.iter().any(|b| matches!(b, b'S' | b'T' | b'X'))
+            fragment.len() >= MIN_PARTIAL_STRKEY_FRAGMENT_BYTES
+                && fragment.iter().any(|b| matches!(b, b'S' | b'T' | b'X'))
         })
 }
 
@@ -1623,7 +1645,7 @@ fn json_fields_non_string_types_are_bare_json_values() {
 /// Verify via a pretty subscriber that the message field is unquoted and
 /// other fields appear as `key=value`.
 ///
-/// Because `RedactingLayer<DefaultFields>` operates only within a full
+/// Because `RedactingLayer` operates only within a full
 /// subscriber stack, we build a minimal pretty subscriber with it.
 #[test]
 fn pretty_fields_message_written_without_key_prefix() {
@@ -1634,9 +1656,7 @@ fn pretty_fields_message_written_without_key_prefix() {
             .pretty()
             .with_writer(writer.clone())
             .with_ansi(false)
-            .fmt_fields(RedactingLayer::<
-                tracing_subscriber::fmt::format::DefaultFields,
-            >::new_pretty()),
+            .fmt_fields(RedactingLayer::new_pretty()),
     );
 
     tracing::subscriber::with_default(subscriber, || {
@@ -1981,7 +2001,7 @@ fn redacted_strkey_display_writes_inner_string() {
 fn redact_path_in_message_with_empty_home_is_passthrough() {
     let msg = "open: /home/alice/.config/agent/secrets.json: ENOENT";
     assert_eq!(
-        redact_path_in_message_with_home(msg, Some("")),
+        redact_path_in_message_with_home(msg, ""),
         msg,
         "empty home must not redact anything"
     );
@@ -2175,8 +2195,7 @@ fn format_choice_copy_and_eq() {
 /// The primary test is that it compiles and does not panic.
 #[test]
 fn redacting_layer_new_pretty_constructs() {
-    use tracing_subscriber::fmt::format::DefaultFields;
-    let _layer = RedactingLayer::<DefaultFields>::new_pretty();
+    let _layer = RedactingLayer::new_pretty();
 }
 
 // ── RedactingJsonFormatter: constructor coverage ──────────────────────────

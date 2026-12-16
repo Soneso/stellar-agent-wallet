@@ -121,17 +121,6 @@ pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
     encode(&hash[..8])
 }
 
-// ── Private helpers ───────────────────────────────────────────────────────────
-
-fn char_to_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Redacts a hex string to `"first8...last8"` form.
 ///
 /// Used for WASM hashes, transaction hashes, and salt values in audit-log
@@ -153,6 +142,17 @@ pub fn redact_hex_first8_last8(hex: &str) -> String {
         format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
     } else {
         "<short>".to_owned()
+    }
+}
+
+// ── Private helpers ───────────────────────────────────────────────────────────
+
+fn char_to_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

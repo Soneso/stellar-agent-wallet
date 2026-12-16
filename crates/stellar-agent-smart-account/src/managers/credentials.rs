@@ -2393,10 +2393,7 @@ impl CredentialsManager {
             .collect();
         checked_rule_ids.sort_unstable();
         checked_rule_ids.dedup();
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + sm.timeout_ref(),
-            total: sm.timeout_ref(),
-        };
+        let budget = PreSubmitBudget::new(sm.timeout_ref());
         let checked = check_passkey_rules(
             sm,
             &sc_addr,

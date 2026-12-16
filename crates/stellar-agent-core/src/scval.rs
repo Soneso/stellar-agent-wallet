@@ -15,31 +15,7 @@ use stellar_xdr::ScVal;
 /// it to describe an unexpected value in an error message or log line.
 #[must_use]
 pub fn scval_variant_name(val: &ScVal) -> &'static str {
-    match val {
-        ScVal::Bool(_) => "Bool",
-        ScVal::Void => "Void",
-        ScVal::Error(_) => "Error",
-        ScVal::U32(_) => "U32",
-        ScVal::I32(_) => "I32",
-        ScVal::U64(_) => "U64",
-        ScVal::I64(_) => "I64",
-        ScVal::Timepoint(_) => "Timepoint",
-        ScVal::Duration(_) => "Duration",
-        ScVal::U128(_) => "U128",
-        ScVal::I128(_) => "I128",
-        ScVal::U256(_) => "U256",
-        ScVal::I256(_) => "I256",
-        ScVal::Bytes(_) => "Bytes",
-        ScVal::String(_) => "String",
-        ScVal::Symbol(_) => "Symbol",
-        ScVal::Vec(_) => "Vec",
-        ScVal::Map(_) => "Map",
-        ScVal::Address(_) => "Address",
-        ScVal::LedgerKeyContractInstance => "LedgerKeyContractInstance",
-        ScVal::LedgerKeyNonce(_) => "LedgerKeyNonce",
-        ScVal::ContractInstance(_) => "ContractInstance",
-        ScVal::ExecutableTag(_) => "ExecutableTag",
-    }
+    val.name()
 }
 
 #[cfg(test)]

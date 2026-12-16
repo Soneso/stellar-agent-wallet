@@ -315,7 +315,7 @@ impl WalletError {
     ///
     /// The code is a `<category>.<subcode>` string in lowercase snake_case,
     /// for example `"validation.memo_required"` or `"network.rpc_timeout"`.
-    /// The string is `'static` — no allocation occurs.
+    /// The string is `'static`; no allocation occurs.
     ///
     /// # Examples
     ///
@@ -947,7 +947,7 @@ impl ApprovalFailure {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Validation errors — support types
+// Validation errors: support types
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// The kind of entity (signer or policy) that exceeded the per-rule cap.
@@ -1196,7 +1196,7 @@ pub enum ValidationError {
 
     /// An amount is outside the representable `i64` stroop range.
     ///
-    /// Reserved for **parse-level overflow** only — i.e. the numeric value
+    /// Reserved for **parse-level overflow** only: the numeric value
     /// cannot fit in the on-wire `i64` stroop type.  Semantic-domain
     /// rejections (e.g. a payment operation that requires a positive
     /// amount, or a fee that exceeds a policy cap) must use a distinct
@@ -1260,7 +1260,7 @@ pub enum ValidationError {
         credential_count: usize,
     },
 
-    /// A per-rule cap was exceeded — adding the requested signer or policy
+    /// A per-rule cap was exceeded: adding the requested signer or policy
     /// would push the rule over the OZ on-chain hard limit.
     ///
     /// The CLI orchestration layer refuses cap-exceeding operations
@@ -1284,7 +1284,7 @@ pub enum ValidationError {
          rule, or use the rule-rotation pattern"
     )]
     ContextRuleCapsExceeded {
-        /// Which cap was exceeded — signer (`MAX_SIGNERS = 15`) or policy
+        /// Which cap was exceeded: signer (`MAX_SIGNERS = 15`) or policy
         /// (`MAX_POLICIES = 5`). OpenZeppelin Stellar contracts v0.7.2,
         /// `smart_account/mod.rs`.
         kind: CapKind,
@@ -1300,11 +1300,8 @@ pub enum ValidationError {
     /// `arg` is the CLI flag name (e.g. `"install-param"`).  `reason` is a
     /// non-secret diagnostic from the XDR library.
     ///
-    /// This variant is distinct from [`ValidationError::AddressInvalid`] (which
-    /// covers Stellar account/contract address strings) because XDR arguments
-    /// are opaque binary blobs encoded in base64, not human-readable address
-    /// strings.  Routing them through `AddressInvalid` would misrepresent the
-    /// error domain to tooling that routes on wire-codes.
+    /// Covers base64-encoded binary XDR arguments under its own fixed wire
+    /// code.
     ///
     /// # Wire code
     ///
@@ -1336,7 +1333,7 @@ pub enum ValidationError {
     ///
     /// The OZ on-chain contract (`smart_account/storage.rs`) only
     /// rejects `valid_until < current_ledger` (`PastValidUntil = 3005`).
-    /// There is **no on-chain max-horizon cap** — this is a wallet-side
+    /// There is **no on-chain max-horizon cap**; this is a wallet-side
     /// orchestration discipline to bound the in-flight envelope race window.
     ///
     /// # Wire code
@@ -1401,7 +1398,7 @@ pub enum ValidationError {
     /// ledger sequence. The rejected value is not shown.
     ///
     /// Distinct from [`ValidationError::AddressInvalid`]: `--valid-until`
-    /// accepts a ledger sequence or the literal `"none"` — it is not an
+    /// accepts a ledger sequence or the literal `"none"`; it is not an
     /// address; routing parse failures through `AddressInvalid` produces a
     /// misleading wire code.
     ///
@@ -1616,9 +1613,9 @@ pub enum ValidationError {
     /// The selected profile's `policy_owner_key_id.service` names a different
     /// profile than the one that was requested.
     ///
-    /// Both binaries derive per-profile state paths — the signed policy file,
+    /// Both binaries derive per-profile state paths (the signed policy file,
     /// the owner-key keyring entry, and on the MCP surface the approval store
-    /// and window state — from the loaded profile's own contents. A file
+    /// and window state) from the loaded profile's own contents. A file
     /// copied or renamed from another profile therefore governs that other
     /// profile's state while every message names the requested one. The
     /// refusal is produced by
@@ -1629,7 +1626,7 @@ pub enum ValidationError {
     ///
     /// # Wire code
     ///
-    /// `"profile.name_mismatch"` — a `profile.*` taxonomy code on a
+    /// `"profile.name_mismatch"`: a `profile.*` taxonomy code on a
     /// validation-class variant, matching `AuditLogNotFound`'s precedent. It
     /// is deliberately NOT `validation.config_invalid`: that code already
     /// carries "the profile NAME is not a usable path component", and an agent
@@ -1748,7 +1745,7 @@ pub enum ValidationError {
     /// chain-root HMAC key could not be loaded from the platform keyring.
     ///
     /// `stellar-agent profile init` mints the audit-log keyring-coordinate
-    /// REFERENCE only — no key material — so an init-minted profile has no
+    /// REFERENCE only (no key material), so an init-minted profile has no
     /// audit chain-root key until `stellar-agent profile rotate-audit-key`
     /// mints one. That first mint applies only to a log without entry tags:
     /// a log under entry tags takes rows only under its own key, so the
@@ -1765,7 +1762,7 @@ pub enum ValidationError {
     /// key itself unavailable (a write-path pre-flight). Distinct from
     /// [`ValidationError::AuditWriterOpenFailed`]: that variant covers a key
     /// that loaded successfully but whose writer could not be opened (e.g. a
-    /// registry path/key mismatch) — a different remedy applies.
+    /// registry path/key mismatch); a different remedy applies.
     ///
     /// # Wire code
     ///
@@ -1792,7 +1789,7 @@ pub enum ValidationError {
     /// `(log_path, hmac_key)` pair for the remainder of the process, so a
     /// later open presenting a different path or key for the SAME profile
     /// name fails here. Unlike [`ValidationError::AuditChainKeyUnavailable`],
-    /// running `stellar-agent profile rotate-audit-key` does not fix this — a
+    /// running `stellar-agent profile rotate-audit-key` does not fix this; a
     /// path or key mismatch requires resolving the conflicting registration
     /// (or restarting the process), not minting a new key. Shares the same
     /// fail-closed pre-flight discipline: the verb refuses here instead of
@@ -1801,7 +1798,7 @@ pub enum ValidationError {
     /// # Wire code
     ///
     /// `"audit.chain_key_unavailable"` (same wire code as
-    /// [`ValidationError::AuditChainKeyUnavailable`] — the two variants carry
+    /// [`ValidationError::AuditChainKeyUnavailable`]; the two variants carry
     /// distinct operator-facing remedies via their `Display` text; the wire
     /// code intentionally stays unified since both signal "the action is
     /// unauditable, refusing").
@@ -2622,7 +2619,7 @@ impl ValidationError {
             // Audit taxonomy code on a validation-class variant: see
             // `AuditLogNotFound` above for the same rationale.
             Self::AuditChainKeyUnavailable { .. } => "audit.chain_key_unavailable",
-            // Same wire code as `AuditChainKeyUnavailable` by design — see
+            // Same wire code as `AuditChainKeyUnavailable` by design; see
             // that variant's doc comment for why the `Display` text differs
             // while the code stays unified.
             Self::AuditWriterOpenFailed { .. } => "audit.chain_key_unavailable",
@@ -2642,9 +2639,10 @@ impl ValidationError {
             Self::AuditCarrierIdentityUnavailable { .. } => "audit.carrier_identity_unavailable",
             Self::AuditCarriersBusy { .. } => "audit.carriers_busy",
             Self::AuditCarrierBindingIncomplete { .. } => "audit.carrier_binding_incomplete",
-            // Same wire code as the two variants above by design — see this
-            // variant's doc comment for why the code stays unified while the
-            // remedy in the message differs.
+            // Same wire code as `AuditChainKeyUnavailable` and
+            // `AuditWriterOpenFailed` by design; see this variant's doc comment
+            // for why the code stays unified while the remedy in the message
+            // differs.
             Self::AuditLogUnusable { .. } => "audit.chain_key_unavailable",
             Self::AuditReanchorNotAcknowledged { .. }
             | Self::AuditUnauthenticatedTailNotAcknowledged { .. }
@@ -2868,7 +2866,7 @@ pub enum NetworkError {
     ///
     /// Emitted by cross-RPC consistency checks (e.g. SEP-29 `config.memo_required`
     /// cross-check when `secondary_rpc` is configured).
-    /// The caller MUST NOT proceed with the operation when this error is returned —
+    /// The caller MUST NOT proceed with the operation when this error is returned;
     /// the disagreement indicates either an active manipulation or a transient
     /// ledger-propagation race.  The recovery action is always to re-simulate after
     /// the disagreement clears.
@@ -3270,7 +3268,7 @@ impl std::fmt::Display for ReportedPassphrase {
 ///
 /// The two canonical Stellar passphrases are public protocol constants and
 /// render verbatim, so an operator can read a mismatch directly. Any other
-/// value — a private network, a staging chain, an operator's own passphrase —
+/// value (a private network, a staging chain, an operator's own passphrase)
 /// renders as `<other network>`: the identity of a non-public network is not
 /// this crate's to disclose through an error surface that may be logged or
 /// forwarded to an agent.
@@ -3401,7 +3399,7 @@ pub enum AuthError {
     ///
     /// Maps from `keyring_core::Error::NoStorageAccess(_)` specifically when
     /// the underlying `windows-native-keyring-store` backend reports Win32
-    /// `ERROR_NO_SUCH_LOGON_SESSION` (1312) — the platform crate's `Display`
+    /// `ERROR_NO_SUCH_LOGON_SESSION` (1312); the platform crate's `Display`
     /// text for that case is `"Windows ERROR_NO_SUCH_LOGON_SESSION"`, the only
     /// signal available across the crate boundary (the inner platform-error
     /// type is not public). Other `NoStorageAccess` causes keep mapping to
@@ -3553,7 +3551,7 @@ pub enum AuthError {
     /// `requested_primitive` names the trait method the signer was asked to fulfil.
     ///
     /// Distinct from [`AuthError::SignerKeyMismatch`] (pubkey-derivation
-    /// mismatch — same kind, different pubkey).
+    /// mismatch: same kind, different pubkey).
     #[error("signer kind '{signer_kind}' cannot fulfil '{requested_primitive}'")]
     SignerKindMismatch {
         /// Operator-safe taxonomy label for the signer's kind.
@@ -3750,7 +3748,7 @@ pub enum WalletStateError {
     /// The wallet unlock ceremony failed before a signing window could be
     /// opened.
     ///
-    /// Raised when [`crate::wallet::Wallet::unlock`] rejects the request — for
+    /// Raised when [`crate::wallet::Wallet::unlock`] rejects the request, for
     /// example a profile `unlock_ttl_seconds` outside the permitted
     /// `(0, MAX_TTL_SECONDS]` range (refused, never clamped), or an mlock
     /// refusal under `MlockRequired::True`. This is wallet-lifecycle state,
@@ -3975,7 +3973,7 @@ impl LedgerError {
 /// for very short test values; real hashes are 64 hex characters).
 fn redact_tx_hash_display(hash: &str) -> String {
     if hash.len() > 16 {
-        format!("{}...{}", &hash[..8], &hash[hash.len() - 8..])
+        crate::hex::redact_hex_first8_last8(hash)
     } else {
         hash.to_owned()
     }
@@ -3989,7 +3987,7 @@ fn redact_tx_hash_display(hash: &str) -> String {
 ///
 /// Closed-set enum: the type is structurally incapable of carrying auth-entry
 /// bytes, signature bytes, or account strkeys.  Every label is a public
-/// diagnostic string with no secret content — the no-secret guarantee is
+/// diagnostic string with no secret content; the no-secret guarantee is
 /// structural, not reviewer-trust.
 ///
 /// Used by [`SubmissionError::AuthMismatch`] (network-crate / external-submit
@@ -4011,7 +4009,7 @@ pub enum AuthMismatchReason {
     EntryMutated,
     /// The envelope is not a single-operation `InvokeHostFunction` transaction.
     ///
-    /// C7 requires a single-op [`InvokeHostFunction`] (CAP-46 already restricts
+    /// Auth-entry verification requires a single-op [`InvokeHostFunction`] (CAP-46 already restricts
     /// Soroban transactions to at most one `InvokeHostFunction`; this variant
     /// fires for multi-op envelopes, `TxFeeBump` envelopes, or envelopes whose
     /// sole operation is not `InvokeHostFunction`).
@@ -4127,11 +4125,11 @@ pub enum SubmissionError {
     ///
     /// # Field semantics
     ///
-    /// - `inner_result_code` — the public enum NAME of the
+    /// - `inner_result_code`: the public enum NAME of the
     ///   `InnerTransactionResultResult` variant (e.g. `"TxBadSeq"`,
-    ///   `"TxBadAuth"`).  This is the variant discriminant label only — no
+    ///   `"TxBadAuth"`).  This is the variant discriminant label only; no
     ///   secret operation-result fields are included.
-    /// - `inner_tx_hash_redacted` — the inner transaction hash rendered
+    /// - `inner_tx_hash_redacted`: the inner transaction hash rendered
     ///   first-8-last-8 for operator diagnostics.
     ///
     /// # Wire code
@@ -4169,7 +4167,7 @@ pub enum SubmissionError {
     ///
     /// # Field semantics
     ///
-    /// `reason` is an [`AuthMismatchReason`] closed-set enum — structurally
+    /// `reason` is an [`AuthMismatchReason`] closed-set enum, structurally
     /// incapable of carrying auth-entry bytes or signatures.  The only
     /// information surfaced is the diagnostic class of the mismatch.
     ///
@@ -4187,7 +4185,7 @@ pub enum SubmissionError {
     AuthMismatch {
         /// The closed-set reason for the mismatch.
         ///
-        /// Carries no secret material — see [`AuthMismatchReason`] type docs.
+        /// Carries no secret material; see [`AuthMismatchReason`] type docs.
         reason: AuthMismatchReason,
     },
 
@@ -4199,7 +4197,7 @@ pub enum SubmissionError {
     /// transmitted: a `Failed` receipt records a `FAILED` answer of
     /// `getTransaction`, a checked recovery decision, or an attempt that was
     /// never sent. The outcome is non-retryable and is categorized under
-    /// [`ErrorCategory::Submission`] — never [`ErrorCategory::Network`] — so a
+    /// [`ErrorCategory::Submission`] (never [`ErrorCategory::Network`]), so a
     /// cached replay is not mistaken for a transient connectivity failure.
     ///
     /// # Field semantics

@@ -253,11 +253,7 @@ impl<'a> ThresholdSet<'a> {
                     return Some(value);
                 }
             }
-            if CanonicalAsset::Native
-                .sac_contract_id(self.network_passphrase)
-                .as_ref()
-                == Some(id)
-            {
+            if self.is_native(asset) {
                 return Some(i128::from(self.native_stroops));
             }
         }

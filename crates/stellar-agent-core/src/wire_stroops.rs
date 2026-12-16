@@ -24,9 +24,34 @@ enum StrOrNum<N> {
     Num(N),
 }
 
+fn deserialize_str_or_num<'de, D, N>(deserializer: D) -> Result<N, D::Error>
+where
+    D: Deserializer<'de>,
+    N: Deserialize<'de> + std::str::FromStr,
+    N::Err: std::fmt::Display,
+{
+    match StrOrNum::<N>::deserialize(deserializer)? {
+        StrOrNum::Str(s) => s.parse::<N>().map_err(serde::de::Error::custom),
+        StrOrNum::Num(n) => Ok(n),
+    }
+}
+
+fn deserialize_opt_str_or_num<'de, D, N>(deserializer: D) -> Result<Option<N>, D::Error>
+where
+    D: Deserializer<'de>,
+    N: Deserialize<'de> + std::str::FromStr,
+    N::Err: std::fmt::Display,
+{
+    match Option::<StrOrNum<N>>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StrOrNum::Str(s)) => s.parse::<N>().map(Some).map_err(serde::de::Error::custom),
+        Some(StrOrNum::Num(n)) => Ok(Some(n)),
+    }
+}
+
 /// Boundary encoder for an `i64` stroop field.
 pub mod i64 {
-    use super::{Deserialize, Deserializer, Serializer, StrOrNum};
+    use super::{Deserializer, Serializer};
 
     /// Serializes `value` as a decimal string.
     ///
@@ -50,16 +75,13 @@ pub mod i64 {
     where
         D: Deserializer<'de>,
     {
-        match StrOrNum::<i64>::deserialize(deserializer)? {
-            StrOrNum::Str(s) => s.parse::<i64>().map_err(serde::de::Error::custom),
-            StrOrNum::Num(n) => Ok(n),
-        }
+        super::deserialize_str_or_num(deserializer)
     }
 }
 
 /// Boundary encoder for an `Option<i64>` stroop field.
 pub mod i64_opt {
-    use super::{Deserialize, Deserializer, Serializer, StrOrNum};
+    use super::{Deserializer, Serializer};
 
     /// Serializes `value` as `null` or a decimal string.
     ///
@@ -87,11 +109,7 @@ pub mod i64_opt {
     where
         D: Deserializer<'de>,
     {
-        match Option::<StrOrNum<i64>>::deserialize(deserializer)? {
-            None => Ok(None),
-            Some(StrOrNum::Str(s)) => s.parse::<i64>().map(Some).map_err(serde::de::Error::custom),
-            Some(StrOrNum::Num(n)) => Ok(Some(n)),
-        }
+        super::deserialize_opt_str_or_num(deserializer)
     }
 }
 
@@ -143,7 +161,7 @@ pub mod i128 {
 /// Boundary encoder for a `u32` stroop field (e.g. classic per-operation
 /// fees).
 pub mod u32 {
-    use super::{Deserialize, Deserializer, Serializer, StrOrNum};
+    use super::{Deserializer, Serializer};
 
     /// Serializes `value` as a decimal string.
     ///
@@ -168,16 +186,13 @@ pub mod u32 {
     where
         D: Deserializer<'de>,
     {
-        match StrOrNum::<u32>::deserialize(deserializer)? {
-            StrOrNum::Str(s) => s.parse::<u32>().map_err(serde::de::Error::custom),
-            StrOrNum::Num(n) => Ok(n),
-        }
+        super::deserialize_str_or_num(deserializer)
     }
 }
 
 /// Boundary encoder for an `Option<u32>` stroop field.
 pub mod u32_opt {
-    use super::{Deserialize, Deserializer, Serializer, StrOrNum};
+    use super::{Deserializer, Serializer};
 
     /// Serializes `value` as `null` or a decimal string.
     ///
@@ -206,17 +221,13 @@ pub mod u32_opt {
     where
         D: Deserializer<'de>,
     {
-        match Option::<StrOrNum<u32>>::deserialize(deserializer)? {
-            None => Ok(None),
-            Some(StrOrNum::Str(s)) => s.parse::<u32>().map(Some).map_err(serde::de::Error::custom),
-            Some(StrOrNum::Num(n)) => Ok(Some(n)),
-        }
+        super::deserialize_opt_str_or_num(deserializer)
     }
 }
 
 /// Boundary encoder for a `u64` stroop field.
 pub mod u64 {
-    use super::{Deserialize, Deserializer, Serializer, StrOrNum};
+    use super::{Deserializer, Serializer};
 
     /// Serializes `value` as a decimal string.
     ///
@@ -241,10 +252,7 @@ pub mod u64 {
     where
         D: Deserializer<'de>,
     {
-        match StrOrNum::<u64>::deserialize(deserializer)? {
-            StrOrNum::Str(s) => s.parse::<u64>().map_err(serde::de::Error::custom),
-            StrOrNum::Num(n) => Ok(n),
-        }
+        super::deserialize_str_or_num(deserializer)
     }
 }
 
@@ -260,7 +268,7 @@ pub mod u64 {
 /// Every legitimate stroop field read via this function is a non-negative
 /// amount or a `0..=i64::MAX` limit; a negative value is therefore always a
 /// forged or corrupted payload rather than a valid domain value, so it is
-/// treated the same as "absent" — this returns `None`, and the caller's own
+/// treated the same as "absent"; this returns `None`, and the caller's own
 /// "field missing or malformed" error path applies.
 #[must_use]
 pub fn value_as_stroops_i64(value: &serde_json::Value) -> Option<i64> {

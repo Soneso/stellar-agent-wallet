@@ -55,7 +55,7 @@ pub fn is_valid_ldh_home_domain(home_domain: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_ldh_home_domain;
+    use super::{MAX_HOME_DOMAIN_LABEL_BYTES, is_valid_ldh_home_domain};
 
     fn repeated_label_domain(label_lengths: &[usize]) -> String {
         label_lengths
@@ -105,10 +105,6 @@ mod tests {
         );
         assert_eq!(too_long_total.len(), 319);
         assert!(!is_valid_ldh_home_domain(&too_long_total));
-
-        // Defence-in-depth label-cap case: one 1024-byte label is rejected by
-        // the per-label limit before the total-length cap matters.
-        assert!(!is_valid_ldh_home_domain(&"a".repeat(1024)));
     }
 
     #[test]
@@ -136,7 +132,7 @@ mod tests {
         assert!(!is_valid_ldh_home_domain("circle..com"));
         assert!(!is_valid_ldh_home_domain(&format!(
             "{}.com",
-            "a".repeat(64)
+            "a".repeat(MAX_HOME_DOMAIN_LABEL_BYTES + 1)
         )));
     }
 

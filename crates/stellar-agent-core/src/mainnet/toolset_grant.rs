@@ -7,8 +7,7 @@
 //! The evidence also reports the effective
 //! [`ProtectionRequirements`](crate::profile::ProtectionRequirements) its
 //! resolution captured, so a consumer compares one scope on mainnet and on a
-//! protected testnet profile alike. The module path names mainnet because
-//! the mainnet restriction is its first consumer.
+//! protected testnet profile alike.
 //! Implementing the trait is a trusted contract: an implementation must own
 //! the coordination locks that keep its grant and installation unchanged
 //! while it lives, and must never take a fact or a requirement from handler
