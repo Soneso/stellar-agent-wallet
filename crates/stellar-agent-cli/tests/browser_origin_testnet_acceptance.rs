@@ -726,13 +726,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("local_enrollment", "shutdown_failed"));
-            let credential = match (result, shutdown) {
-                (Ok(credential), Ok(())) => credential,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let credential = acceptance::platform::finish_cleanup(result, shutdown)?;
             Ok(EnrolledCredential {
                 credential,
                 mode: EnrollmentMode::LocalControl,
@@ -825,13 +819,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("signed_enrollment", "shutdown_failed"));
-            let credential = match (result, shutdown) {
-                (Ok(credential), Ok(())) => credential,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let credential = acceptance::platform::finish_cleanup(result, shutdown)?;
             Ok(EnrolledCredential {
                 credential,
                 mode: EnrollmentMode::SignedRemote,
@@ -929,13 +917,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("enrollment_failures", "exhaust_shutdown_failed"));
-            let exhausted_code_attempts_refused = match (exhaust_res, exhaust_shutdown) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let exhausted_code_attempts_refused =
+                acceptance::platform::finish_cleanup(exhaust_res, exhaust_shutdown)?;
 
             // 2b. Expired bootstrap code returns exact HTTP 410 {"error":"code_expired"} and times out.
             let expired_captured = Arc::new(StdMutex::new(None::<String>));
@@ -995,13 +978,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("enrollment_failures", "expired_shutdown_failed"));
-            let expired_bootstrap_refused = match (expired_res, expired_shutdown) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let expired_bootstrap_refused =
+                acceptance::platform::finish_cleanup(expired_res, expired_shutdown)?;
 
             // 3. Reused bootstrap code, authenticated single-field-mutated registration payloads,
             //    and wrong confirmation code.
@@ -1150,13 +1128,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     bad_registration_missing_uv_refused,
                 ],
                 wrong_confirmation_refused,
-            ) = match (confirm_res, confirm_shutdown) {
-                (Ok(values), Ok(())) => values,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            ) = acceptance::platform::finish_cleanup(confirm_res, confirm_shutdown)?;
 
             let policy_after =
                 std::fs::read(&policy_path).map_err(|_| refused("policy", "read_failed"))?;
@@ -1252,13 +1224,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .await
                 .map_err(|_| refused("trust", "positive_control_shutdown_failed"));
             let (positive_trusted_loaded, independent_backend_port_preserved) =
-                match (positive_res, controlled_shutdown) {
-                    (Ok(values), Ok(())) => values,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                acceptance::platform::finish_cleanup(positive_res, controlled_shutdown)?;
 
             // 3. Untrusted chain with matching wallet pin refuses browser TLS validation.
             let untrusted_leaf = signed_origin_test_leaf(route.origin.rp_id());
@@ -1459,13 +1425,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .shutdown()
                     .await
                     .map_err(|_| refused("isolated_controls", "foreign_server_shutdown_failed"));
-                let foreign_rp_security_error = match (foreign_rp_res, foreign_shutdown) {
-                    (Ok(ok), Ok(())) => ok,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                let foreign_rp_security_error =
+                    acceptance::platform::finish_cleanup(foreign_rp_res, foreign_shutdown)?;
 
                 // 2. Isolated control listener provisioned inside the worker's existing native
                 //    keyring store and STELLAR_AGENT_HOME (never replacing process native state).
@@ -1546,13 +1507,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .shutdown()
                     .await
                     .map_err(|_| refused("isolated_controls", "control_enroll_shutdown_failed"));
-                let control_cred = match (enroll_res, enroll_shutdown) {
-                    (Ok(cred), Ok(())) => cred,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                let control_cred =
+                    acceptance::platform::finish_cleanup(enroll_res, enroll_shutdown)?;
 
                 control_profile.sign_with_credential(
                     &control_cred,
@@ -1718,13 +1674,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         .await
                         .map_err(|_| refused("isolated_controls", "other_port_shutdown_failed"));
                     let (control_foreign_origin_assertion_produced, control_foreign_origin_error) =
-                        match (other_res, other_shutdown) {
-                            (Ok(values), Ok(())) => values,
-                            (Err(primary), cleanup) => {
-                                return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                            }
-                            (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                        };
+                        acceptance::platform::finish_cleanup(other_res, other_shutdown)?;
                     Ok((
                         control_same_origin_verified,
                         control_foreign_origin_assertion_produced,
@@ -1740,13 +1690,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     control_same_origin_verified,
                     control_foreign_origin_assertion_produced,
                     control_foreign_origin_error,
-                ) = match (serve_res, control_shutdown) {
-                    (Ok(values), Ok(())) => values,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                ) = acceptance::platform::finish_cleanup(serve_res, control_shutdown)?;
 
                 Ok(IsolatedControlReport {
                     label: "isolated-control",
@@ -1788,13 +1732,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 control_dir.disarm();
                 Ok(())
             };
-            match (body_res, browser_shutdown.and(state_cleanup)) {
-                (Ok(report), Ok(())) => Ok(report),
-                (Err(primary), cleanup) => {
-                    acceptance::platform::finish_cleanup(Err(primary), cleanup)
-                }
-                (Ok(_), Err(teardown)) => Err(teardown.teardown()),
-            }
+            acceptance::platform::finish_cleanup(body_res, browser_shutdown.and(state_cleanup))
         })
     }
 
@@ -2271,13 +2209,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             .await;
 
             let stop = inbox_child.stop_and_join(CHILD_STOP_TIMEOUT);
-            match (page_res, stop) {
-                (Ok(obs), Ok(())) => Ok(obs),
-                (Err(primary), cleanup) => {
-                    acceptance::platform::finish_cleanup(Err(primary), cleanup)
-                }
-                (Ok(_), Err(teardown)) => Err(teardown.teardown()),
-            }
+            acceptance::platform::finish_cleanup(page_res, stop)
         })
     }
 
@@ -2480,13 +2412,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             }
             .await;
             let inbox_stop = inbox.stop_and_join(CHILD_STOP_TIMEOUT);
-            let cookie_only_reject_refused = match (inbox_res, inbox_stop) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let cookie_only_reject_refused =
+                acceptance::platform::finish_cleanup(inbox_res, inbox_stop)?;
             let authenticated_reject_recorded_no_consent =
                 consent::verify_rejected_without_consent(
                     profile,
@@ -2770,13 +2697,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 same_pin_resign_refused_stale_listener,
                 changed_pin_returned_redacted_404,
                 profile_drift_invalidated_listener,
-            ) = match (stale_res, inbox_stop) {
-                (Ok(values), Ok(())) => values,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            ) = acceptance::platform::finish_cleanup(stale_res, inbox_stop)?;
 
             // 4. Restarted listener under current restored signed policy starts ONLY after
             //    its own fresh readiness check and succeeds.
@@ -2948,13 +2869,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             }
             .await;
             let inbox_stop = inbox.stop_and_join(CHILD_STOP_TIMEOUT);
-            let replayed_assertion_refused = match (reuse_res, inbox_stop) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let replayed_assertion_refused =
+                acceptance::platform::finish_cleanup(reuse_res, inbox_stop)?;
             let first_rows = consent::count_attested_audit_rows(
                 &profile.audit_log_path,
                 &first.entry.approval_nonce,

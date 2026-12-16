@@ -12,15 +12,17 @@
 //!
 //! The surface under test runs through the BINARY
 //! (`env!("CARGO_BIN_EXE_stellar-agent")`), with `STELLAR_AGENT_HOME` and
-//! `HOME` pointing at a fresh temporary directory and the headless keyring
-//! backend selected, so no child reaches the operator's data root or the OS
-//! keychain:
+//! `HOME` pointing at a fresh temporary directory, so no child reaches the
+//! operator's data root. Each child uses the selected acceptance storage
+//! route. `STELLAR_AGENT_TEST_KEYRING=platform` with the
+//! `live-platform-keyring` feature and its permit selects the OS keychain;
+//! the headless route keeps every child away from it:
 //!
 //! 1. `smart-account rules create --verifier <proxy>` without
 //!    `--accept-mutable-verifier` refuses with `sa.verifier_mutable`.
 //! 2. The same command with `--accept-mutable-verifier` installs the rule and
 //!    reports the pinned reference: tag `"verifier"`, the redacted beacon and
-//!    the first 8 bytes of the ed25519 verifier hash.
+//!    the full ed25519 verifier hash.
 //! 3. `smart-account execute` signs a transfer through the rule with the
 //!    agent's key and confirms: the pinned-hash drift check passes.
 //! 4. After the beacon repoints the tag at the WebAuthn verifier,
@@ -120,11 +122,7 @@ fn record(item: &str, value: &str) {
 
 /// Generates a fresh ed25519 keypair: `(g_strkey, seed)`.
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
+    let signing_key = SigningKey::from_bytes(&random_bytes());
     let g_strkey = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
@@ -297,17 +295,12 @@ fn run_cli(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> (i32, serde_json::Value, String, String) {
-    stellar_agent_test_support::sandbox::mark_sandbox(&home.join("agent"))
-        .expect("mark fixture directory");
     let mut cmd = acceptance_storage::command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         &home.join("agent"),
         Some(keyring_key),
     );
-    cmd.args(args)
-        .env("STELLAR_AGENT_HOME", home.join("agent"))
-        .env("HOME", home.join("home"))
-        .env_remove("STELLAR_AGENT_PROFILE");
+    cmd.args(args).env("HOME", home.join("home"));
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -336,6 +329,8 @@ fn run_cli(
 async fn rules_create_pins_the_reference_and_verify_pins_reports_the_repoint() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("agent")).expect("agent home");
+    stellar_agent_test_support::sandbox::mark_sandbox(&tmp.path().join("agent"))
+        .expect("mark fixture directory");
     std::fs::create_dir_all(tmp.path().join("home")).expect("HOME");
     let registry_path = tmp.path().join("networks.toml");
     let keyring_key = URL_SAFE_NO_PAD.encode(random_bytes());
