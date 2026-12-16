@@ -102,72 +102,81 @@ fn classic_structural_refusal_precedes_halt() {
         } else {
             halt::write_halt(home.path(), PROFILE, &halt::HaltMarker::now(None).unwrap()).unwrap();
         }
-        for verb in ["pay", "claim", "accounts", "trustline"] {
-            for stage in 0..if matches!(verb, "pay" | "claim") {
-                4
-            } else if verb == "accounts" {
-                2
-            } else {
-                1
-            } {
-                for flags in [false, true] {
-                    let mut args = match verb {
-                        "pay" => vec!["pay", NEW_ACCOUNT_G, "1 XLM"],
-                        "claim" => vec!["claim", HEX32, "--source", ACCOUNT_G],
-                        "accounts" if stage == 1 => vec!["accounts", "create", NEW_ACCOUNT_G],
-                        "accounts" => vec![
-                            "accounts",
-                            "create",
-                            NEW_ACCOUNT_G,
-                            "--sponsor",
-                            ACCOUNT_G,
-                            "--starting-balance",
-                            "1 XLM",
-                        ],
-                        _ => vec!["trustline", "--from", ACCOUNT_G, "--asset", "USDC"],
-                    };
-                    args.extend(["--profile", PROFILE]);
-                    if matches!(verb, "pay" | "claim") {
-                        match stage {
-                            1 => args.extend(["--sign-only", "invalid"]),
-                            2 => args.extend(["--submit-only", "invalid"]),
-                            3 => args.push("--build-only"),
-                            _ => {}
-                        }
-                    } else if verb == "accounts" && stage == 1 {
-                        args.push("--fund-with-friendbot");
-                    }
-                    if flags && verb != "trustline" {
-                        args.extend([
-                            "--network",
-                            "testnet",
-                            "--rpc-url",
-                            "http://override.invalid",
-                        ]);
-                    }
-                    let run = run_in(home.path(), &args);
-                    let expected = if verb == "accounts" && stage == 1 {
-                        "network.friendbot_mainnet_forbidden"
-                    } else if (matches!(verb, "pay" | "claim") && stage > 0)
-                        || !stellar_agent_core::build_info::MAINNET_WRITE
-                    {
-                        "network.mainnet_write_forbidden"
-                    } else if flags && verb != "trustline" {
-                        "profile.network_flag_mismatch"
-                    } else if unreadable {
-                        "profile.halt_unreadable"
-                    } else {
-                        "profile.halted"
-                    };
-                    assert_eq!(run.code, 1, "{}", run.describe());
-                    assert_eq!(
-                        run.error_code(),
-                        Some(expected),
-                        "{args:?}: {}",
-                        run.describe()
-                    );
-                    assert!(!home.path().join("headless-keyring").exists());
+        #[derive(Clone, Copy)]
+        enum Stage {
+            Full,
+            SignOnly,
+            SubmitOnly,
+            BuildOnly,
+            Friendbot,
+        }
+        let cases: &[(&str, Stage)] = &[
+            ("pay", Stage::Full),
+            ("pay", Stage::SignOnly),
+            ("pay", Stage::SubmitOnly),
+            ("pay", Stage::BuildOnly),
+            ("claim", Stage::Full),
+            ("claim", Stage::SignOnly),
+            ("claim", Stage::SubmitOnly),
+            ("claim", Stage::BuildOnly),
+            ("accounts", Stage::Full),
+            ("accounts", Stage::Friendbot),
+            ("trustline", Stage::Full),
+        ];
+        for &(verb, stage) in cases {
+            for flags in [false, true] {
+                let mut args = match (verb, stage) {
+                    ("pay", _) => vec!["pay", NEW_ACCOUNT_G, "1 XLM"],
+                    ("claim", _) => vec!["claim", HEX32, "--source", ACCOUNT_G],
+                    ("accounts", Stage::Friendbot) => vec!["accounts", "create", NEW_ACCOUNT_G],
+                    ("accounts", _) => vec![
+                        "accounts",
+                        "create",
+                        NEW_ACCOUNT_G,
+                        "--sponsor",
+                        ACCOUNT_G,
+                        "--starting-balance",
+                        "1 XLM",
+                    ],
+                    _ => vec!["trustline", "--from", ACCOUNT_G, "--asset", "USDC"],
+                };
+                args.extend(["--profile", PROFILE]);
+                match stage {
+                    Stage::SignOnly => args.extend(["--sign-only", "invalid"]),
+                    Stage::SubmitOnly => args.extend(["--submit-only", "invalid"]),
+                    Stage::BuildOnly => args.push("--build-only"),
+                    Stage::Friendbot => args.push("--fund-with-friendbot"),
+                    Stage::Full => {}
                 }
+                if flags && verb != "trustline" {
+                    args.extend([
+                        "--network",
+                        "testnet",
+                        "--rpc-url",
+                        "http://override.invalid",
+                    ]);
+                }
+                let run = run_in(home.path(), &args);
+                let expected = match stage {
+                    Stage::Friendbot => "network.friendbot_mainnet_forbidden",
+                    Stage::SignOnly | Stage::SubmitOnly | Stage::BuildOnly => {
+                        "network.mainnet_write_forbidden"
+                    }
+                    Stage::Full if !stellar_agent_core::build_info::MAINNET_WRITE => {
+                        "network.mainnet_write_forbidden"
+                    }
+                    Stage::Full if flags && verb != "trustline" => "profile.network_flag_mismatch",
+                    Stage::Full if unreadable => "profile.halt_unreadable",
+                    Stage::Full => "profile.halted",
+                };
+                assert_eq!(run.code, 1, "{}", run.describe());
+                assert_eq!(
+                    run.error_code(),
+                    Some(expected),
+                    "{args:?}: {}",
+                    run.describe()
+                );
+                assert!(!home.path().join("headless-keyring").exists());
             }
         }
     }

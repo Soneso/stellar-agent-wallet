@@ -1,18 +1,15 @@
 //! Command-level equivalence of `profile show <NAME>` and
 //! `profile show --profile <NAME>`.
 //!
-//! The two forms resolve the same profile through the same code path, so their
-//! stdout envelopes must be byte-identical once the only non-deterministic
-//! field — `request_id` (see `stellar-agent-core`'s `envelope.rs`) — is
-//! removed. Driven through the release BINARY
-//! (`env!("CARGO_BIN_EXE_stellar-agent")`) so the assertion covers real clap
-//! dispatch, not a re-implementation of it.
+//! On the missing-profile error path, the two forms produce equal parsed JSON
+//! envelopes once the non-deterministic `request_id` field (see
+//! `stellar-agent-core`'s `envelope.rs`) is removed. Driving the release binary
+//! (`env!("CARGO_BIN_EXE_stellar-agent")`) exercises real clap dispatch.
 //!
-//! The invocation targets a profile name that cannot exist, so both forms take
-//! the `validation.profile_not_found` error path: network-free, keyring-free,
-//! and side-effect-free. The headless keyring backend is set defensively so the
-//! subprocess can never reach the login keychain even if the resolution path
-//! changed.
+//! Each invocation runs in a fresh empty `StateSandbox` and targets a name not
+//! written there, so both forms take the `validation.profile_not_found` error
+//! path: network-free, keyring-free, and side-effect-free. The headless keyring
+//! backend is set defensively so the subprocess cannot reach the login keychain.
 
 #![allow(
     clippy::expect_used,
@@ -22,8 +19,8 @@
 
 use serde_json::Value;
 
-/// A profile name that cannot exist on any host, so both invocations resolve to
-/// the same `validation.profile_not_found` outcome deterministically.
+/// A valid profile name not created in the fresh `StateSandbox`, so both
+/// invocations resolve to `validation.profile_not_found`.
 const MISSING_PROFILE: &str = "__issue66_show_equivalence_missing_profile__";
 
 /// Runs `stellar-agent profile show` with the supplied trailing arguments and
@@ -75,8 +72,8 @@ fn show_positional_and_profile_flag_produce_the_same_envelope() {
         "positional form must resolve to the profile-not-found error"
     );
 
-    // The envelopes are identical once request_id is stripped: proof that
-    // `--profile <NAME>` reaches the same code path as the positional `<NAME>`.
+    // The parsed JSON envelopes are equal once `request_id` is stripped,
+    // confirming both forms produce the same missing-profile error output.
     assert_eq!(
         strip_request_id(positional_json),
         strip_request_id(flag_json),
