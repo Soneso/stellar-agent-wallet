@@ -1,0 +1,1 @@
+- The library crates export new helpers, among them `stellar_agent_mpp::service::accounting_error`, `stellar_agent_network::submission_flow::ReceiptStatusProjection`, and the typed payment and claim decoders in `stellar_agent_core::envelope_decode`.

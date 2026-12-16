@@ -1,0 +1,1 @@
+- The CLI reference and the agent skill say that `stellar-agent trade` uses the testnet Soroswap router pins, because the command refuses a mainnet profile first. They previously said that `trade` refuses a network without a pinned router with `dex.unrecognised_network`, a refusal of the MCP tool `stellar_dex_trade`.
