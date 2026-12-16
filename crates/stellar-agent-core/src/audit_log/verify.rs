@@ -1476,11 +1476,11 @@ pub(super) fn quarantine_coverage(quarantine: &[Option<u64>]) -> Vec<bool> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TagFailure {
     /// Basename of the file holding the row.
-    pub(super) file: String,
+    file: String,
     /// One-based line of the row in that file.
-    pub(super) line: usize,
+    line: usize,
     /// `missing` or `mismatch`.
-    pub(super) reason: &'static str,
+    reason: &'static str,
 }
 
 /// One row the entry-tag walk has checked and not yet applied.
@@ -1543,13 +1543,13 @@ impl EntryTagWalk {
     }
 
     /// Whether the walk holds a key and so checks tags.
-    pub(super) fn checks_tags(&self) -> bool {
+    fn checks_tags(&self) -> bool {
         self.key.is_some()
     }
 
     /// Whether tags are in force in the walked entries, once
     /// [`Self::finish`] has applied every row.
-    pub(super) fn in_force(&self) -> bool {
+    fn in_force(&self) -> bool {
         self.in_force
     }
 
@@ -1560,7 +1560,7 @@ impl EntryTagWalk {
 
     /// The newest keyed start with a valid tag, once [`Self::finish`] has
     /// applied every row.
-    pub(super) fn boundary(&self) -> Option<&EntryTagsBoundary> {
+    fn boundary(&self) -> Option<&EntryTagsBoundary> {
         self.boundary.as_ref()
     }
 

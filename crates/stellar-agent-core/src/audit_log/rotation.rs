@@ -81,25 +81,25 @@ pub(super) const PRUNE_MARKER_VERSION: u32 = 1;
 /// A retained boundary and the hash its first entry chains from.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneSeed {
-    pub file: String,
-    pub initial_prev_hash: String,
+    pub(super) file: String,
+    pub(super) initial_prev_hash: String,
 }
 
 /// Fixed field order for the authenticated prune-marker payload.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarkerData {
-    pub version: u32,
-    pub oldest: PruneSeed,
-    pub previous: Option<PruneSeed>,
-    pub pruned_files: u64,
+    pub(super) version: u32,
+    pub(super) oldest: PruneSeed,
+    pub(super) previous: Option<PruneSeed>,
+    pub(super) pruned_files: u64,
 }
 
 /// The retention boundary, authenticated separately from each file's root.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarker {
     #[serde(flatten)]
-    pub data: PruneMarkerData,
-    pub tag: Option<String>,
+    pub(super) data: PruneMarkerData,
+    pub(super) tag: Option<String>,
 }
 
 /// A prune marker that names neither of its boundaries as the oldest retained
@@ -135,7 +135,7 @@ pub(super) fn oldest_retained_seed<'marker>(
 impl PruneMarker {
     /// Returns the recorded seed of `file` when it is the marker's `oldest` or
     /// `previous` boundary, and `None` for any other basename.
-    pub(super) fn seed_for(&self, file: &str) -> Option<&str> {
+    fn seed_for(&self, file: &str) -> Option<&str> {
         std::iter::once(&self.data.oldest)
             .chain(self.data.previous.as_ref())
             .find(|seed| seed.file == file)

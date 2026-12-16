@@ -29,7 +29,7 @@ pub struct CarrierBindingReport {
 }
 
 /// The staged outbox file of `generation`, `<log>.outbox.g<generation>`.
-pub(crate) fn generation_path(log: &Path, generation: u64) -> PathBuf {
+pub(super) fn generation_path(log: &Path, generation: u64) -> PathBuf {
     sidecar_path(log, &format!(".outbox.g{generation}"))
 }
 
@@ -57,7 +57,7 @@ fn retired_path(log: &Path, generation: u64, collision: u64) -> PathBuf {
 ///
 /// [`WriterError::Io`] when the directory cannot be read, or of kind
 /// `AlreadyExists` when every collision suffix is taken.
-pub(crate) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>, WriterError> {
+pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>, WriterError> {
     if !outbox_path(log).try_exists()? {
         return Ok(None);
     }
@@ -80,7 +80,7 @@ pub(crate) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>
 ///
 /// [`WriterError::Io`] when the move fails for a reason other than an
 /// existing destination.
-pub(crate) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
+pub(super) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
     let outbox = outbox_path(log);
     if !outbox.try_exists()? {
         return Ok(true);
@@ -209,7 +209,7 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 ///
 /// [`WriterError::Io`] when the directory cannot be read, or of kind
 /// `InvalidInput` when `log` has no file name or parent directory.
-pub(crate) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
+pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
     let prefix_path = sidecar_path(log, ".outbox.g");
     let prefix = prefix_path
         .file_name()
@@ -245,7 +245,7 @@ pub(crate) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
 ///
 /// [`WriterError::Io`] when the stage cannot be written or synced, or another
 /// stage cannot be removed.
-pub(crate) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(), WriterError> {
+pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(), WriterError> {
     let staged = generation_path(log, generation);
     let mut file = create_truncated_0600(&staged)?;
     file.write_all(bytes)?;
@@ -271,7 +271,7 @@ pub(crate) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
 /// # Errors
 ///
 /// [`WriterError::Io`] when a rename or the directory sync fails.
-pub(crate) fn finish(
+pub(super) fn finish(
     log: &Path,
     generation: u64,
     retired: Option<&str>,

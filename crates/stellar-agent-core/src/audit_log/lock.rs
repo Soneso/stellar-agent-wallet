@@ -77,7 +77,7 @@ impl std::fmt::Display for Carrier {
 /// watch. The guard keeps the generation that record named, so the holder
 /// reads and writes the outbox commitment of that generation only.
 #[derive(Debug)]
-pub struct BoundCarrierLock {
+pub(crate) struct BoundCarrierLock {
     lock: AuditWriterLock,
     generation: u64,
 }
@@ -85,7 +85,7 @@ pub struct BoundCarrierLock {
 impl BoundCarrierLock {
     /// The outbox generation the record named when the lock was taken.
     #[must_use]
-    pub fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -101,7 +101,7 @@ impl BoundCarrierLock {
     /// - [`WriterError::CarrierGenerationChanged`] when the record names
     ///   another generation.
     /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
-    pub(crate) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
+    pub(super) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
@@ -115,13 +115,13 @@ impl BoundCarrierLock {
     }
 
     /// Releases the identity check and keeps the held lock.
-    pub(crate) fn into_lock(self) -> AuditWriterLock {
+    pub(super) fn into_lock(self) -> AuditWriterLock {
         self.lock
     }
 
     /// A carrier whose identity the caller just recorded under the record of
     /// `generation` while holding `lock`.
-    pub(crate) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
+    pub(super) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
         Self { lock, generation }
     }
 }
@@ -131,7 +131,7 @@ impl BoundCarrierLock {
 ///
 /// Acquired via [`AuditWriterLock::acquire`]; explicitly unlocked when the guard drops.
 #[derive(Debug)]
-pub struct AuditWriterLock {
+pub(super) struct AuditWriterLock {
     /// The locked handle. Its identity is read for the carrier record, and
     /// the guard releases the lock on drop.
     file: HeldFileLock,
@@ -155,7 +155,7 @@ impl AuditWriterLock {
     ///   exclusive lock.
     /// - [`WriterError::Io`]: the lock file could not be created, opened, or
     ///   locked for a reason other than contention.
-    pub fn acquire(path: &Path) -> Result<Self, WriterError> {
+    pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -205,7 +205,7 @@ impl AuditWriterLock {
     ///
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     /// identify the file. The underlying error is logged at `warn`.
-    pub fn identity(&self) -> Result<FileIdentity, WriterError> {
+    pub(super) fn identity(&self) -> Result<FileIdentity, WriterError> {
         self.file.identity().map_err(|error| {
             tracing::warn!(%error, "audit carrier identity unavailable");
             WriterError::CarrierIdentityUnavailable
@@ -218,7 +218,7 @@ impl AuditWriterLock {
     /// # Errors
     ///
     /// [`WriterError::Io`] when the sync fails.
-    pub(crate) fn sync_all(&self) -> Result<(), WriterError> {
+    pub(super) fn sync_all(&self) -> Result<(), WriterError> {
         Ok(self.file.sync_all()?)
     }
 
@@ -241,7 +241,7 @@ impl AuditWriterLock {
     ///   the retired generation's watched owner state or legacy commitment changed.
     /// - [`WriterError::TipAnchorStore`] when the record or its watched state cannot
     ///   be read.
-    pub fn acquire_bound(
+    pub(super) fn acquire_bound(
         path: &Path,
         carrier: Carrier,
         store: &dyn TipAnchorStore,
@@ -259,7 +259,7 @@ impl AuditWriterLock {
     ///
     /// The errors of [`AuditWriterLock::acquire_bound`] except
     /// [`WriterError::RetiredOutboxChanged`].
-    pub(crate) fn acquire_queue_bound(
+    pub(super) fn acquire_queue_bound(
         path: &Path,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
@@ -294,7 +294,7 @@ impl AuditWriterLock {
     /// [`WriterError::CarrierReplaced`] on a mismatch, and
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     /// identify the locked file.
-    pub(crate) fn check_identity(
+    pub(super) fn check_identity(
         &self,
         carrier: Carrier,
         record: &CarrierRecord,
@@ -314,22 +314,22 @@ impl AuditWriterLock {
 /// A retired generation whose owner-state watch or legacy v1 commitment
 /// differs from the value captured at retirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetiredChange {
+pub(super) struct RetiredChange {
     /// The retired generation.
-    pub(crate) generation: u64,
+    generation: u64,
     /// The current v1 keyring commitment (empty when absent), or the
     /// owner-state watch `owner:sha256:<hex>:0`, including for absent owner state.
-    pub(crate) observed: String,
+    pub(super) observed: String,
     /// Rows the watched value counted at retirement.
-    pub(crate) recorded_rows: u64,
+    recorded_rows: u64,
     /// Current v1 commitment count, or zero for an owner-state watch.
-    pub(crate) observed_rows: u64,
+    observed_rows: u64,
 }
 
 impl RetiredChange {
     /// The change as a loss of queued rows: the rows counted at retirement
     /// against the rows counted now.
-    pub(crate) fn loss(&self) -> OutboxLoss {
+    pub(super) fn loss(&self) -> OutboxLoss {
         OutboxLoss {
             expected_rows: self.recorded_rows,
             found_rows: self.observed_rows,
@@ -347,7 +347,7 @@ impl RetiredChange {
 ///
 /// [`WriterError::TipAnchorStore`] when the watched value cannot be read or
 /// its captured representation is invalid.
-pub(crate) fn retired_changed(
+pub(super) fn retired_changed(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<Option<RetiredChange>, WriterError> {
@@ -405,7 +405,7 @@ pub(crate) fn retired_changed(
 }
 
 /// Captures the raw retired owner value and the selected row count.
-pub(crate) fn owner_watch(raw: &str, rows: u64) -> String {
+pub(super) fn owner_watch(raw: &str, rows: u64) -> String {
     format_owner_watch(&crate::hex::encode(&Sha256::digest(raw.as_bytes())), rows)
 }
 
@@ -419,7 +419,7 @@ fn format_owner_watch(hash: &str, rows: u64) -> String {
 ///
 /// [`WriterError::RetiredOutboxChanged`] on a change, and the errors of
 /// [`retired_changed`].
-pub(crate) fn check_retired(
+pub(super) fn check_retired(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<(), WriterError> {

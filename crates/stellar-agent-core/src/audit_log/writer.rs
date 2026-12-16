@@ -1770,7 +1770,7 @@ impl AuditWriter {
 
     /// Returns the hash the active file's first entry chains from.
     #[must_use]
-    pub(crate) fn segment_start_hash(&self) -> &[u8; 32] {
+    pub(super) fn segment_start_hash(&self) -> &[u8; 32] {
         &self.segment_start_hash
     }
 
@@ -5258,7 +5258,7 @@ impl AuditWriter {
 /// `audit.jsonl.20260428T123456789-000001` (counter) match.
 /// `audit.jsonl.lock`, `audit.jsonl.root_hmac`, `other.jsonl.20260428T123456`,
 /// and any suffix with the wrong digit count do not.
-pub(crate) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
+pub(super) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
     // Must start with exactly "<stem>."
     let prefix = format!("{stem}.");
     let Some(suffix) = name.strip_prefix(&prefix) else {
@@ -5412,7 +5412,7 @@ pub(super) fn hmac_sidecar_path(log_path: &Path) -> PathBuf {
 }
 
 /// Returns the retention marker path beside the active log.
-pub(crate) fn prune_marker_path(log_path: &Path) -> PathBuf {
+pub(super) fn prune_marker_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".pruned")
 }
 
@@ -5485,7 +5485,7 @@ pub(super) fn lock_sidecar_path(log_path: &Path) -> PathBuf {
 /// The probe takes the sidecar at its path, not through the carrier record.
 /// A probe acts on no queue; a held replacement and a held original read the
 /// same, and an unheld one ends the wait either way.
-pub(super) fn sidecar_lock_is_held(log_path: &Path) -> bool {
+fn sidecar_lock_is_held(log_path: &Path) -> bool {
     matches!(
         crate::audit_log::lock::AuditWriterLock::acquire(&lock_sidecar_path(log_path)),
         Err(WriterError::FileLocked)
@@ -5503,8 +5503,7 @@ pub(super) const ROTATION_WINDOW_RETRY_ATTEMPTS: u32 = 20;
 /// add to wall-clock duration). The waits are synchronous `thread::sleep`s:
 /// callers on an async executor should reach these reader/verify APIs through
 /// `spawn_blocking` (as with any of this module's file I/O).
-pub(super) const ROTATION_WINDOW_RETRY_DELAY: std::time::Duration =
-    std::time::Duration::from_millis(1);
+const ROTATION_WINDOW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
 
 // Test-only observation point fired once per rotation-window retry iteration,
 // after the sidecar-lock probe and before the sleep + rescan, receiving the
@@ -6357,9 +6356,9 @@ pub(super) struct ChainSeed {
     /// The hash the active file's first entry chains from.
     pub(super) hash: String,
     /// Whether the handoff carries `entry_tags`; `false` for the zero block.
-    pub(super) entry_tags: bool,
+    entry_tags: bool,
     /// The handoff's entry tag; `None` for the zero block.
-    pub(super) entry_tag: Option<String>,
+    entry_tag: Option<String>,
 }
 
 impl ChainSeed {

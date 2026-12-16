@@ -760,10 +760,10 @@ impl KeyedAuditAccess {
     /// holds the key material, and so the registry entry that outlives the
     /// acquisition carries no secret.
     ///
-    /// Crate-visible: the registry is its only caller, and the audit log's
-    /// published API commits to nothing here.
+    /// Module-visible (`pub(super)`): the registry is its only caller, and the
+    /// audit log's published API commits to nothing here.
     #[must_use]
-    pub(crate) fn key_fingerprint(&self) -> [u8; 32] {
+    pub(super) fn key_fingerprint(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(self.hmac_key.as_ref());
         hasher.finalize().into()

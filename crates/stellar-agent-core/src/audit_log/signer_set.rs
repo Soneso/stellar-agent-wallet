@@ -411,10 +411,10 @@ impl std::fmt::Display for ObservedSignerSet {
 ///
 /// # Sealed-field discipline
 ///
-/// Fields are `pub(crate)` to prevent consumers from cloning `row_hash` bytes
+/// Fields are private to prevent consumers from cloning `row_hash` bytes
 /// and forging a binding on a later signing call. Public accessor methods return
 /// borrowed references. The only constructor is `SignerSetStatePayload::new`
-/// (also `pub(crate)`), keeping construction authority exclusively within the
+/// (also private), keeping construction authority exclusively within the
 /// audit-log reader path.
 ///
 /// # Note on `PartialEq`
@@ -425,23 +425,23 @@ impl std::fmt::Display for ObservedSignerSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerSetStatePayload {
     /// The reconstructed signer-set state from the most-recent audit row.
-    pub(crate) state: ObservedSignerSet,
+    state: ObservedSignerSet,
 
     /// SHA-256 of the canonical JSON body of the source audit row.
     ///
     /// TOCTOU anchor: bound into `FrozenChainStateTuple` by the smart-account
     /// layer so the signing call is committed to the same on-chain view the
     /// reader validated.
-    pub(crate) row_hash: [u8; 32],
+    row_hash: [u8; 32],
 }
 
 impl SignerSetStatePayload {
     /// Constructs a new `SignerSetStatePayload`.
     ///
-    /// `pub(crate)`: only the audit-log reader path constructs these.
+    /// Private: only the audit-log reader path constructs these.
     /// Callers receive payloads through the `AuditReader` return value only.
     #[must_use]
-    pub(crate) fn new(state: ObservedSignerSet, row_hash: [u8; 32]) -> Self {
+    fn new(state: ObservedSignerSet, row_hash: [u8; 32]) -> Self {
         Self { state, row_hash }
     }
 
@@ -735,17 +735,22 @@ pub const DOMAIN_SA_ACCOUNT_ID_V1: [u8; 16] = {
 /// deserializer refuses an uppercase hex digit so every value has exactly
 /// one accepted spelling, and a row re-serializes to the text it was read
 /// from; the audit chain hashes that text.
-pub(crate) mod hex32 {
+pub(super) mod hex32 {
     use super::ThresholdObservation;
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// Serializes 32 bytes as 64 lowercase hex characters.
-    pub(crate) fn serialize<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+    pub(in crate::audit_log) fn serialize<S: Serializer>(
+        bytes: &[u8; 32],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         s.serialize_str(&crate::hex::encode(bytes))
     }
 
     /// Deserializes 64 lowercase hex characters into 32 bytes.
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+    pub(in crate::audit_log) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<[u8; 32], D::Error> {
         let text = String::deserialize(d)?;
         parse(&text).map_err(serde::de::Error::custom)
     }
@@ -766,7 +771,7 @@ pub(crate) mod hex32 {
     /// carries `deserialize_with`, serde refuses a row that omits it: the
     /// absence of a threshold observation is spelled `null`, never by a
     /// missing key.
-    pub(crate) fn required_threshold<'de, D: Deserializer<'de>>(
+    pub(in crate::audit_log) fn required_threshold<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<ThresholdObservation>, D::Error> {
         Option::<ThresholdObservation>::deserialize(d)
@@ -1245,26 +1250,25 @@ impl std::fmt::Display for SignerSetView {
 ///
 /// # Sealed-field discipline
 ///
-/// Fields are `pub(crate)` and the constructor is `pub(crate)`, as on
-/// [`SignerSetStatePayload`]: only the audit-log reader constructs a
-/// payload, and accessors return borrowed references so a caller cannot
-/// forge a `row_hash` binding.
+/// Fields are private and the constructor is `pub(super)`: only the
+/// audit-log reader constructs a payload, and accessors return borrowed
+/// references so a caller cannot forge a `row_hash` binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerSetViewPayload {
     /// The versioned signer-set state.
-    pub(crate) view: SignerSetView,
+    view: SignerSetView,
     /// SHA-256 of the canonical JSON body of the source audit row.
-    pub(crate) row_hash: [u8; 32],
+    row_hash: [u8; 32],
     /// 1-based line number of the source row within its file.
-    pub(crate) line: usize,
+    line: usize,
     /// Basename of the log file holding the source row.
-    pub(crate) file: String,
+    file: String,
 }
 
 impl SignerSetViewPayload {
     /// Constructs a payload; only the audit-log reader calls this.
     #[must_use]
-    pub(crate) fn new(view: SignerSetView, row_hash: [u8; 32], line: usize, file: String) -> Self {
+    pub(super) fn new(view: SignerSetView, row_hash: [u8; 32], line: usize, file: String) -> Self {
         Self {
             view,
             row_hash,

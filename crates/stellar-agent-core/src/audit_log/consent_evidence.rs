@@ -120,7 +120,7 @@ pub(crate) const SLOT_BYTES: usize = HEADER_BYTES + RECORD_BYTES * MAX_EVIDENCE_
 
 /// The lifecycle state of one evidence record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecordState {
+pub(super) enum RecordState {
     Reserved = 0,
     Queued = 1,
     Delivered = 2,
@@ -129,18 +129,18 @@ pub(crate) enum RecordState {
 
 /// One approval's evidence record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EvidenceRecord {
-    pub(crate) identity: [u8; 32],
-    pub(crate) digest: [u8; 32],
-    pub(crate) expires_at_ms: u64,
-    pub(crate) generation: u64,
-    pub(crate) sequence: u64,
-    pub(crate) state: RecordState,
+pub(super) struct EvidenceRecord {
+    pub(super) identity: [u8; 32],
+    pub(super) digest: [u8; 32],
+    pub(super) expires_at_ms: u64,
+    pub(super) generation: u64,
+    pub(super) sequence: u64,
+    pub(super) state: RecordState,
 }
 
 impl EvidenceRecord {
     /// The pin of a digest a v1 owner kept as recent evidence.
-    pub(crate) fn legacy_pin(digest: [u8; 32]) -> Self {
+    pub(super) fn legacy_pin(digest: [u8; 32]) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"stellar-agent-evidence-legacy:v1");
         hash.update(digest);
@@ -157,12 +157,12 @@ impl EvidenceRecord {
 
 /// The facts of one decoded snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EvidenceImage {
-    pub(crate) scope: [u8; 32],
-    pub(crate) generation: u64,
-    pub(crate) floor_ms: u64,
-    pub(crate) predecessor: [u8; 32],
-    pub(crate) records: Vec<EvidenceRecord>,
+pub(super) struct EvidenceImage {
+    pub(super) scope: [u8; 32],
+    pub(super) generation: u64,
+    pub(super) floor_ms: u64,
+    pub(super) predecessor: [u8; 32],
+    pub(super) records: Vec<EvidenceRecord>,
 }
 
 impl EvidenceImage {
@@ -176,7 +176,7 @@ impl EvidenceImage {
 
     /// The first image of a scope: generation one, zero predecessor, floor
     /// zero, and `records` sorted by identity with duplicates merged.
-    pub(crate) fn initial(scope: [u8; 32], mut records: Vec<EvidenceRecord>) -> Self {
+    pub(super) fn initial(scope: [u8; 32], mut records: Vec<EvidenceRecord>) -> Self {
         records.sort_by_key(|record| record.identity);
         records.dedup_by(|a, b| a.identity == b.identity);
         Self {
@@ -189,7 +189,7 @@ impl EvidenceImage {
     }
 
     /// The complete tagged slot bytes under `key`.
-    pub(crate) fn seal(&self, key: &[u8; 32]) -> Vec<u8> {
+    pub(super) fn seal(&self, key: &[u8; 32]) -> Vec<u8> {
         let mut slot = vec![0; SLOT_BYTES];
         slot[HEADER_MAGIC_RANGE].copy_from_slice(MAGIC);
         slot[HEADER_SCOPE_RANGE].copy_from_slice(&self.scope);
@@ -233,7 +233,7 @@ fn slot_mac(slot: &[u8], key: &[u8; 32]) -> Hmac<Sha256> {
 
 /// The head that the owner value commits: SHA-256 over the domain and the
 /// whole tagged slot.
-pub(crate) fn head(slot: &[u8]) -> [u8; 32] {
+pub(super) fn head(slot: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"stellar-agent-consent-evidence:v1");
     hash.update(slot);
@@ -242,7 +242,7 @@ pub(crate) fn head(slot: &[u8]) -> [u8; 32] {
 
 /// Whether the tag of `slot` verifies under `key`. The caller has checked
 /// that the slot holds a complete header.
-pub(crate) fn tag_verifies(slot: &[u8], key: &[u8; 32]) -> bool {
+pub(super) fn tag_verifies(slot: &[u8], key: &[u8; 32]) -> bool {
     slot_mac(slot, key)
         .verify_slice(&slot[TAG_START..HEADER_BYTES])
         .is_ok()
@@ -265,7 +265,7 @@ fn hash32(bytes: &[u8]) -> [u8; 32] {
 /// # Errors
 ///
 /// The static reason `length`, `tag`, or `layout`.
-pub(crate) fn decode(slot: &[u8], key: &[u8; 32]) -> Result<EvidenceImage, &'static str> {
+pub(super) fn decode(slot: &[u8], key: &[u8; 32]) -> Result<EvidenceImage, &'static str> {
     if slot.len() != SLOT_BYTES {
         return Err("length");
     }
@@ -276,7 +276,7 @@ pub(crate) fn decode(slot: &[u8], key: &[u8; 32]) -> Result<EvidenceImage, &'sta
 }
 
 /// Checks the complete layout of bytes authenticated by a committed head.
-pub(crate) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> {
+pub(super) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> {
     if slot.len() != SLOT_BYTES {
         return Err("length");
     }
@@ -361,14 +361,14 @@ pub fn evidence_scope(service: &str, account: &str) -> [u8; 32] {
 }
 
 /// The two slot paths of the log at `log_path`.
-pub(crate) fn slot_paths(log_path: &Path) -> [PathBuf; 2] {
+pub(super) fn slot_paths(log_path: &Path) -> [PathBuf; 2] {
     let outbox = super::outbox::outbox_path(log_path);
     [".evidence.0", ".evidence.1"].map(|suffix| super::outbox::append_path_suffix(&outbox, suffix))
 }
 
 /// Reads at most one byte more than a slot holds. A missing file reads as
 /// `None`.
-pub(crate) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
@@ -381,7 +381,7 @@ pub(crate) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Whether either slot of the log at `log_path` exists.
-pub(crate) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
+pub(super) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
     for path in slot_paths(log_path) {
         if path.try_exists()? {
             return Ok(true);
@@ -392,7 +392,7 @@ pub(crate) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
 
 /// The outcome of an authenticated selection.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Selected {
+pub(super) enum Selected {
     /// The image the owner commits.
     Current(EvidenceImage),
     /// A newer authenticated image, with its head, for the owner to commit.
@@ -411,7 +411,7 @@ pub(crate) enum Selected {
 /// `scope` for a committed image of another scope, `head` when tag-valid
 /// images exist but none is committed, the first slot's own reason, or
 /// `missing image`.
-pub(crate) fn select(
+pub(super) fn select(
     slots: &[Option<Vec<u8>>; 2],
     generation: u64,
     committed: &[u8; 32],
@@ -528,7 +528,7 @@ impl OutboxEvidence {
     }
 
     #[cfg(test)]
-    pub(crate) fn records(&self) -> &[EvidenceRecord] {
+    pub(super) fn records(&self) -> &[EvidenceRecord] {
         &self.records
     }
 }

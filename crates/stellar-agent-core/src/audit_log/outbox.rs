@@ -589,7 +589,7 @@ fn committed_prefix<'l, 'b>(lines: &'l [&'b [u8]], state: &OutboxState) -> Optio
 
 /// How the tagged rows past a legacy commitment are checked.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum SuffixCheck<'k> {
+pub(super) enum SuffixCheck<'k> {
     /// Authenticate every tagged row under the key; without one, a tagged row
     /// refuses.
     Keyed(Option<&'k [u8; 32]>),
@@ -1201,7 +1201,7 @@ pub const OUTBOX_LOCK_WAIT_ENV: &str = "STELLAR_AGENT_TEST_OUTBOX_LOCK_WAIT_MS";
 /// `test-helpers` feature the value of `STELLAR_AGENT_TEST_OUTBOX_LOCK_WAIT_MS`
 /// when it parses as a whole number of milliseconds.
 #[must_use]
-pub(crate) fn outbox_lock_wait() -> Duration {
+pub(super) fn outbox_lock_wait() -> Duration {
     #[cfg(any(test, feature = "test-helpers"))]
     if let Some(millis) = std::env::var(OUTBOX_LOCK_WAIT_ENV)
         .ok()
@@ -1213,7 +1213,7 @@ pub(crate) fn outbox_lock_wait() -> Duration {
 }
 
 /// Delay between two attempts on the outbox lock.
-pub(crate) const OUTBOX_LOCK_STEP: Duration = Duration::from_millis(20);
+const OUTBOX_LOCK_STEP: Duration = Duration::from_millis(20);
 
 /// Number of `try_lock` attempts a draining writer's open makes on the drain
 /// lock before it refuses.
@@ -1221,10 +1221,10 @@ pub(crate) const OUTBOX_LOCK_STEP: Duration = Duration::from_millis(20);
 /// Every writer that holds the drain lock, a recovery writer included, takes
 /// it while it holds the sidecar lock, so a writer's open finds it held only
 /// by a one-shot probe, which releases it at once. A short bound suffices.
-pub(crate) const DRAIN_LOCK_ATTEMPTS: u32 = 5;
+const DRAIN_LOCK_ATTEMPTS: u32 = 5;
 
 /// Delay between two attempts on the drain lock.
-pub(crate) const DRAIN_LOCK_BACKOFF: Duration = Duration::from_millis(20);
+const DRAIN_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 
 /// Returns `<log_path>.outbox`.
 #[must_use]
@@ -1240,7 +1240,7 @@ pub(crate) fn outbox_lock_path(log_path: &Path) -> PathBuf {
 
 /// Returns `<log_path>.drain.lock`.
 #[must_use]
-pub(crate) fn drain_lock_path(log_path: &Path) -> PathBuf {
+pub(super) fn drain_lock_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".drain.lock")
 }
 
@@ -1286,7 +1286,7 @@ pub fn drain_lock_is_held(
 ///   [`AuditWriterLock::acquire_bound`](super::lock::AuditWriterLock::acquire_bound)
 ///   when the locked file does not match the record.
 /// - [`WriterError::Io`] for any other failure.
-pub(crate) fn acquire_drain_lock(
+pub(super) fn acquire_drain_lock(
     log_path: &Path,
     store: &dyn TipAnchorStore,
 ) -> Result<AuditWriterLock, WriterError> {
@@ -1318,7 +1318,7 @@ pub(crate) fn acquire_drain_lock(
 ///   [`AuditWriterLock::acquire_bound`](super::lock::AuditWriterLock::acquire_bound)
 ///   for an outbox acquisition, the retired watch included.
 /// - [`WriterError::Io`] for any other failure.
-pub(crate) fn lock_outbox(
+pub(super) fn lock_outbox(
     lock_path: &Path,
     store: &dyn TipAnchorStore,
 ) -> Result<BoundCarrierLock, WriterError> {
@@ -2225,7 +2225,7 @@ fn rename_replacement(replacement: &Path, outbox: &Path) -> io::Result<()> {
 }
 
 /// Truncates `file` to `len` in place and syncs it.
-pub(crate) fn truncate_in_place(file: &File, len: u64) -> io::Result<()> {
+fn truncate_in_place(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)?;
     file.sync_all()
 }
@@ -2309,7 +2309,7 @@ impl OutboxBatch {
     /// [`WriterError::CarriersUnbound`] when the record does not name the
     /// lock's generation, and the store and I/O errors of
     /// [`Self::read_locked`].
-    pub(crate) fn read_retained(
+    pub(super) fn read_retained(
         log_path: &Path,
         store: &dyn TipAnchorStore,
         held: &Arc<BoundCarrierLock>,
@@ -2333,7 +2333,7 @@ impl OutboxBatch {
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
     /// - [`WriterError::Io`] when the file cannot be opened or read for a
     ///   reason other than its absence.
-    pub(crate) fn read_for_recovery(
+    pub(super) fn read_for_recovery(
         log_path: &Path,
         store: &dyn TipAnchorStore,
         generation: u64,
@@ -2354,7 +2354,7 @@ impl OutboxBatch {
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
     /// - [`WriterError::Io`] when the file cannot be opened or read for a
     ///   reason other than its absence.
-    pub(crate) fn read_file_for_recovery(
+    pub(super) fn read_file_for_recovery(
         file: &Path,
         store: &dyn TipAnchorStore,
         generation: u64,
@@ -2408,7 +2408,7 @@ impl OutboxBatch {
     }
 
     /// The generation whose commitment the batch read.
-    pub(crate) fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -2423,10 +2423,7 @@ impl OutboxBatch {
     /// The errors of the legacy-queue validation: for example
     /// [`WriterError::OutboxRowsMissing`] when the prefix is missing or an
     /// untagged line follows it.
-    pub(crate) fn committed_bytes(
-        &self,
-        key: Option<&[u8; 32]>,
-    ) -> Result<(Vec<u8>, u64), WriterError> {
+    fn committed_bytes(&self, key: Option<&[u8; 32]>) -> Result<(Vec<u8>, u64), WriterError> {
         let lines = parse_lines(&self.bytes).lines;
         validate_legacy_queue(&lines, &self.state, SuffixCheck::Keyed(key))?;
         let mut bytes = Vec::new();
@@ -2438,7 +2435,7 @@ impl OutboxBatch {
     }
 
     /// Selects complete source bytes after validating their protected state.
-    pub(crate) fn binding_selection(
+    pub(super) fn binding_selection(
         &self,
         store: &dyn TipAnchorStore,
         key: Option<&[u8; 32]>,
@@ -2479,7 +2476,7 @@ impl OutboxBatch {
     ///
     /// The refusals of an evidence read, and
     /// [`WriterError::CarrierGenerationChanged`] outside those phases.
-    pub(crate) fn binding_evidence(
+    pub(super) fn binding_evidence(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2534,7 +2531,7 @@ impl OutboxBatch {
     /// missing, changed, or reordered, a missing file under a nonzero
     /// commitment included, or when complete lines follow it. The file is
     /// left unchanged.
-    pub(crate) fn checked(self) -> Result<Option<Self>, WriterError> {
+    pub(super) fn checked(self) -> Result<Option<Self>, WriterError> {
         let lines = parse_lines(&self.bytes).lines;
         check_committed_prefix(&lines, &self.state)?;
         if self.file.is_none() {
@@ -2550,7 +2547,7 @@ impl OutboxBatch {
     /// A drain resets the commitment after its appends and truncates the
     /// outbox after that, so a crash between the two leaves exactly this
     /// shape. The caller decides whether the entries are the log's last rows.
-    pub(crate) fn uncommitted_entries(&self, key: Option<&[u8; 32]>) -> Option<Vec<AuditEntry>> {
+    pub(super) fn uncommitted_entries(&self, key: Option<&[u8; 32]>) -> Option<Vec<AuditEntry>> {
         if self.state.pending != 0 {
             return None;
         }
@@ -2567,7 +2564,7 @@ impl OutboxBatch {
     /// # Errors
     ///
     /// Every error of the operator-row parse, for a line of the intact prefix.
-    pub(crate) fn committed_entries(
+    pub(super) fn committed_entries(
         &self,
         key: Option<&[u8; 32]>,
     ) -> Result<Option<Vec<AuditEntry>>, WriterError> {
@@ -2578,12 +2575,12 @@ impl OutboxBatch {
     }
 
     /// The number of complete lines.
-    pub(crate) fn complete_lines(&self) -> usize {
+    pub(super) fn complete_lines(&self) -> usize {
         parse_lines(&self.bytes).lines.len()
     }
 
     /// Whether the checked file has neither complete lines nor a torn tail.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
@@ -2594,7 +2591,7 @@ impl OutboxBatch {
     /// A valid legacy queue shows no loss: its committed prefix followed by
     /// tagged rows authenticated under `key` at their lines. Any other queue
     /// shows the committed count against the complete lines found.
-    pub(crate) fn loss(&self, key: Option<&[u8; 32]>) -> Option<OutboxLoss> {
+    pub(super) fn loss(&self, key: Option<&[u8; 32]>) -> Option<OutboxLoss> {
         let lines = parse_lines(&self.bytes).lines;
         validate_unowned_queue(&lines, &self.state, SuffixCheck::Keyed(key))
             .err()
@@ -2634,7 +2631,7 @@ impl OutboxBatch {
     /// # Errors
     ///
     /// [`WriterError::Io`] when the truncation or the sync fails.
-    pub(crate) fn clear(self) -> Result<(), WriterError> {
+    pub(super) fn clear(self) -> Result<(), WriterError> {
         if let Some(file) = self.file {
             truncate_in_place(&file, 0)?;
         }
@@ -2664,7 +2661,7 @@ impl OutboxBatch {
     ///   and content at the closed coordinates that the closed batch does
     ///   not commit.
     /// - [`WriterError::OutboxRowKindRefused`] for a row of another kind.
-    pub(crate) fn owner_plan(
+    pub(super) fn owner_plan(
         &self,
         store: &dyn TipAnchorStore,
         key: Option<&[u8; 32]>,
@@ -2673,7 +2670,7 @@ impl OutboxBatch {
     }
 
     /// Plans under the carrier using the owner returned by fence recovery.
-    pub(crate) fn owner_plan_loaded(
+    pub(super) fn owner_plan_loaded(
         &self,
         owner: Option<OutboxOwnerState>,
         key: Option<&[u8; 32]>,
@@ -2918,7 +2915,7 @@ impl OutboxBatch {
     }
 
     /// Classifies the owner queue under the caller's held key or keyless check.
-    pub(crate) fn owner_selection(
+    pub(super) fn owner_selection(
         &self,
         store: &dyn TipAnchorStore,
         check: SuffixCheck<'_>,
@@ -2930,7 +2927,7 @@ impl OutboxBatch {
 
     /// Validates evidence for consent draining and loss classification.
     /// Recommits newer evidence and checks that its generation can advance.
-    pub(crate) fn prepare_delivery_evidence(
+    pub(super) fn prepare_delivery_evidence(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2942,7 +2939,7 @@ impl OutboxBatch {
     }
 
     /// Authenticates a loss plan before revocation or acknowledgement writes.
-    pub(crate) fn evidence_owner_selection(
+    pub(super) fn evidence_owner_selection(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2968,7 +2965,7 @@ impl OutboxBatch {
     }
 
     /// Commits matching queued records and the closed batch after anchoring.
-    pub(crate) fn commit_delivery(
+    pub(super) fn commit_delivery(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -3019,7 +3016,7 @@ impl OutboxBatch {
     /// [`WriterError::TipAnchorStore`] when the owner state cannot be read or
     /// is unusable, and [`WriterError::OutboxUnusable`] for a first line
     /// that is an unusable generation line.
-    pub(crate) fn key_change_target(
+    pub(super) fn key_change_target(
         &self,
         store: &dyn TipAnchorStore,
     ) -> Result<Option<KeyChangeTarget>, WriterError> {
@@ -3053,11 +3050,7 @@ impl OutboxBatch {
     /// # Errors
     ///
     /// The errors of [`Self::publish`].
-    pub(crate) fn publish_fence(
-        self,
-        g: u64,
-        store: &dyn TipAnchorStore,
-    ) -> Result<(), WriterError> {
+    fn publish_fence(self, g: u64, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         self.publish_line(&encode_fence_line(g), store)
     }
 
@@ -3075,7 +3068,7 @@ impl OutboxBatch {
     ///   generation. The queue is unchanged.
     /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
     /// - [`WriterError::Io`] when a file operation or sync fails.
-    pub(crate) fn publish(
+    pub(super) fn publish(
         self,
         key: &[u8; 32],
         g: u64,
@@ -3133,9 +3126,9 @@ fn owned_row(
 }
 
 /// The shared owner verdict and its acknowledgement plan.
-pub(crate) struct OwnerSelection {
-    pub(crate) plan: OwnerDelivery,
-    pub(crate) loss: Option<OutboxLoss>,
+pub(super) struct OwnerSelection {
+    pub(super) plan: OwnerDelivery,
+    pub(super) loss: Option<OutboxLoss>,
     refusal: Option<WriterError>,
     publication_pending: bool,
 }
@@ -3179,22 +3172,22 @@ impl OwnerSelection {
 }
 
 /// The protected state copied with a binding's selected bytes.
-pub(crate) enum StageState {
+enum StageState {
     V1(OutboxState),
     Owner(OutboxOwnerState),
 }
 
 /// Fully validated source bytes and the state that interprets them.
-pub(crate) struct BindingSelection {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) rows: u64,
+pub(super) struct BindingSelection {
+    pub(super) bytes: Vec<u8>,
+    pub(super) rows: u64,
     state: StageState,
-    pub(crate) watch: String,
+    pub(super) watch: String,
 }
 
 impl BindingSelection {
     /// The empty selection after a legacy batch's delivery is recognized.
-    pub(crate) fn empty_legacy() -> Self {
+    pub(super) fn empty_legacy() -> Self {
         let state = OutboxState::default();
         Self {
             bytes: Vec::new(),
@@ -3209,7 +3202,7 @@ impl BindingSelection {
     /// # Errors
     ///
     /// Returns a store error when the successor state cannot be read.
-    pub(crate) fn matches_stored(
+    pub(super) fn matches_stored(
         &self,
         store: &dyn TipAnchorStore,
         generation: u64,
@@ -3225,7 +3218,7 @@ impl BindingSelection {
     }
 
     /// Stores the selected state without converting its representation.
-    pub(crate) fn store(
+    pub(super) fn store(
         &self,
         store: &dyn TipAnchorStore,
         generation: u64,
@@ -3246,15 +3239,15 @@ impl BindingSelection {
 /// commitment needs resetting, acknowledgement resets it before storing the
 /// owner; ordinary drains reset it afterward. Any publication of a generation
 /// line comes last.
-pub(crate) struct OwnerDelivery {
+pub(super) struct OwnerDelivery {
     /// The rows to append, in queue order.
-    pub(crate) entries: Vec<AuditEntry>,
+    pub(super) entries: Vec<AuditEntry>,
     /// The owner state to store, or `None` when it stays unchanged.
     owner: Option<OutboxOwnerState>,
     /// Whether the commitment the owner state recorded at cutover is zeroed.
-    pub(crate) zero_legacy: bool,
+    pub(super) zero_legacy: bool,
     /// The generation line to publish, or `None` when the queue stays.
-    pub(crate) publish: Option<u64>,
+    pub(super) publish: Option<u64>,
     /// Newly selected flags and full digests, excluding the closed prefix.
     selected: Vec<(u8, [u8; 32])>,
 }
@@ -3271,33 +3264,33 @@ impl OwnerDelivery {
     }
 
     /// Whether newly selected rows require authenticated evidence selection.
-    pub(crate) fn has_consent(&self) -> bool {
+    pub(super) fn has_consent(&self) -> bool {
         self.selected.iter().any(|(r, _)| *r == 1)
     }
 
     /// The owner state to store.
-    pub(crate) fn owner_value(&self) -> Option<OutboxOwnerState> {
+    pub(super) fn owner_value(&self) -> Option<OutboxOwnerState> {
         self.owner.clone()
     }
 }
 
 /// What a key change publishes: the generation of its line, and the owner
 /// state to store first when the queue has none.
-pub(crate) struct KeyChangeTarget {
+pub(super) struct KeyChangeTarget {
     owner: Option<OutboxOwnerState>,
     /// The generation of the line to publish.
-    pub(crate) generation: u64,
+    pub(super) generation: u64,
 }
 
 impl KeyChangeTarget {
     /// The owner state to store before the publication, in its keyring form.
-    pub(crate) fn owner_value(&self) -> Option<String> {
+    pub(super) fn owner_value(&self) -> Option<String> {
         self.owner.as_ref().map(OutboxOwnerState::to_keyring_value)
     }
 }
 
 /// What an evidence initialization of one batch did.
-pub(crate) enum EvidenceInit {
+pub(super) enum EvidenceInit {
     /// The owner commits evidence.
     Done,
     /// A v1 owner was migrated; its queue still drains.
@@ -3319,7 +3312,7 @@ impl OutboxBatch {
     ///
     /// `retry` marks the attempt after a preliminary drain: a queue without
     /// owner state then takes the validated cutover instead of another drain.
-    pub(crate) fn initialize_evidence(
+    pub(super) fn initialize_evidence(
         self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -3392,7 +3385,7 @@ impl OutboxBatch {
     }
 
     /// Checks that the carrier record still names this batch's generation.
-    pub(crate) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
+    pub(super) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         match &self._guard {
             BatchGuard::Bound(lock) => lock.check_generation(store),
             BatchGuard::Retained(lock) => lock.check_generation(store),
@@ -3755,7 +3748,7 @@ impl OutboxBatch {
     }
 
     /// Publishes the fence, then preserves the selected image in both slots.
-    pub(crate) fn fence_key_change(
+    pub(super) fn fence_key_change(
         self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -3787,7 +3780,7 @@ impl OutboxBatch {
     }
 
     /// Repairs evidence only while the exact owned fence protects the queue.
-    pub(crate) fn recover_evidence_fence(
+    pub(super) fn recover_evidence_fence(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -3852,7 +3845,7 @@ impl OutboxBatch {
 /// - [`WriterError::KeyedLogNeedsKey`] for a v2 owner without the key.
 /// - [`WriterError::TipAnchorStore`] and [`WriterError::Io`] for the store
 ///   and the files.
-pub(crate) fn read_owner_evidence(
+pub(super) fn read_owner_evidence(
     log_path: &Path,
     store: &dyn TipAnchorStore,
     batch: &OutboxBatch,
@@ -3874,7 +3867,7 @@ pub(crate) fn read_owner_evidence(
 /// # Errors
 ///
 /// The errors of [`lock_outbox`] and [`read_owner_evidence`].
-pub(crate) fn locked_owner_evidence(
+pub(super) fn locked_owner_evidence(
     log_path: &Path,
     store: &dyn TipAnchorStore,
     key: Option<&[u8; 32]>,
