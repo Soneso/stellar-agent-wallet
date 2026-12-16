@@ -982,6 +982,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-check-docs-style.py": "docs",
         "python3 .github/scripts/test-check-docs-style.py --mutations": "docs",
         "bash .github/scripts/test-check-gate-tool-versions.sh": "docs",
+        "bash .github/scripts/test-check-gate-tool-versions.sh --mutations": "docs",
         "bash .github/scripts/test-preflight.sh": "preflight",
         "bash .github/scripts/test-preflight.sh --mutations": "preflight",
     },
