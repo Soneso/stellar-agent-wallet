@@ -16,8 +16,12 @@
 //! (`stellar_agent_network::submit::envelope_hash_hex`), 64 lowercase hex
 //! characters, for every envelope type. Resubmitting the same string maps to
 //! the same receipt; a re-signed copy of the same transaction, or the same
-//! envelope with different surrounding whitespace, maps to another key. The
-//! store treats the key as opaque.
+//! envelope with different surrounding whitespace, maps to another key.
+//! Arbitrary strings remain valid storage keys. Pending insertion derives
+//! `signed_envelope_sha256` from a valid 64-hex key. Legacy signed identity
+//! and attempt-based release lookups need a key that decodes as 64 hex
+//! characters; a checked pair release can instead use a valid unsigned
+//! digest.
 //!
 //! The idempotent submit helper
 //! (`stellar_agent_network::submit_transaction_idempotent`) accepts only V1
@@ -68,8 +72,11 @@
 //!
 //! - `tx_hash`, so `stellar_transaction_status` and `tx status` can find the
 //!   record for a hash an agent holds.
-//! - `(source account, sequence)`, so a second submission for a sequence a
-//!   pending submission already consumed is refused whatever its fee or bytes.
+//! - `(source account, sequence)`, so a second submission for a pair an
+//!   unreleased claimant holds is refused whatever its fee or bytes. Under
+//!   [`PairExclusionPolicy::Ordinary`], only unreleased `Pending` receipts
+//!   hold the pair; under [`PairExclusionPolicy::Checked`], every status holds
+//!   it until authenticated evidence releases it.
 //!
 //! Both are in-memory maps from the secondary identity to the `envelope_hash`,
 //! rebuilt from the map whenever it is read from disk or mutated.  Every
@@ -90,10 +97,10 @@
 //!
 //! # Secret-material discipline
 //!
-//! The store holds **only** envelope hashes, tx hashes, status, ledger, and
-//! `max_time`. No signed envelope XDR is stored. No key material is stored.
-//! Tx hashes are not logged (but appear in the persisted file as non-secret
-//! public identifiers).
+//! The store persists only the non-secret submission metadata that
+//! [`SubmissionReceipt`] defines; it stores no signed envelope XDR and no key
+//! material. Tx hashes are not logged (but appear in the persisted file as
+//! non-secret public identifiers).
 //!
 //! # Atomicity
 //!
@@ -680,8 +687,12 @@ pub struct SubmissionReceipt {
     /// envelope string, 64 lowercase hex characters, for every envelope type.
     ///
     /// The same string always maps to the same key; a re-signed envelope or
-    /// a different encoding of the same envelope maps to another one. The
-    /// store does not interpret the key.
+    /// a different encoding of the same envelope maps to another one. Arbitrary
+    /// strings remain valid storage keys. Pending insertion derives
+    /// `signed_envelope_sha256` from a valid 64-hex key. Legacy signed identity
+    /// and attempt-based release lookups need a key that decodes as 64 hex
+    /// characters; a checked pair release can instead use a valid unsigned
+    /// digest.
     ///
     /// Always distinct from `tx_hash` (the `getTransaction` poll handle).
     pub envelope_hash: String,
@@ -699,8 +710,10 @@ pub struct SubmissionReceipt {
     ///
     /// Together with [`Self::sequence`] this is the replay identity the
     /// network enforces: at most one transaction per `(source, sequence)` can
-    /// ever apply. A second submission for a pair a pending receipt already
-    /// holds is refused whatever its fee or bytes.
+    /// ever apply. A second submission for a pair an unreleased claimant holds
+    /// is refused whatever its fee or bytes: unreleased `Pending` receipts
+    /// under [`PairExclusionPolicy::Ordinary`], or any status until released
+    /// under [`PairExclusionPolicy::Checked`].
     ///
     /// Empty on a receipt written before the pair was recorded; such a receipt
     /// is not indexed by the pair and never produces a duplicate refusal.
@@ -908,8 +921,10 @@ pub enum BeginOutcome {
 
 /// The result of a [`ReceiptStore::begin_submission`] call.
 ///
-/// The variants are ordered by the checks that produce them: the replay
-/// identity is settled first, the envelope identity second.
+/// [`ReceiptStore::begin_submission`] and related claim methods check
+/// `envelope_hash` first ([`Self::AlreadyPresent`]), `approval_nonce` second
+/// ([`Self::DuplicateApproval`]), and `(source, sequence)` third
+/// ([`Self::DuplicateSequence`]).
 ///
 /// Deliberately exhaustive: every caller decides whether to send on this
 /// answer, so a new variant has to make each of them fail to compile rather
@@ -923,10 +938,12 @@ pub enum BeginSubmissionOutcome {
     /// send; the carried receipt holds the outcome recorded for it.
     AlreadyPresent(SubmissionReceipt),
 
-    /// A pending receipt already holds this `(source, sequence)` pair under a
-    /// different envelope hash. The caller MUST NOT send: at most one
-    /// transaction per pair can apply, and the pending one may still be
-    /// in flight. The carried receipt names the transaction to reconcile.
+    /// An unreleased receipt already holds this `(source, sequence)` pair
+    /// under a different envelope hash. Under [`PairExclusionPolicy::Ordinary`],
+    /// only unreleased `Pending` receipts hold the pair; under
+    /// [`PairExclusionPolicy::Checked`], every status holds it until
+    /// authenticated release evidence clears that claimant. The caller MUST
+    /// NOT send; the carried receipt names the transaction to reconcile.
     DuplicateSequence(SubmissionReceipt),
 
     /// Another submission holds this approval nonce. The caller must reconcile
@@ -968,21 +985,27 @@ pub enum ReceiptStoreError {
     #[error("receipt store mutex poisoned")]
     MutexPoisoned,
 
-    /// Another process held the sidecar write lock for the whole bounded
+    /// Returned by every [`ReceiptStore`] method that changes the store when
+    /// another process holds the sidecar write lock for the whole bounded
     /// retry window.
     #[error("receipt store writer is locked by another process")]
     WriterLocked,
 
-    /// A status transition the store refuses.
+    /// A status transition or receipt update the store refuses.
     ///
     /// The receipt's recorded outcome may not be replaced by the requested
     /// one: a receipt never returns to `Pending`, and a receipt whose outcome
-    /// is recorded as unknown moves only to `Success` or `Failed`.
+    /// is recorded as unknown moves only to `Success` or `Failed`. The store
+    /// also refuses a request for an absent receipt and one whose identity
+    /// conflicts with the stored receipt. In those cases, `from` holds
+    /// `"absent"` or `"conflicting identity"` in place of a status, and `to`
+    /// names the requested status or operation.
     #[error("receipt status transition from '{from}' to '{to}' is refused")]
     InvalidTransition {
-        /// The status the receipt currently holds.
+        /// The status the receipt currently holds, or `"absent"` or
+        /// `"conflicting identity"`.
         from: &'static str,
-        /// The status the caller asked to write.
+        /// The requested status or operation name.
         to: &'static str,
     },
 }
@@ -1482,11 +1505,15 @@ impl ReceiptStore {
     ///
     /// The map update and file write happen under the same lock hold so that no
     /// concurrent caller can observe the entry without the file also reflecting it.
-    /// The lock is not held across any I/O that could block for unbounded time.
+    /// Lock acquisition uses bounded retries, and the lock never spans an `.await`
+    /// or network send. Local filesystem reads, writes, and `sync_all` calls run
+    /// under the lock, so filesystem latency contributes to operation duration.
     ///
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -1578,7 +1605,14 @@ impl ReceiptStore {
     /// Existing matching receipts are returned without overwriting their state.
     ///
     /// # Errors
-    /// Returns a store error on read/write failure or a conflicting identity.
+    ///
+    /// - [`ReceiptStoreError::InvalidTransition`] with `from: "conflicting identity"`
+    ///   when an existing receipt for `envelope_hash` has different identity fields.
+    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
+    ///   persist failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the identity and provenance are restored together"
@@ -1710,7 +1744,11 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the identity cannot be read or persisted.
+    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
+    ///   persist failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity and approval are persisted atomically"
@@ -1739,12 +1777,20 @@ impl ReceiptStore {
         )
     }
 
-    /// Claims a receipt when every pending claimant at its pair has a committed sequence release.
+    /// Claims a receipt when every claimant that excludes its pair under
+    /// `policy` has committed release evidence in `releases` (unreleased
+    /// `Pending` receipts under [`PairExclusionPolicy::Ordinary`]; receipts of
+    /// any status under [`PairExclusionPolicy::Checked`]).
     /// Envelope and approval replay protection applies to released receipts too.
     /// The caller holds the window guard before this method acquires the receipt guard.
     ///
     /// # Errors
-    /// Returns a receipt-store error when the claim cannot be read or persisted.
+    ///
+    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
+    ///   persist failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity and its release reader are one atomic claim"
@@ -1786,7 +1832,12 @@ impl ReceiptStore {
     /// `destinations` records the envelope's complete payment provenance.
     ///
     /// # Errors
-    /// Returns a receipt-store error when the claim cannot be read or persisted.
+    ///
+    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
+    ///   persist failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity, its release reader and its destination are one atomic claim"
@@ -1884,7 +1935,13 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the receipt is absent or cannot be persisted.
+    /// - [`ReceiptStoreError::InvalidTransition`] with `from: "absent"` when
+    ///   no receipt exists for `envelope_hash`.
+    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
+    ///   persist failure.
     pub fn mark_approval_consumed(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
         let receipt = session.guard.map.get_mut(envelope_hash).ok_or(
@@ -1968,10 +2025,10 @@ impl ReceiptStore {
     ///
     /// Follows the transition rule of [`Self::finalize`]: a `Pending` receipt
     /// and an `Ambiguous` one accept it, and a settled or cleared receipt
-    /// refuses it. The evidence is written once: a receipt that already
-    /// carries evidence keeps it. An absent receipt is inserted with the
-    /// minimal identity [`Self::finalize`] inserts; a caller that holds the
-    /// submission's identity records it first.
+    /// refuses it. Existing evidence is preserved, except that
+    /// [`ReleaseEvidence::AccountingExpired`] replaces an earlier code. An
+    /// absent receipt is inserted with the minimal identity [`Self::finalize`]
+    /// inserts; a caller that holds the submission's identity records it first.
     ///
     /// # Errors
     ///
@@ -2229,8 +2286,8 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt's status is
-    ///   not one the rule accepts.
+    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt is absent or
+    ///   its status is not one the rule accepts.
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
     /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
     ///   sidecar lock for the whole retry window.
@@ -2261,8 +2318,8 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt's status is
-    ///   not one the rule accepts.
+    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt is absent or
+    ///   its status is not one the rule accepts.
     /// - The store errors [`Self::clear_by_operator`] names.
     ///
     /// # Panics
@@ -2364,6 +2421,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -2401,6 +2460,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -2439,6 +2500,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -2494,6 +2557,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -2531,6 +2596,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics
@@ -2570,6 +2637,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
+    ///   sidecar lock for the whole retry window.
     /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
     ///
     /// # Panics

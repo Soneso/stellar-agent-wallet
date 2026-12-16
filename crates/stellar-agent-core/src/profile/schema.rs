@@ -87,8 +87,7 @@ const _: () = {
 ///
 /// Holds the `service` + `account` pair used to look up a secret from the
 /// platform keyring (macOS Keychain, Linux Secret Service, Windows Credential
-/// Manager).  The actual lookup is performed by
-/// `stellar-agent-network::keyring::load_entry`.
+/// Manager). The lookup helpers live in `stellar_agent_network::keyring`.
 ///
 /// **Never** includes the secret itself: only the addressing coordinates.
 /// This type is safe to persist in the profile TOML.
@@ -580,8 +579,10 @@ pub struct WalletConfig {
     ///
     /// The clock refuses wallet seed access and transfer after this window.
     /// The seed remains in its stable home until its wallet or signer drops.
-    /// Mainnet environment signers drop it after each signature; testnet
-    /// environment signers keep it for their command, which can outlast the TTL.
+    /// Profiles with mainnet protections refuse environment signers for runtime
+    /// transactions, while an owner ceremony keeps its page for its operation.
+    /// Standard testnet environment signers keep it for their command, which
+    /// can outlast the TTL.
     ///
     /// Passed directly to [`crate::wallet::Wallet::unlock`], which enforces
     /// `(0, MAX_TTL_SECONDS]` (`MAX_TTL_SECONDS` = 600 seconds): a value of
@@ -618,8 +619,10 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// network passphrase, signer keyring reference, nonce-key keyring reference,
 /// and behavioral thresholds.
 ///
-/// The struct is `#[non_exhaustive]` so fields can be added in future schema
-/// versions without breaking existing serde round-trips.
+/// The struct is `#[non_exhaustive]`, so downstream crates construct it
+/// through [`ProfileBuilder`] and use `..` in struct patterns, allowing future
+/// fields without breaking callers. Optional fields use `#[serde(default)]`
+/// for deserialization compatibility.
 ///
 /// # Schema versioning
 ///
@@ -633,9 +636,10 @@ const fn default_unlock_ttl_seconds() -> u32 {
 ///
 /// # Secret-material note
 ///
-/// No field in this struct holds a secret.  All `*_key_id` fields are
-/// [`KeyringEntryRef`] values: they name a keyring entry but never contain
-/// the secret itself.
+/// No field in this struct holds a key. All `*_key_id` fields are
+/// [`KeyringEntryRef`] values: they name a keyring entry without holding its
+/// secret. Endpoint URLs can still embed credentials, such as userinfo on
+/// standard testnet profiles without a provider credential.
 ///
 /// # Examples
 ///
@@ -724,9 +728,8 @@ pub struct Profile {
 
     /// Default signer keyring entry reference.
     ///
-    /// Identifies the keyring entry for the MCP signer.  The actual
-    /// secret-key lookup is performed by
-    /// `stellar-agent-network::keyring::load_entry`.
+    /// Identifies the keyring entry for the MCP signer. The keyring module of
+    /// `stellar_agent_network` resolves this entry to a signer.
     pub mcp_signer_default: KeyringEntryRef,
 
     /// Nonce-key keyring entry reference.
@@ -812,16 +815,18 @@ pub struct Profile {
     /// no rotation has occurred).
     pub audit_log_hash_chain_key_id: KeyringEntryRef,
 
-    /// Keyring entry for the policy-file owner key (ed25519 keypair).
+    /// Keyring entry for the enrolled policy-file owner ed25519 public key.
     ///
-    /// Every policy file carries an ed25519 signature over its canonical
-    /// form.  This field names the keyring entry for the public-key verifier
-    /// and private-key signer.  Policy files signed by a previous owner key
-    /// (after rotation) are rejected on load.
+    /// Every signed policy file carries an ed25519 signature over its canonical
+    /// form, produced by an external signing ceremony (`profile sign-policy`).
+    /// This field names the keyring entry holding only the owner's G-strkey
+    /// public key for verification; the private key is not stored here. Policy
+    /// files signed by a previous owner key (after rotation) are rejected on
+    /// load.
     ///
-    /// Lazy-enrol semantics: the field is populated at migration time with
-    /// `stellar-agent-owner-<profile>`; the owner PUBLIC key is enrolled into
-    /// that entry by `enroll-owner-key`.
+    /// Lazy-enroll semantics: the field is populated at migration time with
+    /// `stellar-agent-owner-<profile>`, and `enroll-owner-key` stores the owner
+    /// public key there.
     pub policy_owner_key_id: KeyringEntryRef,
 
     /// Keyring entry for the wallet-owned approval spine attestation key.
@@ -920,8 +925,8 @@ pub struct Profile {
     ///
     /// **Bounded:** values exceeding
     /// [`crate::profile::loader::MIRRORED_UPPER_BOUND_HORIZON_LEDGERS`]
-    /// (10,000 ledgers; ~13.9–15.3 hours at 5 s ledgers) are rejected at
-    /// profile-load with
+    /// (10,000 ledgers; about 13.9 hours at 5 seconds per ledger) are rejected
+    /// at profile-load with
     /// [`crate::profile::loader::ProfileLoadError::InvalidHorizonBound`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_rule_max_horizon_ledgers: Option<u32>,
@@ -1253,21 +1258,21 @@ pub struct PoolInitSubmission {
 /// anything to the network. `approve serve --remote` additionally requires
 /// an explicit process-level consent flag before binding beyond loopback.
 ///
-/// `allowed_credentials` is the authorization allowlist
-/// `crate::approval::user_id::ApproverIdentity::is_authorized_for_entry`
-/// consults for a `PasskeyCredential` identity: an assertion for a
-/// credential ID absent from this list is refused by the in-core gate
-/// regardless of what the HTTP layer verified.
+/// On standard testnet, `allowed_credentials` is the local allowlist that
+/// [`crate::approval::user_id::ApproverIdentity::is_authorized_for_entry`]
+/// consults for a `PasskeyCredential` identity. An assertion for a credential
+/// ID absent from this list is refused regardless of what the HTTP layer
+/// verified. Signed-origin mainnet consent instead trusts only the current
+/// signed policy's approval credentials, not this list.
 ///
 /// `rp_id` MUST be a DNS hostname, never an IP literal: WebAuthn Level 2
 /// §5.1.2 forbids IP-literal Relying Party IDs.
 ///
 /// # Debug redaction
 ///
-/// `Debug` is hand-implemented to redact each entry of `allowed_credentials`
-/// to first-5-last-5 form (the same discipline used for credential IDs
-/// elsewhere in the wallet); `bind` and `rp_id` are not secret and are shown
-/// verbatim.
+/// `Debug` is hand-implemented: credential identifiers appear in
+/// first-5-last-5 form, the TLS certificate and key paths are omitted, and the
+/// other settings appear verbatim.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RemoteApprovalConfig {
@@ -2421,6 +2426,14 @@ impl RoleProviderValidationError {
 
 /// Validates endpoint URLs and protected provider records for one consumed role.
 ///
+/// Always validates `profile.rpc_url`. For [`ProviderRole::Primary`],
+/// `role_url` is ignored; on protected profiles, an existing
+/// `[providers.primary]` record is checked against `profile.rpc_url` and an
+/// absent one is accepted. For [`ProviderRole::Secondary`] and
+/// [`ProviderRole::Oracle`], validates `role_url` and, on protected profiles,
+/// requires both that role's record and `[providers.primary]` with independent
+/// hosts and operators.
+///
 /// # Errors
 /// Returns [`RoleProviderValidationError::EndpointUrl`] or
 /// [`RoleProviderValidationError::ProviderAttestation`] on the first violation.
@@ -3298,8 +3311,7 @@ impl ProfileBuilder {
     /// evaluate per-tx caps, per-period caps, counterparty allowlists,
     /// oracle staleness, or owner-signature validation.  Use this method only
     /// when the `Noop` contract is sufficient for the deployment: see
-    /// `crates/stellar-agent-core/src/policy/v1.rs` for the V1 evaluator's
-    /// typed criteria.
+    /// [`crate::policy::v1`] for the V1 evaluator's typed criteria.
     ///
     /// Returns the builder by value to preserve the chained-builder idiom.
     ///

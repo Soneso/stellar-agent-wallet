@@ -24,13 +24,14 @@
 //!
 //! # A profile also carries a name, and the two must agree
 //!
-//! A loaded [`Profile`] names itself: its `policy_owner_key_id.service` is
-//! `<OWNER_KEY_SERVICE_PREFIX><profile>`, written by
+//! A loaded [`Profile`] names itself through `policy_owner_key_id.service`,
+//! whose default is `<OWNER_KEY_SERVICE_PREFIX><profile>` from
 //! [`KeyringEntryRef::default_owner_key`](crate::profile::schema::KeyringEntryRef::default_owner_key).
-//! Both binaries derive per-profile state paths from that field rather than
-//! from the name the file was loaded under, so a file whose owner coordinate
-//! names another profile governs that other profile's state while reporting
-//! the selected name.
+//! The MCP server derives its per-profile stores from that field. The CLI
+//! derives the signed policy file and owner-key coordinate from it while
+//! keying the pending-approval store and policy-window state file on the
+//! requested name. A mismatch therefore redirects or splits state across
+//! profiles.
 //!
 //! [`profile_name_mismatch_refusal`] is the single reconciliation both surfaces
 //! apply. It lives here, beside the constructor of the coordinate it inverts,
@@ -417,13 +418,13 @@ fn windows_console_device_refusal(name: &str) -> Option<&'static str> {
 // Reconciliation: the selected name vs. the name the profile carries
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// The keyring `service` prefix every profile's owner-key coordinate carries.
+/// The keyring `service` prefix used in default owner-key coordinates.
 ///
 /// [`KeyringEntryRef::default_owner_key`](crate::profile::schema::KeyringEntryRef::default_owner_key)
-/// builds `<prefix><profile>` and is the only writer of the field; both
-/// binaries recover the profile name by stripping this prefix, because the
-/// coordinate's `account` half is always the literal `"default"` and is
-/// therefore useless as a discriminator.
+/// builds `<prefix><profile>` with `account = "default"`. Name derivation
+/// strips this prefix from `policy_owner_key_id.service` regardless of the
+/// configured `account`, because default coordinates share `"default"` while
+/// an operator may customize `account`.
 pub const OWNER_KEY_SERVICE_PREFIX: &str = "stellar-agent-owner-";
 
 /// Returns the profile name `profile`'s owner-key coordinate names, or `None`
@@ -579,12 +580,13 @@ impl std::fmt::Display for ProfileNameMismatch {
 /// derived from the loaded profile's `policy_owner_key_id.service`, or `None`
 /// when the two agree.
 ///
-/// Both binaries derive the name they use for per-profile state (the signed
-/// policy file, the pending-approval store, the policy-window state) from the
-/// profile's *contents* rather than from the name it was loaded under. When
-/// those two disagree, a profile loaded as `alice` reads `default`'s signed
-/// policy. Reconciling them before any of those derivations run is what keeps
-/// the selected name and the state it governs the same profile.
+/// The MCP server derives the signed policy file, pending-approval store, and
+/// policy-window state from `policy_owner_key_id.service`. The CLI derives the
+/// signed policy file and owner-key coordinate from it while keying the
+/// pending-approval store and policy-window state file on the requested name.
+/// When those names disagree, a profile loaded as `alice` reads another
+/// profile's policy. Reconciling them before those derivations run keeps the
+/// selected name and governed state aligned.
 ///
 /// An absent prefix is a mismatch, not a fallback: the approval-store
 /// derivation resolves a prefix-less `service` to the literal `"default"`,

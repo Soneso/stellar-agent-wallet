@@ -766,8 +766,9 @@ pub fn enforce_key_scope(profile: &Profile, name: &str) -> Result<(), KeyScopeCo
 ///
 /// # Errors
 ///
-/// Returns a signer-scope conflict, a protected sibling identity, or an unreadable
-/// profile or directory as [`ValidationError::ProfileKeyScopeConflict`].
+/// Returns [`KeyScopeConflict`] for a signer-scope conflict, a protected
+/// sibling identity, or an unreadable profile or directory; it converts into
+/// [`ValidationError::ProfileKeyScopeConflict`].
 pub fn enforce_message_signing_scope(
     profile: &Profile,
     name: &str,

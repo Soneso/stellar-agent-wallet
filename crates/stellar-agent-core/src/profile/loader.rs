@@ -18,13 +18,18 @@
 //!
 //! # Path resolution
 //!
-//! Profile files live at the OS-conventional data directory:
+//! Production builds resolve `<profile_dir>` as `<data_root>/profiles`
+//! through [`crate::profile::schema::canonical_data_root`]:
 //!
 //! | Platform | Path |
 //! |----------|------|
-//! | Linux    | `~/.local/share/stellar-agent/profiles/<name>.toml` |
+//! | Linux    | `$XDG_DATA_HOME/stellar-agent/profiles/<name>.toml` (default `~/.local/share/stellar-agent/profiles/<name>.toml`) |
 //! | macOS    | `~/Library/Application Support/Soneso.stellar-agent/profiles/<name>.toml` |
 //! | Windows  | `%LOCALAPPDATA%\Soneso\stellar-agent\data\profiles\<name>.toml` |
+//!
+//! Under `cfg(test)` or the `test-helpers` feature,
+//! [`crate::profile::schema::canonical_data_root`] requires a marked
+//! `STELLAR_AGENT_HOME` directory instead of consulting platform paths.
 //!
 //! # Name safety
 //!
@@ -101,10 +106,10 @@ impl std::fmt::Display for Entry {
 
 /// Mirror of `stellar_agent_smart_account::managers::rules::UPPER_BOUND_MAX_SCAN_ID`.
 ///
-/// Hoisted to module level so it is declared once and consumed by both
-/// profile-load entry points.  The canonical constant lives in the smart-account
-/// crate; this mirror avoids a crate-dependency cycle
-/// (`stellar-agent-smart-account` already depends on `stellar-agent-core`).
+/// Upper bound on `smart_account_max_context_rule_scan_id`, enforced when
+/// loading a profile. The canonical constant lives in
+/// `stellar-agent-smart-account`; this mirror avoids a crate-dependency cycle
+/// because that crate depends on `stellar-agent-core`.
 ///
 /// **Drift-protection:** an integration test in
 /// `crates/stellar-agent-smart-account/tests/smart_account/upper_bound_max_scan_id_parity_test.rs`
@@ -115,9 +120,10 @@ pub const MIRRORED_UPPER_BOUND_MAX_SCAN_ID: u32 = 10_000;
 /// Mirror of
 /// `stellar_agent_smart_account::managers::rules::UPPER_BOUND_HORIZON_LEDGERS`.
 ///
-/// Hoisted to module level for the same reason as
-/// [`MIRRORED_UPPER_BOUND_MAX_SCAN_ID`]: the canonical lives in the
-/// smart-account crate; this mirror avoids a crate-dependency cycle.
+/// Upper bound on `session_rule_max_horizon_ledgers`, enforced when loading a
+/// profile. The canonical constant lives in `stellar-agent-smart-account`;
+/// this mirror avoids a crate-dependency cycle because that crate depends on
+/// `stellar-agent-core`.
 ///
 /// **Drift-protection:** the integration test
 /// `crates/stellar-agent-smart-account/tests/smart_account/horizon_bound_parity_test.rs`
@@ -127,22 +133,21 @@ pub const MIRRORED_UPPER_BOUND_HORIZON_LEDGERS: u32 = 10_000;
 
 /// Mirror of `stellar_agent_smart_account::multicall::MULTICALL_BUNDLE_CAP`.
 ///
-/// The maximum number of inner operations allowed in a single multicall bundle.
-/// The canonical constant lives in the smart-account crate, which depends on core.
-///
-/// **Drift-protection:** `crates/stellar-agent-smart-account/tests/multicall_cap_parity_test.rs`
-/// asserts `MIRRORED_MULTICALL_BUNDLE_CAP == MULTICALL_BUNDLE_CAP` across
-/// crate boundaries.
+/// Default maximum number of inner operations in a single multicall bundle.
+/// The canonical constant lives in `stellar-agent-smart-account`, which
+/// enforces the cap at bundle build time; the profile loader does not read
+/// this mirror. Only the in-crate literal test pins this value; no cross-crate
+/// parity test checks it against `stellar-agent-smart-account`.
 pub const MIRRORED_MULTICALL_BUNDLE_CAP: u32 = 50;
 
 /// Mirror of
 /// `stellar_agent_smart_account::multicall::UPPER_BOUND_MULTICALL_BUNDLE_CAP`.
 ///
-/// Hard ceiling on bundle size used by the pre-load validation guard.  Values
-/// beyond this cap are rejected at profile-load to prevent a maliciously-crafted
-/// profile TOML from triggering unbounded multicall expansion.
-///
-/// **Drift-protection:** same parity test as [`MIRRORED_MULTICALL_BUNDLE_CAP`].
+/// Absolute ceiling on multicall bundle size. The canonical constant lives in
+/// `stellar-agent-smart-account`, which enforces the ceiling; the profile
+/// loader does not read this mirror. Only the in-crate literal test pins this
+/// value; no cross-crate parity test checks it against
+/// `stellar-agent-smart-account`.
 pub const MIRRORED_UPPER_BOUND_MULTICALL_BUNDLE_CAP: u32 = 75;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -488,11 +493,9 @@ pub enum ProfileLoadError {
         detail: String,
     },
 
-    /// The stored `chain_id` and `rpc_url` of a profile file could not be
-    /// read.
-    ///
-    /// Produced by [`read_mainnet_view_on_disk`], which reads the stored
-    /// document without environment or CLI overlays.
+    /// The stored chain, protection identity, or RPC endpoint fields of a
+    /// profile file could not be read or validated directly from disk without
+    /// environment or CLI overlays.
     #[error("profile chain and endpoint unreadable: {detail}")]
     MainnetViewUnreadable {
         /// Human-readable failure detail (path and cause; no secrets).
@@ -547,8 +550,8 @@ pub enum ProfileLoadError {
     ///
     /// A value beyond the cap would allow an attacker who can edit the profile
     /// TOML to set an arbitrarily large horizon, extending the in-flight
-    /// envelope race window.  The 10,000-ledger cap (~13.9–15.3 hours at
-    /// 5 s ledgers) bounds the worst-case exposure.
+    /// envelope race window. The 10,000-ledger cap (about 13.9 hours at 5
+    /// seconds per ledger) bounds the worst-case exposure.
     ///
     /// # Fix
     ///
@@ -607,7 +610,8 @@ pub enum ProfileLoadError {
     MulticallRequiresSecondaryRpc {
         /// The profile name as supplied by the caller.
         profile_name: String,
-        /// The network safe-name from the multicall registry entry.
+        /// Loader-derived network label formatted from
+        /// `profile.network_passphrase` for the error message.
         network_safename: String,
     },
 }
@@ -738,8 +742,11 @@ fn guard_name_for_save(name: &str) -> Result<(), ProfileSaveError> {
 
 /// Loads the named profile from its TOML file, applying env-var overlays.
 ///
-/// Profile files live at `<profile_dir>/<name>.toml`.  The platform-specific
-/// `<profile_dir>` is resolved via `directories::ProjectDirs`.
+/// Profile files live at `<profile_dir>/<name>.toml`. `<profile_dir>` is
+/// resolved through [`default_profile_dir`] and
+/// [`crate::profile::schema::canonical_data_root`] (platform paths via
+/// `directories::ProjectDirs` in production, or a marked `STELLAR_AGENT_HOME`
+/// under `cfg(test)` or `test-helpers`).
 ///
 /// Steps:
 /// 1. Resolve the profile-file path via `default_profile_dir()`.
@@ -796,7 +803,6 @@ pub fn load(
 /// Loads the named profile from an explicit directory path.
 ///
 /// Identical to [`load`] except the profile-directory path is caller-supplied.
-/// Used in tests and by the `profile migrate` subcommand.
 ///
 /// # Errors
 ///
@@ -841,10 +847,7 @@ pub fn load_from_dir_without_overlays(
     )
 }
 
-/// Loads a profile from an explicit file path.
-///
-/// Used by the migration command, which knows the exact path after walking the
-/// profile directory.
+/// Loads a profile from an explicit file path, applying env-var overlays.
 ///
 /// # Multicall guard
 ///
@@ -1262,13 +1265,13 @@ pub fn list_profiles_in_dir(dir: &Path) -> Result<Vec<String>, ProfileLoadError>
 ///
 /// **Atomicity caveat:** `rename` is atomic on single-host POSIX filesystems.
 /// Networked filesystem mounts (NFSv3, SMB, FUSE) have weaker rename
-/// semantics.  The keyring (NOT the profile TOML) is the actual defence for
-/// secret material; the profile TOML never holds secrets, so an interrupted
-/// rename at worst leaves a stale or partially-written TOML (the original is
-/// unmodified because temp-file rename only atomically replaces the
-/// destination on POSIX; on Windows, `persist()` from `tempfile` uses
-/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` which is not strictly atomic
-/// against crash between write and rename).
+/// semantics. The keyring holds key material, though a standard-testnet
+/// endpoint URL without a provider credential can still embed a credential.
+/// An interrupted rename at worst leaves a stale or partially-written TOML.
+/// On POSIX, temp-file rename atomically replaces the destination, leaving the
+/// original unmodified; on Windows, `tempfile`'s `persist()` uses
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is not strictly atomic
+/// against a crash between write and rename.
 ///
 /// # Errors
 ///
@@ -1807,9 +1810,11 @@ pub fn set_provider_credential(
 /// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
 ///   component; refused before the destination path is built.
 /// - [`ProfileSaveError::Io`] when the file cannot be read, parsed, or
-///   written, when it has no `[providers.<role>]` table, or when that table
-///   already holds `credential` or `placement` (all surfaced as
-///   `InvalidData`); the file is unchanged on every refusal.
+///   written, lacks `[providers.<role>]`, or already sets `credential` or
+///   `placement` (validation failures surface as `InvalidData`). Validation
+///   and pre-persist failures leave the file unchanged. On Unix, a directory
+///   open or sync failure after rename returns `Io` even though the file was
+///   replaced.
 pub fn set_provider_credential_on_disk(
     name: &str,
     dir: &Path,
@@ -2133,11 +2138,9 @@ pub fn load_with_overlay_from_dir(
 /// minimal testnet configuration so that it can still serve `stellar_balances`
 /// requests against the testnet RPC endpoint.
 ///
-/// The fallback profile uses the following defaults:
-/// - `chain_id = Caip2::Testnet`
-/// - `rpc_url` = [`crate::profile::caip2::TESTNET_RPC_URL`]
-/// - `network_passphrase = Caip2::Testnet.network_passphrase()`
-/// - All optional fields at their schema defaults.
+/// The fallback is the testnet profile that `Profile::builder_testnet` builds
+/// for the name `default` with the default keyring coordinates, with the
+/// [`crate::profile::schema::PolicyEngineKind::Noop`] policy engine.
 ///
 /// The returned [`ProfileOrigin`] says which arm answered: a `default.toml`
 /// that exists is [`ProfileOrigin::Persisted`], and only the synthesized
@@ -2146,9 +2149,11 @@ pub fn load_with_overlay_from_dir(
 ///
 /// # Errors
 ///
-/// Returns an error only if the OS-conventional state directory cannot be
-/// determined (`directories::ProjectDirs` fails, which supported platforms do
-/// not do), or if the profile file exists but fails to load.
+/// Returns [`ProfileLoadError::NoStateDir`] if [`default_profile_dir`] cannot
+/// determine the profile directory (see
+/// [`crate::profile::schema::canonical_data_root`] for production and
+/// `test`/`test-helpers` rules), or any other [`ProfileLoadError`] if
+/// `default.toml` exists and fails to load.
 pub fn load_default_or_testnet_fallback() -> Result<(Profile, ProfileOrigin), ProfileLoadError> {
     load_default_or_testnet_fallback_from_dir(&default_profile_dir()?)
 }

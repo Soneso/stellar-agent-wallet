@@ -13,16 +13,14 @@
 //! successfully.
 //!
 //! **Networked filesystem caveat:** `rename(2)` is atomic on single-host POSIX
-//! filesystems (local ext4, APFS, NTFS via WSL).  NFSv3 and SMB mounts may
-//! have weaker rename semantics; NFSv4 typically provides atomic rename but
-//! client-cache races can still occur.  Operators using such mounts for the
-//! stellar-agent state directory assume the same threat regime as the unchained
-//! audit log: the keyring, not the TOML file, is the actual defense for
-//! secret material.  On Windows, `tempfile::persist` uses
-//! `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` which is not strictly atomic
-//! against a crash between write and rename; see also the identical caveat on
-//! [`super::loader::save`](`crate::profile::loader::save`) which documents the
-//! Windows NTFS behavior and the secret-material mitigating note.
+//! filesystems (local ext4, APFS, NTFS via WSL). NFSv3 and SMB mounts may
+//! have weaker rename semantics; NFSv4 typically provides atomic rename, but
+//! client-cache races can still occur. The keyring backend holds key material,
+//! though an endpoint URL in the TOML file can still embed a credential on
+//! standard testnet profiles without a provider credential. On Windows,
+//! `tempfile::persist` uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is
+//! not strictly atomic against a crash between write and rename. See also
+//! [`crate::profile::loader::save`].
 //!
 //! # TOCTOU accepted limitation
 //!
@@ -108,8 +106,10 @@ pub enum MigrateError {
     /// The profile could not be loaded, or the migrated profile breaks a load
     /// rule.
     ///
-    /// The message names no profile: the caller supplied the name and the
-    /// source error states the refusal.
+    /// The outer message adds no profile name, though the formatted `source`
+    /// still includes the supplied profile name for
+    /// [`ProfileLoadError::MainnetRpcUrlRequired`] and
+    /// [`ProfileLoadError::InvalidEndpointUrl`].
     #[error("migration failed to load the profile: {source}")]
     Load {
         /// The underlying load error (boxed to keep the enum variant small).
@@ -125,18 +125,19 @@ pub enum MigrateError {
         source: ProfileSaveError,
     },
 
-    /// The profile version is not known to this migration chain.
+    /// The profile file's `version` is neither already supported (`2` or `3`)
+    /// nor a version with a migration path (`1`).
     ///
-    /// The production loader's version guard fires first in normal operation;
-    /// this variant is a safety net for versions the migration chain cannot
-    /// handle (for example, a v4 profile).  The message states the supported
-    /// version and never the one the file holds.
+    /// Returned directly after reading the file's `version` field when no
+    /// migration step matches it (for example, version `0` or version `4`).
+    /// The rendered message states `supported` and never the version found in
+    /// the file.
     #[error(
         "the profile version has no migration path in this wallet version \
          (supports up to {supported})"
     )]
     UnknownVersion {
-        /// The highest version this wallet can migrate.
+        /// The migration target version (`2`), reported in the error message.
         supported: u32,
     },
 }
@@ -652,8 +653,8 @@ account = "{name}"
         );
     }
 
-    /// A profile name that holds a secret seed reaches the migration only as
-    /// a file name; no migration error repeats it.
+    /// Missing-file and unknown-version migration errors do not repeat a
+    /// seed-like profile name.
     #[test]
     fn a_seed_as_the_profile_name_is_not_echoed() {
         let seed = stellar_agent_test_support::rejected_value::seed_marker();
