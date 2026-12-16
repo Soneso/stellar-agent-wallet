@@ -625,8 +625,8 @@ impl AuditReader {
     /// - [`AuditLogIntegrityError::ParseError`]: a log line inside the bound
     ///   could not be parsed as an [`AuditEntry`], or a version-2 state row
     ///   carries a malformed snapshot.
-    /// - [`AuditLogIntegrityError::PathContract`]: the log path has no parent
-    ///   directory or no valid UTF-8 file name.
+    /// - [`AuditLogIntegrityError::PathContract`]: the log path is a root or
+    ///   empty path, or has no valid UTF-8 file name.
     /// - [`AuditLogIntegrityError::NonRegularFileLogPath`]: the active log or a
     ///   rotated sibling is not a regular file (for example, a directory or
     ///   symlink).
@@ -1014,7 +1014,7 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
     let dir = log_path
         .parent()
         .ok_or_else(|| AuditLogIntegrityError::PathContract {
-            detail: "audit log path must have a parent directory component".to_owned(),
+            detail: "audit log path must not be a root or empty path".to_owned(),
         })?;
     let stem =
         utf8_log_file_name(log_path).map_err(|detail| AuditLogIntegrityError::PathContract {
@@ -7904,6 +7904,22 @@ mod tests {
             assert!(retained_bytes(&writer) * 100 < logged as usize);
             assert_index_matches_walk(&writer, &["m1", "m2", "m3", "m4", FRESH]);
         }
+    }
+
+    /// A root path has no parent, so the directory scan refuses it with
+    /// `PathContract` before any I/O attempt.
+    #[test]
+    fn scan_files_newest_first_refuses_a_root_path() {
+        let err = scan_files_newest_first(Path::new("/"))
+            .expect_err("a root path must fail the directory scan");
+        assert!(
+            matches!(
+                err,
+                AuditLogIntegrityError::PathContract { ref detail }
+                    if detail == "audit log path must not be a root or empty path"
+            ),
+            "expected PathContract with the root-path detail, got {err:?}"
+        );
     }
 
     #[test]

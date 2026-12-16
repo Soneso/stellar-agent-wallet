@@ -1,0 +1,1 @@
+- Report `audit log path must not be a root or empty path` when the audit log writer, reader, verifier, or `stellar-agent audit verify` refuses a root or empty path with `audit.path_contract`. The detail previously asked for a parent directory component, which a bare filename also lacks, though a bare filename is accepted. Thanks to @RandomMoaz.

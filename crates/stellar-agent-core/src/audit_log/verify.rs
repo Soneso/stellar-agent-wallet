@@ -936,9 +936,7 @@ pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, Verify
 
 fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &str), VerifyError> {
     let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
-        detail: "audit log path must have a parent directory component \
-                 (e.g. /path/to/audit/default.jsonl, not a bare filename)"
-            .to_owned(),
+        detail: "audit log path must not be a root or empty path".to_owned(),
     })?;
     let stem = utf8_log_file_name(log_path).map_err(|_| VerifyError::PathContract {
         detail: "log path has no UTF-8 file name".to_owned(),
@@ -3375,7 +3373,7 @@ mod tests {
             matches!(
                 result,
                 Err(VerifyError::PathContract { ref detail })
-                    if detail.contains("must have a parent directory component")
+                    if detail == "audit log path must not be a root or empty path"
             ),
             "expected PathContract for parent-less path, got {result:?}"
         );

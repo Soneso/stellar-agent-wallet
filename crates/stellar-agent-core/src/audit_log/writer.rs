@@ -1392,9 +1392,7 @@ impl AuditWriter {
         // Guard: Path::parent() is None only for a root or empty path; a bare
         // filename has an empty parent (Some("")) and passes this check.
         let parent = path.parent().ok_or_else(|| WriterError::PathContract {
-            detail: "audit log path must have a parent directory component \
-                     (e.g. /path/to/audit/default.jsonl, not a bare filename)"
-                .to_owned(),
+            detail: "audit log path must not be a root or empty path".to_owned(),
         })?;
         utf8_log_file_name(&path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
@@ -12289,18 +12287,20 @@ mod tests {
             .expect("a verification holds no lock after it returns");
     }
 
-    /// A path with no parent directory component must be rejected.
+    /// A root path has no parent, so `AuditWriter::open` refuses it with
+    /// `PathContract` before any I/O attempt.
     ///
-    /// On all POSIX + Windows platforms `PathBuf::from("/").parent()` returns
-    /// `None`, so `"/"` is the canonical path-without-parent.  The
-    /// `PathContract` error fires before any I/O attempt.
+    /// `PathBuf::from("/").parent()` returns `None` on POSIX and Windows.
     #[test]
-    fn open_bare_filename_returns_path_contract() {
-        // PathBuf::from("/") has parent() == None on all supported platforms.
+    fn open_root_path_returns_path_contract() {
         let result = AuditWriter::open(PathBuf::from("/"), None);
         assert!(
-            matches!(result, Err(WriterError::PathContract { .. })),
-            "path with no parent must return PathContract, got: {result:?}"
+            matches!(
+                result,
+                Err(WriterError::PathContract { ref detail })
+                    if detail == "audit log path must not be a root or empty path"
+            ),
+            "root path must return PathContract with the root-path detail, got: {result:?}"
         );
     }
 
