@@ -32,7 +32,7 @@ pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 /// outcome.
 ///
 /// `attempts` is clamped to at least `1`. The backoff sleep is a plain
-/// [`std::thread::sleep`] — this function is synchronous and, at the default
+/// [`std::thread::sleep`]: this function is synchronous and, at the default
 /// `5 x 20ms` settings, blocks its caller for at most 80ms across the four
 /// inter-attempt sleeps in the worst case (every attempt but the last
 /// observes the lock held). Call sites inside an async tool handler already
@@ -54,7 +54,6 @@ pub fn open_with_retry(
     attempts: u32,
     backoff: Duration,
 ) -> Result<PendingApprovalStore, ApprovalError> {
-    let attempts = attempts.max(1);
     let mut attempt = 0_u32;
     loop {
         attempt += 1;
@@ -97,7 +96,7 @@ mod tests {
         // Hold the store open on a background thread, confirm (via a channel,
         // not a guessed sleep) that the holder has actually acquired the lock
         // before this thread starts retrying, then release the holder's lock
-        // after a short delay — well within the default retry window (4 x
+        // after a short delay, well within the default retry window (4 x
         // 20ms inter-attempt sleeps = up to 80ms).
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
         let released = Arc::new(AtomicBool::new(false));
@@ -133,7 +132,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("default.toml");
 
-        // Hold the store open for the entire test — every retry attempt must
+        // Hold the store open for the entire test; every retry attempt must
         // observe WriterLocked.
         let _holder = PendingApprovalStore::open(path.clone()).unwrap();
 

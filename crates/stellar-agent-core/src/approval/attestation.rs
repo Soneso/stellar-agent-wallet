@@ -228,7 +228,7 @@ impl AttestedApprover {
             Self::Local => true,
             Self::Remote {
                 credential_id_b64url,
-            } => is_canonical_b64url(credential_id_b64url),
+            } => super::presence::decode_canonical_b64url_unbounded(credential_id_b64url).is_some(),
             Self::MainnetPasskey {
                 credential_id_b64url,
             } => super::presence::decode_canonical_b64url(
@@ -265,16 +265,6 @@ impl std::fmt::Debug for AttestedApprover {
                 .finish(),
         }
     }
-}
-
-/// Whether `value` is non-empty unpadded base64url that re-encodes to itself.
-fn is_canonical_b64url(value: &str) -> bool {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    !value.is_empty()
-        && URL_SAFE_NO_PAD
-            .decode(value)
-            .is_ok_and(|bytes| URL_SAFE_NO_PAD.encode(bytes) == value)
 }
 
 /// The approval facts a version 3 attestation covers beyond version 2's.
@@ -468,6 +458,12 @@ pub fn envelope_sha256(envelope_xdr_bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+fn update_len_prefixed(hasher: &mut Sha256, field: &str) {
+    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(field.as_bytes());
+}
+
 /// Computes the 32-byte SHA-256 digest for a `ToolsetFirstInvokeGate` approval.
 ///
 /// # Domain-separated length-prefixed preimage
@@ -537,33 +533,17 @@ pub fn compute_toolset_gate_digest(
     hasher.update(TOOLSET_GATE_DOMAIN_TAG);
 
     // Length-prefixed variable-length fields.
-    let toolset_len = u32::try_from(toolset_name.len()).unwrap_or(u32::MAX);
-    hasher.update(toolset_len.to_be_bytes());
-    hasher.update(toolset_name.as_bytes());
-
-    let install_id_len = u32::try_from(install_id.len()).unwrap_or(u32::MAX);
-    hasher.update(install_id_len.to_be_bytes());
-    hasher.update(install_id.as_bytes());
-
-    let package_version_len = u32::try_from(package_version.len()).unwrap_or(u32::MAX);
-    hasher.update(package_version_len.to_be_bytes());
-    hasher.update(package_version.as_bytes());
-
-    let package_shasum_len = u32::try_from(package_shasum.len()).unwrap_or(u32::MAX);
-    hasher.update(package_shasum_len.to_be_bytes());
-    hasher.update(package_shasum.as_bytes());
-
-    let cap_len = u32::try_from(capability.len()).unwrap_or(u32::MAX);
-    hasher.update(cap_len.to_be_bytes());
-    hasher.update(capability.as_bytes());
-
-    let dest_len = u32::try_from(destination.len()).unwrap_or(u32::MAX);
-    hasher.update(dest_len.to_be_bytes());
-    hasher.update(destination.as_bytes());
-
-    let asset_len = u32::try_from(asset.len()).unwrap_or(u32::MAX);
-    hasher.update(asset_len.to_be_bytes());
-    hasher.update(asset.as_bytes());
+    for field in [
+        toolset_name,
+        install_id,
+        package_version,
+        package_shasum,
+        capability,
+        destination,
+        asset,
+    ] {
+        update_len_prefixed(&mut hasher, field);
+    }
 
     // Fixed-width amount fields (no length prefix needed).
     hasher.update(amount_min_stroops.to_be_bytes());
@@ -733,17 +713,9 @@ pub fn compute_trustline_clawback_opt_in_digest(
     hasher.update(TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG);
 
     // Length-prefixed variable-length fields.
-    let network_len = u32::try_from(network.len()).unwrap_or(u32::MAX);
-    hasher.update(network_len.to_be_bytes());
-    hasher.update(network.as_bytes());
-
-    let code_len = u32::try_from(code.len()).unwrap_or(u32::MAX);
-    hasher.update(code_len.to_be_bytes());
-    hasher.update(code.as_bytes());
-
-    let issuer_len = u32::try_from(issuer.len()).unwrap_or(u32::MAX);
-    hasher.update(issuer_len.to_be_bytes());
-    hasher.update(issuer.as_bytes());
+    for field in [network, code, issuer] {
+        update_len_prefixed(&mut hasher, field);
+    }
 
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
@@ -781,9 +753,8 @@ pub fn compute_trustline_clawback_opt_in_digest(
 ///
 /// # Panics
 ///
-/// Never panics in practice.  `HmacSha256::new_from_slice` returns `Err` only
-/// for a zero-length key slice; a `&[u8; 32]` is always 32 bytes so the error
-/// path is unreachable.
+/// Never panics. HMAC accepts keys of any length, so `HmacSha256::new_from_slice`
+/// always returns `Ok`.
 ///
 /// # Examples
 ///
@@ -971,11 +942,10 @@ fn compute_with_scope(
     process_uid: &str,
     scope: &AttestationScope<'_>,
 ) -> [u8; 32] {
-    // `new_from_slice` on a 32-byte array is always `Ok`.  The only failure
-    // mode is a zero-length key slice; `&[u8; 32]` is never zero-length.
+    // HMAC accepts keys of any length, so `new_from_slice` always returns `Ok`.
     #[allow(
         clippy::expect_used,
-        reason = "new_from_slice fails only for zero-length keys; &[u8; 32] is always 32 bytes"
+        reason = "HMAC accepts keys of any length; HmacSha256::new_from_slice is infallible"
     )]
     let mut mac = HmacSha256::new_from_slice(key.as_ref())
         .expect("HmacSha256 key initialisation with 32-byte array is infallible");

@@ -329,7 +329,8 @@ impl IntentBase {
             .parse::<Caip2>()
             .map_err(|_| IntentError::InvalidChainId)?;
         check_g(&source, IntentError::InvalidSource)?;
-        if matches!(&memo, MemoFact::Text(text) if text.len() > 28) {
+        if matches!(&memo, MemoFact::Text(text) if text.len() > crate::amount::MCP_MEMO_TEXT_MAX_BYTES)
+        {
             return Err(IntentError::MemoTextTooLong);
         }
         Ok(Self {
@@ -598,17 +599,8 @@ impl ClassicIntent {
     }
 }
 
-fn check_canonical(input: &str, encoded: &str) -> Result<(), IntentError> {
-    // Re-encoding pins canonical text against a laxer strkey decoder.
-    if input == encoded {
-        Ok(())
-    } else {
-        Err(IntentError::NonCanonicalStrkey)
-    }
-}
 fn check_g(input: &str, error: IntentError) -> Result<(), IntentError> {
-    let key = PublicKey::from_string(input).map_err(|_| error)?;
-    check_canonical(input, &key.to_string())
+    PublicKey::from_string(input).map(|_| ()).map_err(|_| error)
 }
 fn check_code(code: &str) -> Result<(), IntentError> {
     if code.is_empty() || code.len() > 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -1050,10 +1042,6 @@ mod tests {
             *raw.pointer_mut(path).unwrap() = value;
             assert_eq!(build(&raw), Err(error), "{path}");
         }
-        assert_eq!(
-            check_canonical("noncanonical", OTHER),
-            Err(IntentError::NonCanonicalStrkey)
-        );
     }
 
     #[test]

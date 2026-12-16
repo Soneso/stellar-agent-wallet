@@ -1,10 +1,10 @@
-//! `process_uid_for_attestation()` — platform-stable user identity for attestation binding.
+//! `process_uid_for_attestation()`: platform-stable user identity for attestation binding.
 //!
 //! Provides a platform-stable string representing the calling process's
 //! user identity, used as an input to the attestation HMAC to defend against
 //! cross-account-on-host replay.
 //!
-//! # Platform behaviour
+//! # Platform behavior
 //!
 //! - **Linux:** stats `/proc/self`, whose owner UID is the calling process's
 //!   effective UID.  Rendered as decimal ASCII (e.g. `"1000"`).
@@ -35,7 +35,7 @@
 //!
 //! # Security posture
 //!
-//! The value is NOT a secrecy-sensitive value — it is a cross-account
+//! The value is NOT a secrecy-sensitive value; it is a cross-account
 //! non-replay binding.  Its purpose is to prevent a different local user
 //! from replaying an attestation blob minted by another user on the same
 //! host.  The HMAC key is the actual secret; the user ID is the binding
@@ -149,7 +149,7 @@ mod platform {
 ///
 /// - **Unix:** numeric effective UID of the calling process, rendered as
 ///   decimal ASCII.  Derived from `/proc/self` on Linux or an ephemeral
-///   `tempfile` on macOS/BSD — both match `getuid(2)` semantics for
+///   `tempfile` on macOS/BSD; both match `getuid(2)` semantics for
 ///   non-setuid invocations.
 /// - **Windows:** current process token user's SID string.
 /// - **Other non-Unix:** stable stub `"non-unix-stub"`.
@@ -179,7 +179,7 @@ pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
 // ApproverIdentity
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The identity the attestation binds — a cross-account-on-host non-replay
+/// The identity the attestation binds: a cross-account-on-host non-replay
 /// discriminant fed into the attestation HMAC preimage.
 ///
 /// This is an abstraction over the identity input, not a hard-wired
@@ -194,7 +194,7 @@ pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
 /// and the comparison semantics for matching a caller's identity against it
 /// live behind this type ([`Self::matches_entry_process_uid`],
 /// [`Self::is_authorized_for_entry`]), so a new variant only has to teach
-/// this type how to compare itself — it does not require reopening
+/// this type how to compare itself; it does not require reopening
 /// `load_and_validate_entry` or the HMAC preimage construction in
 /// `attestation.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,13 +203,13 @@ pub enum ApproverIdentity {
     /// The platform-stable OS-level user identity produced by
     /// [`process_uid_for_attestation`].
     ///
-    /// Carries the exact `String` that function returns — a decimal ASCII
+    /// Carries the exact `String` that function returns: a decimal ASCII
     /// UID on Unix, a Windows SID string (`"S-1-5-21-..."`), or the fixed
     /// stub `"non-unix-stub"` on other non-Unix targets. Deliberately not
     /// narrowed to `u32`: the Windows and non-Unix-stub forms are not
     /// numeric, and narrowing would silently break attestation binding on
-    /// those platforms. Preserving the exact string here is what keeps the
-    /// HMAC preimage byte-identical to the pre-abstraction wire format.
+    /// those platforms. Preserving the exact string keeps the HMAC preimage
+    /// consistent across platforms.
     OsUid(String),
 
     /// An operator identity authenticated by a WebAuthn passkey assertion,
@@ -230,7 +230,7 @@ pub enum ApproverIdentity {
         /// accepted for `verification_witness`.
         ///
         /// MUST be the credential ID the verifier itself matched the
-        /// assertion's public key to — never a value taken from request
+        /// assertion's public key to, never a value taken from request
         /// input independent of verification. See
         /// [`Self::from_verified_passkey_assertion`].
         credential_id_b64url: String,
@@ -252,7 +252,7 @@ impl ApproverIdentity {
     /// Consuming a [`VerifiedPasskeyAssertion`] is the only way to obtain
     /// this variant: there is no constructor that skips verification.
     /// `credential_id_b64url` MUST be the credential ID the verifier itself
-    /// matched — never a value read from request input independent of the
+    /// matched, never a value read from request input independent of the
     /// verification that produced `verification_witness`.
     #[must_use]
     pub fn from_verified_passkey_assertion(
@@ -268,9 +268,8 @@ impl ApproverIdentity {
     /// Returns `true` if this identity matches the identity recorded on a
     /// pending entry at simulate time (`PendingApproval::process_uid`).
     ///
-    /// For [`Self::OsUid`] this is a single match arm doing a string
-    /// comparison against `entry_process_uid` — the exact check the
-    /// pre-abstraction `process_uid: &str` parameter performed.
+    /// For [`Self::OsUid`] this compares the carried UID string directly
+    /// against `entry_process_uid`.
     ///
     /// For [`Self::PasskeyCredential`] this method always returns `false`:
     /// a passkey-authenticated identity is never authorized by a bare
@@ -293,17 +292,15 @@ impl ApproverIdentity {
     /// allowlist.
     ///
     /// - [`Self::OsUid`]: identical to [`Self::matches_entry_process_uid`];
-    ///   `allowed_credentials` and `entry_nonce` are not consulted, keeping
-    ///   loopback approval behaviour byte-identical.
+    ///   `allowed_credentials` and `entry_nonce` are not consulted for
+    ///   loopback approval behavior.
     /// - [`Self::PasskeyCredential`]: `entry_process_uid` is not consulted.
     ///   Authorization instead requires ALL of: `credential_id_b64url` is
     ///   non-empty and present in `allowed_credentials`, AND the witness's
-    ///   bound nonce equals `entry_nonce`. The nonce-binding check is what
-    ///   prevents a witness verified for one pending entry's per-action
-    ///   challenge from ever authorizing a different entry — see
-    ///   [`VerifiedPasskeyAssertion`]'s entry-binding invariant. Every
-    ///   condition is a real check consulted on every call, not a
-    ///   placeholder that always succeeds.
+    ///   bound nonce equals `entry_nonce`. The nonce-binding check prevents a
+    ///   witness verified for one pending entry's per-action challenge from
+    ///   authorizing a different entry (see [`VerifiedPasskeyAssertion`]'s
+    ///   entry-binding invariant). Every condition is checked on every call.
     #[must_use]
     pub fn is_authorized_for_entry(
         &self,
@@ -337,8 +334,8 @@ impl ApproverIdentity {
 ///
 /// # Construction discipline
 ///
-/// Both fields of this type are private to this module. No other module —
-/// even within this crate — can construct a value of this type by writing a
+/// Both fields of this type are private to this module. No other module
+/// (even within this crate) can construct a value of this type by writing a
 /// struct literal; the only way is through an associated function of this
 /// type. The only associated function available outside test builds,
 /// [`Self::new_verified`], is called by the remote-approval HTTP layer only
@@ -365,7 +362,7 @@ impl ApproverIdentity {
 /// structurally: it compares the witness's bound nonce against the nonce of
 /// the entry actually being decided and refuses on any mismatch. A witness
 /// obtained from verifying entry A's challenge can therefore never authorize
-/// a decision on entry B, even if an HTTP-layer bug routed it there — the
+/// a decision on entry B, even if an HTTP-layer bug routed it there; the
 /// core gate refuses independently of the HTTP layer's own bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPasskeyAssertion {
@@ -380,8 +377,8 @@ impl VerifiedPasskeyAssertion {
     /// assertion verification.
     ///
     /// Exists only to exercise [`ApproverIdentity::PasskeyCredential`] gate
-    /// behaviour in isolation from the verification pipeline. Compiled only
-    /// under `#[cfg(test)]` or the `test-helpers` feature — a production
+    /// behavior in isolation from the verification pipeline. Compiled only
+    /// under `#[cfg(test)]` or the `test-helpers` feature; a production
     /// release build never includes this function, so it cannot be reached
     /// outside a test binary.
     #[cfg(any(test, feature = "test-helpers"))]
@@ -398,16 +395,16 @@ impl VerifiedPasskeyAssertion {
     ///
     /// This is the only production (non-test-gated) constructor of this
     /// type, and it takes the literal `Result` a verifier such as
-    /// `stellar_agent_smart_account::webauthn::pre_verify_assertion` returns
-    /// — generic over the error type so this crate (which must not depend on
+    /// `stellar_agent_smart_account::webauthn::pre_verify_assertion` returns,
+    /// generic over the error type so this crate (which must not depend on
     /// `stellar-agent-smart-account`; the dependency runs the other way)
     /// never needs to name it. Returns `None` when `verification_result` is
-    /// `Err`, so a caller cannot mint a witness by merely asserting success —
+    /// `Err`, so a caller cannot mint a witness by merely asserting success;
     /// it must hold an actual `Ok(())` produced by calling the verifier.
     ///
     /// Callers MUST call this only with the result of verifying an assertion
     /// over a challenge that a server derived from the PARKED
-    /// pending-approval entry identified by `approval_nonce` — never from a
+    /// pending-approval entry identified by `approval_nonce`, never from a
     /// request-supplied value taken independent of that derivation. See the
     /// entry-binding invariant on the type docs: `approval_nonce` here is
     /// what [`ApproverIdentity::is_authorized_for_entry`] later compares

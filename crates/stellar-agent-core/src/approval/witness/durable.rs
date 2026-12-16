@@ -343,11 +343,7 @@ fn verify(
     }
     let current =
         MainnetApprovalAuthority::for_profile(profile_name)?.load_current_compare_only()?;
-    if current.profile().chain_id != profile.chain_id || !current.is(policy) {
-        return Err(WalletError::Approval(
-            ApprovalFailure::PresencePolicyUnavailable,
-        ));
-    }
+    super::verify_current_policy_identity(&current, profile.chain_id, policy)?;
     super::super::presence::verify_receipt_for_facts(
         facts,
         &binding,

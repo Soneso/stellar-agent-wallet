@@ -1,17 +1,19 @@
 //! Read-only, redacted snapshot views over [`PendingApproval`] entries.
 //!
 //! [`PendingApprovalStore::snapshot`](super::store::PendingApprovalStore::snapshot)
-//! is the only way to enumerate the store's contents from outside this crate
-//! — `entries` stays private on the store itself. Every field exposed here is
+//! is the only way to enumerate the store's contents from outside this crate;
+//! `entries` stays private on the store itself. Every field exposed here is
 //! either public on-chain data or already redacted, matching the CLI
 //! `approve --id <nonce> --profile <name>` wallet-controlled summary. The CLI and
 //! resident approval-inbox servers share this non-secret rendering.
 
 use serde::Serialize;
 
-use crate::envelope_decode::{ClassicMemo, ClassicOperation, ClassicSummary};
+use crate::envelope_decode::{
+    ClassicMemo, ClassicOperation, ClassicSummary, ClassicTransactionKind,
+};
 
-use super::attest::classic_entry_summary;
+use super::attest::{ClassicEntry, classic_summary_for_entry};
 use super::rule_proposal::ContextRuleProposalSnapshot;
 use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_hash};
 
@@ -19,7 +21,7 @@ use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_has
 ///
 /// Never carries raw secret material: `SignWithPasskey` / `RegisterPasskey`
 /// byte fields (`auth_digest`, `credential_id`, `csrf_token`, `user_handle`)
-/// and the `attestation_blob_b64` contents never appear here — only the same
+/// and the `attestation_blob_b64` contents never appear here: only the same
 /// redacted / summary fields the CLI `approve --id <nonce> --profile <name>` prompt renders.
 ///
 /// `Serialize` renders every field as JSON with no additional redaction: the
@@ -37,7 +39,7 @@ pub struct PendingApprovalView {
     /// [`ApprovalKind::kind_name`] discriminator string.
     pub kind_name: &'static str,
 
-    /// Unix epoch timestamp (milliseconds) when this entry was created — or,
+    /// Unix epoch timestamp (milliseconds) when this entry was created, or
     /// for an [`ApprovalKind::Rejected`] tombstone, when it was rejected.
     pub created_at_unix_ms: u64,
 
@@ -99,9 +101,8 @@ pub struct SacFeeConsentView {
 /// string via [`crate::wire_stroops`]: a JSON number backed by `f64` cannot
 /// represent an `i64`/`u32` stroop amount exactly once it exceeds `2^53`.
 /// `seq_num` and rule id lists are counts/ids, not value-denominated, and
-/// stay plain JSON numbers. The internal Rust field types are unchanged —
-/// only the served wire encoding differs — so the store schema and every
-/// in-crate consumer of these variants by field access are unaffected.
+/// stay plain JSON numbers. Rust fields keep their native integer types, and
+/// only the serialized JSON encoding uses decimal strings.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -286,17 +287,14 @@ pub enum ApprovalSummaryView {
         issuer_redacted: String,
     },
 
-    /// [`ApprovalKind::RuleProposalSimulated`] summary fields (Package D, GH
-    /// issue #8).
+    /// [`ApprovalKind::RuleProposalSimulated`] summary fields.
     ///
-    /// Carries the FULL resolved rule definition (`definition`) — not just a
-    /// flattened summary — because Leg 3's approval surfaces render every
-    /// operator-relevant field (context type, every signer with its
-    /// proposer tag, every policy, the override flags) so the operator
-    /// consents to exactly what will be installed. This is the same "shown
-    /// in full, non-secret" posture as `Payment` / `Claim`: every field here
-    /// is either public on-chain data or already redacted (`smart_account`
-    /// itself is never exposed — only its redaction).
+    /// Carries the full resolved rule definition (`definition`) so approval
+    /// surfaces render every operator-relevant field (context type, every
+    /// signer with its proposer tag, every policy, and the override flags) and
+    /// the operator consents to what will be installed. Every field here is
+    /// either public on-chain data or already redacted (`smart_account` itself
+    /// is never exposed, only its redaction).
     RuleProposal {
         /// First-5-last-5 redacted smart-account C-strkey.
         smart_account_redacted: String,
@@ -339,14 +337,14 @@ pub enum ApprovalSummaryView {
         simulated_fee_stroops: u32,
     },
 
-    /// [`ApprovalKind::Rejected`] tombstone — carries no summary data, only
+    /// [`ApprovalKind::Rejected`] tombstone: carries no summary data, only
     /// the kind name of the entry that was rejected.
     Rejected {
         /// `kind_name()` of the entry before it was rejected.
         original_kind_name: String,
     },
 
-    /// [`ApprovalKind::Consumed`] tombstone — carries no summary data, only
+    /// [`ApprovalKind::Consumed`] tombstone: carries no summary data, only
     /// the kind name of the entry that was consumed, the value it was spent
     /// on, and what is known about the outcome.
     Consumed {
@@ -593,18 +591,15 @@ fn muxed_base(destination: &str) -> Option<String> {
 
 /// The summary of an envelope entry, decoded from its envelope, or
 /// [`ApprovalSummaryView::Inconsistent`] when the entry fails
-/// [`classic_entry_summary`].
-fn classic_summary_view(kind: &ApprovalKind) -> ApprovalSummaryView {
-    let inconsistent = |reason: String| ApprovalSummaryView::Inconsistent {
-        original_kind_name: kind.kind_name().to_owned(),
-        reason,
-    };
-    let summary = match classic_entry_summary(kind) {
-        Some(Ok(summary)) => summary,
-        Some(Err(error)) => return inconsistent(error.message()),
-        None => return inconsistent("the entry holds no classic transaction".to_owned()),
-    };
-    summary_view(summary)
+/// [`classic_summary_for_entry`].
+fn classic_summary_view(kind_name: &'static str, entry: ClassicEntry<'_>) -> ApprovalSummaryView {
+    match classic_summary_for_entry(entry) {
+        Ok(summary) => summary_view(summary),
+        Err(error) => ApprovalSummaryView::Inconsistent {
+            original_kind_name: kind_name.to_owned(),
+            reason: error.message(),
+        },
+    }
 }
 
 fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
@@ -843,9 +838,49 @@ impl PendingApprovalView {
                     }
                 }
 
-                ApprovalKind::PaymentSimulated { .. }
-                | ApprovalKind::TrustlineSimulated { .. }
-                | ApprovalKind::ClaimSimulated { .. } => classic_summary_view(&entry.kind),
+                ApprovalKind::PaymentSimulated {
+                    sac_payment_context: Some(_),
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::SacPayment(&entry.kind),
+                ),
+                ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Payment,
+                    },
+                ),
+                ApprovalKind::TrustlineSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Trustline,
+                    },
+                ),
+                ApprovalKind::ClaimSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Claim,
+                    },
+                ),
                 ApprovalKind::SignWithPasskey {
                     smart_account_redacted,
                     rule_ids,
@@ -911,10 +946,7 @@ impl PendingApprovalView {
                     network_passphrase: network_passphrase.clone(),
                     chain_id: chain_id.clone(),
                     definition: definition.clone(),
-                    proposal_sha256_hex: proposal_sha256
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
+                    proposal_sha256_hex: crate::hex::encode(proposal_sha256),
                     summary_line: summary_line.clone(),
                 },
                 ApprovalKind::MppChargeSimulated {

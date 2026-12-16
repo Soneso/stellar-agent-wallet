@@ -301,7 +301,8 @@ fn tag_mac(record: &ToolsetPinRecord, key: &PinKey) -> Option<HmacSha256> {
 
 /// Whether `s` is exactly 64 lowercase hex characters.
 fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == stellar_agent_core::approval::toolset_grant::TOOLSET_PACKAGE_SHASUM_HEX_LEN
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Serialises `record` in its stored form, tagged under `key`.
@@ -523,7 +524,8 @@ pub fn read_pin(
     let mac = tag_mac(&record, key).ok_or_else(unverifiable)?;
     mac.verify_slice(&tag).map_err(|_| unverifiable())?;
 
-    if record.install_id.len() != 32
+    if record.install_id.len()
+        != stellar_agent_core::approval::toolset_grant::TOOLSET_INSTALL_ID_HEX_LEN
         || !record
             .install_id
             .bytes()

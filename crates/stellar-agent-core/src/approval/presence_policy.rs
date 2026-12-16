@@ -38,7 +38,7 @@
 //! witness load compares only.
 
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::VerifiedPolicy;
+use crate::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
 use crate::policy::PolicyError;
 use crate::policy::pin::{self, PinScope, PinState};
 use crate::policy::state_lock::{StateLockError, WindowStoreLock, WindowStoreReadLock};
@@ -158,11 +158,12 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
         && a.checked_requirements() == b.checked_requirements()
 }
 
-/// Checks a protected policy's loader-retained scope before interpreting consent.
-pub(crate) fn require_policy_scope(
-    policy: &VerifiedPolicy,
+/// Checks a protected policy's loader-retained scope before interpreting consent
+/// and returns its mainnet body.
+pub(crate) fn require_policy_scope<'a>(
+    policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
-) -> Result<(), WalletError> {
+) -> Result<&'a MainnetBody, WalletError> {
     let chain = binding
         .chain_id
         .parse::<crate::profile::caip2::Caip2>()
@@ -174,13 +175,16 @@ pub(crate) fn require_policy_scope(
     if policy
         .checked_requirements()
         .is_none_or(|scope| !scope.is_protected() || scope.chain() != chain)
-        || policy.mainnet().is_none_or(|body| {
-            body.profile != binding.profile_name || body.approval_credentials.is_empty()
-        })
     {
         return Err(unavailable("policy.scope"));
     }
-    Ok(())
+    let Some(body) = policy.mainnet() else {
+        return Err(unavailable("policy.scope"));
+    };
+    if body.profile != binding.profile_name || body.approval_credentials.is_empty() {
+        return Err(unavailable("policy.scope"));
+    }
+    Ok(body)
 }
 
 fn unavailable(code: &str) -> WalletError {
@@ -389,6 +393,11 @@ impl MainnetApprovalAuthority {
             &crate::mainnet::enablement::read_enablement_nonce,
         )
         .map_err(|error| unavailable(error.code()))?;
+        // `mainnet::enablement::verify_enablement_bindings` already refuses a
+        // policy without a mainnet body, and `parse_approval_credentials`
+        // refuses fewer than `MAINNET_APPROVAL_CREDENTIALS_MIN` credentials;
+        // this check restates that the returned policy lists a credential and
+        // fails closed.
         if policy
             .mainnet()
             .is_none_or(|body| body.approval_credentials.is_empty())
@@ -427,13 +436,13 @@ impl LoadInputs {
 /// Reads and decodes the owner public key at the profile's owner coordinate,
 /// without rewriting it or rendering its bytes.
 pub(crate) fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
-    let coordinate = &profile.policy_owner_key_id;
-    let raw = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
-        .and_then(|entry| entry.get_password())
-        .map(zeroize::Zeroizing::new)
-        .map_err(|_| unavailable("policy.missing_owner_key"))?;
-    crate::profile::owner_key::decode_owner_public_key(&raw)
-        .map_err(|_| unavailable("policy.owner_key_form"))
+    match crate::profile::owner_key::read_enrolled_owner(profile) {
+        Ok(Some(key)) => Ok(key),
+        Err(WalletError::WalletState(crate::error::WalletStateError::KeyringCorrupted {
+            ..
+        })) => Err(unavailable("policy.owner_key_form")),
+        Ok(None) | Err(_) => Err(unavailable("policy.missing_owner_key")),
+    }
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 //! Resolved-definition snapshot for an agent-proposed context-rule approval.
 //!
 //! [`ContextRuleProposalSnapshot`] is the `ApprovalKind::RuleProposalSimulated`
-//! payload (Package D, GH issue #8): the FULLY-RESOLVED `add_context_rule`
+//! payload: the FULLY-RESOLVED `add_context_rule`
 //! definition an agent proposed, captured at propose time so the operator's
-//! consent binds to EXACTLY what will be installed at commit — every signer
+//! consent binds to EXACTLY what will be installed at commit, including every signer
 //! as resolved bytes (never a credential-name reference), every policy as
 //! `{policy_address, params_xdr_b64}`, the context type, name, expiry, and
 //! `auth_rule_ids`.
@@ -50,28 +50,24 @@ pub fn rule_proposal_digest(
     definition: &ContextRuleProposalSnapshot,
     summary_line: &str,
 ) -> [u8; 32] {
-    fn bytes(hash: &mut Sha256, value: &[u8]) {
-        hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hash.update(value);
-    }
     let mut hash = Sha256::new();
     hash.update(PROPOSAL_DIGEST_TAG);
     for value in [smart_account, network_passphrase, chain_id, summary_line] {
-        bytes(&mut hash, value.as_bytes());
+        super::spent::update_u64_len_prefixed(&mut hash, value.as_bytes());
     }
     hash.update(definition.snapshot_version.to_be_bytes());
     match &definition.context_type {
         RuleProposalContextType::Default => hash.update([0]),
         RuleProposalContextType::CallContract { contract } => {
             hash.update([1]);
-            bytes(&mut hash, contract.as_bytes());
+            super::spent::update_u64_len_prefixed(&mut hash, contract.as_bytes());
         }
         RuleProposalContextType::CreateContract { wasm_hash_hex } => {
             hash.update([2]);
-            bytes(&mut hash, wasm_hash_hex.as_bytes());
+            super::spent::update_u64_len_prefixed(&mut hash, wasm_hash_hex.as_bytes());
         }
     }
-    bytes(&mut hash, definition.name.as_bytes());
+    super::spent::update_u64_len_prefixed(&mut hash, definition.name.as_bytes());
     hash.update([u8::from(definition.valid_until.is_some())]);
     if let Some(value) = definition.valid_until {
         hash.update(value.to_be_bytes());
@@ -93,7 +89,7 @@ pub fn rule_proposal_digest(
         ] {
             hash.update([u8::from(value.is_some())]);
             if let Some(value) = value {
-                bytes(&mut hash, value);
+                super::spent::update_u64_len_prefixed(&mut hash, value);
             }
         }
         hash.update([u8::from(signer.is_proposer)]);
@@ -104,8 +100,8 @@ pub fn rule_proposal_digest(
             .to_be_bytes(),
     );
     for policy in &definition.policies {
-        bytes(&mut hash, policy.policy_address.as_bytes());
-        bytes(&mut hash, policy.params_xdr_b64.as_bytes());
+        super::spent::update_u64_len_prefixed(&mut hash, policy.policy_address.as_bytes());
+        super::spent::update_u64_len_prefixed(&mut hash, policy.params_xdr_b64.as_bytes());
     }
     hash.update(
         u64::try_from(definition.auth_rule_ids.len())
@@ -169,14 +165,14 @@ pub fn verify_rule_proposal_entry_terms(kind: &super::ApprovalKind) -> Result<()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Bounds — mirrored from OZ on-chain caps
+// Bounds (mirrored from OZ on-chain caps)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Schema version for [`ContextRuleProposalSnapshot`].
 ///
 /// Bumped on any additive-or-breaking field-shape change so an old on-disk
 /// snapshot cannot silently reinterpret under a new layout. `1` is the
-/// initial shape (Package D, GH issue #8).
+/// initial shape.
 pub const CONTEXT_RULE_PROPOSAL_SNAPSHOT_VERSION: u32 = 1;
 
 /// Maximum number of signers per proposed context rule.
@@ -215,14 +211,14 @@ pub const RULE_PROPOSAL_MAX_EXTERNAL_KEY_BYTES: usize = 256;
 
 /// Maximum number of `auth_rule_ids` entries on a proposal.
 ///
-/// Matches the OZ MultiSig context-rule batch limit — same bound as
+/// Matches the OZ MultiSig context-rule batch limit, the same bound as
 /// `SignWithPasskey::rule_ids` / `RegisterPasskey::rule_ids` in
 /// `super::store`.
 pub const RULE_PROPOSAL_MAX_AUTH_RULE_IDS: usize = 8;
 
 /// Maximum decoded byte length of a policy's `params_xdr_b64` payload.
 ///
-/// Not an OZ on-chain constant — a wallet-side defensive cap bounding the
+/// Not an OZ on-chain constant; this is a wallet-side defensive cap bounding the
 /// on-disk pending-approval store against an oversized policy-params blob.
 /// 8 KiB is well above any realistic policy parameter payload (e.g. a
 /// spending-limit policy's `SimpleThresholdAccountParams` is a handful of
@@ -239,8 +235,8 @@ pub const RULE_PROPOSAL_MAX_POLICY_PARAMS_BYTES: usize = 8192;
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RuleProposalContextType {
-    /// Rule authorizes any context — account-wide authority. Rendered
-    /// PROMINENTLY on every approval surface (Leg 3).
+    /// Rule authorizes any context (account-wide authority). Rendered
+    /// prominently on every approval surface.
     Default,
     /// Rule scoped to invocations of one specific contract.
     CallContract {
@@ -279,8 +275,8 @@ pub enum RuleProposalSignerKind {
 
 /// One resolved signer entry in a [`ContextRuleProposalSnapshot`].
 ///
-/// Resolved to raw bytes at propose time — never a credential-NAME
-/// reference — so the operator's consent binds to the exact bytes that will
+/// Resolved to raw bytes at propose time (never a credential-name
+/// reference) so the operator's consent binds to the exact bytes that will
 /// be installed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -297,10 +293,10 @@ pub struct RuleProposalSigner {
     /// `verifiers/webauthn.rs:373-377` in `stellar-agent-smart-account`).
     /// `None` for `Delegated`.
     pub pubkey_data: Option<Vec<u8>>,
-    /// `true` when this signer IS the proposing agent's own signing key —
+    /// `true` when this signer is the proposing agent's own signing key,
     /// resolved by comparing pubkey bytes against the agent profile's
     /// signing identity at propose time. Rendered as an explicit tag on
-    /// every approval surface (Leg 3).
+    /// every approval surface.
     ///
     /// The proposal digest binds this display metadata so the operator
     /// consents to the signer identity tag that the surface shows.
@@ -368,26 +364,25 @@ pub struct DecodedSpendingLimitParams {
 
 /// Best-effort, structural recognition of a policy's `params_xdr_b64` as the
 /// OZ `SpendingLimitAccountParams { spending_limit: i128, period_ledgers: u32 }`
-/// install-parameter shape, for rendering "typed params where recognized" on
-/// every approval surface (CLI, loopback UI, remote UI — Package D, GH issue
-/// #8, Leg 3).
+/// install-parameter shape, for rendering typed params where recognized on
+/// every approval surface (CLI, loopback UI, and remote UI).
 ///
-/// Recognition is purely STRUCTURAL (an exact two-entry `ScVal::Map` keyed by
+/// Recognition is purely structural (an exact two-entry `ScVal::Map` keyed by
 /// the `period_ledgers`/`spending_limit` Symbols, in that order, with the
-/// expected `U32`/`I128` value types) — not by comparing `policy_address`
+/// expected `U32`/`I128` value types), not by comparing `policy_address`
 /// against a network's registered spending-limit policy. This lets every
 /// approval surface render typed params without depending on
 /// `stellar-agent-smart-account` (whose `VerifierRegistry` a network lookup
 /// would require) or making network I/O from a render path. A non-matching
 /// shape (any other policy contract's params, or a mangled blob) returns
 /// `None`, and the caller falls back to raw `policy_address` +
-/// `params_xdr_b64` display — this function never affects whether the
+/// `params_xdr_b64` display; this function never affects whether the
 /// proposal renders, only how richly.
 ///
 /// The encoding this recognizes is built by
 /// `stellar-agent-smart-account::spending_limit_policy::build_spending_limit_install_param`;
 /// the two are independent, symmetric implementations (this crate cannot
-/// depend on `stellar-agent-smart-account`) — if the OZ install-parameter
+/// depend on `stellar-agent-smart-account`). If the OZ install-parameter
 /// shape ever changes, both must be updated together.
 #[must_use]
 pub fn try_decode_spending_limit_params(
@@ -445,7 +440,7 @@ pub fn try_decode_spending_limit_params(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ContextRuleProposalSnapshot {
-    /// Snapshot schema version — see [`CONTEXT_RULE_PROPOSAL_SNAPSHOT_VERSION`].
+    /// Snapshot schema version; see [`CONTEXT_RULE_PROPOSAL_SNAPSHOT_VERSION`].
     pub snapshot_version: u32,
     /// Context-type variant the rule applies to.
     pub context_type: RuleProposalContextType,
@@ -469,11 +464,11 @@ pub struct ContextRuleProposalSnapshot {
     /// Context-rule IDs under which THIS install call is authorized.
     pub auth_rule_ids: Vec<u32>,
     /// Proposer-set override: mutable verifier/policy contracts do not block
-    /// install. Rendered as a warning line on every approval surface (Leg 3).
+    /// install. Rendered as a warning line on every approval surface.
     pub accept_mutable_verifier: bool,
     /// Proposer-set override: unknown-wasm-hash verifier/policy contracts do
     /// not block install. Rendered as a warning line on every approval
-    /// surface (Leg 3).
+    /// surface.
     pub accept_unknown_verifier: bool,
 }
 
@@ -517,13 +512,11 @@ impl ContextRuleProposalSnapshot {
 
 /// Validates a full canonical strkey shape: 56 characters, the given prefix
 /// letter, base32 `[A-Z2-7]` body.
-fn validate_strkey_shape(s: &str, prefix: char, field: &str) -> Result<(), String> {
-    let valid = s.len() == 56
-        && s.starts_with(prefix)
-        && s[1..].chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7'));
-    if valid {
+fn validate_strkey_shape(s: &str, prefix: u8, field: &str) -> Result<(), String> {
+    if super::store::strkey_shaped(s, &[prefix], 56) {
         Ok(())
     } else {
+        let prefix = char::from(prefix);
         Err(format!(
             "{field} must be a valid {prefix}-strkey (56 chars, ^{prefix}[A-Z2-7]{{55}}$)"
         ))
@@ -535,7 +528,7 @@ fn validate_strkey_shape(s: &str, prefix: char, field: &str) -> Result<(), Strin
 ///
 /// Invoked from both `PendingApproval::new_rule_proposal_pending` and the
 /// custom `Deserialize<PendingApproval>` impl in `super::store` so tampered
-/// on-disk entries are rejected at load time — same discipline as every
+/// on-disk entries are rejected at load time, matching every
 /// other `ApprovalKind` arm's `validate_*_invariants` helper.
 pub(crate) fn validate_context_rule_proposal_snapshot(
     snapshot: &ContextRuleProposalSnapshot,
@@ -549,7 +542,7 @@ pub(crate) fn validate_context_rule_proposal_snapshot(
     match &snapshot.context_type {
         RuleProposalContextType::Default => {}
         RuleProposalContextType::CallContract { contract } => {
-            validate_strkey_shape(contract, 'C', "context_type.contract")?;
+            validate_strkey_shape(contract, b'C', "context_type.contract")?;
         }
         RuleProposalContextType::CreateContract { wasm_hash_hex } => {
             if wasm_hash_hex.len() != 64 || !wasm_hash_hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -621,8 +614,8 @@ fn validate_rule_proposal_signer(signer: &RuleProposalSigner) -> Result<(), Stri
             };
             // A proposed `Delegated` signer is an ed25519 account (G-strkey)
             // or a contract (C-strkey).
-            if validate_strkey_shape(address, 'G', "address").is_err()
-                && validate_strkey_shape(address, 'C', "address").is_err()
+            if validate_strkey_shape(address, b'G', "address").is_err()
+                && validate_strkey_shape(address, b'C', "address").is_err()
             {
                 return Err(
                     "address must be a valid G-strkey or C-strkey (56 chars, ^[GC][A-Z2-7]{55}$)"
@@ -639,7 +632,7 @@ fn validate_rule_proposal_signer(signer: &RuleProposalSigner) -> Result<(), Stri
             let Some(verifier) = &signer.verifier else {
                 return Err("External signer must carry `verifier`".to_owned());
             };
-            validate_strkey_shape(verifier, 'C', "verifier")?;
+            validate_strkey_shape(verifier, b'C', "verifier")?;
             let Some(pubkey_data) = &signer.pubkey_data else {
                 return Err("External signer must carry `pubkey_data`".to_owned());
             };
@@ -659,7 +652,7 @@ fn validate_rule_proposal_signer(signer: &RuleProposalSigner) -> Result<(), Stri
 }
 
 fn validate_rule_proposal_policy(policy: &RuleProposalPolicy) -> Result<(), String> {
-    validate_strkey_shape(&policy.policy_address, 'C', "policy_address")?;
+    validate_strkey_shape(&policy.policy_address, b'C', "policy_address")?;
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&policy.params_xdr_b64)
@@ -1091,7 +1084,7 @@ mod tests {
         use base64::Engine as _;
         use stellar_xdr::{Int128Parts, ScMap, ScMapEntry, ScSymbol, ScVal, WriteXdr};
 
-        // spending_limit BEFORE period_ledgers — violates canonical ScMap
+        // spending_limit before period_ledgers violates canonical ScMap
         // key order, so this is not a valid on-chain encoding of the shape;
         // recognition must not accept it.
         let entries: Vec<ScMapEntry> = vec![

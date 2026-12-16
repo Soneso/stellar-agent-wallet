@@ -13,7 +13,7 @@
 //! 1. **Keyring-holder attestation, NOT user-attestation.** The attestation
 //!    key lives in the platform keyring (macOS Keychain / Linux Secret Service).
 //!    Approving `stellar-agent approve --id <nonce> --profile <name>` proves that the keyring
-//!    holder (the wallet owner) ran the approve command — not that a
+//!    holder (the wallet owner) ran the approve command, not that a
 //!    human clicked "yes" in the agent UI.  The UI rendering at step 3 of
 //!    the flow is agent-controlled; the wallet-controlled rendering at step 4
 //!    (`stellar-agent approve`) is the binding attestation.

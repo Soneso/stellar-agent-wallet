@@ -668,7 +668,10 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
                 bytes,
                 "{case}: no rewrite"
             );
-            assert_eq!(store.payment_recovery[0].key.version, Some(1));
+            assert_eq!(
+                store.payment_recovery[0].key.version,
+                Some(RECOVERY_KEY_VERSION)
+            );
             assert_eq!(
                 store.payment_recovery[0].key.protections,
                 Some(if case == "mainnet" {
@@ -695,7 +698,10 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
             store.reject(&first.approval_nonce, START + 1, 300).unwrap();
             drop(store);
             let store = PendingApprovalStore::open(path.clone()).unwrap();
-            assert_eq!(store.payment_recovery[0].key.version, Some(1));
+            assert_eq!(
+                store.payment_recovery[0].key.version,
+                Some(RECOVERY_KEY_VERSION)
+            );
             assert_eq!(store.payment_recovery[0].disposition, Disposition::Rejected);
         } else {
             assert!(
@@ -1331,7 +1337,10 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
         let store = PendingApprovalStore::open(path).unwrap();
         assert_eq!(store.len(), 1);
         assert_eq!(store.payment_recovery.len(), 1);
-        assert_eq!(store.payment_recovery[0].key.version, Some(1));
+        assert_eq!(
+            store.payment_recovery[0].key.version,
+            Some(RECOVERY_KEY_VERSION)
+        );
         assert_eq!(store.payment_recovery[0].key.chain, chain);
         assert_eq!(
             store.payment_recovery[0].key.protections,
@@ -1990,7 +1999,7 @@ fn bound_recovery_does_not_transfer_collection_grants() {
         .unwrap();
     assert_eq!(bound.approval_nonce, nonce);
     assert!(store.get(&nonce).is_some());
-    assert!(store.binds_nonce(&nonce));
+    assert!(store.has_recovery_binding(&nonce));
     assert!(!store.collection_evidence.contains_key(&nonce));
 }
 
@@ -2386,7 +2395,7 @@ fn protected_testnet_sac_recovery_retains_protection_and_context() {
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), wire, "open is read-only");
     let binding = &store.payment_recovery[0];
-    assert_eq!(binding.key.version, Some(1));
+    assert_eq!(binding.key.version, Some(RECOVERY_KEY_VERSION));
     assert_eq!(
         binding.key.protections,
         Some(ProtectionSetting::MainnetEquivalent)
@@ -2853,7 +2862,10 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     assert!(store.get(&first.approval_nonce).is_none());
     assert_eq!(store.payment_recovery.len(), 1);
     assert_eq!(store.payment_recovery[0].disposition, Disposition::Expired);
-    assert_eq!(store.payment_recovery[0].key.version, Some(1));
+    assert_eq!(
+        store.payment_recovery[0].key.version,
+        Some(RECOVERY_KEY_VERSION)
+    );
     assert_eq!(
         store.payment_recovery[0].key.protections,
         Some(ProtectionSetting::MainnetEquivalent)
@@ -2923,7 +2935,7 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     let mut store = PendingApprovalStore::open(consume_path.clone()).unwrap();
     let binding = &store.payment_recovery[0];
     assert_eq!(binding.disposition, Disposition::Consumed);
-    assert_eq!(binding.key.version, Some(1));
+    assert_eq!(binding.key.version, Some(RECOVERY_KEY_VERSION));
     assert_eq!(
         binding.key.protections,
         Some(ProtectionSetting::MainnetEquivalent)

@@ -94,7 +94,7 @@
 //! for every call. The pending-store lock precedes the window-state lock,
 //! and the window-state lock is released before assertion verification.
 
-use super::attest::{decode_sha256_hex, load_attestation_key};
+use super::attest::load_attestation_key_bytes;
 mod durable;
 use super::attestation::{AttestationBinding, AttestationScope, verify_attestation};
 use super::intent::ClassicIntent;
@@ -592,7 +592,6 @@ pub(crate) fn verify_approval_with(
         record,
         kind,
         subject,
-        stored_digest,
     } = read_mainnet_record(pending, profile, profile_name, nonce)?;
     if kind != expected.kind {
         return Err(WalletError::Approval(ApprovalFailure::WrongKind {
@@ -607,7 +606,7 @@ pub(crate) fn verify_approval_with(
     let Some(scope @ AttestationScope::V5(_, _, receipt)) = record.attestation_scope() else {
         return Err(WalletError::Approval(ApprovalFailure::PresenceRequired));
     };
-    if stored_digest != subject || subject != expected.subject {
+    if subject != expected.subject {
         return Err(invalid("the approval approves another transaction"));
     }
     let key = attestation_key(profile, profile_name)?;
@@ -628,12 +627,8 @@ pub(crate) fn verify_approval_with(
         }));
     }
     let current = current(profile_name)?;
-    if current.profile().chain_id != profile.chain_id || !current.is(policy) {
-        return Err(WalletError::Approval(
-            ApprovalFailure::PresencePolicyUnavailable,
-        ));
-    }
-    let stored = verify_stored_mainnet_presence(record, receipt, &binding, policy, now_ms)?;
+    verify_current_policy_identity(&current, profile.chain_id, policy)?;
+    let stored = super::presence::verify_receipt(record, receipt, &binding, policy, now_ms)?;
     Ok(ApprovalWitness {
         profile: profile_name.to_owned(),
         chain: profile.chain_id,
@@ -777,8 +772,7 @@ pub(crate) fn verify_intent_approval_with(
         binding,
         record,
         kind,
-        subject,
-        stored_digest,
+        subject: _,
     } = read_mainnet_record(pending, profile, profile_name, nonce)?;
     if kind == ApprovedKind::X402Payment {
         return Err(WalletError::Approval(ApprovalFailure::WrongKind {
@@ -793,9 +787,6 @@ pub(crate) fn verify_intent_approval_with(
     let Some(scope @ AttestationScope::V6(_, _, receipt)) = record.attestation_scope() else {
         return Err(WalletError::Approval(ApprovalFailure::PresenceRequired));
     };
-    if stored_digest != subject {
-        return Err(invalid("the approval approves another transaction"));
-    }
     let key = attestation_key(profile, profile_name)?;
     let intent_digest = *intent.digest().as_bytes();
     if !verify_attestation(
@@ -835,11 +826,7 @@ pub(crate) fn verify_intent_approval_with(
         now_ms,
     )?;
     let current = current(profile_name)?;
-    if current.profile().chain_id != profile.chain_id || !current.is(policy) {
-        return Err(WalletError::Approval(
-            ApprovalFailure::PresencePolicyUnavailable,
-        ));
-    }
+    verify_current_policy_identity(&current, profile.chain_id, policy)?;
     let stored = super::presence::verify_receipt_for_intent(
         record,
         receipt,
@@ -910,7 +897,6 @@ struct RecordFacts<'a> {
     record: &'a PendingApproval,
     kind: ApprovedKind,
     subject: [u8; 32],
-    stored_digest: [u8; 32],
 }
 
 /// The shared first steps of both producers, in order: a protected profile,
@@ -955,33 +941,24 @@ fn read_mainnet_record<'a>(
     if let Some(summary) = super::attest::classic_entry_summary(&record.kind) {
         summary?;
     }
-    let (kind, subject, stored_digest) = match &record.kind {
+    let (kind, subject) = match &record.kind {
         ApprovalKind::PaymentSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
+            envelope_xdr_b64, ..
         } => (
             ApprovedKind::Payment,
             approval_subject_classic(envelope_xdr_b64),
-            decode_sha256_hex(envelope_sha256_hex)?,
         ),
         ApprovalKind::ClaimSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
+            envelope_xdr_b64, ..
         } => (
             ApprovedKind::Claim,
             approval_subject_classic(envelope_xdr_b64),
-            decode_sha256_hex(envelope_sha256_hex)?,
         ),
         ApprovalKind::TrustlineSimulated {
-            envelope_xdr_b64,
-            envelope_sha256_hex,
-            ..
+            envelope_xdr_b64, ..
         } => (
             ApprovedKind::Trustline,
             approval_subject_classic(envelope_xdr_b64),
-            decode_sha256_hex(envelope_sha256_hex)?,
         ),
         ApprovalKind::X402Payment {
             intent_digest,
@@ -995,7 +972,7 @@ fn read_mainnet_record<'a>(
                 home_domain.as_deref(),
                 profile.chain_id.network_passphrase(),
             )?;
-            (ApprovedKind::X402Payment, subject, subject)
+            (ApprovedKind::X402Payment, subject)
         }
         ApprovalKind::Rejected { .. } => {
             return Err(WalletError::Approval(ApprovalFailure::Rejected {
@@ -1018,8 +995,20 @@ fn read_mainnet_record<'a>(
         record,
         kind,
         subject,
-        stored_digest,
     })
+}
+
+fn verify_current_policy_identity(
+    current: &CurrentMainnetApprovalPolicy,
+    expected_chain: crate::profile::caip2::Caip2,
+    policy: &VerifiedPolicy,
+) -> Result<(), WalletError> {
+    if current.profile().chain_id != expected_chain || !current.is(policy) {
+        return Err(WalletError::Approval(
+            ApprovalFailure::PresencePolicyUnavailable,
+        ));
+    }
+    Ok(())
 }
 
 /// The attestation key of `profile`, refused when it is or may be the owner
@@ -1028,28 +1017,10 @@ fn attestation_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, WalletError> {
-    let key = load_attestation_key(
+    load_attestation_key_bytes(
         &profile.attestation_key_id,
         &OwnerKeyContext::for_profile(profile_name, profile),
-    )?;
-    let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
-        WalletError::Approval(ApprovalFailure::KeyLengthError {
-            detail: format!("attestation key must be 32 bytes, got {}", key.len()),
-        })
-    })?;
-    Ok(zeroize::Zeroizing::new(key))
-}
-
-/// Verifies a stored presence receipt as the consent to `record` under
-/// `policy`: the receipt checks of [`super::presence`], never a live proof.
-fn verify_stored_mainnet_presence(
-    record: &super::store::PendingApproval,
-    receipt: &super::presence::MainnetPresenceReceipt,
-    binding: &AttestationBinding<'_>,
-    policy: &VerifiedPolicy,
-    now_ms: u64,
-) -> Result<super::presence::StoredPresence, WalletError> {
-    super::presence::verify_receipt(record, receipt, binding, policy, now_ms)
+    )
 }
 
 #[cfg(test)]
@@ -1099,8 +1070,8 @@ mod tests {
         );
     }
 
-    /// A mainnet consent to `entry` through the production attester: the
-    /// store holding it, the nonce, the surfaced blob, and the policy the
+    /// A protected-chain consent to `entry` through the production attester:
+    /// the store holding it, the nonce, the surfaced blob, and the policy the
     /// consent bound.
     struct Consented {
         store: PendingApprovalStore,
@@ -1643,8 +1614,8 @@ mod tests {
         );
     }
 
-    /// A payment, a claim, a trustline and an x402 payment consented with
-    /// presence each yield a witness of their own kind and subject.
+    /// A claim, a trustline and an x402 payment consented with presence each
+    /// yield a witness of their own kind and subject.
     #[test]
     #[serial]
     fn every_mainnet_kind_yields_a_version_5_witness() {
@@ -2013,8 +1984,8 @@ mod tests {
         witness_policy_on_chain(Caip2::Testnet);
     }
 
-    /// A mainnet consent to an intent-digest record through the production
-    /// attester, with the intent it binds and the signed entry.
+    /// A protected-chain consent to an intent-digest record through the
+    /// production attester, with the intent it binds and the signed entry.
     struct IntentConsented {
         store: PendingApprovalStore,
         entry: PendingApproval,

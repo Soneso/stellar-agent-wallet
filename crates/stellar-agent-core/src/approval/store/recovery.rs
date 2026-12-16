@@ -62,6 +62,9 @@ pub(super) struct Recovery {
     disposition: Disposition,
 }
 
+/// Schema version of a persisted payment-recovery key.
+const RECOVERY_KEY_VERSION: u32 = 1;
+
 impl RecoveryKey {
     fn new(context: &PaymentRecoveryContext<'_>, envelope: &str) -> Self {
         Self {
@@ -71,7 +74,7 @@ impl RecoveryKey {
             subject: super::super::subject::approval_subject_classic(envelope),
             policy_digest: context.policy.digest(),
             policy_sequence: context.policy.sequence(),
-            version: Some(1),
+            version: Some(RECOVERY_KEY_VERSION),
             protections: Some(context.requirements.setting()),
         }
     }
@@ -87,7 +90,7 @@ impl RecoveryKey {
 
     fn requirements(&self) -> Result<ProtectionRequirements, ApprovalError> {
         let setting = match (self.version, self.protections) {
-            (Some(1), Some(setting)) => setting,
+            (Some(RECOVERY_KEY_VERSION), Some(setting)) => setting,
             (None, None) if self.chain.is_mainnet() && self.operation.is_some() => {
                 ProtectionSetting::MainnetEquivalent
             }
@@ -321,7 +324,7 @@ impl PendingApprovalStore {
         self.validate_recovery()?;
         for binding in &mut self.payment_recovery {
             let requirements = binding.key.requirements()?;
-            binding.key.version = Some(1);
+            binding.key.version = Some(RECOVERY_KEY_VERSION);
             binding.key.protections = Some(requirements.setting());
         }
         Ok(())
@@ -358,12 +361,8 @@ impl PendingApprovalStore {
             return Ok(());
         };
         self.payment_recovery[index].check_link(&self.entries)?;
-        self.observe_recovery_expiry(nonce, now)?;
+        self.observe_recovery_expiry(index, now)?;
         self.payment_recovery[index].status()
-    }
-
-    pub(super) fn binds_nonce(&self, nonce: &str) -> bool {
-        self.payment_recovery.iter().any(|b| b.nonce == nonce)
     }
 
     /// Whether any recovery binding retains `nonce`, including terminal or
@@ -371,7 +370,7 @@ impl PendingApprovalStore {
     /// A bound payload is never an orphan; this query grants no reuse authority.
     #[must_use]
     pub fn has_recovery_binding(&self, nonce: &str) -> bool {
-        self.binds_nonce(nonce)
+        self.payment_recovery.iter().any(|b| b.nonce == nonce)
     }
 
     pub(super) fn close_recovery(&mut self, nonce: &str, disposition: Disposition) {
@@ -384,13 +383,11 @@ impl PendingApprovalStore {
 
     pub(super) fn observe_recovery_expiry(
         &mut self,
-        nonce: &str,
+        index: usize,
         now: u64,
     ) -> Result<(), ApprovalError> {
-        if let Some(binding) = self.payment_recovery.iter_mut().find(|b| b.nonce == nonce)
-            && binding.disposition == Disposition::Active
-            && now >= binding.expires
-        {
+        let binding = &mut self.payment_recovery[index];
+        if binding.disposition == Disposition::Active && now >= binding.expires {
             binding.disposition = Disposition::Expired;
             self.persist()?;
         }
@@ -517,11 +514,7 @@ impl PendingApprovalStore {
                 return Err(ApprovalError::RecoveryInconsistent);
             }
             self.payment_recovery[index].check_link(&self.entries)?;
-            let binding = &mut self.payment_recovery[index];
-            if binding.disposition == Disposition::Active && now >= binding.expires {
-                binding.disposition = Disposition::Expired;
-                self.persist()?;
-            }
+            self.observe_recovery_expiry(index, now)?;
             let binding = &self.payment_recovery[index];
             binding.status()?;
             if now < binding.created || now < created || now >= expires {
@@ -554,13 +547,17 @@ impl PendingApprovalStore {
             return Err(ApprovalError::Expired);
         }
         let mut entry = match payment {
-            Some(payment) => PendingApproval::from_verified_sac_payment_until(
-                envelope.to_owned(),
-                &payment,
-                uid,
-                created,
-                expires,
-            ),
+            Some(payment) => {
+                let mut entry = PendingApproval::from_verified_sac_payment_until(
+                    envelope.to_owned(),
+                    &payment,
+                    uid,
+                    created,
+                    expires,
+                );
+                entry.reason = request.reason.clone();
+                entry
+            }
             None => PendingApproval::new_payment_pending_until(
                 envelope.to_owned(),
                 uid,
@@ -570,7 +567,6 @@ impl PendingApprovalStore {
                 request.reason.clone(),
             )?,
         };
-        entry.reason = request.reason.clone();
         entry.subject_kind = subject_kind;
         self.insert_bound(key, context, entry, (created, expires), now)
     }
@@ -637,7 +633,6 @@ impl PendingApprovalStore {
             retain_until: context.operation.map_or(expires, |(_, end)| end),
             disposition: Disposition::Active,
         };
-        binding.check_shape()?;
         binding.check_link(std::slice::from_ref(&entry))?;
         // A refusal leaves memory and disk unchanged, so a binding past its
         // retention stays until a write that also stores the fresh consent.
@@ -649,7 +644,9 @@ impl PendingApprovalStore {
         }
         self.prune_recovery(now);
         self.prune_payloads_with_evidence(now, false, &evidence);
-        if self.get(&entry.approval_nonce).is_some() || self.binds_nonce(&entry.approval_nonce) {
+        if self.get(&entry.approval_nonce).is_some()
+            || self.has_recovery_binding(&entry.approval_nonce)
+        {
             return Err(ApprovalError::duplicate_nonce(&entry.approval_nonce));
         }
         self.collection_evidence.remove(&entry.approval_nonce);

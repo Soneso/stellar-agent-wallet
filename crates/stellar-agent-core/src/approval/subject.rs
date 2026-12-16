@@ -80,7 +80,7 @@ pub fn length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 /// ```
 #[must_use]
 pub fn approval_subject_classic(unsigned_envelope_b64: &str) -> [u8; 32] {
-    Sha256::digest(unsigned_envelope_b64.as_bytes()).into()
+    super::attestation::envelope_sha256(unsigned_envelope_b64.as_bytes())
 }
 
 /// The binding convention of an approval subject.

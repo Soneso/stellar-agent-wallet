@@ -334,11 +334,8 @@ impl ApprovalError {
 /// assert_eq!(redact_nonce("abcdefghijk"), "abcde...ghijk");
 /// ```
 pub fn redact_nonce(nonce: &str) -> String {
-    let count = nonce.chars().count();
-    if count > 10 {
-        let head: String = nonce.chars().take(5).collect();
-        let tail: String = nonce.chars().skip(count - 5).collect();
-        format!("{head}...{tail}")
+    if nonce.chars().count() > 10 {
+        crate::redact_first5_last5(nonce)
     } else {
         nonce.to_owned()
     }

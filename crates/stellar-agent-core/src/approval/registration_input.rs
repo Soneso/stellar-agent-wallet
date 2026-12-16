@@ -1,4 +1,4 @@
-//! [`RegistrationInput`] — the byte bundle produced by a WebAuthn registration ceremony.
+//! [`RegistrationInput`]: the byte bundle produced by a WebAuthn registration ceremony.
 //!
 //! Sibling of [`super::assertion_input::AssertionInput`] (which carries signing
 //! ceremony output).  `RegistrationInput` carries the credential data produced
@@ -33,7 +33,7 @@ pub const CREDENTIAL_ID_MAX_BYTES: usize = 64;
 /// single source.
 ///
 /// Serde's built-in array support only covers `[T; 0..=32]`, so the field is
-/// stored as `Vec<u8>` and length-checked at construction + deserialisation.
+/// stored as `Vec<u8>` and length-checked at construction and deserialization.
 pub const PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN: usize = 65;
 
 /// Maximum number of CTAP transport strings per credential record.
@@ -75,7 +75,7 @@ pub(crate) const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", 
 /// length-only.  Any caller that logs a `RegistrationInput` value will see
 /// only field-length integers and counts in the output.
 ///
-/// # Serialisation
+/// # Serialization
 ///
 /// `Serialize` / `Deserialize` are derived so the approval store can persist a
 /// `RegisterPasskey` entry with `registration_input: Some(RegistrationInput)` to
@@ -101,7 +101,7 @@ pub struct RegistrationInput {
     ///
     /// Stored as `Vec<u8>` (exactly 65 bytes) because serde's built-in const-
     /// array support only covers `[T; 0..=32]`.  Validated at construction time
-    /// and on deserialisation: must be exactly 65 bytes with `[0] == 0x04`.
+    /// and on deserialization: must be exactly 65 bytes with `[0] == 0x04`.
     ///
     /// The on-chain OZ webauthn-verifier expects the uncompressed form.
     ///
@@ -135,7 +135,7 @@ impl RegistrationInput {
     /// - Each transport string must be one of `"usb" | "internal" | "ble" | "nfc" | "hybrid"`.
     /// - `attestation_blob_b64`: when `Some`, must contain only characters
     ///   from the standard base64 alphabet `[A-Za-z0-9+/=]` per RFC 4648 §4.
-    ///   The browser-facing bridge handler normalises any URL-safe input from
+    ///   The browser-facing bridge handler normalizes any URL-safe input from
     ///   the WebAuthn client to standard before constructing the
     ///   `RegistrationInput`; structural CBOR validity is verified at
     ///   ceremony-completion time by the OZ `__check_auth` verifier.
@@ -263,12 +263,35 @@ impl std::fmt::Debug for RegistrationInput {
 // Invariant validator (shared by ctor + Deserialize path in store.rs)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Whether `credential_id` satisfies the CTAP2 / WebAuthn-2 length bounds.
+pub(super) fn is_valid_credential_id_len(credential_id: &[u8]) -> bool {
+    (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&credential_id.len())
+}
+
+/// Framing failure for an uncompressed SEC1 P-256 public key.
+pub(super) enum Sec1FramingError {
+    Length,
+    Marker,
+}
+
+/// Validates uncompressed SEC1 P-256 framing (`PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN`
+/// bytes starting with `0x04`).
+pub(super) fn check_uncompressed_sec1_framing(public_key: &[u8]) -> Result<(), Sec1FramingError> {
+    if public_key.len() != PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN {
+        return Err(Sec1FramingError::Length);
+    }
+    if public_key[0] != 0x04 {
+        return Err(Sec1FramingError::Marker);
+    }
+    Ok(())
+}
+
 /// Runs all `RegistrationInput` field invariants and returns the first failing
 /// reason.
 ///
 /// Invoked from both `RegistrationInput::new` and the custom
 /// `Deserialize<PendingApproval>` impl for `RegisterPasskey` entries, so
-/// construction-time defences also apply to on-disk reload.
+/// construction-time defenses also apply to on-disk reload.
 pub(crate) fn validate_registration_input_invariants(
     credential_id: &[u8],
     public_key_uncompressed_sec1: &[u8],
@@ -276,9 +299,7 @@ pub(crate) fn validate_registration_input_invariants(
     transports: &[String],
 ) -> Result<(), String> {
     // credential_id length (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
-    if credential_id.len() < CREDENTIAL_ID_MIN_BYTES
-        || credential_id.len() > CREDENTIAL_ID_MAX_BYTES
-    {
+    if !is_valid_credential_id_len(credential_id) {
         return Err(format!(
             "credential_id must be {CREDENTIAL_ID_MIN_BYTES}–{CREDENTIAL_ID_MAX_BYTES} bytes \
              (CTAP2 §4.2 / WebAuthn-2 §5.4.7), got {} bytes",
@@ -286,24 +307,20 @@ pub(crate) fn validate_registration_input_invariants(
         ));
     }
 
-    // Public key: must be exactly PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN bytes.
-    if public_key_uncompressed_sec1.len() != PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN {
-        return Err(format!(
-            "public_key_uncompressed_sec1 must be exactly {PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN} bytes \
-             (uncompressed SEC1 P-256: 0x04 || X || Y), got {} bytes",
-            public_key_uncompressed_sec1.len()
-        ));
+    if let Err(err) = check_uncompressed_sec1_framing(public_key_uncompressed_sec1) {
+        return Err(match err {
+            Sec1FramingError::Length => format!(
+                "public_key_uncompressed_sec1 must be exactly {PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN} bytes \
+                 (uncompressed SEC1 P-256: 0x04 || X || Y), got {} bytes",
+                public_key_uncompressed_sec1.len()
+            ),
+            Sec1FramingError::Marker => {
+                "public_key_uncompressed_sec1[0] must be 0x04 (uncompressed SEC1 P-256 marker)"
+                    .to_owned()
+            }
+        });
     }
 
-    // First byte must be 0x04 (uncompressed SEC1 marker).
-    if public_key_uncompressed_sec1[0] != 0x04 {
-        return Err(
-            "public_key_uncompressed_sec1[0] must be 0x04 (uncompressed SEC1 P-256 marker)"
-                .to_owned(),
-        );
-    }
-
-    // transports: at most TRANSPORTS_MAX_COUNT entries, each a known string.
     if transports.len() > TRANSPORTS_MAX_COUNT {
         return Err(format!(
             "transports must have at most {TRANSPORTS_MAX_COUNT} entries \
@@ -323,7 +340,7 @@ pub(crate) fn validate_registration_input_invariants(
     // attestation_blob_b64: when present, must contain only characters from
     // the STANDARD base64 alphabet (RFC 4648 §4). URL-safe variants `_-` are
     // rejected to prevent mixed-alphabet inputs that would parse-fail later;
-    // the bridge POST handler normalises any URL-safe input from the browser
+    // the bridge POST handler normalizes any URL-safe input from the browser
     // to standard at receive time. This is a character-set check only;
     // structural CBOR validity is verified at ceremony-completion time by the
     // OZ `__check_auth` verifier.

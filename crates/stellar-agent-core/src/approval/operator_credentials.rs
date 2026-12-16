@@ -1,4 +1,4 @@
-//! Operator-approval credential store — WebAuthn passkeys authorized to
+//! Operator-approval credential store: WebAuthn passkeys authorized to
 //! consent to pending approvals from a device other than the wallet host.
 //!
 //! # Trust-role separation
@@ -9,7 +9,7 @@
 //! operator-approval credential only authorizes consenting to (approving or
 //! rejecting) a pending wallet-controlled approval over the remote-approval
 //! HTTP surface. The two registries never share a record type, a file, or a
-//! lookup path — conflating them would let enrolling a passkey for one
+//! lookup path; conflating them would let enrolling a passkey for one
 //! purpose silently grant the other.
 //!
 //! Enrollment in this store alone does not authorize anything: the profile's
@@ -37,7 +37,7 @@
 //!
 //! Stored as `<dir>/<profile>.toml` with mode `0o600` on Unix, written
 //! atomically via a temp-file-then-rename. No private-key bytes are ever
-//! stored — only the public metadata produced by a WebAuthn registration
+//! stored: only the public metadata produced by a WebAuthn registration
 //! ceremony.
 //!
 //! # Write serialization
@@ -67,22 +67,16 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{ApprovalError, toml_error_position};
 use super::presence::MainnetApprovalCredential;
+use super::registration_input::{
+    CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES, PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN,
+    Sec1FramingError, check_uncompressed_sec1_framing, is_valid_credential_id_len,
+};
 use super::store::{LockHandle, lock_path};
 use crate::redact_first5_last5;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Minimum credential ID length in raw bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
-const CREDENTIAL_ID_MIN_BYTES: usize = 16;
-
-/// Maximum credential ID length in raw bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
-const CREDENTIAL_ID_MAX_BYTES: usize = 64;
-
-/// Length of an uncompressed SEC1 P-256 public key in bytes:
-/// `0x04 || X (32 bytes) || Y (32 bytes)`.
-const PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN: usize = 65;
 
 /// Default wait expressed as attempts, with a backoff between each pair.
 const WRITE_LOCK_ATTEMPTS: u32 = 5;
@@ -125,14 +119,14 @@ pub struct OperatorApprovalCredential {
     pub credential_id_b64url: String,
 
     /// Base64url-no-pad encoded uncompressed SEC1 P-256 public key
-    /// (`0x04 || X (32 bytes) || Y (32 bytes)`) — exactly 65 raw bytes, 87
+    /// (`0x04 || X (32 bytes) || Y (32 bytes)`): exactly 65 raw bytes, 87
     /// base64url characters. Required for WebAuthn assertion verification.
     pub public_key_sec1_b64: String,
 
     /// WebAuthn Relying Party ID this credential was registered against.
     ///
     /// Must equal the profile's `RemoteApprovalConfig::rp_id` for an
-    /// assertion using this credential to verify — a credential registered
+    /// assertion using this credential to verify; a credential registered
     /// under one RP-ID cannot be used to authenticate against another.
     pub rp_id: String,
 
@@ -148,7 +142,7 @@ pub struct OperatorApprovalCredential {
     /// `None` when no verified assertion has updated this record yet, or
     /// when the record predates sign-counter tracking. A presented counter
     /// of `0` means the authenticator does not support counters and is never
-    /// stored here as a comparison baseline — see
+    /// stored here as a comparison baseline; see
     /// [`OperatorApprovalCredentialStore::update_sign_count`].
     ///
     /// # Registration-time seeding is advisory, never authorization-bearing
@@ -168,23 +162,17 @@ pub struct OperatorApprovalCredential {
     ///
     /// # Seeded verbatim, never clamped
     ///
-    /// The registration-time value is stored as-is because it is the
-    /// authenticator's own registration counter — the correct WebAuthn
-    /// baseline against which the first subsequent assertion's
-    /// strictly-greater check is meant to run. Imposing a fixed upper bound
-    /// here would be an arbitrary threshold with no basis in the WebAuthn
-    /// spec, and would wrongly reject a legitimate roaming authenticator
-    /// whose counter is already high from use with other relying parties. A
-    /// client that seeds an implausibly high value only weakens
-    /// clone-detection for that one credential going forward; it can never
-    /// grant that credential — or any other — authorization, which the
-    /// `allowed_credentials` allowlist alone decides.
+    /// Enrollment preserves the supplied registration-time counter verbatim
+    /// as the initial baseline, and subsequent assertions must satisfy the
+    /// sign-counter regression rule in
+    /// [`OperatorApprovalCredentialStore::update_sign_count`]. Authorization
+    /// is decided solely by the profile's `allowed_credentials` allowlist.
     ///
     /// # Seeding is best-effort
     ///
     /// An authenticator that reports the same counter value at registration
-    /// and at its first subsequent assertion — rather than a strictly
-    /// greater one — trips the regression check on that first assertion.
+    /// and at its first subsequent assertion, rather than a strictly
+    /// greater one, trips the regression check on that first assertion.
     /// Most platform authenticators report `0` at every ceremony, which is
     /// exempt from the check under the zero-counter rule above, so this
     /// edge is rare in practice; when it does occur the assertion is
@@ -262,9 +250,7 @@ fn validate_credential_invariants(
             .map_err(|_| ApprovalError::Invalid {
                 reason: "credential_id_b64url is not valid base64url".to_owned(),
             })?;
-    if credential_id_bytes.len() < CREDENTIAL_ID_MIN_BYTES
-        || credential_id_bytes.len() > CREDENTIAL_ID_MAX_BYTES
-    {
+    if !is_valid_credential_id_len(&credential_id_bytes) {
         return Err(ApprovalError::Invalid {
             reason: format!(
                 "credential_id must decode to {CREDENTIAL_ID_MIN_BYTES}\u{2013}\
@@ -281,22 +267,41 @@ fn validate_credential_invariants(
             .map_err(|_| ApprovalError::Invalid {
                 reason: "public_key_sec1_b64 is not valid base64url".to_owned(),
             })?;
-    if pubkey_bytes.len() != PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN {
+    if let Err(err) = check_uncompressed_sec1_framing(&pubkey_bytes) {
         return Err(ApprovalError::Invalid {
-            reason: format!(
-                "public_key_sec1_b64 must decode to exactly \
-                 {PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN} bytes (uncompressed SEC1 P-256), got {} bytes",
-                pubkey_bytes.len()
-            ),
-        });
-    }
-    if pubkey_bytes[0] != 0x04 {
-        return Err(ApprovalError::Invalid {
-            reason: "public_key_sec1_b64[0] must be 0x04 (uncompressed SEC1 P-256 marker)"
-                .to_owned(),
+            reason: match err {
+                Sec1FramingError::Length => format!(
+                    "public_key_sec1_b64 must decode to exactly \
+                     {PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN} bytes (uncompressed SEC1 P-256), got {} bytes",
+                    pubkey_bytes.len()
+                ),
+                Sec1FramingError::Marker => {
+                    "public_key_sec1_b64[0] must be 0x04 (uncompressed SEC1 P-256 marker)"
+                        .to_owned()
+                }
+            },
         });
     }
 
+    Ok(())
+}
+
+fn advance_sign_count(
+    record: &mut OperatorApprovalCredential,
+    credential_id_b64url: &str,
+    presented_counter: u32,
+) -> Result<(), ApprovalError> {
+    if let Some(stored) = record.sign_count
+        && (stored != 0 || presented_counter != 0)
+        && presented_counter <= stored
+    {
+        return Err(ApprovalError::sign_counter_regression(
+            credential_id_b64url,
+            presented_counter,
+            stored,
+        ));
+    }
+    record.sign_count = Some(presented_counter);
     Ok(())
 }
 
@@ -403,13 +408,13 @@ impl OperatorApprovalCredentialStore {
 
     /// Atomically persists the registry via temp-file + rename.
     ///
-    /// Called only with the store's write lock held: by
-    /// [`Self::with_write_lock`] and by [`Self::remove`].
+    /// Called only with the store's write lock held, by
+    /// [`Self::with_write_lock`].
     ///
     /// # Errors
     ///
     /// Returns [`ApprovalError::Io`] on I/O failure or [`ApprovalError::Toml`]
-    /// on serialisation failure.
+    /// on serialization failure.
     fn persist(&self, file: &OperatorCredentialStoreFile) -> Result<(), ApprovalError> {
         let parent = self.parent_dir();
 
@@ -445,13 +450,13 @@ impl OperatorApprovalCredentialStore {
     /// - [`ApprovalError::WriterLocked`] when the lock stays held past the timeout.
     /// - [`ApprovalError::Io`] when the directory or the lock file cannot be
     ///   created or locked.
-    fn acquire_write_lock(&self) -> Result<OperatorCredentialWriteLock, ApprovalError> {
+    fn acquire_write_lock(&self) -> Result<LockHandle, ApprovalError> {
         self.ensure_parent_dir()?;
         let lock_file = lock_path(&self.path);
         let started = std::time::Instant::now();
         loop {
             match LockHandle::acquire(&lock_file) {
-                Ok(handle) => return Ok(OperatorCredentialWriteLock { _handle: handle }),
+                Ok(handle) => return Ok(handle),
                 Err(ApprovalError::WriterLocked) => {
                     let remaining = self.write_lock_timeout.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
@@ -472,8 +477,9 @@ impl OperatorApprovalCredentialStore {
     /// the replacement file is renamed into place, so `update` always sees
     /// the latest successful write and no other writer can replace the file
     /// between the load and the rename. Nothing is written when `update`
-    /// returns an error. No WebAuthn verification, terminal input, network
-    /// operation or `.await` happens inside the critical section.
+    /// returns an error or reports no change. No WebAuthn verification,
+    /// terminal input, network operation or `.await` happens inside the
+    /// critical section.
     ///
     /// # Errors
     ///
@@ -484,14 +490,16 @@ impl OperatorApprovalCredentialStore {
     ///   failure.
     fn with_write_lock<T>(
         &self,
-        update: impl FnOnce(&mut OperatorCredentialStoreFile) -> Result<T, ApprovalError>,
+        update: impl FnOnce(&mut OperatorCredentialStoreFile) -> Result<(T, bool), ApprovalError>,
     ) -> Result<T, ApprovalError> {
         let lock = self.acquire_write_lock()?;
         let mut file = self.load()?;
-        let value = update(&mut file)?;
-        #[cfg(test)]
-        test_hooks::fire(&self.path, test_hooks::Point::Locked);
-        self.persist(&file)?;
+        let (value, changed) = update(&mut file)?;
+        if changed {
+            #[cfg(test)]
+            test_hooks::fire(&self.path, test_hooks::Point::Locked);
+            self.persist(&file)?;
+        }
         drop(lock);
         Ok(value)
     }
@@ -530,7 +538,7 @@ impl OperatorApprovalCredentialStore {
 
     /// Enrolls a new operator-approval credential and persists the store.
     ///
-    /// Enrollment alone does not authorize anything — the operator must also
+    /// Enrollment alone does not authorize anything; the operator must also
     /// add `credential_id_b64url` to the profile's
     /// `RemoteApprovalConfig::allowed_credentials`. Keeping enrollment and
     /// allowlisting as two separate steps means a compromised enrollment
@@ -584,7 +592,7 @@ impl OperatorApprovalCredentialStore {
                 ));
             }
             file.credentials.push(credential);
-            Ok(())
+            Ok(((), true))
         })
     }
 
@@ -600,7 +608,7 @@ impl OperatorApprovalCredentialStore {
     /// authenticator that has reported counters must keep advancing, and
     /// accepting `0` there would reset the stored value and permanently
     /// disarm the check. Only when both values are `0` is there no
-    /// regression check — the authenticator does not report counters at
+    /// regression check: the authenticator does not report counters at
     /// all, which is valid under WebAuthn Level 2.
     ///
     /// The check runs against the counter loaded under the store's write
@@ -629,19 +637,8 @@ impl OperatorApprovalCredentialStore {
                 .find(|c| c.source.is_enrolled() && c.credential_id_b64url == credential_id_b64url)
                 .ok_or(ApprovalError::NotFound)?;
 
-            if let Some(stored) = record.sign_count
-                && (stored != 0 || presented_counter != 0)
-                && presented_counter <= stored
-            {
-                return Err(ApprovalError::sign_counter_regression(
-                    credential_id_b64url,
-                    presented_counter,
-                    stored,
-                ));
-            }
-
-            record.sign_count = Some(presented_counter);
-            Ok(())
+            advance_sign_count(record, credential_id_b64url, presented_counter)?;
+            Ok(((), true))
         })
     }
 
@@ -674,9 +671,11 @@ impl OperatorApprovalCredentialStore {
         rp_id: &str,
         presented_counter: u32,
     ) -> Result<(), ApprovalError> {
-        let now_ms = crate::timefmt::now_unix_ms().map_err(|e| ApprovalError::Io {
-            kind: std::io::ErrorKind::Other,
-            source: std::io::Error::other(format!("system clock error: {e}")),
+        let now_ms = crate::timefmt::now_unix_ms().map_err(|e| {
+            ApprovalError::from_io_detail(
+                std::io::ErrorKind::Other,
+                format!("system clock error: {e}"),
+            )
         })?;
         let credential_id_b64url = credential.credential_id_b64url();
         self.with_write_lock(|file| {
@@ -693,20 +692,10 @@ impl OperatorApprovalCredentialStore {
                     sign_count: Some(presented_counter),
                     source: OperatorCredentialSource::Policy,
                 });
-                return Ok(());
+                return Ok(((), true));
             };
-            if let Some(stored) = record.sign_count
-                && (stored != 0 || presented_counter != 0)
-                && presented_counter <= stored
-            {
-                return Err(ApprovalError::sign_counter_regression(
-                    &credential_id_b64url,
-                    presented_counter,
-                    stored,
-                ));
-            }
-            record.sign_count = Some(presented_counter);
-            Ok(())
+            advance_sign_count(record, &credential_id_b64url, presented_counter)?;
+            Ok(((), true))
         })
     }
 
@@ -729,26 +718,15 @@ impl OperatorApprovalCredentialStore {
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on load or
     ///   persistence failure.
     pub fn remove(&self, credential_id_b64url: &str) -> Result<bool, ApprovalError> {
-        let lock = self.acquire_write_lock()?;
-        let mut file = self.load()?;
-        let before = file.credentials.len();
-        file.credentials
-            .retain(|c| !c.source.is_enrolled() || c.credential_id_b64url != credential_id_b64url);
-        if file.credentials.len() == before {
-            return Ok(false);
-        }
-        #[cfg(test)]
-        test_hooks::fire(&self.path, test_hooks::Point::Locked);
-        self.persist(&file)?;
-        drop(lock);
-        Ok(true)
+        self.with_write_lock(|file| {
+            let before = file.credentials.len();
+            file.credentials.retain(|c| {
+                !c.source.is_enrolled() || c.credential_id_b64url != credential_id_b64url
+            });
+            let removed = file.credentials.len() != before;
+            Ok((removed, removed))
+        })
     }
-}
-
-/// The store's held write lock: an exclusive advisory lock on the sidecar
-/// `<profile>.toml.lock` file, released when this value drops.
-struct OperatorCredentialWriteLock {
-    _handle: LockHandle,
 }
 
 /// Returns the default path for a profile's operator-approval credential
@@ -969,7 +947,7 @@ mod tests {
     }
 
     /// WebAuthn-L2 regression policy: a non-advancing counter (both non-zero)
-    /// is refused and the stored counter is left unchanged — the
+    /// is refused and the stored counter is left unchanged: the
     /// cloned-authenticator signal this method exists to catch.
     #[test]
     fn update_sign_count_regression_is_refused() {
@@ -993,7 +971,7 @@ mod tests {
 
     /// An authenticator that never reports counters (presented `0` against a
     /// stored counter that is absent or `0`) is accepted without a
-    /// regression check — the counters-unsupported case WebAuthn Level 2
+    /// regression check: the counters-unsupported case WebAuthn Level 2
     /// permits.
     #[test]
     fn update_sign_count_zero_only_authenticator_is_accepted() {
@@ -1026,7 +1004,7 @@ mod tests {
         let err = store.update_sign_count(&id, 0).unwrap_err();
         assert!(matches!(err, ApprovalError::SignCounterRegression { .. }));
 
-        // The stored counter must be unchanged — never reset to 0.
+        // The stored counter must be unchanged, never reset to 0.
         let found = store.find_by_credential_id(&id).unwrap().unwrap();
         assert_eq!(found.sign_count, Some(10));
     }
@@ -1415,7 +1393,7 @@ mod tests {
         store.enroll(enrolled.clone()).unwrap();
         let stored = fs::read_to_string(&path).unwrap();
         assert!(!stored.contains("source"), "{stored}");
-        store.with_write_lock(|_| Ok(())).unwrap();
+        store.with_write_lock(|_| Ok(((), true))).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), stored);
         let reloaded = store.list().unwrap();
         assert_eq!(reloaded, vec![enrolled.clone()]);
@@ -1446,7 +1424,7 @@ mod tests {
             2,
             "{written}"
         );
-        store.with_write_lock(|_| Ok(())).unwrap();
+        store.with_write_lock(|_| Ok(((), true))).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), written);
 
         assert_eq!(

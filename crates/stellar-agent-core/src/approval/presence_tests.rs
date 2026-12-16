@@ -1126,7 +1126,7 @@ impl Facts {
         mainnet_presence_challenge(&ChallengeFacts {
             random: &self.random,
             request_id: &self.request_id,
-            entry: &self.entry,
+            entry: pending_signed_fields(&self.entry),
             binding: &binding,
             subject: &self.subject,
             policy: &self.policy,
@@ -2189,7 +2189,14 @@ fn resigned_receipt_refuses_on_the_stored_bounds() {
     let receipt = verified_receipt(&policy, &entry);
     let resigned = |entry: &PendingApproval, mut receipt: MainnetPresenceReceipt| {
         let challenge = receipt
-            .challenge_for(entry, &binding(), &policy, None)
+            .challenge_for(
+                entry,
+                pending_signed_fields(entry),
+                &binding(),
+                &policy,
+                PresenceSite::of(policy.mainnet().unwrap()).unwrap(),
+                None,
+            )
             .unwrap();
         receipt.assertion = input(&fixture_authenticator().assert(
             challenge,
@@ -3623,7 +3630,14 @@ fn mainnet_presence_audit_is_correlated_and_redacted() {
         crate::hex::encode(&receipt.digest().unwrap())
     );
     let challenge = receipt
-        .challenge_for(&entry, &fixture.binding(), &policy, None)
+        .challenge_for(
+            &entry,
+            pending_signed_fields(&entry),
+            &fixture.binding(),
+            &policy,
+            PresenceSite::of(policy.mainnet().unwrap()).unwrap(),
+            None,
+        )
         .unwrap();
     assert_eq!(
         presence["challenge_sha256_hex"],
@@ -4514,7 +4528,7 @@ impl IntentFacts {
         mainnet_presence_challenge(&ChallengeFacts {
             random: &facts.random,
             request_id: &facts.request_id,
-            entry: &facts.entry,
+            entry: pending_signed_fields(&facts.entry),
             binding: &binding,
             subject: &facts.subject,
             policy: &facts.policy,
@@ -4988,7 +5002,7 @@ fn receipt_binding(
     pending.challenge = mainnet_presence_challenge(&ChallengeFacts {
         random: &pending.random,
         request_id: &pending.request_id,
-        entry,
+        entry: pending_signed_fields(entry),
         binding: &binding(),
         subject: &mainnet_consent_subject(entry, &binding()).unwrap(),
         policy,
@@ -5143,7 +5157,14 @@ fn a_receipt_for_one_rp_refuses_another() {
     relying.assertion = input(
         &fixture_authenticator().assert(
             receipt
-                .challenge_for(&entry, &binding(), &signed, None)
+                .challenge_for(
+                    &entry,
+                    pending_signed_fields(&entry),
+                    &binding(),
+                    &signed,
+                    PresenceSite::of(signed.mainnet().unwrap()).unwrap(),
+                    None,
+                )
                 .unwrap(),
             SIGNED_ORIGIN,
             "localhost",

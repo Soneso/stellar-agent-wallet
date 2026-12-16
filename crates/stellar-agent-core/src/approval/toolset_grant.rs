@@ -121,6 +121,18 @@ fn legacy_attestation_version() -> u32 {
 // TTL constant
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Length in characters of a toolset installation identity: 16 random bytes
+/// encoded as lowercase hex, matching the toolset pin schema.
+pub const TOOLSET_INSTALL_ID_HEX_LEN: usize = 32;
+
+/// Maximum byte length of a toolset package version string in gate and grant
+/// records.
+const TOOLSET_PACKAGE_VERSION_MAX_BYTES: usize = 64;
+
+/// Length in characters of a toolset SHA-256 hex digest: 32 bytes encoded as
+/// lowercase hex, matching the toolset pin schema.
+pub const TOOLSET_PACKAGE_SHASUM_HEX_LEN: usize = 64;
+
 /// Default TTL for a `ToolsetGrant`: 30 days in milliseconds.
 ///
 /// After expiry the grant is removed from the store on next load and the
@@ -150,13 +162,10 @@ pub struct ToolsetGrant {
     pub toolset_name: String,
 
     /// Random installation identity, 32 lowercase hex characters.
-    #[serde(default)]
     pub install_id: String,
     /// Package version the grant was approved for.
-    #[serde(default)]
     pub package_version: String,
     /// SHA-256 of the package the grant was approved for, 64 lowercase hex characters.
-    #[serde(default)]
     pub package_shasum: String,
 
     capability: String,
@@ -193,7 +202,6 @@ pub struct ToolsetGrant {
     /// Version 3 also binds the grant's kind name ([`TOOLSET_GRANT_KIND`]),
     /// its grant time, and its expiry, so a hand-edited lifetime fails
     /// verification. A grant written without the field reads as version 2.
-    #[serde(default = "legacy_attestation_version")]
     pub attestation_version: u32,
 }
 
@@ -544,7 +552,6 @@ impl ToolsetGrantStore {
     /// - [`ApprovalError::Io`] on I/O failure.
     /// - [`ApprovalError::Toml`] if the file cannot be parsed.
     pub fn open(path: PathBuf, now_unix_ms: u64) -> Result<Self, ApprovalError> {
-        // Create parent directory.
         if let Some(parent) = path.parent() {
             #[cfg(unix)]
             {
@@ -606,7 +613,7 @@ impl ToolsetGrantStore {
     /// Inserts a new `ToolsetGrant` and persists the store.
     ///
     /// Does not check for duplicate `(toolset, capability, destination, asset,
-    /// bucket)` — deduplication is the caller's responsibility.  Calling
+    /// bucket)`: deduplication is the caller's responsibility.  Calling
     /// `revoke_toolset` before `insert` prevents accumulation of redundant
     /// grants for the same toolset.
     ///
@@ -685,7 +692,6 @@ impl ToolsetGrantStore {
         // yet on stable storage.
         tmp.as_file().sync_data().map_err(ApprovalError::from_io)?;
 
-        // Set file permissions to 0o600 on Unix before rename.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -700,7 +706,7 @@ impl ToolsetGrantStore {
         // directory path via `std::fs::File::open` requires
         // `FILE_FLAG_BACKUP_SEMANTICS` on Windows (which the stable API does
         // not set) and fails with `ERROR_ACCESS_DENIED`; POSIX has no such
-        // restriction. Skip on non-Unix — NTFS journals directory-entry
+        // restriction. Skip on non-Unix: NTFS journals directory-entry
         // metadata itself, and a crash losing the last grant write only means
         // the operator re-approves the first-invoke gate once more.
         #[cfg(unix)]
@@ -818,9 +824,9 @@ pub fn verify_toolset_gate_entry_terms(
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    if !lower_hex(install_id, 32)
-        || !(1..=64).contains(&package_version.len())
-        || !lower_hex(package_shasum, 64)
+    if !lower_hex(install_id, TOOLSET_INSTALL_ID_HEX_LEN)
+        || !(1..=TOOLSET_PACKAGE_VERSION_MAX_BYTES).contains(&package_version.len())
+        || !lower_hex(package_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN)
     {
         return Err(super::inconsistent(
             "it names no installation; invoke the toolset again to request approval",
@@ -876,14 +882,12 @@ pub fn build_attested_grant(
 ) -> Result<ToolsetGrant, ApprovalError> {
     check_grant_destination(&capability, &destination)
         .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-    // Generate a random grant_id.
     let mut raw = [0u8; 16];
     OsRng.fill_bytes(&mut raw);
     let grant_id = URL_SAFE_NO_PAD.encode(raw);
 
     let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
 
-    // Compute the digest for this grant shape.
     let digest = compute_toolset_gate_digest(
         &toolset_name,
         &install_id,
@@ -896,7 +900,6 @@ pub fn build_attested_grant(
         amount_max_stroops,
     );
 
-    // Compute the HMAC attestation blob over the grant's kind and lifetime.
     let attestation_blob = compute_attestation(
         attestation_key,
         binding,
