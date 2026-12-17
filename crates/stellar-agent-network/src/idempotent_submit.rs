@@ -97,7 +97,10 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 /// Send or transaction-read failures, ambiguous outcomes and an exhausted concurrent-winner wait
 /// return [`NetworkError::RpcUnreachable`]. The retention-poll deadline also
 /// returns that error after attempting to finalize `Ambiguous`.
-/// Receipt finalization failures in that poll are logged.
+/// A receipt that cannot be marked submitted refuses the send, and one that
+/// cannot be finalized after a confirmed success returns an error although the
+/// transaction landed; both return [`WalletError::Internal`]. Failures to
+/// finalize the other outcomes in that poll are logged.
 ///
 /// # Panics
 ///
@@ -768,8 +771,9 @@ async fn pre_send_checks(
 /// # Errors
 ///
 /// Returns pre-send refusals, send errors, hash mismatch and nonretryable
-/// transaction-read errors. Receipt marking and retention-poll finalization
-/// failures are logged.
+/// transaction-read errors. A failure to mark the receipt, before any send, or
+/// to finalize a confirmed success returns [`WalletError::Internal`]. Failures
+/// to finalize the other outcomes are logged.
 /// Retention loss and deadline expiry attempt to finalize Ambiguous and
 /// return [`NetworkError::RpcUnreachable`].
 #[allow(clippy::too_many_arguments)]
@@ -925,19 +929,13 @@ where
 
     // Mark the receipt as submitted before the send so `abandon_pre_submit`
     // refuses to withdraw it once `send_transaction` may reach the network.
-    //
-    // A persist failure here is logged at warn and does not abort the send.
-    // `try_begin` persists `submitted = false`, so if `mark_submitted` fails to
-    // persist, the on-disk receipt can retain `submitted = false` across a
-    // restart while the Pending entry itself remains in the store.
-    if let Err(e) = store.mark_submitted(envelope_hash) {
-        tracing::warn!(
-            envelope_hash = %redact_tx_hash(envelope_hash),
-            error = %e,
-            "submit_with_retention_poll: mark_submitted failed (non-fatal; \
-             crash-recovery submitted flag not persisted)"
-        );
-    }
+    // Without the stored mark a restart would read the receipt as never sent,
+    // so a persist failure refuses the send.
+    store.mark_submitted(envelope_hash).map_err(|e| {
+        WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
+            detail: format!("receipt store mark_submitted failed; send refused: {e}"),
+        })
+    })?;
 
     // The send phase begins here: `timeout` bounds the send and the
     // confirmation poll, and nothing before them.
@@ -1092,18 +1090,23 @@ where
                     ledger,
                     "submit_with_retention_poll: confirmed SUCCESS"
                 );
-                if let Err(e) = store.finalize_to(
-                    envelope_hash,
-                    ReceiptStatus::Success,
-                    Some(ledger),
-                    destinations,
-                ) {
-                    tracing::warn!(
-                        envelope_hash = %redacted,
-                        error = %e,
-                        "submit_with_retention_poll: finalize(Success) failed"
-                    );
-                }
+                store
+                    .finalize_to(
+                        envelope_hash,
+                        ReceiptStatus::Success,
+                        Some(ledger),
+                        destinations,
+                    )
+                    .map_err(|e| {
+                        WalletError::Internal(
+                            stellar_agent_core::error::InternalError::UnexpectedState {
+                                detail: format!(
+                                    "transaction confirmed in ledger {ledger}, but receipt \
+                                     finalize failed: {e}"
+                                ),
+                            },
+                        )
+                    })?;
                 return Ok(SubmissionResult {
                     tx_hash: tx_hash_hex,
                     ledger,
@@ -1723,6 +1726,8 @@ mod tests {
         ECHOED_URL, ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_error,
         xdr_error,
     };
+    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    use stellar_agent_core::error::InternalError;
     use stellar_agent_core::profile::receipt::ReceiptStore;
     use stellar_xdr::Limits;
 
@@ -2511,13 +2516,13 @@ mod tests {
 
     /// A pending receipt recorded against ledger 100, in a store of its own.
     ///
-    /// `store` is declared before `_dir` so the store drops before its
+    /// `store` is declared before `dir` so the store drops before its
     /// directory is removed.
     struct PendingReceipt {
         store: ReceiptStore,
         envelope_hash: String,
         endpoint: RpcEndpoint,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl PendingReceipt {
@@ -2532,7 +2537,7 @@ mod tests {
                 store,
                 envelope_hash,
                 endpoint: RpcEndpoint::plain(ENDPOINT),
-                _dir: dir,
+                dir,
             }
         }
 
@@ -2555,6 +2560,58 @@ mod tests {
         /// The receipt's current status.
         fn status(&self) -> ReceiptStatus {
             self.store.get(&self.envelope_hash).unwrap().unwrap().status
+        }
+
+        /// The receipt a new store reads from disk.
+        fn reopened(&self) -> SubmissionReceipt {
+            ReceiptStore::open_at(self.dir.path(), "test")
+                .unwrap()
+                .get(&self.envelope_hash)
+                .unwrap()
+                .unwrap()
+        }
+
+        /// Fails the store's next write: a directory takes the place of the
+        /// receipt file just before the rename onto it.
+        /// [`Self::restore_file`] puts the file back.
+        fn fail_next_write(&self) {
+            let path = self.store.file_path().unwrap();
+            let aside = path.with_extension("aside");
+            persist_test_seam::on_step(&path.clone(), Step::TemporarySynced, move || {
+                std::fs::rename(&path, aside).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            });
+        }
+
+        /// Undoes [`Self::fail_next_write`] after the write has failed.
+        fn restore_file(&self) {
+            let path = self.store.file_path().unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("aside"), &path).unwrap();
+        }
+
+        /// Submits with a send that is confirmed at once. `before_poll` runs
+        /// after the marker write and before the confirmation is read.
+        async fn submit_confirmed(
+            &self,
+            before_poll: impl FnOnce(),
+        ) -> Result<SubmissionResult, WalletError> {
+            retention_submission(
+                &self.store,
+                &self.envelope_hash,
+                Duration::from_secs(1),
+                |_| async { Ok(()) },
+                |(), send_deadline| async move {
+                    before_poll();
+                    poll_with_retention(
+                        || async { Ok(answer("SUCCESS")) },
+                        || async { Ok(within_window_health()) },
+                        self.poll(send_deadline),
+                    )
+                    .await
+                },
+            )
+            .await
         }
     }
 
@@ -2871,5 +2928,64 @@ mod tests {
             store.get(ENVELOPE_HASH).unwrap().unwrap().status,
             ReceiptStatus::Pending
         );
+    }
+
+    /// A submitted marker that cannot be stored refuses the send.
+    #[tokio::test]
+    async fn failed_submitted_marker_prevents_send() {
+        let receipt = PendingReceipt::new();
+        let sent = std::cell::Cell::new(false);
+        receipt.fail_next_write();
+
+        let result = receipt.submit_confirmed(|| sent.set(true)).await;
+
+        receipt.restore_file();
+        assert!(
+            matches!(
+                &result,
+                Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                    if detail.contains("mark_submitted failed")
+            ),
+            "expected a storage error, got {result:?}"
+        );
+        assert!(!sent.get(), "nothing is sent without a durable marker");
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Pending);
+        assert!(!stored.submitted);
+    }
+
+    /// A confirmed success whose receipt cannot be finalised is an error, and
+    /// the stored marker keeps the receipt recoverable.
+    #[tokio::test]
+    async fn failed_success_finalization_returns_storage_error() {
+        let receipt = PendingReceipt::new();
+
+        let result = receipt.submit_confirmed(|| receipt.fail_next_write()).await;
+
+        receipt.restore_file();
+        assert!(
+            matches!(
+                &result,
+                Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                    if detail.contains("receipt finalize failed")
+            ),
+            "expected a storage error, got {result:?}"
+        );
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Pending);
+        assert!(stored.submitted);
+    }
+
+    /// A confirmed success is stored with its ledger before it is returned.
+    #[tokio::test]
+    async fn successful_submission_persists_its_result() {
+        let receipt = PendingReceipt::new();
+
+        let result = receipt.submit_confirmed(|| ()).await.unwrap();
+
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Success);
+        assert_eq!(stored.ledger, Some(result.ledger));
+        assert!(stored.submitted);
     }
 }
