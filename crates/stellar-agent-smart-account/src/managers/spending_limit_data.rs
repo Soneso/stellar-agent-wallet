@@ -229,13 +229,24 @@ fn decode_u32_field(val: &ScVal, field_name: &'static str) -> Result<u32, SaErro
     Ok(*n)
 }
 
-/// Reconstructs an `i128` from its `Int128Parts { hi, lo }` split.
-///
-/// `value == ((hi as i128) << 64) | (lo as i128)`, the reconstruction
-/// [`crate::spending_limit_policy::build_spending_limit_install_param`]'s
-/// tests round-trip in the opposite (encode) direction.
-fn i128_from_parts(parts: &Int128Parts) -> i128 {
+/// Reconstructs an `i128` from its `Int128Parts { hi, lo }` split, the
+/// inverse of [`i128_to_parts`]:
+/// `value == ((hi as i128) << 64) | (lo as i128)`.
+pub(crate) fn i128_from_parts(parts: &Int128Parts) -> i128 {
     (i128::from(parts.hi) << 64) | i128::from(parts.lo)
+}
+
+/// Splits an `i128` into `Int128Parts { hi, lo }`: `hi` holds the high 64
+/// bits, `lo` the low 64 bits.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
+)]
+pub(crate) fn i128_to_parts(value: i128) -> Int128Parts {
+    Int128Parts {
+        hi: (value >> 64) as i64,
+        lo: value as u64,
+    }
 }
 
 /// Builds a [`SaError::DeploymentFailed`] shape-refusal error.

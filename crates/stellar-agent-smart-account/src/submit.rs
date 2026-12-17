@@ -60,18 +60,18 @@ use crate::SaError;
 use crate::error::{SimulationDivergenceSubCode, pin_check_reason};
 use crate::managers::auth_entry::{
     AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
-    bound_pre_submit_stage, build_authorization_entry_with_sub_invocations,
-    collect_mixed_signer_entries_within_budget, complete_authorization_entry_within_budget,
+    bound_pre_submit_stage, build_and_sign_delegated_g_key_entry,
+    build_authorization_entry_with_sub_invocations, collect_mixed_signer_entries_within_budget,
+    complete_authorization_entry_within_budget, resimulate_with_signed_auth,
 };
 use crate::managers::authorization::{
     QuorumFailure, plan_quorum_signatures_within_budget, sign_quorum_plan_within_budget,
 };
 use crate::managers::rules::{
-    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_and_sign_delegated_g_key_entry,
-    build_signed_invoke_envelope, chain_id_fingerprint, check_rule_not_expired_standalone,
-    fingerprint_invocation, fingerprint_invocation_nodes, locate_smart_account_auth_entry,
-    parse_c_strkey_to_smart_account, parse_min_resource_fee, passphrase_fingerprint,
-    resimulate_with_signed_auth, scaddress_to_strkey, validate_latest_ledger,
+    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_signed_invoke_envelope,
+    chain_id_fingerprint, check_rule_not_expired_standalone, fingerprint_invocation,
+    fingerprint_invocation_nodes, locate_smart_account_auth_entry, parse_c_strkey_to_smart_account,
+    parse_min_resource_fee, passphrase_fingerprint, scaddress_to_strkey, validate_latest_ledger,
 };
 use crate::managers::signers::{
     BorrowedRuleLocks, RuleLockGuard, SignersManager, V1Handling, find_rule_guard,
@@ -1574,19 +1574,17 @@ pub async fn submit_signed_invoke(
                 verifier,
             }
         } else {
-            use rand_core::RngCore as _;
-            let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
             let root = crate::managers::auth_entry::delegated_g_key_invocation(
                 &auth_scaddr,
                 &partial.auth_digest,
             )?;
-            let address = ScAddress::Account(stellar_xdr::AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(source_pubkey.0)),
-            ));
-            subjects.push(
-                IntentSubject::account_key(&address, nonce, signature_expiration_ledger, &root)
-                    .map_err(|field| SaError::IntentBindingMismatch { field })?,
-            );
+            let (nonce, subject) = crate::managers::auth_entry::plan_delegated_g_key_subject(
+                &source_pubkey.0,
+                &root,
+                signature_expiration_ledger,
+            )
+            .map_err(|field| SaError::IntentBindingMismatch { field })?;
+            subjects.push(subject);
             SigningPlan::SingleDelegated {
                 checked: checked_rules,
                 partial,
@@ -2320,7 +2318,7 @@ fn transfer_call(function: &SorobanAuthorizedFunction) -> Option<TransferCall<'_
         token: &call.contract_address,
         from,
         to,
-        amount: (i128::from(amount.hi) << 64) | i128::from(amount.lo),
+        amount: crate::managers::spending_limit_data::i128_from_parts(amount),
     })
 }
 
@@ -3705,7 +3703,7 @@ mod tests {
 
     mod signed_tree {
         use stellar_xdr::{
-            ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
+            ContractId, Hash, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
             SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
         };
 
@@ -3740,16 +3738,8 @@ mod tests {
             }
         }
 
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
         fn amount(value: i128) -> ScVal {
-            ScVal::I128(Int128Parts {
-                hi: (value >> 64) as i64,
-                lo: value as u64,
-            })
+            ScVal::I128(crate::managers::spending_limit_data::i128_to_parts(value))
         }
 
         fn transfer(

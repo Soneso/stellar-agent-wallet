@@ -2244,8 +2244,8 @@ pub enum SaError {
     ///
     /// Fired by the migration planner and the submission path. The `phase` is a
     /// closed-set `&'static str` discriminator naming the failure stage.
-    /// Production code constructs `phase` exclusively from the `MIGRATION_PHASES`
-    /// constant set defined below.
+    /// Production code constructs `phase` exclusively from the
+    /// `MIGRATION_PHASE_*` constants defined below.
     ///
     /// # Phase set (closed, 5 values)
     ///
@@ -2268,7 +2268,7 @@ pub enum SaError {
     ///
     /// # Security
     ///
-    /// `phase` is drawn from `MIGRATION_PHASES` + enforced by
+    /// `phase` is drawn from the `MIGRATION_PHASE_*` constants + enforced by
     /// `migration_phase_constant_set_is_closed`. `detail` is pre-redacted at
     /// the call site (no raw strkeys, secret bytes, or hash preimages beyond
     /// 8 hex chars).
@@ -2568,22 +2568,37 @@ impl From<stellar_agent_core::audit_log::signer_set::SignerSetCanonicalBodyError
     }
 }
 
-/// Canonical closed set for `SaError::VerifierMigrationFailed::phase`.
-///
-/// Every production emit site MUST use a string from this set. The test
-/// `migration_phase_constant_set_is_closed` verifies the set has exactly 5
-/// values, mirroring the `KNOWN_PHASES` / `phase_string_constant_set_is_closed`
-/// discipline for `SaError::DeploymentFailed`.
-///
-/// `pub(crate)` so the migration planner and submission path
-/// can import from the same source of truth; the test module also reads it.
-///
-pub(crate) const MIGRATION_PHASES: &[&str] = &[
-    "preflight_destination_unknown",
-    "preflight_destination_mutable",
-    "plan_build",
-    "submit_simulate",
-    "submit_send",
+/// Phase of [`SaError::VerifierMigrationFailed`] for a destination hash
+/// outside `VERIFIER_ALLOWLIST`.
+pub(crate) const MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN: &str =
+    "preflight_destination_unknown";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for an upgradeable
+/// destination contract.
+pub(crate) const MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE: &str =
+    "preflight_destination_mutable";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for a failure while the
+/// migration plan is built.
+pub(crate) const MIGRATION_PHASE_PLAN_BUILD: &str = "plan_build";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for a failed or misshapen
+/// simulation of a migration step.
+pub(crate) const MIGRATION_PHASE_SUBMIT_SIMULATE: &str = "submit_simulate";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for every other failure of a
+/// migration step after its simulation.
+pub(crate) const MIGRATION_PHASE_SUBMIT_SEND: &str = "submit_send";
+
+/// The closed set of [`SaError::VerifierMigrationFailed`] phases. The test
+/// `migration_phase_constant_set_is_closed` verifies it has exactly 5 values.
+#[cfg(test)]
+const MIGRATION_PHASES: &[&str] = &[
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
+    MIGRATION_PHASE_PLAN_BUILD,
+    MIGRATION_PHASE_SUBMIT_SIMULATE,
+    MIGRATION_PHASE_SUBMIT_SEND,
 ];
 
 /// Canonical inventory of every `SaError::AuthEntryConstructionFailed::stage`

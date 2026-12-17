@@ -5554,14 +5554,6 @@ pub(crate) fn parse_min_resource_fee(
     })
 }
 
-// `build_and_sign_delegated_g_key_entry` and `resimulate_with_signed_auth`
-// live in `managers/auth_entry.rs` with the rest of the auth-entry assembly
-// pipeline. Re-exported here so call sites in `submit.rs` and
-// `authorization.rs` resolve without path changes.
-pub(crate) use crate::managers::auth_entry::{
-    build_and_sign_delegated_g_key_entry, resimulate_with_signed_auth,
-};
-
 /// Builds the final InvokeHostFunction transaction envelope with the signed
 /// smart-account auth-entry injected, ready for SEP-23 source-account
 /// signature attachment.
@@ -6470,6 +6462,7 @@ mod tests {
     use super::*;
     use crate::managers::signers::tests::testnet_target;
     use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
+    use stellar_agent_network::signing::ledger_witness::OPERATIONAL_LEDGER_HEADROOM;
     use stellar_xdr::{AccountId, ContractId, PublicKey, Uint256};
 
     fn checked_delegate(byte: u8) -> ContextRuleSignerInput {
@@ -7660,7 +7653,7 @@ mod tests {
     fn validate_latest_ledger_ceiling_accepted() {
         let ceiling = u32::MAX
             .saturating_sub(AUTH_VALIDITY_LEDGERS)
-            .saturating_sub(1_000_000);
+            .saturating_sub(OPERATIONAL_LEDGER_HEADROOM);
         validate_latest_ledger(ceiling).expect("ceiling value must be accepted");
     }
 
@@ -7668,7 +7661,7 @@ mod tests {
     fn validate_latest_ledger_above_ceiling_is_rejected() {
         let above_ceiling = u32::MAX
             .saturating_sub(AUTH_VALIDITY_LEDGERS)
-            .saturating_sub(1_000_000)
+            .saturating_sub(OPERATIONAL_LEDGER_HEADROOM)
             .saturating_add(1);
         let err = validate_latest_ledger(above_ceiling).unwrap_err();
         assert!(

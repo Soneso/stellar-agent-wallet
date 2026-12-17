@@ -862,8 +862,8 @@ impl SignersManager {
     /// pass to `simulate_read_only` for `get_context_rules_count` /
     /// `get_context_rule` read-only simulation calls.
     #[must_use]
-    pub(crate) fn network_passphrase_ref(&self) -> String {
-        self.network_passphrase.clone()
+    pub(crate) fn network_passphrase(&self) -> &str {
+        &self.network_passphrase
     }
 
     /// Returns the audit log this manager writes and keys its rule locks by.
@@ -877,7 +877,7 @@ impl SignersManager {
     /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only`.
     #[must_use]
-    pub(crate) fn timeout_ref(&self) -> Duration {
+    pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
@@ -1046,7 +1046,7 @@ impl SignersManager {
         )
         .map_err(|detail| {
             without_pending_add(SaError::VerifierMigrationFailed {
-                phase: crate::error::MIGRATION_PHASES[2], // "plan_build"
+                phase: crate::error::MIGRATION_PHASE_PLAN_BUILD,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.as_str(),
                 ),
@@ -1493,7 +1493,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         request_id: &str,
     ) -> SaError {
-        use crate::error::MIGRATION_PHASES;
+        use crate::error::{MIGRATION_PHASE_SUBMIT_SEND, MIGRATION_PHASE_SUBMIT_SIMULATE};
 
         // The drift check's findings, every argument and lock stage, an
         // unknown submission outcome, and a mainnet refusal keep their own
@@ -1516,9 +1516,9 @@ impl SignersManager {
         // `SaError::DeploymentFailed`; the migration names the phase.
         let phase = match &e {
             SaError::DeploymentFailed { phase, .. } if *phase == "simulate" => {
-                MIGRATION_PHASES[3] // "submit_simulate"
+                MIGRATION_PHASE_SUBMIT_SIMULATE
             }
-            _ => MIGRATION_PHASES[4], // "submit_send"
+            _ => MIGRATION_PHASE_SUBMIT_SEND,
         };
         SaError::VerifierMigrationFailed {
             phase,
@@ -9977,7 +9977,8 @@ pub(crate) mod tests {
 
     /// A migration step keeps a mainnet refusal as itself, so
     /// `MigrationPlan::submit` reports the canonical code; another failure is
-    /// still folded into `VerifierMigrationFailed`.
+    /// still folded into `VerifierMigrationFailed`, at `submit_simulate` for a
+    /// simulation failure and at `submit_send` otherwise.
     #[test]
     fn migration_step_error_passes_the_mainnet_refusal_through() {
         let kept = SignersManager::migration_step_error(
@@ -10010,6 +10011,26 @@ pub(crate) mod tests {
                 }
             ),
             "another failure must still be folded, got {folded:?}"
+        );
+
+        let sent = SignersManager::migration_step_error(
+            SaError::DeploymentFailed {
+                phase: "submit",
+                redacted_reason: "send failed".to_owned(),
+            },
+            "remove_signer",
+            "CAAAA...D2KM",
+            "req-migrate",
+        );
+        assert!(
+            matches!(
+                sent,
+                SaError::VerifierMigrationFailed {
+                    phase: "submit_send",
+                    ..
+                }
+            ),
+            "a failure after the simulation must name the send phase, got {sent:?}"
         );
     }
 
@@ -13307,7 +13328,7 @@ pub(crate) mod tests {
 
     // ── accessor methods ──────────────────────────────────────────────────────
 
-    /// `network_passphrase_ref` and `timeout_ref` must return the configured values.
+    /// `network_passphrase` and `timeout` must return the configured values.
     #[test]
     fn signers_manager_accessor_methods_return_configured_values() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -13328,14 +13349,14 @@ pub(crate) mod tests {
         .expect("manager must construct");
 
         assert_eq!(
-            manager.network_passphrase_ref(),
+            manager.network_passphrase(),
             "Test SDF Network ; September 2015",
-            "network_passphrase_ref must return the configured passphrase"
+            "network_passphrase must return the configured passphrase"
         );
         assert_eq!(
-            manager.timeout_ref(),
+            manager.timeout(),
             Duration::from_secs(30),
-            "timeout_ref must return the configured timeout"
+            "timeout must return the configured timeout"
         );
         assert_eq!(
             manager.chain_id(),

@@ -31,7 +31,7 @@ use crate::signing::divergence::{
     EnvelopeContext, SimulationContext, detect_simulation_divergence,
 };
 use crate::signing::gate::{SignerMatch, SigningGate, SigningRequest};
-use stellar_agent_network::{AuthSubject, SignerDescriptor, SigningPayload};
+use stellar_agent_network::{AuthSubject, IntentSubject, SignerDescriptor, SigningPayload};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Classic (Ed25519) source-account auth signature ScVal
@@ -1338,6 +1338,24 @@ pub(crate) fn delegated_g_key_invocation(
     })
 }
 
+/// Draws a fresh nonce for the delegated account-key entry of `key` and
+/// returns it with the intent subject that binds the entry to `invocation`.
+///
+/// # Errors
+/// Returns the field that [`IntentSubject::account_key`] refuses.
+pub(crate) fn plan_delegated_g_key_subject(
+    key: &[u8; 32],
+    invocation: &SorobanAuthorizedInvocation,
+    signature_expiration_ledger: u32,
+) -> Result<(i64, IntentSubject), &'static str> {
+    use rand_core::RngCore as _;
+    let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
+    let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(*key))));
+    let subject =
+        IntentSubject::account_key(&address, nonce, signature_expiration_ledger, invocation)?;
+    Ok((nonce, subject))
+}
+
 /// Signs the admitted account-key entry for the smart account's delegated signer.
 ///
 /// The entry authorizes `__check_auth(auth_digest)` with the plan's frozen nonce.
@@ -1905,13 +1923,10 @@ mod tests {
         AuthContextFingerprint, FeeEnvelopeContext, NetworkContext, SequenceContext,
     };
     use crate::signing::intent_test_helpers as admission_fixture;
-    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_core::profile::caip2::{FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
     use stellar_agent_network::SignerDescriptor;
     use stellar_agent_network::signing::test_doubles::CountingSigner;
     use stellar_xdr::HashIdPreimageSorobanAuthorization;
-
-    /// A non-mainnet network other than testnet.
-    const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
 
     fn contract_address(byte: u8) -> ScAddress {
         ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
@@ -2436,7 +2451,7 @@ mod tests {
         let smart_account = contract_address(0x5A);
         let auth_digest = [0x42u8; 32];
         let expiry = 8888u32;
-        let network_passphrase = "Test SDF Network ; September 2015";
+        let network_passphrase = TESTNET_PASSPHRASE;
 
         let signer = SoftwareSigningKey::new_from_bytes([0x03u8; 32]);
         let pk = signer.public_key().await.unwrap().0;
@@ -2584,7 +2599,7 @@ mod tests {
     fn test_helpers_baseline_authorization_simulation_fields() {
         use sha2::{Digest as _, Sha256};
 
-        let passphrase = "Test SDF Network ; September 2015";
+        let passphrase = TESTNET_PASSPHRASE;
         let chain_id = "stellar:testnet";
         let rule_ids = vec![ContextRuleId::new(1), ContextRuleId::new(2)];
 
@@ -2644,7 +2659,7 @@ mod tests {
     fn test_helpers_matching_envelope_context_no_divergence() {
         use crate::signing::divergence::detect_simulation_divergence;
 
-        let passphrase = "Test SDF Network ; September 2015";
+        let passphrase = TESTNET_PASSPHRASE;
         let chain_id = "stellar:testnet";
         let rule_ids = vec![ContextRuleId::new(10)];
 
@@ -2947,7 +2962,7 @@ mod tests {
 
         let (simulation, envelope) = contexts();
         let rule_ids = vec![ContextRuleId::new(42)];
-        let network_passphrase = "Test SDF Network ; September 2015";
+        let network_passphrase = TESTNET_PASSPHRASE;
         let verifier = contract_address(0xC1);
 
         let make_partial = || {

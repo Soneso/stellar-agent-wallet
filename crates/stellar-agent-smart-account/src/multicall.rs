@@ -49,6 +49,7 @@ use crate::submit::{
     DeclaredSubInvocations, MulticallCheck, ResolvedFeePerOp, SubmitInvokeArgs, refuse_mainnet_sa,
     submit_signed_invoke,
 };
+use crate::verifiers::{atomic_write_0600, create_dir_0700};
 
 // ── WASM provenance constants ─────────────────────────────────────────────────
 
@@ -781,7 +782,7 @@ impl MulticallRegistry {
             source: std::io::Error::other(e.to_string()),
         })?;
 
-        atomic_write_0600(path, toml_str.as_bytes())
+        atomic_write_0600(parent, path, toml_str.as_bytes())
             .map_err(|e| SaError::NetworksTomlIo { source: e })?;
 
         Ok(())
@@ -2539,49 +2540,6 @@ pub fn network_safename_from_passphrase(passphrase: &str) -> String {
         .to_owned()
 }
 
-/// Creates a directory (and all parents) with mode `0700` on POSIX.
-fn create_dir_0700(dir: &Path) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-/// Writes `contents` to `path` atomically via a sibling temp file with mode `0600`.
-fn atomic_write_0600(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
-    use std::io::Write as _;
-
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "registry path has no parent directory",
-        )
-    })?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    tmp.write_all(contents)?;
-    tmp.as_file().sync_data()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-
-    Ok(())
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -4077,11 +4035,12 @@ wasm_sha256 = "{drifted_sha}"
     // ── save + load round-trip ────────────────────────────────────────────────
 
     /// `save` followed by `load` on the same path round-trips the entry without
-    /// data loss.
+    /// data loss. On Unix, `save` creates the missing parent directory with
+    /// mode `0700` and writes the file with mode `0600`.
     #[test]
     fn registry_save_and_load_round_trip() {
         let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("networks.toml");
+        let path = dir.path().join("nested-config").join("networks.toml");
         let passphrase = "Test SDF Network ; September 2015";
         let addr = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
@@ -4092,6 +4051,25 @@ wasm_sha256 = "{drifted_sha}"
             wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
         });
         reg.save().expect("save ok");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &std::path::Path| {
+                std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+            };
+            let parent = path.parent().expect("parent");
+            assert_eq!(
+                mode(parent),
+                0o700,
+                "save creates the parent with mode 0700"
+            );
+            assert_eq!(
+                mode(&path),
+                0o600,
+                "save writes the registry with mode 0600"
+            );
+        }
 
         let reg2 = MulticallRegistry::load(&path).expect("reload after save");
         assert_eq!(reg2.entries.len(), 1, "one entry after round-trip");

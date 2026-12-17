@@ -120,7 +120,10 @@ use stellar_xdr::{HostFunction, InvokeContractArgs, ScAddress, ScSymbol, ScVal, 
 use tracing::{debug, info, warn};
 
 use crate::SaError;
-use crate::error::MIGRATION_PHASES;
+use crate::error::{
+    MIGRATION_PHASE_PLAN_BUILD, MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN, MIGRATION_PHASE_SUBMIT_SIMULATE,
+};
 use crate::managers::rules::{ContextRuleManager, ContextRuleManagerConfig, scaddress_to_strkey};
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::managers::signers::decode_signer_scval_full;
@@ -603,7 +606,7 @@ impl MigrationPlan {
                         // Strkey encoding failure is local (pre-simulate), but
                         // routes to submit_simulate so migration submit has one
                         // unified pre-send failure class.
-                        phase: MIGRATION_PHASES[3], // "submit_simulate"
+                        phase: MIGRATION_PHASE_SUBMIT_SIMULATE,
                         smart_account_redacted: RedactedStrkey::from_already_redacted(redacted),
                         detail: format!("smart_account strkey encoding failed: {e}"),
                         request_id: request_id.to_owned(),
@@ -660,16 +663,15 @@ impl MigrationPlan {
 
                 // Extract invoke_args from both pre-formed host functions
                 // before anything is sent.
-                let decoded = pair_invoke_args(step).map_err(|detail| {
-                    SaError::VerifierMigrationFailed {
-                        phase: MIGRATION_PHASES[3], // "submit_simulate"
+                let decoded =
+                    pair_invoke_args(step).map_err(|detail| SaError::VerifierMigrationFailed {
+                        phase: MIGRATION_PHASE_SUBMIT_SIMULATE,
                         smart_account_redacted: RedactedStrkey::from_already_redacted(
                             smart_account_redacted.clone(),
                         ),
                         detail,
                         request_id: request_id.to_owned(),
-                    }
-                });
+                    });
                 let (remove_args, add_args) = match decoded {
                     Ok(args) => args,
                     Err(error) => {
@@ -1106,7 +1108,7 @@ impl<'a> MigrationPlanner<'a> {
             .map_err(|e| match e {
                 SaError::ContractInstanceUnsupported { .. } => e,
                 other => SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2], // "plan_build"
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted.clone(),
                     ),
@@ -1117,7 +1119,7 @@ impl<'a> MigrationPlanner<'a> {
 
         let to_hash = observation.observed.effective_hash().ok_or_else(|| {
             SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[0], // "preflight_destination_unknown"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1134,7 +1136,7 @@ impl<'a> MigrationPlanner<'a> {
             .iter()
             .find(|e| e.wasm_hash == to_hash)
             .ok_or_else(|| SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[0], // "preflight_destination_unknown"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1162,7 +1164,7 @@ impl<'a> MigrationPlanner<'a> {
         )
         .await
         .map_err(|e| SaError::VerifierMigrationFailed {
-            phase: MIGRATION_PHASES[2], // "plan_build"
+            phase: MIGRATION_PHASE_PLAN_BUILD,
             smart_account_redacted: RedactedStrkey::from_already_redacted(
                 smart_account_redacted.clone(),
             ),
@@ -1172,7 +1174,7 @@ impl<'a> MigrationPlanner<'a> {
 
         if matches!(mutability, MutabilityStatus::Mutable { .. }) {
             return Err(SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[1], // "preflight_destination_mutable"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1221,7 +1223,7 @@ impl<'a> MigrationPlanner<'a> {
             .map_err(|e| match e {
                 e @ SaError::VerifierMigrationFailed { .. } => e,
                 other => SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2], // "plan_build"
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted.clone(),
                     ),
@@ -1301,8 +1303,8 @@ impl<'a> MigrationPlanner<'a> {
         // The audit_writer from signers_manager feeds the RPC-drop cross-check.
         let crm_config = ContextRuleManagerConfig::new(
             self.signers_manager.primary_rpc_client().url().to_owned(),
-            self.signers_manager.network_passphrase_ref(),
-            self.signers_manager.timeout_ref(),
+            self.signers_manager.network_passphrase().to_owned(),
+            self.signers_manager.timeout(),
             self.signers_manager.chain_id().to_owned(),
         );
         let crm_config = crm_config.with_audit_writer(self.signers_manager.audit_writer());
@@ -1414,7 +1416,7 @@ impl<'a> MigrationPlanner<'a> {
                     vec![ScVal::U32(rule_id), ScVal::U32(ext.signer_id)],
                 )
                 .map_err(|detail| SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2],
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted,
                     ),
@@ -1434,7 +1436,7 @@ impl<'a> MigrationPlanner<'a> {
                     "VecM[External,addr,bytes] failed",
                 )
                 .map_err(|detail| SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2],
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted,
                     ),
@@ -1449,7 +1451,7 @@ impl<'a> MigrationPlanner<'a> {
                     vec![ScVal::U32(rule_id), new_signer_scval],
                 )
                 .map_err(|detail| SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2],
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted,
                     ),
@@ -1508,12 +1510,12 @@ impl<'a> MigrationPlanner<'a> {
             "get_context_rule",
             vec![ScVal::U32(rule_id)],
             None,
-            &self.signers_manager.network_passphrase_ref(),
-            self.signers_manager.timeout_ref(),
+            self.signers_manager.network_passphrase(),
+            self.signers_manager.timeout(),
         )
         .await
         .map_err(|e| SaError::VerifierMigrationFailed {
-            phase: MIGRATION_PHASES[2],
+            phase: MIGRATION_PHASE_PLAN_BUILD,
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
             detail: format!("get_context_rule simulation failed: {e}"),
             request_id: request_id.to_owned(),
@@ -1559,7 +1561,7 @@ fn decode_external_signers_from_context_rule(
     request_id: &str,
 ) -> Result<Vec<ExternalSignerData>, SaError> {
     let refuse = |detail: String| SaError::VerifierMigrationFailed {
-        phase: MIGRATION_PHASES[2],
+        phase: MIGRATION_PHASE_PLAN_BUILD,
         smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
         detail,
         request_id: request_id.to_owned(),

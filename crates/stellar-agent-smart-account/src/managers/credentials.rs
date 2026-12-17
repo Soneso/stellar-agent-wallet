@@ -2351,7 +2351,7 @@ impl CredentialsManager {
             .collect();
         checked_rule_ids.sort_unstable();
         checked_rule_ids.dedup();
-        let budget = PreSubmitBudget::new(sm.timeout_ref());
+        let budget = PreSubmitBudget::new(sm.timeout());
         let checked = check_passkey_rules(
             sm,
             smart_account,
