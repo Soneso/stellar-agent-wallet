@@ -451,6 +451,14 @@ async fn pay_nonnative_preflight_trustline_missing() {
     let result = server
         .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
         .await;
+    let text = result
+        .as_ref()
+        .ok()
+        .and_then(|tool_result| tool_result.content.first())
+        .and_then(|content| content.as_text())
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    assert!(text.contains("for asset 'USDC'"), "{text}");
     assert_tool_error(result, "ledger.trustline_missing");
 }
 

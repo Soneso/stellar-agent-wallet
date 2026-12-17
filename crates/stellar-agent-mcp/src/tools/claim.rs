@@ -19,7 +19,7 @@ use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome,
     commit_envelope_and_verify_nonce, commit_path_error_result, ledger_err_result, nonce_id_prefix,
-    redacted_wallet_error_envelope, total_classic_fee_stroops, verify_attestation_gate,
+    total_classic_fee_stroops, verify_attestation_gate,
 };
 use stellar_agent_claimable::entry::{fetch_claimable_balance_entry, fetch_trustline_state};
 use stellar_agent_claimable::error::ClaimError;
@@ -169,18 +169,51 @@ impl std::fmt::Debug for StellarClaimCommitArgs {
 /// Builds an `is_error` [`CallToolResult`] from a [`ClaimError`].
 ///
 /// `ClaimError`'s `Display` carries only public claim data (balance ids,
-/// amounts, source accounts) — no secret material — so it is surfaced verbatim
+/// amounts, source accounts) and no secret material, so it is surfaced verbatim
 /// alongside its stable wire code. See `stellar-agent-claimable`'s
 /// `error::ClaimError` docs for the redaction posture.
 fn claim_error_result(err: &ClaimError) -> CallToolResult {
-    let envelope =
-        stellar_agent_core::envelope::Envelope::<()>::err_raw(err.code(), err.to_string());
-    let json = envelope
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
-    result.is_error = Some(true);
-    result
+    crate::tools::common::business_error_result(err.code(), err.to_string())
+}
+
+/// Builds the preview of `entry` for `source` at `now_secs`, the caller's
+/// one clock sample, and runs the claimant and predicate guards.
+///
+/// # Errors
+///
+/// Returns the claim error result of a failed build or guard.
+fn guarded_preview(
+    entry: &stellar_xdr::ClaimableBalanceEntry,
+    source: &str,
+    now_secs: u64,
+) -> Result<ClaimPreview, CallToolResult> {
+    ClaimPreview::build(entry, source, now_secs)
+        .and_then(|preview| {
+            require_claimant(&preview)?;
+            require_predicate_satisfied(&preview)?;
+            Ok(preview)
+        })
+        .map_err(|err| claim_error_result(&err))
+}
+
+/// The witness inputs of a claim: the source, the issued-asset trustline and
+/// the claimable-balance record read under `id`.
+fn claim_witness_inputs(
+    source: stellar_agent_network::cross_check::AccountObservation,
+    trustline: Option<stellar_agent_network::cross_check::TrustlineObservation>,
+    id: &BalanceId,
+    entry: stellar_xdr::ClaimableBalanceEntry,
+) -> stellar_agent_network::cross_check::ClaimWitnessInputs {
+    stellar_agent_network::cross_check::ClaimWitnessInputs {
+        source,
+        trustline,
+        balance: Some(
+            stellar_agent_network::cross_check::ClaimableBalanceObservation {
+                balance_id: id.hash(),
+                entry: Some(entry),
+            },
+        ),
+    }
 }
 
 /// Checks current issued-asset eligibility and retains the exact entry for the witness.
@@ -214,7 +247,7 @@ fn preview_asset_string(preview: &ClaimPreview) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WalletServer — approval-spine helpers
+// WalletServer approval-spine helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl WalletServer {
@@ -238,7 +271,6 @@ impl WalletServer {
         simulated_fee_stroops: u32,
         simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, String> {
         let uid =
             process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
@@ -257,15 +289,7 @@ impl WalletServer {
         )
         .map_err(|e| format!("PendingApproval::new_claim_pending failed: {e}"))?;
 
-        let mut entry = entry.with_policy_request(request);
-        stellar_agent_network::operation_entry::stage_pending(
-            &mut entry,
-            intent,
-            u64::from(request.ttl_seconds) * 1000,
-        )
-        .map_err(|error| error.to_string())?;
-
-        Ok(entry)
+        Ok(entry.with_policy_request(request))
     }
 
     /// The commit of the canonical claim under `business_id`: the endpoint is
@@ -309,28 +333,20 @@ impl WalletServer {
         let now_secs = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?
             / 1000;
-        let preview = match ClaimPreview::build(&entry, &source, now_secs) {
-            Ok(p) => p,
-            Err(err) => return Ok(claim_error_result(&err)),
+        let preview = match guarded_preview(&entry, &source, now_secs) {
+            Ok(preview) => preview,
+            Err(answer) => return Ok(answer),
         };
-        if let Err(err) =
-            require_claimant(&preview).and_then(|()| require_predicate_satisfied(&preview))
-        {
-            return Ok(claim_error_result(&err));
-        }
-        let witness_inputs = stellar_agent_network::cross_check::ClaimWitnessInputs {
-            source: crate::tools::canonical_commit::placeholder_source(&target.intent),
-            trustline: match claim_trustline(&client, &source, &entry, &preview).await {
-                Ok(trustline) => trustline,
-                Err(error) => return Ok(claim_error_result(&error)),
-            },
-            balance: Some(
-                stellar_agent_network::cross_check::ClaimableBalanceObservation {
-                    balance_id: id.hash(),
-                    entry: Some(entry),
-                },
-            ),
+        let trustline = match claim_trustline(&client, &source, &entry, &preview).await {
+            Ok(trustline) => trustline,
+            Err(error) => return Ok(claim_error_result(&error)),
         };
+        let witness_inputs = claim_witness_inputs(
+            crate::tools::canonical_commit::placeholder_source(&target.intent),
+            trustline,
+            &id,
+            entry,
+        );
         self.canonical_commit(
             guard,
             &client,
@@ -378,8 +394,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false` — does NOT submit a transaction.
+    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
+    /// - `destructiveHint = false`. It does NOT submit a transaction.
     ///
     /// # Nonce binding
     ///
@@ -431,12 +447,7 @@ impl WalletServer {
             .clone()
             .unwrap_or_else(|| self.security_profile().mcp_signer_default.account.clone());
 
-        if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&source) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("invalid source (expected G-strkey): {err}"),
-                None,
-            ));
-        }
+        crate::tools::common::validate_g_strkey(&source, "source")?;
 
         // ── Parse balance id ──────────────────────────────────────────────────
         let id = match BalanceId::parse(&args.balance_id) {
@@ -484,18 +495,11 @@ impl WalletServer {
             .filter(|_| self.context.chain_id.is_mainnet())
         {
             Some(business_id) => {
-                let fee_choice =
-                    stellar_agent_network::parse_classic_fee_choice(None).map_err(|err| {
-                        rmcp::ErrorData::invalid_params(
-                            format!("invalid fee: {}", err.code()),
-                            None,
-                        )
-                    })?;
                 match self.canonical_prepare_entry(
                     business_id,
                     stellar_agent_network::mainnet::MainnetConsumer::McpClaim,
                     &source,
-                    fee_choice,
+                    stellar_agent_network::ClassicFeeChoice::ProfileDefault,
                     &stellar_xdr::Memo::None,
                     stellar_agent_network::operation_entry::IdentityFacts::Claim {
                         balance_id: id.to_hex72(),
@@ -537,15 +541,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
         let source_sequence = account_view.sequence_number;
 
@@ -589,18 +585,10 @@ impl WalletServer {
         // ── Build the preview + run the guards ────────────────────────────────
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-        let now_secs = now_ms / 1000;
-        let preview = match ClaimPreview::build(&entry, &source, now_secs) {
-            Ok(p) => p,
-            Err(err) => return Ok(claim_error_result(&err)),
+        let preview = match guarded_preview(&entry, &source, now_ms / 1000) {
+            Ok(preview) => preview,
+            Err(answer) => return Ok(answer),
         };
-
-        if let Err(err) = require_claimant(&preview) {
-            return Ok(claim_error_result(&err));
-        }
-        if let Err(err) = require_predicate_satisfied(&preview) {
-            return Ok(claim_error_result(&err));
-        }
         let trustline = match claim_trustline(&client, &source, &entry, &preview).await {
             Ok(trustline) => trustline,
             Err(error) => return Ok(claim_error_result(&error)),
@@ -678,16 +666,7 @@ impl WalletServer {
             let checked = match self
                 .classic_witness(
                     stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
-                    stellar_agent_network::cross_check::ClaimWitnessInputs {
-                        source: source_observation,
-                        trustline,
-                        balance: Some(
-                            stellar_agent_network::cross_check::ClaimableBalanceObservation {
-                                balance_id: id.hash(),
-                                entry: Some(entry.clone()),
-                            },
-                        ),
-                    },
+                    claim_witness_inputs(source_observation, trustline, &id, entry.clone()),
                     &candidate,
                     "stellar_claim",
                 )
@@ -796,7 +775,6 @@ impl WalletServer {
                         total_fee_stroops,
                         source_sequence.saturating_add(1),
                         &approval.request,
-                        None,
                     ),
                 ) {
                     Ok(entry) => Some(json!({
@@ -870,10 +848,13 @@ impl WalletServer {
     ///    account, claimable-balance record and current issued-asset trustline. The nonce is verified
     ///    against the clock read after the witness.
     ///
+    /// The policy outcome drives the attestation gate. Claim commits remain
+    /// on the toolset signing denylist and have no gated toolset route.
+    ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — signs and submits.
-    /// - `destructiveHint = true` — submits a transaction on-chain.
+    /// - `readOnlyHint = false`. It signs and submits.
+    /// - `destructiveHint = true`. It submits a transaction on-chain.
     ///
     /// # Errors
     ///
@@ -916,18 +897,6 @@ impl WalletServer {
     async fn stellar_claim_commit(
         &self,
         Parameters(args): Parameters<StellarClaimCommitArgs>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        self.stellar_claim_commit_impl(args).await
-    }
-
-    /// Inner implementation of `stellar_claim_commit`.
-    ///
-    /// The policy outcome drives the attestation gate. Claim commits remain
-    /// on the toolset signing denylist and have no gated toolset route.
-    #[allow(clippy::too_many_lines)]
-    pub(crate) async fn stellar_claim_commit_impl(
-        &self,
-        args: StellarClaimCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         if let Some(result) = self.write_entry_refusal("stellar_claim_commit", None) {
             return Ok(result);
@@ -991,30 +960,14 @@ impl WalletServer {
         // ── Resolve the authoritative source (from the signed envelope) ──────
         // The source used for RPC fetch, signing, and submission MUST come from
         // the HMAC-bound envelope decode, never from caller-supplied args.
-        // Moved ahead of the gate: `dispatch_gate_with_views` below needs the
-        // source's on-chain `account_view` for `minimum_reserve`.
-        let source = match authoritative_args
-            .get("source")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(s) => s.to_owned(),
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not decode a source account",
-                ));
-            }
-        };
-        // Runs BEFORE the account fetch below: `fetch_account` itself parses
-        // `source` via the same strkey check and would otherwise surface a
-        // malformed value as a redacted RPC-error business envelope instead of
-        // this dedicated `invalid_params` protocol error.
-        if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&source) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("invalid source (expected G-strkey): {err}"),
-                None,
-            ));
-        }
+        // It is resolved ahead of the gate because `dispatch_gate_with_views`
+        // below needs the source's on-chain `account_view` for
+        // `minimum_reserve`. The claim decode always sets `source` to the
+        // envelope source's G-strkey and `balance_id_hex72` to its V0 id.
+        let source = authoritative_args["source"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
 
         // ── RPC client ───────────────────────────────────────────────────────
         let client = match self.write_primary_client() {
@@ -1075,15 +1028,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
         let source_sequence = account_view.sequence_number;
 
@@ -1184,19 +1129,11 @@ impl WalletServer {
         };
 
         // ── Parse the authoritative balance id ───────────────────────────────
-        let balance_id_hex72 = match authoritative_args
-            .get("balance_id_hex72")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(s) => s,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not decode a balance id",
-                ));
-            }
-        };
-        let id = match BalanceId::parse(balance_id_hex72) {
+        let id = match BalanceId::parse(
+            authoritative_args["balance_id_hex72"]
+                .as_str()
+                .unwrap_or_default(),
+        ) {
             Ok(id) => id,
             Err(err) => return Ok(claim_error_result(&err)),
         };
@@ -1212,16 +1149,10 @@ impl WalletServer {
         let now_secs = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?
             / 1000;
-        let preview = match ClaimPreview::build(&entry, &source, now_secs) {
-            Ok(p) => p,
-            Err(err) => return Ok(claim_error_result(&err)),
+        let preview = match guarded_preview(&entry, &source, now_secs) {
+            Ok(preview) => preview,
+            Err(answer) => return Ok(answer),
         };
-        if let Err(err) = require_claimant(&preview) {
-            return Ok(claim_error_result(&err));
-        }
-        if let Err(err) = require_predicate_satisfied(&preview) {
-            return Ok(claim_error_result(&err));
-        }
 
         // `account_view`/`source_sequence` were fetched above (ahead of the
         // policy gate) and are reused here for the envelope rebuild.
@@ -1283,16 +1214,7 @@ impl WalletServer {
         let cross_check = match self
             .classic_witness(
                 stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
-                stellar_agent_network::cross_check::ClaimWitnessInputs {
-                    source: source_observation,
-                    trustline,
-                    balance: Some(
-                        stellar_agent_network::cross_check::ClaimableBalanceObservation {
-                            balance_id: id.hash(),
-                            entry: Some(entry.clone()),
-                        },
-                    ),
-                },
+                claim_witness_inputs(source_observation, trustline, &id, entry.clone()),
                 envelope_xdr,
                 "stellar_claim_commit",
             )
@@ -1321,20 +1243,12 @@ impl WalletServer {
         // ── Audit pre-flight (fail-closed) ────────────────────────────────────
         // Proves the profile's audit chain-root key is acquirable BEFORE the
         // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted — a refusal here burns no nonce/replay-window attestation.
+        // submitted, so a refusal here burns no nonce/replay-window attestation.
         // The submission recorder reuses it (not re-acquired) for the
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
 
         // ── Nonce verification + replay window ───────────────────────────────
@@ -1460,6 +1374,9 @@ impl WalletServer {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Commit and preparation envelope builders
+// ─────────────────────────────────────────────────────────────────────────────
+
 /// Rebuilds the operation with accepted bounds before equality and nonce verification.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
@@ -1512,6 +1429,7 @@ impl ClaimPreparation<'_> {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1709,6 +1627,44 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// Base64 key and entry of the claimable balance `00000000cd…cd`, for 1 XLM
+    /// that `source` can claim under `predicate`.
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    fn claimable_balance_ledger(
+        source: &str,
+        predicate: stellar_xdr::ClaimPredicate,
+    ) -> (String, String) {
+        use stellar_xdr::{
+            AccountId, Asset, ClaimableBalanceEntry, ClaimableBalanceEntryExt, ClaimableBalanceId,
+            Claimant, ClaimantV0, Hash, LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance,
+            Limits, PublicKey, Uint256, WriteXdr as _,
+        };
+        let source_pk = stellar_strkey::ed25519::PublicKey::from_string(source)
+            .unwrap()
+            .0;
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xcd; 32]));
+        let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: balance_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id,
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(source_pk))),
+                predicate,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: Asset::Native,
+            amount: 100_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        (key, entry)
+    }
+
     /// `Debug` shows whether the attestation is set and never its value; every
     /// other field prints as usual.
     #[test]
@@ -1744,37 +1700,10 @@ pub(crate) mod tests {
         use crate::tools::common::tests::classic_floor_fixture::{
             FloorCase, McpFloorFixture, extract_prepared,
         };
-        use stellar_xdr::{
-            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
-            ClaimableBalanceId, Claimant, ClaimantV0, Hash, LedgerEntryData, LedgerKey,
-            LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
-        };
-
         let seed = [0x63; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
-        let source_pk = stellar_strkey::ed25519::PublicKey::from_string(&source)
-            .unwrap()
-            .0;
-        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xcd; 32]));
-        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
-            balance_id: balance_id.clone(),
-        })
-        .to_xdr_base64(Limits::none())
-        .unwrap();
-        let cb_entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
-            balance_id,
-            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
-                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(source_pk))),
-                predicate: ClaimPredicate::Unconditional,
-            })]
-            .try_into()
-            .unwrap(),
-            asset: Asset::Native,
-            amount: 100_000_000,
-            ext: ClaimableBalanceEntryExt::V0,
-        })
-        .to_xdr_base64(Limits::none())
-        .unwrap();
+        let (cb_key, cb_entry) =
+            claimable_balance_ledger(&source, stellar_xdr::ClaimPredicate::Unconditional);
         let balance_id_hex72 = format!("00000000{}", "cd".repeat(32));
 
         for case in FloorCase::ALL {
@@ -1835,5 +1764,59 @@ pub(crate) mod tests {
             let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
             assert_eq!(code, case.expected_code(), "commit {case:?}: {text}");
         }
+    }
+
+    /// `stellar_claim` checks the predicate on the clock sample its nonce
+    /// carries. Every wall-clock read advances 1 ms; a calibration prepare
+    /// finds the nonce sample, and two more put it on each side of a
+    /// `BeforeAbsoluteTime` boundary.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    async fn prepare_checks_the_predicate_on_the_nonce_sample() {
+        use crate::tools::common::tests::classic_floor_fixture::{
+            McpFloorFixture, extract_prepared,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        use stellar_xdr::ClaimPredicate;
+
+        async fn prepare(label: &str, predicate: ClaimPredicate, start_ms: u64) -> CallToolResult {
+            let seed = [0x64; 32];
+            let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+            let ledger = vec![claimable_balance_ledger(&source, predicate)];
+            let f =
+                McpFloorFixture::new(format!("mcp-claim-sample-{label}"), seed, &[], ledger).await;
+            let next = Arc::new(AtomicU64::new(start_ms));
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    Ok(next.fetch_add(1, Ordering::SeqCst))
+                }),
+            ));
+            let args = json!({
+                "chain_id": "stellar:testnet",
+                "balance_id": format!("00000000{}", "cd".repeat(32)),
+                "source_account": f.source,
+            });
+            let args = serde_json::from_value(args).unwrap();
+            f.server.call_stellar_claim(args).await.unwrap()
+        }
+
+        let start = now_unix_ms().unwrap();
+        let calibration = prepare("calibration", ClaimPredicate::Unconditional, start).await;
+        let reads =
+            extract_prepared(&calibration).expires_at_unix_ms - DEFAULT_NONCE_TTL_MS - start;
+        let boundary = (start / 1000 + 60) * 1000;
+        let before = ClaimPredicate::BeforeAbsoluteTime(i64::try_from(boundary / 1000).unwrap());
+        let last = prepare("last", before.clone(), boundary - 1 - reads).await;
+        let nonce_ms = extract_prepared(&last).expires_at_unix_ms - DEFAULT_NONCE_TTL_MS;
+        assert_eq!(nonce_ms, boundary - 1);
+        let at = prepare("at", before, boundary - reads).await;
+        let (code, _, text) = crate::tools::common::assert_business_envelope(&at);
+        assert_eq!(code, "claim.predicate_not_satisfied", "{text}");
     }
 }

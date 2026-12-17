@@ -16,8 +16,8 @@ use crate::server::WalletServer;
 use crate::tools::common::{
     CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
     commit_envelope_and_verify_nonce, commit_path_error_result, hash_to_lower_hex,
-    ledger_err_result, nonce_id_prefix, redacted_wallet_error_envelope, total_classic_fee_stroops,
-    validate_g_strkey, validate_payment_destination, verify_attestation_gate,
+    ledger_err_result, nonce_id_prefix, total_classic_fee_stroops, validate_g_strkey,
+    validate_payment_destination, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpMemoTextArgument;
 use stellar_agent_core::amount::StellarAmount;
@@ -388,11 +388,8 @@ fn memo_json(memo: &Memo) -> serde_json::Value {
     match memo {
         Memo::None => json!({ "type": "none" }),
         Memo::Text(t) => {
-            // Invariant: JSON deserialization only produces valid UTF-8 strings;
-            // the memo_text argument originates from serde_json deserialization
-            // of the tool call args, so the bytes are always valid UTF-8.
-            // `from_utf8` (not `from_utf8_lossy`) is used to avoid silently
-            // substituting U+FFFD for any forged-byte path.
+            // The text is UTF-8 because it comes from the parsed `memo_text`
+            // argument.
             let text = std::str::from_utf8(t.as_slice()).unwrap_or("<invalid-utf8>");
             json!({ "type": "text", "value": text })
         }
@@ -556,10 +553,8 @@ fn resolve_payment_amount(
             )
         }),
         (None, Some(raw)) => {
-            // Non-negativity is enforced here by parsing into `u64` (the
-            // bound the field's Rust type used to carry before it became a
-            // decimal string); the `<= i64::MAX` bound is then enforced
-            // explicitly by the `i64::try_from` below.
+            // Parsing into `u64` rejects negative values; the `i64::try_from`
+            // below enforces the `<= i64::MAX` bound.
             let stroops =
                 crate::tools::amount_wire::parse_stroops_u64_field("amount_in_stroops", &raw)?;
             if stroops == 0 {
@@ -577,7 +572,7 @@ fn resolve_payment_amount(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WalletServer — approval-spine helpers
+// WalletServer approval-spine helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The internal-error prefix of a direct payment queueing failure.
@@ -813,13 +808,7 @@ impl WalletServer {
             };
             let now = match now_unix_ms() {
                 Ok(now) => now,
-                Err(error) => {
-                    return Ok(super::common::ledger_err_result(
-                        &stellar_agent_core::error::WalletError::WalletState(
-                            stellar_agent_core::error::WalletStateError::clock_error(&error),
-                        ),
-                    ));
-                }
+                Err(error) => return Ok(super::common::policy_clock_result(&error)),
             };
             let prepared = self.prepared_payments.lock().await;
             let Some(prepared) = prepared.get(&nonce.to_base64()).filter(|entry| {
@@ -1026,13 +1015,7 @@ impl WalletServer {
                 })
         };
         if consumed {
-            let now = now_unix_ms().map_err(|error| {
-                super::common::ledger_err_result(
-                    &stellar_agent_core::error::WalletError::WalletState(
-                        stellar_agent_core::error::WalletStateError::clock_error(&error),
-                    ),
-                )
-            })?;
+            let now = now_unix_ms().map_err(|error| super::common::policy_clock_result(&error))?;
             if now < expires {
                 return Err(super::common::nonce_replayed_error_result());
             }
@@ -1252,7 +1235,7 @@ impl WalletServer {
     /// XLM and non-native asset payments.
     ///
     /// The tool runs SEP-29 `config.memo_required` enforcement against the
-    /// destination account at simulate time — before minting a nonce or
+    /// destination account at simulate time, before minting a nonce or
     /// returning the envelope.  If the destination requires a memo and none
     /// is provided, the tool returns `validation.memo_required`.
     ///
@@ -1265,8 +1248,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false` — does NOT submit a transaction.
+    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
+    /// - `destructiveHint = false`. It does NOT submit a transaction.
     ///
     /// # Nonce binding
     ///
@@ -1400,22 +1383,11 @@ impl WalletServer {
             args.memo_return_hex.as_deref(),
         ) {
             Ok(parsed) => parsed,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
         };
         policy_memo.insert_policy_fields(&mut args_value);
         let memo_present = !matches!(memo, Memo::None);
 
-        // ── Fetch source account state ────────────────────────────────────────
-        // For non-native payments, also fetch the source trustline in the SAME
-        // batched getLedgerEntries call (one RPC round-trip for account + trustline).
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
@@ -1497,6 +1469,8 @@ impl WalletServer {
             vec![asset.clone()]
         };
 
+        // For non-native payments, the source trustline is fetched in the SAME
+        // batched getLedgerEntries call (one RPC round-trip for account + trustline).
         let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
             &self.sequence_floor,
             &client,
@@ -1507,15 +1481,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
 
         // ── Dispatch gate (with policy views) ─────────────────────────────────
@@ -1599,31 +1565,24 @@ impl WalletServer {
         // Non-native path: check XLM fee affordability first, then trustline
         // existence + trustline balance ≥ amount.  Both paths use the full
         // subentry-aware available balance formula.
-        if matches!(asset, Asset::Native) {
-            // Native XLM payment: full subentry-aware balance check.
-            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-            // saturating_sub: under-reserved accounts yield available = 0, which
-            // fails the available < required check as InsufficientBalance, not
-            // internal_error.
-            let available = native_balance_stroops.saturating_sub(source_reserves);
-            let required = amount_stroops_i64.checked_add(fee_stroops).ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: amount + fee overflow i64", None)
-            })?;
-            if available < required {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: available.to_string(),
-                        need: required.to_string(),
-                    },
-                )));
+        let credit_code = match &asset {
+            Asset::Native => None,
+            Asset::Credit { code, .. } => Some(code.clone()),
+            // Non-exhaustive: future Asset variants (e.g. LP shares) must not
+            // silently surface as XLM; warn and surface as "unknown" so the
+            // trustline and balance checks use a visibly wrong code rather than
+            // masking the gap.
+            other => {
+                tracing::warn!(asset = ?other, "unsupported asset variant in pre-flight; surfacing as `unknown`");
+                Some("unknown".to_owned())
             }
-        } else {
+        };
+        if let Some(asset_code) = credit_code {
             // Non-native payment.
             //
             // Step 1: check XLM fee affordability.  Fees are always paid in XLM
             // regardless of the payment asset; if the source cannot afford the fee
-            // the transaction will fail on-chain anyway — surface early as XLM error.
+            // the transaction will fail on-chain anyway, so it surfaces early as an XLM error.
             let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
             // saturating_sub: under-reserved accounts yield available_native = 0,
             // which correctly surfaces as InsufficientBalance (XLM fee).
@@ -1642,23 +1601,6 @@ impl WalletServer {
             // `account_view.balances[1..]` contains exactly 0 or 1 trustline
             // entry because we requested exactly 1 asset in `trustline_request`.
             // 0 entries means the account has no trustline for this asset.
-            let asset_code = match &asset {
-                Asset::Credit { code, .. } => code.clone(),
-                // Asset::Native is handled in the outer if-branch above. Kept
-                // explicit (instead of folding into the wildcard) so adding a
-                // future wildcard arm cannot silently re-introduce a
-                // mis-classification of Native as a non-native asset.
-                Asset::Native => unreachable!("native handled in if-branch above"),
-                // Non-exhaustive: future Asset variants (e.g. LP shares) must not
-                // silently surface as XLM; warn and surface as "unknown" so the
-                // trustline and balance checks use a visibly wrong code rather than
-                // masking the gap.
-                other => {
-                    tracing::warn!(asset = ?other, "unsupported asset variant in pre-flight; surfacing as `unknown`");
-                    "unknown".to_owned()
-                }
-            };
-
             if account_view.balances.len() < 2 {
                 // No trustline for this asset.
                 return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
@@ -1684,25 +1626,33 @@ impl WalletServer {
                     },
                 )));
             }
+        } else {
+            // Native XLM payment: full subentry-aware balance check.
+            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
+            // saturating_sub: under-reserved accounts yield available = 0, which
+            // fails the available < required check as InsufficientBalance, not
+            // internal_error.
+            let available = native_balance_stroops.saturating_sub(source_reserves);
+            let required = amount_stroops_i64.checked_add(fee_stroops).ok_or_else(|| {
+                rmcp::ErrorData::internal_error("internal_error: amount + fee overflow i64", None)
+            })?;
+            if available < required {
+                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
+                    stellar_agent_core::LedgerError::InsufficientBalance {
+                        asset: "XLM".to_owned(),
+                        have: available.to_string(),
+                        need: required.to_string(),
+                    },
+                )));
+            }
         }
 
         // Preparation applies the primary memo gate before building the envelope.
         if let Err(err) = check_memo_required(&client, &args.destination, memo_present).await {
-            let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-            let json = envelope
-                .to_json_pretty()
-                .unwrap_or_else(|_| String::from("{}"));
-            let mut result = CallToolResult::success(vec![Content::text(json)]);
-            result.is_error = Some(true);
-            return Ok(result);
+            return Ok(crate::tools::common::endpoint_refusal_result(&err));
         }
 
         // ── Build unsigned envelope ───────────────────────────────────────────
-        // Pass `source_sequence` (the current on-chain value) directly.
-        // `stellar_baselib::TransactionBuilder::build` calls
-        // `Account::increment_sequence_number` internally.
-        // An explicit +1 here would produce CURRENT+2 → TxBadSeq.
-        // `amount_stroops_i64` is captured earlier in the pre-flight block.
         let preparation = PayPreparation {
             server: self,
             args: &args,
@@ -1848,10 +1798,10 @@ impl WalletServer {
                 "code": code,
                 "issuer": issuer,
             }),
-            // Non-exhaustive forward-compat wildcard.  If a new Asset variant
-            // (e.g. Asset::LiquidityPool) is added in a stellar-baselib upgrade
-            // without a matching arm here, this log line fires as a visibility
-            // signal for the operator.
+            // Non-exhaustive forward-compat wildcard.  If a new variant
+            // (e.g. Asset::LiquidityPool) is added to
+            // `stellar_agent_network::builder::Asset` without a matching arm
+            // here, this log line fires as a visibility signal for the operator.
             _ => {
                 tracing::warn!(
                     asset_type = ?asset,
@@ -2203,21 +2153,14 @@ impl WalletServer {
         };
         // ── Re-derive authoritative args from HMAC-bound envelope_xdr ────────
         //
-        // The policy engine MUST evaluate the fields that are actually encoded
-        // in the nonce-bound XDR envelope — not the caller-supplied args.  An
-        // attacker who mutates args between simulate and commit would otherwise
-        // subvert the policy decision even though the HMAC + divergence checks
-        // catch the tampered envelope later.
+        // The policy engine evaluates the fields encoded in the nonce-bound
+        // XDR envelope, not the caller-supplied args.
         //
         // Failure modes:
         // - XDR decode failure → `simulation.divergence` (covers base64 errors,
         //   malformed XDR, wrong op count, op-kind mismatch).
         // - Every memo kind keeps its exact signed value in policy facts.
         //   The envelope rebuild also checks the caller's memo against the XDR.
-        //
-        // The `chain_id` field is not encoded in XDR; it is injected from
-        // `args.chain_id` after the decode.  The CAIP-2 check in dispatch_gate
-        // validates it against the profile.
         let mut authoritative_args =
             match decode_authoritative_args(envelope_xdr, "stellar_pay_commit") {
                 Ok(a) => a,
@@ -2238,10 +2181,8 @@ impl WalletServer {
         authoritative_args["chain_id"] = serde_json::Value::String(args.chain_id.clone());
 
         // ── Validate strkeys: a G source and a G or M destination ────────────
-        // Runs BEFORE the account fetch below: `fetch_account` itself parses
-        // `args.source` and the destination base via the same strkey check and
-        // would otherwise surface a malformed value as a redacted RPC-error
-        // business envelope instead of this dedicated `invalid_params` error.
+        // Runs BEFORE the account fetch below, so a malformed source or
+        // destination answers `invalid_params` before any RPC read.
         validate_g_strkey(&args.source, "source")?;
         let destination = validate_payment_destination(&args.destination, "destination")?;
 
@@ -2304,15 +2245,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
         let source_sequence = account_view.sequence_number;
 
@@ -2520,10 +2453,6 @@ impl WalletServer {
         // `account_view`/`source_sequence`/`client` were fetched above (ahead of
         // the policy gate) and are reused here for the envelope rebuild.
         // A matched floor has its own observed source read for policy.
-        // Pass `source_sequence` (current on-chain
-        // value) directly: `stellar_baselib::TransactionBuilder::build`
-        // auto-increments via `Account::increment_sequence_number`; an explicit
-        // +1 produces CURRENT+2 → TxBadSeq.
 
         let total_fee_from_envelope = match authoritative_args
             .get("total_fee_stroops")
@@ -2538,11 +2467,7 @@ impl WalletServer {
                 ));
             }
         };
-        let fee_per_op_stroops = total_fee_from_envelope
-            .checked_div(CLASSIC_SINGLE_OPERATION_COUNT)
-            .ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
-            })?;
+        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
         if let Err(err) = self.check_write_fee(
             fee_per_op_stroops,
             stellar_agent_core::error::FeeSource::Envelope,
@@ -2569,17 +2494,16 @@ impl WalletServer {
             return Ok(result);
         }
 
-        // `Asset::parse` accepted the authoritative asset above under the same
-        // code and issuer rules, so these refusals answer with its code.
-        let unparseable_asset = || {
-            Ok(crate::tools::common::business_error_result(
-                "validation.asset_invalid",
-                "the asset in envelope_xdr could not be parsed as an asset identity",
-            ))
-        };
+        // `Asset::parse` accepted the asset above under the same code and
+        // issuer rules, so this refusal answers with its code.
         let witness_asset = match asset.to_canonical() {
             Ok(asset) => asset,
-            Err(_) => return unparseable_asset(),
+            Err(_) => {
+                return Ok(crate::tools::common::business_error_result(
+                    "validation.asset_invalid",
+                    "the asset in envelope_xdr could not be parsed as an asset identity",
+                ));
+            }
         };
         let source_observation =
             match stellar_agent_network::cross_check::AccountObservation::from_view(&account_view) {
@@ -2603,15 +2527,6 @@ impl WalletServer {
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
 
-        // ── Nonce verification + replay window ────────────────────────────────
-        //
-        // verify_attestation_gate runs before the nonce parse (see its call
-        // site above), so the attestation gate fires before this nonce
-        // HMAC+replay step.
-        //
-        // Running AFTER the attestation gate means the nonce is only consumed
-        // when the approval has been verified.  This prevents replay-window
-        // pollution by unauthenticated callers.
         let now_ms = match now_unix_ms() {
             Ok(now_ms) => now_ms,
             Err(error) => return Ok(super::common::policy_clock_result(&error)),
@@ -2620,20 +2535,12 @@ impl WalletServer {
         // ── Audit pre-flight (fail-closed) ────────────────────────────────────
         // Proves the profile's audit chain-root key is acquirable BEFORE the
         // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted — a refusal here burns no nonce/replay-window attestation.
+        // submitted, so a refusal here burns no nonce/replay-window attestation.
         // The submission recorder reuses it (not re-acquired) for the
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
         };
 
         // The grant lease holds off every grant and installation writer from
@@ -2647,10 +2554,6 @@ impl WalletServer {
             None => None,
         };
 
-        // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
-        // Same split-phase pattern as stellar_create_account_commit; all wire
-        // codes and indistinguishability invariants are preserved inside the
-        // shared helper.
         if let Err(e) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -2767,7 +2670,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 /// Rebuilds the operation with accepted bounds before equality and nonce verification.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
@@ -2787,6 +2689,8 @@ pub(super) fn rebuild_commit(
 
 // Fresh protection bounds and explicit deadlines share the actual network context.
 // Stored preparation bytes bypass the builder and its clock.
+// `sequence` is the source's current on-chain sequence; the built envelope
+// carries `sequence + 1` because the builder increments it.
 struct PayPreparation<'a> {
     server: &'a WalletServer,
     args: &'a StellarPayArgs,
@@ -2846,6 +2750,7 @@ impl PayPreparation<'_> {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 

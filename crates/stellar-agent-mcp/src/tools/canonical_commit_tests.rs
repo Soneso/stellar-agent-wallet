@@ -2530,6 +2530,36 @@ async fn canonical_commits_repeat_the_ledger_gates() {
     .await;
 }
 
+/// A canonical trustline commit refuses a malformed `from` with the
+/// `invalid_params` protocol error, and one naming another account matches
+/// no intent under the id and refuses `operation.business_id_conflict`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_trustline_commit_checks_from() {
+    let run = ClassicRun::allowed(Tool::Trustline).await;
+    let mut args = nonce_free(&run);
+    args["from"] = json!("not-a-valid-g-strkey");
+    let error = run.commit_raw(args).await.unwrap_err();
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        error
+            .message
+            .starts_with("invalid from (expected G-strkey):"),
+        "{error:?}"
+    );
+    let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+    let mut args = nonce_free(&run);
+    args["from"] = json!(other);
+    let refused = run.commit_with(args).await;
+    assert_eq!(
+        refused["error"]["code"], "operation.business_id_conflict",
+        "{refused}"
+    );
+    assert_eq!(run.control.count("sendTransaction"), 0);
+}
+
 /// A canonical refusal reaches the MCP result with its wire code: a claim
 /// whose balance amount changed after the preparation renders
 /// `simulation.divergence` and nothing is minted or sent; a business id
