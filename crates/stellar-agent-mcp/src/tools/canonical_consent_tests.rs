@@ -16,7 +16,7 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     let mut first = start(); let mut stale = start();
     for (operation, amount) in [(&mut first, 10), (&mut stale, 20)] {
         let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_mainnet_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
-        operation.preparation = Some(Preparation::Canonical { intent: Box::new(intent), decision: stellar_agent_core::audit_log::PolicyDecision::Allow, rule_ttl_ms: None });
+        operation.preparation = ClassicPreparation::Staged(Preparation::Canonical { intent: Box::new(intent), decision: stellar_agent_core::audit_log::PolicyDecision::Allow, rule_ttl_ms: None });
     }
     let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
     let winner = server.prepared_envelope(Some(&first), OperationTool::StellarClaim, OperationKind::Claim, xdr.clone()).unwrap();
@@ -112,7 +112,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
     )
     .unwrap();
     assert_ne!(other_candidate, stored);
-    operation.preparation = Some(Preparation::Canonical {
+    operation.preparation = ClassicPreparation::Staged(Preparation::Canonical {
         intent: Box::new(intent),
         decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
         rule_ttl_ms: None,

@@ -3706,9 +3706,9 @@ async fn admission_failures_record_nothing_and_recover() {
     signed(&fx.sign_with(xdr, proof).await);
 }
 
-/// An approval directory that cannot be created returns
-/// `approval.store_error` on the protocol channel for the stored shapes and
-/// signs nothing.
+/// An approval directory that cannot be created or a store file that cannot be
+/// read returns `approval.store_error` on the protocol channel for the stored
+/// shapes and signs nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -3728,6 +3728,38 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
         destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
         starting_balance: 2 * XLM,
     });
+    for xdr in [
+        fx.tx(vec![create.clone()]),
+        fx.tx(vec![usdc_trustline(XLM)]),
+    ] {
+        let error = fx
+            .server
+            .call_stellar_sep43_sign_transaction(Sep43SignTransactionArgs {
+                chain_id: "stellar:testnet".into(),
+                transaction_xdr: xdr,
+                network_passphrase: None,
+                address: None,
+                approval_nonce: None,
+                approval_attestation: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("approval.store_error: approval dir create_all failed: "),
+            "{}",
+            error.message
+        );
+    }
+    let bad_dir = fx.dir.path().join("bad-store-dir");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(
+        bad_dir.join(format!("{}.toml", fx.server.profile_name_for_approval())),
+        "not valid = [toml",
+    )
+    .unwrap();
+    fx.server.set_approval_dir_for_test(bad_dir);
     for xdr in [fx.tx(vec![create]), fx.tx(vec![usdc_trustline(XLM)])] {
         let error = fx
             .server
@@ -3742,7 +3774,9 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
             .await
             .unwrap_err();
         assert!(
-            error.message.starts_with("approval.store_error: "),
+            error
+                .message
+                .starts_with("approval.store_error: approval store open failed: "),
             "{}",
             error.message
         );

@@ -635,7 +635,7 @@ impl WalletServer {
             Some(self.context.network_passphrase()),
             Some(submit.chain_id),
             submit.secondary_rpc,
-            Some(crate::tools::common::submit_timeout(&self.profile)),
+            Some(self.profile.submit_timeout()),
         );
         // Thread the shared confirmed-sequence floor so this adapter's own
         // account fetch benefits from the same bounded catch-up poll the

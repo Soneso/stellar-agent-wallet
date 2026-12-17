@@ -965,8 +965,13 @@ impl WalletServer {
                     grant,
                     outer,
                 };
-                self.route_to_gated_commit(tool_name, toolset_args, envelope_xdr, context)
-                    .await
+                self.route_to_gated_commit(
+                    tool_name,
+                    toolset_args,
+                    Some(envelope_xdr),
+                    Some(context),
+                )
+                .await
             }
         }
     }
@@ -1068,26 +1073,27 @@ impl WalletServer {
         }
     }
 
-    /// Routes a verified invocation to the shared payment commit handler.
+    /// Routes a verified gated invocation to its commit handler.
     /// Argument injection finishes before the dangerous-key check.
     async fn route_to_gated_commit(
         &self,
         tool_name: &'static str,
         toolset_args: &StellarToolsetInvokeArgs,
-        envelope_xdr: String,
-        context: super::pay::ToolsetPaymentContext,
+        envelope_xdr: Option<String>,
+        context: Option<super::pay::ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Build the full tool args, injecting chain_id and envelope_xdr.
+        // Build the full tool args, injecting chain_id and optional envelope_xdr.
         let chain_id = toolset_args.chain_id.as_deref().unwrap_or("");
         let mut tool_args = match &toolset_args.args {
             serde_json::Value::Object(m) => m.clone(),
             _ => serde_json::Map::new(),
         };
-        // Ensure envelope_xdr is in the args.
-        tool_args.insert(
-            "envelope_xdr".to_owned(),
-            serde_json::Value::String(envelope_xdr),
-        );
+        if let Some(envelope_xdr) = envelope_xdr {
+            tool_args.insert(
+                "envelope_xdr".to_owned(),
+                serde_json::Value::String(envelope_xdr),
+            );
+        }
         if !chain_id.is_empty() {
             tool_args.insert(
                 "chain_id".to_owned(),
@@ -1105,23 +1111,22 @@ impl WalletServer {
         // harmless until it reaches the deserialisation boundary.
         //
         // MUTATION-BEFORE-GUARD INVARIANT:
-        // All mutation of tool_args has completed above (envelope_xdr insertion
-        // and chain_id injection).  The validated `tool_args_value` is the EXACT
-        // Value moved into dispatch below; no insert, merge, or serde round-trip
-        // occurs between this guard and route_to_gated_tool / from_value::<StellarPayCommitArgs>.
+        // All mutation of tool_args has completed above (optional envelope_xdr
+        // insertion and chain_id injection).  The validated `tool_args_value` is
+        // the EXACT Value moved into dispatch below; no insert, merge, or serde
+        // round-trip occurs between this guard and route_to_gated_tool.
         //
-        // The money-bearing fields (destination, asset, amount) are decoded from
-        // envelope_xdr BEFORE this guard runs (in route_to_gated_resolver above).
-        // Those fields come from XDR decode, not from the raw args map; the guard
-        // here covers the remaining case where a dangerous key transits the args map
-        // into from_value (defence in depth).
+        // On the payment path, the money-bearing fields (destination, asset,
+        // amount) are decoded from envelope_xdr BEFORE this guard runs (in
+        // route_to_gated_resolver above).  Those fields come from XDR decode,
+        // not from the raw args map; the guard here covers the remaining case
+        // where a dangerous key transits the args map into from_value (defence
+        // in depth).
         stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
             rmcp::ErrorData::invalid_params(format!("toolset.args_validation: {e}"), None)
         })?;
 
-        // Route to stellar_pay_commit via the gated routing arm.
-        // The tool_name here is "stellar_pay_commit" (a &'static str constant).
-        self.route_to_gated_tool(tool_name, tool_args_value, Some(context))
+        self.route_to_gated_tool(tool_name, tool_args_value, context)
             .await
     }
 
@@ -1270,38 +1275,10 @@ impl WalletServer {
         )? {
             GatedResolution::Refusal(result) => Ok(result),
             GatedResolution::Resolved { tool_name, .. } => {
-                self.route_to_gated_commit_rule_create(tool_name, toolset_args)
+                self.route_to_gated_commit(tool_name, toolset_args, None, None)
                     .await
             }
         }
-    }
-
-    /// Routes to `stellar_rule_create_commit` with the per-proposal
-    /// `RuleProposalSimulated` approval FORCED ON UNCONDITIONALLY.
-    async fn route_to_gated_commit_rule_create(
-        &self,
-        tool_name: &'static str,
-        toolset_args: &StellarToolsetInvokeArgs,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let chain_id = toolset_args.chain_id.as_deref().unwrap_or("");
-        let mut tool_args = match &toolset_args.args {
-            serde_json::Value::Object(m) => m.clone(),
-            _ => serde_json::Map::new(),
-        };
-        if !chain_id.is_empty() {
-            tool_args.insert(
-                "chain_id".to_owned(),
-                serde_json::Value::String(chain_id.to_owned()),
-            );
-        }
-        let tool_args_value = serde_json::Value::Object(tool_args);
-
-        stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
-            rmcp::ErrorData::invalid_params(format!("toolset.args_validation: {e}"), None)
-        })?;
-
-        self.route_to_gated_tool(tool_name, tool_args_value, None)
-            .await
     }
 }
 

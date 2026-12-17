@@ -14,11 +14,10 @@
 //! reconstructs the stored request and checks its digest before
 //! `stellar_rule_create_commit` verifies the operator's HMAC
 //! attestation over that digest (via the dedicated
-//! `PendingApprovalStore::verify_rule_proposal_gate`; the shared pay/claim
-//! `verify_attestation_gate` is NOT used here and its `other =>` fallback
-//! rejects this kind). After consent drains and signer acquisition,
-//! the coordinator runs local preflight, persists both markers and the consumed
-//! tombstone, releases both locks, and calls the existing installation engine.
+//! `PendingApprovalStore::verify_rule_proposal_gate`). After consent drains
+//! and signer acquisition, the coordinator runs local preflight, persists both
+//! markers and the consumed tombstone, releases both locks, and calls the
+//! existing installation engine.
 //!
 //! # Why no envelope_xdr / nonce_mint
 //!
@@ -895,7 +894,6 @@ impl WalletServer {
             build_rule_definition(&args, context, self)?;
         check_auth_rule_ids(&args.auth_rule_ids)?;
 
-        // ── Dispatch gate ──────────────────────────────────────────────────────
         let args_value = json!({
             "chain_id": &args.chain_id,
             "smart_account": &args.smart_account,
@@ -915,6 +913,7 @@ impl WalletServer {
             ));
         }
 
+        // ── Dispatch gate ──────────────────────────────────────────────────────
         let dispatch_outcome = match self
             .dispatch_gate("stellar_rule_create", &args_value, &args.chain_id)
             .await
@@ -1158,7 +1157,6 @@ impl WalletServer {
                 ));
             }
 
-            // ── Dispatch gate ──────────────────────────────────────────────────────
             let args_value = json!({
                 "chain_id": &args.chain_id,
                 "approval_nonce": &args.approval_nonce,
@@ -1178,6 +1176,7 @@ impl WalletServer {
                 ));
             }
 
+            // ── Dispatch gate ──────────────────────────────────────────────────────
             if let Err(e) = self
                 .dispatch_gate("stellar_rule_create_commit", &args_value, &args.chain_id)
                 .await
@@ -1655,17 +1654,11 @@ impl WalletServer {
         self.stellar_rule_create(Parameters(args)).await
     }
 
-    /// Routes to `stellar_rule_create_commit` with the per-action
-    /// `RuleProposalSimulated` approval required unconditionally.
-    ///
-    /// Unlike the pay/claim toolset-gated wrappers, no "synthesise a fresh
-    /// pending approval if the agent doesn't already have one" branch is
-    /// needed here: `stellar_rule_create` ALWAYS persists a
-    /// `RuleProposalSimulated` entry regardless of the propose-time policy
-    /// outcome (`approval_nonce` is a REQUIRED field with no `envelope_xdr`
-    /// fallback; see [`StellarRuleCreateCommitArgs`] docs). The supplied nonce
-    /// must identify a live stored proposal; missing and consumed entries
-    /// retain their normal refusals.
+    /// Invoke `stellar_rule_create_commit` by value, bypassing the rmcp
+    /// transport layer. Used by the toolset-invocation routing path
+    /// (`tools/toolsets.rs`). `stellar_rule_create_commit` verifies the
+    /// per-proposal `RuleProposalSimulated` attestation for the supplied
+    /// `approval_nonce`.
     ///
     /// # Errors
     ///
@@ -3324,8 +3317,7 @@ mod tests {
         let (server, _dir) = test_server();
 
         let nonce = insert_rule_proposal_entry(&server, "stellar:testnet", None, DEFAULT_TTL_MS);
-        // Calls the PUBLIC handler (`stellar_rule_create_commit`), not
-        // `_impl` directly — this is the exact path a real MCP client uses.
+        // Calls the MCP handler `call_stellar_rule_create_commit`, the path a real MCP client uses.
         let result = server
             .call_stellar_rule_create_commit(commit_args("stellar:testnet", nonce))
             .await;

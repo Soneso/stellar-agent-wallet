@@ -1158,24 +1158,11 @@ impl WalletServer {
         // policy gate) and are reused here for the envelope rebuild.
         // A matched floor has its own observed source read for policy.
 
-        let total_fee_from_envelope = match authoritative_args
-            .get("total_fee_stroops")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|fee| u32::try_from(fee).ok())
-        {
-            Some(f) => f,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not contain a valid fee",
-                ));
-            }
-        };
-        let fee_per_op_stroops = total_fee_from_envelope
-            .checked_div(CLASSIC_SINGLE_OPERATION_COUNT)
-            .ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
-            })?;
+        let fee_per_op_stroops =
+            match crate::tools::common::single_op_fee_per_op_stroops(&authoritative_args) {
+                Ok(fee) => fee,
+                Err(result) => return Ok(result),
+            };
 
         // Protected rebuilds validate and copy presented bounds; standard rebuilds
         // remain unbounded. Equality precedes the nonce binding to original bytes.
@@ -1401,31 +1388,32 @@ struct ClaimPreparation<'a> {
 }
 
 impl ClaimPreparation<'_> {
-    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
-        let error =
-            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
-        let mut builder = ClassicOpBuilder::new(
-            self.source,
-            self.sequence,
-            self.server.context.network_passphrase(),
-            self.fee,
-        );
+    fn common(&self) -> crate::tools::common::ClassicPreparationBuilder<'_> {
+        crate::tools::common::ClassicPreparationBuilder {
+            server: self.server,
+            source: self.source,
+            sequence: self.sequence,
+            fee: self.fee,
+        }
+    }
+
+    fn add_op(&self, builder: &mut ClassicOpBuilder) -> Result<(), rmcp::ErrorData> {
         builder
             .claim_claimable_balance(&self.id.to_hex64())
-            .map_err(error)?;
-        builder
-            .with_protection_deadline(self.server.security_profile().protection_requirements())
-            .map_err(error)?;
-        Ok(builder)
+            .map(drop)
+            .map_err(|err| {
+                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            })
+    }
+
+    #[cfg(test)]
+    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        self.common().builder(|builder| self.add_op(builder))
     }
 
     fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
-        match stored {
-            Some(stored) => Ok(stored.to_owned()),
-            None => self.builder()?.build().map_err(|err| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            }),
-        }
+        self.common()
+            .assemble(stored, |builder| self.add_op(builder))
     }
 }
 

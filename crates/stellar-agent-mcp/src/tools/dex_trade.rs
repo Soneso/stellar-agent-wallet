@@ -372,7 +372,7 @@ impl WalletServer {
             }
         };
 
-        let timeout = crate::tools::common::submit_timeout(&self.profile);
+        let timeout = self.profile.submit_timeout();
 
         // ── Construct DefiAdapterCtx with full submit context ─────────────────
         // The pin is a synthetic DefiContractPin carrying the router address and

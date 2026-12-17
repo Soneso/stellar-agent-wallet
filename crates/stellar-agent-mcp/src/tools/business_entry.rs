@@ -40,12 +40,21 @@ pub(crate) struct ClassicOperation {
     business_id: BusinessId,
     /// The binding the record opens with. A canonical preparation learns its
     /// payload and decision only after the account reads and the policy
-    /// gate, so [`WalletServer::stage_canonical`] sets it before the open.
-    preparation: Option<Preparation>,
-    /// The base facts a canonical lookup took, which the staged intent
-    /// keeps.
-    canonical: Option<CanonicalBase>,
+    /// gate, so [`WalletServer::stage_canonical`] transitions it from
+    /// [`ClassicPreparation::Unstaged`] to [`ClassicPreparation::Staged`]
+    /// before the open.
+    preparation: ClassicPreparation,
     resume: Option<OperationHandle>,
+}
+
+/// The staging state of a [`ClassicOperation`].
+#[derive(Debug)]
+enum ClassicPreparation {
+    /// Base facts captured at lookup before [`WalletServer::stage_canonical`]
+    /// builds the lasting canonical intent.
+    Unstaged(CanonicalBase),
+    /// The staged preparation ready to open a durable record.
+    Staged(Preparation),
 }
 
 /// The source, fee choice and memo of a canonical preparation, with the
@@ -101,23 +110,15 @@ pub(crate) struct PreparedEnvelope {
 impl ClassicOperation {
     /// Whether this call builds or resumes a canonical intent.
     pub(crate) fn is_canonical_candidate(&self) -> bool {
-        self.resume.as_ref().map_or(
-            self.canonical.is_some() || self.stages_canonical(),
-            |handle| {
-                handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical
-            },
-        )
+        self.resume
+            .as_ref()
+            .is_none_or(|handle| handle.intent().kind() == SlotKind::Canonical)
     }
 
     /// The envelope a waiting record holds, which the preparation returns
     /// in place of a new build.
     pub(crate) fn stored_envelope(&self) -> Option<&str> {
         self.resume.as_ref().and_then(OperationHandle::envelope_xdr)
-    }
-
-    /// Whether the record this preparation opens holds a canonical intent.
-    pub(crate) fn stages_canonical(&self) -> bool {
-        matches!(self.preparation, Some(Preparation::Canonical { .. }))
     }
 }
 
@@ -200,8 +201,8 @@ pub(crate) trait InboxWrite {
     /// Stores `entry`, which [`Self::build`] returned.
     fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, Self::Error>;
 
-    /// Builds and stores the entry: the write of a producer whose consent is
-    /// not published.
+    /// Builds and stores the entry: the write of a producer off mainnet
+    /// (see [`WalletServer::start_approval`]).
     fn persist(
         &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
@@ -253,6 +254,14 @@ enum ProducerError {
     Inbox(ApprovalError),
     Candidate(ApprovalError),
     Durable(WalletError),
+}
+
+/// Failure modes when opening a profile's approval store after ensuring its
+/// directory exists.
+pub(super) enum ApprovalStoreOpenError {
+    DirResolution(stellar_agent_core::profile::schema::StateDirError),
+    CreateDir(std::io::Error),
+    Open(ApprovalError),
 }
 
 enum AttemptError<E> {
@@ -819,6 +828,50 @@ impl WalletServer {
         })
     }
 
+    /// Opens the approval store for `profile_name`, creating the approval
+    /// directory if it does not exist.
+    pub(super) fn open_approval_store(
+        &self,
+        profile_name: &str,
+    ) -> Result<PendingApprovalStore, ApprovalStoreOpenError> {
+        let approvals_dir = self
+            .resolve_approval_dir()
+            .map_err(ApprovalStoreOpenError::DirResolution)?;
+        std::fs::create_dir_all(&approvals_dir).map_err(ApprovalStoreOpenError::CreateDir)?;
+        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
+        open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
+            .map_err(ApprovalStoreOpenError::Open)
+    }
+
+    /// Opens the approval store for `profile_name`, builds `(entry, now_ms)`,
+    /// inserts `entry`, and returns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a string error description on any I/O, store-lock, or builder failure.
+    pub(super) fn insert_classic_pending_with(
+        &self,
+        profile_name: &str,
+        build: impl FnOnce() -> Result<(PendingApproval, u64), String>,
+    ) -> Result<PendingApproval, String> {
+        let mut store = self
+            .open_approval_store(profile_name)
+            .map_err(|e| match e {
+                ApprovalStoreOpenError::DirResolution(e) => {
+                    format!("approval dir resolution failed: {e}")
+                }
+                ApprovalStoreOpenError::CreateDir(e) => {
+                    format!("approval dir create_all failed: {e}")
+                }
+                ApprovalStoreOpenError::Open(e) => format!("approval store open failed: {e}"),
+            })?;
+        let (entry, now_ms) = build()?;
+        store
+            .insert(entry.clone(), now_ms)
+            .map_err(|e| format!("approval store insert failed: {e}"))?;
+        Ok(entry)
+    }
+
     /// Stores a built classic value `entry` in the approval store of
     /// `profile_name`, creating its directory, and returns it.
     ///
@@ -831,18 +884,7 @@ impl WalletServer {
         entry: PendingApproval,
         now_ms: u64,
     ) -> Result<PendingApproval, String> {
-        let approvals_dir = self
-            .resolve_approval_dir()
-            .map_err(|e| format!("approval dir resolution failed: {e}"))?;
-        std::fs::create_dir_all(&approvals_dir)
-            .map_err(|e| format!("approval dir create_all failed: {e}"))?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-            .map_err(|e| format!("approval store open failed: {e}"))?;
-        store
-            .insert(entry.clone(), now_ms)
-            .map_err(|e| format!("approval store insert failed: {e}"))?;
-        Ok(entry)
+        self.insert_classic_pending_with(profile_name, || Ok((entry, now_ms)))
     }
 
     /// The business id a value tool enters with.
@@ -970,7 +1012,16 @@ impl WalletServer {
         let entry = self.with_operation_recorder(|recorder| {
             operation_entry::lookup_canonical(recorder, &business_id, base, facts)
         })?;
-        Self::entered(business_id, None, Some(canonical), entry)
+        let resume = match entry {
+            ClassicEntry::Build => None,
+            ClassicEntry::Resume(handle) => Some(handle),
+            ClassicEntry::Replay(view) => return Err(replay_result(&view)),
+        };
+        Ok(ClassicOperation {
+            business_id,
+            preparation: ClassicPreparation::Unstaged(canonical),
+            resume,
+        })
     }
 
     /// Completes the canonical binding of `operation` with the full lasting
@@ -991,7 +1042,7 @@ impl WalletServer {
         let Some(operation) = operation else {
             return Ok(());
         };
-        let Some(canonical) = operation.canonical.take() else {
+        let ClassicPreparation::Unstaged(canonical) = &operation.preparation else {
             return Ok(());
         };
         let profile = self.security_profile();
@@ -1002,11 +1053,11 @@ impl WalletServer {
             signed_fee_cap: canonical.signed_fee_cap,
             profile_fee_cap: profile.classic_max_fee_per_op_stroops,
             fee_choice: canonical.fee_choice,
-            memo: canonical.memo,
+            memo: canonical.memo.clone(),
         };
         let intent =
             operation_entry::classic_intent(base, payload).map_err(|error| refusal(&error))?;
-        operation.preparation = Some(Preparation::Canonical {
+        operation.preparation = ClassicPreparation::Staged(Preparation::Canonical {
             intent: Box::new(intent),
             decision: outcome.audit_decision(),
             rule_ttl_ms: matches!(
@@ -1016,27 +1067,6 @@ impl WalletServer {
             .then(|| outcome.governing_ttl_ms()),
         });
         Ok(())
-    }
-
-    /// The preparation `entry` continues under `business_id`; a retained
-    /// operation answers with its replay.
-    fn entered(
-        business_id: BusinessId,
-        preparation: Option<Preparation>,
-        canonical: Option<CanonicalBase>,
-        entry: ClassicEntry,
-    ) -> Result<ClassicOperation, CallToolResult> {
-        let resume = match entry {
-            ClassicEntry::Build => None,
-            ClassicEntry::Resume(handle) => Some(handle),
-            ClassicEntry::Replay(view) => return Err(replay_result(&view)),
-        };
-        Ok(ClassicOperation {
-            business_id,
-            preparation,
-            canonical,
-            resume,
-        })
     }
 
     /// The envelope a classic preparation under `operation` returns.
@@ -1083,13 +1113,14 @@ impl WalletServer {
         };
         if let Some(handle) = &operation.resume
             && handle.envelope_xdr() == Some(candidate.as_str())
-            && (handle.intent().kind() == SlotKind::Envelope || operation.preparation.is_some())
+            && (handle.intent().kind() == SlotKind::Envelope
+                || matches!(operation.preparation, ClassicPreparation::Staged(_)))
         {
             return stored(&candidate, handle);
         }
         // An operation without its binding opens no record, so no envelope
         // returns for it.
-        let Some(preparation) = operation.preparation.as_ref() else {
+        let ClassicPreparation::Staged(preparation) = &operation.preparation else {
             return Err(refusal(&WalletError::Internal(
                 InternalError::UnexpectedState {
                     detail: "a canonical preparation opens only once staged".to_owned(),
@@ -2518,7 +2549,16 @@ mod tests {
         ) -> Result<ClassicOperation, CallToolResult> {
             let entry = self
                 .with_operation_recorder(|recorder| preparation.lookup(recorder, &business_id))?;
-            Self::entered(business_id, Some(preparation), None, entry)
+            let resume = match entry {
+                ClassicEntry::Build => None,
+                ClassicEntry::Resume(handle) => Some(handle),
+                ClassicEntry::Replay(view) => return Err(replay_result(&view)),
+            };
+            Ok(ClassicOperation {
+                business_id,
+                preparation: ClassicPreparation::Staged(preparation),
+                resume,
+            })
         }
     }
 
@@ -2706,33 +2746,10 @@ mod tests {
                 None,
                 OperationTool::StellarCreateAccount,
                 OperationKind::CreateAccount,
-                candidate.clone(),
-            )
-            .unwrap();
-        assert!(unrecorded.handle.is_none() && unrecorded.operation_id.is_none());
-        let legacy = server
-            .classic_prepare_entry(
-                BusinessId::parse("legacy-winner").unwrap(),
-                MainnetConsumer::McpCreateAccount,
-                f.envelope.source(),
-                ClassicFeeChoice::Explicit(500),
-                &stellar_xdr::Memo::None,
-                IdentityFacts::Intent(intent.payload().clone()),
-            )
-            .unwrap();
-        let legacy = server
-            .prepared_envelope(
-                Some(&legacy),
-                OperationTool::StellarCreateAccount,
-                OperationKind::CreateAccount,
                 candidate,
             )
             .unwrap();
-        assert_eq!(
-            legacy.handle.unwrap().intent().kind(),
-            SlotKind::Envelope,
-            "ordinary producer stays Envelope"
-        );
+        assert!(unrecorded.handle.is_none() && unrecorded.operation_id.is_none());
         let claim = operation_entry::classic_intent(
             IntentBaseFacts::new(
                 server.security_profile(),

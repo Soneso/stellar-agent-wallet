@@ -1415,13 +1415,17 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "toolsets.rs",
         toolsets,
         "pub(crate) async fn route_to_gated_resolver(",
-        &["self.route_to_gated_commit(tool_name, toolset_args, envelope_xdr, context)"],
+        &[
+            "self.route_to_gated_commit(",
+            "Some(envelope_xdr),",
+            "Some(context),",
+        ],
     );
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
         "async fn route_to_gated_commit(",
-        &["self.route_to_gated_tool(tool_name, tool_args_value, Some(context))"],
+        &["self.route_to_gated_tool(tool_name, tool_args_value, context)"],
     );
     assert_calls_in_order(
         "toolsets.rs",
@@ -1574,8 +1578,8 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// enrolled signer and builds the lazy seed handle, and the other branch loads
 /// the enrollment helper after it. The two mainnet x402 paths read the
 /// approval, acquire the readiness, and only then build the lazy handle
-/// through the one shared helper; the authenticated path verifies the
-/// counterparty between the two. Neither path builds a handle of its own.
+/// through `lazy_signer_from_keyring`; the authenticated path verifies the
+/// counterparty between the two. Neither path calls `enrolled_keyring_signer`.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
     let pay = include_str!("../../src/tools/pay.rs");
@@ -1696,7 +1700,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         &[
             "mainnet_authority(",
             "audit_readiness(",
-            "x402_mainnet_signing_handle(",
+            "lazy_signer_from_keyring(",
             "create_payment_with_timeout(",
         ],
     );
@@ -1708,15 +1712,9 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "mainnet_authority(",
             "audit_readiness(",
             ".verify_x402_counterparty_authorized(",
-            "x402_mainnet_signing_handle(",
+            "lazy_signer_from_keyring(",
             "create_payment_with_timeout(",
         ],
-    );
-    assert_calls_in_order(
-        "x402_create_payment.rs",
-        include_str!("../../src/tools/x402_create_payment.rs"),
-        "pub(super) fn x402_mainnet_signing_handle(",
-        &["lazy_signer_from_keyring("],
     );
     for (file, source, function) in [
         (
@@ -1730,12 +1728,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "async fn mainnet_authenticated_payment(",
         ),
     ] {
-        assert_not_called(
-            file,
-            source,
-            function,
-            &["lazy_signer_from_keyring(", "enrolled_keyring_signer("],
-        );
+        assert_not_called(file, source, function, &["enrolled_keyring_signer("]);
     }
 }
 

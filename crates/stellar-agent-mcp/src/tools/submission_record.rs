@@ -406,7 +406,7 @@ pub(crate) async fn sign_and_submit_classic(
     let render = |error: WalletError| submission_error_result(&error, "");
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope)
         .map_err(render)?;
-    let timeout = super::common::submit_timeout(record.profile);
+    let timeout = record.profile.submit_timeout();
     // A restricted submission's outcome leaves the approval consumption owed;
     // it completes here after the grant lease drops.
     let restricted = restriction.is_some();
