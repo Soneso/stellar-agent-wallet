@@ -174,20 +174,15 @@ fn store_error(detail: impl std::fmt::Display) -> ToolError {
     ))
 }
 
-/// A business refusal of the effects gate.
-fn refusal(result: CallToolResult) -> ToolError {
-    ToolError::Business(result)
-}
-
 fn invalid_xdr(detail: impl Into<String>) -> ToolError {
     let error = stellar_agent_sep43::Sep43Error::InvalidXdr {
         detail: detail.into(),
     };
-    refusal(business_error_result(error.wire_code(), error.to_string()))
+    ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
 }
 
 fn unsizable(detail: impl Into<String>) -> ToolError {
-    refusal(policy_denial_error_result(
+    ToolError::Business(policy_denial_error_result(
         &DenyReason::UnsizableValueEffect {
             detail: detail.into(),
         },
@@ -370,7 +365,7 @@ impl WalletServer {
         let shape = approvable(transaction_xdr, &effects);
         let tool_requirement = match (outcome, &shape) {
             (DispatchOutcome::RequireApproval(_), None) => {
-                return Err(refusal(single_shot_require_approval_error()));
+                return Err(ToolError::Business(single_shot_require_approval_error()));
             }
             (DispatchOutcome::RequireApproval(approval), Some(shape)) => {
                 Some(((approval.request.clone(), approval.governing_ttl_ms), shape))
@@ -420,7 +415,7 @@ impl WalletServer {
             };
         let now_ms = snapshot.now_ms();
         if proof.nonce.is_none() && proof.attestation.is_none() {
-            return Err(refusal(self.sep43_pending_approval(
+            return Err(ToolError::Business(self.sep43_pending_approval(
                 transaction_xdr,
                 shape,
                 &request,
@@ -450,7 +445,7 @@ impl WalletServer {
             tool,
         )
         .await
-        .map_err(refusal)?;
+        .map_err(ToolError::Business)?;
         gated.approval_nonce.clone_from(&proof.nonce);
         gated.decision = PolicyDecision::RequireApproval;
         Ok(gated)
@@ -488,7 +483,7 @@ impl WalletServer {
         let snapshot = outcome.snapshot()?;
         let account = &self.profile.mcp_signer_default.account;
         let Ok(signer) = stellar_strkey::ed25519::PublicKey::from_string(account) else {
-            return Err(refusal(business_error_result(
+            return Err(ToolError::Business(business_error_result(
                 "policy.engine_required",
                 "the profile signer account is not a G-strkey, so the account an \
                  authorization entry debits is unknown",
@@ -500,10 +495,12 @@ impl WalletServer {
             self.context.network_passphrase(),
             network_passphrase,
         )
-        .map_err(|error| refusal(business_error_result(error.wire_code(), error.to_string())))?;
+        .map_err(|error| {
+            ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
+        })?;
         if let Some(address) = address {
             sep43_check_address(address, account).map_err(|error| {
-                refusal(business_error_result(error.wire_code(), error.to_string()))
+                ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
             })?;
         }
         let effects = authorized_invocation_effects(
@@ -558,7 +555,7 @@ impl WalletServer {
             tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
         )
         .await
-        .map_err(|error| refusal(endpoint_refusal_result(&error)))?;
+        .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
         Ok(client)
     }
 
@@ -574,7 +571,7 @@ impl WalletServer {
         // The reader refuses a response without every requested account, so
         // a missing set is a malformed answer, never a nonmember.
         let unobserved = || {
-            refusal(business_error_result(
+            ToolError::Business(business_error_result(
                 "network.rpc_response_malformed",
                 "the signer set of an operation source is missing from the response",
             ))
@@ -589,7 +586,7 @@ impl WalletServer {
                     tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
                 )
                 .await
-                .map_err(|error| refusal(ledger_err_result(&error)))?;
+                .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
                 (sets, Some(client))
             }
         };
@@ -686,7 +683,7 @@ impl WalletServer {
             Some(_) => Some(
                 stellar_agent_network::fetch_account(&client, account, &requested)
                     .await
-                    .map_err(|error| refusal(ledger_err_result(&error)))?,
+                    .map_err(|error| ToolError::Business(ledger_err_result(&error)))?,
             ),
             None => None,
         };
@@ -718,7 +715,9 @@ impl WalletServer {
                             Err(stellar_agent_core::WalletError::Network(
                                 stellar_agent_core::error::NetworkError::AccountNotFound { .. },
                             )) => None,
-                            Err(error) => return Err(refusal(ledger_err_result(&error))),
+                            Err(error) => {
+                                return Err(ToolError::Business(ledger_err_result(&error)));
+                            }
                         };
                         recipients.insert(base.to_owned(), view);
                     }
@@ -752,7 +751,9 @@ impl WalletServer {
                 .await?;
             match evaluation.decision {
                 Decision::Allow => {}
-                Decision::Deny(reason) => return Err(refusal(policy_denial_error_result(&reason))),
+                Decision::Deny(reason) => {
+                    return Err(ToolError::Business(policy_denial_error_result(&reason)));
+                }
                 // An approvable transaction holds this one leg.
                 Decision::RequireApproval(request) => match approvable {
                     Some(shape) => {
@@ -762,10 +763,10 @@ impl WalletServer {
                             shape,
                         ));
                     }
-                    None => return Err(refusal(single_shot_require_approval_error())),
+                    None => return Err(ToolError::Business(single_shot_require_approval_error())),
                 },
                 _ => {
-                    return Err(refusal(business_error_result(
+                    return Err(ToolError::Business(business_error_result(
                         "policy.unexpected_decision",
                         "the policy engine returned a decision this build does not recognise; \
                          the operation is refused fail-closed",
@@ -853,7 +854,7 @@ impl WalletServer {
                 )
                 .map_err(|error| {
                     match crate::tools::common::payment_recovery_wire_error(&error, &profile_name) {
-                        Some(result) => refusal(result),
+                        Some(result) => ToolError::Business(result),
                         None => store_error(error),
                     }
                 })?
@@ -998,6 +999,82 @@ impl WalletServer {
         })
     }
 
+    /// Loads the profile's enrolled keyring signer into a SEP-43 module. The
+    /// load verifies that the signing key is the profile's signer account.
+    ///
+    /// # Errors
+    ///
+    /// An unpinned, mismatched or unusable enrolled signer keeps its own code;
+    /// every other load failure is `sep43.wallet_unlock_failed`.
+    pub(super) async fn load_sep43_module(
+        &self,
+    ) -> Result<stellar_agent_sep43::StellarAgentModule, CallToolResult> {
+        use stellar_agent_core::error::{AuthError, WalletError};
+        let signer_handle = stellar_agent_network::keyring::enrolled_keyring_signer(
+            &self.profile_name_for_approval(),
+            &self.profile,
+            &self.profile.mcp_signer_default.account,
+            self.established_owner().as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            if matches!(
+                &err,
+                WalletError::Auth(
+                    AuthError::EnrolledSignerUnpinned { .. }
+                        | AuthError::EnrolledSignerMismatch { .. }
+                        | AuthError::EnrolledIdentityUnusable { .. }
+                )
+            ) {
+                return business_error_result(err.code(), err.to_string());
+            }
+            let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
+                detail: format!("keyring load failed: {err}"),
+            };
+            business_error_result(sep43_err.wire_code(), sep43_err.to_string())
+        })?;
+        Ok(stellar_agent_sep43::StellarAgentModule::new(
+            std::sync::Arc::clone(&self.profile),
+            std::sync::Arc::new(signer_handle),
+        ))
+    }
+
+    /// Records that a sign-only SEP-43 tool produced a signature: the
+    /// redacted digest of `payload` and the redacted signer (the profile's
+    /// signer account, which [`Self::load_sep43_module`] verified), never the
+    /// signature or the payload. The signature exists, so a write failure
+    /// warns and never changes the result.
+    pub(super) fn emit_sep43_signed_row(
+        &self,
+        audit_writer: &std::sync::Arc<
+            std::sync::Mutex<stellar_agent_core::audit_log::writer::AuditWriter>,
+        >,
+        tool: &'static str,
+        chain_id: &str,
+        payload: &str,
+        legs: Vec<ValueLegRecord>,
+        decision: PolicyDecision,
+    ) {
+        use sha2::{Digest as _, Sha256};
+        let payload_digest = hex::encode(Sha256::digest(payload.as_bytes()));
+        let entry = stellar_agent_core::audit_log::entry::AuditEntry::new_opaque_payload_signed(
+            tool,
+            chain_id,
+            stellar_agent_network::submit::redact_tx_hash(&payload_digest),
+            stellar_agent_core::observability::RedactedStrkey::from_full(
+                &self.profile.mcp_signer_default.account,
+            ),
+            uuid::Uuid::new_v4().to_string(),
+            legs,
+            decision,
+        );
+        crate::tools::value_audit::emit_value_audit_row_with_writer(
+            audit_writer,
+            &self.profile_name_for_approval(),
+            entry,
+        );
+    }
+
     fn registered_descriptor(&self, tool: &str) -> Result<ToolDescriptor, ToolError> {
         self.policy_descriptor(tool).ok_or_else(|| {
             ToolError::Protocol(ErrorData::internal_error(
@@ -1024,13 +1101,13 @@ impl WalletServer {
             self.security_profile(),
             self.signed_classic_fee_cap(),
         )
-        .map_err(|error| refusal(ledger_err_result(&error)))?;
+        .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         if let Some(cap) = cap
             && per_op > u64::from(cap)
         {
             match u32::try_from(per_op) {
                 Ok(per_op) => {
-                    return Err(refusal(ledger_err_result(
+                    return Err(ToolError::Business(ledger_err_result(
                         &stellar_agent_core::WalletError::Validation(
                             stellar_agent_core::error::ValidationError::FeeAboveCap {
                                 per_op: stellar_agent_core::error::DerivedFee::new(
@@ -1044,7 +1121,7 @@ impl WalletServer {
                     )));
                 }
                 Err(_) => {
-                    return Err(refusal(business_error_result(
+                    return Err(ToolError::Business(business_error_result(
                         "fees.percentile_exceeds_cap",
                         format!(
                             "the envelope's per-operation fee {per_op} stroops exceeds the \
@@ -1063,7 +1140,7 @@ impl WalletServer {
             .and_then(|cap| {
                 stellar_agent_network::check_contract_transfer_fee_cap(fee.total_stroops, cap)
             });
-            cap.map_err(|error| refusal(ledger_err_result(&error)))?;
+            cap.map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         }
         Ok(())
     }

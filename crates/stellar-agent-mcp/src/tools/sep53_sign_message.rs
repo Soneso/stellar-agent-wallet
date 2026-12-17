@@ -1,4 +1,4 @@
-//! `stellar_sep53_sign_message` MCP tool — SEP-53 prefixed message signing.
+//! `stellar_sep53_sign_message` MCP tool: SEP-53 prefixed message signing.
 //!
 //! Signs an arbitrary message using the SEP-53 canonical scheme:
 //! `SHA-256("Stellar Signed Message:\n" ‖ message)` → ed25519 sign.
@@ -85,8 +85,8 @@ pub struct Sep53SignMessageArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = false` — accesses the keyring to produce a signature.
-/// - `destructiveHint = false` — signing does not submit a transaction.
+/// - `readOnlyHint = false`: accesses the keyring to produce a signature.
+/// - `destructiveHint = false`: signing does not submit a transaction.
 ///
 /// # SEP-53 reference
 ///
@@ -139,7 +139,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep53SignMessageArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
+        // Mainnet structural refusal, before any key access or signing.
         // This tool returns a signature the caller can use externally; refuse on
         // a mainnet profile so no mainnet signature is ever produced. Wire code:
         // network.mainnet_write_forbidden.
@@ -168,30 +168,11 @@ impl WalletServer {
             }
         }
 
-        // Decode the message bytes. A bad encoding is a business refusal on
-        // caller-supplied input, not a JSON-RPC protocol fault; it reports its own
-        // code before the pre-signing checks.
+        // A bad encoding reports its own code before the pre-signing checks.
         let encoding = args.message_encoding.as_deref().unwrap_or("utf8");
-        let message_bytes: Vec<u8> = match encoding {
-            "base64" => match base64::engine::general_purpose::STANDARD.decode(&args.message) {
-                Ok(bytes) => bytes,
-                // The decoder's error quotes an offending byte of the
-                // message, so the refusal names the field and the form only.
-                Err(_) => {
-                    return Ok(crate::tools::common::business_error_result(
-                        "sep53.invalid_message_base64",
-                        "message must be standard padded base64 when message_encoding is \
-                         'base64'",
-                    ));
-                }
-            },
-            "utf8" => args.message.as_bytes().to_vec(),
-            _ => {
-                return Ok(crate::tools::common::business_error_result(
-                    "sep53.invalid_encoding",
-                    "message_encoding must be 'utf8' or 'base64'",
-                ));
-            }
+        let message_bytes = match decode_sep53_message(&args.message, encoding) {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(refusal),
         };
 
         let audit_writer = match self.message_signing_preflight() {
@@ -267,17 +248,10 @@ impl WalletServer {
 
                 // Log the signing event at info level with redacted public key
                 // (first-5-last-5).
-                let pk_redacted = if signer_public_key.len() > 10 {
-                    format!(
-                        "{}...{}",
-                        &signer_public_key[..5],
-                        &signer_public_key[signer_public_key.len() - 5..]
-                    )
-                } else {
-                    signer_public_key.clone()
-                };
                 tracing::info!(
-                    signer = %pk_redacted,
+                    signer = %stellar_agent_core::observability::redact_strkey_first5_last5(
+                        &signer_public_key
+                    ),
                     message_len = message_bytes.len(),
                     encoding = encoding,
                     "sep53 message signed"
@@ -313,6 +287,38 @@ impl WalletServer {
                 err.to_string(),
             )),
         }
+    }
+}
+
+/// Decodes a SEP-53 `message` in its `message_encoding`: `"utf8"` yields the
+/// UTF-8 bytes, `"base64"` the standard-base64-decoded bytes. The signing and
+/// the verification tool both read their message through this function.
+///
+/// # Errors
+///
+/// A business refusal on caller-supplied input, never a JSON-RPC protocol
+/// fault: `sep53.invalid_message_base64` for a `"base64"` message that does
+/// not decode, and `sep53.invalid_encoding` for any other encoding. The
+/// decoder's error quotes an offending byte of the message, so the base64
+/// refusal names the field and the form only.
+pub(super) fn decode_sep53_message(
+    message: &str,
+    encoding: &str,
+) -> Result<Vec<u8>, CallToolResult> {
+    match encoding {
+        "base64" => base64::engine::general_purpose::STANDARD
+            .decode(message)
+            .map_err(|_| {
+                crate::tools::common::business_error_result(
+                    "sep53.invalid_message_base64",
+                    "message must be standard padded base64 when message_encoding is 'base64'",
+                )
+            }),
+        "utf8" => Ok(message.as_bytes().to_vec()),
+        _ => Err(crate::tools::common::business_error_result(
+            "sep53.invalid_encoding",
+            "message_encoding must be 'utf8' or 'base64'",
+        )),
     }
 }
 
@@ -748,6 +754,63 @@ mod tests {
             "signature",
             "signer_public_key",
         );
+    }
+
+    /// A base64 message is signed over its decoded bytes, and the signing
+    /// event names the signer by its first and last five characters only and
+    /// carries none of the message.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn base64_message_signs_the_decoded_bytes_and_logs_the_redacted_signer() {
+        use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        fixture.seed_signer();
+        fixture.seed_audit();
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(crate::tools::message_signing_tests::MESSAGE);
+        let capture = stellar_agent_test_support::log_capture::CaptureWriter::new();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(capture.clone())
+            .finish();
+        let _inert = stellar_agent_test_support::log_capture::inert_dispatcher();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let result = fixture
+            .server()
+            .call_stellar_sep53_sign_message(Sep53SignMessageArgs {
+                message_encoding: Some("base64".to_owned()),
+                message: encoded.clone(),
+                ..message_args()
+            })
+            .await
+            .unwrap();
+        fixture.assert_signed_row(
+            &result,
+            "stellar_sep53_sign_message",
+            "signature",
+            "signer_public_key",
+        );
+        let text = &result.content.first().unwrap().as_text().unwrap().text;
+        let response: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(response["data"]["message_encoding"], "base64");
+        let log = capture.captured_str();
+        let event = log
+            .lines()
+            .find(|line| line.contains("sep53 message signed"))
+            .unwrap_or_else(|| panic!("the signing event is logged: {log}"));
+        let redacted =
+            stellar_agent_core::observability::redact_strkey_first5_last5(&fixture.account);
+        assert!(event.contains(&format!("signer={redacted}")), "{event}");
+        assert!(event.contains("encoding=\"base64\""), "{event}");
+        assert_no_marker_in_text(&log, &fixture.account);
+        assert_no_marker_in_text(&log, crate::tools::message_signing_tests::MESSAGE);
+        assert_no_marker_in_text(&log, &encoded);
     }
 
     #[tokio::test]

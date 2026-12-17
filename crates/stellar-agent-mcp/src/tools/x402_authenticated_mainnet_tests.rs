@@ -1435,6 +1435,30 @@ async fn call_one_refuses_an_invalid_home_domain() {
     assert_eq!(run.double.requests().await, 0);
 }
 
+/// A mismatching `address` refuses before the identity gate and spends no
+/// approval, sending no RPC or SEP-10 request and reading no seed.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn call_one_refuses_a_mismatching_address() {
+    let run = Run::new().await;
+    let mut args = run.args(HOME, None);
+    args.address = Some(run.f.envelope.destination().to_owned());
+    let result = run.call_raw(args).await;
+    let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+    assert_eq!(code, "x402.invalid_payment_required");
+    assert!(
+        message.contains("requested address does not match the enrolled signer"),
+        "{message}"
+    );
+    assert!(!approval_file_exists(&run.f));
+    assert!(run.control.methods().is_empty());
+    assert!(run.oracle_control.methods().is_empty());
+    assert_eq!(run.double.requests().await, 0);
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+    assert!(authorizations(&run.f).is_empty());
+}
+
 /// One approval argument without the other refuses before any request.
 #[tokio::test]
 #[serial_test::serial(keyring)]

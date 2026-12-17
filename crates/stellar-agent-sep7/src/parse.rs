@@ -27,7 +27,7 @@ use crate::error::Sep7Error;
 /// Maximum `msg` length in Unicode scalar values before URL-encoding.
 ///
 /// Per `sep-0007.md`.
-const MSG_MAX_CHARS: usize = 300;
+pub const MSG_MAX_CHARS: usize = 300;
 
 /// Maximum `MEMO_TEXT` length in UTF-8 bytes, the size of the XDR memo text field.
 const MEMO_TEXT_MAX_BYTES: usize = 28;
@@ -38,7 +38,7 @@ const MEMO_HASH_BYTES: usize = 32;
 /// Maximum allowed `chain` nesting depth.
 ///
 /// Per `sep-0007.md`.
-const MAX_CHAIN_DEPTH: u8 = 7;
+pub const MAX_CHAIN_DEPTH: u8 = 7;
 
 /// The form every `origin_domain` refusal names, without the refused text.
 const ORIGIN_DOMAIN_FORM: &str = "must be a lowercase RFC 1035 LDH FQDN with at least two labels; IP addresses and numeric-only labels are not allowed";
@@ -1283,6 +1283,10 @@ mod tests {
         );
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(matches!(err, Sep7Error::MsgTooLong { len: 301 }));
+        assert_eq!(
+            err.to_string(),
+            "SEP-7 'msg' too long: 301 characters; maximum is 300"
+        );
     }
 
     #[test]

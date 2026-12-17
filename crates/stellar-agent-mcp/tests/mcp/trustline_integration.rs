@@ -584,10 +584,107 @@ async fn commit_rejects_invalid_from_strkey_before_any_rpc_call() {
         "a malformed `from` must return the dedicated invalid_params protocol error, \
          not a business-error envelope from a fetch attempt",
     );
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     assert!(
         err.message.contains("invalid from"),
         "error message must name the invalid `from` field: {err:?}"
     );
+}
+
+/// `stellar_trustline` refuses a malformed `from` with the `invalid_params`
+/// protocol error, before any RPC call.
+#[tokio::test]
+#[serial]
+async fn simulate_rejects_invalid_from_strkey() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+
+    let server = WalletServer::new(testnet_profile_with_rpc("http://198.51.100.1:1"))
+        .expect("WalletServer::new");
+    let err = server
+        .call_stellar_trustline(StellarTrustlineArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: "not-a-valid-g-strkey".to_owned(),
+            asset: "USDC".to_owned(),
+            limit_stroops: None,
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .expect_err("a malformed `from` is a protocol error");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message.starts_with("invalid from (expected G-strkey):"),
+        "{err:?}"
+    );
+}
+
+/// A source account the endpoint does not hold refuses `stellar_trustline`
+/// and `stellar_trustline_commit` with `network.account_not_found`, whose
+/// message redacts the account.
+#[tokio::test]
+#[serial]
+async fn absent_source_account_refuses_simulate_and_commit_redacted() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key(213);
+
+    let source_g = gstrkey_for_seed([0x48_u8; 32]);
+    let other_g = gstrkey_for_seed([0x49_u8; 32]);
+    let endpoint_holding = |account: &str| TrustlineSubmitSuccessRpcResponder {
+        source_key_xdr: account_ledger_key_xdr(account),
+        source_xdr: account_entry_xdr_with_balance(account, 100_000_000_000_000),
+        issuer_key_xdr: account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        issuer_xdr: account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, 100_000_000_000_000),
+        network: crate::common::EndpointNetwork::testnet(),
+    };
+    let funded = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(endpoint_holding(&source_g))
+        .mount(&funded)
+        .await;
+    // This endpoint holds another account, not the source.
+    let absent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(endpoint_holding(&other_g))
+        .mount(&absent)
+        .await;
+    let args = StellarTrustlineArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: source_g.clone(),
+        asset: "USDC".to_owned(),
+        limit_stroops: Some("1000000000".to_owned()),
+        classic_base: None,
+        business_id: None,
+    };
+
+    let prepared = WalletServer::new(testnet_profile_with_rpc(&funded.uri()))
+        .expect("WalletServer::new")
+        .call_stellar_trustline(args.clone())
+        .await
+        .expect("simulate must not error");
+    let data = call_result_json(&prepared)["data"].clone();
+    let absent_server =
+        WalletServer::new(testnet_profile_with_rpc(&absent.uri())).expect("WalletServer::new");
+    let simulated = absent_server.call_stellar_trustline(args).await;
+    let committed = absent_server
+        .call_stellar_trustline_commit(StellarTrustlineCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: source_g.clone(),
+            nonce: data["nonce"].as_str().map(str::to_owned),
+            expires_at_unix_ms: data["expires_at_unix_ms"].as_u64(),
+            envelope_xdr: data["envelope_xdr"].as_str().map(str::to_owned),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await;
+    for (step, result) in [("simulate", simulated), ("commit", committed)] {
+        let result = result.expect("an absent source is a tool-level error");
+        let (code, message, _text) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, "network.account_not_found", "{step}");
+        assert!(!message.contains(&source_g), "{step}: {message}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

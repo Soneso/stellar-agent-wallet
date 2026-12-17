@@ -25,7 +25,7 @@
 //! # Transport safety
 //!
 //! The rmcp default `IntoTransport` adapter builds `JsonRpcMessageCodec` with
-//! `max_length = usize::MAX` — a DoS surface.  The server is constructed with
+//! `max_length = usize::MAX`, a DoS surface.  The server is constructed with
 //! an explicit 1 MiB bound via
 //! [`crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES`].
 //!
@@ -40,8 +40,8 @@
 //!
 //! # Related crates
 //!
-//! - [`stellar_agent_core`] — profile config, policy engine, error types.
-//! - [`stellar_agent_network`] — `fetch_account` and `AccountView`.
+//! - [`stellar_agent_core`]: profile config, policy engine, error types.
+//! - [`stellar_agent_network`]: `fetch_account` and `AccountView`.
 
 use crate::transport;
 use stellar_agent_core::observability;
@@ -80,14 +80,14 @@ pub fn harden_process() {
     // we use (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS) per the Linux kernel ABI.
     // No pointer aliasing; no memory is read or written through these arguments.
     // Return value is checked; a non-zero return (errno-set failure) is logged
-    // to stderr and the process continues — the hardening is belt-and-braces,
+    // to stderr and the process continues; the hardening is belt-and-braces,
     // not a correctness invariant of the wallet logic.
     #[allow(unsafe_code, reason = "raw prctl syscall; see SAFETY comment")]
     unsafe {
         let rc = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         if rc != 0 {
             // Subscriber not yet installed; eprintln is the pre-subscriber path.
-            #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
+            #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
             {
                 eprintln!(
                     "stellar-agent-mcp: PR_SET_DUMPABLE failed (errno {}); \
@@ -98,7 +98,7 @@ pub fn harden_process() {
         }
         let rc = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         if rc != 0 {
-            #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
+            #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
             {
                 eprintln!(
                     "stellar-agent-mcp: PR_SET_NO_NEW_PRIVS failed (errno {}); \
@@ -190,12 +190,8 @@ impl std::fmt::Display for ArgvError {
 /// `--version`/`-V` and `--help`/`-h` return as soon as they are reached, so
 /// `--profile alice --help` prints help rather than starting a server.
 ///
-/// Every other token is rejected. The binary has never taken a meaningful
-/// argument and every documented client stanza passes an empty argument list,
-/// so nothing that works today is refused — while a mistyped `--profil
-/// mainnet-prod` in an unreviewed client config becomes an error instead of a
-/// silent start on the wrong profile, which is the failure this parser exists
-/// to prevent.
+/// Every other token is rejected so a mistyped flag such as `--profil
+/// mainnet-prod` fails fast instead of starting silently on the wrong profile.
 ///
 /// In the two-token form a value beginning with `-` is treated as a missing
 /// value rather than a profile name, matching the convention the CLI's argument
@@ -278,8 +274,8 @@ fn requested_profile_from_argv<I: IntoIterator<Item = String>>(
 /// Resolves the profile name from the flag, the environment, or the default,
 /// and refuses a name that cannot be a filesystem path component.
 ///
-/// The name becomes `<profile_dir>/<name>.toml`, so it is checked here — before
-/// the subscriber, the keyring, and the loader — as well as inside the loader,
+/// The name becomes `<profile_dir>/<name>.toml`, so it is checked here (before
+/// the subscriber, the keyring, and the loader) as well as inside the loader,
 /// which validates before every join for the callers that do not.
 #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
 fn resolve_and_validate_profile_name(requested: Option<&str>) -> ResolvedProfileName {
@@ -592,7 +588,7 @@ fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<Shutd
 /// The events are SIGINT and SIGTERM on Unix, and Ctrl-C, Ctrl-Break, and
 /// console close on Windows. The server races the returned future against the
 /// stdio session. When it resolves, the transport cancels the session and
-/// returns, and `main` drains the audit outboxes of the writers this process
+/// returns, and `serve` drains the audit outboxes of the writers this process
 /// cached before it exits.
 ///
 /// The supervisor is a task of its own that counts the events it receives.
@@ -676,22 +672,19 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         requested_profile_from_argv(display_name, args).as_deref(),
     );
 
-    // ── 1. Process isolation ──────────────────────────────────────────────────
-    // Process isolation is the caller's step; see [`run_server_process`].
-
-    // ── 2. Tracing subscriber + RedactingLayer ───────────────────────────────
+    // ── 1. Tracing subscriber + RedactingLayer ───────────────────────────────
     // MUST be installed before rmcp transport startup so that rmcp's internal
     // tracing::debug! calls (e.g. async_rw.rs raw-line logging) are routed
     // through the redaction pipeline.
     let init_result = observability::init_subscriber(None);
     if let Err(err) = &init_result {
-        #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
+        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
         {
             eprintln!("stellar-agent-mcp: subscriber init failed ({err}); continuing without logs");
         }
     }
 
-    // ── 4. Load the selected profile ─────────────────────────────────────────
+    // ── 2. Load the selected profile ─────────────────────────────────────────
     // The profile is selected by `--profile <name>`, then
     // `STELLAR_AGENT_PROFILE`, then the name `default`. A named profile is
     // loaded with no fallback (see `transport::load_selected_profile`); only
@@ -702,7 +695,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     // keyring coordinates, including an audit chain-root coordinate that was
     // never minted. Any commit/submit tool that signs or moves value (e.g.
     // `stellar_create_account_commit`) refuses `audit.chain_key_unavailable`
-    // from its audit pre-flight before ever probing the signer keyring — the
+    // from its audit pre-flight before ever probing the signer keyring. The
     // MCP server's fallback profile is not origin-aware the way the CLI's
     // zero-config `pay`/`claim`/`accounts create` synthesis is, so this
     // refusal is unconditional here. The user must run
@@ -761,7 +754,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         }
     };
 
-    // ── 4b. Per-profile MCP kill-switch ──────────────────────────────────────
+    // ── 2b. Per-profile MCP kill-switch ──────────────────────────────────────
     // A profile with `mcp_disabled = true` is an operator kill-switch: refuse to
     // start so the MCP surface cannot be used for that profile.
     if let Some(code) = transport::mcp_disabled_refusal(&profile) {
@@ -773,18 +766,19 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         std::process::exit(1);
     }
 
-    // ── 4c. Reconcile the selected name with the profile's own name ──────────
+    // ── 2c. Reconcile the selected name with the profile's own name ──────────
     // Runs BEFORE the server is built. The server derives the name it uses for
     // per-profile state from the profile's contents; if that disagrees with the
-    // name the profile was loaded under, every per-profile path — signed
-    // policy, approval store, window state — belongs to a different profile.
+    // name the profile was loaded under, every per-profile path (signed
+    // policy, approval store, window state) belongs to a different profile.
     // Building first would report the other profile's missing owner key instead,
     // a misleading second message for a single cause.
     //
     // The key-scope check follows: the profile's keyring coordinates must
-    // belong to it alone on this host. A mainnet conflict refuses to start; a
-    // testnet conflict, and every finding after the refusing one, is logged at
-    // `warn` on target `profile.key_scope`.
+    // belong to it alone on this host. A conflict on a protected profile
+    // (mainnet or protected testnet) refuses to start; a standard testnet
+    // conflict, and every finding after the refusing one, is logged at `warn`
+    // on target `profile.key_scope`.
     if let Some(mismatch) =
         transport::profile_name_mismatch_refusal(&profile, &resolved_profile.name)
     {
@@ -814,7 +808,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         std::process::exit(1);
     }
 
-    // ── 4d. Initialise platform keyring store ─────────────────────────────────
+    // ── 2d. Initialize platform keyring store ─────────────────────────────────
     // Registers the OS keyring backend as the process default so signing tools
     // can resolve it later. It must run before any keyring access.
     //
@@ -838,7 +832,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         );
     }
 
-    // ── 5. Build the server ──────────────────────────────────────────────────
+    // ── 3. Build the server ──────────────────────────────────────────────────
     // Constructed separately from serving so the typed BuildRegistryError can
     // be matched: the V1 startup ceremony fails at three successive walls, and
     // naming only the first one sends the operator into a non-actionable exit
@@ -863,10 +857,10 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         stellar_agent_core::test_trace::record(&format!("tool:{}", registration.name));
     }
 
-    // ── 6. Start MCP server ───────────────────────────────────────────────────
+    // ── 4. Start MCP server ───────────────────────────────────────────────────
     let result = transport::serve_until(server, shutdown_signal()).await;
 
-    // ── 7. Drain the audit outboxes this process cached ───────────────────────
+    // ── 5. Drain the audit outboxes this process cached ───────────────────────
     // The transport returns on client EOF and on the first shutdown event:
     // SIGINT or SIGTERM on Unix, Ctrl-C, Ctrl-Break, or console close on
     // Windows. Either way a `profile halt` or `profile resume` row queued while
@@ -1085,9 +1079,7 @@ mod tests {
 
     #[test]
     fn profile_flag_is_read_anywhere_in_argv() {
-        // The flag is honoured at any argv position and the last occurrence
-        // wins: a parser that inspected only one position would ignore the
-        // rest, which is the shape of a silent wrong-profile start.
+        // The flag is honored at any argv position and the last occurrence wins.
         assert_eq!(
             parse(&["--profile", "alice", "--profile=bob"]),
             Ok(serve_with(Some("bob"))),

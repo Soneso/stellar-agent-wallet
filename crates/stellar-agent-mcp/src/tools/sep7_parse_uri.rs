@@ -1,4 +1,4 @@
-//! `stellar_sep7_parse_uri` MCP tool — SEP-7 inbound URI parse and verify.
+//! `stellar_sep7_parse_uri` MCP tool: SEP-7 inbound URI parse and verify.
 //!
 //! Parses a `web+stellar:tx/pay?<params>` URI into a structured preview and,
 //! when `origin_domain` and `signature` are present, performs a **fresh**
@@ -76,20 +76,20 @@ fn default_verify_origin() -> bool {
 /// no callback POST, no transaction submission.
 ///
 /// Returns a JSON object with:
-/// - `operation` — `"tx"` or `"pay"`.
+/// - `operation`: `"tx"` or `"pay"`.
 /// - Parsed fields for the operation.
-/// - `callback` — authority host for SSRF inspection (never auto-posted).
-/// - `origin_domain` — if declared.
-/// - `origin_verified` — `true` only when verification passed.
-/// - `signature_status` — one of `verified`, `failed`, `missing_required`, `absent`.
-/// - `will_auto_submit` — always `false`.
-/// - `will_auto_post_callback` — always `false`.
+/// - `callback`: authority host for SSRF inspection (never auto-posted).
+/// - `origin_domain`: if declared.
+/// - `origin_verified`: `true` only when verification passed.
+/// - `signature_status`: one of `verified`, `failed`, `missing_required`, `absent`.
+/// - `will_auto_submit`: always `false`.
+/// - `will_auto_post_callback`: always `false`.
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — no keyring access; signature verification is
+/// - `readOnlyHint = true`: no keyring access; signature verification is
 ///   read-only (stellar.toml fetch is the only I/O, and it is a GET).
-/// - `destructiveHint = false` — does not modify any state.
+/// - `destructiveHint = false`: does not modify any state.
 ///
 /// # SEP-7 reference
 ///
@@ -138,7 +138,8 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep7ParseUriArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Log structured (no URI content at info level — may carry sensitive paths).
+        // The policy gate sees the URI length only; the URI can carry
+        // sensitive paths.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "uri_len": args.uri.len(),
@@ -154,7 +155,7 @@ impl WalletServer {
 
         // Parse the URI and determine signature status. A parse/verify failure
         // is a business refusal on the caller-supplied URI content, not a
-        // JSON-RPC protocol fault — it surfaces through the documented result
+        // JSON-RPC protocol fault; it surfaces through the documented result
         // envelope with a `sep7.*` wire code, matching every other normalised
         // tool.
         let (request, status) = if args.verify_origin {
@@ -198,6 +199,7 @@ impl WalletServer {
 /// the full fetch URL.
 fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, String) {
     use stellar_agent_sep7::Sep7Error;
+    use stellar_agent_sep7::parse::{MAX_CHAIN_DEPTH, MSG_MAX_CHARS};
     match err {
         Sep7Error::MalformedUri { detail } => ("sep7.malformed_uri", detail.clone()),
         Sep7Error::UnknownOperation => (
@@ -214,16 +216,16 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
         ),
         Sep7Error::MsgTooLong { len } => (
             "sep7.msg_too_long",
-            format!("msg is {len} chars; maximum is 300"),
+            format!("msg is {len} chars; maximum is {MSG_MAX_CHARS}"),
         ),
         Sep7Error::TooManyChainLevels { depth } => (
             "sep7.too_many_chain_levels",
-            format!("chain depth {depth} exceeds maximum of 7"),
+            format!("chain depth {depth} exceeds maximum of {MAX_CHAIN_DEPTH}"),
         ),
         Sep7Error::InvalidOriginDomain { detail } => ("sep7.invalid_origin_domain", detail.clone()),
         Sep7Error::TomlFetchFailed { authority_hint } => (
             "sep7.toml_fetch_failed",
-            // Redacted — only the authority hint, not the full URL.
+            // Redacted: only the authority hint, not the full URL.
             format!("stellar.toml fetch failed: {authority_hint}"),
         ),
         Sep7Error::SigningKeyNotInToml => (
@@ -233,10 +235,6 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
         Sep7Error::SignatureVerificationFailed { detail } => {
             ("sep7.signature_verification_failed", detail.clone())
         }
-        Sep7Error::SignatureMissingWithOriginDomain => (
-            "sep7.signature_missing_with_origin_domain",
-            "origin_domain is present but signature is absent; request is untrusted".to_owned(),
-        ),
         // Non-exhaustive match arm for future variants.
         _ => ("sep7.error", err.to_string()),
     }
@@ -409,9 +407,10 @@ mod tests {
         assert_eq!(code, "sep7.unknown_operation");
     }
 
-    /// The refusal of an unknown operation, a duplicate parameter name and an
-    /// unknown memo_type names the rule and the accepted values, and the
-    /// result repeats no text of the URI.
+    /// The refusal of an unknown operation, a duplicate parameter name, an
+    /// unknown memo_type, an over-long msg and an over-deep chain names the
+    /// rule and its bound or the accepted values, and the result repeats no
+    /// text of the URI.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -464,6 +463,14 @@ mod tests {
                 "sep7.invalid_param_value",
                 "invalid 'memo_type': must be one of MEMO_TEXT, MEMO_ID, MEMO_HASH, MEMO_RETURN",
             ),
+            (
+                format!(
+                    "web+stellar:pay?destination={destination}&msg={}",
+                    "m".repeat(301)
+                ),
+                "sep7.msg_too_long",
+                "msg is 301 chars; maximum is 300",
+            ),
         ];
         for (uri, expected_code, expected_message) in cases {
             let result = server
@@ -479,6 +486,15 @@ mod tests {
             assert_eq!(message, expected_message);
             assert_no_marker_in_text(&text, CREDENTIAL_MARKER);
         }
+        // The chain-depth refusal is checked at `sep7_error_to_wire`: the code
+        // and message it maps `TooManyChainLevels` to.
+        assert_eq!(
+            sep7_error_to_wire(&stellar_agent_sep7::Sep7Error::TooManyChainLevels { depth: 8 }),
+            (
+                "sep7.too_many_chain_levels",
+                "chain depth 8 exceeds maximum of 7".to_owned()
+            )
+        );
         stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
             &capture.captured_str(),
             "CREDMARKER7",

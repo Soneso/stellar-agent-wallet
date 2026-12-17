@@ -1776,6 +1776,7 @@ async fn without_sign_payment_capability_refused() {
     let result = server.call_stellar_toolset_invoke(args).await;
     assert!(result.is_err(), "must fail: toolset has no sign-payment");
     let err = result.unwrap_err();
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     let msg = error_message(&err);
     // Must fail with capability-not-declared, not get through to the gated path.
     assert!(

@@ -307,7 +307,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
             "FeeReadCompositionError::Client(ReadClientError::Construction(",
             "rpc_client_failure(",
             "FeeReadCompositionError::Fetch(",
-            "redacted_wallet_error_envelope(",
+            "ledger_err_result(",
         ],
     );
 }
@@ -1642,7 +1642,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "claim.rs",
             include_str!("../../src/tools/claim.rs"),
-            "pub(crate) async fn stellar_claim_commit_impl(",
+            "async fn stellar_claim_commit(",
         ),
         (
             "create_account.rs",

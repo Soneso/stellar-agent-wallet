@@ -46,7 +46,8 @@
 //! operation opened with protected provenance runs none of them either: its
 //! protected settlement through this server is deferred, and it answers
 //! from its cached results with no primary lookup. An ordinary testnet
-//! target reconciles as before.
+//! target reconciles its receipt, or its reservation when the receipt is
+//! missing, through a lookup on the primary endpoint.
 //!
 //! `business_id` selects a retained operation by its business id, on either
 //! network, alone or with a `tx_hash` of one of its attempts. The selectors

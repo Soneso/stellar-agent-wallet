@@ -59,7 +59,10 @@ pub enum Sep7Error {
     /// The `msg` parameter exceeds 300 characters before URL-encoding.
     ///
     /// Per `sep-0007.md`.
-    #[error("SEP-7 'msg' too long: {len} characters; maximum is 300")]
+    #[error(
+        "SEP-7 'msg' too long: {len} characters; maximum is {max}",
+        max = crate::parse::MSG_MAX_CHARS
+    )]
     MsgTooLong {
         /// Actual decoded length in characters.
         len: usize,
@@ -68,7 +71,10 @@ pub enum Sep7Error {
     /// The `chain` field depth exceeds the 7-level maximum.
     ///
     /// Per `sep-0007.md`.
-    #[error("SEP-7 'chain' nesting depth {depth} exceeds the maximum of 7 levels")]
+    #[error(
+        "SEP-7 'chain' nesting depth {depth} exceeds the maximum of {max} levels",
+        max = crate::parse::MAX_CHAIN_DEPTH
+    )]
     TooManyChainLevels {
         /// Actual nesting depth encountered.
         depth: u8,

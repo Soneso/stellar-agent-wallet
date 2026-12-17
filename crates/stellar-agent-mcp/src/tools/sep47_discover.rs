@@ -1,4 +1,4 @@
-//! `stellar_sep47_discover` MCP tool — SEP-47 Contract Interface Discovery.
+//! `stellar_sep47_discover` MCP tool: SEP-47 Contract Interface Discovery.
 //!
 //! Returns the list of SEPs a contract claims to implement by reading the
 //! SEP-46 `Contract Meta` `sep` entry from the WASM's `contractmetav0` custom
@@ -6,7 +6,7 @@
 //!
 //! # SEP-47 reference
 //!
-//! `sep-0047.md` — "Contract Interface Discovery".  The `sep` meta entry value
+//! `sep-0047.md`, "Contract Interface Discovery".  The `sep` meta entry value
 //! is a comma-separated list of SEP identifiers with leading zeros stripped
 //! (e.g. `"41,40"`).
 
@@ -49,17 +49,17 @@ pub struct Sep47DiscoverArgs {
 // Tool router impl block
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `{ "supported_seps": [...] }` — the list of SEPs the contract claims
+/// Returns `{ "supported_seps": [...] }`, the list of SEPs the contract claims
 /// to implement per the SEP-47 `Contract Meta` `sep` entry.
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — fetches WASM; does NOT sign or submit.
-/// - `destructiveHint = false` — safe to call without user confirmation.
+/// - `readOnlyHint = true`: fetches WASM; does NOT sign or submit.
+/// - `destructiveHint = false`: safe to call without user confirmation.
 ///
 /// # SEP-47 reference
 ///
-/// `sep-0047.md` — "Contract Interface Discovery".
+/// `sep-0047.md`, "Contract Interface Discovery".
 ///
 /// # Errors
 ///

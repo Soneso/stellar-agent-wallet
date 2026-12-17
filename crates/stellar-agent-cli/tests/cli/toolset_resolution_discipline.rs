@@ -393,12 +393,9 @@ fn every_mcp_grant_literal_takes_the_security_profile_requirements() {
         found,
         [
             ("lease_toolset_grant", "GrantRecheckParams"),
-            ("route_to_gated_resolver", "GatedInvokeParams"),
-            ("route_to_gated_resolver", "GatedInvokeParams"),
-            ("route_to_gated_resolver_rule_create", "GatedInvokeParams"),
-            ("route_to_gated_resolver_rule_create", "GatedInvokeParams"),
+            ("resolve_gated_invocation", "GatedInvokeParams"),
         ],
-        "every production grant literal, both cfg arms"
+        "every production grant literal, with cfg-gated fields inside one literal"
     );
     for literal in &mcp.literals {
         assert!(

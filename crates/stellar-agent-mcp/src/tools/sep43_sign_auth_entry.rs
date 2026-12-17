@@ -85,7 +85,7 @@ pub struct Sep43SignAuthEntryArgs {
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :77-89 — `signAuthEntry(authEntry, opts?)`.
+/// `sep-0043.md` lines :77-89: `signAuthEntry(authEntry, opts?)`.
 ///
 /// # Errors
 ///
@@ -140,7 +140,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignAuthEntryArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
+        // Mainnet structural refusal, before any key access or signing.
         // This tool returns a signature the caller broadcasts externally; the
         // submit-layer mainnet gate never fires because the wallet does not
         // submit. Refuse on a mainnet profile so no valid mainnet signature is
@@ -196,7 +196,7 @@ impl WalletServer {
         // Runs AFTER the dispatch gate: a policy denial or approval
         // escalation signs nothing and needs no audit setup, so it must
         // surface its own code rather than audit.chain_key_unavailable. The
-        // pre-flight still precedes every signing-key access — sign-only
+        // pre-flight still precedes every signing-key access: sign-only
         // tools produce a signature the caller broadcasts externally, so the
         // signature must not exist unless the row recording its production
         // can be written.
@@ -219,52 +219,12 @@ impl WalletServer {
             return Ok(refusal);
         }
 
-        use std::sync::Arc;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_sep43::StellarAgentModule;
         use stellar_agent_sep43::module::ModuleAdapter;
 
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let module = match self.load_sep43_module().await {
+            Ok(module) => module,
+            Err(refusal) => return Ok(refusal),
         };
-
-        let signer_g = signer_handle.public_key().to_string();
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
 
         match module
             .sign_auth_entry(
@@ -275,29 +235,13 @@ impl WalletServer {
             .await
         {
             Ok(value) => {
-                // Record that the signature was produced: the payload digest
-                // (redacted) and the redacted signer — never the signature or
-                // the payload. Best-effort past this point: the signature
-                // exists, so a write failure warns and never changes the
-                // result.
-                let payload_digest = {
-                    use sha2::{Digest as _, Sha256};
-                    hex::encode(Sha256::digest(args.auth_entry_xdr.as_bytes()))
-                };
-                let entry =
-                    stellar_agent_core::audit_log::entry::AuditEntry::new_opaque_payload_signed(
-                        "stellar_sep43_sign_auth_entry",
-                        args.chain_id.as_str(),
-                        stellar_agent_network::submit::redact_tx_hash(&payload_digest),
-                        stellar_agent_core::observability::RedactedStrkey::from_full(&signer_g),
-                        uuid::Uuid::new_v4().to_string(),
-                        effects.legs,
-                        stellar_agent_core::audit_log::PolicyDecision::Allow,
-                    );
-                crate::tools::value_audit::emit_value_audit_row_with_writer(
+                self.emit_sep43_signed_row(
                     &audit_writer,
-                    &self.profile_name_for_approval(),
-                    entry,
+                    "stellar_sep43_sign_auth_entry",
+                    &args.chain_id,
+                    &args.auth_entry_xdr,
+                    effects.legs,
+                    stellar_agent_core::audit_log::PolicyDecision::Allow,
                 );
 
                 let envelope = stellar_agent_core::envelope::Envelope::ok(value);
@@ -484,7 +428,7 @@ mod tests {
             .build();
         // No audit chain key is seeded at this profile's coordinate: gate
         // verdicts (RequireApproval here) precede the audit pre-flight, so
-        // this scenario must complete without one — the test's assertion on
+        // this scenario must complete without one; the test's assertion on
         // the fail-closed approval error doubles as the ordering pin.
         let mut server = crate::server::WalletServer::new(profile)
             .expect("WalletServer::new must not fail in tests");
@@ -554,7 +498,7 @@ mod tests {
 
     /// A policy denial precedes the audit pre-flight: with a denying engine
     /// AND an unminted audit chain key, the surfaced wire code is the policy
-    /// denial — a denial signs nothing and needs no audit setup, so it must
+    /// denial. A denial signs nothing and needs no audit setup, so it must
     /// never be masked by `audit.chain_key_unavailable`.
     #[tokio::test]
     #[serial_test::serial(keyring)]

@@ -101,10 +101,10 @@ pub struct StellarBalancesArgs {
 // Tool router impl block
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Attribute order: #[tool_router] is innermost (listed last) and runs FIRST.
-// #[mcp_tool_router] is outermost (listed first) and runs SECOND.
-// `router = balances_tool_router` names the generated method so it can be
-// merged into the master router in `WalletServer::new`.
+// Attribute order: Rust expands stacked attribute macros outermost first, so
+// #[mcp_tool_router] (listed first) expands before #[tool_router] and must
+// stay outermost. `router = balances_tool_router` names the generated method
+// that `WalletServer::merged_tool_router` merges into the master router.
 #[mcp_tool_router]
 #[tool_router(router = balances_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -114,8 +114,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = true` — does not modify chain state.
-    /// - `destructiveHint = false` — safe to call without user confirmation.
+    /// - `readOnlyHint = true`: does not modify chain state.
+    /// - `destructiveHint = false`: safe to call without user confirmation.
     ///
     /// # Trustline enumeration
     ///
@@ -185,15 +185,15 @@ impl WalletServer {
         // ── Dispatch gate ─────────────────────────────────────────────────────
         // Called unconditionally on every tools/call.  The descriptor is sourced
         // from the registry built at WalletServer::new from the #[mcp_tool_item]
-        // attribute — single source of truth.
+        // attribute, the single source of truth.
         // If the tool is not in the registry (authoring error), fail closed.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "account_id": &args.account_id,
             "assets_count": args.assets.len(),
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed
-        // regardless of verdict (only Deny and engine errors are fail-closed via ?).
+        // Read-only tool: RequireApproval produces no signing material and
+        // proceeds; a Deny or an engine error returns its refusal here.
         if let Err(e) = self
             .dispatch_gate("stellar_balances", &args_value, &args.chain_id)
             .await

@@ -4,10 +4,10 @@
 //! `ChangeTrust` classic operation.  The two phases mirror the `stellar_pay` /
 //! `stellar_pay_commit` split:
 //!
-//! - `stellar_trustline` (simulate) — resolves the denomination, fetches live
+//! - `stellar_trustline` (simulate) resolves the denomination, fetches live
 //!   issuer flags, runs the clawback gate, builds the unsigned
 //!   `ChangeTrust` envelope, mints a nonce, and returns the preview.
-//! - `stellar_trustline_commit` (commit) — re-derives authoritative args from
+//! - `stellar_trustline_commit` (commit) re-derives authoritative args from
 //!   the nonce-bound XDR, re-reads the issuer and re-runs the clawback gate,
 //!   obtains the cross-check witness, verifies the nonce + attestation, signs,
 //!   and submits.
@@ -19,11 +19,14 @@
 //! endpoint request, key access, or state write. The following steps describe
 //! preparation on testnet and in builds with `mainnet-write`.
 //!
-//! 1. `resolve_denomination` — USDT hard-refusal + lookalike denylist +
-//!    pinned-issuer-mismatch + unpinned-bare-code.
+//! 1. `resolve_denomination` (USDT hard-refusal + lookalike denylist +
+//!    pinned-issuer-mismatch + unpinned-bare-code).
 //! 2. Endpoint identity check on the simulate client
-//!    (`probe_endpoint_network`), then the live issuer account fetch on it via
-//!    `fetch_account` → `AccountFlagsView` (for the clawback gate).
+//!    (`probe_write_endpoint`), the business id check (`entry_business_id`)
+//!    and, on mainnet, the stored-operation lookup (`canonical_prepare_entry`),
+//!    the endpoint readiness check (`operational_check`), then the live issuer
+//!    account fetch on the client via `fetch_account` → `AccountFlagsView`
+//!    (for the clawback gate).
 //! 3. Source account fetch via `fetch_account` for the envelope sequence.
 //!    Policy reuses it unless a matched floor supplies another observed read.
 //! 4. Select and cap the fee, then call `dispatch_gate_with_views` for chain_id,
@@ -31,9 +34,9 @@
 //!    A floor read includes retained reservations and the requested trustline.
 //!    `identity_view` stays `None`, so identity-class criteria fail closed.
 //! 5. `clawback_gate(flags, opt_in_present)` where `opt_in_present` is
-//!    derived from the wallet-controlled approval store ONLY — NOT an
+//!    derived from the wallet-controlled approval store ONLY, NOT an
 //!    agent-suppliable bool.
-//! 6. `TrustlinePreview::build` — typed JSON preview for the operator.
+//! 6. `TrustlinePreview::build` builds the typed JSON preview for the operator.
 //! 7. `RefuseWithWarning` / `Refuse` gate decisions return early.
 //! 8. Build `ChangeTrust` envelope via `ClassicOpBuilder::change_trust`.
 //! 9. Mint nonce bound to `"stellar_trustline_commit"`.
@@ -45,7 +48,7 @@
 //! - Live issuer-flag fetch + named clawback gate disclosure.
 //! - `identity_view` is `None` on both phases: `ChangeTrust`'s only
 //!   counterparty account is the asset issuer, whose on-chain `home_domain`
-//!   is self-asserted — feeding it to `counterparty_allowlist` HOME_DOMAIN
+//!   is self-asserted, and feeding it to `counterparty_allowlist` HOME_DOMAIN
 //!   matching would let an issuer alias an allowlisted domain. Identity-class
 //!   criteria configured on this verb fail closed. See the Step 2 comment in
 //!   `stellar_trustline`.
@@ -82,8 +85,8 @@ use stellar_agent_stablecoin::{
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome,
-    commit_path_error_result, ledger_err_result, nonce_id_prefix, redacted_wallet_error_envelope,
-    total_classic_fee_stroops, verify_attestation_gate,
+    commit_path_error_result, ledger_err_result, nonce_id_prefix, total_classic_fee_stroops,
+    verify_attestation_gate,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -285,19 +288,16 @@ impl std::fmt::Debug for StellarTrustlineCommitArgs {
 /// - Contains `:` → `CodeAndIssuer { code, issuer }` (split on first `:`)
 /// - Otherwise → `BareCode`
 fn parse_denomination_input(asset: &str) -> DenominationInput {
-    // C-strkey SAC address (56 chars starting with 'C')
     if asset.len() == 56 && asset.starts_with('C') {
         return DenominationInput::SacAddress(asset.to_owned());
     }
-    // CODE:ISSUER
     if let Some(colon) = asset.find(':') {
         let (code, issuer) = asset.split_at(colon);
         return DenominationInput::CodeAndIssuer {
             code: code.to_owned(),
-            issuer: issuer[1..].to_owned(), // skip the ':'
+            issuer: issuer[1..].to_owned(),
         };
     }
-    // Bare code
     DenominationInput::BareCode(asset.to_owned())
 }
 
@@ -471,32 +471,27 @@ impl WalletServer {
         args: &StellarTrustlineCommitArgs,
         business_id: stellar_agent_network::policy_state::BusinessId,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&args.from) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("invalid from (expected G-strkey): {err}"),
-                None,
-            ));
-        }
+        crate::tools::common::validate_g_strkey(&args.from, "from")?;
         // A record of another tool under the id holds another intent kind and
-        // refuses as a conflict, waiting or retained.
+        // refuses as a conflict, waiting or retained. The matching intent's
+        // issuer and code are kept for the clawback gate.
+        let mut asset = (String::new(), String::new());
         let entry = self.canonical_entry(guard, business_id, &args.from, |intent| {
-            matches!(
-                intent.payload(),
-                stellar_agent_core::approval::IntentPayload::Trustline { .. }
-            ) && intent.base().source() == args.from
+            match intent.payload() {
+                stellar_agent_core::approval::IntentPayload::Trustline { issuer, code, .. }
+                    if intent.base().source() == args.from =>
+                {
+                    asset = (issuer.clone(), code.clone());
+                    true
+                }
+                _ => false,
+            }
         });
         let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
         };
-        let stellar_agent_core::approval::IntentPayload::Trustline { issuer, code, .. } =
-            target.intent.payload()
-        else {
-            return Err(rmcp::ErrorData::internal_error(
-                "the matched intent is a trustline",
-                None,
-            ));
-        };
+        let (issuer, code) = &asset;
         let issuer_view = match self.commit_clawback_gate(&client, code, issuer).await {
             Ok(view) => view,
             Err(answer) => return answer,
@@ -605,8 +600,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false` — does NOT submit a transaction.
+    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
+    /// - `destructiveHint = false`. It does NOT submit a transaction.
     #[mcp_tool_item(
         name = "stellar_trustline",
         destructive_hint = false,
@@ -660,12 +655,7 @@ impl WalletServer {
         }
 
         // ── Validate G-strkey (from account) ─────────────────────────────────
-        if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&args.from) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("invalid from (expected G-strkey): {err}"),
-                None,
-            ));
-        }
+        crate::tools::common::validate_g_strkey(&args.from, "from")?;
 
         // ── Step 1: Resolve denomination (USDT deny + lookalike + pinned) ────
         let input = parse_denomination_input(&args.asset);
@@ -681,16 +671,10 @@ impl WalletServer {
                         error = %e,
                         "denomination resolver refused trustline"
                     );
-                    let envelope = stellar_agent_core::envelope::Envelope::<()>::err_raw(
+                    return Ok(crate::tools::common::business_error_result(
                         "trustline.denomination_refused",
                         e.to_string(),
-                    );
-                    let json = envelope
-                        .to_json_pretty()
-                        .unwrap_or_else(|_| String::from("{}"));
-                    let mut result = CallToolResult::success(vec![Content::text(json)]);
-                    result.is_error = Some(true);
-                    return Ok(result);
+                    ));
                 }
             };
 
@@ -823,15 +807,7 @@ impl WalletServer {
             .await
             {
                 Ok(v) => v,
-                Err(err) => {
-                    let envelope = redacted_wallet_error_envelope(&err);
-                    let json = envelope
-                        .to_json_pretty()
-                        .unwrap_or_else(|_| String::from("{}"));
-                    let mut result = CallToolResult::success(vec![Content::text(json)]);
-                    result.is_error = Some(true);
-                    return Ok(result);
-                }
+                Err(err) => return Ok(ledger_err_result(&err)),
             };
         let source_sequence = source_account_view.sequence_number;
 
@@ -884,23 +860,15 @@ impl WalletServer {
         // ── Step 5: Wallet-controlled clawback opt-in lookup (HMAC-verified) ────
         //
         // `opt_in_present` is NOT an agent-suppliable bool; it is derived from
-        // the wallet-controlled approval store.
+        // the wallet-controlled approval store by `verified_clawback_opt_in`.
+        // That lookup counts only an opt-in whose attestation verifies against
+        // the attestation key (on mainnet, a version 5 opt-in that verifies
+        // under the current signed policy). Every failure, including a key
+        // that cannot be loaded, reads as no opt-in, so a clawback-enabled
+        // issuer refuses.
         //
-        // The lookup MUST be HMAC-verified against the attestation key.  A mere
-        // presence check (`has_attested_trustline_clawback_opt_in`) allows any
-        // writer of the profile store file to set a forged blob and bypass the
-        // gate.  The `verify_attested_trustline_clawback_opt_in` method recomputes
-        // `compute_trustline_clawback_opt_in_digest` and calls
-        // `verify_attestation(key, binding, nonce, &digest, process_uid, &blob)`
-        // (constant-time HMAC-SHA256) — matching the `ToolsetGrant::verify_attestation`
-        // sibling pattern and the `verify_attestation_gate` keyring-load pattern.
-        //
-        // If the key cannot be loaded (keyring unavailable) → fail-closed: opt-in
-        // treated as absent (cannot confirm → refuse).
-        //
-        // Network key: `chain_id.caip2_str()` (e.g. `"stellar:testnet"`).
-        // This single canonical form is used at mint, digest, record, and lookup
-        // so they always agree.
+        // Network key: `chain_id.caip2_str()` (e.g. `"stellar:testnet"`), the
+        // network an opt-in minted below records.
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
         let network_key = self.context.chain_id.caip2_str();
@@ -915,23 +883,23 @@ impl WalletServer {
             opt_in_present,
         );
 
-        // ── Step 7: Gate decision check — fail-closed ─────────────────────────
+        // ── Step 7: Gate decision check (fail-closed) ─────────────────────────
         //
         // RefuseWithWarning means `auth_clawback_enabled = true` and no VERIFIED
-        // opt-in exists.  This is NOT a terminal refusal —
-        // the operator MUST be able to provide the opt-in via `approve --id <nonce> --profile <name>`.
-        // Mint a `TrustlineClawbackOptIn` pending entry and return a
-        // RequireApproval response so the operator can run:
+        // opt-in exists.  This is NOT a terminal refusal. The call mints a
+        // `TrustlineClawbackOptIn` pending entry and refuses with
+        // `trustline.clawback_opt_in_required`, naming the command the
+        // operator runs to record the opt-in:
         //
         //   stellar-agent approve --id <opt_in_nonce> --profile <name>
         //
         // On the NEXT simulate call the HMAC-verified opt-in clears the gate.
         // Two approvals are needed: first the opt-in, then the per-action commit.
         //
-        // Refuse (fail-closed / hard-refusal) is still terminal.
+        // Refuse (fail-closed / hard-refusal) is terminal.
         match &preview.gate_decision {
             GateDecisionView::Proceed => {
-                // Gate passed — continue to envelope build.
+                // Gate passed; continue to envelope build.
             }
             GateDecisionView::RefuseWithWarning { warning } => {
                 // Clawback gate: mint a TrustlineClawbackOptIn pending entry.
@@ -1010,14 +978,14 @@ impl WalletServer {
                     )
                 })?;
 
-                // Return a structured RequireApproval response carrying the opt-in nonce.
+                // Refuse with a message carrying the opt-in nonce.
                 // The agent presents this to the operator, who runs:
                 //   stellar-agent approve --id <opt_in_nonce> --profile <name>
                 // On the next stellar_trustline call the verified opt-in clears the gate.
                 // Pre-flight refusal: nothing was submitted, so this is a
                 // business error (`is_error = true`, `ok: false`), not a success
-                // envelope — an agent branching on `ok` per the documented
-                // contract must not read a clawback-enabled trustline as created.
+                // envelope, and an agent branching on `ok` per the documented
+                // contract does not read a clawback-enabled trustline as created.
                 // The opt-in `approval_nonce` and expiry are carried in the
                 // message so the flow stays completable (the operator can also
                 // find it via `stellar-agent approve list`).
@@ -1044,16 +1012,10 @@ impl WalletServer {
                     reason = %reason,
                     "clawback gate Refuse — trustline refused (fail-closed or hard-refusal)"
                 );
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err_raw(
+                return Ok(crate::tools::common::business_error_result(
                     "trustline.gate_refused",
                     reason,
-                );
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
+                ));
             }
         }
 
@@ -1252,7 +1214,7 @@ impl WalletServer {
     /// This is the **commit step** of the simulate-then-commit pattern for a
     /// Stellar `ChangeTrust` operation.  The agent supplies the
     /// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
-    /// `stellar_trustline`, plus the original arguments.
+    /// `stellar_trustline`, plus `chain_id` and `from`.
     ///
     /// A mainnet commit under a `business_id` whose record holds a stored
     /// intent takes none of the three: after the issuer re-read and the
@@ -1265,7 +1227,7 @@ impl WalletServer {
     ///
     /// 1. **Re-derive authoritative args:** `decode_authoritative_args` decodes
     ///    the HMAC-bound `envelope_xdr` and extracts `(asset_code, asset_issuer,
-    ///    limit_stroops)`.  Those values are presented to the policy engine — NOT
+    ///    limit_stroops)`.  Those values are presented to the policy engine, NOT
     ///    the caller-supplied args.
     /// 2. **Issuer re-read and clawback re-check:** the issuer is read again on
     ///    the primary and the clawback gate runs with the fresh flags and the
@@ -1417,11 +1379,7 @@ impl WalletServer {
                 ));
             }
         };
-        let fee_per_op_stroops = total_fee_from_envelope
-            .checked_div(CLASSIC_SINGLE_OPERATION_COUNT)
-            .ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
-            })?;
+        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
         if let Err(err) = TrustlineFeeStage::Early.check(self, fee_per_op_stroops) {
             return Ok(ledger_err_result(&err));
         }
@@ -1431,12 +1389,7 @@ impl WalletServer {
         // parses `args.from` via the same strkey check and would otherwise
         // surface a malformed `from` as a redacted RPC-error business envelope
         // instead of this dedicated `invalid_params` protocol error.
-        if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&args.from) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("invalid from (expected G-strkey): {err}"),
-                None,
-            ));
-        }
+        crate::tools::common::validate_g_strkey(&args.from, "from")?;
 
         // Read the source for the rebuild sequence and policy's fallback view.
         // Read issuer flags after the rebuild; policy leaves identity absent.
@@ -1499,15 +1452,7 @@ impl WalletServer {
             .await
             {
                 Ok(v) => v,
-                Err(err) => {
-                    let envelope = redacted_wallet_error_envelope(&err);
-                    let json = envelope
-                        .to_json_pretty()
-                        .unwrap_or_else(|_| String::from("{}"));
-                    let mut result = CallToolResult::success(vec![Content::text(json)]);
-                    result.is_error = Some(true);
-                    return Ok(result);
-                }
+                Err(err) => return Ok(ledger_err_result(&err)),
             };
         let source_sequence = source_account_view.sequence_number;
 
@@ -1677,7 +1622,7 @@ impl WalletServer {
         // ── Audit pre-flight (fail-closed) ────────────────────────────────────
         // Proves the profile's audit chain-root key is acquirable BEFORE the
         // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted — a refusal here burns no nonce/replay-window attestation.
+        // submitted, so a refusal here burns no nonce/replay-window attestation.
         // The submission recorder reuses it (not re-acquired) for the
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
@@ -1806,7 +1751,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 /// Standard fees precede source reads; protected fees follow policy and attestation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrustlineFeeStage {
@@ -1890,6 +1834,7 @@ impl TrustlinePreparation<'_> {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 

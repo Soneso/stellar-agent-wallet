@@ -1,0 +1,1 @@
+- The SEP-7 section of the agent skill's protocol reference lists only the error codes that `stellar_sep7_parse_uri` returns. It previously also listed `sep7.signature_missing_with_origin_domain`, which the tool never returned.

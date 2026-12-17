@@ -4,7 +4,7 @@
 //!
 //! `AccountView` is defined in `stellar-agent-network`, which already
 //! depends on `stellar-agent-core` (where `AccountReservesView` /
-//! `AccountIdentityView` are defined) — implementing those traits for
+//! `AccountIdentityView` are defined). Implementing those traits for
 //! `AccountView` from within `stellar-agent-network` needs no new dependency
 //! edge and is orphan-rule-compliant. `stellar-agent-cli` also depends on
 //! `stellar-agent-network` directly, so hosting the adapter there lets the

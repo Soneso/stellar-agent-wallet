@@ -7,9 +7,9 @@
 //!
 //! ## Registration model
 //!
-//! Both tools are STATICALLY registered via `#[mcp_tool_item]` — they appear
-//! in `inventory::iter::<McpToolRegistration>()` and satisfy the
-//! `check-mcp-tool-registry-generated.sh` gate.  Their ROUTING is dynamic
+//! Both tools are STATICALLY registered via `#[mcp_tool_item]`; they appear
+//! in `inventory::iter::<McpToolRegistration>()` and are checked by
+//! `tests/mcp/registry_walk.rs`.  Their ROUTING is dynamic
 //! (reads installed pin records at call time), but registration is static.
 //!
 //! ## Security posture
@@ -216,12 +216,12 @@ impl WalletServer {
     /// List all installed toolsets and their declared actions.
     ///
     /// Returns a JSON array of installed-toolset entries.  Each entry includes:
-    /// - `name` — package name (sanitised).
-    /// - `description` — toolset description (sanitised; may be empty).
-    /// - `capabilities` — declared capability tokens.
-    /// - `allowed_tools` — intersective narrowing list (empty = no narrowing).
-    /// - `version` — installed version.
-    /// - `actions` — tool names the toolset may invoke (subject to enforcement).
+    /// - `name`: package name (sanitized).
+    /// - `description`: toolset description (sanitized; may be empty).
+    /// - `capabilities`: declared capability tokens.
+    /// - `allowed_tools`: intersective narrowing list (empty = no narrowing).
+    /// - `version`: installed version.
+    /// - `actions`: tool names the toolset may invoke (subject to enforcement).
     ///
     /// This is the canonical scriptable enumeration.  Uninstalling a toolset
     /// removes it from this list without recompiling the binary.  A toolset
@@ -230,8 +230,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = true` — reads install metadata; no chain state change.
-    /// - `destructiveHint = false` — safe to call without user confirmation.
+    /// - `readOnlyHint = true`: reads install metadata; no chain state change.
+    /// - `destructiveHint = false`: safe to call without user confirmation.
     ///
     /// # Errors
     ///
@@ -443,7 +443,7 @@ impl WalletServer {
         // The gated matrix maps SignPayment → stellar_pay_commit and
         // SignRuleCreate → stellar_rule_create_commit.  If the action is in
         // the gated matrix, route through the appropriate GATED RESOLVER (a
-        // distinct entry point, NOT route_to_matrix_tool) — the two
+        // distinct entry point, NOT route_to_matrix_tool). The two
         // capabilities need different authoritative-args extraction
         // (payment decodes an envelope_xdr; rule-create looks up the
         // smart_account from the pending RuleProposalSimulated entry), so a
@@ -469,10 +469,8 @@ impl WalletServer {
             resolve_toolset_and_check(&toolset_name, &action, &toolsets_root, pin_key.as_ref())
                 .map_err(|e| match e {
                     ToolsetRuntimeError::ToolsetNotInstalled
-                    | ToolsetRuntimeError::PinUnverifiable { .. } => {
-                        rmcp::ErrorData::invalid_params(e.to_string(), None)
-                    }
-                    ToolsetRuntimeError::UnknownToolsetAction
+                    | ToolsetRuntimeError::PinUnverifiable { .. }
+                    | ToolsetRuntimeError::UnknownToolsetAction
                     | ToolsetRuntimeError::CapabilityNotDeclared { .. }
                     | ToolsetRuntimeError::ToolNotAllowed { .. } => {
                         rmcp::ErrorData::invalid_params(e.to_string(), None)
@@ -480,7 +478,8 @@ impl WalletServer {
                     ToolsetRuntimeError::Io(_) => {
                         rmcp::ErrorData::internal_error(e.to_string(), None)
                     }
-                    // Forward-compat: new #[non_exhaustive] variants fail closed.
+                    // Every other variant (including ContentDigestMismatch and
+                    // future #[non_exhaustive] variants) fails closed.
                     _ => rmcp::ErrorData::internal_error(
                         format!("toolset.enforcement_error: {e}"),
                         None,
@@ -498,7 +497,7 @@ impl WalletServer {
                     format!(
                         "toolset.args_not_object: expected JSON object for args, \
                          got {}",
-                        other.type_str_name()
+                        json_type_name(&other)
                     ),
                     None,
                 ));
@@ -518,7 +517,7 @@ impl WalletServer {
         // MUTATION-BEFORE-GUARD INVARIANT:
         // All mutation of tool_args has completed above (chain_id injection).
         // The validated `tool_args_value` is the EXACT Value moved into dispatch
-        // below — no insert, merge, or serde round-trip occurs between this guard
+        // below; no insert, merge, or serde round-trip occurs between this guard
         // and route_to_matrix_tool / from_value::<TypedArgs>.
         stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
             rmcp::ErrorData::invalid_params(format!("toolset.args_validation: {e}"), None)
@@ -799,11 +798,11 @@ impl WalletServer {
     ///
     /// # Authoritative params
     ///
-    /// The `envelope_xdr` MUST be present in `toolset_args.args` — it was
+    /// The `envelope_xdr` MUST be present in `toolset_args.args`; it was
     /// produced by a prior `stellar_pay` (simulate) call.  The gated resolver
     /// decodes the AUTHORITATIVE destination, asset, and amount from this XDR
     /// BEFORE the dangerous-key guard runs.  The money-bearing fields therefore
-    /// come from XDR decode, not from the raw args map — the guard at the commit
+    /// come from XDR decode, not from the raw args map. The guard at the commit
     /// site (`route_to_gated_commit`) covers the remaining case where a dangerous
     /// key transits the args map into `from_value::<StellarPayCommitArgs>`.
     ///
@@ -812,14 +811,14 @@ impl WalletServer {
     /// The `validate_toolset_tool_args` guard runs ONLY on the `Resolved` branch
     /// (inside `route_to_gated_commit`).  The `FirstInvokeApprovalRequired`
     /// branch returns an error without reaching `from_value`, so no guard is
-    /// needed there — a dangerous-key payload is harmless until it reaches the
+    /// needed there; a dangerous-key payload is harmless until it reaches the
     /// deserialisation boundary.  The asset and amount validation that precedes
     /// both branches deserializes a map holding only the `asset`, `amount`, and
     /// `amount_in_stroops` entries, never the caller's full args map.
     ///
     /// # Errors
     ///
-    /// - `toolset.first_invoke_approval_required` — gate fired, approval queued.
+    /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
     /// - All `stellar_pay_commit` errors (policy, nonce, chain, etc.).
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn route_to_gated_resolver(
@@ -830,9 +829,7 @@ impl WalletServer {
         toolsets_root: &std::path::Path,
         outer: Option<super::common::DispatchOutcome>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use stellar_agent_core::approval::process_uid_for_attestation;
         use stellar_agent_core::envelope_decode::decode_authoritative_args;
-        use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
 
         // ── Decode authoritative params from envelope_xdr ─────────────────────
         //
@@ -901,7 +898,7 @@ impl WalletServer {
             payment_fields.amount_in_stroops,
         )?;
 
-        // Decode authoritative args — destination, asset, amount.
+        // Decode authoritative args (destination, asset, amount).
         // Use "stellar_pay_commit" as the tool name: that is the gated tool
         // this route resolves to, and decode_authoritative_args only accepts
         // "stellar_pay_commit" / "stellar_create_account_commit".
@@ -941,23 +938,64 @@ impl WalletServer {
         }
 
         // ── Now route through the gated resolver ──────────────────────────────
-        let profile_name = self.profile_name_for_approval();
-        let process_uid = process_uid_for_attestation().map_err(|e| {
-            rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
-        })?;
+        let process_uid =
+            stellar_agent_core::approval::process_uid_for_attestation().map_err(|e| {
+                rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
+            })?;
         let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {
             Ok(now) => now,
             Err(error) => return Ok(super::common::policy_clock_result(&error)),
         };
 
+        match self.resolve_gated_invocation(
+            toolset_name,
+            action,
+            toolsets_root,
+            &destination,
+            &asset,
+            amount_stroops,
+            now_unix_ms,
+            &process_uid,
+        )? {
+            GatedResolution::Refusal(result) => Ok(result),
+            GatedResolution::Resolved { tool_name, grant } => {
+                let context = super::pay::ToolsetPaymentContext {
+                    toolset: toolset_name.to_owned(),
+                    action: action.to_owned(),
+                    grant,
+                    outer,
+                };
+                self.route_to_gated_commit(tool_name, toolset_args, envelope_xdr, context)
+                    .await
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "authoritative grant dimensions and invocation context"
+    )]
+    fn resolve_gated_invocation(
+        &self,
+        toolset_name: &str,
+        action: &str,
+        toolsets_root: &std::path::Path,
+        authoritative_destination: &str,
+        authoritative_asset: &str,
+        authoritative_amount_stroops: i64,
+        now_unix_ms: u64,
+        process_uid: &str,
+    ) -> Result<GatedResolution, rmcp::ErrorData> {
+        use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
+
+        let profile_name = self.profile_name_for_approval();
         let (attestation_key, attestation_binding) =
             match self.load_gated_attestation_key(&profile_name) {
                 Ok(loaded) => loaded,
-                Err(result) => return Ok(result),
+                Err(result) => return Ok(GatedResolution::Refusal(result)),
             };
         let pin_key = self.toolset_pin_key()?;
 
-        #[cfg(not(feature = "test-helpers"))]
         let gated_params = GatedInvokeParams {
             toolset_name,
             action,
@@ -966,39 +1004,26 @@ impl WalletServer {
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
             requirements: self.security_profile().protection_requirements(),
-            authoritative_destination: &destination,
-            authoritative_asset: &asset,
-            authoritative_amount_stroops: amount_stroops,
+            authoritative_destination,
+            authoritative_asset,
+            authoritative_amount_stroops,
             now_unix_ms,
-            process_uid: &process_uid,
+            process_uid,
             pin_key: pin_key.as_ref(),
-        };
-        #[cfg(feature = "test-helpers")]
-        let gated_params = GatedInvokeParams {
-            toolset_name,
-            action,
-            toolsets_root,
-            profile_name: &profile_name,
-            attestation_key: &attestation_key,
-            attestation_binding: &attestation_binding,
-            requirements: self.security_profile().protection_requirements(),
-            authoritative_destination: &destination,
-            authoritative_asset: &asset,
-            authoritative_amount_stroops: amount_stroops,
-            now_unix_ms,
-            process_uid: &process_uid,
-            pin_key: pin_key.as_ref(),
+            #[cfg(feature = "test-helpers")]
             approval_dir_override: self.approval_dir_override.clone(),
+            #[cfg(feature = "test-helpers")]
             grant_store_path_override: self.grant_store_path_override.clone(),
         };
 
         match resolve_toolset_sign_payment_gated(&gated_params) {
-            Err(ToolsetRuntimeError::CoordinationBusy) => Ok(super::common::business_error_result(
-                "toolset.coordination_busy",
-                "a toolset writer is active; retry this invocation",
+            Err(ToolsetRuntimeError::CoordinationBusy) => Ok(GatedResolution::Refusal(
+                super::common::business_error_result(
+                    "toolset.coordination_busy",
+                    "a toolset writer is active; retry this invocation",
+                ),
             )),
             Err(e) => {
-                // Hard errors (toolset not installed, capability not declared, etc.)
                 let err = match e {
                     ToolsetRuntimeError::ToolsetNotInstalled
                     | ToolsetRuntimeError::PinUnverifiable { .. }
@@ -1007,21 +1032,6 @@ impl WalletServer {
                     | ToolsetRuntimeError::ToolNotAllowed { .. } => {
                         rmcp::ErrorData::invalid_params(e.to_string(), None)
                     }
-                    ToolsetRuntimeError::FirstInvokeApprovalRequired { .. } => {
-                        // Should not happen as Err — the resolver returns Ok for
-                        // this outcome.  Fail closed.
-                        rmcp::ErrorData::internal_error(
-                            format!("toolset.enforcement_error: {e}"),
-                            None,
-                        )
-                    }
-                    ToolsetRuntimeError::BindingMismatch
-                    | ToolsetRuntimeError::GrantStoreError { .. } => {
-                        rmcp::ErrorData::internal_error(
-                            format!("toolset.enforcement_error: {e}"),
-                            None,
-                        )
-                    }
                     _ => rmcp::ErrorData::internal_error(
                         format!("toolset.enforcement_error: {e}"),
                         None,
@@ -1029,22 +1039,19 @@ impl WalletServer {
                 };
                 Err(err)
             }
-
             Ok(GatedResolveOutcome::FirstInvokeApprovalRequired {
                 approval_nonce,
                 toolset_name: sn,
                 capability,
             }) => {
-                // Gate fired: return the approval_nonce for the agent to pass
-                // to `stellar-agent approve --id <nonce> --profile <name>`.  The agent then
-                // re-invokes.
                 let payload = serde_json::json!({
                     "approval_nonce": &approval_nonce,
                     "toolset_name": &sn,
                     "capability": &capability,
                     "message": format!(
                         "toolset.first_invoke_approval_required: run \
-                         `{}` then re-invoke", stellar_agent_core::approval::approve_hint(&approval_nonce, &profile_name)
+                         `{}` then re-invoke",
+                        stellar_agent_core::approval::approve_hint(&approval_nonce, &profile_name)
                     )
                 });
                 Err(rmcp::ErrorData::invalid_params(
@@ -1055,16 +1062,8 @@ impl WalletServer {
                     Some(payload),
                 ))
             }
-
             Ok(GatedResolveOutcome::Resolved { tool_name, grant }) => {
-                let context = super::pay::ToolsetPaymentContext {
-                    toolset: toolset_name.to_owned(),
-                    action: action.to_owned(),
-                    grant,
-                    outer,
-                };
-                self.route_to_gated_commit(tool_name, toolset_args, envelope_xdr, context)
-                    .await
+                Ok(GatedResolution::Resolved { tool_name, grant })
             }
         }
     }
@@ -1102,18 +1101,18 @@ impl WalletServer {
         // This guard runs only on the GatedResolveOutcome::Resolved branch (i.e.
         // only when the first-invoke gate passed and a current grant exists).  The
         // FirstInvokeApprovalRequired branch returns an error before reaching
-        // from_value, so no guard is needed there — a dangerous-key payload is
+        // from_value, so no guard is needed there; a dangerous-key payload is
         // harmless until it reaches the deserialisation boundary.
         //
         // MUTATION-BEFORE-GUARD INVARIANT:
         // All mutation of tool_args has completed above (envelope_xdr insertion
         // and chain_id injection).  The validated `tool_args_value` is the EXACT
-        // Value moved into dispatch below — no insert, merge, or serde round-trip
+        // Value moved into dispatch below; no insert, merge, or serde round-trip
         // occurs between this guard and route_to_gated_tool / from_value::<StellarPayCommitArgs>.
         //
         // The money-bearing fields (destination, asset, amount) are decoded from
         // envelope_xdr BEFORE this guard runs (in route_to_gated_resolver above).
-        // Those fields come from XDR decode, not from the raw args map — the guard
+        // Those fields come from XDR decode, not from the raw args map; the guard
         // here covers the remaining case where a dangerous key transits the args map
         // into from_value (defence in depth).
         stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
@@ -1127,7 +1126,7 @@ impl WalletServer {
     }
 
     /// Route a toolset-routed `sign-rule-create` action through the GATED
-    /// resolver (Package D, GH issue #8).
+    /// resolver.
     ///
     /// Distinct entry point from [`Self::route_to_gated_resolver`] (the
     /// `sign-payment` resolver): rule-create has no `envelope_xdr` to decode
@@ -1163,9 +1162,7 @@ impl WalletServer {
         toolset_args: &StellarToolsetInvokeArgs,
         toolsets_root: &std::path::Path,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use stellar_agent_core::approval::process_uid_for_attestation;
         use stellar_agent_core::approval::store::ApprovalKind;
-        use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
 
         let tool_args_obj = match &toolset_args.args {
             serde_json::Value::Object(m) => m,
@@ -1189,7 +1186,7 @@ impl WalletServer {
         };
 
         // ── Look up the AUTHORITATIVE smart_account from the stored entry ────
-        // Never from toolset-supplied args — only the pending
+        // Never from toolset-supplied args; only the pending
         // RuleProposalSimulated entry (identified by approval_nonce) is
         // authoritative.
         let approvals_dir = self.resolve_approval_dir().map_err(|e| {
@@ -1257,108 +1254,22 @@ impl WalletServer {
             }
         };
 
-        let profile_name = self.profile_name_for_approval();
-        let process_uid = process_uid_for_attestation().map_err(|e| {
-            rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
-        })?;
-
-        let (attestation_key, attestation_binding) =
-            match self.load_gated_attestation_key(&profile_name) {
-                Ok(loaded) => loaded,
-                Err(result) => return Ok(result),
-            };
-        let pin_key = self.toolset_pin_key()?;
-
-        #[cfg(not(feature = "test-helpers"))]
-        let gated_params = GatedInvokeParams {
+        let process_uid =
+            stellar_agent_core::approval::process_uid_for_attestation().map_err(|e| {
+                rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
+            })?;
+        match self.resolve_gated_invocation(
             toolset_name,
             action,
             toolsets_root,
-            profile_name: &profile_name,
-            attestation_key: &attestation_key,
-            attestation_binding: &attestation_binding,
-            requirements: self.security_profile().protection_requirements(),
-            authoritative_destination: &smart_account,
-            authoritative_asset:
-                stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
-            authoritative_amount_stroops:
-                stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL,
+            &smart_account,
+            stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
+            stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL,
             now_unix_ms,
-            process_uid: &process_uid,
-            pin_key: pin_key.as_ref(),
-        };
-        #[cfg(feature = "test-helpers")]
-        let gated_params = GatedInvokeParams {
-            toolset_name,
-            action,
-            toolsets_root,
-            profile_name: &profile_name,
-            attestation_key: &attestation_key,
-            attestation_binding: &attestation_binding,
-            requirements: self.security_profile().protection_requirements(),
-            authoritative_destination: &smart_account,
-            authoritative_asset:
-                stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
-            authoritative_amount_stroops:
-                stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL,
-            now_unix_ms,
-            process_uid: &process_uid,
-            pin_key: pin_key.as_ref(),
-            approval_dir_override: self.approval_dir_override.clone(),
-            grant_store_path_override: self.grant_store_path_override.clone(),
-        };
-
-        match resolve_toolset_sign_payment_gated(&gated_params) {
-            Err(ToolsetRuntimeError::CoordinationBusy) => Ok(super::common::business_error_result(
-                "toolset.coordination_busy",
-                "a toolset writer is active; retry this invocation",
-            )),
-            Err(e) => {
-                let err = match e {
-                    ToolsetRuntimeError::ToolsetNotInstalled
-                    | ToolsetRuntimeError::PinUnverifiable { .. }
-                    | ToolsetRuntimeError::UnknownToolsetAction
-                    | ToolsetRuntimeError::CapabilityNotDeclared { .. }
-                    | ToolsetRuntimeError::ToolNotAllowed { .. } => {
-                        rmcp::ErrorData::invalid_params(e.to_string(), None)
-                    }
-                    ToolsetRuntimeError::BindingMismatch
-                    | ToolsetRuntimeError::GrantStoreError { .. } => {
-                        rmcp::ErrorData::internal_error(
-                            format!("toolset.enforcement_error: {e}"),
-                            None,
-                        )
-                    }
-                    _ => rmcp::ErrorData::internal_error(
-                        format!("toolset.enforcement_error: {e}"),
-                        None,
-                    ),
-                };
-                Err(err)
-            }
-            Ok(GatedResolveOutcome::FirstInvokeApprovalRequired {
-                approval_nonce,
-                toolset_name: sn,
-                capability,
-            }) => {
-                let payload = serde_json::json!({
-                    "approval_nonce": &approval_nonce,
-                    "toolset_name": &sn,
-                    "capability": &capability,
-                    "message": format!(
-                        "toolset.first_invoke_approval_required: run \
-                         `{}` then re-invoke", stellar_agent_core::approval::approve_hint(&approval_nonce, &profile_name)
-                    )
-                });
-                Err(rmcp::ErrorData::invalid_params(
-                    format!(
-                        "toolset.first_invoke_approval_required: \
-                         approval_nonce={approval_nonce}"
-                    ),
-                    Some(payload),
-                ))
-            }
-            Ok(GatedResolveOutcome::Resolved { tool_name, .. }) => {
+            &process_uid,
+        )? {
+            GatedResolution::Refusal(result) => Ok(result),
+            GatedResolution::Resolved { tool_name, .. } => {
                 self.route_to_gated_commit_rule_create(tool_name, toolset_args)
                     .await
             }
@@ -1482,7 +1393,7 @@ impl WalletServer {
     ///
     /// Each arm deserialises `args` into the tool's concrete arg type and
     /// calls the corresponding tool fn directly.  The tool fn may call
-    /// `dispatch_gate` again — this is correct (additive gate).
+    /// `dispatch_gate` again (additive gate).
     ///
     /// # Errors
     ///
@@ -1627,24 +1538,27 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Value type name helper (no std dependency)
-// ─────────────────────────────────────────────────────────────────────────────
-
-trait TypeStrName {
-    fn type_str_name(&self) -> &'static str;
+/// Outcome of [`WalletServer::resolve_gated_invocation`].
+enum GatedResolution {
+    Resolved {
+        tool_name: &'static str,
+        grant: Box<stellar_agent_toolsets_runtime::VerifiedToolsetGrant>,
+    },
+    Refusal(CallToolResult),
 }
 
-impl TypeStrName for serde_json::Value {
-    fn type_str_name(&self) -> &'static str {
-        match self {
-            serde_json::Value::Null => "null",
-            serde_json::Value::Bool(_) => "bool",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::Object(_) => "object",
-        }
+// ─────────────────────────────────────────────────────────────────────────────
+// JSON value type name helper
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
     }
 }
 
@@ -2204,6 +2118,17 @@ mod tests {
             stellar_agent_test_support::rejected_value::assert_no_marker(&error, CREDENTIAL_MARKER);
             assert_no_marker_in_text(&format!("{error:?}"), CREDENTIAL_MARKER);
         }
+        let mut invoke = balances_invoke("balance-reporter");
+        invoke.args = serde_json::json!([]);
+        let error = server
+            .call_stellar_toolset_invoke(invoke)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            "toolset.args_not_object: expected JSON object for args, got array"
+        );
         stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
             &capture.captured_str(),
             "CREDMARKER7",

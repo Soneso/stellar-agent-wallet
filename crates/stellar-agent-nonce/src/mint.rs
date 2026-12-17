@@ -152,6 +152,10 @@ pub struct NonceVerifyHmacOnlyRequest<'a> {
 // Nonce
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Length in bytes of a [`Nonce`]: the 16-byte random salt followed by the
+/// 32-byte HMAC-SHA256 tag, as the crate `//!` header lays out.
+pub const NONCE_LEN: usize = 48;
+
 /// A 48-byte single-use nonce: 16-byte random salt + 32-byte HMAC-SHA256 tag.
 ///
 /// Opaque value; inspect only via [`to_base64`] / [`from_base64`].
@@ -174,7 +178,7 @@ pub struct NonceVerifyHmacOnlyRequest<'a> {
 #[derive(Clone)]
 pub struct Nonce {
     /// `[salt(16) || hmac_tag(32)]`
-    inner: [u8; 48],
+    inner: [u8; NONCE_LEN],
 }
 
 impl Nonce {
@@ -232,7 +236,7 @@ impl Nonce {
     ///
     /// Never panics.
     #[must_use]
-    pub fn inner_bytes(&self) -> [u8; 48] {
+    pub fn inner_bytes(&self) -> [u8; NONCE_LEN] {
         self.inner
     }
 
@@ -285,12 +289,12 @@ impl Nonce {
             .map_err(|_| NonceError::SerialiseFailed {
                 detail: "base64 decode error".to_owned(),
             })?;
-        if bytes.len() != 48 {
+        if bytes.len() != NONCE_LEN {
             return Err(NonceError::SerialiseFailed {
-                detail: format!("expected 48 bytes, got {}", bytes.len()),
+                detail: format!("expected {NONCE_LEN} bytes, got {}", bytes.len()),
             });
         }
-        let mut inner = [0u8; 48];
+        let mut inner = [0u8; NONCE_LEN];
         inner.copy_from_slice(&bytes);
         Ok(Self { inner })
     }
@@ -307,7 +311,7 @@ impl Nonce {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn from_raw(bytes: [u8; 48]) -> Self {
+    pub fn from_raw(bytes: [u8; NONCE_LEN]) -> Self {
         Self { inner: bytes }
     }
 }
@@ -580,7 +584,7 @@ impl NonceMint {
             chain_id,
         )?;
 
-        let mut inner = [0u8; 48];
+        let mut inner = [0u8; NONCE_LEN];
         inner[..16].copy_from_slice(&salt);
         inner[16..].copy_from_slice(tag.as_ref());
 
@@ -690,7 +694,7 @@ impl NonceMint {
         // 3. Replay check (before key load; lookup is cheap).
         //    Key is the full 48-byte nonce (salt + tag); the tag check in
         //    step 6 authenticates every byte of it.
-        let full_nonce: [u8; 48] = nonce.inner;
+        let full_nonce: [u8; NONCE_LEN] = nonce.inner;
         replay_window.check_not_replayed(&full_nonce)?;
 
         // 4. Load key — zeroised on all exit paths.
@@ -1134,7 +1138,9 @@ mod tests {
     fn nonce_from_base64_wrong_length() {
         let short = URL_SAFE_NO_PAD.encode([0u8; 20]);
         let err = Nonce::from_base64(&short).unwrap_err();
-        assert!(matches!(err, NonceError::SerialiseFailed { .. }));
+        assert!(
+            matches!(&err, NonceError::SerialiseFailed { detail } if detail == "expected 48 bytes, got 20")
+        );
     }
 
     #[test]

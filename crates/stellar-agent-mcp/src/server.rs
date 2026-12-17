@@ -2,7 +2,7 @@
 //!
 //! This module wires together:
 //!
-//! - `WalletServer` — the rmcp `ServerHandler` implementation.
+//! - `WalletServer`, the rmcp `ServerHandler` implementation.
 //! - Tool dispatch via the merged `ToolRouter` built from tool-family sub-routers
 //!   (one per tool family in `tools/`).
 //! - Policy-engine dispatch gate.
@@ -19,7 +19,7 @@
 //! `inventory::iter::<McpToolRegistration>()` and builds a
 //! `HashMap<&'static str, ToolDescriptor>`.
 //!
-//! `WalletServer::new` is **fallible** (returns `Result`) — if two registrations
+//! `WalletServer::new` is **fallible** (returns `Result`). If two registrations
 //! claim the same tool name, `build_tool_registry()` returns
 //! `Err(BuildRegistryError::DuplicateRegistration)` and the server refuses to start.
 //! This is the fail-closed contract: duplicate names cannot shadow
@@ -75,10 +75,8 @@ use rmcp::{
     tool_handler,
 };
 use serde_json::json;
-// `OWNER_KEY_SERVICE_PREFIX` is owned by `stellar-agent-core` beside
-// `KeyringEntryRef::default_owner_key`, the only writer of the coordinate this
-// module strips it from. Importing it keeps the strip and the construction on
-// one definition across both binaries.
+// `OWNER_KEY_SERVICE_PREFIX` is defined in `stellar-agent-core` beside
+// `derive_profile_name_from_owner_key` and formatted here in derivation errors.
 use stellar_agent_core::profile::name::OWNER_KEY_SERVICE_PREFIX;
 use stellar_agent_core::{
     audit_log::BindingCheck,
@@ -103,6 +101,11 @@ use crate::tools::common::{ToolCatalogueAdapter, build_tool_registry};
 const USAGE_RESOURCE_URI: &str = "mcp-resource://usage.md";
 const PROFILE_RESOURCE_PREFIX: &str = "mcp-resource://profiles/";
 const ACCOUNT_RESOURCE_PREFIX: &str = "mcp-resource://accounts/";
+
+/// Maximum Unicode scalar values of a tool name included in a halt-refusal
+/// warning log; local log-amplification bound passed to
+/// `stellar_agent_toolsets::sanitise_display`.
+const MAX_LOGGED_TOOL_NAME_CHARS: usize = 128;
 
 #[derive(Debug, Serialize)]
 #[serde(crate = "rmcp::serde")]
@@ -261,7 +264,7 @@ fn profile_resource_load_error(name: &str) -> rmcp::ErrorData {
     )
 }
 
-fn profile_resource_not_found(uri: &str) -> rmcp::ErrorData {
+fn resource_not_found(uri: &str) -> rmcp::ErrorData {
     rmcp::ErrorData::resource_not_found("resource_not_found", Some(json!({ "uri": uri })))
 }
 
@@ -272,7 +275,7 @@ fn account_resource_uri(account_id: &str) -> String {
 fn account_resource_id_from_uri(uri: &str) -> Result<&str, rmcp::ErrorData> {
     let account_id = uri
         .strip_prefix(ACCOUNT_RESOURCE_PREFIX)
-        .ok_or_else(|| profile_resource_not_found(uri))?;
+        .ok_or_else(|| resource_not_found(uri))?;
     if account_id.is_empty() || account_id.contains('/') || account_id.contains('\\') {
         return Err(account_resource_invalid_account_id(uri));
     }
@@ -295,16 +298,11 @@ fn account_resource_invalid_account_id(uri: &str) -> rmcp::ErrorData {
     rmcp::ErrorData::invalid_params("invalid_account_resource_id", Some(json!({ "uri": uri })))
 }
 
-fn validate_account_resource_id(account_id: &str) -> Result<(), ()> {
-    stellar_strkey::ed25519::PublicKey::from_string(account_id)
-        .map(|_| ())
-        .map_err(|_| ())
-}
-
 fn profile_enrolled_account_id(profile: &Profile) -> Option<&str> {
     let account = profile.mcp_signer_default.account.as_str();
-    validate_account_resource_id(account).ok()?;
-    Some(account)
+    stellar_strkey::ed25519::PublicKey::from_string(account)
+        .is_ok()
+        .then_some(account)
 }
 
 fn enrolled_account_ids_from_profiles<'a, I>(profiles: I) -> Vec<String>
@@ -353,34 +351,34 @@ fn account_directory_json(account_id: &str, profile: &Profile) -> Result<String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Back-compat re-exports (tests import via `stellar_agent_mcp::server::*`)
+// Public re-exports (`stellar_agent_mcp::server::*`)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Re-exported for back-compat: resource content generator.
+/// Resource content generator for `mcp-resource://usage.md`.
 pub use crate::resources::usage_md_content;
-/// Re-exported for back-compat: argument types for `stellar_balances`.
+/// Argument types and trustline cap for `stellar_balances`.
 pub use crate::tools::balances::{
     MAX_TRUSTLINE_ASSETS_PER_CALL, StellarBalancesArgs, TrustlineAssetArg,
 };
-/// Re-exported for back-compat: argument types for `stellar_claim`.
+/// Argument types for `stellar_claim` and `stellar_claim_commit`.
 pub use crate::tools::claim::{StellarClaimArgs, StellarClaimCommitArgs};
 /// Re-exported for integration-test coverage of registry duplicate checks.
 pub use crate::tools::common::check_duplicate_registrations;
-/// Re-exported for back-compat: argument types for `stellar_create_account`.
+/// Argument types for `stellar_create_account` and `stellar_create_account_commit`.
 pub use crate::tools::create_account::{StellarCreateAccountArgs, StellarCreateAccountCommitArgs};
 /// Re-exported for integration tests: argument types for `stellar_dex_quote`
 /// (the MCP-tool-layer decimal-string wire acceptance test) and
 /// `stellar_dex_trade` (the submission-record harness).
 pub use crate::tools::dex_trade::{DexQuoteArgs, DexTradeArgs};
-/// Re-exported for back-compat: argument type for `stellar_fee_stats`.
+/// Argument type for `stellar_fee_stats`.
 pub use crate::tools::fee_stats::StellarFeeStatsArgs;
 /// Re-exported for integration tests: argument types for
 /// `stellar_defindex_vault_deposit` and `stellar_defindex_vault_withdraw`.
 pub use crate::tools::vault::{VaultDepositMcpArgs, VaultWithdrawMcpArgs};
 
-/// Re-exported for back-compat: argument type for `stellar_friendbot`.
+/// Argument type for `stellar_friendbot`.
 pub use crate::tools::friendbot::StellarFriendbotArgs;
-/// Re-exported for back-compat: argument types for `stellar_pay`.
+/// Argument types for `stellar_pay` and `stellar_pay_commit`.
 pub use crate::tools::pay::{StellarPayArgs, StellarPayCommitArgs};
 /// Re-exported for testnet acceptance tests: argument and signer/policy grammar
 /// types for `stellar_rule_create` / `stellar_rule_create_commit`.
@@ -398,10 +396,9 @@ pub use crate::tools::sep47_discover::Sep47DiscoverArgs;
 /// `stellar_sep48_preview_invocation`.
 pub use crate::tools::sep48_preview_invocation::Sep48PreviewInvocationArgs;
 pub use crate::tools::toolsets::StellarToolsetInvokeArgs;
-/// Re-exported for back-compat: argument type for
-/// `stellar_transaction_status`.
+/// Argument type for `stellar_transaction_status`.
 pub use crate::tools::transaction_status::StellarTransactionStatusArgs;
-/// Re-exported for back-compat: argument types for `stellar_trustline`.
+/// Argument types for `stellar_trustline` and `stellar_trustline_commit`.
 pub use crate::tools::trustline::{StellarTrustlineArgs, StellarTrustlineCommitArgs};
 /// Re-exported for testnet acceptance and integration tests: x402 authenticated-payment args.
 pub use crate::tools::x402_authenticated_payment::X402AuthenticatedPaymentArgs;
@@ -488,7 +485,7 @@ fn fetch_owner_pubkey_from_keyring(
 /// [`KeyringEntryRef::default_owner_key(name)`] sets:
 ///
 /// - `service = "stellar-agent-owner-<name>"`
-/// - `account = "default"` (literal — not the profile name)
+/// - `account = "default"` (literal, not the profile name)
 ///
 /// Using `account` directly would always produce `"default"`, causing every
 /// profile to share the same policy file path and scope name.  Stripping the
@@ -667,7 +664,7 @@ fn build_policy_engine(
 /// `WalletServer::new` calls `build_tool_registry` which iterates
 /// `inventory::iter::<McpToolRegistration>()`.  The registry is consulted at
 /// every `tools/call` dispatch to produce the `ToolDescriptor` for the policy
-/// engine — single source of truth, no duplication between the `#[tool]` and
+/// engine, as a single source of truth without duplicating `#[tool]` and
 /// `#[mcp_tool_item]` annotations on the same fn.
 ///
 /// The constructor is **fallible**: if two `McpToolRegistration` values claim the
@@ -701,7 +698,6 @@ pub struct WalletServer {
     pub(crate) profiles_dir: Option<PathBuf>,
     pub(crate) policy_path: Option<PathBuf>,
     pub(crate) window_store: stellar_agent_network::policy_state::PersistedWindowStore,
-    pub(crate) owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource,
     /// Tool registry built from `#[mcp_tool_item]` attributes at startup.
     ///
     /// Maps tool name → [`ToolDescriptor`]; used by `tools/call` dispatch to
@@ -721,10 +717,8 @@ pub struct WalletServer {
     pub(crate) nonce_mint: Arc<NonceMint>,
     /// In-memory single-use nonce tracker.
     ///
-    /// Wrapped in `TokioMutex` because the `verify` call is in an `async`
-    /// handler; `parking_lot::Mutex` would block the async runtime if the
-    /// lock is contended.  The lock is held only for the duration of the
-    /// `verify` call (sub-microsecond, no await inside).
+    /// Guarded by `TokioMutex` for async dispatch handlers. The lock is held
+    /// only for the `verify` call, with no `.await` inside.
     pub(crate) replay_window: Arc<TokioMutex<ReplayWindow>>,
     #[cfg(all(test, feature = "mainnet-write"))]
     pub(crate) payment_proof_barrier: Option<(
@@ -740,7 +734,7 @@ pub struct WalletServer {
     /// `fetch_account` calls via
     /// `sequence_floor::fetch_account_with_sequence_catchup` to wait out
     /// avoidable read-after-write propagation lag. `TokioMutex` for the same
-    /// reason as [`Self::replay_window`] — the lock is held only for a brief,
+    /// reason as [`Self::replay_window`]. The lock is held only for a brief,
     /// non-blocking map read or write, never across a network `.await`.
     pub(crate) sequence_floor: Arc<TokioMutex<crate::sequence_floor::SequenceFloorTracker>>,
     /// Per-profile counterparty resolver used to build a frozen cache snapshot
@@ -902,7 +896,13 @@ impl WalletServer {
     ///
     /// Never panics.
     pub fn new(profile: Profile) -> Result<Self, BuildRegistryError> {
-        Self::new_with_clock(profile, default_clock())
+        Self::new_with_selection_inner(
+            profile,
+            None,
+            None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            &[],
+        )
     }
 
     /// Constructs the server for the startup's profile selection: `source` is
@@ -924,7 +924,6 @@ impl WalletServer {
     ) -> Result<Self, BuildRegistryError> {
         Self::new_with_selection_inner(
             profile,
-            default_clock(),
             None,
             Some((source, profile_dir)),
             #[cfg(any(test, feature = "test-helpers"))]
@@ -932,41 +931,8 @@ impl WalletServer {
         )
     }
 
-    /// Constructs a [`WalletServer`] with an injected [`Clock`].
-    ///
-    /// Crate-internal counterpart to [`WalletServer::new`] used by tests that
-    /// need to force clock-error code paths through `verify_attestation_gate`
-    /// and other clock-reading surfaces. Production code uses [`WalletServer::new`]
-    /// which threads [`SystemClock`](stellar_agent_core::timefmt::SystemClock).
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`WalletServer::new`].
-    pub(crate) fn new_with_clock(
-        profile: Profile,
-        clock: Arc<dyn Clock>,
-    ) -> Result<Self, BuildRegistryError> {
-        Self::new_with_clock_and_policy_dir(profile, clock, None)
-    }
-
-    fn new_with_clock_and_policy_dir(
-        profile: Profile,
-        clock: Arc<dyn Clock>,
-        policy_dir_override: Option<&Path>,
-    ) -> Result<Self, BuildRegistryError> {
-        Self::new_with_selection_inner(
-            profile,
-            clock,
-            policy_dir_override,
-            None,
-            #[cfg(any(test, feature = "test-helpers"))]
-            &[],
-        )
-    }
-
     fn new_with_selection_inner(
         profile: Profile,
-        clock: Arc<dyn Clock>,
         policy_dir_override: Option<&Path>,
         selection: Option<(stellar_agent_core::profile::name::ProfileNameSource, &Path)>,
         #[cfg(any(test, feature = "test-helpers"))] routes: &[(&str, &str)],
@@ -1067,7 +1033,6 @@ impl WalletServer {
             profiles_dir: selection.map(|(_, dir)| dir.to_path_buf()),
             policy_path,
             window_store,
-            owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource::Keyring,
             tool_registry,
             tool_catalogue,
             nonce_mint: Arc::new(nonce_mint),
@@ -1080,7 +1045,7 @@ impl WalletServer {
             )),
             counterparty_resolver,
             tool_router: Self::merged_tool_router(),
-            clock,
+            clock: default_clock(),
             #[cfg(any(test, feature = "test-helpers"))]
             approval_dir_override: None,
             #[cfg(any(test, feature = "test-helpers"))]
@@ -1184,17 +1149,17 @@ impl WalletServer {
         router.merge(Self::x402_authenticated_payment_tool_router());
         // Generic toolset-invocation surface (list + invoke).
         router.merge(Self::toolsets_tool_router());
-        // DeFindex vault adapter — vault deposit/withdraw.
+        // DeFindex vault adapter: vault deposit and withdraw.
         router.merge(Self::vault_tool_router());
-        // Soroswap DEX swap adapter — trade + quote verbs.
+        // Soroswap DEX swap adapter: trade and quote verbs.
         router.merge(Self::dex_trade_tool_router());
-        // Stablecoin substrate — trustline verb.
+        // Stablecoin substrate: trustline verb.
         router.merge(Self::trustline_tool_router());
         router.merge(Self::claim_tool_router());
-        // Smart-account rules observability — read-only.
+        // Smart-account rules observability (read-only).
         router.merge(Self::rules_tool_router());
         router.merge(Self::rules_get_tool_router());
-        // Agent-proposed context rules (Package D, GH issue #8).
+        // Agent-proposed context rules.
         router.merge(Self::rule_create_tool_router());
         router
     }
@@ -1352,7 +1317,10 @@ impl WalletServer {
             .err()
             .map(|error| {
                 tracing::warn!(
-                    tool = %stellar_agent_toolsets::sanitise_display(tool_name, 128),
+                    tool = %stellar_agent_toolsets::sanitise_display(
+                        tool_name,
+                        MAX_LOGGED_TOOL_NAME_CHARS,
+                    ),
                     code = error.code(),
                     "stellar-agent-mcp: tool call refused"
                 );
@@ -1411,16 +1379,10 @@ impl WalletServer {
         profile_dir: &Path,
         routes: &[(&str, &str)],
     ) -> Result<Self, BuildRegistryError> {
-        Self::new_with_selection_inner(
-            profile,
-            default_clock(),
-            None,
-            Some((source, profile_dir)),
-            routes,
-        )
+        Self::new_with_selection_inner(profile, None, Some((source, profile_dir)), routes)
     }
 
-    /// Replaces the active [`PolicyEngine`] for cross-track integration testing.
+    /// Replaces the active [`PolicyEngine`] for integration testing.
     ///
     /// The integration test in `tests/mcp/policy_v1_integration.rs` builds a
     /// real [`stellar_agent_core::policy::v1::PolicyEngineV1`] from a signed
@@ -1472,7 +1434,7 @@ impl WalletServer {
         profile: Profile,
         policy_dir: &Path,
     ) -> Result<Self, BuildRegistryError> {
-        Self::new_with_clock_and_policy_dir(profile, default_clock(), Some(policy_dir))
+        Self::new_with_selection_inner(profile, Some(policy_dir), None, &[])
     }
 
     /// Overrides the approval-store directory used by [`verify_attestation_gate`].
@@ -1841,7 +1803,7 @@ impl ServerHandler for WalletServer {
             }
             uri if uri.starts_with(PROFILE_RESOURCE_PREFIX) => {
                 let Some(name) = profile_resource_name_from_uri(uri) else {
-                    return Err(profile_resource_not_found(uri));
+                    return Err(resource_not_found(uri));
                 };
                 let profile_names = loader::list_profiles().map_err(|_| {
                     rmcp::ErrorData::internal_error("profile_resource_list_failed", None)
@@ -1850,7 +1812,7 @@ impl ServerHandler for WalletServer {
                     .iter()
                     .any(|profile_name| profile_name == name)
                 {
-                    return Err(profile_resource_not_found(uri));
+                    return Err(resource_not_found(uri));
                 }
 
                 let profile =
@@ -1867,7 +1829,7 @@ impl ServerHandler for WalletServer {
                     .iter()
                     .any(|enrolled| base.as_deref() == Some(enrolled.as_str()))
                 {
-                    return Err(profile_resource_not_found(uri));
+                    return Err(resource_not_found(uri));
                 }
 
                 let content = account_directory_json(account_id, &self.profile)?;
@@ -1875,7 +1837,7 @@ impl ServerHandler for WalletServer {
                     ResourceContents::text(content, uri).with_mime_type("application/json"),
                 ]))
             }
-            _ => Err(profile_resource_not_found(&request.uri)),
+            _ => Err(resource_not_found(&request.uri)),
         }
     }
 }
@@ -1949,10 +1911,9 @@ impl WalletServer {
     /// Whether this call may run settlement steps for a selected status
     /// target whose opening requirements are `requirements`.
     ///
-    /// A testnet target with protected opening requirements runs none: its
-    /// protected settlement through this server is deferred, so the lookup
-    /// answers from its cached results, and no write context becomes a
-    /// prerequisite of the lookup. Every other target gets the
+    /// A testnet target with protected opening requirements runs no settlement
+    /// through this server; the lookup answers from its cached results without
+    /// requiring a write context. Every other target gets the
     /// [`Self::settlement_allowed`] answer of this server's profile.
     ///
     /// # Errors
@@ -2052,7 +2013,7 @@ impl WalletServer {
                 profile: guard.context.profile(),
                 profile_name: &selection.name,
                 owner_pubkey: &owner,
-                owner_source: self.owner_source,
+                owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource::Keyring,
                 window_path: self.window_store.path(),
             },
             PolicyStateStore::new(),

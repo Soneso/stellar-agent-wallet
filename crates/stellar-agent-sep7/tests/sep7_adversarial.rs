@@ -541,6 +541,10 @@ fn a12_chain_nesting_boundary_and_overflow() {
         matches!(err, Sep7Error::TooManyChainLevels { .. }),
         "chain depth 8 (> max) must return TooManyChainLevels, got: {err:?}"
     );
+    assert_eq!(
+        err.to_string(),
+        "SEP-7 'chain' nesting depth 8 exceeds the maximum of 7 levels"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-//! `stellar_sep48_preview_invocation` MCP tool — SEP-48 typed-arg preview.
+//! `stellar_sep48_preview_invocation` MCP tool: SEP-48 typed-arg preview.
 //!
 //! Given a base64 `TransactionEnvelope` or a direct `(contract_id, function)`
 //! pair, fetches the on-chain SEP-48 spec for the target contract and renders
@@ -6,7 +6,7 @@
 //!
 //! # SEP-48 reference
 //!
-//! `sep-0048.md`: "Contract Interface Specification" — the `contractspecv0`
+//! `sep-0048.md`: "Contract Interface Specification". The `contractspecv0`
 //! WASM custom section carries `SCSpecEntry` XDR entries describing each
 //! exported function's parameter names and types.
 
@@ -78,12 +78,12 @@ pub struct Sep48PreviewInvocationArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — fetches spec from chain; does NOT sign or submit.
-/// - `destructiveHint = false` — safe to call without user confirmation.
+/// - `readOnlyHint = true`: fetches spec from chain; does NOT sign or submit.
+/// - `destructiveHint = false`: safe to call without user confirmation.
 ///
 /// # SEP-48 reference
 ///
-/// `sep-0048.md` — "Contract Interface Specification".
+/// `sep-0048.md`, "Contract Interface Specification".
 ///
 /// # Errors
 ///

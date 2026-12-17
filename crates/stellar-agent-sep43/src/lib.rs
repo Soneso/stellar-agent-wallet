@@ -28,11 +28,12 @@
 //!
 //! # Primary consumers
 //!
-//! - `stellar-agent-mcp`: 5 MCP tools
-//!   (`stellar_sep43_get_address`, `stellar_sep43_sign_transaction`,
-//!   `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`,
-//!   `stellar_sep43_get_network`) each dispatch to the corresponding
-//!   `StellarAgentModule` method.
+//! - `stellar-agent-mcp`: 5 MCP tools. `stellar_sep43_sign_transaction`,
+//!   `stellar_sep43_sign_auth_entry` and `stellar_sep43_sign_message` dispatch
+//!   to the corresponding [`StellarAgentModule`] method;
+//!   `stellar_sep43_get_address` and `stellar_sep43_get_network` read the
+//!   profile through [`module::get_address::dispatch`] and
+//!   [`module::get_network::dispatch`].
 //!
 //! # What this crate does NOT do
 //!

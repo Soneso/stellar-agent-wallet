@@ -15,8 +15,7 @@ use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome,
     commit_envelope_and_verify_nonce, commit_path_error_result, ledger_err_result, nonce_id_prefix,
-    redacted_wallet_error_envelope, total_classic_fee_stroops, validate_g_strkey,
-    validate_plain_account, verify_attestation_gate,
+    total_classic_fee_stroops, validate_g_strkey, validate_plain_account, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpAmountArgument;
 use stellar_agent_core::approval::retry::{
@@ -250,7 +249,7 @@ impl std::fmt::Debug for StellarCreateAccountCommitArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WalletServer — approval-spine helpers for create_account
+// WalletServer approval-spine helpers for create_account
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl WalletServer {
@@ -437,8 +436,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false` — does NOT submit a transaction; the commit
+    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
+    /// - `destructiveHint = false`. It does NOT submit a transaction; the commit
     ///   step (`stellar_create_account_commit`) carries `destructive_hint = true`.
     ///
     /// # Nonce lifetime
@@ -594,15 +593,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
 
         // ── Dispatch gate (with policy views) ─────────────────────────────────
@@ -610,8 +601,8 @@ impl WalletServer {
         // another observed source read with retained reservations. The
         // destination is being created, so it has no on-chain `home_domain`;
         // `identity_view` is therefore `None` (a `home_domain_resolved` criterion
-        // configured for this tool fails closed, which is correct — a not-yet-
-        // existent account has no home_domain to resolve).
+        // configured for this tool fails closed, which is correct, because a
+        // not-yet-existent account has no home_domain to resolve).
         let fee_selection = match self
             .resolve_classic_policy_fee(&client, args.classic_base.as_deref())
             .await
@@ -651,9 +642,7 @@ impl WalletServer {
         };
 
         let source_sequence = account_view.sequence_number;
-        // Use the canonical decimal-to-stroops parser to avoid f64 precision
-        // loss for large balances (≥ ~9 million XLM). No floating-point
-        // arithmetic is involved.
+        // `balance_stroops` parses the decimal balance exactly into stroops.
         let native_balance_stroops = account_view
             .balances
             .first()
@@ -766,8 +755,7 @@ impl WalletServer {
         );
 
         // ── Mint nonce ────────────────────────────────────────────────────────
-        // Use the typed helper; returns Err on clock anomaly instead of silently
-        // producing a 1970 nonce (which would always appear expired).
+        // An unreadable clock returns `internal_error` with `clock_error`.
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
@@ -789,9 +777,9 @@ impl WalletServer {
             }
         };
 
-        // Emit structured audit event with nonce_id (first 4 bytes of the nonce
-        // base64 = first 3 bytes of salt in hex) for correlating simulate→commit
-        // pairs in operator telemetry.
+        // Emit structured audit event with nonce_id (the first 8 base64
+        // characters of the nonce) for correlating simulate→commit pairs in
+        // operator telemetry.
         let nonce_b64 = nonce.to_base64();
         let nonce_id_prefix = nonce_id_prefix(&nonce);
         tracing::info!(
@@ -933,7 +921,7 @@ impl WalletServer {
     /// The commit handler MUST re-derive args from the HMAC-bound
     /// `envelope_xdr` before presenting them to the policy engine.  Caller-supplied
     /// args (`source`, `destination`, `starting_balance`) are NOT trusted at the
-    /// policy evaluation step — they are only used for the G-strkey validation and
+    /// policy evaluation step; they are only used for the G-strkey validation and
     /// the envelope-rebuild divergence check (defence-in-depth).
     ///
     /// `decode_authoritative_args` extracts the operation fields from the
@@ -1066,7 +1054,7 @@ impl WalletServer {
         //
         // The policy engine MUST evaluate nonce-bound fields. Caller-supplied
         // `source`, `destination`, `starting_balance` args are NOT forwarded to
-        // the policy engine — the authoritative values are extracted from the
+        // the policy engine. The authoritative values are extracted from the
         // HMAC-bound `envelope_xdr` instead.
         //
         // Failure modes:
@@ -1158,15 +1146,7 @@ impl WalletServer {
         .await
         {
             Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(ledger_err_result(&err)),
         };
 
         let source_sequence = account_view.sequence_number;
@@ -1291,11 +1271,7 @@ impl WalletServer {
                 ));
             }
         };
-        let fee_per_op_stroops = total_fee_from_envelope
-            .checked_div(CLASSIC_SINGLE_OPERATION_COUNT)
-            .ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
-            })?;
+        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
         if let Err(err) = self.check_write_fee(
             fee_per_op_stroops,
             stellar_agent_core::error::FeeSource::Envelope,
@@ -1377,35 +1353,24 @@ impl WalletServer {
         // Runs AFTER the attestation gate so the nonce is only consumed when the
         // approval has been verified.
         //
-        // The typed helper returns Err on clock anomaly instead of silently
-        // producing a 1970 nonce.
+        // An unreadable clock returns `internal_error` with `clock_error`.
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
 
         // ── Audit pre-flight (fail-closed) ────────────────────────────────────
         // Proves the profile's audit chain-root key is acquirable BEFORE the
         // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted — a refusal here burns no nonce/replay-window attestation.
+        // submitted, so a refusal here burns no nonce/replay-window attestation.
         // The submission recorder reuses it (not re-acquired) for the
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
         };
 
         // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
         // That helper encapsulates the HMAC + spawn_blocking + replay-window
-        // pattern shared by every *_commit tool.  All wire codes, error-code
-        // indistinguishability, and tracing::debug! calls are preserved
-        // byte-identical inside the helper.
+        // pattern shared by every *_commit tool.
         if let Err(e) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,

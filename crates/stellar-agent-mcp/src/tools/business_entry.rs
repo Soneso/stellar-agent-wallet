@@ -150,6 +150,14 @@ fn producer_lock(path: &std::path::Path) -> Result<operation_entry::ApprovalProd
     operation_entry::ApprovalProducer::acquire(path, operation_entry::ProducerWait::Bounded)
 }
 
+fn approval_subject(subject: Option<[u8; 32]>, handle: &OperationHandle) -> Option<[u8; 32]> {
+    subject.or_else(|| {
+        handle
+            .envelope_xdr()
+            .map(stellar_agent_core::approval::subject::approval_subject_classic)
+    })
+}
+
 fn open_inbox(path: &std::path::Path) -> Result<PendingApprovalStore, WalletError> {
     open_with_retry(path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|error| record_error(&error))
@@ -406,7 +414,7 @@ impl WalletServer {
     }
 
     /// Reuses the linked payment approval, or recovers the entry that
-    /// `persist` names and opens its durable record for `handle`.
+    /// `write` produces and opens its durable record for `handle`.
     ///
     /// `interval` is this call's captured approval interval. A linked entry
     /// returns only while both its signed interval and `interval` hold now.
@@ -472,12 +480,7 @@ impl WalletServer {
         interval: Option<(u64, u64)>,
         now: u64,
     ) -> Result<Result<PendingApproval, ApprovalError>, WalletError> {
-        let subject = subject
-            .or_else(|| {
-                handle
-                    .envelope_xdr()
-                    .map(stellar_agent_core::approval::subject::approval_subject_classic)
-            })
+        let subject = approval_subject(subject, handle)
             .ok_or_else(operation_entry::approval_requires_prepared)?;
         match operation_entry::validate_approval_winner(
             inbox,
@@ -561,11 +564,7 @@ impl WalletServer {
             self.context.chain_id.caip2_str(),
         );
         let cleanup = |inbox: PendingApprovalStore, only_nonce: Option<&str>| {
-            let Some(subject) = subject.or_else(|| {
-                handle
-                    .envelope_xdr()
-                    .map(stellar_agent_core::approval::subject::approval_subject_classic)
-            }) else {
+            let Some(subject) = approval_subject(subject, handle) else {
                 return Ok(inbox);
             };
             let convention = if handle.intent().kind()
@@ -741,18 +740,37 @@ impl WalletServer {
 
     /// The keyed outbox that holds this profile's consent evidence.
     fn consent_outbox(&self) -> Result<AuditOutbox, WalletError> {
+        stellar_agent_network::policy_state::approvals::consent_evidence_outbox(
+            self.security_profile(),
+            &self.profile_name_for_approval(),
+            self.audit_binding,
+        )
+    }
+
+    /// Acquires and locks the value audit writer, running `step` with the
+    /// security profile and locked writer.
+    fn with_value_audit_writer<T>(
+        &self,
+        record: &str,
+        step: impl FnOnce(
+            &stellar_agent_core::profile::schema::Profile,
+            &mut stellar_agent_core::audit_log::AuditWriter,
+        ) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
         let profile = self.security_profile();
-        let (key, anchor) = stellar_agent_network::keyring::keyed_audit_access(
+        let writer = crate::tools::value_audit::require_value_audit_writer(
             profile,
             &self.profile_name_for_approval(),
             self.audit_binding,
-        )?
-        .into_parts();
-        Ok(AuditOutbox::for_log_keyed(
-            &profile.audit_log_path,
-            anchor,
-            key,
-        ))
+        )?;
+        let mut guard = writer.lock().map_err(|_| {
+            WalletError::Submission(SubmissionError::RecordUnavailable {
+                detail: format!(
+                    "the audit writer mutex is poisoned, so the {record} cannot be recorded"
+                ),
+            })
+        })?;
+        step(profile, &mut guard)
     }
 
     /// Reacquires the evidence slot of the record `view` with its
@@ -775,42 +793,30 @@ impl WalletServer {
         facts: &PendingApprovalFacts,
         decision: PolicyDecision,
     ) -> Result<[u8; 32], WalletError> {
-        let profile = self.security_profile();
         let outbox = self.consent_outbox()?;
-        let writer = crate::tools::value_audit::require_value_audit_writer(
-            profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        )?;
-        let mut guard = writer.lock().map_err(|_| {
-            WalletError::Submission(SubmissionError::RecordUnavailable {
-                detail: "the audit writer mutex is poisoned, so the approval cannot be recorded"
-                    .to_owned(),
-            })
-        })?;
-        let result = ConsentAdmission {
-            store: &self.window_store,
-            profile,
-            writer: &mut guard,
-            outbox: &outbox,
-        }
-        .admit(
-            handle.id(),
-            facts,
-            |writer, facts| {
-                ApprovalRecorder::new(
-                    &self.window_store,
-                    profile,
-                    writer,
-                    uuid::Uuid::new_v4().to_string(),
-                )
-                .open_pending(handle.id(), facts, decision)
-                .map_err(operation_entry::operation_refusal)
-            },
-            |record, _| Ok(record.id),
-        );
-        drop(guard);
-        result
+        self.with_value_audit_writer("approval", |profile, writer| {
+            ConsentAdmission {
+                store: &self.window_store,
+                profile,
+                writer,
+                outbox: &outbox,
+            }
+            .admit(
+                handle.id(),
+                facts,
+                |writer, facts| {
+                    ApprovalRecorder::new(
+                        &self.window_store,
+                        profile,
+                        writer,
+                        uuid::Uuid::new_v4().to_string(),
+                    )
+                    .open_pending(handle.id(), facts, decision)
+                    .map_err(operation_entry::operation_refusal)
+                },
+                |record, _| Ok(record.id),
+            )
+        })
     }
 
     /// Stores a built classic value `entry` in the approval store of
@@ -887,22 +893,12 @@ impl WalletServer {
         &self,
         step: impl FnOnce(&mut OperationRecorder<'_>) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        let profile = self.security_profile();
-        let writer = crate::tools::value_audit::require_value_audit_writer(
-            profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        )?;
-        let mut guard = writer.lock().map_err(|_| {
-            WalletError::Submission(SubmissionError::RecordUnavailable {
-                detail: "the audit writer mutex is poisoned, so the operation cannot be recorded"
-                    .to_owned(),
-            })
-        })?;
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let mut recorder =
-            OperationRecorder::new(&self.window_store, profile, &mut *guard, request_id);
-        step(&mut recorder)
+        self.with_value_audit_writer("operation", |profile, writer| {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let mut recorder =
+                OperationRecorder::new(&self.window_store, profile, writer, request_id);
+            step(&mut recorder)
+        })
     }
 
     /// Runs one approval step with the value audit writer acquired before
@@ -911,24 +907,14 @@ impl WalletServer {
         &self,
         step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        let profile = self.security_profile();
-        let writer = crate::tools::value_audit::require_value_audit_writer(
-            profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        )?;
-        let mut guard = writer.lock().map_err(|_| {
-            WalletError::Submission(SubmissionError::RecordUnavailable {
-                detail: "the audit writer mutex is poisoned, so the approval cannot be recorded"
-                    .to_owned(),
-            })
-        })?;
-        step(&mut ApprovalRecorder::new(
-            &self.window_store,
-            profile,
-            &mut *guard,
-            uuid::Uuid::new_v4().to_string(),
-        ))
+        self.with_value_audit_writer("approval", |profile, writer| {
+            step(&mut ApprovalRecorder::new(
+                &self.window_store,
+                profile,
+                writer,
+                uuid::Uuid::new_v4().to_string(),
+            ))
+        })
     }
 
     /// Runs `step` as [`Self::operation_step`] does, a refusal rendered as
@@ -990,8 +976,8 @@ impl WalletServer {
     /// Completes the canonical binding of `operation` with the full lasting
     /// `payload` and the preparation's governing `outcome`, whose decision the
     /// record keeps. A required approval gives the record the outcome's
-    /// lifetime as its waiting interval. A call without an operation, an
-    /// envelope preparation, and a binding already staged stay as they are.
+    /// lifetime as its waiting interval. A call without an operation or a
+    /// binding already staged stays as it is.
     ///
     /// # Errors
     ///
@@ -1520,7 +1506,6 @@ impl<'s> X402Steps<'s> {
     /// `send_by_ms` before the payment entry is signed.
     pub(crate) fn before_sign_with_bound(
         &self,
-        _authorization: stellar_agent_network::mainnet::AuthorizationId,
         send_by_ms: u64,
     ) -> Result<Option<stellar_agent_network::OperationAttempt>, stellar_agent_x402::X402Error>
     {

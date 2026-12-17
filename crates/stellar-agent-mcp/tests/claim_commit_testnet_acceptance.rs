@@ -36,7 +36,7 @@
 //! means the pending-approval entry lands in the OS-conventional approval
 //! directory, not a per-test `tempfile::TempDir`. The happy-path commit
 //! removes its own entry on successful submission
-//! (`stellar_claim_commit_impl`'s pre-send cleanup), so no state survives
+//! (`stellar_claim_commit`'s pre-send cleanup), so no state survives
 //! a passing run.
 //!
 //! Gated behind the `testnet-acceptance` feature flag:

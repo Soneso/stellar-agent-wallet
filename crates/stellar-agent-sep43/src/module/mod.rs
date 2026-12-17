@@ -224,7 +224,7 @@ impl ModuleAdapter for StellarAgentModule {
     }
 
     async fn get_network(&self) -> Result<serde_json::Value, Sep43Error> {
-        get_network::dispatch(&self.profile)
+        Ok(get_network::dispatch(&self.profile))
     }
 }
 

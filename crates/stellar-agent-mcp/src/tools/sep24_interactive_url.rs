@@ -1,4 +1,4 @@
-//! `stellar_sep24_interactive_url` MCP tool — SEP-24 interactive hand-off.
+//! `stellar_sep24_interactive_url` MCP tool: SEP-24 interactive hand-off.
 //!
 //! Resolves the anchor's `TRANSFER_SERVER_SEP0024` (from stellar.toml or a
 //! direct input), obtains a SEP-10/-45 Bearer JWT, and POSTs to
@@ -19,7 +19,7 @@
 //! context.  The wallet NEVER opens/scrapes/follows the URL.
 //!
 //! This is a deliberate divergence from `sep-0024.md:824` ("wallet should open
-//! a popup browser window") — for an autonomous self-custodial wallet the
+//! a popup browser window"): for an autonomous self-custodial wallet the
 //! operator/host owns the browser context (mirrors the `stellar_sep7_parse_uri`
 //! parse-only precedent).
 //!
@@ -38,10 +38,9 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_anchor::{Sep24Operation, Sep24Params, start_sep24_interactive};
 use stellar_agent_core::amount::AnchorAmount;
 use stellar_agent_core::profile::caip2::Caip2;
-use stellar_agent_network::counterparty::{fetch::fetch_stellar_toml, parser::parse_minimal_sep1};
 
 use crate::server::WalletServer;
-use crate::tools::sep6_deposit_info::anchor_error_to_wire;
+use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_server};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument type
@@ -162,7 +161,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep24InteractiveUrlArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Log structured — the JWT is NEVER logged.
+        // The policy gate sees only non-secret fields; the JWT stays out.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "operation": &args.operation,
@@ -191,11 +190,13 @@ impl WalletServer {
             }
         };
 
-        // Resolve transfer_server_sep0024.
         let (transfer_server_sep0024, anchor_domain_str, anchor_network_passphrase) =
-            match resolve_transfer_server_sep0024(
+            match resolve_transfer_server(
                 args.anchor_domain.as_deref(),
                 args.transfer_server_sep0024.as_deref(),
+                "TRANSFER_SERVER_SEP0024",
+                "transfer_server_sep0024",
+                |sep1| sep1.transfer_server_sep0024.take(),
             )
             .await
             {
@@ -205,16 +206,17 @@ impl WalletServer {
                     return Ok(crate::tools::common::business_error_result(code, detail));
                 }
             };
-        if let Err(result) =
-            validate_sep24_chain_binding(&args.chain_id, anchor_network_passphrase.as_deref())
-        {
+        // The dispatch gate above matched `chain_id` to the profile's chain.
+        if let Err(result) = validate_sep24_chain_binding(
+            &args.chain_id,
+            &self.security_profile().chain_id,
+            anchor_network_passphrase.as_deref(),
+        ) {
             return Ok(result);
         }
 
-        // Build SEP-24 params — ONLY non-PII fields.
+        // Build SEP-24 params: ONLY non-PII fields.
         // deposit_hint (AnchorAmount) maps to the SEP-24 wire `amount` parameter.
-        // as_str() returns the validated canonical decimal string; the Sep24Params
-        // `amount` field is Option<String> (anchor wire form).
         let params = Sep24Params {
             asset_code: args.asset_code.clone(),
             asset_issuer: args.asset_issuer.clone(),
@@ -228,7 +230,6 @@ impl WalletServer {
             claimable_balance_supported: args.claimable_balances_ok,
         };
 
-        // POST interactive endpoint.
         let result = match start_sep24_interactive(
             &transfer_server_sep0024,
             anchor_domain_str.as_deref(),
@@ -266,63 +267,19 @@ impl WalletServer {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resolves the `TRANSFER_SERVER_SEP0024` URL from either an anchor domain
-/// (stellar.toml lookup) or a direct URL input.
-///
-/// Returns `(transfer_server_url, anchor_domain_for_ssrf_bind, anchor_network_passphrase)`.
-async fn resolve_transfer_server_sep0024(
-    anchor_domain: Option<&str>,
-    direct_url: Option<&str>,
-) -> Result<(String, Option<String>, Option<String>), stellar_agent_anchor::AnchorError> {
-    use stellar_agent_anchor::AnchorError;
-
-    if let Some(domain) = anchor_domain {
-        let authority_hint = format!("{domain}/.well-known/stellar.toml");
-        let toml_body =
-            fetch_stellar_toml(domain)
-                .await
-                .map_err(|_| AnchorError::AnchorFetchFailed {
-                    authority_hint: authority_hint.clone(),
-                    detail: "stellar.toml fetch failed".to_owned(),
-                })?;
-        let sep1 = parse_minimal_sep1(&toml_body).map_err(|_| {
-            AnchorError::AnchorResponseDecodeFailed {
-                authority_hint: authority_hint.clone(),
-                detail: "stellar.toml parse failed".to_owned(),
-            }
-        })?;
-        let ts = sep1
-            .transfer_server_sep0024
-            .ok_or(AnchorError::AnchorResponseDecodeFailed {
-                authority_hint,
-                detail: "stellar.toml does not declare TRANSFER_SERVER_SEP0024".to_owned(),
-            })?;
-        Ok((ts, Some(domain.to_owned()), sep1.network_passphrase))
-    } else if let Some(direct) = direct_url {
-        Ok((direct.to_owned(), None, None))
-    } else {
-        Err(AnchorError::InvalidAnchorDomain {
-            detail: "either anchor_domain or transfer_server_sep0024 must be provided".to_owned(),
-        })
-    }
-}
-
-/// Validates the resolved anchor's network passphrase against `chain_id`.
+/// Validates the resolved anchor's network passphrase against the requested
+/// chain, `requested_chain` parsed from the caller's `chain_id`.
 ///
 /// Returns `Err(result)` with a ready-to-return business-error `CallToolResult`
-/// on mismatch (never a JSON-RPC protocol error): both an unparseable
-/// `chain_id` and an anchor/chain network mismatch are business refusals on
-/// caller-supplied or anchor-supplied input.
+/// on an anchor/chain network mismatch (never a JSON-RPC protocol error).
 fn validate_sep24_chain_binding(
     chain_id: &str,
+    requested_chain: &Caip2,
     anchor_network_passphrase: Option<&str>,
 ) -> Result<(), CallToolResult> {
     let Some(anchor_passphrase) = anchor_network_passphrase else {
         return Ok(());
     };
-    let requested_chain: Caip2 = chain_id.parse::<Caip2>().map_err(|err| {
-        crate::tools::common::business_error_result("sep24.chain_id_invalid", err.to_string())
-    })?;
     let expected = requested_chain.network_passphrase();
     if anchor_passphrase != expected {
         return Err(crate::tools::common::business_error_result(
@@ -369,6 +326,60 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         assert!(!json.contains("CREDMARKER7"));
         assert!(json.contains("operation must be 'deposit' or 'withdraw'"));
+    }
+
+    /// Without an anchor domain or a direct URL the refusal names the argument
+    /// that supplies the transfer server.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_missing_transfer_server_names_its_argument() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let args: Sep24InteractiveUrlArgs = serde_json::from_value(serde_json::json!({
+            "chain_id": "stellar:testnet",
+            "operation": "deposit",
+            "asset_code": "USDC",
+            "jwt": "fixture-token"
+        }))
+        .unwrap();
+        let result = fixture
+            .server()
+            .stellar_sep24_interactive_url(Parameters(args))
+            .await
+            .unwrap();
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "anchor.invalid_domain");
+        assert_eq!(
+            message,
+            "either anchor_domain or transfer_server_sep0024 must be provided"
+        );
+    }
+
+    /// A direct transfer server URL is used as given, so a non-HTTPS URL is
+    /// refused by the anchor's URL guard before any request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_direct_transfer_server_reaches_the_https_guard() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let args: Sep24InteractiveUrlArgs = serde_json::from_value(serde_json::json!({
+            "chain_id": "stellar:testnet",
+            "transfer_server_sep0024": "http://example.invalid",
+            "operation": "deposit",
+            "asset_code": "USDC",
+            "jwt": "fixture-token"
+        }))
+        .unwrap();
+        let result = fixture
+            .server()
+            .stellar_sep24_interactive_url(Parameters(args))
+            .await
+            .unwrap();
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "anchor.invalid_direct_url");
+        assert_eq!(message, "transfer server URL must use https://");
     }
 
     use stellar_agent_core::amount::AnchorAmount;
@@ -454,6 +465,7 @@ mod tests {
     fn sep24_chain_binding_allows_matching_anchor_network() {
         let result = validate_sep24_chain_binding(
             "stellar:testnet",
+            &Caip2::Testnet,
             Some("Test SDF Network ; September 2015"),
         );
 
@@ -467,6 +479,7 @@ mod tests {
     fn sep24_chain_binding_rejects_testnet_chain_with_mainnet_anchor() {
         let result = match validate_sep24_chain_binding(
             "stellar:testnet",
+            &Caip2::Testnet,
             Some("Public Global Stellar Network ; September 2015"),
         ) {
             Ok(()) => panic!("mainnet anchor passphrase must not satisfy stellar:testnet"),

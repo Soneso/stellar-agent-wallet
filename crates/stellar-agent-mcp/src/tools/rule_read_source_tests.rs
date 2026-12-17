@@ -341,6 +341,11 @@ async fn mcp_rule_reads_use_explicit_source_for_every_rpc() {
                             value["data"]["policies"].as_array().unwrap().len(),
                             usize::from(policies)
                         );
+                        let listed = value["data"]["policies"].as_array().unwrap();
+                        for (byte, policy) in (1..).zip(listed) {
+                            let address = stellar_strkey::Contract([byte; 32]).to_string();
+                            assert_eq!(policy["address"], address.as_str());
+                        }
                         assert_eq!(
                             functions
                                 .iter()
@@ -840,6 +845,36 @@ async fn rule_read_valid_source_keeps_policy_denial() {
                     .exists()
             );
         }
+    }
+}
+
+/// A rule read whose managers cannot be built answers the protocol error
+/// `smart_account_manager_error`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn rule_read_manager_build_failure_is_an_internal_error() {
+    let home = StateSandbox::new().unwrap();
+    let _home = StellarAgentHomeGuard::new(home.path());
+    keyring_mock::install().unwrap();
+    let (_audit, server, _) = server(home.path(), "http://127.0.0.1:9", Caip2::Testnet, true);
+    // A directory where the observability log belongs: the log cannot open.
+    std::fs::create_dir_all(home.path().join("audit/mcp-rules-observability.jsonl")).unwrap();
+    for get in [false, true] {
+        let error = call(
+            &server,
+            get,
+            false,
+            args(Caip2::Testnet, Some(json!(SOURCE))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error.message.starts_with("smart_account_manager_error"),
+            "{}",
+            error.message
+        );
     }
 }
 

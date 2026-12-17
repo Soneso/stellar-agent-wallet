@@ -227,9 +227,9 @@ fn shutdown_documentation_names_events_limits_and_queued_recovery() {
     }
 
     let main = read("src/entry.rs");
-    let step_seven: String = main
+    let drain_step: String = main
         .lines()
-        .skip_while(|line| !line.contains("7. Drain the audit outboxes"))
+        .skip_while(|line| !line.contains("Drain the audit outboxes"))
         .take_while(|line| line.trim_start().starts_with("//"))
         .map(|line| line.trim_start().trim_start_matches('/').trim())
         .collect::<Vec<_>>()
@@ -242,8 +242,8 @@ fn shutdown_documentation_names_events_limits_and_queued_recovery() {
         "code 3",
     ] {
         assert!(
-            step_seven.contains(required),
-            "the exit-drain comment states {required:?}: {step_seven}"
+            drain_step.contains(required),
+            "the exit-drain comment states {required:?}: {drain_step}"
         );
     }
 }

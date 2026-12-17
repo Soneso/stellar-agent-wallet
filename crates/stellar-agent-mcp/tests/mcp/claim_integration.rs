@@ -779,17 +779,7 @@ async fn commit_envelope_divergence_on_account_sequence_mismatch() {
     let id = test_balance_id();
 
     // Build the presented envelope locally, pinned to SOURCE_SEQ.
-    let profile = testnet_profile_with_rpc("http://127.0.0.1:1");
-    let mut builder = ClassicOpBuilder::new(
-        SOURCE_G,
-        SOURCE_SEQ,
-        &profile.network_passphrase,
-        DEFAULT_CLASSIC_FEE_STROOPS,
-    );
-    builder
-        .claim_claimable_balance(&id.to_hex64())
-        .expect("claim op build");
-    let presented_envelope = builder.build().expect("envelope build");
+    let presented_envelope = presented_claim_envelope(&id);
 
     // The commit re-fetch returns an account with a DIFFERENT sequence number,
     // forcing the rebuilt envelope to diverge from the presented one.
@@ -892,6 +882,141 @@ async fn commit_entry_gone_returns_balance_not_found() {
         "commit re-fetch of a vanished entry must return claim.balance_not_found, got: {}",
         call_result_text(&result)
     );
+}
+
+/// A claim envelope of `SOURCE_G` at `SOURCE_SEQ` for `id`.
+fn presented_claim_envelope(id: &BalanceId) -> String {
+    let profile = testnet_profile_with_rpc("http://127.0.0.1:1");
+    let mut builder = ClassicOpBuilder::new(
+        SOURCE_G,
+        SOURCE_SEQ,
+        &profile.network_passphrase,
+        DEFAULT_CLASSIC_FEE_STROOPS,
+    );
+    builder
+        .claim_claimable_balance(&id.to_hex64())
+        .expect("claim op build");
+    builder.build().expect("envelope build")
+}
+
+/// The commit re-checks the predicate of the re-fetched entry: an entry
+/// whose predicate no longer holds refuses with
+/// `claim.predicate_not_satisfied` before the rebuild and the nonce check.
+#[tokio::test]
+#[serial]
+async fn commit_refuses_an_entry_whose_predicate_no_longer_holds() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key();
+
+    let id = test_balance_id();
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ClaimRpcResponder {
+            cb_key_xdr: claim_key_xdr(&id),
+            entry_xdr: Some(claim_entry_xdr(
+                &id,
+                SOURCE_G,
+                stellar_xdr::ClaimPredicate::BeforeAbsoluteTime(500),
+                CLAIM_AMOUNT_STROOPS,
+            )),
+            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
+            account_xdr: account_entry_xdr_with_seq(
+                SOURCE_G,
+                SOURCE_BALANCE_STROOPS,
+                0,
+                SOURCE_SEQ,
+            ),
+        })
+        .mount(&mock_server)
+        .await;
+    let server =
+        WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+
+    use base64::Engine as _;
+    let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
+    let result = server
+        .call_stellar_claim_commit(commit_args(
+            zero_nonce,
+            3_000_000_000_000,
+            presented_claim_envelope(&id),
+        ))
+        .await
+        .expect("a refused guard is a tool-level error");
+    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "claim.predicate_not_satisfied");
+}
+
+/// The simulate step refuses a malformed `source_account` with the
+/// `invalid_params` protocol error, before any RPC call.
+#[tokio::test]
+#[serial]
+async fn simulate_rejects_invalid_source_strkey() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+
+    let server = WalletServer::new(testnet_profile_with_rpc("http://198.51.100.1:1"))
+        .expect("WalletServer::new");
+    let mut args = simulate_args();
+    args.source_account = Some("not-a-valid-g-strkey".to_owned());
+    let err = server
+        .call_stellar_claim(args)
+        .await
+        .expect_err("a malformed source is a protocol error");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message
+            .starts_with("invalid source (expected G-strkey):"),
+        "{err:?}"
+    );
+}
+
+/// A source account the endpoint does not hold refuses the simulate step and
+/// the commit with `network.account_not_found`, whose message redacts the
+/// account.
+#[tokio::test]
+#[serial]
+async fn absent_source_account_refuses_simulate_and_commit_redacted() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key();
+
+    let id = test_balance_id();
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ClaimRpcResponder {
+            cb_key_xdr: claim_key_xdr(&id),
+            entry_xdr: Some(claim_entry_xdr(
+                &id,
+                SOURCE_G,
+                stellar_xdr::ClaimPredicate::Unconditional,
+                CLAIM_AMOUNT_STROOPS,
+            )),
+            // The endpoint holds another account, not the source.
+            account_key_xdr: account_ledger_key_xdr(OTHER_G),
+            account_xdr: account_entry_xdr_with_seq(OTHER_G, SOURCE_BALANCE_STROOPS, 0, SOURCE_SEQ),
+        })
+        .mount(&mock_server)
+        .await;
+    let server =
+        WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+
+    use base64::Engine as _;
+    let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
+    let simulated = server.call_stellar_claim(simulate_args()).await;
+    let committed = server
+        .call_stellar_claim_commit(commit_args(
+            zero_nonce,
+            3_000_000_000_000,
+            presented_claim_envelope(&id),
+        ))
+        .await;
+    for (step, result) in [("simulate", simulated), ("commit", committed)] {
+        let result = result.expect("an absent source is a tool-level error");
+        let (code, message, _text) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, "network.account_not_found", "{step}");
+        assert!(!message.contains(SOURCE_G), "{step}: {message}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

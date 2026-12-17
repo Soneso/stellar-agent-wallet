@@ -1,4 +1,4 @@
-//! `stellar_sep43_get_address` MCP tool — SEP-43 `getAddress`.
+//! `stellar_sep43_get_address` MCP tool: SEP-43 `getAddress`.
 //!
 //! Returns the active wallet address from the loaded profile.
 //! Per `sep-0043.md` lines :57-61.
@@ -9,7 +9,9 @@ use rmcp::{
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
+use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp_macros::mcp_tool_router;
+use stellar_agent_sep43::Sep43Error;
 
 use crate::server::WalletServer;
 
@@ -21,10 +23,9 @@ use crate::server::WalletServer;
 ///
 /// # Schema
 ///
-/// - `chain_id` — Optional CAIP-2 chain identifier.  If `None`, defaults to
+/// - `chain_id`: Optional CAIP-2 chain identifier.  If `None`, defaults to
 ///   the active profile's chain (CAIP-2 derived from `network_passphrase`).
-///   If `Some`, validated against the profile per the existing `dispatch_gate`
-///   logic.
+///   A supplied `chain_id` must match the profile's chain.
 ///
 /// The Optional shape supports SEP-43 spec `getAddress`'s chain-agnostic
 /// semantics (`sep-0043.md:57-61`) while preserving chain-ID validation for
@@ -53,12 +54,12 @@ pub struct Sep43GetAddressArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — does not modify chain state.
-/// - `destructiveHint = false` — safe to call without user confirmation.
+/// - `readOnlyHint = true`: does not modify chain state.
+/// - `destructiveHint = false`: safe to call without user confirmation.
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :57-61 — `getAddress({ path?, skipRequestAccess? })`.
+/// `sep-0043.md` lines :57-61: `getAddress({ path?, skipRequestAccess? })`.
 ///
 /// # Errors
 ///
@@ -95,37 +96,38 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43GetAddressArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Resolve the effective chain_id: caller-supplied (Some) or profile default (None).
-        // SEP-43 `getAddress` is chain-agnostic per `sep-0043.md:57-61`; callers may omit
-        // `chain_id` entirely.  When omitted, fall back to the profile's CAIP-2 chain so
-        // `dispatch_gate`'s chain-ID validation step always receives a non-empty string.
-        // The WalletConnect host passes `{}` (no chain_id).
-        let profile_chain = self.context.chain_id.caip2_str();
-        let effective_chain: &str = args.chain_id.as_deref().unwrap_or(profile_chain);
+        self.sep43_profile_read(
+            "stellar_sep43_get_address",
+            args.chain_id.as_deref(),
+            stellar_agent_sep43::module::get_address::dispatch,
+        )
+        .await
+    }
+}
+
+impl WalletServer {
+    /// Answers a SEP-43 method that reads only the profile.
+    ///
+    /// SEP-43 `getAddress` and `getNetwork` are chain-agnostic, so a caller
+    /// may omit `chain_id` (the WalletConnect host passes `{}`). An omitted
+    /// `chain_id` falls back to the profile's CAIP-2 chain, so the dispatch
+    /// gate's chain-ID validation always receives a non-empty string. After
+    /// the gate, `read` answers from the profile and the answer is returned
+    /// as an envelope; a `read` error is a business refusal with its wire
+    /// code.
+    pub(super) async fn sep43_profile_read(
+        &self,
+        tool: &'static str,
+        chain_id: Option<&str>,
+        read: fn(&Profile) -> Result<serde_json::Value, Sep43Error>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let effective_chain = chain_id.unwrap_or(self.context.chain_id.caip2_str());
         let args_value = json!({ "chain_id": effective_chain });
         // Read-only tool: RequireApproval produces no signing material; proceed.
-        if let Err(e) = self
-            .dispatch_gate("stellar_sep43_get_address", &args_value, effective_chain)
-            .await
-        {
+        if let Err(e) = self.dispatch_gate(tool, &args_value, effective_chain).await {
             return e.into_result();
         }
-
-        use std::sync::Arc;
-        use stellar_agent_sep43::StellarAgentModule;
-        use stellar_agent_sep43::module::ModuleAdapter;
-
-        // Construct an ephemeral module for address lookup (no signer needed
-        // for getAddress — the getAddress path only reads profile fields).
-        let profile = Arc::clone(&self.profile);
-
-        // For getAddress we do not need a real signer — construct a no-op
-        // software key. The getAddress path only reads profile fields.
-        let dummy_key =
-            Arc::new(stellar_agent_network::signing::SoftwareSigningKey::new_from_bytes([0u8; 32]));
-        let module = StellarAgentModule::new(profile, dummy_key);
-
-        match module.get_address().await {
+        match read(&self.profile) {
             Ok(value) => {
                 let envelope = stellar_agent_core::envelope::Envelope::ok(value);
                 let json_str = envelope
@@ -138,5 +140,39 @@ impl WalletServer {
                 err.to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
+    use super::*;
+
+    /// A profile with no signer account answers `getAddress` with the
+    /// `sep43.missing_address` business refusal, not a protocol error.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_profile_without_an_address_refuses_with_missing_address() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let server = WalletServer::new(
+            Profile::builder_testnet("svc", "", "n-svc", "n-acct")
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        let result = server
+            .stellar_sep43_get_address(Parameters(Sep43GetAddressArgs { chain_id: None }))
+            .await
+            .expect("the refusal is a business envelope");
+        let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sep43.missing_address");
+        assert_eq!(
+            message,
+            "missing address: the active profile has no enrolled signing account"
+        );
     }
 }

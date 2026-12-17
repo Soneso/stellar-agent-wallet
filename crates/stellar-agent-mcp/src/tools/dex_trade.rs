@@ -1,4 +1,4 @@
-//! `stellar_dex_trade` and `stellar_dex_quote` MCP tools — Soroswap swap adapter.
+//! `stellar_dex_trade` and `stellar_dex_quote` MCP tools: the Soroswap swap adapter.
 //!
 //! # What these tools do
 //!
@@ -6,25 +6,20 @@
 //! the Soroswap ROUTER-DIRECT path.  It delegates the full ordered trust gate to
 //! `DexSwapAdapter::submit`:
 //!
-//! 1. Venue allowlist — Soroswap router address for the network.
-//! 2. Router WASM-hash pin — two-RPC check against pinned value.
-//! 3. Slippage re-verify — on-chain `router_get_amounts_out` re-fetch.
+//! 1. Venue allowlist: Soroswap router address for the network.
+//! 2. Router WASM-hash pin: two-RPC check against pinned value.
+//! 3. Slippage re-verify: on-chain `router_get_amounts_out` re-fetch.
 //! 4. Swap submission via `submit_signed_invoke`.
 //!
 //! `stellar_dex_quote` fetches the on-chain `router_get_amounts_out` quote in
 //! read-only mode (no signing, no state mutation).
-//!
-//! # No inline duplication
-//!
-//! There is NO duplicated `HostFunction` build or `submit_signed_invoke` call
-//! in this file.  All execution logic lives exclusively in `DexSwapAdapter`.
 //!
 //! # Policy evaluation
 //!
 //! `stellar_dex_trade` runs `WalletServer::dispatch_gate_with_value` before
 //! signing, with a single [`stellar_agent_core::policy::v1::ValueLeg`] sized
 //! from the SAME `qty_in` / canonicalised path later placed into `TradeArgs`
-//! (`dex_trade_value_leg`) — the single-decode invariant.
+//! (`dex_trade_value_leg`), the single-decode invariant.
 //! `stellar_dex_quote` is read-only; it does NOT call `dispatch_gate_with_value`.
 //!
 //! # Behaviour
@@ -48,7 +43,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate, require_approval_error};
+use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_dex::{
     abi::TradeArgs, adapter::DexSwapAdapter, pins::pinned_router_for_network, quote::fetch_quote,
@@ -159,8 +154,8 @@ pub struct DexQuoteArgs {
 ///
 /// # Tool annotations
 ///
-/// - `destructive_hint = true` — signs and submits a transaction.
-/// - `read_only_hint = false` — modifies on-chain state.
+/// - `destructive_hint = true`: signs and submits a transaction.
+/// - `read_only_hint = false`: modifies on-chain state.
 ///
 /// # Errors
 ///
@@ -248,11 +243,11 @@ impl WalletServer {
         // ── Policy gate (value-carrying; dispatch_gate prerequisite) ──────────
         // The debit leg is built from the SAME `qty_in` / `canonical_path` used
         // to construct `trade_args` above (single-decode invariant). `qty_in`
-        // still rides through `args_value` as a decimal STRING (wire-faithful —
+        // still rides through `args_value` as a decimal STRING (wire-faithful,
         // deliberate; no criterion reads a decimal-string amount field
         // numerically from `args_value`). `account_view` / `identity_view` are
         // `None` and stay `None`: `from_address` is a smart-account contract
-        // (C-strkey), which has no classic `AccountEntry` — `minimum_reserve`'s
+        // (C-strkey), which has no classic `AccountEntry`. `minimum_reserve`'s
         // classic reserve formula is inapplicable to this account model, and
         // the DeFi counterparty (the router) is a contract, so home-domain
         // identity is unanswerable. A rule that configures `minimum_reserve` or
@@ -265,7 +260,7 @@ impl WalletServer {
         )];
         // Also retain an owned clone for the window-state record after
         // confirmed submit (single-derivation invariant on the recording
-        // side too) — `value_leg` itself moves into `ValueClass::single` below.
+        // side too); `value_leg` itself moves into `ValueClass::single` below.
         let value_leg_for_record = value_leg.clone();
         let args_value = json!({
             "chain_id": args.chain_id,
@@ -335,21 +330,9 @@ impl WalletServer {
         };
 
         // ── DeFi dispatch gate (capability-witness seam) ──────────────────────
-        let gate_result = dispatch_gate("trade", router_address);
-        let witness = match gate_result {
-            Ok(GateOutcome::Allow(w)) => w,
-            Ok(GateOutcome::RequireApproval) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "policy.approval_required",
-                    require_approval_error(),
-                ));
-            }
-            Err(e) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    format!("dex.gate_error: {e}"),
-                    None,
-                ));
-            }
+        // "trade" is a live verb, for which the gate always returns Allow.
+        let Ok(GateOutcome::Allow(witness)) = dispatch_gate("trade", router_address) else {
+            return Err(rmcp::ErrorData::internal_error("dex.gate_error", None));
         };
 
         tracing::info!(
@@ -395,7 +378,7 @@ impl WalletServer {
         // The pin is a synthetic DefiContractPin carrying the router address and
         // network; the actual WASM-hash pin is verified inside DexSwapAdapter::submit
         // by `verify_soroswap_router_wasm`.  The hash is resolved from the pinned
-        // value for the network via `pinned_router_for_network` — not hardcoded.
+        // value for the network via `pinned_router_for_network`.
         let router_pin = DefiContractPin::new(
             "soroswap",
             "router-direct",
@@ -474,8 +457,6 @@ impl WalletServer {
         ctx.submission_recorder = Some(&recorder);
 
         // ── Delegate to DexSwapAdapter::submit (witness consumed inside) ──────
-        // NO inline HostFunction build or submit_signed_invoke call here. All
-        // execution logic lives in DexSwapAdapter::submit.
         let adapter = DexSwapAdapter::new();
         let submit_result = adapter
             .submit(

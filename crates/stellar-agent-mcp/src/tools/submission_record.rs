@@ -1,8 +1,8 @@
 //! Building the durable-submission recorder, and reporting what it refused.
 //!
 //! Every value-moving tool in this server records its submission before the
-//! transaction is sent. The construction is identical across them — the same
-//! stores, the same audit writer, the same policy-sized window entries — so it
+//! transaction is sent. The construction is identical across them (the same
+//! stores, the same audit writer, the same policy-sized window entries), so it
 //! lives here once, and so does the mapping that turns the three submission
 //! refusals into a response an agent can act on.
 

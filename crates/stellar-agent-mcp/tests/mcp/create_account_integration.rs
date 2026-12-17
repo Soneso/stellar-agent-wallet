@@ -1115,7 +1115,8 @@ async fn nonce_mint_hmac_mismatch_via_corrupted_nonce() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// An RPC error during the commit's rebuild ends the commit as the account
-/// fetch's own refusal, and nothing is sent.
+/// fetch's own refusal, and nothing is sent. The same error at the simulate
+/// step's source read ends it with the same refusal.
 ///
 /// The endpoint reports testnet and answers every other method with a
 /// JSON-RPC error. The commit carries a valid create-account envelope, so it
@@ -1188,6 +1189,23 @@ async fn commit_handles_rpc_error_during_rebuild() {
         crate::common::received_methods(&mock_server).await,
         ["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"],
         "the account fetch follows the endpoint identity and readiness checks and ends the commit"
+    );
+
+    let simulated = server
+        .call_stellar_create_account(StellarCreateAccountArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .expect("the account-fetch failure is a tool result, not a protocol error");
+    let (code, _message, text) = crate::common::assert_business_envelope(&simulated);
+    assert_eq!(
+        code, "network.rpc_unreachable",
+        "the RPC error at the simulate step's source read must surface: {text}"
     );
 }
 

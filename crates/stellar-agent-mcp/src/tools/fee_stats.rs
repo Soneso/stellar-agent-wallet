@@ -80,14 +80,9 @@ impl WalletServer {
                 crate::tools::common::rpc_client_failure(&error)
             }
             Err(FeeReadCompositionError::Fetch(err)) => {
-                let wallet_err = stellar_agent_core::WalletError::Network(err);
-                let envelope = crate::tools::common::redacted_wallet_error_envelope(&wallet_err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                Ok(result)
+                Ok(crate::tools::common::ledger_err_result(
+                    &stellar_agent_core::WalletError::Network(err),
+                ))
             }
         }
     }

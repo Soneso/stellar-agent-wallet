@@ -22,11 +22,11 @@ use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot
 ///
 /// # Schema
 ///
-/// - `chain_id` — CAIP-2 chain identifier (`stellar:testnet`).  Mainnet is
+/// - `chain_id`: CAIP-2 chain identifier (`stellar:testnet`).  Mainnet is
 ///   rejected at the policy gate (destructive tool, mainnet profile →
 ///   `NoopPolicyEngine` returns `Err(NotImplemented)`).
-/// - `account_id` — Stellar G-strkey (ed25519 public key, 56 chars).
-/// - `friendbot_url` — optional override URL.  When supplied it is validated
+/// - `account_id`: Stellar G-strkey (ed25519 public key, 56 chars).
+/// - `friendbot_url`: optional override URL.  When supplied it is validated
 ///   against the allow-list in `stellar-agent-network::friendbot`.  When
 ///   omitted the profile's default Friendbot URL for the resolved chain is used.
 ///   The MCP tool exposes **no** `--friendbot-url-unchecked` escape; any
@@ -69,8 +69,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — this tool creates on-chain state.
-    /// - `destructiveHint = true` — mainnet profiles are rejected at the policy
+    /// - `readOnlyHint = false`: this tool creates on-chain state.
+    /// - `destructiveHint = true`: mainnet profiles are rejected at the policy
     ///   gate (`NoopPolicyEngine` returns `Err(NotImplemented)` for destructive
     ///   tools on mainnet).
     ///
