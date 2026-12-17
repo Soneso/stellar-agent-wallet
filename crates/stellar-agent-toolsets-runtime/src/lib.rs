@@ -1394,6 +1394,7 @@ mod tests {
 
     /// Requirements derived from a stored chain and setting, as the loader
     /// derives them for a profile.
+    #[cfg(feature = "test-helpers")]
     fn requirements_for(
         chain: stellar_agent_core::profile::caip2::Caip2,
         setting: Option<stellar_agent_core::profile::ProtectionSetting>,
@@ -1402,6 +1403,7 @@ mod tests {
     }
 
     /// The requirements of a standard testnet profile, the fixtures' profile.
+    #[cfg(feature = "test-helpers")]
     fn testnet_requirements() -> ProtectionRequirements {
         requirements_for(stellar_agent_core::profile::caip2::Caip2::Testnet, None)
     }
@@ -2962,8 +2964,10 @@ attestation_version = 3
     // security boundary — this first-invoke gate is only the one-time
     // "this toolset may attempt rule-create for this smart account" consent.
 
+    #[cfg(feature = "test-helpers")]
     use crate::matrix::{SIGN_RULE_CREATE_AMOUNT_SENTINEL, SIGN_RULE_CREATE_ASSET_SENTINEL};
 
+    #[cfg(feature = "test-helpers")]
     fn write_sign_rule_create_pin(toolsets_root: &std::path::Path, pkg: &str) {
         write_toolset_fixture(
             toolsets_root,

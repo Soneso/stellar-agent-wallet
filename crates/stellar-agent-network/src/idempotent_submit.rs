@@ -2616,7 +2616,7 @@ mod tests {
     }
 
     /// Asserts the within-window deadline outcome: the one-second timeout
-    /// reason, and the receipt finalised `Ambiguous`.
+    /// reason, and the receipt finalized `Ambiguous`.
     fn assert_within_window_timeout(
         result: Result<SubmissionResult, WalletError>,
         receipt: &PendingReceipt,
@@ -2634,7 +2634,7 @@ mod tests {
     }
 
     /// A retention-poll answer that becomes ready only at the deadline is not
-    /// accepted: the receipt is finalised `Ambiguous`, never `Success` or
+    /// accepted: the receipt is finalized `Ambiguous`, never `Success` or
     /// `Failed`, and the caller gets the within-window timeout.
     ///
     /// Deterministic through the poll seam and a paused clock: the scripted
@@ -2954,7 +2954,7 @@ mod tests {
         assert!(!stored.submitted);
     }
 
-    /// A confirmed success whose receipt cannot be finalised is an error, and
+    /// A confirmed success whose receipt cannot be finalized is an error, and
     /// the stored marker keeps the receipt recoverable.
     #[tokio::test]
     async fn failed_success_finalization_returns_storage_error() {
