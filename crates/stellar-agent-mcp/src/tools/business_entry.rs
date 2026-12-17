@@ -36,7 +36,7 @@ use stellar_agent_core::approval::ApprovalKind;
 
 /// A classic preparation under a business id.
 #[derive(Debug)]
-pub(crate) struct ClassicOperation {
+pub(super) struct ClassicOperation {
     business_id: BusinessId,
     /// The binding the record opens with. A canonical preparation learns its
     /// payload and decision only after the account reads and the policy
@@ -71,14 +71,14 @@ struct CanonicalBase {
 /// The envelope, protocol nonce and nonce expiry a classic commit presents,
 /// each `None` when the call omits it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EnvelopeFields<'a> {
-    pub(crate) envelope_xdr: Option<&'a str>,
-    pub(crate) nonce: Option<&'a str>,
-    pub(crate) expires_at_unix_ms: Option<u64>,
+pub(super) struct EnvelopeFields<'a> {
+    pub(super) envelope_xdr: Option<&'a str>,
+    pub(super) nonce: Option<&'a str>,
+    pub(super) expires_at_unix_ms: Option<u64>,
 }
 
 /// How a classic commit proceeds; see [`WalletServer::commit_route`].
-pub(crate) enum CommitRoute<'a, 'g> {
+pub(super) enum CommitRoute<'a, 'g> {
     /// The id names a canonical record on mainnet.
     Canonical(&'a crate::server::MainnetWriteGuard<'g>, BusinessId),
     /// The envelope route, with the fields the call presents.
@@ -93,23 +93,23 @@ pub(crate) enum CommitRoute<'a, 'g> {
 
 /// The envelope a classic preparation returns under its business id.
 #[derive(Debug)]
-pub(crate) struct PreparedEnvelope {
+pub(super) struct PreparedEnvelope {
     /// The unsigned envelope in base64.
-    pub xdr: String,
+    pub(super) xdr: String,
     /// The facts read from a stored envelope; `None` for the envelope the
     /// call just built, whose facts the call computed itself.
-    pub stored: Option<EnvelopeFacts>,
+    pub(super) stored: Option<EnvelopeFacts>,
     /// The retained operation's waiting deadline, when an operation exists.
-    pub waiting_end: Option<u64>,
+    pub(super) waiting_end: Option<u64>,
     /// The ID of the winning retained operation.
-    pub operation_id: Option<[u8; 16]>,
+    pub(super) operation_id: Option<[u8; 16]>,
     /// The retained operation that owns this envelope and its approval.
-    pub handle: Option<OperationHandle>,
+    pub(super) handle: Option<OperationHandle>,
 }
 
 impl ClassicOperation {
     /// Whether this call builds or resumes a canonical intent.
-    pub(crate) fn is_canonical_candidate(&self) -> bool {
+    pub(super) fn is_canonical_candidate(&self) -> bool {
         self.resume
             .as_ref()
             .is_none_or(|handle| handle.intent().kind() == SlotKind::Canonical)
@@ -117,15 +117,13 @@ impl ClassicOperation {
 
     /// The envelope a waiting record holds, which the preparation returns
     /// in place of a new build.
-    pub(crate) fn stored_envelope(&self) -> Option<&str> {
+    pub(super) fn stored_envelope(&self) -> Option<&str> {
         self.resume.as_ref().and_then(OperationHandle::envelope_xdr)
     }
 }
 
 /// The successful answer to a call under a retained business id.
-pub(crate) fn replay_result(
-    view: &stellar_agent_network::policy_state::OperationView,
-) -> CallToolResult {
+fn replay_result(view: &stellar_agent_network::policy_state::OperationView) -> CallToolResult {
     let envelope = stellar_agent_core::envelope::Envelope::ok(operation_entry::replay_json(view));
     let json = envelope
         .to_json_pretty()
@@ -135,7 +133,7 @@ pub(crate) fn replay_result(
 
 /// Adds `business_id` to a result's data when the call names one, on every
 /// network; without an id the data stays as it is.
-pub(crate) fn echo_business_id(view: &mut Value, business_id: Option<&BusinessId>) {
+pub(super) fn echo_business_id(view: &mut Value, business_id: Option<&BusinessId>) {
     if let Some(business_id) = business_id {
         view["business_id"] = Value::String(business_id.as_str().to_owned());
     }
@@ -223,11 +221,11 @@ pub(crate) trait InboxWrite {
 }
 
 /// An [`InboxWrite`] from its build and insert steps.
-pub(crate) struct Staged<B, I> {
+pub(super) struct Staged<B, I> {
     /// Builds the entry.
-    pub(crate) build: B,
+    pub(super) build: B,
     /// Stores the built entry.
-    pub(crate) insert: I,
+    pub(super) insert: I,
 }
 
 impl<B, I, E> InboxWrite for Staged<B, I>
@@ -309,7 +307,7 @@ impl WalletServer {
     /// `subject` comes from the request, including its protocol and home domain;
     /// the operation's intent digest cannot reconstruct it.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn x402_pending_approval<W: InboxWrite<Error = WalletError>>(
+    pub(super) fn x402_pending_approval<W: InboxWrite<Error = WalletError>>(
         &self,
         handle: Option<&OperationHandle>,
         subject: [u8; 32],
@@ -348,7 +346,7 @@ impl WalletServer {
     /// Construction precedes the insertion clock so a new entry's start is not later.
     /// Inbox insertion retains the tool's protocol-error format. Durable
     /// recorder refusals use the wallet error envelope.
-    pub(crate) fn built_classic_pending_approval(
+    pub(super) fn built_classic_pending_approval(
         &self,
         handle: Option<&OperationHandle>,
         kind: ApprovedKind,
@@ -434,7 +432,7 @@ impl WalletServer {
     /// clock error when the insertion clock cannot be read before any
     /// approval work, for the wallet error envelope. The inner error is an
     /// inbox refusal for the payment recovery mapping.
-    pub(crate) fn payment_pending_approval<W: InboxWrite<Error = ApprovalError>>(
+    pub(super) fn payment_pending_approval<W: InboxWrite<Error = ApprovalError>>(
         &self,
         handle: Option<&OperationHandle>,
         decision: PolicyDecision,
@@ -897,7 +895,7 @@ impl WalletServer {
     ///
     /// `validation.business_id_required` and
     /// `validation.business_id_invalid`, as a tool result.
-    pub(crate) fn entry_business_id(
+    pub(super) fn entry_business_id(
         &self,
         chain_id: &str,
         raw: Option<&str>,
@@ -918,7 +916,7 @@ impl WalletServer {
     ///
     /// `validation.business_id_invalid` for a malformed id off mainnet, as a
     /// tool result.
-    pub(crate) fn echoed_business_id(
+    pub(super) fn echoed_business_id(
         &self,
         chain_id: &str,
         raw: Option<&str>,
@@ -984,7 +982,7 @@ impl WalletServer {
     /// - `operation.business_id_conflict` for an id bound to another intent;
     /// - the admission refusal of a server without mainnet authority;
     /// - the store's refusals.
-    pub(crate) fn canonical_prepare_entry(
+    pub(super) fn canonical_prepare_entry(
         &self,
         business_id: BusinessId,
         consumer: MainnetConsumer,
@@ -1033,7 +1031,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// The intent constructor's refusals, as a tool result.
-    pub(crate) fn stage_canonical(
+    pub(super) fn stage_canonical(
         &self,
         operation: Option<&mut ClassicOperation>,
         payload: stellar_agent_core::approval::IntentPayload,
@@ -1084,7 +1082,7 @@ impl WalletServer {
     /// operation, `operation.business_id_conflict`, `operation.capacity`,
     /// the store's refusals, and an internal error for a canonical
     /// preparation that [`Self::stage_canonical`] has not staged.
-    pub(crate) fn prepared_envelope(
+    pub(super) fn prepared_envelope(
         &self,
         operation: Option<&ClassicOperation>,
         tool: OperationTool,
@@ -1169,7 +1167,7 @@ impl WalletServer {
     /// retained operation or `operation.business_id_mismatch` for an id other
     /// than the preparation's. It is `operation.business_id_conflict` for an id
     /// bound to another intent.
-    pub(crate) fn classic_commit_lookup(
+    pub(super) fn classic_commit_lookup(
         &self,
         policy: Option<&VerifiedPolicy>,
         kind: OperationKind,
@@ -1212,7 +1210,7 @@ impl WalletServer {
     /// retained operation or `operation.business_id_mismatch` for an id other
     /// than the preparation's. It is also `operation.business_id_conflict`
     /// for an id bound to another intent, or a refusal of the store.
-    pub(crate) fn classic_commit_entry(
+    pub(super) fn classic_commit_entry(
         &self,
         policy: Option<&VerifiedPolicy>,
         kind: OperationKind,
@@ -1254,7 +1252,7 @@ impl WalletServer {
     /// its business id: a missing or malformed id and an id without a record
     /// refuse with their own codes, and a window that cannot be read with the
     /// refusal the envelope route's policy gate gives for it.
-    pub(crate) fn commit_route<'a, 'g>(
+    pub(super) fn commit_route<'a, 'g>(
         &self,
         tool: &str,
         guard: Option<&'a crate::server::MainnetWriteGuard<'g>>,
@@ -1312,7 +1310,7 @@ impl WalletServer {
     ///
     /// `operation.business_id_conflict` for an envelope the record does not
     /// bind, and for a window the read cannot read.
-    pub(crate) fn canonical_envelope(
+    pub(super) fn canonical_envelope(
         &self,
         business_id: &BusinessId,
         envelope_xdr: &str,
@@ -1354,7 +1352,7 @@ impl WalletServer {
     /// gone; `operation.business_id_conflict` for lasting arguments other than
     /// the stored intent's or a stored intent that does not validate; and the
     /// store's refusals.
-    pub(crate) fn canonical_commit_target(
+    pub(super) fn canonical_commit_target(
         &self,
         policy: &VerifiedPolicy,
         business_id: BusinessId,
@@ -1430,7 +1428,7 @@ impl WalletServer {
     /// `operation.business_id_conflict` for an id bound to another intent.
     /// It is also `operation.capacity` or a refusal of the store.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn x402_entry(
+    pub(super) fn x402_entry(
         &self,
         chain_id: &str,
         raw: Option<&str>,
@@ -1479,7 +1477,7 @@ impl WalletServer {
 /// failure ends it as `SentOutcomeUnknown` after the exposure and as
 /// `NotSent` before it.
 #[cfg(feature = "mainnet-write")]
-pub(crate) struct X402Steps<'s> {
+pub(super) struct X402Steps<'s> {
     server: &'s WalletServer,
     handle: Option<OperationHandle>,
     attempt: std::sync::Mutex<Option<stellar_agent_network::OperationAttempt>>,
@@ -1500,7 +1498,7 @@ impl std::fmt::Debug for X402Steps<'_> {
 impl<'s> X402Steps<'s> {
     /// The steps of a payment under `handle`; without a record every step
     /// does nothing.
-    pub(crate) fn new(server: &'s WalletServer, handle: Option<OperationHandle>) -> Self {
+    pub(super) fn new(server: &'s WalletServer, handle: Option<OperationHandle>) -> Self {
         Self {
             server,
             handle,
@@ -1511,7 +1509,7 @@ impl<'s> X402Steps<'s> {
     }
 
     /// The link the intent authorization's mint carries.
-    pub(crate) fn link(&self) -> Option<stellar_agent_network::policy_state::OperationLink> {
+    pub(super) fn link(&self) -> Option<stellar_agent_network::policy_state::OperationLink> {
         self.handle.as_ref().map(operation_entry::next_attempt_link)
     }
 
@@ -1535,7 +1533,7 @@ impl<'s> X402Steps<'s> {
 
     /// Records the `Sending` attempt with the final authorization-capped
     /// `send_by_ms` before the payment entry is signed.
-    pub(crate) fn before_sign_with_bound(
+    pub(super) fn before_sign_with_bound(
         &self,
         send_by_ms: u64,
     ) -> Result<Option<stellar_agent_network::OperationAttempt>, stellar_agent_x402::X402Error>
@@ -1571,7 +1569,7 @@ impl<'s> X402Steps<'s> {
     }
 
     /// Returns the exposure callback for `X402MainnetProofs::create_payment_with_timeout`.
-    pub(crate) fn expose_hook(&self) -> stellar_agent_x402::exact::BeforeExposure<'_> {
+    pub(super) fn expose_hook(&self) -> stellar_agent_x402::exact::BeforeExposure<'_> {
         Box::new(move |transmit| self.expose(transmit))
     }
 
@@ -1603,7 +1601,7 @@ impl<'s> X402Steps<'s> {
     }
 
     /// The refusal a step kept, as the call's result.
-    pub(crate) fn refusal_result(&self) -> Option<CallToolResult> {
+    pub(super) fn refusal_result(&self) -> Option<CallToolResult> {
         self.refusal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1612,7 +1610,7 @@ impl<'s> X402Steps<'s> {
     }
 
     /// Ends the attempt as `PayloadReleased` once the payload is returned.
-    pub(crate) fn released(&self) {
+    pub(super) fn released(&self) {
         self.end(
             stellar_agent_network::policy_state::OperationState::PayloadReleased,
             None,
@@ -1622,7 +1620,7 @@ impl<'s> X402Steps<'s> {
     /// Ends the attempt as `SentOutcomeUnknown` when the built payload is
     /// withheld: a built payload follows the committed exposure, and the
     /// signed entries already reached the endpoint in the re-simulation.
-    pub(crate) fn withheld(&self) {
+    pub(super) fn withheld(&self) {
         self.end(
             stellar_agent_network::policy_state::OperationState::SentOutcomeUnknown,
             None,
@@ -1632,7 +1630,7 @@ impl<'s> X402Steps<'s> {
     /// Ends the attempt after a failure with wire code `code`:
     /// `SentOutcomeUnknown` once the signed entries were exposed, `NotSent`
     /// before.
-    pub(crate) fn failed(&self, code: &str) {
+    pub(super) fn failed(&self, code: &str) {
         use stellar_agent_network::policy_state::OperationState;
         if self.exposed.load(std::sync::atomic::Ordering::SeqCst) {
             self.end(OperationState::SentOutcomeUnknown, None);
@@ -2517,7 +2515,7 @@ mod tests {
     impl WalletServer {
         /// Looks up `business_id` with the envelope lookup of the request's
         /// operation identity under the verified mainnet policy.
-        pub(crate) fn classic_prepare_entry(
+        pub(in crate::tools) fn classic_prepare_entry(
             &self,
             business_id: BusinessId,
             consumer: MainnetConsumer,
@@ -2542,7 +2540,7 @@ mod tests {
         }
 
         /// Looks up `business_id` with `preparation`'s own lookup.
-        pub(crate) fn prepare_entry(
+        pub(in crate::tools) fn prepare_entry(
             &self,
             business_id: BusinessId,
             preparation: Preparation,

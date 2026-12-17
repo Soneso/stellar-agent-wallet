@@ -64,7 +64,7 @@ use crate::server::WalletServer;
 /// ```
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct StellarToolsetListArgs {
+struct StellarToolsetListArgs {
     // No arguments required; toolsets_root is resolved from the profile.
 }
 
@@ -674,7 +674,7 @@ impl WalletServer {
     /// `toolset.grant_invocation_mismatch`, or `toolset.coordination_busy`;
     /// `policy.approval_required` without the attestation key. An unreadable
     /// lease clock returns `wallet.clock_error` before a lease is acquired.
-    pub(crate) fn lease_toolset_grant(
+    pub(super) fn lease_toolset_grant(
         &self,
         context: &super::pay::ToolsetPaymentContext,
         authoritative: &serde_json::Value,
@@ -708,7 +708,7 @@ impl WalletServer {
     }
 
     /// The restriction that owns `lease` for one payment commit.
-    pub(crate) fn toolset_restriction(
+    pub(super) fn toolset_restriction(
         &self,
         lease: stellar_agent_toolsets_runtime::ToolsetGrantLease,
     ) -> stellar_agent_network::mainnet::restriction::ToolsetRestriction {
@@ -821,7 +821,7 @@ impl WalletServer {
     /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
     /// - All `stellar_pay_commit` errors (policy, nonce, chain, etc.).
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn route_to_gated_resolver(
+    async fn route_to_gated_resolver(
         &self,
         toolset_name: &str,
         action: &str,
@@ -1160,7 +1160,7 @@ impl WalletServer {
     /// - `approval.spent_record_unavailable`: protected evidence cannot be used.
     /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
     /// - All `stellar_rule_create_commit` errors (policy, attestation, chain, etc.).
-    pub(crate) async fn route_to_gated_resolver_rule_create(
+    async fn route_to_gated_resolver_rule_create(
         &self,
         toolset_name: &str,
         action: &str,
@@ -1292,7 +1292,7 @@ impl WalletServer {
     ///
     /// # Errors
     /// Returns the routed handler's refusal or an invalid argument error.
-    pub(crate) async fn route_to_gated_tool(
+    async fn route_to_gated_tool(
         &self,
         tool_name: &'static str,
         args: serde_json::Value,
@@ -1376,7 +1376,7 @@ impl WalletServer {
     ///
     /// Returns an MCP error if `args` cannot be deserialised into the
     /// expected type for the tool, or if the tool itself returns an error.
-    pub(crate) async fn route_to_matrix_tool(
+    async fn route_to_matrix_tool(
         &self,
         tool_name: &'static str,
         args: serde_json::Value,

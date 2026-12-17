@@ -123,7 +123,7 @@ fn balance_fee_shared_reads_follow_dispatch() {
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
     for name in ["stellar_balances", "stellar_fee_stats"] {
@@ -173,7 +173,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
 }
@@ -1414,7 +1414,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_resolver(",
+        "async fn route_to_gated_resolver(",
         &[
             "self.route_to_gated_commit(",
             "Some(envelope_xdr),",
@@ -1430,7 +1430,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_tool(",
+        "async fn route_to_gated_tool(",
         &[
             "\"stellar_pay_commit\" =>",
             "self.stellar_pay_commit_impl(typed, context).await",
@@ -1440,7 +1440,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "canonical_commit.rs",
         include_str!("../../src/tools/canonical_commit.rs"),
-        "pub(crate) async fn canonical_commit(",
+        "pub(super) async fn canonical_commit(",
         &[
             "build_canonical_provisional(",
             "mainnet_authority(",
