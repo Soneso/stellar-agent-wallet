@@ -1,14 +1,14 @@
-//! `stellar-agent claim` subcommand — claimable-balance claim spine.
+//! `stellar-agent claim` subcommand: claimable-balance claim spine.
 //!
 //! Claims a Stellar `ClaimClaimableBalance` operation for a balance the agent
 //! already holds the id of. Supports the same three execution stages as `pay`:
 //!
-//! 1. **Build** (`--build-only`) — fetch the entry, build a typed preview, run
+//! 1. **Build** (`--build-only`): fetch the entry, build a typed preview, run
 //!    the claim guards, construct the transaction envelope, and emit unsigned
 //!    base64 XDR.
-//! 2. **Sign** (`--sign-only <base64-xdr>`) — sign a previously-built envelope
+//! 2. **Sign** (`--sign-only <base64-xdr>`): sign a previously-built envelope
 //!    and emit signed base64 XDR.
-//! 3. **Submit** (`--submit-only <base64-xdr>`) — submit a signed envelope and
+//! 3. **Submit** (`--submit-only <base64-xdr>`): submit a signed envelope and
 //!    poll until confirmation.
 //!
 //! Default (no stage flag): runs all three stages atomically.
@@ -79,9 +79,9 @@
 //! after the build stage (guards, preview, envelope construction) and before
 //! signing. `--sign-only` and `--submit-only` gate too: each decodes the
 //! supplied envelope through
-//! [`stellar_agent_core::envelope_decode::decode_authoritative_args`] (the
-//! same decoder the MCP `stellar_claim_commit` path uses) and evaluates it
-//! before signing or broadcasting — `--submit-only` gates even though the
+//! [`stellar_agent_core::envelope_decode::decode_claim_envelope`] (built on
+//! the same authoritative decoder the MCP `stellar_claim_commit` path uses)
+//! and evaluates it before signing or broadcasting; `--submit-only` gates even though the
 //! envelope arrives pre-signed, because broadcasting still spends funds. An
 //! envelope the decoder cannot classify into a sized shape follows the
 //! opaque-signing posture (`policy.deny.unsizable_value_effect` under a
@@ -93,7 +93,7 @@
 //! in-memory `Noop`-engine testnet profile is synthesized (tagged
 //! [`crate::common::profile_access::ProfileOrigin::Synthesized`]) so the
 //! command keeps working without an authored profile file. A profile the
-//! operator NAMED — through `--profile` or `STELLAR_AGENT_PROFILE` — but never
+//! operator NAMED (through `--profile` or `STELLAR_AGENT_PROFILE`) but never
 //! authored is refused instead.
 //!
 //! # Fee cap and cross-check witness
@@ -119,7 +119,7 @@
 //! [`crate::commands::value_audit::require_value_audit_writer_for_origin`]
 //! BEFORE that signing/submission. For a persisted `<name>.toml` profile this
 //! fails closed with `audit.chain_key_unavailable` if the profile's audit
-//! chain-root HMAC key is not acquirable — an init-minted profile has no
+//! chain-root HMAC key is not acquirable; an init-minted profile has no
 //! audit key until `stellar-agent profile rotate-audit-key <name>` mints one.
 //! For the synthesized zero-config profile the pre-flight stays fail-open
 //! (warn-only, no refusal), so an unauthored profile never blocks signing on a
@@ -206,13 +206,17 @@ use stellar_agent_network::policy_state::{
 /// Default fee per operation in stroops (100 stroops × 1 op = 100 stroops).
 const DEFAULT_FEE_STROOPS: u32 = 100;
 
+/// Leading base64 characters of `envelope_xdr` shown in `--output table` for
+/// non-submitted claim stages (matches the `pay` table preview width).
+const ENVELOPE_XDR_PREVIEW_CHARS: usize = 32;
+
 // ─────────────────────────────────────────────────────────────────────────────
-// ClaimResult — the structured success payload
+// ClaimResult: the structured success payload
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Structured payload returned in the JSON envelope on a successful claim.
 #[non_exhaustive]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ClaimResult {
     /// Base64-encoded (signed or unsigned) `TransactionEnvelope` XDR.
     pub envelope_xdr: String,
@@ -239,11 +243,11 @@ pub struct ClaimResult {
     /// obtained before it signed or sent.
     ///
     /// Absent for `--build-only`, which neither signs nor sends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cross_check: Option<CrossCheckView>,
 
     /// The business id the run named. Absent when the run named none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
 
@@ -441,7 +445,7 @@ pub struct ClaimArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// run — main dispatch
+// run: main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the `claim` subcommand.
@@ -450,10 +454,6 @@ pub struct ClaimArgs {
 /// full pipeline) and renders the result per `args.output`.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns an `Err` — all errors are captured into the envelope.
 ///
 /// # Panics
 ///
@@ -618,18 +618,12 @@ where
 {
     // ── Conditionally initialise the platform keyring ─────────────────────────
     // Must happen before any network build: `load_policy_engine` (invoked
-    // from `evaluate_claim_policy` below) reads the owner PUBLIC key from the
-    // OS keyring only when `profile.policy.engine == V1`, so the platform
-    // keyring store is registered here — and only then — ahead of that read.
-    // `--build-only` never calls the audit pre-flight (it neither signs nor
-    // submits), so the Noop-engine path genuinely never touches the keyring
-    // on this stage, unlike the signing/submitting stages below.
-    // `PolicyEngineKind` is `#[non_exhaustive]` (a foreign-crate enum), so this
-    // cannot be a wildcard-free exhaustive match. `Noop` is the only engine that
-    // reads no owner key; every other engine — `V1` and any future variant —
-    // needs the keyring store registered before the gate's owner-key read.
-    // Default to initialising (fail toward registering the store) so a
-    // newly-added engine is never silently left without it.
+    // from `evaluate_claim_policy` below) loads the verified policy and owner
+    // public key for non-`Noop` engines (`V1` and any other variant of
+    // `#[non_exhaustive]` `PolicyEngineKind`), so `--build-only` runs this
+    // injected initialiser only for those engines. Downstream
+    // `load_policy_engine` -> `build_policy_engine` still ensures the platform
+    // store and checks enrolled-owner state even for `Noop`.
     if !matches!(profile.policy.engine, PolicyEngineKind::Noop)
         && let Err(e) = init_keyring()
     {
@@ -742,9 +736,9 @@ where
     // Origin-aware pre-flight: prove the audit writer is acquirable AFTER the
     // policy gate (a denial is a clean refusal that signs nothing and needs
     // no audit setup) but BEFORE the signing key below is touched, for a
-    // persisted profile — fails closed. The synthesized zero-config profile
+    // persisted profile (fails closed). The synthesized zero-config profile
     // stays fail-open. `--sign-only` never submits, so the returned writer
-    // (if any) is not threaded further here — its only purpose on this stage
+    // (if any) is not threaded further here; its only purpose on this stage
     // is the refusal.
     if let Err(e) = crate::commands::value_audit::require_value_audit_writer_for_origin(
         profile,
@@ -829,7 +823,7 @@ where
 
     let chain_id = context.chain_id.caip2_str();
     // The envelope arrives pre-signed, but broadcasting it still spends
-    // funds — gate here even though signing already happened elsewhere.
+    // funds, so gate here even though signing already happened elsewhere.
     let gate = match evaluate_staged_claim_policy(
         Some(&client),
         context,
@@ -858,7 +852,7 @@ where
     // Origin-aware pre-flight: prove the audit writer is acquirable AFTER the
     // policy gate (a denial is a clean refusal that submits nothing and
     // needs no audit setup) but BEFORE the transaction below is submitted,
-    // for a persisted profile — fails closed. The synthesized zero-config
+    // for a persisted profile (fails closed). The synthesized zero-config
     // profile stays fail-open, yielding `None` when no writer could be
     // acquired. Where `Some`, the submission recorder reuses the writer (not
     // re-acquired) for the pending row it writes before the send.
@@ -899,7 +893,7 @@ where
         args,
         profile,
         signed_xdr,
-        Some(&recorder),
+        &recorder,
         submit_transaction_and_wait,
     )
     .await
@@ -925,17 +919,17 @@ where
 ///
 /// The attempt is unconditional, not gated on `profile.policy.engine`. The
 /// stages calling this helper (`--sign-only`, `--submit-only`, the full
-/// pipeline) next run an origin-aware audit pre-flight. It reads the profile's
-/// audit chain-root HMAC key from the platform keyring regardless of the
-/// policy engine. A `Noop` engine reads no OWNER key, but the audit key is a
-/// separate, engine-independent requirement.
+/// pipeline) next run the policy loader (which checks enrolled-owner state
+/// even under `Noop`) and an origin-aware audit pre-flight that reads the
+/// profile's audit chain-root HMAC key from the platform keyring regardless of
+/// the policy engine.
 ///
 /// The outcome of a failed initialisation attempt is origin-aware:
-/// [`ProfileOrigin::Persisted`] treats it as fatal — an operator who authored
-/// a profile file is expected to have a working platform keyring for both the
-/// fail-closed audit pre-flight and the keyring-backed owner-key read.
-/// [`ProfileOrigin::Synthesized`] (the zero-config quickstart — no profile
-/// file, no keyring ceremony the operator opted into) logs a
+/// [`ProfileOrigin::Persisted`] treats it as fatal, because an operator who
+/// authored a profile file is expected to have a working platform keyring for
+/// both the fail-closed audit pre-flight and the keyring-backed owner-key read.
+/// [`ProfileOrigin::Synthesized`] (the zero-config quickstart, with no profile
+/// file and no keyring ceremony the operator opted into) logs a
 /// `tracing::warn!` and continues: the origin-aware audit pre-flight run next
 /// already tolerates the SAME acquisition failure for a synthesized profile
 /// (see [`crate::commands::value_audit::require_value_audit_writer_for_origin`]),
@@ -976,9 +970,9 @@ where
 ///
 /// Decodes `envelope_xdr` via the SAME decoder the MCP `stellar_claim_commit`
 /// path uses, fetches the source account view, and delegates the decision to
-/// [`dispatch_staged_claim_gate`] — the pure, network-free dispatch this
-/// function's tests exercise directly. `claim` supplies `identity_view: None`
-/// — no destination concept, matching `evaluate_claim_policy`'s established
+/// [`dispatch_staged_claim_gate`] (the pure, network-free dispatch this
+/// function's tests exercise directly). `claim` supplies `identity_view: None`
+/// (no destination concept), matching `evaluate_claim_policy`'s established
 /// posture.
 ///
 /// `sending_client` is the checked client `--submit-only` sends through, and
@@ -1004,18 +998,15 @@ async fn evaluate_staged_claim_policy(
     let loaded = load_policy_engine("claim", &profile.policy.engine, profile, profile_name)
         .map_err(|msg| Envelope::<()>::err_raw(msg.code(), msg.to_string()))?;
 
-    let decode_result = stellar_agent_core::envelope_decode::decode_authoritative_args(
-        envelope_xdr,
-        "stellar_claim_commit",
-    );
+    let decode_result = stellar_agent_core::envelope_decode::decode_claim_envelope(envelope_xdr);
 
-    // The account view is populated only when the decode succeeded — a
+    // The account view is populated only when the decode succeeded: a
     // bounded fetch of the decoded `source` (feeds `minimum_reserve`),
     // matching `claim`'s established posture.
-    let mut source_view_holder = None;
+    let mut staged_claim = None;
     let mut checked_client_holder = None;
     let mut read_client = None;
-    if let Ok(ref authoritative_args) = decode_result {
+    if let Ok(ref decoded) = decode_result {
         let client = match sending_client {
             Some(client) => client,
             None => checked_client_holder.insert(
@@ -1025,27 +1016,18 @@ async fn evaluate_staged_claim_policy(
             ),
         };
         read_client = Some(client);
-        let source = authoritative_args
-            .get("source")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-
-        source_view_holder = Some(
-            fetch_account(client, source, &[])
-                .await
-                .map_err(|e| Envelope::<()>::err(&e))?,
-        );
+        let source_view = fetch_account(client, &decoded.source, &[])
+            .await
+            .map_err(|e| Envelope::<()>::err(&e))?;
+        staged_claim = Some(StagedClaim {
+            source_view,
+            total_fee_stroops: decoded.total_fee_stroops,
+        });
     }
-    let source_adapter = source_view_holder
-        .as_ref()
-        .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
+    let source_adapter = staged_claim.as_ref().map(|claim| {
+        stellar_agent_network::policy_view::AccountViewAdapter::new(&claim.source_view)
+    });
 
-    let total_fee_stroops = decode_result
-        .as_ref()
-        .ok()
-        .and_then(|decoded| decoded.get("total_fee_stroops"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|fee| u32::try_from(fee).ok());
     crate::commands::submission_record::observe_and_refresh_intents(
         profile,
         profile_name,
@@ -1062,15 +1044,15 @@ async fn evaluate_staged_claim_policy(
             error.to_string(),
         )
     })?;
-    let floor = match (source_view_holder.as_ref(), read_client) {
-        (Some(source_view), Some(client)) => classic_floor_source(
+    let floor = match (staged_claim.as_ref(), read_client) {
+        (Some(claim), Some(client)) => classic_floor_source(
             loaded.v1.as_deref(),
             client,
             profile,
             profile_name,
             chain_id,
             "stellar_claim_commit",
-            &source_view.account_id,
+            &claim.source_view.account_id,
         )
         .await
         .map_err(|e| floor_error_envelope(&e, "claim"))?,
@@ -1080,26 +1062,15 @@ async fn evaluate_staged_claim_policy(
         loaded.engine.as_ref(),
         profile,
         chain_id,
-        decode_result,
+        decode_result.map(|decoded| decoded.args),
         source_adapter
             .as_ref()
             .map(|a| FloorSource::view_or(floor.as_ref(), a)),
     )?;
-    let claim = match (source_view_holder, total_fee_stroops) {
-        (Some(source_view), Some(total_fee_stroops)) => Some(StagedClaim {
-            source_view,
-            total_fee_stroops,
-        }),
-        (Some(_), None) => {
-            return Err(Envelope::<()>::err(&WalletError::Protocol(
-                stellar_agent_core::error::ProtocolError::XdrCodecFailed {
-                    detail: "the decoded claim carries no total_fee_stroops".to_owned(),
-                },
-            )));
-        }
-        (None, _) => None,
-    };
-    Ok(StagedClaimGate { effects, claim })
+    Ok(StagedClaimGate {
+        effects,
+        claim: staged_claim,
+    })
 }
 
 /// The staged claim gate's decision and what it read.
@@ -1215,7 +1186,7 @@ async fn witness_staged_claim(
 ///
 /// # Errors
 ///
-/// Returns `Err(envelope)` — a fully-rendered refusal envelope — on deny,
+/// Returns `Err(envelope)` (a fully-rendered refusal envelope) on deny,
 /// approval-required, or an engine error.
 fn dispatch_staged_claim_gate(
     policy_engine: &dyn PolicyEngine,
@@ -1364,7 +1335,7 @@ where
     // policy gate (a denial is a clean refusal that signs nothing and needs
     // no audit setup) but BEFORE the signing key is touched below (step 2)
     // and BEFORE the transaction is submitted (step 3), for a persisted
-    // profile — fails closed. The synthesized zero-config profile stays
+    // profile (fails closed). The synthesized zero-config profile stays
     // fail-open, yielding `None` when no writer could be acquired. Where
     // `Some`, the submission recorder reuses the writer (not re-acquired) for
     // the pending row it writes before the send.
@@ -1418,7 +1389,7 @@ where
         args,
         profile,
         &signed_xdr,
-        Some(&recorder),
+        &recorder,
         submit_transaction_and_wait,
     )
     .await
@@ -1474,7 +1445,7 @@ async fn build_unsigned_envelope(
     let checked = check_claim_endpoint(client, context, requirements)
         .await
         .map_err(|error| ClaimBuildFailure {
-            error,
+            error: error.into(),
             preview: None,
         })?;
     build_on_checked_endpoint(client, context, requirements, args, id, checked).await
@@ -1564,7 +1535,7 @@ async fn check_claim_endpoint(
     client: &StellarRpcClient,
     context: &NetworkContext,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<CheckedEndpoint, ClaimError> {
+) -> Result<CheckedEndpoint, WalletError> {
     check_endpoint_identity(
         client,
         context,
@@ -1647,16 +1618,12 @@ async fn guard_and_build(
     require_claimant(preview)?;
     require_predicate_satisfied(preview)?;
     let mut trustline = None;
-    if preview.asset_code.is_some() {
-        let code = preview.asset_code.as_deref().unwrap_or_default();
-        let issuer = preview.asset_issuer.as_deref().unwrap_or_default();
+    if let (Some(code), Some(issuer)) = (
+        preview.asset_code.as_deref(),
+        preview.asset_issuer.as_deref(),
+    ) {
         let (state, entry) = fetch_trustline_state(client, &args.source, code, issuer).await?;
-        check_trustline(
-            &state,
-            preview.asset_code.as_deref(),
-            preview.asset_issuer.as_deref(),
-            preview.amount_stroops,
-        )?;
+        check_trustline(&state, Some(code), Some(issuer), preview.amount_stroops)?;
         trustline = entry;
     }
 
@@ -1676,8 +1643,9 @@ async fn guard_and_build(
         .transpose()?
         .unwrap_or(0);
     let reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-    // saturating_sub: under-reserved accounts yield available = 0, which fails
-    // the affordability check as InsufficientBalance rather than underflowing.
+    // Signed saturating_sub: under-reserved accounts yield a negative i64
+    // (clamping at i64::MIN instead of overflowing), which is less than
+    // fee_stroops and refuses with InsufficientBalance.
     let available = native_balance_stroops.saturating_sub(reserves);
     if available < fee_stroops {
         return Err(ClaimError::from(WalletError::Ledger(
@@ -1875,13 +1843,7 @@ async fn checked_client(
     requirements: stellar_agent_core::profile::ProtectionRequirements,
 ) -> Result<StellarRpcClient, WalletError> {
     let client = context.primary_client()?;
-    let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    check_endpoint_identity(&client, context, requirements, budget).await?;
-    check_endpoint_ready(
-        &client,
-        stellar_agent_network::operational::readiness_deadline(),
-    )
-    .await?;
+    let _ = check_claim_endpoint(&client, context, requirements).await?;
     Ok(client)
 }
 
@@ -1897,7 +1859,7 @@ async fn submit_envelope<S>(
     args: &ClaimArgs,
     profile: &Profile,
     signed_xdr: &str,
-    recorder: Option<&dyn stellar_agent_network::SubmissionRecorder>,
+    recorder: &dyn stellar_agent_network::SubmissionRecorder,
     submit_and_wait: S,
 ) -> Result<(String, SubmissionResult), WalletError>
 where
@@ -1918,7 +1880,7 @@ where
         timeout,
         passphrase,
         Some(SubmissionSignerKind::Software),
-        recorder,
+        Some(recorder),
     )
     .await?;
     Ok((signed_xdr.to_owned(), result))
@@ -2026,10 +1988,14 @@ fn render_claim_table(
                 lines.extend(result.cross_check.as_ref().map(CrossCheckView::text_line));
             }
             _ => {
-                let prefix: String = result.envelope_xdr.chars().take(32).collect();
+                let prefix: String = result
+                    .envelope_xdr
+                    .chars()
+                    .take(ENVELOPE_XDR_PREVIEW_CHARS)
+                    .collect();
                 lines.push(format!(
-                    "[{}] envelope_xdr (first 32 chars): {}...",
-                    result.stage, prefix
+                    "[{}] envelope_xdr (first {} chars): {}...",
+                    result.stage, ENVELOPE_XDR_PREVIEW_CHARS, prefix
                 ));
                 lines.extend(result.cross_check.as_ref().map(CrossCheckView::text_line));
             }
@@ -2056,16 +2022,17 @@ fn render_claim_table(
 
 /// Runs the full pipeline on a mainnet profile.
 ///
-/// A build without mainnet writes refuses first. The signer choice from the
-/// flags follows and refuses `--secret-env` before anything else runs. The
-/// stored profile of the explicit selection replaces the merged one at the
-/// write context, and every later step reads it from the context. The
-/// endpoint checks and the reconcile run with the context's primary client.
-/// The business id lookup follows under the reloaded verified policy. A fresh
-/// readiness check then precedes the balance read and the build. The policy
-/// evaluation with the selected fee, the signed fee cap, the audit pre-flight,
-/// the bound witness, signing binding and retained-intent check follow, and
-/// [`authorize_and_submit`] runs the rest.
+/// The caller refuses builds without `mainnet-write` before invoking this
+/// pipeline. The signer choice from the flags runs first and refuses
+/// `--secret-env` before anything else runs. The stored profile of the
+/// explicit selection replaces the merged one at the write context, and every
+/// later step reads it from the context. The endpoint checks and the reconcile
+/// run with the context's primary client. The business id lookup follows under
+/// the reloaded verified policy. A fresh readiness check then precedes the
+/// balance read and the build. The policy evaluation with the selected fee,
+/// the signed fee cap, the audit pre-flight, the bound witness, signing
+/// binding and retained-intent check follow, and [`authorize_and_submit`] runs
+/// the rest.
 async fn run_mainnet_pipeline<InitKeyring>(
     args: &ClaimArgs,
     resolved: &ResolvedProfileName,
@@ -2075,9 +2042,6 @@ async fn run_mainnet_pipeline<InitKeyring>(
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    if let Some(e) = mainnet_write_build_refusal() {
-        return ClaimOutcome::failed(Envelope::<()>::err(&e));
-    }
     // The signer comes from the flags alone, before the write context, the
     // keyring and any request, so a refused `--secret-env` writes and sends
     // nothing.
@@ -2139,14 +2103,10 @@ where
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
     // Reconciliation runs only after the endpoint passes readiness.
-    if let Err(error) = check_claim_endpoint(
-        &client,
-        &net_context,
-        context.profile().protection_requirements(),
-    )
-    .await
+    if let Err(error) =
+        check_claim_endpoint(&client, &net_context, profile.protection_requirements()).await
     {
-        return ClaimOutcome::failed(claim_error_envelope(&error));
+        return ClaimOutcome::failed(claim_error_envelope(&ClaimError::from(error)));
     }
     let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
         Ok(v) => v,
@@ -2829,6 +2789,23 @@ pub(crate) mod tests {
         args.timeout_seconds = flag;
         let context = NetworkContext::from_profile(&profile);
         let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+        struct NoopRecorder;
+        #[async_trait::async_trait]
+        impl stellar_agent_network::SubmissionRecorder for NoopRecorder {
+            async fn pre_send(
+                &self,
+                _intent: &stellar_agent_network::SubmissionIntent,
+            ) -> Result<(), WalletError> {
+                Ok(())
+            }
+            async fn outcome(
+                &self,
+                _intent: &stellar_agent_network::SubmissionIntent,
+                _outcome: &stellar_agent_network::SubmissionOutcome,
+            ) {
+            }
+        }
+        let recorder = NoopRecorder;
         let seen = std::sync::Mutex::new(None);
         let outcome = submit_envelope(
             &client,
@@ -2836,13 +2813,14 @@ pub(crate) mod tests {
             &args,
             &profile,
             "AAAA",
-            None,
+            &recorder,
             async |_client: &StellarRpcClient,
                    _envelope: &str,
                    timeout: std::time::Duration,
                    _passphrase: &str,
                    _signer_kind: Option<SubmissionSignerKind>,
-                   _recorder: Option<&dyn stellar_agent_network::SubmissionRecorder>| {
+                   recorder: Option<&dyn stellar_agent_network::SubmissionRecorder>| {
+                assert!(recorder.is_some(), "submit_envelope must forward recorder");
                 *seen.lock().unwrap() = Some(timeout);
                 Err(WalletError::Network(
                     stellar_agent_core::error::NetworkError::EndpointIdentityUnavailable {
@@ -3473,9 +3451,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// When the resolved profile's engine is `Noop` (the zero-config
-    /// default), the keyring initialiser must NOT be invoked — the `Noop`
-    /// engine never reads the owner key from the keyring.
+    /// For `--build-only` with `PolicyEngineKind::Noop`, this stage skips the
+    /// injected keyring initialiser before failing on invalid claim inputs.
+    /// Downstream policy loading still checks enrolled-owner state when reached.
     #[tokio::test]
     #[serial_test::serial]
     async fn run_does_not_initialise_keyring_when_engine_is_noop() {
@@ -4838,19 +4816,6 @@ pub(crate) mod tests {
             json["cross_check"],
             serde_json::json!({"status": "skipped", "reason": "oracle_not_configured"})
         );
-        let back: ClaimResult = serde_json::from_value(json).unwrap();
-        assert_eq!(back.cross_check, result.cross_check);
-
-        let legacy = serde_json::json!({
-            "envelope_xdr": "AAAA",
-            "tx_hash": "ab".repeat(32),
-            "ledger": 7,
-            "stage": "build+sign+submit",
-            "balance_id_hex72": "00".repeat(36)
-        });
-        let legacy: ClaimResult =
-            serde_json::from_value(legacy).expect("a result without cross_check deserializes");
-        assert_eq!(legacy.cross_check, None);
     }
 
     /// The table renderer prints the cross-check line after the result line
@@ -4915,6 +4880,10 @@ pub(crate) mod tests {
         );
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            text.contains("[sign] envelope_xdr (first 32 chars): AAAA..."),
+            "{text}"
+        );
         assert_eq!(
             lines.last().copied(),
             Some("Cross-check: passed (oracle https://oracle.example, ledger 1001)"),
@@ -6653,11 +6622,59 @@ pub(crate) mod tests {
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "network.endpoint_not_ready").await;
+            assert!(
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("claim.wallet_error: "),
+                "{}",
+                run.envelope
+            );
             assert_eq!(
                 fixture.primary_methods().await,
                 ["getNetwork", "getHealth", "getLedgers"],
                 "a stale endpoint answers no account read"
             );
+            fixture.assert_no_consent_ceremony();
+        }
+
+        /// A primary client the pipeline cannot build refuses with the
+        /// wallet error's own code and message, without the
+        /// `claim.wallet_error: ` prefix the endpoint checks carry, before any
+        /// request and before the summary is shown.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn a_primary_client_construction_failure_keeps_the_wallet_envelope() {
+            use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+            const REFUSED_TRANSPORT: &str = "https://archive example.com/rpc";
+            let fixture = spec("mainnet-claim-client-construction").build().await;
+            let oracle = fixture.oracle.uri();
+            let _routes = crate::common::mainnet_write::set_test_routes(&[
+                (PRIMARY_HOST, REFUSED_TRANSPORT),
+                (ORACLE_HOST, oracle.as_str()),
+            ]);
+            let expected = NetworkContext::from_profile(&fixture.profile())
+                .with_test_transport_routes(&[(PRIMARY_HOST, REFUSED_TRANSPORT)])
+                .primary_client()
+                .err()
+                .expect("the refused transport fails construction");
+
+            let run = run(&fixture, &mainnet_args(&fixture)).await;
+
+            assert_refused_before_confirmation(&fixture, &run, "network.rpc_unreachable").await;
+            assert_eq!(
+                run.envelope["error"]["code"],
+                expected.code(),
+                "{}",
+                run.envelope
+            );
+            assert_eq!(
+                run.envelope["error"]["message"],
+                expected.message(),
+                "{}",
+                run.envelope
+            );
+            assert!(fixture.primary_methods().await.is_empty());
             fixture.assert_no_consent_ceremony();
         }
 

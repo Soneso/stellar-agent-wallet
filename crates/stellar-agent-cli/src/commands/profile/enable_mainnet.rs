@@ -101,7 +101,6 @@ use stellar_agent_core::{
     profile::{
         loader,
         name::ProfileNameSource,
-        owner_key::decode_owner_public_key,
         schema::{
             KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir, default_profile_dir,
             mainnet_enablement_entry_ref,
@@ -110,11 +109,16 @@ use stellar_agent_core::{
     },
 };
 use stellar_agent_network::{
-    keyring::{EnrolledRole, KeyringOperation, enrolled_signer, map_keyring_operation_error},
+    keyring::{EnrolledRole, enrolled_signer},
     policy_state::{PersistedWindowStore, TotalUsage, TotalUsageError, WindowStoreError},
 };
 
 type Failure = (&'static str, String);
+
+/// Random byte length of the installation nonce (256-bit preimage for the
+/// SHA-256 `installation_nonce_sha256` binding verified by
+/// `stellar_agent_core::mainnet::enablement::verify_enablement`).
+const INSTALLATION_NONCE_BYTES: usize = 32;
 
 /// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
@@ -164,8 +168,8 @@ fn oracle_check(name: &str, profile: &Profile, dir: &Path) -> Check {
     }
 }
 
-/// The host the ceremony stages as `[mainnet].oracle_host`: the profile's
-/// oracle URL normalized as the endpoint host is.
+/// The host the ceremony stages as `oracle_host` in `[protections]` or `[mainnet]`:
+/// the profile's oracle URL normalized as the endpoint host is.
 ///
 /// # Errors
 /// `profile.mainnet_enablement_invalid` naming `oracle_host` when the profile
@@ -225,26 +229,16 @@ fn policy_failure(error: &PolicyError) -> String {
 /// Reads the profile's owner public key, telling an absent entry apart from
 /// an unreadable entry and from a value that is not a public key.
 fn read_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], String> {
-    let entry =
-        keyring_core::Entry::new(&coordinate.service, &coordinate.account).map_err(|e| {
-            let classified =
-                map_keyring_operation_error(&e, KeyringOperation::Construct, &coordinate.service);
+    super::key_ops::read_enrolled_owner_pubkey(coordinate).map_err(|error| match error {
+        super::key_ops::OwnerKeyReadError::NotEnrolled => "owner key not enrolled".into(),
+        super::key_ops::OwnerKeyReadError::Construct(classified)
+        | super::key_ops::OwnerKeyReadError::Read(classified) => {
             format!("owner key unreadable ({classified})")
-        })?;
-    let raw = match entry.get_password() {
-        Ok(raw) => zeroize::Zeroizing::new(raw),
-        Err(keyring_core::Error::NoEntry) => return Err("owner key not enrolled".into()),
-        Err(e) => {
-            let classified =
-                map_keyring_operation_error(&e, KeyringOperation::Read, &coordinate.service);
-            return Err(format!("owner key unreadable ({classified})"));
         }
-    };
-    decode_owner_public_key(&raw).map_err(|error| match error {
-        stellar_agent_core::profile::owner_key::OwnerKeyDecodeError::OlderForm => {
+        super::key_ops::OwnerKeyReadError::OlderForm => {
             "owner key is in the older base64 form; enroll the owner public key again".into()
         }
-        _ => "owner key is not a G-strkey".into(),
+        super::key_ops::OwnerKeyReadError::InvalidFormat => "owner key is not a G-strkey".into(),
     })
 }
 
@@ -441,12 +435,6 @@ pub(super) fn execute(
     write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
     preview: &mut SpendingPreview<'_>,
 ) -> Result<serde_json::Value, Failure> {
-    if args.profile.as_deref() != Some(name) {
-        return Err((PROFILE_FLAG_REQUIRED.0, PROFILE_FLAG_REQUIRED.1.into()));
-    }
-    if name == "default" {
-        return Err((DEFAULT_PROFILE_REFUSED.0, DEFAULT_PROFILE_REFUSED.1.into()));
-    }
     check_mainnet_and_keyring_backend(profile)?;
     admit_stored_scope(name, profile, profile_dir)?;
     if args.state {
@@ -598,8 +586,9 @@ pub(super) fn execute(
     }
     let oracle_host = staged_oracle_host(profile)?;
     check_stored_configuration(name, profile, profile_dir)?;
-    // The signed body the installation holds, read as the check branch reads
-    // it; the preview summarizes the bound body only when one was read.
+    // The signed body the installation holds, read after loading persisted
+    // window state (dropping to `None` if `window.load_into` fails); the
+    // preview summarizes the bound body only when one was read.
     let installed = {
         let state = PolicyStateStore::new();
         match (window.load_into(name, profile, &state), owner.as_ref()) {
@@ -622,8 +611,8 @@ pub(super) fn execute(
     };
     let raw = std::fs::read_to_string(policy_path)
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
-    let body = parse_policy_body(&raw)?;
-    validate_protection_table(&body, profile.protection_requirements())?;
+    let mut body = parse_policy_body(&raw)?;
+    validate_protection_table(&mut body, profile.protection_requirements())?;
     let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
     let entry =
         keyring_core::Entry::new(&coordinate.service, &coordinate.account).map_err(|_| {
@@ -643,7 +632,7 @@ pub(super) fn execute(
     }
     let host = normalize_endpoint_host(&profile.rpc_url).map_err(|e| (e.code(), e.to_string()))?;
     use rand_core::{OsRng, RngCore as _};
-    let mut random = zeroize::Zeroizing::new([0_u8; 32]);
+    let mut random = zeroize::Zeroizing::new([0_u8; INSTALLATION_NONCE_BYTES]);
     OsRng
         .try_fill_bytes(random.as_mut())
         .map_err(|_| precondition("nonce randomness"))?;
@@ -661,8 +650,7 @@ pub(super) fn execute(
     // The result names the hosts the written protections table carries: a
     // rotation of a bound table keeps its signed hosts, and an absent or
     // non-string field reads as `null`.
-    let written = parse_policy_body(&rewritten)?;
-    let written_table = protections_item(&written)
+    let written_table = protections_item(&rewritten)
         .ok()
         .flatten()
         .and_then(toml_edit::Item::as_table_like);
@@ -730,17 +718,16 @@ pub(super) fn execute(
         .map_err(|_| precondition("nonce write failed"))?;
     #[cfg(test)]
     tests::observe_authoring("replace", policy_path);
-    write_policy(policy_path, &rewritten)
+    write_policy(policy_path, &rewritten.to_string())
         .map_err(|e| precondition(format!("policy rewrite: {e}")))?;
-    let policy_needs_signature = true;
-    let next = next_steps(name, profile, &body, policy_needs_signature);
+    let next = next_steps(name, profile, &body);
     Ok(serde_json::json!({
         "profile": name,
         "endpoint_host": written_endpoint_host,
         "oracle_host": written_oracle_host,
         "installation_nonce_sha256": digest,
         "policy_path": policy_path,
-        "policy_needs_signature": policy_needs_signature,
+        "policy_needs_signature": true,
         "rotated": args.rotate,
         "next": next,
         "spending_summary": spending_summary,
@@ -750,15 +737,10 @@ pub(super) fn execute(
 /// Builds the `next` operator hints for the enablement output.
 ///
 /// Each policy hint appears only while its state is missing or invalid in
-/// `body` before the rewrite fills defaults. The sign-policy hint appears
-/// whenever `policy_needs_signature` is `true`. The build-feature notice stays
-/// present for actual mainnet on builds without `mainnet-write`.
-fn next_steps(
-    name: &str,
-    profile: &Profile,
-    body: &toml_edit::DocumentMut,
-    policy_needs_signature: bool,
-) -> Vec<String> {
+/// `body` before the rewrite fills defaults. The sign-policy hint is always
+/// included because enablement rebinds the policy. The build-feature notice
+/// stays present for actual mainnet on builds without `mainnet-write`.
+fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> Vec<String> {
     let outcomes = mainnet_minimum::evaluate(body, profile, name);
     let passed = |requirement: &str| {
         outcomes.iter().any(|outcome| {
@@ -788,7 +770,7 @@ fn next_steps(
         .unwrap_or(LEGACY_PROTECTIONS_TABLE);
     if !has_fee_cap {
         next.push(format!(
-            "Review [{table}].classic_max_fee_per_op_stroops (10000 when absent)."
+            "Review [{table}].classic_max_fee_per_op_stroops ({PRESET_FEE_PER_OPERATION_STROOPS} when absent)."
         ));
     }
     if !has_ttl {
@@ -803,11 +785,9 @@ fn next_steps(
              --profile {name} and add its entry to [{table}].approval_credentials."
         ));
     }
-    if policy_needs_signature {
-        next.push(format!(
-            "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
-        ));
-    }
+    next.push(format!(
+        "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
+    ));
     if !profile.chain_id.is_mainnet() {
         next.push("Runtime signing and submission remain latched with profile.protected_writes_unavailable; the rebound body needs the owner's signature.".into());
     } else if !cfg!(feature = "mainnet-write") {
@@ -865,13 +845,15 @@ fn signing_pin(
     }
 }
 
-/// The bytes `sign-policy` signs from the rebound body `rewritten` when the
+/// The document `sign-policy` signs from the rebound body `rewritten` when the
 /// installation pins `pin`: the body with the sequence signing assigns.
-fn signing_body(rewritten: &str, pin: Option<i64>) -> Result<String, Failure> {
-    let mut body = parse_policy_body(rewritten)?;
+fn signing_body(
+    rewritten: &toml_edit::DocumentMut,
+    pin: Option<i64>,
+) -> Result<toml_edit::DocumentMut, Failure> {
+    let mut body = rewritten.clone();
     match assign_signing_sequence(&mut body, pin) {
-        Ok(Some(_)) => Ok(body.to_string()),
-        Ok(None) => Ok(rewritten.to_owned()),
+        Ok(_) => Ok(body),
         Err(SequenceRefusal::Invalid) => Err(precondition(
             "policy_file: the sequence must be in 1..=i64::MAX",
         )),
@@ -900,13 +882,13 @@ fn inspected_summary(
 
 /// The rebound signing body's bounds before publication, when a body was read.
 fn signing_summary(
-    rewritten: &str,
+    rewritten: &toml_edit::DocumentMut,
     preview_pin: Option<Option<i64>>,
     profile: &Profile,
 ) -> Result<Option<SpendingSummary>, Failure> {
     match preview_pin {
         Some(pin) => Ok(Some(summarize_for_profile(
-            &parse_policy_body(&signing_body(rewritten, pin)?)?,
+            &signing_body(rewritten, pin)?,
             profile,
             AuthorityStatus::RequiresSignature,
         ))),
@@ -964,8 +946,8 @@ fn ensure_policy_pin(
 
 /// The checks a compare-only inspection yields: the verified policy, the pin
 /// it compared against, the installation binding, and every minimum
-/// requirement on the verified document, in [`mainnet_minimum::REQUIREMENTS`]
-/// order.
+/// requirement on the inspected signed document, including when its verified
+/// load fails, in [`mainnet_minimum::REQUIREMENTS`] order.
 ///
 /// The pin check fails when the pin could not be read or the comparison
 /// refused. `inspection` is `Err` when the inspection could not run because
@@ -1188,28 +1170,23 @@ fn total_budget_usage(
         ));
     };
     match window.total_usage(profile, digest) {
-        Ok(usage) => match usage_rows(&bounds, &usage) {
-            Some(rows) => (
-                rows,
-                Check {
-                    item: "total_budget_usage".into(),
-                    status: Status::Passed,
-                    detail: None,
-                    code: None,
-                },
-            ),
-            None => refused(TotalUsageError::Unavailable(WindowStoreError::Invalid {
-                detail: "a total-budget remaining amount cannot be computed".into(),
-            })),
-        },
+        Ok(usage) => (
+            usage_rows(&bounds, &usage),
+            Check {
+                item: "total_budget_usage".into(),
+                status: Status::Passed,
+                detail: None,
+                code: None,
+            },
+        ),
         Err(error) => refused(error),
     }
 }
 
 /// One row per signed bound, with the committed use of its scope and asset
 /// in decimal stroops. Remaining is zero when the use exceeds the bound; this
-/// display floor is not an admission clamp. `None` when a subtraction fails.
-fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> Option<serde_json::Value> {
+/// display floor is not an admission clamp.
+fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> serde_json::Value {
     bounds
         .iter()
         .map(|bound| {
@@ -1221,19 +1198,19 @@ fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> Option<serde_json:
             let remaining = if used > bound.max_stroops {
                 0
             } else {
-                bound.max_stroops.checked_sub(used)?
+                bound.max_stroops.saturating_sub(used)
             };
-            Some(serde_json::json!({
+            serde_json::json!({
                 "asset": bound.asset,
                 "scope_specificity": bound.scope_specificity,
                 "rule_indexes": bound.rule_indexes,
                 "max_stroops": bound.max_stroops.to_string(),
                 "used_stroops": used.to_string(),
                 "remaining_stroops": remaining.to_string(),
-            }))
+            })
         })
-        .collect::<Option<Vec<_>>>()
-        .map(serde_json::Value::from)
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// Whether `table` carries all three installation-binding identity keys.
@@ -1246,34 +1223,38 @@ fn is_bound_protections_table(table: &dyn toml_edit::TableLike) -> bool {
         .all(|key| table.contains_key(key))
 }
 
-/// Checks declared scope even when an existing pin makes pin creation unnecessary.
-fn validate_protection_table(
-    body: &toml_edit::DocumentMut,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<Option<&'static str>, Failure> {
-    let checked = (|| {
-        let Some(key) = protections_table_key(body)? else {
-            return if requirements.chain().is_mainnet() {
-                Ok(None)
-            } else {
-                Err(PolicyError::ProtectionsChainMismatch {
-                    expected: requirements.chain().caip2_str(),
-                })
-            };
-        };
-        let table =
-            body[key]
-                .as_table_like()
-                .ok_or_else(|| PolicyError::PolicyFileParseFailed {
-                    detail: format!("mainnet_table: the policy [{key}] entry must be a TOML table"),
-                })?;
-        stellar_agent_core::policy::v1::verified::check_signed_chain(table, requirements)?;
-        Ok(Some(key))
-    })();
-    checked.map_err(|e: PolicyError| match e {
+fn policy_table_error(error: PolicyError) -> Failure {
+    match error {
         PolicyError::PolicyFileParseFailed { detail } => precondition(detail),
         other => (other.wire_code(), other.to_string()),
-    })
+    }
+}
+
+/// Checks declared scope even when an existing pin makes pin creation unnecessary.
+fn validate_protection_table(
+    body: &mut toml_edit::DocumentMut,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<Option<&mut dyn toml_edit::TableLike>, Failure> {
+    let Some(key) = protections_table_key(body).map_err(policy_table_error)? else {
+        return if requirements.chain().is_mainnet() {
+            Ok(None)
+        } else {
+            Err(policy_table_error(PolicyError::ProtectionsChainMismatch {
+                expected: requirements.chain().caip2_str(),
+            }))
+        };
+    };
+    let table = body
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| {
+            policy_table_error(PolicyError::PolicyFileParseFailed {
+                detail: format!("mainnet_table: the policy [{key}] entry must be a TOML table"),
+            })
+        })?;
+    stellar_agent_core::policy::v1::verified::check_signed_chain(table, requirements)
+        .map_err(policy_table_error)?;
+    Ok(Some(table))
 }
 
 /// Rebinds the installation without changing its declared chain.
@@ -1290,60 +1271,52 @@ fn rewrite_policy(
     digest: &str,
     rotate: bool,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<String, Failure> {
-    let table_key =
-        validate_protection_table(body, requirements)?.unwrap_or(LEGACY_PROTECTIONS_TABLE);
+) -> Result<toml_edit::DocumentMut, Failure> {
     let mut body = body.clone();
-    if !matches!(
+    let valid_version = matches!(
         body.get("version").and_then(toml_edit::Item::as_integer),
         Some(1 | 2)
-    ) {
+    );
+    let contract_fee = contract_transfer_max_fee_stroops(&body).map_err(|_| {
+        precondition(format!(
+            "contract_transfer_max_fee_stroops: must be an integer in 0..={}",
+            u32::MAX
+        ))
+    });
+    let mut new_table = None;
+    let table: &mut dyn toml_edit::TableLike =
+        match validate_protection_table(&mut body, requirements)? {
+            Some(table) => table,
+            None => new_table.insert(toml_edit::Table::new()),
+        };
+    if !valid_version {
         return Err(precondition("body_version: policy version must be 1 or 2"));
     }
-    if contract_transfer_max_fee_stroops(&body)
-        .map_err(|_| {
-            precondition("contract_transfer_max_fee_stroops: must be an integer in 0..=4294967295")
-        })?
-        .is_none()
-    {
-        body["contract_transfer_max_fee_stroops"] =
-            toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
-    }
-    let bound = body
-        .get(table_key)
-        .and_then(toml_edit::Item::as_table_like)
-        .is_some_and(is_bound_protections_table);
-    if !rotate || !bound {
-        body["version"] = toml_edit::value(2);
-        if !body.contains_key(table_key) {
-            body[table_key] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        let table = body
-            .get_mut(table_key)
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .ok_or_else(|| {
-                precondition("mainnet_table: the policy [mainnet] entry must be a TOML table")
-            })?;
+    let needs_contract_fee = contract_fee?.is_none();
+    let full_binding = !rotate || !is_bound_protections_table(table);
+    if full_binding {
         table.insert("profile", toml_edit::value(name));
         table.insert("endpoint_host", toml_edit::value(host));
         table.insert("oracle_host", toml_edit::value(oracle_host));
         if !table.contains_key("classic_max_fee_per_op_stroops") {
-            let fee = i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).map_err(|_| {
-                precondition(
-                    "classic_max_fee_per_op_stroops: the preset fee must fit a TOML integer",
-                )
-            })?;
-            table.insert("classic_max_fee_per_op_stroops", toml_edit::value(fee));
+            table.insert(
+                "classic_max_fee_per_op_stroops",
+                toml_edit::value(i64::from(super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS)),
+            );
         }
     }
-    let table = body
-        .get_mut(table_key)
-        .and_then(toml_edit::Item::as_table_like_mut)
-        .ok_or_else(|| {
-            precondition("mainnet_table: the policy [mainnet] entry must be a TOML table")
-        })?;
     table.insert("installation_nonce_sha256", toml_edit::value(digest));
-    Ok(body.to_string())
+    if needs_contract_fee {
+        body["contract_transfer_max_fee_stroops"] =
+            toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
+    }
+    if full_binding {
+        body["version"] = toml_edit::value(2);
+    }
+    if let Some(table) = new_table {
+        body[LEGACY_PROTECTIONS_TABLE] = toml_edit::Item::Table(table);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -1397,6 +1370,7 @@ mod tests {
             )
             .unwrap(),
         )
+        .map(|doc| doc.to_string())
     }
     /// The oracle host of the fixture profile's oracle URL.
     const ORACLE: &str = "oracle.example.invalid";
@@ -1462,15 +1436,17 @@ mod tests {
             )
             .is_none()
         );
+        let doc: toml_edit::DocumentMut = raw.parse().unwrap();
         for pin in [Some(None), Some(Some(3))] {
-            let summary = signing_summary(raw, pin, &profile).unwrap().unwrap();
+            let summary = signing_summary(&doc, pin, &profile).unwrap().unwrap();
             assert_eq!(summary.authority_status, AuthorityStatus::RequiresSignature);
             let summary = serde_json::to_value(summary).unwrap();
             assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
             assert_eq!(summary["sequence"], if pin == Some(None) { 2 } else { 4 });
         }
-        assert!(signing_summary(raw, None, &profile).unwrap().is_none());
-        assert!(signing_summary("invalid = [", Some(None), &profile).is_err());
+        assert!(signing_summary(&doc, None, &profile).unwrap().is_none());
+        let bad_seq: toml_edit::DocumentMut = "version = 2\nsequence = 0\n".parse().unwrap();
+        assert!(signing_summary(&bad_seq, Some(None), &profile).is_err());
     }
 
     #[test]
@@ -3386,7 +3362,7 @@ mod tests {
         assert!(get(&coordinate).is_none());
     }
     /// A process on the headless keyring store is refused with the backend
-    /// named, in both modes, and nothing is written.
+    /// named, in ceremony and check modes, and nothing is written.
     #[test]
     #[serial]
     fn a_headless_keyring_backend_refuses_enable_mainnet() {
@@ -3424,7 +3400,6 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for defect in [
-            "flag",
             "chain_id",
             "disk_chain",
             "rpc_url",
@@ -3437,7 +3412,6 @@ mod tests {
         ] {
             let mut fixture = Fixture::new();
             match defect {
-                "flag" => fixture.args.profile = None,
                 "chain_id" => {
                     fixture.profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet
                 }
@@ -3482,7 +3456,6 @@ mod tests {
             }
             let (code, detail) = fixture.run().unwrap_err();
             let (expected_code, expected_detail) = match defect {
-                "flag" => PROFILE_FLAG_REQUIRED,
                 "chain_id" => NOT_MAINNET,
                 "disk_chain" => (
                     "profile.enable_mainnet_precondition",
@@ -3522,27 +3495,28 @@ mod tests {
             assert!(get(&fixture.nonce_ref()).is_none(), "{defect}");
         }
         let fixture = Fixture::new();
-        assert_eq!(
-            execute(
-                &EnableMainnetArgs {
-                    profile: Some("default".into()),
-                    check: false,
-                    state: false,
-                    rotate: false
-                },
-                "default",
-                &fixture.profile,
-                fixture.dir.path(),
-                &fixture.path(),
-                &PersistedWindowStore::at_path(fixture.window.clone()),
-                |_| Ok(()),
-                atomic_write_string,
-                &mut SpendingPreview::new(&mut std::io::sink()),
-            )
-            .unwrap_err()
-            .0,
-            "profile.enable_mainnet_default_refused"
-        );
+        for (profile, (expected_code, expected_detail)) in [
+            (None, PROFILE_FLAG_REQUIRED),
+            (Some("default".to_owned()), DEFAULT_PROFILE_REFUSED),
+        ] {
+            let args = EnableMainnetArgs {
+                profile,
+                check: false,
+                state: false,
+                rotate: false,
+            };
+            render::take_rendered_for_test();
+            let exit = run_with_keyring(&args, || {
+                panic!("keyring initialization must not run on missing or default profile");
+            });
+            let rendered = render::take_rendered_for_test();
+            assert_eq!(exit, 1, "{expected_code}: {rendered:?}");
+            assert_eq!(rendered.len(), 1, "{expected_code}");
+            assert_eq!(rendered[0]["error"]["code"], expected_code);
+            assert_eq!(rendered[0]["error"]["message"], expected_detail);
+            assert!(!fixture.dir.path().join("audit.jsonl").exists());
+            assert!(get(&fixture.nonce_ref()).is_none());
+        }
     }
 
     /// A wrapper store that fails `Entry::new` for one keyring coordinate and
@@ -3642,42 +3616,8 @@ mod tests {
             assert_eq!(rendered[0]["error"]["message"], expected_message);
         }
 
-        // Direct `execute` path shares the same descriptive messages.
+        // Direct `execute` path shares the same descriptive message.
         let mut fixture = Fixture::new();
-        fixture.args.profile = None;
-        assert_eq!(
-            fixture.run().unwrap_err(),
-            (
-                "profile.enable_mainnet_profile_flag_required",
-                "profile selection requires an explicit --profile <name> flag".to_owned()
-            )
-        );
-        let default_err = execute(
-            &EnableMainnetArgs {
-                profile: Some("default".into()),
-                check: false,
-                state: false,
-                rotate: false,
-            },
-            "default",
-            &fixture.profile,
-            fixture.dir.path(),
-            &fixture.path(),
-            &PersistedWindowStore::at_path(fixture.window.clone()),
-            |_| Ok(()),
-            atomic_write_string,
-            &mut SpendingPreview::new(&mut std::io::sink()),
-        )
-        .unwrap_err();
-        assert_eq!(
-            default_err,
-            (
-                "profile.enable_mainnet_default_refused",
-                "profile 'default' cannot be enabled for protections; pass a dedicated named profile \
-                 with --profile <name>"
-                    .to_owned()
-            )
-        );
         fixture.args.profile = Some("operator".into());
         fixture.profile.chain_id = testnet.chain_id;
         assert_eq!(
@@ -3772,6 +3712,10 @@ mod tests {
         )
         .unwrap();
         let mut parsed = rewritten.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            parsed.get("version").and_then(toml_edit::Item::as_integer),
+            Some(2)
+        );
         assert_eq!(
             parsed
                 .get("contract_transfer_max_fee_stroops")
@@ -3945,8 +3889,8 @@ mod tests {
         }
     }
 
-    /// Preserves the documented refusal order: `--state` on a testnet profile
-    /// refuses `profile.enable_mainnet_not_mainnet` before checking the
+    /// Preserves the documented refusal order: `--state` on a standard testnet
+    /// profile refuses `profile.enable_mainnet_not_mainnet` before checking the
     /// keyring backend or initializing the keyring, while an unset
     /// `STELLAR_AGENT_KEYRING_BACKEND` (platform keyring) keeps working.
     #[test]
@@ -4231,7 +4175,10 @@ mod tests {
         let fee = rewritten["mainnet"]["classic_max_fee_per_op_stroops"]
             .as_integer()
             .unwrap();
-        assert_eq!(fee, 10_000);
+        assert_eq!(
+            fee,
+            i64::from(super::super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
+        );
         assert_eq!(summary["classic_max_fee_per_op_stroops"], fee);
         assert_eq!(result["spending_summary"], *summary);
     }
@@ -4271,7 +4218,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            signing_body(&written, Some(pin.sequence())).unwrap(),
+            signing_body(&parse_policy_body(&written).unwrap(), Some(pin.sequence()))
+                .unwrap()
+                .to_string(),
             signed.raw
         );
         let summary = serde_json::to_value(summarize(
@@ -5538,9 +5487,8 @@ mod tests {
                 .as_table_like_mut()
                 .unwrap()
                 .remove("approval_credentials");
-            let hints = next_steps("operator", &fixture.profile, &draft, false).join("\n");
+            let hints = next_steps("operator", &fixture.profile, &draft).join("\n");
             assert!(hints.contains(&format!("[{alias}].approval_credentials")));
-            assert!(!hints.contains("profile sign-policy"));
             fixture.args.rotate = true;
             for chain in [
                 None,
@@ -5948,7 +5896,9 @@ mod tests {
             .parse()
             .unwrap();
             doc["protections"]["approval_credentials"] = entries.remove("entries").unwrap();
-            doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(10000);
+            doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(i64::from(
+                super::super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS,
+            ));
             std::fs::write(&path, doc.to_string()).unwrap();
             command(&[
                 "profile",
@@ -6393,7 +6343,7 @@ mod tests {
             .as_table_like_mut()
             .unwrap()
             .remove("classic_max_fee_per_op_stroops");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing, true);
+        let isolated = next_steps("operator", &fixture.profile, &single_missing);
         assert!(
             isolated
                 .iter()
@@ -6436,7 +6386,7 @@ mod tests {
         );
 
         present["mainnet"]["authorization_ttl_seconds"] = toml_edit::value(999);
-        let invalid_ttl = next_steps("operator", &fixture.profile, &present, true);
+        let invalid_ttl = next_steps("operator", &fixture.profile, &present);
         assert!(
             invalid_ttl
                 .iter()
@@ -6480,7 +6430,7 @@ mod tests {
 
         present["mainnet"]["cross_check_thresholds"] =
             toml_edit::Item::Table(toml_edit::Table::new());
-        let empty_thresholds = next_steps("operator", &fixture.profile, &present, true);
+        let empty_thresholds = next_steps("operator", &fixture.profile, &present);
         assert!(
             empty_thresholds
                 .iter()
@@ -6489,7 +6439,7 @@ mod tests {
         );
 
         present["mainnet"]["cross_check_thresholds"]["native"] = toml_edit::value("-1");
-        let invalid_thresholds = next_steps("operator", &fixture.profile, &present, true);
+        let invalid_thresholds = next_steps("operator", &fixture.profile, &present);
         assert!(
             invalid_thresholds
                 .iter()
@@ -6531,32 +6481,10 @@ mod tests {
             .as_table_like_mut()
             .unwrap()
             .remove("approval_credentials");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing, true);
+        let isolated = next_steps("operator", &fixture.profile, &single_missing);
         assert!(
             isolated.iter().any(|h| h.contains("approval_credentials")),
             "{isolated:?}"
-        );
-    }
-
-    /// The sign-policy hint appears when `policy_needs_signature` is `true`
-    /// and is absent when `policy_needs_signature` is `false`.
-    #[test]
-    #[serial]
-    fn next_hint_sign_policy_follows_policy_needs_signature() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Fixture::profile();
-        let body: toml_edit::DocumentMut = FULL.parse().unwrap();
-        let needs_sig = next_steps("operator", &profile, &body, true);
-        let no_sig = next_steps("operator", &profile, &body, false);
-        assert!(
-            needs_sig.iter().any(|h| h.contains("sign-policy")),
-            "{needs_sig:?}"
-        );
-        assert!(
-            !no_sig.iter().any(|h| h.contains("sign-policy")),
-            "{no_sig:?}"
         );
     }
 
@@ -6672,8 +6600,8 @@ mod tests {
 
         let profile = Fixture::profile();
         assert_eq!(
-            next_steps("operator", &profile, &bound_alias, true),
-            next_steps("operator", &profile, &bound_legacy, true)
+            next_steps("operator", &profile, &bound_alias),
+            next_steps("operator", &profile, &bound_legacy)
         );
     }
 

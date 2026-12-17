@@ -802,30 +802,26 @@ impl MainnetFixture {
         let profile = Some(name.to_owned());
         require_runner(
             "rotate-audit-key",
-            rotate_audit_key::run(&rotate_audit_key::RotateAuditKeyArgs {
-                name: None,
-                profile: profile.clone(),
-            })
-            .await,
+            rotate_audit_key::run(&rotate_audit_key::RotateAuditKeyArgs::for_profile(name)),
         );
         require_runner(
             "enroll-signer",
             enroll_signer::run(&enroll_signer::EnrollSignerArgs {
                 profile: profile.clone(),
-                secret_env: Some(AGENT_VAR.to_owned()),
                 expected_address: Some(agent.g.clone()),
-                force: false,
-                repair_identity: false,
+                mode: enroll_signer::EnrollSignerMode::Enroll {
+                    secret_env: AGENT_VAR.to_owned(),
+                    force: false,
+                },
             })
             .await,
         );
         require_runner(
             "rotate-nonce-key",
             rotate_nonce_key::run(&rotate_nonce_key::RotateNonceKeyArgs {
-                name: None,
-                profile: profile.clone(),
-            })
-            .await,
+                name: Some(name.to_owned()),
+                profile: None,
+            }),
         );
         require_runner(
             "enroll-owner-key",
@@ -840,8 +836,8 @@ impl MainnetFixture {
         require_runner(
             "rotate-attestation-key",
             rotate_attestation_key::run(&rotate_attestation_key::RotateAttestationKeyArgs {
-                name: None,
-                profile: profile.clone(),
+                name: Some(name.to_owned()),
+                profile: None,
             })
             .await,
         );

@@ -53,6 +53,7 @@ use stellar_agent_pool::{
 use stellar_agent_sep5::Sep5Wallet;
 use zeroize::Zeroizing;
 
+use super::pool_err_to_wallet_err;
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
 use crate::common::network::{check_endpoint_identity, mainnet_write_refusal};
 use crate::common::profile_access::load_profile_reconciled;
@@ -61,6 +62,11 @@ use crate::common::{render::render_json, resolve_profile_name};
 /// Default deadline for the endpoint check and for confirming the creation
 /// transaction, in seconds.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
+
+/// Length of a BIP-39 master seed in bytes (BIP-39 "From mnemonic to seed",
+/// 512-bit PBKDF2-HMAC-SHA512 output; matches
+/// `Sep5Wallet::from_bip39_seed_zeroizing` and `stellar-agent-pool`).
+const BIP39_SEED_LEN: usize = 64;
 
 /// Arguments for sponsored pool creation and recovery.
 #[derive(Debug, Args)]
@@ -93,8 +99,7 @@ pub struct PoolInitArgs {
 }
 
 /// Completed sponsored pool creation. Secret material is never returned.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
+#[derive(Debug, serde::Serialize)]
 pub struct PoolInitResult {
     /// Profile containing the completed pool.
     pub profile: String,
@@ -113,7 +118,7 @@ pub struct PoolInitResult {
     /// Keyring account containing the pool seed.
     pub pool_master_keyring_account: String,
     /// Witness outcome when this invocation sends the initialization transaction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cross_check: Option<CrossCheckView>,
 }
 
@@ -143,12 +148,6 @@ async fn probe_pool_channels(
         }
     }
     Ok((client, present, absent_channels))
-}
-
-fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
-    WalletError::Internal(InternalError::UnexpectedState {
-        detail: error.to_string(),
-    })
 }
 
 fn persist(
@@ -182,20 +181,20 @@ fn lifecycle_lock_in_dir(name: &str, dir: &Path) -> Result<HeldFileLock, WalletE
     HeldFileLock::try_lock(file).map_err(|_| unavailable("another pool initialization is running"))
 }
 
-fn fresh_seed() -> Zeroizing<[u8; 64]> {
-    let mut seed = Zeroizing::new([0u8; 64]);
+fn fresh_seed() -> Zeroizing<[u8; BIP39_SEED_LEN]> {
+    let mut seed = Zeroizing::new([0u8; BIP39_SEED_LEN]);
     OsRng.fill_bytes(seed.as_mut());
     seed
 }
 
 fn channels(
-    seed: &Zeroizing<[u8; 64]>,
+    seed: &Zeroizing<[u8; BIP39_SEED_LEN]>,
     size: usize,
 ) -> Result<Vec<PoolChannelRecord>, WalletError> {
     if !(1..=stellar_agent_pool::ChannelPool::MAX_SIZE).contains(&size) {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
-    let mut seed_copy = Zeroizing::new([0u8; 64]);
+    let mut seed_copy = Zeroizing::new([0u8; BIP39_SEED_LEN]);
     seed_copy.copy_from_slice(seed.as_ref());
     let wallet = Sep5Wallet::from_bip39_seed_zeroizing(seed_copy);
     (1..=size as u32)
@@ -214,8 +213,8 @@ fn prepare_seed(
     name: &str,
     master: &KeyringEntryRef,
     pending: &mut PoolInitialization,
-    generated: Option<Zeroizing<[u8; 64]>>,
-) -> Result<Zeroizing<[u8; 64]>, WalletError> {
+    generated: Option<Zeroizing<[u8; BIP39_SEED_LEN]>>,
+) -> Result<Zeroizing<[u8; BIP39_SEED_LEN]>, WalletError> {
     if pending.seed_ready {
         let seed = load_pool_master_seed_from_keyring(&master.service, &master.account)
             .map_err(|error| pool_err_to_wallet_err(&error))?;
@@ -245,7 +244,12 @@ fn prepare_seed(
             }
             KeyringProbe::Absent => fresh_seed(),
             KeyringProbe::BackendError(error, operation) => {
-                return Err(classify_probe_backend_error(&error, operation, master));
+                return Err(classify_pool_keyring_error(
+                    &error,
+                    operation,
+                    master,
+                    PROBE_ERROR_SUFFIX,
+                ));
             }
         },
     };
@@ -275,17 +279,17 @@ impl SubmissionRecorder for InitRecorder<'_> {
             .lock()
             .map_err(|_| unavailable("pool checkpoint mutex is poisoned"))?
             .clone();
-        state.submission = Some(PoolInitSubmission {
+        let mut submission = PoolInitSubmission {
             envelope_hash: intent.envelope_hash.clone(),
             tx_hash: intent.tx_hash.clone(),
             sequence: intent.sequence,
             send_started: false,
-        });
+        };
+        state.submission = Some(submission.clone());
         persist(self.name, self.master, &state)?;
         self.inner.pre_send(intent).await?;
-        if let Some(submission) = &mut state.submission {
-            submission.send_started = true;
-        }
+        submission.send_started = true;
+        state.submission = Some(submission);
         persist(self.name, self.master, &state)?;
         *self
             .pending
@@ -419,7 +423,12 @@ where
                     return Err(pool_err_to_wallet_err(&PoolError::AlreadyInitialised));
                 }
                 KeyringProbe::BackendError(error, operation) => {
-                    return Err(classify_probe_backend_error(&error, operation, &master));
+                    return Err(classify_pool_keyring_error(
+                        &error,
+                        operation,
+                        &master,
+                        PROBE_ERROR_SUFFIX,
+                    ));
                 }
                 _ => {}
             }
@@ -451,8 +460,8 @@ where
         ));
     }
     let seed = prepare_seed(name, &master, &mut pending, generated)?;
-    if pending.completion_ledger.is_some() {
-        return complete(&profile, name, &master, &pending, &audit, None);
+    if let Some(ledger) = pending.completion_ledger {
+        return complete(&profile, name, &master, &pending, ledger, &audit, None);
     }
     // The endpoint check precedes the channel observations and runs on the
     // client that later sends, under its own budget of `--timeout-seconds`.
@@ -477,7 +486,7 @@ where
         }
         pending.completion_ledger = Some(ledger);
         persist(name, &master, &pending)?;
-        return complete(&profile, name, &master, &pending, &audit, None);
+        return complete(&profile, name, &master, &pending, ledger, &audit, None);
     }
     if present != 0 {
         return Ok(pending_data(name, &pending));
@@ -574,7 +583,7 @@ where
         .channels
         .iter()
         .map(|channel| {
-            let mut seed_copy = Zeroizing::new([0u8; 64]);
+            let mut seed_copy = Zeroizing::new([0u8; BIP39_SEED_LEN]);
             seed_copy.copy_from_slice(seed.as_ref());
             derive_channel_signer(seed_copy, channel.index)
                 .map_err(|error| pool_err_to_wallet_err(&error))
@@ -617,6 +626,7 @@ where
         name,
         &master,
         &pending,
+        result.ledger,
         &audit,
         Some(cross_check.view()),
     )
@@ -652,7 +662,7 @@ const NOT_TRANSMITTED_CODE: &str = "submission.not_transmitted";
 const POOL_INIT_TOOL: &str = "pool init";
 
 /// Records the endpoint's answer for a sent attempt on its receipt, for
-/// display, and returns the receipt's status.
+/// display.
 ///
 /// `SUCCESS` records success. `FAILED` moves only a `Pending` receipt, to
 /// `Ambiguous` without evidence: an endpoint failure report is
@@ -668,7 +678,7 @@ async fn settle_record(
     client: &StellarRpcClient,
     receipts: &ReceiptStore,
     submission: &PoolInitSubmission,
-) -> Result<Option<ReceiptStatus>, WalletError> {
+) -> Result<(), WalletError> {
     let Some(recorded) = receipts
         .get(&submission.envelope_hash)
         .map_err(|error| unavailable(error.to_string()))?
@@ -691,10 +701,10 @@ async fn settle_record(
             .map_err(|error| unavailable(error.to_string()))?,
         _ => {}
     }
-    Ok(receipts
+    let _ = receipts
         .get(&submission.envelope_hash)
-        .map_err(|error| unavailable(error.to_string()))?
-        .map(|receipt| receipt.status))
+        .map_err(|error| unavailable(error.to_string()))?;
+    Ok(())
 }
 
 /// Takes the writer guard and verifies its tip anchor and retained history.
@@ -770,11 +780,6 @@ fn write_not_transmitted_row(
         try_value_action_settlement,
     };
 
-    if submission.send_started {
-        return Err(unavailable(
-            "a sent pool attempt cannot be recorded as not transmitted",
-        ));
-    }
     let mut guard = verified_guard(profile_name, audit)?;
     let settlement = try_value_action_settlement(&guard, &submission.envelope_hash)
         .map_err(|error| audit_history_refusal(profile_name, &error))?;
@@ -817,12 +822,10 @@ fn complete(
     name: &str,
     master: &KeyringEntryRef,
     pending: &PoolInitialization,
+    ledger: u32,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
     cross_check: Option<CrossCheckView>,
 ) -> Result<serde_json::Value, WalletError> {
-    let ledger = pending
-        .completion_ledger
-        .ok_or_else(|| unavailable("pool completion has no ledger observation"))?;
     loader::set_pool_state(
         name,
         master,
@@ -913,11 +916,16 @@ fn probe_keyring_entry(service: &str, account: &str) -> KeyringProbe {
     }
 }
 
-/// Classifies a failed probe and explains why existence is unknown.
-fn classify_probe_backend_error(
+const PROBE_ERROR_SUFFIX: &str = "cannot determine existence";
+const SEED_WRITE_ERROR_SUFFIX: &str = "seed persistence pending; re-run with --resume";
+
+/// Classifies a keyring operation failure and appends `platform_suffix` to
+/// `KeyringPlatformError` details.
+fn classify_pool_keyring_error(
     e: &keyring_core::Error,
     operation: KeyringOperation,
     pool_master_ref: &KeyringEntryRef,
+    platform_suffix: &str,
 ) -> WalletError {
     match stellar_agent_network::keyring::map_keyring_operation_error(
         e,
@@ -926,7 +934,7 @@ fn classify_probe_backend_error(
     ) {
         WalletError::Auth(AuthError::KeyringPlatformError { detail }) => {
             WalletError::Auth(AuthError::KeyringPlatformError {
-                detail: format!("{detail}; cannot determine existence"),
+                detail: format!("{detail}; {platform_suffix}"),
             })
         }
         classified => classified,
@@ -936,32 +944,22 @@ fn classify_probe_backend_error(
 /// Writes the seed with the operation that failed and the resume instruction.
 fn write_pool_seed(master: &KeyringEntryRef, encoded: &str) -> Result<(), WalletError> {
     let entry = KeyringEntry::new(&master.service, &master.account).map_err(|error| {
-        classify_pool_seed_write_failure(&error, KeyringOperation::Construct, master)
+        classify_pool_keyring_error(
+            &error,
+            KeyringOperation::Construct,
+            master,
+            SEED_WRITE_ERROR_SUFFIX,
+        )
     })?;
     entry.set_password(encoded).map_err(|error| {
-        classify_pool_seed_write_failure(&error, KeyringOperation::Write, master)
+        classify_pool_keyring_error(
+            &error,
+            KeyringOperation::Write,
+            master,
+            SEED_WRITE_ERROR_SUFFIX,
+        )
     })?;
     Ok(())
-}
-
-/// Preserves the error classification and names the completion command.
-fn classify_pool_seed_write_failure(
-    e: &keyring_core::Error,
-    operation: KeyringOperation,
-    pool_master_ref: &KeyringEntryRef,
-) -> WalletError {
-    match stellar_agent_network::keyring::map_keyring_operation_error(
-        e,
-        operation,
-        &pool_master_ref.service,
-    ) {
-        WalletError::Auth(AuthError::KeyringPlatformError { detail }) => {
-            WalletError::Auth(AuthError::KeyringPlatformError {
-                detail: format!("{detail}; seed persistence pending; re-run with --resume"),
-            })
-        }
-        classified => classified,
-    }
 }
 
 #[cfg(test)]
@@ -1083,11 +1081,13 @@ mod tests {
             WINDOWS_NO_LOGON_SESSION_TEXT,
         )));
         assert_eq!(
-            classify_probe_backend_error(&e, KeyringOperation::Construct, &r).code(),
+            classify_pool_keyring_error(&e, KeyringOperation::Construct, &r, PROBE_ERROR_SUFFIX)
+                .code(),
             "auth.keyring_interactive_session_required"
         );
         assert_eq!(
-            classify_pool_seed_write_failure(&e, KeyringOperation::Write, &r).code(),
+            classify_pool_keyring_error(&e, KeyringOperation::Write, &r, SEED_WRITE_ERROR_SUFFIX)
+                .code(),
             "auth.keyring_interactive_session_required"
         );
     }
@@ -1125,7 +1125,7 @@ mod tests {
             panic!("construction failure must refuse the probe");
         };
         assert_eq!(operation, KeyringOperation::Construct);
-        let probe = classify_probe_backend_error(&error, operation, &r);
+        let probe = classify_pool_keyring_error(&error, operation, &r, PROBE_ERROR_SUFFIX);
         assert_eq!(probe.code(), "auth.keyring_platform_error");
         assert_eq!(
             probe.message(),
@@ -1404,14 +1404,18 @@ mod tests {
         );
     }
     #[test]
-    fn pool_result_omits_an_absent_witness_and_reads_legacy_json() {
-        let legacy = serde_json::json!({
-            "profile": "pool-json", "channel_count": 0, "tx_hash_redacted": null,
-            "ledger": 1001, "channels": [], "funder_redacted": "funder",
-            "pool_master_keyring_service": "pool-json", "pool_master_keyring_account": "master"
-        });
-        let result: PoolInitResult = serde_json::from_value(legacy).unwrap();
-        assert!(result.cross_check.is_none());
+    fn pool_result_omits_an_absent_witness() {
+        let result = PoolInitResult {
+            profile: "pool-json".to_owned(),
+            channel_count: 0,
+            tx_hash_redacted: None,
+            ledger: 1001,
+            channels: Vec::new(),
+            funder_redacted: "funder".to_owned(),
+            pool_master_keyring_service: "pool-json".to_owned(),
+            pool_master_keyring_account: "master".to_owned(),
+            cross_check: None,
+        };
         assert!(
             serde_json::to_value(result)
                 .unwrap()
@@ -1794,6 +1798,9 @@ mod tests {
                 assert_eq!(rc, 0, "{value}");
                 assert!(saved.pool_initialization.is_none());
                 if matches!(case, Case::Complete | Case::Present) {
+                    if matches!(case, Case::Complete) {
+                        assert_eq!(value["data"]["ledger"], 1001, "{value}");
+                    }
                     assert!(value["data"].get("cross_check").is_none());
                     assert!(methods(&oracle).await.is_empty());
                     assert_eq!(reads.load(Ordering::SeqCst), 0);

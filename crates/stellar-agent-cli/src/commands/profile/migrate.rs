@@ -1,4 +1,4 @@
-//! `stellar-agent profile migrate <name>` — migrate a profile to the current schema version.
+//! `stellar-agent profile migrate <name>`: migrate a profile to the current schema version.
 //!
 //! Reads the named profile, applies any pending schema migrations atomically
 //! (temp-file + rename), and prints the outcome as a JSON envelope.
@@ -52,6 +52,7 @@ use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_core::profile::loader::default_profile_dir;
 use stellar_agent_core::profile::migrate::{MigrateError, MigrateOutcome, migrate};
 
+use super::profile_target;
 use crate::common::render;
 
 /// Arguments for `stellar-agent profile migrate`.
@@ -77,15 +78,8 @@ pub struct MigrateArgs {
 
 impl MigrateArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -114,14 +108,10 @@ pub enum MigrateResult {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &MigrateArgs) -> i32 {
+pub fn run(args: &MigrateArgs) -> i32 {
     let profile_dir = match default_profile_dir() {
         Ok(d) => d,
         Err(err) => {

@@ -10,40 +10,40 @@
 //!
 //! # Subcommands
 //!
-//! - [`rules`] — context-rule lifecycle
+//! - [`rules`]: context-rule lifecycle
 //!   (`smart-account rules create / get / set-name / set-valid-until / delete /
 //!   add-policy / remove-policy / list`).
 //!   **`smart-account rules list`** is the canonical name for enumerating active
 //!   context rules. `smart-account list-rules` is retained as an alias for it
 //!   (no deprecation warning).
-//! - [`signers`] — signer-set lifecycle
+//! - [`signers`]: signer-set lifecycle
 //!   (`smart-account signers list / refresh / add / remove / set-threshold`).
-//! - [`multicall`] — submit a batched invocation bundle through the deployed
+//! - [`multicall`]: submit a batched invocation bundle through the deployed
 //!   multicall router contract.
-//! - [`deploy_webauthn_verifier`] — `smart-account deploy-webauthn-verifier` —
+//! - [`deploy_webauthn_verifier`] (`smart-account deploy-webauthn-verifier`):
 //!   deploy the vendored OZ WebAuthn-verifier WASM contract and record the
 //!   address in `<canonical_data_root>/networks.toml`.
-//! - [`deploy_ed25519_verifier`] — `smart-account deploy-ed25519-verifier` —
+//! - [`deploy_ed25519_verifier`] (`smart-account deploy-ed25519-verifier`):
 //!   deploy the vendored OZ Ed25519-verifier WASM contract and record the
 //!   address in `<canonical_data_root>/networks.toml`.
-//! - [`deploy_spending_limit_policy`] — `smart-account deploy-spending-limit-policy`
-//!   — deploy the vendored OZ spending-limit-policy WASM contract (per-network
+//! - [`deploy_spending_limit_policy`] (`smart-account deploy-spending-limit-policy`):
+//!   deploy the vendored OZ spending-limit-policy WASM contract (per-network
 //!   singleton) and record the address in `<canonical_data_root>/networks.toml`.
-//! - [`migrate_verifier`] — `smart-account migrate-verifier` — construct a
+//! - [`migrate_verifier`] (`smart-account migrate-verifier`): construct a
 //!   [`MigrationPlan`] for moving all `External` signers from one verifier to
 //!   another. Currently `--dry-run` only.
-//! - [`list_verifiers`] — `smart-account list-verifiers` — enumerate
+//! - [`list_verifiers`] (`smart-account list-verifiers`): enumerate
 //!   [`VERIFIER_ALLOWLIST`] with audit-status taxonomy.
-//! - [`list_rules`] — `smart-account list-rules` — enumerate active context
+//! - [`list_rules`] (`smart-account list-rules`): enumerate active context
 //!   rules on a smart account via on-chain scan (alias for
 //!   `smart-account rules list`).
-//! - [`register_multicall`] — `smart-account register-multicall` — register a
+//! - [`register_multicall`] (`smart-account register-multicall`): register a
 //!   deployed multicall router address in the local registry.
-//! - [`unregister_multicall`] — `smart-account unregister-multicall` — remove
+//! - [`unregister_multicall`] (`smart-account unregister-multicall`): remove
 //!   the multicall router registry entry for a network.
-//! - [`timelock`] — `smart-account timelock` subcommand group: schedule,
+//! - [`timelock`] (`smart-account timelock` subcommand group): schedule,
 //!   cancel, execute, and list-pending OZ upgrade-timelock operations.
-//! - [`execute`] — `smart-account execute` — submit one `CallContract`
+//! - [`execute`] (`smart-account execute`): submit one `CallContract`
 //!   invocation against an external contract, authorized by a named context
 //!   rule and signed by an External-Ed25519 rule signer.
 //!
@@ -58,6 +58,7 @@
 //! [`VERIFIER_ALLOWLIST`]: stellar_agent_smart_account::verifier_allowlist::VERIFIER_ALLOWLIST
 
 pub mod common;
+mod deploy;
 pub mod deploy_ed25519_verifier;
 pub mod deploy_policy;
 pub mod deploy_spending_limit_policy;
@@ -359,7 +360,7 @@ pub enum SmartAccountSubcommand {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
@@ -398,7 +399,7 @@ impl SmartAccountArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     ///

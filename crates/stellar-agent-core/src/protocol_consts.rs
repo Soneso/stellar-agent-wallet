@@ -46,3 +46,13 @@ pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
 
 /// Maximum operations in a classic transaction, from Stellar-transaction.x `Transaction.operations<100>`.
 pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;
+
+#[cfg(test)]
+mod tests {
+    /// The one test that pins the literal default classic fee; every other
+    /// test and command reads the constant.
+    #[test]
+    fn default_classic_fee_is_the_protocol_minimum() {
+        assert_eq!(super::DEFAULT_CLASSIC_FEE_STROOPS, 100);
+    }
+}

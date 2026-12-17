@@ -1,4 +1,4 @@
-//! `stellar-agent counterparty evict <home-domain> [--profile <name>]` —
+//! `stellar-agent counterparty evict <home-domain> [--profile <name>]`:
 //! delete one cached `stellar.toml` binding.
 //!
 //! This is a targeted incident-response command: it removes the single cache

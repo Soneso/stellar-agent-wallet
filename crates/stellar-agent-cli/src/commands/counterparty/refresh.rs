@@ -1,7 +1,7 @@
-//! `stellar-agent counterparty refresh <home-domain> [--profile <name>]` —
+//! `stellar-agent counterparty refresh <home-domain> [--profile <name>]`:
 //! force-refresh the cached `stellar.toml` binding for a home domain.
 //!
-//! Instantiates a [`StellarTomlResolver`] for the profile's cache directory,
+//! Instantiates a [`StellarTomlResolver`](stellar_agent_network::StellarTomlResolver) for the profile's cache directory,
 //! calls `CounterpartyResolver::refresh`, and emits a structured JSON
 //! envelope.
 //!
@@ -45,12 +45,10 @@
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
-use crate::commands::counterparty::list::{counterparty_cache_dir, format_system_time};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -94,10 +92,6 @@ struct RefreshData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -118,55 +112,29 @@ pub async fn run(args: &RefreshArgs) -> i32 {
         }
     };
 
-    // ── Step 2: determine and create the cache directory.
-    let cache_dir = match counterparty_cache_dir(&profile_name) {
-        Ok(d) => d,
-        Err(e) => {
-            render::render_json(&Envelope::err(&e));
-            return 1;
-        }
-    };
-
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-        tracing::debug!(
-            error = %e,
-            "failed to create counterparty cache directory"
-        );
-        render::render_json(&Envelope::err_raw(
-            "counterparty.io",
-            "could not create cache directory".to_owned(),
-        ));
-        return 1;
-    }
-
-    // Set cache directory mode to 0o700 on Unix so no other user on the
-    // system can read HMAC-protected cache files.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(e) = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))
-        {
-            tracing::debug!(error = %e, "failed to set 0o700 mode on cache directory");
-            // Non-fatal: the files themselves are 0o600; directory mode is
-            // best-effort hardening.
-        }
-    }
-
-    // ── Step 3: construct the resolver.
-    let resolver = match StellarTomlResolver::new(
+    // ── Step 2: prepare the cache directory and construct the resolver.
+    // The hooks log under this module's target, as the base events did.
+    let resolver = match super::prepare_resolver(
         &profile_name,
-        profile.counterparty_cache_key_id.clone(),
-        &cache_dir,
-        DEFAULT_TTL,
+        &profile,
+        |e| {
+            tracing::debug!(
+                error = %e,
+                "failed to create counterparty cache directory"
+            );
+        },
+        Some(|e| {
+            tracing::debug!(error = %e, "failed to set 0o700 mode on cache directory");
+        }),
     ) {
         Ok(r) => r,
-        Err(e) => {
-            render::render_json(&to_counterparty_envelope(&e));
+        Err(envelope) => {
+            render::render_json(&envelope);
             return 1;
         }
     };
 
-    // ── Step 4: force-refresh the binding.
+    // ── Step 3: force-refresh the binding.
     match resolver.refresh(&args.home_domain).await {
         Ok(binding) => {
             tracing::info!(
@@ -177,8 +145,8 @@ pub async fn run(args: &RefreshArgs) -> i32 {
             render::render_json(&Envelope::ok(RefreshData {
                 profile: profile_name.clone(),
                 home_domain: binding.home_domain,
-                fetched_at: format_system_time(binding.fetched_at),
-                expires_at: format_system_time(binding.expires_at),
+                fetched_at: format_rfc3339_utc(binding.fetched_at),
+                expires_at: format_rfc3339_utc(binding.expires_at),
                 cached: true,
             }));
             0

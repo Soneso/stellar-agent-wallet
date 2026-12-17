@@ -22,7 +22,7 @@ use stellar_agent_mpp::{
     MppErrorCode, ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
     authorization_status, commit_authorization, mpp_value_effects, parse_receipt,
     persist_prepared_authorization, prepare_sponsored, reconcile_transaction, select_and_validate,
-    verify_pending_approval,
+    service::accounting_error, verify_pending_approval,
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
 use stellar_agent_nonce::Nonce;
@@ -572,7 +572,7 @@ impl WalletServer {
         let entry = AuditEntry::new_mpp_receipt_observed(
             hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
             hex::encode(receipt.digest()),
-            redact_reference(receipt.reference()),
+            stellar_agent_network::redact_tx_hash(receipt.reference()),
             source,
             receipt.status(),
             uuid::Uuid::new_v4().to_string(),
@@ -794,43 +794,16 @@ fn mpp_signing_error() -> CallToolResult {
     ))
 }
 
-/// Retains a typed policy refusal, a denial or a total-budget epoch refusal,
-/// across the service's MPP error boundary.
-fn accounting_error(
-    error: stellar_agent_network::policy_state::WindowStoreError,
-    refusal: &Mutex<Option<WalletError>>,
-) -> stellar_agent_mpp::BeforeSignError {
-    let typed = match error {
-        stellar_agent_network::policy_state::WindowStoreError::PolicyDenied { reason } => {
-            Some(WalletError::PolicyDenied { reason })
-        }
-        other => other.total_epoch_error().map(WalletError::Validation),
-    };
-    if let Some(typed) = typed {
-        if let Ok(mut slot) = refusal.lock() {
-            *slot = Some(typed);
-        }
-        stellar_agent_mpp::BeforeSignError::PolicyRefused(state_error())
-    } else {
-        stellar_agent_mpp::BeforeSignError::Accounting(state_error())
-    }
-}
-
 /// The uniform state refusal.
 ///
 /// Byte-identical to `stellar_agent_mpp::store`'s definition and to
-/// `stellar-agent-cli`'s MPP command module: the three exist because this code
-/// is raised on paths that hold no store handle, and one refusal must not be
+/// `stellar-agent-cli`'s MPP command module, so one refusal is not
 /// distinguishable from another by its text.
 fn state_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
         "MPP authorization state is unavailable",
     )
-}
-
-fn redact_reference(value: &str) -> String {
-    format!("{}...{}", &value[..8], &value[value.len() - 8..])
 }
 
 #[cfg(test)]
@@ -916,77 +889,6 @@ mod tests {
             "mpp.challenge_invalid"
         );
         assert!(!state_path(home.path()).exists());
-    }
-
-    #[test]
-    fn accounting_denial_preserves_the_policy_code() {
-        let reason = stellar_agent_core::policy::DenyReason::RateLimitExceeded {
-            window: "1m".to_owned(),
-            max_calls: 1,
-            calls_in_window: 1,
-        };
-        let refusal = Mutex::new(None);
-        let classified = accounting_error(
-            stellar_agent_network::policy_state::WindowStoreError::PolicyDenied {
-                reason: Box::new(reason),
-            },
-            &refusal,
-        );
-        assert!(matches!(
-            classified,
-            stellar_agent_mpp::BeforeSignError::PolicyRefused(_)
-        ));
-        let error = refusal
-            .lock()
-            .expect("refusal lock")
-            .take()
-            .expect("typed policy refusal");
-        assert_eq!(error.code(), "policy.deny.rate_limit_exceeded");
-        let failure = accounting_error(
-            stellar_agent_network::policy_state::WindowStoreError::Io {
-                kind: std::io::ErrorKind::Other,
-            },
-            &refusal,
-        );
-        assert!(matches!(
-            failure,
-            stellar_agent_mpp::BeforeSignError::Accounting(_)
-        ));
-        assert!(refusal.lock().expect("refusal lock").is_none());
-    }
-
-    #[test]
-    fn accounting_epoch_refusal_preserves_its_code() {
-        use stellar_agent_network::policy_state::WindowStoreError;
-        for (error, code) in [
-            (
-                WindowStoreError::TotalEpochUnavailable {
-                    detail: "pin unreadable".to_owned(),
-                },
-                "policy.total_epoch_unavailable",
-            ),
-            (
-                WindowStoreError::TotalEpochStale,
-                "policy.total_epoch_stale",
-            ),
-            (
-                WindowStoreError::TotalEpochRetired,
-                "policy.total_epoch_retired",
-            ),
-        ] {
-            let refusal = Mutex::new(None);
-            let classified = accounting_error(error, &refusal);
-            assert!(matches!(
-                classified,
-                stellar_agent_mpp::BeforeSignError::PolicyRefused(_)
-            ));
-            let error = refusal
-                .lock()
-                .expect("refusal lock")
-                .take()
-                .expect("typed epoch refusal");
-            assert_eq!(error.code(), code);
-        }
     }
 
     const MPP_TOOLS: [&str; 5] = [

@@ -108,9 +108,11 @@
 use std::path::PathBuf;
 
 use clap::Args;
+#[cfg(test)]
 use keyring_core::Entry as KeyringEntry;
 use serde::Serialize;
 
+use super::key_ops::{OwnerKeyReadError, read_enrolled_owner_pubkey};
 use super::owner_seed::OwnerSeedError;
 #[cfg(not(test))]
 use super::owner_seed::with_owner_seed;
@@ -123,10 +125,9 @@ use stellar_agent_core::policy::v1::verified::{
 };
 use stellar_agent_core::policy::v1::{validate_policy_keys, validate_unsigned_policy};
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, owner_key_fingerprint};
+use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, default_policy_dir};
 use stellar_agent_core::wallet::MlockRequired;
-use stellar_agent_network::keyring::{KeyringOperation, map_keyring_operation_error};
 // Test builds route seed reads through the trap shim to assert nonce refusals precede secret access.
 #[cfg(test)]
 use tests::with_owner_seed;
@@ -135,9 +136,6 @@ use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::{render, resolve_profile_name};
-use stellar_agent_core::profile::name::{
-    OWNER_KEY_SERVICE_PREFIX, derive_profile_name_from_owner_key,
-};
 
 /// Arguments for `stellar-agent profile sign-policy`.
 #[derive(Debug, Args)]
@@ -208,10 +206,6 @@ struct SignPolicyData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -253,7 +247,7 @@ where
     };
     if let Err(e) = stellar_agent_core::profile::owner_key::refuse_installation_key_coordinate(
         &profile.policy_window_state_key_id,
-        "policy_window_state_key_id",
+        stellar_agent_network::policy_state::POLICY_STATE_KEY_FIELD,
     ) {
         render::render_json(&Envelope::<()>::err(&e));
         return 1;
@@ -263,20 +257,8 @@ where
         return 1;
     }
 
-    // ── Resolve the profile name + owner coordinate the engine uses ───────────
-    let engine_profile_name = match engine_profile_name(&profile) {
-        Ok(n) => n,
-        Err(msg) => {
-            render::render_json(&Envelope::<()>::err_raw(
-                "sign_policy.invalid_owner_service",
-                msg,
-            ));
-            return 1;
-        }
-    };
-    let owner_coord = KeyringEntryRef::default_owner_key(&engine_profile_name);
-
     // ── Read the enrolled owner PUBLIC key (the engine's verification key) ────
+    let owner_coord = KeyringEntryRef::default_owner_key(&profile_name);
     let enrolled_pubkey = match read_owner_pubkey(&owner_coord) {
         Ok(pk) => pk,
         Err(error) => {
@@ -290,16 +272,17 @@ where
     };
 
     // ── Resolve the policy file path ──────────────────────────────────────────
-    // Binding: the default path mirrors the engine's own construction —
+    // Binding: the default path mirrors the engine's own construction,
     // `default_policy_dir().join("<profile>.toml")` in
-    // `commands::policy_engine::build_v1_policy_engine` (policy_engine.rs:132)
-    // and `build_policy_engine` in `stellar-agent-mcp/src/server.rs:478`. Signing
-    // any other file has no effect unless the operator moves it there.
+    // `commands::policy_engine::build_v1_policy_engine` and
+    // `stellar_agent_mcp::server::build_policy_engine`. Signing a non-default
+    // file still advances an existing policy pin and can make the installed
+    // policy refuse until the newly signed file replaces it.
     let (policy_path, path_source) = match args.file.clone() {
         Some(p) => (p, super::policy_authoring::PolicyPathSource::ExplicitFile),
         None => match default_policy_dir() {
             Ok(dir) => (
-                dir.join(format!("{engine_profile_name}.toml")),
+                dir.join(format!("{profile_name}.toml")),
                 super::policy_authoring::PolicyPathSource::ProfileDefault,
             ),
             Err(e) => {
@@ -332,13 +315,7 @@ where
 
     let window_path =
         stellar_agent_core::profile::schema::default_policy_window_state_path_for(&profile_name);
-    let prepared = match prepare_policy(
-        &raw,
-        &profile,
-        &engine_profile_name,
-        &policy_path,
-        &window_path,
-    ) {
+    let prepared = match prepare_policy(&raw, &profile, &profile_name, &policy_path, &window_path) {
         Ok(prepared) => prepared,
         Err((code, detail)) => {
             render::render_json(&Envelope::<()>::err_raw(code, detail));
@@ -346,6 +323,7 @@ where
         }
     };
     let raw = prepared.raw;
+    let document = prepared.document;
 
     // ── Sign the digest inside an mlock-protected window ──────────────────────
     // The policy signature is a raw ed25519 signature over the BLAKE3 digest, a
@@ -354,12 +332,13 @@ where
     // `Wallet::unlock` (matching `enroll-owner-key`'s mlock ceremony posture:
     // `Wallet::unlock` emits the same `tracing::warn!` on degradation) and the
     // dalek key is built from the pinned bytes only for this one signature.
-    let (raw, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
+    let (signed_document, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
         &args.secret_env,
         profile.wallet.mlock_required,
         profile.wallet.unlock_ttl_seconds,
         &enrolled_pubkey,
         &raw,
+        document,
         args.previous_owner_secret_env
             .as_deref()
             .map(|var_name| PreviousOwner {
@@ -447,25 +426,16 @@ where
     let owner_address = stellar_strkey::ed25519::PublicKey(derived_pubkey)
         .to_string()
         .to_string();
-    let sig_hex = to_hex(&sig);
-    let digest_hex = to_hex(&d);
+    let sig_hex = stellar_agent_core::hex::encode(&sig);
+    let digest_hex = stellar_agent_core::hex::encode(&d);
 
     // ── Render + atomically write the `[signature]` table ─────────────────────
     let (rendered, replaced, previous_owner_id) =
-        match render_with_signature(&raw, &owner_address, &sig_hex) {
-            Ok(r) => r,
-            Err(msg) => {
-                render::render_json(&Envelope::<()>::err_raw(
-                    "sign_policy.policy_file_invalid",
-                    msg,
-                ));
-                return 1;
-            }
-        };
+        render_with_signature(signed_document, &owner_address, &sig_hex);
     let load = PolicyLoad {
         path: &policy_path,
         profile: &profile,
-        profile_name: &engine_profile_name,
+        profile_name: &profile_name,
         owner_pubkey: &derived_pubkey,
         owner_source: OwnerKeySource::Keyring,
         window_path: &window_path,
@@ -589,6 +559,8 @@ pub(super) fn assign_signing_sequence(
 pub(super) struct PreparedPolicy {
     /// The body signing signs, `[signature]` aside.
     pub(super) raw: String,
+    /// The parsed document corresponding to `raw`.
+    pub(super) document: toml_edit::DocumentMut,
     /// The owner the installation's pin names, when a pin exists.
     pub(super) pinned_owner: Option<[u8; 32]>,
     pub(super) sequence: Option<i64>,
@@ -702,13 +674,10 @@ pub(super) fn prepare_policy(
         .as_ref()
         .map(stellar_agent_core::policy::pin::Pin::owner);
     let pin = pin.map(|pin| pin.sequence());
-    let mut result = PreparedPolicy {
-        raw: raw.to_owned(),
-        pinned_owner,
-        sequence: None,
-        previous_sequence: None,
-        warnings: Vec::new(),
-    };
+    let mut prepared_raw = raw.to_owned();
+    let mut sequence = None;
+    let mut previous_sequence = None;
+    let mut warnings = Vec::new();
     let assigned = assign_signing_sequence(&mut body, pin).map_err(|refusal| match refusal {
         SequenceRefusal::Invalid => body_invalid(&"sequence must be in 1..=i64::MAX"),
         SequenceRefusal::Exhausted => (
@@ -719,15 +688,13 @@ pub(super) fn prepare_policy(
             ),
         ),
     })?;
-    if let Some((sequence, previous)) = assigned {
-        result.sequence = Some(sequence);
-        result.previous_sequence = Some(previous);
-        result.raw = body.to_string();
+    if let Some((assigned_sequence, previous)) = assigned {
+        sequence = Some(assigned_sequence);
+        previous_sequence = Some(previous);
+        prepared_raw = body.to_string();
     } else {
         if profile.chain_id.is_mainnet() {
-            result
-                .warnings
-                .push("Mainnet writes require a v2 policy body with [mainnet].".into());
+            warnings.push("Mainnet writes require a v2 policy body with [mainnet].".into());
         }
         if let Some(pinned) = pin {
             return Err((
@@ -741,8 +708,8 @@ pub(super) fn prepare_policy(
             ));
         }
     }
-    canonical_bytes(&result.raw).map_err(not_canonical)?;
-    validate_unsigned_policy(&result.raw, name, &profile.network_passphrase)
+    canonical_bytes(&prepared_raw).map_err(not_canonical)?;
+    validate_unsigned_policy(&prepared_raw, name, &profile.network_passphrase)
         .map_err(|e| body_invalid(&e))?;
     if mainnet_minimum::required(&body, profile) {
         mainnet_minimum::validate(&body, profile, name).map_err(|e| {
@@ -777,29 +744,14 @@ pub(super) fn prepare_policy(
         stellar_agent_core::policy::v1::verified::validate_profile_body(&body, profile)
             .map_err(field_error)?;
     }
-    Ok(result)
-}
-
-/// Derives the engine's profile name from `policy_owner_key_id.service`,
-/// matching the engine's own derivation.
-///
-/// Binding: [`derive_profile_name_from_owner_key`] is the single implementation
-/// of this strip, shared with `build_v1_policy_engine` and with
-/// `stellar-agent-mcp`. Signing must derive the same name so it targets the
-/// owner coordinate and policy path the engine will read.
-///
-/// The profile reaching this point has already been reconciled against the
-/// requested name, so the derived name equals the name the operator selected.
-pub(super) fn engine_profile_name(profile: &Profile) -> Result<String, String> {
-    derive_profile_name_from_owner_key(profile)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            format!(
-                "the profile's policy_owner_key_id.service does not start with the expected \
-                 prefix '{OWNER_KEY_SERVICE_PREFIX}'; the profile was not constructed with the \
-                 standard owner coordinate"
-            )
-        })
+    Ok(PreparedPolicy {
+        raw: prepared_raw,
+        document: body,
+        pinned_owner,
+        sequence,
+        previous_sequence,
+        warnings,
+    })
 }
 
 /// A value-free failure to read the enrolled owner.
@@ -807,12 +759,6 @@ pub(super) fn engine_profile_name(profile: &Profile) -> Result<String, String> {
 pub(super) enum OwnerReadError {
     OlderForm,
     Unavailable(String),
-}
-
-impl From<String> for OwnerReadError {
-    fn from(message: String) -> Self {
-        Self::Unavailable(message)
-    }
 }
 
 impl OwnerReadError {
@@ -831,48 +777,30 @@ impl OwnerReadError {
 ///
 /// Accepts only the stored G-strkey; the older form requires enrollment again.
 pub(super) fn read_owner_pubkey(coord: &KeyringEntryRef) -> Result<[u8; 32], OwnerReadError> {
-    let entry = KeyringEntry::new(&coord.service, &coord.account).map_err(|e| {
-        let classified =
-            map_keyring_operation_error(&e, KeyringOperation::Construct, &coord.service);
-        format!(
+    read_enrolled_owner_pubkey(coord).map_err(|error| match error {
+        OwnerKeyReadError::Construct(classified) => OwnerReadError::Unavailable(format!(
             "owner keyring entry '{}:{}' could not be opened ({classified})",
             coord.service, coord.account
-        )
-    })?;
-    let raw = entry
-        .get_password()
-        .map(zeroize::Zeroizing::new)
-        .map_err(|e| match &e {
-            // Absence keeps the outward not-enrolled contract; any other cause is
-            // classified and surfaced, so a non-interactive Windows session is not
-            // misreported as a missing enrolment.
-            keyring_core::Error::NoEntry => format!(
-                "no owner key is enrolled at keyring service '{}' account '{}'; run \
-                 `stellar-agent profile enroll-owner-key` first",
-                coord.service, coord.account
-            ),
-            other => {
-                let classified =
-                    map_keyring_operation_error(other, KeyringOperation::Read, &coord.service);
-                format!(
-                    "the owner key at keyring service '{}' account '{}' could not be read ({}): {}",
-                    coord.service,
-                    coord.account,
-                    classified.code(),
-                    classified.message()
-                )
-            }
-        })?;
-    stellar_agent_core::profile::owner_key::decode_owner_public_key(&raw).map_err(|error| {
-        match error {
-            OwnerKeyDecodeError::OlderForm => OwnerReadError::OlderForm,
-            _ => OwnerReadError::Unavailable(
-                "the enrolled owner key is neither a G-strkey nor the older form; \
-                 enroll the owner public key again with \
-                 `stellar-agent profile enroll-owner-key --force`"
-                    .to_owned(),
-            ),
-        }
+        )),
+        OwnerKeyReadError::NotEnrolled => OwnerReadError::Unavailable(format!(
+            "no owner key is enrolled at keyring service '{}' account '{}'; run \
+             `stellar-agent profile enroll-owner-key` first",
+            coord.service, coord.account
+        )),
+        OwnerKeyReadError::Read(classified) => OwnerReadError::Unavailable(format!(
+            "the owner key at keyring service '{}' account '{}' could not be read ({}): {}",
+            coord.service,
+            coord.account,
+            classified.code(),
+            classified.message()
+        )),
+        OwnerKeyReadError::OlderForm => OwnerReadError::OlderForm,
+        OwnerKeyReadError::InvalidFormat => OwnerReadError::Unavailable(
+            "the enrolled owner key is neither a G-strkey nor the older form; \
+             enroll the owner public key again with \
+             `stellar-agent profile enroll-owner-key --force`"
+                .to_owned(),
+        ),
     })
 }
 
@@ -963,8 +891,9 @@ async fn sign_policy_with_owner_seeds(
     ttl_seconds: u32,
     enrolled_pubkey: &[u8; 32],
     raw: &str,
+    mut doc: toml_edit::DocumentMut,
     previous: Option<PreviousOwner<'_>>,
-) -> Result<(String, [u8; 32], [u8; 64], [u8; 32]), OwnerSignError> {
+) -> Result<(toml_edit::DocumentMut, [u8; 32], [u8; 64], [u8; 32]), OwnerSignError> {
     with_owner_seed(
         var_name,
         "profile-sign-policy",
@@ -998,11 +927,6 @@ async fn sign_policy_with_owner_seeds(
                         },
                     )
                     .await?;
-                    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
-                        OwnerSignError::Policy(
-                            stellar_agent_core::policy::PolicyError::toml_syntax(&raw, &e),
-                        )
-                    })?;
                     doc["owner_rotation"] = toml_edit::Item::Table(table);
                     raw = doc.to_string();
                 }
@@ -1013,24 +937,36 @@ async fn sign_policy_with_owner_seeds(
             }
             let canonical = canonical_bytes(&raw).map_err(OwnerSignError::Policy)?;
             let digest = digest(&canonical);
-            Ok((raw, derived, sign(&digest, key), digest))
+            Ok((doc, derived, sign(&digest, key), digest))
         },
     )
     .await
 }
 
-/// A seed failure of the prompt route, worded for entered text.
-struct TextSeedError(OwnerSignError);
+/// Failure modes of prompt-entered owner signing (never rotates an owner).
+pub(super) enum PromptSignError {
+    /// The policy cannot be canonicalized.
+    Policy(stellar_agent_core::policy::PolicyError),
+    /// The entered text is not a valid `S...` strkey.
+    Env(String),
+    /// `Wallet::unlock` (mlock pinning) or seed access failed.
+    Unlock(String),
+    /// The seed derives to `derived`, which is not the enrolled owner key.
+    Mismatch {
+        /// The public key the supplied seed derives to.
+        derived: [u8; 32],
+    },
+}
 
-impl From<OwnerSeedError> for TextSeedError {
+impl From<OwnerSeedError> for PromptSignError {
     fn from(error: OwnerSeedError) -> Self {
-        Self(match error {
+        match error {
             // The text route never reports `NotSet`; both cases name the text.
             OwnerSeedError::NotSet | OwnerSeedError::Invalid => {
-                OwnerSignError::Env("the entered text is not a valid S-strkey".to_owned())
+                Self::Env("the entered text is not a valid S-strkey".to_owned())
             }
-            OwnerSeedError::Unlock(message) => OwnerSignError::Unlock(message),
-        })
+            OwnerSeedError::Unlock(message) => Self::Unlock(message),
+        }
     }
 }
 
@@ -1041,17 +977,17 @@ impl From<OwnerSeedError> for TextSeedError {
 ///
 /// # Errors
 ///
-/// Returns [`OwnerSignError::Env`] for text that is not an S-strkey,
-/// [`OwnerSignError::Unlock`] when the locked page fails,
-/// [`OwnerSignError::Mismatch`] for another owner, and
-/// [`OwnerSignError::Policy`] when the body cannot be canonicalized.
+/// Returns [`PromptSignError::Env`] for text that is not an S-strkey,
+/// [`PromptSignError::Unlock`] when the locked page fails,
+/// [`PromptSignError::Mismatch`] for another owner, and
+/// [`PromptSignError::Policy`] when the body cannot be canonicalized.
 pub(super) async fn sign_with_seed_text(
     seed: zeroize::Zeroizing<String>,
     mlock_required: MlockRequired,
     ttl_seconds: u32,
     enrolled_pubkey: &[u8; 32],
     raw: &str,
-) -> Result<(String, [u8; 32], [u8; 64], [u8; 32]), OwnerSignError> {
+) -> Result<(String, [u8; 32], [u8; 64], [u8; 32]), PromptSignError> {
     super::owner_seed::with_owner_seed_text(
         seed,
         "profile-policy-add-counterparty",
@@ -1060,16 +996,14 @@ pub(super) async fn sign_with_seed_text(
         async |key| {
             let derived = key.verifying_key().to_bytes();
             if derived != *enrolled_pubkey {
-                return Err(TextSeedError(OwnerSignError::Mismatch { derived }));
+                return Err(PromptSignError::Mismatch { derived });
             }
-            let canonical =
-                canonical_bytes(raw).map_err(|e| TextSeedError(OwnerSignError::Policy(e)))?;
+            let canonical = canonical_bytes(raw).map_err(PromptSignError::Policy)?;
             let digest = digest(&canonical);
             Ok((raw.to_owned(), derived, sign(&digest, key), digest))
         },
     )
     .await
-    .map_err(|TextSeedError(error)| error)
 }
 
 /// Atomically writes `contents` to `path`: writes a temp file in the same
@@ -1078,7 +1012,7 @@ pub(super) async fn sign_with_seed_text(
 /// The policy file is the root-of-trust document; a mid-write crash must not
 /// truncate or corrupt the operator's body. `rename(2)` is atomic on a single
 /// host, mirroring the profile writer's approach
-/// (`stellar-agent-core::profile::migrate`).
+/// (`stellar_agent_core::profile::migrate`).
 pub(crate) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -1092,25 +1026,18 @@ pub(crate) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std
     Ok(())
 }
 
-/// Parses `raw`, replaces (or inserts) the `[signature]` table with `owner_id`
-/// + `sig`, and returns `(rendered_toml, replaced, previous_owner_id)`.
+/// Replaces (or inserts) the `[signature]` table in a validated `doc` with
+/// `owner_id` + `sig`, and returns `(rendered_toml, replaced, previous_owner_id)`.
 ///
 /// The body (`version`, `scope`, `[[rules]]`) is preserved verbatim; only the
 /// `[signature]` table is written.  Because
 /// [`canonical_bytes`] excludes the `[signature]` table, replacing it never
 /// changes the signed pre-image.
 pub(super) fn render_with_signature(
-    raw: &str,
+    mut doc: toml_edit::DocumentMut,
     owner_id: &str,
     sig_hex: &str,
-) -> Result<(String, bool, Option<String>), String> {
-    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
-        format!(
-            "policy file is {}",
-            stellar_agent_core::policy::toml_syntax_detail(raw, &e)
-        )
-    })?;
-
+) -> (String, bool, Option<String>) {
     let previous_owner_id = doc
         .get("signature")
         .and_then(toml_edit::Item::as_table)
@@ -1124,12 +1051,7 @@ pub(super) fn render_with_signature(
     sig_table.insert("sig", toml_edit::value(sig_hex));
     doc.insert("signature", toml_edit::Item::Table(sig_table));
 
-    Ok((doc.to_string(), replaced, previous_owner_id))
-}
-
-/// Lower-case hex-encodes `bytes` (the encoding the loader hex-decodes).
-pub(super) fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    (doc.to_string(), replaced, previous_owner_id)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1146,6 +1068,7 @@ pub(super) mod tests {
     )]
 
     use serial_test::serial;
+    use stellar_agent_core::hex::encode as to_hex;
     use stellar_agent_core::policy::PolicyError;
     use stellar_agent_core::policy::v1::loader::load_signed_policy;
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -1394,7 +1317,7 @@ pub(super) mod tests {
         // platform default posture is `True` (fail-closed) on Linux/macOS, which
         // would make `Wallet::unlock` fail wherever mlock is unavailable (e.g.
         // sandboxed CI). `Warn` still attempts the lock but tolerates its
-        // absence, keeping the crypto assertions deterministic — the same
+        // absence, keeping the crypto assertions deterministic, matching the
         // fallback the signer ceremony applies to profiles it cannot load.
         profile.wallet.mlock_required = MlockRequired::Warn;
         profile
@@ -2567,19 +2490,6 @@ pub(super) mod tests {
             }
             assert_no_marker_in_text(&rendered[0].to_string(), CREDENTIAL_MARKER);
         }
-
-        let mut profile = profile_for(PROFILE_NAME);
-        profile.policy_owner_key_id = KeyringEntryRef::new(CREDENTIAL_MARKER, "default");
-        let message = engine_profile_name(&profile).unwrap_err();
-        assert_eq!(
-            message,
-            format!(
-                "the profile's policy_owner_key_id.service does not start with the expected \
-                 prefix '{OWNER_KEY_SERVICE_PREFIX}'; the profile was not constructed with the \
-                 standard owner coordinate"
-            )
-        );
-        assert_no_marker_in_text(&message, CREDENTIAL_MARKER);
     }
 
     /// The acceptance law: real sign-policy → the REAL v1 loader accepts the
@@ -2614,14 +2524,14 @@ pub(super) mod tests {
             "sign-policy must succeed with the enrolled owner seed"
         );
 
-        // (d) The REAL loader accepts the signed file under the enrolled key.
+        // The REAL loader accepts the signed file under the enrolled key.
         let doc = load_signed_policy(&path, PROFILE_NAME, &pk, TESTNET_PASSPHRASE)
             .expect("the signed policy must load and verify");
         assert_eq!(doc.version, 1);
         let sig = doc.signature.expect("signature must be populated");
         assert_eq!(sig.owner_id, owner_g, "owner_id must be the owner G-strkey");
 
-        // (e) Tamper one byte of the signed body → the loader rejects it.
+        // Tamper one byte of the signed body → the loader rejects it.
         let signed = std::fs::read_to_string(&path).unwrap();
         let tampered = signed.replace("stellar_balances", "stellar_pay");
         assert_ne!(signed, tampered, "tamper must actually change the body");
@@ -2634,7 +2544,7 @@ pub(super) mod tests {
         );
     }
 
-    /// (f) A signed file does not verify under a DIFFERENT owner public key.
+    /// A signed file does not verify under a DIFFERENT owner public key.
     #[tokio::test]
     #[serial]
     async fn signed_file_rejected_under_a_wrong_owner_key() {
@@ -2705,7 +2615,7 @@ pub(super) mod tests {
             "a seed not matching the enrolled owner key must refuse"
         );
 
-        // The file was left untouched — no [signature] table added.
+        // The file was left untouched; no [signature] table was added.
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(after, body, "no file must be written on owner-key mismatch");
         assert!(!after.contains("[signature]"));
@@ -3118,22 +3028,14 @@ pub(super) mod tests {
             "{message}"
         );
         assert_no_marker_in_text(&message, CREDENTIAL_MARKER);
-
-        let refusal = render_with_signature(&body, "GNEW", "aa").unwrap_err();
-        assert!(
-            refusal.starts_with("policy file is not valid TOML: line 3, column "),
-            "{refusal}"
-        );
-        assert_no_marker_in_text(&refusal, CREDENTIAL_MARKER);
     }
 
     /// An unsigned body reports `replaced = false` and no previous owner, and
     /// the emitted TOML carries the new `[signature]` table.
     #[test]
     fn render_with_signature_on_unsigned_body_reports_not_replaced() {
-        let body = "version = 1\nscope = \"profile:x\"\n";
-        let (rendered, replaced, previous) =
-            render_with_signature(body, "GNEW", "aa").expect("render must succeed");
+        let body: toml_edit::DocumentMut = "version = 1\nscope = \"profile:x\"\n".parse().unwrap();
+        let (rendered, replaced, previous) = render_with_signature(body, "GNEW", "aa");
         assert!(!replaced, "an unsigned body must not report replaced");
         assert_eq!(previous, None, "an unsigned body has no previous owner");
         assert!(rendered.contains("[signature]"));
@@ -3142,13 +3044,15 @@ pub(super) mod tests {
     }
 
     /// Re-rendering an already-signed body reports `replaced = true` and returns
-    /// the PRIOR `owner_id` (read from the file's `[signature]` string — never
+    /// the PRIOR `owner_id` (read from the file's `[signature]` string, never
     /// derived from stored key bytes), and the new signature replaces the old.
     #[test]
     fn render_with_signature_reports_replaced() {
-        let signed = "version = 1\nscope = \"profile:x\"\n\n[signature]\nowner_id = \"GOLD\"\nsig = \"dead\"\n";
-        let (rendered, replaced, previous) =
-            render_with_signature(signed, "GNEW", "beef").expect("render must succeed");
+        let signed: toml_edit::DocumentMut =
+            "version = 1\nscope = \"profile:x\"\n\n[signature]\nowner_id = \"GOLD\"\nsig = \"dead\"\n"
+                .parse()
+                .unwrap();
+        let (rendered, replaced, previous) = render_with_signature(signed, "GNEW", "beef");
         assert!(replaced, "an already-signed body must report replaced");
         assert_eq!(
             previous.as_deref(),
@@ -3911,7 +3815,11 @@ pub(super) mod tests {
         let previous_var = unique_var("PROVISIONING_PREVIOUS");
         let _previous = EnvGuard::set(previous_var.clone(), &secret);
         let arguments = SignPolicyArgs {
-            profile: Some(engine_profile_name(profile).unwrap()),
+            profile: Some(
+                stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)
+                    .unwrap()
+                    .to_owned(),
+            ),
             file: Some(path.to_path_buf()),
             secret_env: var,
             previous_owner_secret_env: previous.then_some(previous_var),

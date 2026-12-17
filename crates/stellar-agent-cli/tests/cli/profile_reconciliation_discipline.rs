@@ -1,10 +1,10 @@
-//! Source-scan regression test for the profile-access choke point (issue #107).
+//! Source-scan regression test for the profile-access choke point.
 //!
 //! Every production profile load in this crate must go through
 //! `src/common/profile_access.rs`, because that is the one place a loaded
 //! profile is reconciled against the name the operator selected. A command
 //! that calls `profile::loader::load` directly gets a `Profile` nobody
-//! checked, and reopens #107 for that command alone — silently, because the
+//! checked, bypassing reconciliation for that command silently because the
 //! command still works for a self-consistent profile.
 //!
 //! The allowlist is the security-relevant part of this file. An entry added
@@ -16,7 +16,7 @@
 //!
 //! `crates/stellar-agent-cli/src/` ENTIRE, not `src/commands/`. The shared
 //! signer ceremony lives at `src/common/signer_ceremony.rs` and resolves the
-//! `[wallet]` security posture that governs every `--*-secret-env` unlock — a
+//! `[wallet]` security posture that governs every `--*-secret-env` unlock. A
 //! scan limited to the command tree would miss precisely the helper that most
 //! needs the rule.
 //!
@@ -25,10 +25,11 @@
 //! This is a textual rule, not a type-level one, and the gaps are named here so
 //! a reader does not mistake it for a proof:
 //!
-//! - **Import-form evasion.** `use stellar_agent_core::profile::loader::load;`
-//!   followed by a bare `load(name, None)` matches no needle. The bare-`load(`
-//!   needle below closes the common shape; a rename import
-//!   (`use ...::load as fetch;`) still evades it.
+//! - **Import-form evasion.** `BARE_IMPORT_MARKERS` rejects common direct
+//!   `load` import strings outright rather than scanning for bare `load(`
+//!   calls. Differently formatted or multi-line imports, reordered brace
+//!   lists, glob imports, and rename imports (`use ...::load as fetch;`) still
+//!   evade those literal markers.
 //! - **Alias imports of the module.** `use ...::profile::loader as l;` then
 //!   `l::load(` evades the module-qualified needles.
 //! - **`#[cfg(any(test, feature = "..."))]` modules are stripped** along with
@@ -37,8 +38,8 @@
 //!   module would not be scanned.
 //!
 //! Each gap requires an author to write an unusual import specifically to
-//! bypass the rule. The rule's job is to catch the ordinary regression — a
-//! direct `loader::load(` added to a command — which it does per occurrence.
+//! bypass the rule. The rule catches the ordinary regression (a direct
+//! `loader::load(` added to a command) per occurrence.
 //!
 //! # Mechanics
 //!
@@ -46,8 +47,8 @@
 //! matching, so a `loader::load(` inside a doc comment or a diagnostic string
 //! is not mistaken for a call. `#[cfg(test)]`-gated `mod` blocks are removed
 //! attribute-awarely and brace-matched, so unit-test fixtures that construct a
-//! divergent profile deliberately — `commands/policy_engine.rs`'s window-state
-//! round trip is the one that matters — are out of scope: they exercise state
+//! divergent profile deliberately (notably `commands/policy_engine.rs`'s
+//! window-state round trip) are out of scope: they exercise state
 //! keying BELOW the choke point and must keep doing so.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "test-only")]
@@ -56,14 +57,14 @@
 ///
 /// `file` is a path suffix relative to `crates/`; `anchor` is a token that must
 /// appear within [`WINDOW_LINES`] of the occurrence, so the exemption is pinned
-/// to one code region rather than to a whole file — a new direct load elsewhere
+/// to one code region rather than to a whole file. A new direct load elsewhere
 /// in the same file is still a violation.
 struct AllowEntry {
     file: &'static str,
     anchor: &'static str,
     /// Lines either side of the occurrence in which `anchor` must appear.
     ///
-    /// Structural entries use `0` — the anchor is on the call's own line — so
+    /// Structural entries use `0` (the anchor is on the call's own line), so
     /// two exemptions in the same file cannot absorb each other's occurrences.
     /// An entry justified by a comment block needs a window wide enough to
     /// reach it.
@@ -123,8 +124,8 @@ const ALLOW_SET: &[AllowEntry] = &[
 /// fixture). Adding it would make the rule fire on those fixtures without
 /// closing any production path.
 /// The needles are deliberately NON-OVERLAPPING. `loader::load(` is a suffix of
-/// every module-qualified form this crate uses — `profile_loader::load(`,
-/// `profile::loader::load(`, `stellar_agent_core::profile::loader::load(` — so
+/// every module-qualified form this crate uses (`profile_loader::load(`,
+/// `profile::loader::load(`, `stellar_agent_core::profile::loader::load(`), so
 /// one needle covers all of them and counts each call site exactly once. Adding
 /// the longer forms as separate needles would count one call two or three
 /// times and make the per-occurrence budget meaningless.
@@ -136,11 +137,10 @@ const LOADER_NEEDLES: &[&str] = &[
     "injected_profile_load(",
 ];
 
-/// Needles for the bare-call import form (`use ...::loader::load;` then
-/// `load(`), matched only when the file carries such an import.
+/// Literal import markers rejected outright to catch bare `load` imports.
 ///
-/// Scoped this way because a bare `load(` needle applied unconditionally would
-/// match unrelated helpers named `load` across the tree.
+/// The scan rejects these imports directly rather than matching bare `load(`
+/// calls, which would match unrelated helpers named `load` across the tree.
 const BARE_IMPORT_MARKERS: &[&str] = &[
     "use stellar_agent_core::profile::loader::load;",
     "profile::loader::{load",
@@ -151,7 +151,7 @@ const BARE_IMPORT_MARKERS: &[&str] = &[
 /// The window an entry justified by a comment block uses.
 ///
 /// Wide enough to reach an in-source justification written immediately above
-/// the call — `profile/show.rs` puts its anchor there — and narrow enough that
+/// the call (`profile/show.rs` puts its anchor there), and narrow enough that
 /// a second, unjustified load further down the same function does not inherit
 /// the exemption. Structural entries use a window of `0` instead.
 const WINDOW_LINES: usize = 22;
@@ -217,7 +217,7 @@ fn no_production_call_site_loads_a_profile_outside_the_choke_point() {
         for marker in BARE_IMPORT_MARKERS {
             if production.contains(marker) {
                 violations.push(format!(
-                    "{rel} — imports the profile loader in bare-call form (`{marker}`), which \
+                    "{rel} imports the profile loader in bare-call form (`{marker}`), which \
                      the module-qualified needles cannot see. Use \
                      `crate::common::profile_access` instead."
                 ));
@@ -247,12 +247,12 @@ fn no_production_call_site_loads_a_profile_outside_the_choke_point() {
                 continue;
             }
             violations.push(format!(
-                "{rel}:{} — a production profile load bypasses the reconciliation choke \
+                "{rel}:{}, a production profile load bypasses the reconciliation choke \
                  point; route it through `crate::common::profile_access` \
                  (`load_profile_reconciled`, \
                  `load_profile_or_synthesize_testnet`, `reconcile_loaded_profile`, or \
                  `injected_profile_load` for a dependency-injection seam whose CALLER \
-                 reconciles). Adding an allow-set entry instead re-opens #107 for this \
+                 reconciles). Adding an allow-set entry instead bypasses reconciliation for this \
                  command and requires the invariant that makes it safe.",
                 idx + 1
             ));

@@ -63,7 +63,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
 use keyring_core::Entry as KeyringEntry;
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     audit_log::{
         BindingCheck, BindingHistory, WriterError,
@@ -84,8 +83,6 @@ use stellar_agent_network::keyring::{
     map_keyring_operation_error,
 };
 use zeroize::Zeroizing;
-
-use crate::common::profile_access::load_profile_reconciled;
 
 /// Arguments for the `audit verify` subcommand.
 #[derive(Debug, Args)]
@@ -133,7 +130,7 @@ pub struct VerifyArgs {
 /// # Audit writer health
 ///
 /// `audit_writer_degraded` reflects the session-level health of the audit
-/// writer.  In the CLI context this field is always `false` — health
+/// writer.  In the CLI context this field is always `false`: health
 /// degradation is a session property of a running MCP server, not a
 /// log-file property.  The field is present so downstream tooling can parse
 /// the field uniformly regardless of whether the output was produced by the
@@ -167,7 +164,7 @@ pub struct AuditVerifyResult {
     /// Informational verifier warnings that do not make verification fail.
     pub warnings: Vec<VerifyWarning>,
     /// Whether the audit-writer mutex was poisoned during the current server
-    /// session.  Always `false` in the CLI context — health is a session
+    /// session.  Always `false` in the CLI context, because health is a session
     /// property of the MCP server.  See module rustdoc for details.
     pub audit_writer_degraded: bool,
     /// Whether the keyring-held tip anchor was checked, and if not, why.
@@ -230,10 +227,6 @@ impl AuditAnchorStatus {
 /// emits a JSON envelope with [`AuditVerifyResult`] and exits 0.  On failure
 /// emits an error envelope and exits 1.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the envelope and exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -241,30 +234,29 @@ pub async fn run(args: &VerifyArgs) -> i32 {
     // On Unix, verify that the supplied path's parent directory is owned by
     // the invoking user.  A directory owned by another user could be used to
     // substitute log files or sidecars.
-    // On Windows the ownership check is skipped — NTFS ACLs provide equivalent
-    // protection; an explicit UID check would require a different Win32 API
-    // surface not yet in scope.
+    // On Windows the ownership check is skipped: NTFS ACLs provide equivalent
+    // protection.
     #[cfg(unix)]
     if let Err(e) = check_parent_owner(&args.log_path) {
         let wallet_err = stellar_agent_core::WalletError::Internal(
             stellar_agent_core::error::InternalError::InvariantViolated { detail: e },
         );
         let envelope = Envelope::<()>::err(&wallet_err);
-        emit_envelope(&envelope, args.output);
+        emit_envelope(&envelope);
         return 1;
     }
 
     match verify_to_result(args) {
         Ok(result) => {
-            emit_envelope(&Envelope::ok(result), args.output);
+            emit_envelope(&Envelope::ok(result));
             0
         }
         Err(VerifyFailure::Wallet(e)) => {
-            emit_envelope(&Envelope::<()>::err(&e), args.output);
+            emit_envelope(&Envelope::<()>::err(&e));
             1
         }
         Err(VerifyFailure::Raw { code, message }) => {
-            emit_envelope(&Envelope::<()>::err_raw(code, message), args.output);
+            emit_envelope(&Envelope::<()>::err_raw(code, message));
             1
         }
     }
@@ -296,8 +288,8 @@ impl From<WalletError> for VerifyFailure {
 
 /// Resolves the profile inputs, walks the log, and builds the result payload.
 ///
-/// Split out of [`run`] so the full path from arguments to payload — including
-/// whether the tip anchor was checked and why — is reachable without capturing
+/// Split out of [`run`] so the full path from arguments to payload, including
+/// whether the tip anchor was checked and why, is reachable without capturing
 /// stdout.
 fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailure> {
     let inputs = resolve_profile_inputs(args.profile.as_deref(), &args.log_path)?;
@@ -323,7 +315,7 @@ fn verify_resolved(
         outbox_check,
     } = inputs;
 
-    // Create a fresh health instance — in the CLI context the health latch is
+    // Create a fresh health instance: in the CLI context the health latch is
     // never marked degraded (health is a session property of the MCP server).
     // Using `verify_log_with_health` ensures the output schema is consistent
     // with any future MCP-tool caller that has access to a live handle.
@@ -480,8 +472,11 @@ fn resolve_profile_inputs(
             missing_anchor_binding: None,
         });
     };
-    let resolved = ResolvedProfileName::from_flag(profile_name);
-    let profile = load_profile_for_verify(&resolved)?;
+    let profile = super::load_profile!(
+        profile_name,
+        "stellar_agent::commands::audit::verify",
+        "profile access refused for audit verify"
+    )?;
     init_platform_keyring_store()?;
     resolve_profile_inputs_with_profile(&profile, profile_name, log_path)
 }
@@ -548,20 +543,6 @@ fn resolve_profile_inputs_with_profile(
     }
 }
 
-/// Loads the named profile, reconciled, and maps the failure into the CLI
-/// envelope model.
-///
-/// The cause is carried through rather than flattened: the HMAC key this
-/// profile supplies decides whether the log verifies, so "the file names
-/// another profile" and "the file is malformed" must be distinguishable in the
-/// refusal.
-fn load_profile_for_verify(resolved: &ResolvedProfileName) -> Result<Profile, WalletError> {
-    load_profile_reconciled(resolved).map_err(|e| {
-        tracing::debug!(error = %e, "profile access refused for audit verify");
-        e.to_wallet_error()
-    })
-}
-
 /// Loads and decodes the profile's audit-log HMAC key from keyring.
 ///
 /// Secret residency follows the CLI key-loading pattern used by approval
@@ -621,7 +602,7 @@ fn load_audit_hmac_key(
 /// Checks that the parent directory of `path` is owned by the invoking user.
 ///
 /// Used on Unix to reject audit log paths whose parent directory is owned by
-/// a different UID — such a directory could be used to substitute log files or
+/// a different UID: such a directory could be used to substitute log files or
 /// sidecars.
 ///
 /// On Windows this function is not compiled (NTFS ACLs are used instead; see
@@ -646,11 +627,8 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
 
     // Declare `geteuid` via the Rust 2024 `unsafe extern "C" { safe fn ... }`
     // pattern: the FFI declaration carries the `unsafe extern` qualifier (the
-    // linker contract is unsafe), but `safe fn` asserts the call itself is
-    // sound and lets us invoke it without an `unsafe` expression at the call
-    // site.  This avoids both an inline `unsafe { ... }` block and a direct
-    // `libc::geteuid()` call (which is itself `unsafe fn` and would still
-    // require an `unsafe` block + `#[allow(unsafe_code)]`).
+    // linker contract is unsafe), and `safe fn` asserts the call itself is
+    // sound.
     //
     // SAFETY: POSIX-mandated signature; `geteuid()` takes no arguments,
     // cannot fail, and does not interact with Rust's memory model.  Narrowly
@@ -693,14 +671,8 @@ fn verify_failure(err: &VerifyError) -> VerifyFailure {
     }
 }
 
-/// Writes the envelope to stdout in the requested format.
-///
-/// All variants currently emit compact JSON (JSON is the default and only
-/// stable format; future variants will extend this match).
-fn emit_envelope<T: Serialize>(envelope: &Envelope<T>, _format: OutputFormat) {
-    // `#[non_exhaustive]` on `OutputFormat` — future variants default to JSON.
-    // The explicit `Json` arm and the wildcard arm are byte-identical, so they
-    // collapse to a single emit path.
+/// Writes the envelope to stdout as compact JSON, whatever `--output` says.
+fn emit_envelope<T: Serialize>(envelope: &Envelope<T>) {
     #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
     match envelope.to_json_compact() {
         Ok(json) => println!("{json}"),
@@ -2096,16 +2068,18 @@ mod tests {
         assert_eq!(result.outbox_pending, Some(0));
     }
 
-    /// The refusal event for an absent profile names the failure class and
-    /// never the requested profile name.
+    /// The refusal event for an absent profile names the failure class under
+    /// the verb's log target and never the requested profile name. The loader
+    /// receives the requested name, not the default one.
     #[test]
     #[serial]
     fn absent_profile_refusal_log_omits_the_requested_name() {
         use crate::common::refusal_log_fixture::{
             ABSENT_PROFILE_MARKER, assert_refusal_omits_requested_profile,
-            capture_absent_profile_refusal,
+            capture_absent_profile_refusal, write_malformed_default_profile,
         };
         let (code, logs) = capture_absent_profile_refusal(|home| {
+            write_malformed_default_profile(home);
             let args = VerifyArgs {
                 log_path: home.join("audit.jsonl"),
                 profile: Some(ABSENT_PROFILE_MARKER.to_owned()),
@@ -2116,7 +2090,7 @@ mod tests {
         assert_refusal_omits_requested_profile(
             code,
             &logs,
-            "profile access refused for audit verify",
+            "stellar_agent::commands::audit::verify: profile access refused for audit verify",
         );
     }
 

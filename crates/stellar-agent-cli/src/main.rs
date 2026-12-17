@@ -296,7 +296,7 @@ impl Commands {
     /// The profile name the selected subcommand operates on, before the
     /// environment-variable and `"default"` fall-through.
     ///
-    /// `Some(name)` is a name the subcommand itself will use — an explicit
+    /// `Some(name)` is a name the subcommand itself will use: an explicit
     /// `--profile` or a positional `<NAME>`. `None` means the subcommand
     /// supplied nothing, so [`resolve_profile_name`] falls through exactly as
     /// the subcommand does.
@@ -497,10 +497,10 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
     let init_result = observability::init_subscriber(None);
 
     if let Err(err) = &init_result {
-        // Subscriber install failed; emit a plain fallback to stderr before
-        // exiting. Using `eprintln!` here rather than `tracing::error!` is
-        // deliberate: without an installed subscriber, `tracing::error!`
-        // would silently drop the event.
+        // Subscriber install failed; emit a plain fallback to stderr, then
+        // parse and run the command without logs. Using `eprintln!` here
+        // rather than `tracing::error!` is deliberate: without an installed
+        // subscriber, `tracing::error!` would silently drop the event.
         #[allow(clippy::print_stderr)]
         {
             eprintln!("stellar-agent: subscriber init failed ({err}); continuing without logs");
@@ -515,16 +515,18 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
     // ── Startup advisory ────────────────────────────────────────────────────
     //
     // Scans the local audit log for context rules referencing revoked or retired
-    // verifier wasm hashes (VERIFIER_ALLOWLIST). Non-fatal — errors are logged
+    // verifier wasm hashes (VERIFIER_ALLOWLIST). Non-fatal: errors are logged
     // at warn level; CLI startup is never aborted.
     //
     // Profile name: the name the parsed subcommand itself operates on, run
     // through the same resolver the subcommand uses. The advisory therefore
     // scans the audit log of the profile the command uses.
     //
-    // `profile init` and `profile enable-mainnet` skip the scan. Each shows
-    // its spending preview on stderr before its first write. The scan may
-    // append an audit row and write to stderr ahead of that preview.
+    // `profile init`, `profile enable-protections` (alias `enable-mainnet`)
+    // and the `profile policy` verbs skip the scan (see
+    // `defers_startup_advisory`). Each shows its spending preview on stderr
+    // before its first write. The scan may append an audit row and write to
+    // stderr ahead of that preview.
     //
     // `run_startup_advisory` accepts no `StellarRpcClient`: the advisory scan is
     // strictly local and issues no network calls.

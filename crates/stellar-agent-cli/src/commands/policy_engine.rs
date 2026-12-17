@@ -147,6 +147,18 @@ pub(crate) struct LoadedPolicyEngine {
     pub(crate) v1: Option<Arc<PolicyEngineV1>>,
 }
 
+/// Classifies build error codes shared across policy-engine loaders,
+/// returning `fallback` for all other variants.
+fn common_build_error_code(error: &PolicyEngineBuildError, fallback: &'static str) -> &'static str {
+    match error {
+        PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
+        PolicyEngineBuildError::Policy(
+            error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
+        ) => error.wire_code(),
+        _ => fallback,
+    }
+}
+
 pub(crate) fn load_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
@@ -167,15 +179,7 @@ pub(crate) fn load_policy_engine(
             v1: None,
         })
         .map_err(|error| EngineLoadError {
-            code: match &error {
-                PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
-                PolicyEngineBuildError::Policy(
-                    error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned {
-                        ..
-                    },
-                ) => error.wire_code(),
-                _ => "policy.engine_unavailable",
-            },
+            code: common_build_error_code(&error, "policy.engine_unavailable"),
             message: format!("{error}; {verb} refuses (fail closed)"),
         }),
         PolicyEngineKind::V1 => {
@@ -276,17 +280,13 @@ pub(crate) fn load_v1_policy_engine(
     )
     .map_err(|error| {
         let code = match &error {
-            PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
-            PolicyEngineBuildError::Policy(
-                error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
-            ) => error.wire_code(),
             PolicyEngineBuildError::WindowState { source, .. }
                 if source.chain_validation_error().is_some()
                     || source.operation_error().is_some() =>
             {
                 source.submission_code()
             }
-            _ => "policy.engine_unavailable",
+            _ => common_build_error_code(&error, "policy.engine_unavailable"),
         };
         EngineLoadError {
             code,
@@ -523,23 +523,28 @@ fn build_mainnet_engine(
         owner.public_key,
         owner.source,
     )
-    .map_err(|error| match error {
-        PolicyEngineBuildError::OwnerKeyring(error) => Envelope::<()>::err(&error),
-        PolicyEngineBuildError::Policy(
-            error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
-        ) => Envelope::<()>::err_raw(error.wire_code(), error.to_string()),
-        PolicyEngineBuildError::WindowState { source, .. }
-            if source.chain_validation_error().is_some() || source.operation_error().is_some() =>
-        {
-            Envelope::<()>::err_raw(source.submission_code(), source.to_string())
+    .map_err(|error| {
+        let code = common_build_error_code(&error, engine_code);
+        match error {
+            PolicyEngineBuildError::OwnerKeyring(error) => {
+                Envelope::<()>::err_raw(code, error.message())
+            }
+            PolicyEngineBuildError::Policy(
+                error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
+            ) => Envelope::<()>::err_raw(code, error.to_string()),
+            PolicyEngineBuildError::WindowState { source, .. }
+                if source.chain_validation_error().is_some()
+                    || source.operation_error().is_some() =>
+            {
+                Envelope::<()>::err_raw(source.submission_code(), source.to_string())
+            }
+            PolicyEngineBuildError::Enablement(e) => {
+                Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(e))
+            }
+            other => {
+                Envelope::<()>::err_raw(code, build_error_message(other, verb, &owner.policy_path))
+            }
         }
-        PolicyEngineBuildError::Enablement(e) => {
-            Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(e))
-        }
-        other => Envelope::<()>::err_raw(
-            engine_code,
-            build_error_message(other, verb, &owner.policy_path),
-        ),
     })
 }
 
@@ -580,10 +585,7 @@ pub(crate) fn settlement_enablement(
     use stellar_agent_core::policy::v1::PolicyStateStore;
     use stellar_agent_core::policy::v1::verified::{PinMode, PolicyLoad, load_verified_policy};
     let loaded = resolve_owner_key(verb, profile)
-        .map_err(|message| {
-            let error = EngineLoadError::from(message);
-            Envelope::<()>::err_raw(error.code(), error.to_string())
-        })
+        .map_err(|message| Envelope::<()>::err_raw("policy.engine_unavailable", message))
         .and_then(|owner| {
             load_verified_policy(
                 &PolicyLoad {
@@ -689,11 +691,12 @@ const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 /// `minimum_reserve` adds to the debit. The decoder of a staged
 /// envelope writes the same key with the same type.
 #[must_use]
-pub(crate) fn with_total_fee(mut args: serde_json::Value, fee: u32) -> serde_json::Value {
-    if let Some(map) = args.as_object_mut() {
-        map.insert("total_fee_stroops".to_owned(), serde_json::Value::from(fee));
-    }
-    args
+pub(crate) fn with_total_fee(
+    mut args: serde_json::Map<String, serde_json::Value>,
+    fee: u32,
+) -> serde_json::Value {
+    args.insert("total_fee_stroops".to_owned(), serde_json::Value::from(fee));
+    serde_json::Value::Object(args)
 }
 
 /// The total fee of an unsigned version 1 transaction envelope, `tx.fee`.
@@ -1015,7 +1018,7 @@ fn value_descriptor(
 /// This function supplies a PUBLIC key exclusively. It is used solely to
 /// verify the operator's ed25519 signature over the policy document; there is
 /// no file-based owner **seed**/secret-key source anywhere in this codebase,
-/// and there must never be one — owner seeds are only ever read from the OS
+/// and there must never be one. Owner seeds are only ever read from the OS
 /// keyring (`enroll-owner-key`) or a `--secret-env` variable at signing time
 /// (`profile sign-policy`), never from a caller-supplied file path at
 /// verification time.
@@ -1027,18 +1030,18 @@ fn value_descriptor(
 /// the OS keyring. This branch is gated behind
 /// `#[cfg(any(test, feature = "test-helpers"))]`: production release builds
 /// never compile this branch, so `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` has no
-/// effect in a released binary — this closes the env-injection
-/// owner-key-swap surface for the policy-signature verification path. Absent
-/// the env var (or outside a test/`test-helpers` build), this function reads
-/// the owner public key from the OS keyring exactly as production always has.
+/// effect in a released binary (closing the env-injection owner-key-swap
+/// surface for the policy-signature verification path). Absent the env var (or
+/// outside a test/`test-helpers` build), this function reads the owner public
+/// key from the OS keyring.
 ///
 /// The caller accepts only a G-strkey and refuses older base64 entries.
 /// The source tracks whether the key came from the keyring or the test file.
 ///
 /// # Errors
 ///
-/// Returns `Err(human-readable message)` — naming `verb` and carrying no
-/// secret material — when the file (test-only path) or keyring (production
+/// Returns `Err(human-readable message)`, naming `verb` and carrying no
+/// secret material, when the file (test-only path) or keyring (production
 /// path) cannot be read.
 fn owner_pubkey_raw(
     profile_name: &str,
@@ -1086,6 +1089,15 @@ fn owner_pubkey_raw(
         .map_err(|e| failure(e, KeyringOperation::Read))
 }
 
+fn args_object<const N: usize>(
+    entries: [(&'static str, serde_json::Value); N],
+) -> serde_json::Map<String, serde_json::Value> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
 /// Builds the `stellar_pay` policy args the dispatch gate derives the value
 /// descriptor from.
 ///
@@ -1099,12 +1111,12 @@ pub(crate) fn pay_policy_args(
     amount_stroops: i64,
     asset_raw: &str,
     destination: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "amount_stroops": amount_stroops.to_string(),
-        "asset": asset_raw,
-        "destination": destination,
-    })
+) -> serde_json::Map<String, serde_json::Value> {
+    args_object([
+        ("amount_stroops", amount_stroops.to_string().into()),
+        ("asset", asset_raw.into()),
+        ("destination", destination.into()),
+    ])
 }
 
 /// Builds the `stellar_create_account` policy args for sponsored `create`.
@@ -1116,13 +1128,16 @@ pub(crate) fn pay_policy_args(
 pub(crate) fn create_policy_args(
     starting_balance_stroops: i64,
     destination: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "starting_balance_stroops": starting_balance_stroops.to_string(),
-        "destination": destination,
-        "memo_kind": "none",
-        "memo": null,
-    })
+) -> serde_json::Map<String, serde_json::Value> {
+    args_object([
+        (
+            "starting_balance_stroops",
+            starting_balance_stroops.to_string().into(),
+        ),
+        ("destination", destination.into()),
+        ("memo_kind", "none".into()),
+        ("memo", serde_json::Value::Null),
+    ])
 }
 
 /// Builds the `stellar_claim` policy args.
@@ -1131,8 +1146,8 @@ pub(crate) fn create_policy_args(
 /// a non-debit `Claim` leg); the balance id is carried for audit parity with
 /// the MCP twin. Shared by the verb call site and its parity tests.
 #[must_use]
-pub(crate) fn claim_policy_args(balance_id: &str) -> serde_json::Value {
-    serde_json::json!({ "balance_id": balance_id })
+pub(crate) fn claim_policy_args(balance_id: &str) -> serde_json::Map<String, serde_json::Value> {
+    args_object([("balance_id", balance_id.into())])
 }
 
 /// Builds the `stellar_trustline` / `stellar_trustline_commit` policy args.
@@ -1145,8 +1160,44 @@ pub(crate) fn claim_policy_args(balance_id: &str) -> serde_json::Value {
 /// so it is not duplicated here). Shared by the `trustline` CLI verb call
 /// site and its parity tests.
 #[must_use]
-pub(crate) fn trustline_policy_args(from: &str, asset: &str) -> serde_json::Value {
-    serde_json::json!({ "from": from, "asset": asset })
+pub(crate) fn trustline_policy_args(
+    from: &str,
+    asset: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    args_object([("from", from.into()), ("asset", asset.into())])
+}
+
+/// Maps a policy-engine evaluation result to value effects or a refusal
+/// envelope.
+fn evaluation_to_result(
+    result: Result<stellar_agent_core::policy::Evaluation, stellar_agent_core::policy::PolicyError>,
+    verb: &str,
+    include_mcp_approval_hint: bool,
+) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
+    match result {
+        Ok(evaluation) => match evaluation.decision {
+            Decision::Allow => Ok(evaluation.value_effects),
+            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
+                reason.wire_code(),
+                format!("{verb} operation denied by operator policy"),
+            )),
+            Decision::RequireApproval(_) => {
+                let message = if include_mcp_approval_hint {
+                    format!(
+                        "{verb} operation requires approval; use the MCP server for two-phase approval"
+                    )
+                } else {
+                    format!("{verb} operation requires approval")
+                };
+                Err(Envelope::<()>::err_raw("policy.approval_required", message))
+            }
+            _ => Err(unexpected_decision()),
+        },
+        Err(e) => Err(Envelope::<()>::err_raw(
+            "policy.engine_required",
+            format!("{e}"),
+        )),
+    }
 }
 
 /// Evaluates operator policy for `pay`, `claim`, sponsored `accounts create`,
@@ -1198,36 +1249,21 @@ pub(crate) fn evaluate_value_moving_policy(
     let tool_descriptor = value_descriptor(tool_name, value_kind, chain_id);
     let now_ms = evaluation_instant()?;
 
-    match policy_engine.evaluate_full(
-        &tool_descriptor,
-        policy_args,
-        profile,
-        account_view,
-        identity_view,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(evaluation.value_effects),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!(
-                    "{verb} operation requires approval; use the MCP server for two-phase approval"
-                ),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_full(
+            &tool_descriptor,
+            policy_args,
+            profile,
+            account_view,
+            identity_view,
+            None,
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        true,
+    )
 }
 
 /// Evaluates operator policy for `trade` and `vault` using a supplied value
@@ -1277,56 +1313,45 @@ pub(crate) fn evaluate_value_moving_policy_with_value(
     // value descriptor and retains it for its own audit row (single-decode
     // invariant), so the effects the engine echoes here are not re-read.
     let now_ms = evaluation_instant()?;
-    match policy_engine.evaluate_with_value_full(
-        &tool_descriptor,
-        policy_args,
-        profile,
-        value_class,
-        None,
-        None,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(()),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!("{verb} operation requires approval"),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_with_value_full(
+            &tool_descriptor,
+            policy_args,
+            profile,
+            value_class,
+            None,
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        false,
+    )
+    .map(|_| ())
 }
 
-/// Evaluates operator policy for a call whose value effect cannot be sized —
-/// an envelope [`stellar_agent_core::envelope_decode::decode_authoritative_args`]
+/// Evaluates operator policy for a call whose value effect cannot be sized:
+/// an envelope [`stellar_agent_core::envelope_decode::decode_pay_envelope`]
+/// or [`stellar_agent_core::envelope_decode::decode_claim_envelope`]
 /// could not classify into a sized shape (staged `--sign-only` /
 /// `--submit-only` XDR the decoder does not recognise).
 ///
 /// Mirrors the MCP `stellar_sep43_sign_transaction` / `stellar_sep43_sign_auth_entry`
 /// opaque-signing posture exactly: builds a [`ToolDescriptor`] with
-/// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue` —
+/// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue`, because
 /// [`PolicyEngineV1`]'s population guard debug-asserts a `MovesValue`
 /// descriptor always carries a resolved [`stellar_agent_core::policy::v1::ValueClass::Value`],
 /// so an opaque call must use the `OpaqueSign` tool-kind instead) and
 /// evaluates through [`PolicyEngine::evaluate_with_value_full`] with
 /// `ValueClass::Opaque(reason)`. Under a matched value rule this denies
 /// `policy.deny.unsizable_value_effect` unless the rule sets
-/// `allow_opaque_signing = true` — the same code, the same rule flag, no new
-/// taxonomy.
+/// `allow_opaque_signing = true` (the same code and rule flag, with no new
+/// taxonomy).
 ///
-/// Returns `Ok(())` on [`Decision::Allow`]; returns `Err(envelope)` — a
-/// fully-rendered refusal envelope — for every other outcome, mirroring
+/// Returns `Ok(())` on [`Decision::Allow`]; returns `Err(envelope)` (a
+/// fully-rendered refusal envelope) for every other outcome, mirroring
 /// [`evaluate_value_moving_policy`]'s refusal-message shapes verbatim.
 ///
 /// # Errors
@@ -1352,43 +1377,29 @@ pub(crate) fn evaluate_opaque_signing_policy(
     let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
     tool_descriptor.chain_id = chain_id.to_owned();
 
-    // No structured args are available — the envelope did not decode into a
-    // recognised shape, so there is nothing to carry beyond the opaque
+    // No structured args are available because the envelope did not decode
+    // into a recognised shape, so there is nothing to carry beyond the opaque
     // classification itself.
     let policy_args = serde_json::json!({});
     let now_ms = evaluation_instant()?;
 
-    match policy_engine.evaluate_with_value_full(
-        &tool_descriptor,
-        &policy_args,
-        profile,
-        stellar_agent_core::policy::v1::ValueClass::Opaque(reason),
-        None,
-        None,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(()),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!(
-                    "{verb} operation requires approval; use the MCP server for two-phase approval"
-                ),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_with_value_full(
+            &tool_descriptor,
+            &policy_args,
+            profile,
+            stellar_agent_core::policy::v1::ValueClass::Opaque(reason),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        true,
+    )
+    .map(|_| ())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1945,7 +1956,7 @@ decision = "allow"
                     .expect("parsed memo");
             // Both halves read this one map: the comparison pins the core
             // derivation, and each surface's own map has its own test.
-            let mut policy_args = pay_policy_args(amount, "native", PARITY_DEST_G);
+            let mut policy_args = Value::Object(pay_policy_args(amount, "native", PARITY_DEST_G));
             memo.insert_policy_fields(&mut policy_args);
             let cli_result = evaluate_value_moving_policy(
                 cli.as_ref(),
@@ -2001,7 +2012,8 @@ decision = "allow"
         let engine = per_tx_cap_engine("stellar_pay", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
         // Mirrors `crate::commands::pay::evaluate_pay_policy`'s policy_args shape.
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2036,7 +2048,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_pay", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        let policy_args = pay_policy_args(1_500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(1_500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2085,7 +2098,7 @@ decision = "allow"
             "stellar_pay",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &pay_policy_args(10_000_000, "native", PARITY_DEST_G),
+            &serde_json::Value::Object(pay_policy_args(10_000_000, "native", PARITY_DEST_G)),
             "pay",
             None,
             None,
@@ -2107,7 +2120,7 @@ decision = "allow"
         let profile = parity_profile();
         // Mirrors `crate::commands::accounts::create::evaluate_create_policy`'s
         // policy_args shape.
-        let policy_args = create_policy_args(500_000_000, PARITY_DEST_G);
+        let policy_args = serde_json::Value::Object(create_policy_args(500_000_000, PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2149,7 +2162,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_create_account", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        let policy_args = create_policy_args(1_500_000_000, PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(create_policy_args(1_500_000_000, PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2182,7 +2196,7 @@ decision = "allow"
         let profile = parity_profile();
         // Mirrors `crate::commands::claim::evaluate_claim_policy`'s policy_args
         // shape.
-        let policy_args = claim_policy_args(&"0".repeat(72));
+        let policy_args = serde_json::Value::Object(claim_policy_args(&"0".repeat(72)));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2223,7 +2237,8 @@ decision = "allow"
         // with no legs rather than re-deriving them from args.
         let engine = stellar_agent_core::policy::NoopPolicyEngine;
         let profile = parity_profile();
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2273,7 +2288,7 @@ decision = "allow"
         };
         let engine = PolicyEngineV1::new(doc, "alice".to_owned());
         let profile = parity_profile();
-        let policy_args = claim_policy_args(&"0".repeat(72));
+        let policy_args = serde_json::Value::Object(claim_policy_args(&"0".repeat(72)));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2465,7 +2480,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = home_domain_engine("stellar_pay");
         let profile = parity_profile();
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let source_view = parity_account_view(1_000_000_000, 0, None);
         let dest_view = parity_account_view(1_000_000_000, 0, Some("circle.com"));
         let source_adapter = AccountViewAdapter::new(&source_view);
@@ -2648,7 +2664,7 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = home_domain_engine("stellar_trustline");
         let profile = parity_profile();
-        let policy_args = trustline_policy_args(PARITY_DEST_G, "native");
+        let policy_args = serde_json::Value::Object(trustline_policy_args(PARITY_DEST_G, "native"));
         let source_view = parity_account_view(1_000_000_000, 0, None);
         let source_adapter = AccountViewAdapter::new(&source_view);
         let result = evaluate_value_moving_policy(
@@ -2805,11 +2821,11 @@ decision = "allow"
             ("stellar_create_account", "accounts create"),
         ] {
             let args = |amount| {
-                if tool == "stellar_pay" {
+                serde_json::Value::Object(if tool == "stellar_pay" {
                     pay_policy_args(amount, "native", PARITY_DEST_G)
                 } else {
                     create_policy_args(amount, PARITY_DEST_G)
-                }
+                })
             };
             let engine = approval_above_engine(tool);
             let evaluate = |amount| {
@@ -2854,11 +2870,15 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let profile = parity_profile();
         for (tool, verb, args) in [
-            ("stellar_claim", "claim", claim_policy_args(&"0".repeat(72))),
+            (
+                "stellar_claim",
+                "claim",
+                serde_json::Value::Object(claim_policy_args(&"0".repeat(72))),
+            ),
             (
                 "stellar_trustline",
                 "trustline",
-                trustline_policy_args(PARITY_DEST_G, "native"),
+                serde_json::Value::Object(trustline_policy_args(PARITY_DEST_G, "native")),
             ),
         ] {
             let engine = rule_engine(
@@ -4001,7 +4021,7 @@ decision = "allow"
             "stellar_pay",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &pay_policy_args(1_000, "native", PARITY_DEST_G),
+            &serde_json::Value::Object(pay_policy_args(1_000, "native", PARITY_DEST_G)),
             None,
             None,
         );
@@ -4015,7 +4035,7 @@ decision = "allow"
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &claim_policy_args("00000000"),
+            &serde_json::Value::Object(claim_policy_args("00000000")),
             None,
             None,
         );
@@ -4049,7 +4069,7 @@ decision = "allow"
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:mainnet",
-            &claim_policy_args("00000000"),
+            &serde_json::Value::Object(claim_policy_args("00000000")),
             None,
             None,
         ) else {
@@ -4087,7 +4107,7 @@ decision = "allow"
                 "stellar_pay",
                 ToolValueKind::MovesValue,
                 "stellar:mainnet",
-                &pay_policy_args(50, "native", PARITY_DEST_G),
+                &serde_json::Value::Object(pay_policy_args(50, "native", PARITY_DEST_G)),
                 None,
                 None,
             )
@@ -4146,7 +4166,8 @@ decision = "allow"
             },
             "alice".to_owned(),
         );
-        let pay_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let pay_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let trade_args = serde_json::json!({ "from_address": PARITY_DEST_G });
         let value_moving = || {
             evaluate_value_moving_policy(
@@ -4372,7 +4393,7 @@ decision = "allow"
                 "stellar_pay",
                 ToolValueKind::MovesValue,
                 "stellar:testnet",
-                &pay_policy_args(101, "native", PARITY_DEST_G),
+                &serde_json::Value::Object(pay_policy_args(101, "native", PARITY_DEST_G)),
                 "pay",
                 None,
                 None,

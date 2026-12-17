@@ -80,9 +80,10 @@ use crate::common::{render, resolve_profile_name};
 
 use super::audit_emit::emit_keyring_key_written;
 
-/// The most bytes read from standard input: the value limit plus a `\r\n`
-/// line end and one byte, so a longer input is known to be too long without
-/// decoding it.
+/// The largest raw standard-input length accepted before rejection: the value
+/// limit plus a `\r\n` line end and one trailing byte. `read_value` reads into
+/// a buffer of `MAX_INPUT_BYTES + 1` bytes so any longer input is detected as
+/// overlong without decoding it.
 pub(crate) const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
 
 /// The RPC role whose provider record and credential the command sets.

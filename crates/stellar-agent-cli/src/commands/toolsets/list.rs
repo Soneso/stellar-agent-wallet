@@ -1,7 +1,7 @@
 //! `toolsets list` subcommand.
 //!
 //! Canonical scriptable enumeration of installed toolsets and their declared
-//! actions.  Emits JSON (not parsed from `--help`).
+//! actions.  Emits one JSON envelope.
 //!
 //! Only toolsets whose install record verifies under the installation's
 //! toolset pin key are listed; a record that does not verify is skipped with

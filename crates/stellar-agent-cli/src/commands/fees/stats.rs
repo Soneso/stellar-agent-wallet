@@ -10,7 +10,7 @@ use stellar_agent_network::{
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::profile_access::load_profile_reconciled;
-use crate::common::render::{exit_code_after_output, render_json, sanitize_for_table};
+use crate::common::render::{exit_code_after_output, render_json, write_table_error};
 use crate::render::table::render_fee_stats_table;
 
 /// Arguments for `stellar-agent fees stats`.
@@ -33,18 +33,16 @@ pub struct FeesStatsArgs {
 pub async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
         Ok(endpoint) => endpoint,
-        Err(err) => return print_error(&Envelope::<()>::err(&err), args.output),
+        Err(err) => return print_error(&err, args.output),
     };
 
     match read_fee_statistics(endpoint).await {
-        Ok(view) => print_success(&Envelope::ok(view), args.output),
-        Err(FeeReadCompositionError::Client(err)) => print_error(
-            &Envelope::<()>::err(&err.into_wallet_error("--rpc-url")),
-            args.output,
-        ),
+        Ok(view) => print_success(view, args.output),
+        Err(FeeReadCompositionError::Client(err)) => {
+            print_error(&err.into_wallet_error("--rpc-url"), args.output)
+        }
         Err(FeeReadCompositionError::Fetch(err)) => {
-            let wallet_err = WalletError::Network(err);
-            print_error(&Envelope::<()>::err(&wallet_err), args.output)
+            print_error(&WalletError::Network(err), args.output)
         }
     }
 }
@@ -85,46 +83,45 @@ fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     })
 }
 
-fn print_success(envelope: &Envelope<FeeStatsView>, format: OutputFormat) -> i32 {
+fn print_success(view: FeeStatsView, format: OutputFormat) -> i32 {
     match format {
-        OutputFormat::Table => print_success_table_to(&mut std::io::stdout().lock(), envelope),
+        OutputFormat::Table => print_success_table_to(&mut std::io::stdout().lock(), &view),
         _ => {
-            render_json(envelope);
+            render_json(&Envelope::ok(view));
             0
         }
     }
 }
 
-fn print_success_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<FeeStatsView>) -> i32 {
-    if let Some(view) = &envelope.data {
-        return exit_code_after_output(
-            writeln!(out, "{}", render_fee_stats_table(view)).and_then(|()| out.flush()),
-            0,
-        );
-    }
-    0
+fn print_success_table_to(out: &mut dyn std::io::Write, view: &FeeStatsView) -> i32 {
+    exit_code_after_output(
+        writeln!(out, "{}", render_fee_stats_table(view)).and_then(|()| out.flush()),
+        0,
+    )
 }
 
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) -> i32 {
+fn print_error(err: &WalletError, format: OutputFormat) -> i32 {
     match format {
-        OutputFormat::Table => print_error_table_to(&mut std::io::stdout().lock(), envelope),
+        OutputFormat::Table => {
+            print_error_table_to(&mut std::io::stdout().lock(), err.code(), &err.message())
+        }
         _ => {
-            render_json(envelope);
+            render_json(&Envelope::<()>::err(err));
             1
         }
     }
 }
 
-fn print_error_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> i32 {
-    exit_code_after_output(print_error_table(out, envelope), 1)
+fn print_error_table_to(out: &mut dyn std::io::Write, code: &str, message: &str) -> i32 {
+    exit_code_after_output(print_error_table(out, code, message), 1)
 }
 
-fn print_error_table(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> std::io::Result<()> {
-    if let Some(err) = &envelope.error {
-        let safe_msg = sanitize_for_table(&err.message);
-        writeln!(out, "Error: {} - {}", err.code, safe_msg).and_then(|()| out.flush())?;
-    }
-    Ok(())
+fn print_error_table(
+    out: &mut dyn std::io::Write,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    write_table_error(out, code, message, " - ")
 }
 
 #[cfg(test)]
@@ -485,32 +482,24 @@ mod tests {
     fn table_output_preserves_layout_and_exit_codes() {
         let view = sample_fee_stats_view();
         let expected = format!("{}\n", render_fee_stats_table(&view));
-        let success = Envelope::ok(view);
         let mut bytes = Vec::new();
-        assert_eq!(print_success_table_to(&mut bytes, &success), 0);
+        assert_eq!(print_success_table_to(&mut bytes, &view), 0);
         assert_eq!(bytes, expected.as_bytes());
 
         bytes.clear();
-        let mut no_data = success.clone();
-        no_data.data = None;
-        assert_eq!(print_success_table_to(&mut bytes, &no_data), 0);
-        assert!(bytes.is_empty());
-
-        let failure = Envelope::<()>::err_raw("test.code", "raw\u{1b}[31m\nmessage");
-        assert_eq!(print_error_table_to(&mut bytes, &failure), 1);
+        assert_eq!(
+            print_error_table_to(&mut bytes, "test.code", "raw\u{1b}[31m\nmessage"),
+            1
+        );
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
             "Error: test.code - raw[31mmessage\n"
         );
-
-        bytes.clear();
-        assert_eq!(print_error_table_to(&mut bytes, &Envelope::ok(())), 1);
-        assert!(bytes.is_empty());
     }
 
     #[test]
     fn table_success_write_or_flush_failure_exits_one() {
-        let success = Envelope::ok(sample_fee_stats_view());
+        let success = sample_fee_stats_view();
         struct WriteFail;
         impl std::io::Write for WriteFail {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -540,7 +529,7 @@ mod tests {
 
     #[test]
     fn table_error_write_or_flush_failure_exits_one() {
-        let failure = Envelope::<()>::err_raw("test.code", "message");
+        let (code, message) = ("test.code", "message");
         struct WriteFail;
         impl std::io::Write for WriteFail {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -564,23 +553,26 @@ mod tests {
         }
 
         assert_eq!(
-            print_error_table(&mut WriteFail, &failure)
+            print_error_table(&mut WriteFail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
         );
-        assert_eq!(print_error_table_to(&mut WriteFail, &failure), 1);
+        assert_eq!(print_error_table_to(&mut WriteFail, code, message), 1);
 
         let mut flush_fail = FlushFail { written: 0 };
         assert_eq!(
-            print_error_table(&mut flush_fail, &failure)
+            print_error_table(&mut flush_fail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
         );
         assert!(flush_fail.written > 0);
         let mut flush_fail_adapter = FlushFail { written: 0 };
-        assert_eq!(print_error_table_to(&mut flush_fail_adapter, &failure), 1);
+        assert_eq!(
+            print_error_table_to(&mut flush_fail_adapter, code, message),
+            1
+        );
         assert!(flush_fail_adapter.written > 0);
     }
 }

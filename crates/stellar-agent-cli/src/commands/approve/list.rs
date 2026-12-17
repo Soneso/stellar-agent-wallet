@@ -1,8 +1,8 @@
-//! `stellar-agent approve list` — enumerate pending approvals.
+//! `stellar-agent approve list`: enumerate pending approvals.
 //!
 //! Opens the profile-scoped pending-approvals store read-only and renders a
 //! snapshot of every entry via [`stellar_agent_core::approval::PendingApprovalView`].
-//! No keyring access and no network calls — this command only reads the
+//! No keyring access and no network calls: this command only reads the
 //! on-disk store.
 //!
 //! # Output (JSON envelope, default)
@@ -55,16 +55,12 @@ use clap::Args;
 use serde::Serialize;
 
 use stellar_agent_core::approval::view::format_trustline_limit;
-use stellar_agent_core::approval::{
-    ApprovalSummaryView, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView,
-    open_with_retry,
-};
+use stellar_agent_core::approval::{ApprovalSummaryView, PendingApprovalView};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
-use stellar_agent_core::timefmt;
+use stellar_agent_core::error::WalletError;
 
+use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
 use crate::common::render::{escape_for_terminal, render_json};
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 /// Arguments for `stellar-agent approve list`.
 ///
@@ -124,53 +120,24 @@ fn is_tombstone(view: &PendingApprovalView) -> bool {
 ///
 /// Returns `0` on success, `1` if the store cannot be opened.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: ListArgs) -> i32 {
-    let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-
-    // The name becomes a path component below without passing through the
-    // loader, so it is validated here: these two commands build the approval
-    // path directly and would otherwise write outside the data root.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile_name) {
-        let err = WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "profile",
-            reason: format!("the profile name is not a valid profile name: {reason}"),
-        });
-        render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
-
-    let store_path = match super::common::approval_store_dir() {
-        Ok(dir) => dir.join(format!("{profile_name}.toml")),
+    // An invalid profile name is reported as JSON in every output format.
+    let profile_name = match store_profile_name(args.profile.as_deref()) {
+        Ok(name) => name,
         Err(err) => {
-            print_error(&Envelope::<()>::err(&err), args.output);
+            render_json(&Envelope::<()>::err(&err));
             return 1;
         }
     };
-
-    let store = match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
-        Ok(s) => s,
-        Err(e) => {
-            let err = super::common::approval_store_open_error(&e);
-            print_error(&Envelope::<()>::err(&err), args.output);
-            return 1;
-        }
-    };
-
-    let now_ms = match timefmt::now_unix_ms() {
-        Ok(n) => n,
-        Err(e) => {
-            let err = WalletError::Approval(ApprovalFailure::ClockError {
-                detail: format!("system clock error: {e}"),
-            });
-            print_error(&Envelope::<()>::err(&err), args.output);
+    let opened =
+        open_profile_store(&profile_name).and_then(|store| Ok((store, approval_now_unix_ms()?)));
+    let (store, now_ms) = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
+            print_error(&err, args.output);
             return 1;
         }
     };
@@ -189,13 +156,13 @@ pub async fn run(args: ListArgs) -> i32 {
         "approval list completed"
     );
 
-    let envelope = Envelope::ok(ListData {
+    let data = ListData {
         profile: super::common::saved_profile_name(profile_name),
         pending,
         resolved,
         expired_count,
-    });
-    print_success(&envelope, args.output, now_ms, args.include_expired);
+    };
+    print_success(data, args.output, now_ms, args.include_expired);
     0
 }
 
@@ -232,26 +199,17 @@ fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
     lines.join("\n")
 }
 
-fn print_success(
-    envelope: &Envelope<ListData>,
-    format: OutputFormat,
-    now_ms: u64,
-    include_expired: bool,
-) {
+fn print_success(data: ListData, format: OutputFormat, now_ms: u64, include_expired: bool) {
     match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(data) = &envelope.data {
-                let table = render_table(data, now_ms, include_expired);
-                #[cfg(test)]
-                RENDERED_TABLES.with(|tables| tables.borrow_mut().push(table.clone()));
-                println!("{table}");
-            }
+        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
+        OutputFormat::Table => {
+            let table = render_table(&data, now_ms, include_expired);
+            #[cfg(test)]
+            RENDERED_TABLES.with(|tables| tables.borrow_mut().push(table.clone()));
+            println!("{table}");
         }
-        // `OutputFormat` is `#[non_exhaustive]`; unrecognised future variants
-        // fall back to JSON rather than silently joining the table branch.
-        _ => render_json(envelope),
+        // Every format other than table, including any later one, renders JSON.
+        _ => render_json(&Envelope::ok(data)),
     }
 }
 
@@ -262,17 +220,14 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
+fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(err) = &envelope.error {
-                let safe_msg = escape_for_terminal(&err.message);
-                println!("Error: {} — {}", err.code, safe_msg);
-            }
+        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
+        OutputFormat::Table => {
+            let safe_msg = escape_for_terminal(&err.message());
+            println!("Error: {} — {}", err.code(), safe_msg);
         }
-        _ => render_json(envelope),
+        _ => render_json(&Envelope::<()>::err(err)),
     }
 }
 
@@ -303,8 +258,12 @@ fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
         .as_deref()
         .map(|reason| format!("  reason: {}", escape_for_terminal(reason)))
         .unwrap_or_default();
-    format!("{nonce}  {kind:<24}  {summary}{reason}  {expiry}")
+    format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}  {expiry}")
 }
+
+/// Width of the kind column in `--output table` rows. Every approval kind
+/// name is shorter (the longest has 22 characters), so the summaries line up.
+const KIND_COLUMN_WIDTH: usize = 24;
 
 /// The base-account note of a muxed destination, or nothing without one.
 fn base_account_note(base: Option<&str>) -> String {
@@ -432,8 +391,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             tx_hash_redacted,
             outcome,
         } => format!("spent ({original_kind_name}) on {tx_hash_redacted}, outcome {outcome}"),
-        // `ApprovalSummaryView` is `#[non_exhaustive]`; a future variant
-        // falls back to the entry's own kind name rather than failing to build.
+        // Any other summary variant renders the entry's own kind name.
         _ => format!("({} entry)", view.kind_name),
     }
 }
@@ -551,6 +509,39 @@ mod tests {
         assert_eq!(rendered[0]["data"]["pending"], serde_json::json!([]));
         assert_eq!(rendered[0]["data"]["resolved"], serde_json::json!([]));
         assert_eq!(rendered[0]["data"]["expired_count"], 0);
+
+        // An unreadable clock refuses through the format-aware error renderer.
+        let clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "system clock is before UNIX_EPOCH".to_owned(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let args = ListArgs {
+            profile: Some(profile.to_owned()),
+            output: OutputFormat::Json,
+            include_expired: false,
+        };
+        assert_eq!(run(args).await, 1);
+        drop(clock);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["error"]["code"], "approval.clock_error");
+
+        // An invalid profile name is reported as JSON even in table format.
+        let args = ListArgs {
+            profile: Some("../escape".to_owned()),
+            output: OutputFormat::Table,
+            include_expired: false,
+        };
+        assert_eq!(run(args).await, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["error"]["code"], "validation.config_invalid");
     }
 
     #[tokio::test]
@@ -569,7 +560,7 @@ mod tests {
         let profile = "__stellar_agent_approve_test_list_populated";
         let path = dir.join(format!("{profile}.toml"));
 
-        let now_ms = timefmt::now_unix_ms().unwrap();
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let pending_nonce;
         let rejected_nonce;
         let consumed_nonce;
@@ -649,7 +640,7 @@ mod tests {
         let profile = "__stellar_agent_approve_test_list_expired_filter";
         let path = dir.join(format!("{profile}.toml"));
 
-        let now_ms = timefmt::now_unix_ms().unwrap();
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store.insert(make_payment_entry(1), now_ms).unwrap(); // TTL=1ms
@@ -924,27 +915,27 @@ mod tests {
         assert!(expired_rejected.expired);
 
         let expected_live_pending = format!(
-            "{}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
             live_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_expired_pending = format!(
-            "{}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)",
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
-            "{}  {:<24}  spent (PaymentSimulated) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (PaymentSimulated) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
             live_consumed.approval_nonce, "Consumed"
         );
         let expected_expired_consumed = format!(
-            "{}  {:<24}  spent (PaymentSimulated) on {expired_tx_redacted}, outcome confirmed  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (PaymentSimulated) on {expired_tx_redacted}, outcome confirmed  (expired)",
             expired_consumed.approval_nonce, "Consumed"
         );
         let expected_live_rejected = format!(
-            "{}  {:<24}  rejected (PaymentSimulated)  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (PaymentSimulated)  (expires in 1m00s)",
             live_rejected.approval_nonce, "Rejected"
         );
         let expected_expired_rejected = format!(
-            "{}  {:<24}  rejected (PaymentSimulated)  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (PaymentSimulated)  (expired)",
             expired_rejected.approval_nonce, "Rejected"
         );
 
@@ -1666,6 +1657,10 @@ mod tests {
         assert!(!line.contains("base account"), "{line}");
         assert!(
             run.contains(&format!("  Destination:       {CONSENT_G}\n")),
+            "{run}"
+        );
+        assert!(
+            run.contains(&format!("  Package SHA-256:   {}\n", "d".repeat(12))),
             "{run}"
         );
         assert!(!run.contains("Base account"), "{run}");

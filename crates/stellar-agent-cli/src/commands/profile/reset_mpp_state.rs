@@ -5,6 +5,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_mpp::{MppAuthorizationStore, MppStateReset};
 
+use super::{key_ops::validate_nonblank_reason, profile_target};
 use crate::common::{
     profile_access::{load_profile_reconciled, profile_access_envelope},
     render,
@@ -34,29 +35,16 @@ pub(crate) struct ResetMppStateArgs {
 
 impl ResetMppStateArgs {
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
 pub(crate) fn run(args: &ResetMppStateArgs) -> i32 {
-    if args.reason.trim().is_empty() {
-        render::render_json(&Envelope::<()>::err_raw(
-            "validation.reason_empty",
-            "--reason must contain non-whitespace text",
-        ));
+    if let Err(envelope) = validate_nonblank_reason(&args.reason) {
+        render::render_json(&envelope);
         return 1;
     }
 
-    if !args.acknowledge {
-        render::render_json(&Envelope::<()>::err_raw(
-            "mpp.reset_acknowledgement_required",
-            "MPP state reset requires --acknowledge",
-        ));
-        return 1;
-    }
     let profile_name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(profile_name)) {
         Ok(profile) => profile,
@@ -83,7 +71,7 @@ pub(crate) fn run(args: &ResetMppStateArgs) -> i32 {
                 "discarded_generation": outcome.discarded_generation,
                 "carried_records": outcome.carried_records,
                 "carried_generation": outcome.carried_generation,
-                "stale_carry": outcome.stale_carry,
+                "stale_carry": outcome.stale_carry.is_some(),
                 "warnings": stale_carry_warning(&outcome).into_iter().collect::<Vec<_>>(),
                 "reason": args.reason,
             })));
@@ -99,12 +87,9 @@ pub(crate) fn run(args: &ResetMppStateArgs) -> i32 {
 /// The one-line warning for a carried snapshot the committed counter proves
 /// stale.
 fn stale_carry_warning(outcome: &MppStateReset) -> Option<String> {
-    if !outcome.stale_carry {
-        return None;
-    }
-    let carried = outcome.carried_generation?;
-    let committed = outcome.discarded_generation?;
+    let stale = outcome.stale_carry?;
     Some(format!(
-        "carried MPP snapshot generation {carried} is older than committed generation {committed}; records written after it are lost"
+        "carried MPP snapshot generation {} is older than committed generation {}; records written after it are lost",
+        stale.carried_generation, stale.committed_generation
     ))
 }

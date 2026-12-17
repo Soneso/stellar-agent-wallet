@@ -2,15 +2,15 @@
 //!
 //! Parent module for all account-management subcommands. Currently contains:
 //!
-//! - [`create`] — create a new Stellar account on-chain via sponsored
+//! - [`create`]: create a new Stellar account on-chain via sponsored
 //!   `CreateAccount` op or via Friendbot (testnet only).
-//! - [`deploy_c`] — deploy a new OpenZeppelin smart-account (C-account)
+//! - [`deploy_c`]: deploy a new OpenZeppelin smart-account (C-account)
 //!   contract instance via Soroban `CreateContractV2`.
 //!
 //! # Dispatch
 //!
 //! [`AccountsArgs`] is a `clap` [`Args`] struct with a nested [`AccountsSubcommand`]
-//! enum. The top-level [`crate::main`] function routes `Commands::Accounts(args)`
+//! enum. The top-level [`crate::async_main`] function routes `Commands::Accounts(args)`
 //! to [`run`], which delegates to the appropriate subcommand handler.
 
 pub mod create;
@@ -66,10 +66,6 @@ pub enum AccountsSubcommand {
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -86,12 +82,9 @@ impl AccountsArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    ///
-    /// `accounts create` carries a clap default on its own `--profile`, so its
-    /// arm returns that value rather than `None`.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             AccountsSubcommand::Create(a) => a.profile.as_deref(),

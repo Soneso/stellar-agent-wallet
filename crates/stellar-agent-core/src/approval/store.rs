@@ -128,13 +128,13 @@ use super::subject::SubjectKind;
 pub const DEFAULT_TTL_MS: u64 = 86_400_000;
 
 /// The payee, the amount and the token contract of an x402 transfer.
-pub(super) struct X402TransferTerms {
+pub struct X402TransferTerms {
     /// The `to` address.
-    pub(super) payee: String,
+    pub payee: String,
     /// The transferred amount in the token's base units.
-    pub(super) amount: i128,
+    pub amount: i128,
     /// The token contract address.
-    pub(super) asset: String,
+    pub asset: String,
 }
 
 /// The terms of `root` when its root call is `transfer(from, to, amount)`
@@ -143,7 +143,7 @@ pub(super) struct X402TransferTerms {
 ///
 /// Only the root call's function name and arguments are checked. The
 /// sub-invocations of `root` are not inspected.
-pub(super) fn x402_transfer_terms(
+pub fn x402_transfer_terms(
     root: &stellar_xdr::SorobanAuthorizedInvocation,
 ) -> Option<X402TransferTerms> {
     use stellar_xdr::{ScVal, SorobanAuthorizedFunction};

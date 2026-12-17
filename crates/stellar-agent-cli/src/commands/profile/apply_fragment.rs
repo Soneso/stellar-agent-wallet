@@ -2,12 +2,12 @@
 
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
 use clap::Args;
 use std::io::Read as _;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::{
+    ResolvedProfileName,
     loader::{ProfileFragmentError, apply_fragment_on_disk, default_profile_dir},
     schema::{Profile, ProviderRole},
 };
@@ -81,7 +81,7 @@ fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
 fn refused(code: &str, envelope: &Envelope<()>) -> i32 {
     eprintln!("refused: {code}");
     render_json(envelope);
-    65
+    super::INVALID_INPUT_EXIT_CODE
 }
 
 fn io_failed() -> i32 {
@@ -91,7 +91,7 @@ fn io_failed() -> i32 {
 
 /// Loads the current profile, applies standard input, and reports the credential roles.
 pub fn run(args: &ApplyFragmentArgs) -> i32 {
-    if let Err(error) = load_profile_reconciled(&resolve_profile_name(Some(&args.profile))) {
+    if let Err(error) = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile)) {
         render_json(&profile_access_envelope(&error));
         return 1;
     }
@@ -207,7 +207,7 @@ mod tests {
         ] {
             assert_eq!(
                 report(apply_fragment_on_disk("main", dir.path(), &fragment, None)),
-                65
+                super::super::INVALID_INPUT_EXIT_CODE
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -248,7 +248,7 @@ mod tests {
         ] {
             assert_eq!(
                 report(apply_fragment_on_disk("main", dir.path(), fragment, None)),
-                65
+                super::super::INVALID_INPUT_EXIT_CODE
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }

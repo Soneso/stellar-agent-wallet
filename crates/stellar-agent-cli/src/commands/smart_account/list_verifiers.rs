@@ -165,8 +165,7 @@ impl ListVerifiersResult {
             .iter()
             .map(|entry| {
                 let wasm_hash_first8 = wasm_hash_first8_hex(&entry.wasm_hash);
-                let wasm_hash_full: String =
-                    entry.wasm_hash.iter().map(|b| format!("{b:02x}")).collect();
+                let wasm_hash_full = hex::encode(entry.wasm_hash);
 
                 match &entry.audit_status {
                     VerifierAuditStatus::Audited {
@@ -339,16 +338,11 @@ pub async fn run(args: &ListVerifiersArgs) -> i32 {
     let result = ListVerifiersResult::from_allowlist();
 
     match args.output {
-        OutputFormat::Json => {
-            let envelope = Envelope::ok(result);
-            render_json(&envelope);
-            0
-        }
         OutputFormat::Table => {
             result.render_table();
             0
         }
-        // Forward-compat: unknown future OutputFormat variants fall back to JSON.
+        // JSON and any other format render the JSON envelope.
         _ => {
             let envelope = Envelope::ok(result);
             render_json(&envelope);
@@ -575,6 +569,20 @@ mod tests {
         assert_eq!(legacy.attested_at.as_deref(), Some("2025-11-01"));
         assert!(legacy.auditor.is_none());
         assert!(legacy.audited_at.is_none());
+    }
+
+    /// `--output json` renders the allowlist envelope.
+    #[tokio::test]
+    async fn run_renders_the_allowlist_envelope_as_json() {
+        let _ = crate::common::render::take_rendered_for_test();
+        let code = run(&ListVerifiersArgs {
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "one envelope: {rendered:?}");
+        assert_eq!(rendered[0]["data"]["entry_count"], VERIFIER_ALLOWLIST.len());
     }
 
     #[test]

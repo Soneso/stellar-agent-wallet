@@ -75,7 +75,8 @@ fn store_failure(error: &WindowStoreError) -> RevocationFailure {
 trait RevocationCalls {
     fn lookup(&mut self, nonce: &str) -> Result<ApprovalView, RevocationFailure>;
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure>;
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure>;
+    /// Appends the revocation row; `revoke_with` reports any failure itself.
+    fn append(&mut self, entry: AuditEntry) -> Result<(), ()>;
     /// Releases the consent evidence of the committed revoked `record`.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError>;
 }
@@ -191,22 +192,16 @@ impl RevocationCalls for &DurableRevocations {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
+    fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
         let writer = match &self.writer {
             Some(writer) => writer.clone(),
             None => {
                 open_audit_writer(&self.profile, ProfileOrigin::Persisted, &self.name)
-                    .map_err(|_| {
-                        failure("audit.append_failed", "The audit writer is unavailable.")
-                    })?
+                    .map_err(|_| ())?
                     .0
             }
         };
-        writer
-            .lock()
-            .map_err(|_| failure("audit.append_failed", "The audit writer is unavailable."))?
-            .append(entry)
-            .map_err(|_| failure("audit.append_failed", "The audit row cannot be appended."))
+        writer.lock().map_err(|_| ())?.append(entry).map_err(|_| ())
     }
 
     /// Releases `record`'s evidence, then sweeps every other retained ended
@@ -275,7 +270,7 @@ impl RevocationCalls for HeldRevocations<'_> {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
+    fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
         RevocationCalls::append(&mut self.inner, entry)
     }
 
@@ -332,7 +327,7 @@ fn print_result(result: Result<RevocationView, RevocationFailure>, output: Outpu
 /// Revokes an existing durable approval in the selected profile.
 ///
 /// Returns zero for a view, including no-ops, and one for a refusal.
-pub async fn run(args: RevokeArgs) -> i32 {
+pub fn run(args: &RevokeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,
@@ -825,14 +820,9 @@ pub(super) mod tests {
     }
     /// Mints the audit chain key that CLI and serve audit writers require.
     pub(in crate::commands::approve) async fn mint_audit_key(name: &str) {
-        let args = crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
-        assert_eq!(
-            crate::commands::profile::rotate_audit_key::run(&args).await,
-            0
-        );
+        let args =
+            crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs::for_profile(name);
+        assert_eq!(crate::commands::profile::rotate_audit_key::run(&args), 0);
     }
 
     async fn dispatch(f: &Fixture, id: &str) -> i32 {
@@ -1185,17 +1175,18 @@ pub(super) mod tests {
             }
             RevocationCalls::revoke(&mut self.real, id)
         }
-        fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
+        fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
             self.calls.push("append");
             let nonce = self.real_nonce();
             assert_eq!(
-                RevocationCalls::lookup(&mut self.real, &nonce)?
+                RevocationCalls::lookup(&mut self.real, &nonce)
+                    .unwrap()
                     .record
                     .state,
                 ApprovalState::Revoked
             );
             if self.fail_append {
-                return Err(failure("audit.append_failed", "test append refusal"));
+                return Err(());
             }
             RevocationCalls::append(&mut self.real, entry)
         }

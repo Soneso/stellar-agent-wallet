@@ -153,8 +153,9 @@ pub(crate) fn network_context_for_command(
 /// The structural mainnet-write refusal for `chain`: `Some` on mainnet, `None`
 /// otherwise.
 ///
-/// The timelock writes, `vault`, `trade`, and `pool init` call
-/// this once their network context is built. The call precedes their keyring
+/// The smart-account write verbs (through their shared write entry),
+/// `vault`, `trade`, and `pool init` call this once their network context is
+/// built. The call precedes their keyring
 /// initialiser or signer resolution, so a mainnet profile is refused before
 /// signer access and any RPC request.
 pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {

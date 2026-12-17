@@ -210,21 +210,21 @@ impl ConfirmedOperatorEnrollment {
     ///
     /// # Errors
     ///
-    /// - [`OperatorEnrollmentConfirmationError::WrongPurpose`] for an
-    ///   operator credential ceremony.
-    /// - [`OperatorEnrollmentConfirmationError::CredentialInvalid`] when the
+    /// - [`MainnetCredentialExportError::WrongPurpose`] for an operator
+    ///   credential ceremony.
+    /// - [`MainnetCredentialExportError::CredentialInvalid`] when the
     ///   verified registration has no policy form.
     pub fn into_mainnet_policy_credential(
         self,
-    ) -> Result<MainnetApprovalCredential, OperatorEnrollmentConfirmationError> {
+    ) -> Result<MainnetApprovalCredential, MainnetCredentialExportError> {
         if self.purpose != EnrollmentPurpose::MainnetApproval {
-            return Err(OperatorEnrollmentConfirmationError::WrongPurpose);
+            return Err(MainnetCredentialExportError::WrongPurpose);
         }
         MainnetApprovalCredential::from_encoded(
             self.registration.credential_id_b64url(),
             &URL_SAFE_NO_PAD.encode(self.registration.public_key_sec1()),
         )
-        .map_err(|_| OperatorEnrollmentConfirmationError::CredentialInvalid)
+        .map_err(|_| MainnetCredentialExportError::CredentialInvalid)
     }
 
     /// Enrolls the confirmed credential into `store`, bound to
@@ -284,6 +284,12 @@ pub enum OperatorEnrollmentConfirmationError {
     /// The ceremony deadline passed before the code was confirmed.
     #[error("the enrollment ceremony expired before the code was confirmed")]
     Expired,
+}
+
+/// Why [`ConfirmedOperatorEnrollment::into_mainnet_policy_credential`]
+/// refused.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetCredentialExportError {
     /// The confirmed enrollment was requested for another purpose than the
     /// ceremony enrolled it for.
     #[error("The enrollment purpose does not match the requested export.")]
@@ -500,10 +506,10 @@ mod tests {
                 .unwrap()
                 .into_mainnet_policy_credential()
                 .unwrap_err(),
-            OperatorEnrollmentConfirmationError::WrongPurpose
+            MainnetCredentialExportError::WrongPurpose
         );
         assert_eq!(
-            OperatorEnrollmentConfirmationError::WrongPurpose.to_string(),
+            MainnetCredentialExportError::WrongPurpose.to_string(),
             "The enrollment purpose does not match the requested export."
         );
 

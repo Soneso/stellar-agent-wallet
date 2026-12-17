@@ -305,6 +305,16 @@ mod tests {
                 actual: 3
             }
         ));
+        for input in ["aabb".to_owned(), "a".repeat(63)] {
+            assert_eq!(
+                decode_hex32(&input),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: input.len()
+                }),
+                "{input}"
+            );
+        }
     }
 
     #[test]

@@ -11,9 +11,9 @@
 //! the subprocess suite does not name yet:
 //!
 //! - every production file under `src/` that calls a signer constructor also
-//!   calls `halt::ensure_not_halted(` or `ensure_cli_write_admitted(`,
-//!   except the files that define those
-//!   constructors;
+//!   calls `halt::ensure_not_halted(`, `ensure_cli_write_admitted(`, or the
+//!   smart-account `write_entry(`, which checks halt itself, except the files
+//!   that define those constructors;
 //! - in the multi-verb files `smart_account/rules.rs` and
 //!   `smart_account/signers.rs`, every function that loads the command
 //!   profile also calls the check, except the named read verbs.
@@ -47,6 +47,18 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
 /// The call form of the halt check.
 const HALT_CHECK: &str = "halt::ensure_not_halted(";
 
+/// The smart-account write entry, which checks the halt marker after the
+/// profile load and before the network context.
+const WRITE_ENTRY: &str = "write_entry(";
+
+/// Whether `line` checks the halt marker directly or through a helper that
+/// checks it.
+fn checks_halt(line: &str) -> bool {
+    line.contains(HALT_CHECK)
+        || line.contains("ensure_cli_write_admitted(")
+        || line.contains(WRITE_ENTRY)
+}
+
 /// Files that define the signer constructors; their callers hold the check.
 const DEFINITION_FILES: &[&str] = &[
     "commands/smart_account/common.rs",
@@ -59,13 +71,13 @@ const MULTI_VERB_FILES: &[&str] = &[
     "commands/smart_account/signers.rs",
 ];
 
-/// Read verbs in the multi-verb files: they build no signer.
+/// Read verbs in the multi-verb files: they build no signer. `read_context`
+/// is the shared setup of `signers list` and `signers refresh`.
 const READ_VERBS: &[(&str, &str)] = &[
     ("commands/smart_account/rules.rs", "get_run"),
     ("commands/smart_account/rules.rs", "verify_pins_run"),
     ("commands/smart_account/rules.rs", "get_spending_limit_run"),
-    ("commands/smart_account/signers.rs", "list_run"),
-    ("commands/smart_account/signers.rs", "refresh_run"),
+    ("commands/smart_account/signers.rs", "read_context"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -205,10 +217,7 @@ fn every_signer_building_file_checks_the_halt_marker() {
             continue;
         }
         signer_files.push(name.clone());
-        if !lines
-            .iter()
-            .any(|line| line.contains(HALT_CHECK) || line.contains("ensure_cli_write_admitted("))
-        {
+        if !lines.iter().any(|line| checks_halt(line)) {
             violations.push(format!(
                 "{name}: builds a signer and never checks the halt marker"
             ));
@@ -233,10 +242,9 @@ fn every_write_verb_in_the_multi_verb_files_checks_the_halt_marker() {
         let source = std::fs::read_to_string(root.join(file)).expect("source reads");
         let lines = production_lines(&source);
         for (function, body) in top_level_functions(&lines) {
-            if !body
-                .iter()
-                .any(|line| line.contains("load_command_profile("))
-            {
+            if !body.iter().any(|line| {
+                line.contains("load_profile_or_synthesize_testnet(") || line.contains(WRITE_ENTRY)
+            }) {
                 continue;
             }
             if READ_VERBS.contains(&(file, function.as_str())) {
@@ -244,9 +252,7 @@ fn every_write_verb_in_the_multi_verb_files_checks_the_halt_marker() {
                 continue;
             }
             checked += 1;
-            if !body.iter().any(|line| {
-                line.contains(HALT_CHECK) || line.contains("ensure_cli_write_admitted(")
-            }) {
+            if !body.iter().any(|line| checks_halt(line)) {
                 violations.push(format!(
                     "{file}::{function} loads the profile and never checks the halt marker"
                 ));
@@ -262,5 +268,26 @@ fn every_write_verb_in_the_multi_verb_files_checks_the_halt_marker() {
     assert_eq!(
         checked, 13,
         "seven rules and six signers write verbs load the profile; a change in this number means a verb was added or removed"
+    );
+}
+
+/// The smart-account `write_entry` checks the halt marker after the profile
+/// load and before the network context, so a verb that calls it checks the
+/// marker before its keyring, signer, and any RPC request.
+#[test]
+fn the_smart_account_write_entry_checks_the_halt_marker() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = std::fs::read_to_string(root.join("commands/smart_account/common.rs"))
+        .expect("common source");
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        "commands/smart_account/common.rs",
+        &source,
+        "pub(super) fn write_entry(",
+        &[
+            "load_profile_or_synthesize_testnet(",
+            HALT_CHECK,
+            "network_context_for_command(",
+            "mainnet_write_refusal(",
+        ],
     );
 }

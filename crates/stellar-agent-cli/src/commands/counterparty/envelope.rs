@@ -40,7 +40,7 @@ pub(crate) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> 
         CounterpartyError::KeyMatchesOwnerPublicKey => "validation.key_matches_owner_public_key",
         CounterpartyError::InstallationKeyCoordinate => "validation.installation_key_coordinate",
         CounterpartyError::Io { .. } => "counterparty.io",
-        // Non-exhaustive match — new variants map to the generic code.
+        // Non-exhaustive match; unlisted variants map to the generic code.
         _ => "counterparty.unknown",
     };
     Envelope::err_raw(code, err.to_string())

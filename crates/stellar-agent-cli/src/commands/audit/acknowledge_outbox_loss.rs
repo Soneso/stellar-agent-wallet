@@ -16,7 +16,7 @@ use stellar_agent_core::{
     audit_log::{AuditWriter, BindingCheck, OutboxLossReport, RevokedCounts, WriterError},
     envelope::Envelope,
     error::{AuthError, InternalError, WalletError},
-    profile::{ResolvedProfileName, schema::Profile},
+    profile::schema::Profile,
 };
 use stellar_agent_network::keyring::{
     KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
@@ -24,7 +24,7 @@ use stellar_agent_network::keyring::{
 
 use crate::commands::approve::{approval_store_dir, approval_store_open_error};
 use crate::commands::profile::audit_emit::load_audit_hmac_key;
-use crate::common::{profile_access::load_profile_reconciled, render};
+use crate::common::render;
 
 /// Arguments for acknowledging an outbox loss.
 #[derive(Debug, Args)]
@@ -54,7 +54,11 @@ struct AcknowledgementResult {
 /// Runs the acknowledgement and renders its result. Returns 1 on refusal.
 pub async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
     let result = (|| {
-        let profile = load_profile(&args.profile)?;
+        let profile = super::load_profile!(
+            &args.profile,
+            "stellar_agent::commands::audit::acknowledge_outbox_loss",
+            "profile access refused for audit acknowledge-outbox-loss"
+        )?;
         init_platform_keyring_store()?;
         let approvals = approval_store_dir()?.join(format!("{}.toml", args.profile));
         let grants = default_toolset_grants_path(&args.profile)
@@ -71,15 +75,6 @@ pub async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
             1
         }
     }
-}
-
-/// Loads the named profile, reconciled, mapping the failure into the CLI
-/// envelope model.
-fn load_profile(profile_name: &str) -> Result<Profile, WalletError> {
-    load_profile_reconciled(&ResolvedProfileName::from_flag(profile_name)).map_err(|e| {
-        tracing::debug!(error = %e, "profile access refused for audit acknowledge-outbox-loss");
-        e.to_wallet_error()
-    })
 }
 
 fn acknowledge(
@@ -152,11 +147,10 @@ fn revoke_permissions(
                 )
                 && (entry.attestation_blob_b64.is_some() || entry.passkey_assertion.is_some())
         });
-        if decided
-            && approvals
+        if decided {
+            approvals
                 .remove(&view.approval_nonce)
-                .map_err(|e| approval_store_open_error(&e))?
-        {
+                .map_err(|e| approval_store_open_error(&e))?;
             revoked.approvals += 1;
         }
     }
@@ -908,6 +902,32 @@ mod tests {
         assert!(approvals.get(&passkey.approval_nonce).is_none());
         assert!(approvals.get(&expired.approval_nonce).is_some());
         assert!(approvals.get(&consumed.approval_nonce).is_some());
+    }
+
+    /// The refusal event for an absent profile names the verb under the
+    /// verb's log target and never the requested profile name. The loader
+    /// receives the requested name, not the default one.
+    #[test]
+    #[serial_test::serial]
+    fn absent_profile_refusal_log_omits_the_requested_name() {
+        use crate::common::refusal_log_fixture::{
+            ABSENT_PROFILE_MARKER, assert_refusal_omits_requested_profile,
+            capture_absent_profile_refusal, write_malformed_default_profile,
+        };
+        let (code, logs) = capture_absent_profile_refusal(|home| {
+            write_malformed_default_profile(home);
+            let args = AcknowledgeOutboxLossArgs {
+                profile: ABSENT_PROFILE_MARKER.to_owned(),
+                reason: "lost".to_owned(),
+            };
+            async move { run(&args).await }
+        });
+        assert_refusal_omits_requested_profile(
+            code,
+            &logs,
+            "stellar_agent::commands::audit::acknowledge_outbox_loss: profile access refused for \
+             audit acknowledge-outbox-loss",
+        );
     }
 
     /// A rejection marker is never revoked, even one that still carries an

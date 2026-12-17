@@ -1,11 +1,11 @@
-//! `stellar-agent trustline` subcommand — stablecoin `ChangeTrust` verb.
+//! `stellar-agent trustline` subcommand: stablecoin `ChangeTrust` verb.
 //!
 //! # What this command does
 //!
 //! Builds, signs, and submits a Stellar `ChangeTrust` classic transaction.
 //! Enforces the full ordered trust gate before signing:
 //!
-//! 1. `resolve_denomination` — USDT hard-refusal + known-lookalike denylist +
+//! 1. `resolve_denomination`: USDT hard-refusal + known-lookalike denylist +
 //!    pinned-issuer-mismatch + unpinned-bare-code.
 //! 2. Endpoint identity check on the one client that every later read and the
 //!    send use, under the pre-send budget
@@ -97,6 +97,7 @@ use keyring_core::Entry as KeyringEntry;
 use serde_json::json;
 use stellar_agent_network::NetworkContext;
 
+use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::approval::{
@@ -284,8 +285,8 @@ where
     let profile_name = resolved.name.clone();
 
     // ── Load profile ──────────────────────────────────────────────────────────
-    // Reconciled in the CALLER of the injected loader: a check placed inside
-    // the closure would be bypassed by every test that supplies its own.
+    // Reconciliation runs here after every injected loader result, including
+    // test loaders.
     //
     // A load failure keeps this verb's own `trustline.profile_load_failed`
     // code. The protected refusals keep their typed codes: a protected
@@ -354,15 +355,8 @@ where
     let chain_id = context.chain_id.caip2_str();
 
     // ── Validate G-strkey ─────────────────────────────────────────────────────
-    if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&args.from) {
-        return write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "trustline.invalid_from",
-                format!("invalid from address (expected G-strkey): {err}"),
-            ),
-            1,
-        );
+    if let Err(envelope) = validate_from_address(&args.from) {
+        return write_envelope(out, &envelope, 1);
     }
     // Off mainnet a supplied business id is validated and echoed, and no
     // record exists.
@@ -370,40 +364,16 @@ where
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
 
-    // ── GATE 1: resolve_denomination (D3 ordered refusal) ────────────────────
-    let input = parse_denomination_input(&args.asset);
-    let resolved = match resolve_denomination(input, network_passphrase) {
+    // ── Denomination resolution ───────────────────────────────────────────────
+    let resolved = match resolve_trustline_asset(&args.asset, network_passphrase, Some(chain_id)) {
         Ok(r) => r,
-        Err(e) => {
-            tracing::info!(
-                subcommand = "trustline",
-                chain = %chain_id,
-                error = %e,
-                "denomination resolver refused trustline"
-            );
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw("trustline.denomination_refused", e.to_string()),
-                1,
-            );
-        }
+        Err(envelope) => return write_envelope(out, &envelope, 1),
     };
 
-    // ── GATE 2: Live issuer account fetch ──────────────────────────────────────
-    // A credential failure keeps its own code; a transport refusal of the
-    // URL keeps the trustline code.
-    let rpc_client = match context.primary_client() {
+    // ── Primary client and issuer account fetch ───────────────────────────────
+    let rpc_client = match init_primary_client(context.primary_client()) {
         Ok(c) => c,
-        Err(e) if is_credential_error(&e) => {
-            return write_envelope(out, &Envelope::<()>::err(&e), 1);
-        }
-        Err(e) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw("trustline.rpc_init_failed", e.to_string()),
-                1,
-            );
-        }
+        Err(envelope) => return write_envelope(out, &envelope, 1),
     };
 
     // The endpoint checks precede the issuer read: the issuer flags feed the
@@ -435,28 +405,13 @@ where
     // supplied as the policy gate's `identity_view`: its on-chain
     // `home_domain` is self-asserted, so feeding it to
     // `counterparty_allowlist` HOME_DOMAIN matching would let an issuer alias
-    // an allowlisted domain — see the MCP `stellar_trustline` twin. Flag
+    // an allowlisted domain (see the MCP `stellar_trustline` twin). Flag
     // booleans are third-party public facts; log freely.
-    let issuer_account_view: Option<AccountView> =
-        match fetch_account(&rpc_client, &resolved.issuer, &[]).await {
-            Ok(account_view) => {
-                let flags_opt = &account_view.account_flags;
-                tracing::info!(
-                    subcommand = "trustline",
-                    issuer = %redact_strkey_first5_last5(&resolved.issuer),
-                    auth_required = ?flags_opt.as_ref().map(|f| f.auth_required),
-                    auth_revocable = ?flags_opt.as_ref().map(|f| f.auth_revocable),
-                    auth_clawback_enabled = ?flags_opt.as_ref().map(|f| f.auth_clawback_enabled),
-                    "issuer flags fetched"
-                );
-                Some(account_view)
-            }
-            Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => None,
-            Err(error) => return write_envelope(out, &Envelope::<()>::err(&error), 1),
+    let (issuer_account_view, issuer_flags) =
+        match fetch_issuer_account(&rpc_client, &resolved.issuer, true).await {
+            Ok(fetched) => fetched,
+            Err(envelope) => return write_envelope(out, &envelope, 1),
         };
-    let issuer_flags: Option<AccountFlagsView> = issuer_account_view
-        .as_ref()
-        .and_then(|v| v.account_flags.clone());
 
     // Fetch the source for the envelope sequence and the policy's fallback view.
     // A matched balance floor supplies a separate observed source read.
@@ -499,6 +454,10 @@ where
 
     // ── Fee and unsigned ChangeTrust envelope ─────────────────────────────────
     // Built before the gate, so the policy counts the fee the envelope pays.
+    let fee_choice = match parse_trustline_fee_choice(args.classic_base.as_deref()) {
+        Ok(choice) => choice,
+        Err(envelope) => return write_envelope(out, &envelope, 1),
+    };
     let built = match build_change_trust(
         args,
         &profile,
@@ -506,6 +465,7 @@ where
         context.chain_id,
         &resolved,
         &source_account_view,
+        fee_choice,
     )
     .await
     {
@@ -517,7 +477,7 @@ where
         Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
     };
 
-    // ── GATE 4: Operator policy evaluation (args-path; mirrors the MCP
+    // ── Operator policy evaluation (args-path; mirrors the MCP
     // `stellar_trustline` twin, which derives its `Trustline` leg from the
     // dispatch args via `derive_value_class` rather than a typed builder) ────
     crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
@@ -665,11 +625,33 @@ struct TrustlineSubmitted {
     is_pinned: bool,
     tx_hash: String,
     ledger: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cross_check: Option<CrossCheckView>,
+    cross_check: CrossCheckView,
     /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_id: Option<String>,
+}
+
+impl TrustlineSubmitted {
+    fn new(
+        args: &TrustlineArgs,
+        asset: &ResolvedAsset,
+        tx_hash: String,
+        ledger: u32,
+        cross_check: CrossCheckView,
+    ) -> Self {
+        Self {
+            status: "submitted",
+            action: "change_trust",
+            code: asset.code.clone(),
+            issuer_redacted: redact_strkey_first5_last5(&asset.issuer),
+            limit_stroops: args.limit_stroops.map(|v| v.to_string()),
+            is_pinned: asset.is_pinned,
+            tx_hash,
+            ledger,
+            cross_check,
+            business_id: args.business_id.clone(),
+        }
+    }
 }
 
 /// Caps the built fee, obtains the cross-check witness of the source and the
@@ -745,10 +727,7 @@ where
     let expected_g = profile.mcp_signer_default.account.as_str();
     let signer_handle = enrolled_keyring_signer(profile_name, profile, expected_g, None)
         .await
-        .map_err(|e| {
-            let (code, message) = signer_load_failure_parts(&e);
-            Envelope::<()>::err_raw(code, message)
-        })?;
+        .map_err(|e| signer_load_failure_envelope(&e))?;
 
     // ── Sign envelope ─────────────────────────────────────────────────────────
     let signed_xdr = attach_signature(&envelope_xdr, &signer_handle, network_passphrase)
@@ -802,18 +781,13 @@ where
         "ChangeTrust tx submitted"
     );
 
-    Ok(TrustlineSubmitted {
-        status: "submitted",
-        action: "change_trust",
-        code: resolved.code.clone(),
-        issuer_redacted: redact_strkey_first5_last5(&resolved.issuer),
-        limit_stroops: args.limit_stroops.map(|v| v.to_string()),
-        is_pinned: resolved.is_pinned,
+    Ok(TrustlineSubmitted::new(
+        args,
+        resolved,
         tx_hash,
         ledger,
-        cross_check: Some(cross_check.view()),
-        business_id: args.business_id.clone(),
-    })
+        cross_check.view(),
+    ))
 }
 
 /// Preserves the no-send timeout envelope so callers can distinguish it from
@@ -845,13 +819,95 @@ struct BuiltTrustline {
 }
 
 /// The fee per operation a profile-default fee choice gives: the profile's
-/// configured fee, else 100 stroops, as the MCP helper
-/// `resolve_classic_fee_per_op_stroops` gives.
+/// configured fee, else [`DEFAULT_CLASSIC_FEE_STROOPS`], matching the MCP
+/// helper `resolve_classic_fee_per_op_stroops`.
 fn default_fee_per_op(profile: &Profile) -> u32 {
-    const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
     profile
         .classic_fee_per_op_stroops
         .unwrap_or(DEFAULT_CLASSIC_FEE_STROOPS)
+}
+
+/// Validates `--from` as a Stellar G-strkey.
+fn validate_from_address(from: &str) -> Result<(), Envelope<()>> {
+    stellar_strkey::ed25519::PublicKey::from_string(from)
+        .map(|_| ())
+        .map_err(|err| {
+            Envelope::<()>::err_raw(
+                "trustline.invalid_from",
+                format!("invalid from address (expected G-strkey): {err}"),
+            )
+        })
+}
+
+/// Parses and resolves the trustline asset denomination.
+fn resolve_trustline_asset(
+    asset: &str,
+    network_passphrase: &str,
+    log_chain: Option<&str>,
+) -> Result<ResolvedAsset, Envelope<()>> {
+    resolve_denomination(parse_denomination_input(asset), network_passphrase).map_err(|e| {
+        if let Some(chain_id) = log_chain {
+            tracing::info!(
+                subcommand = "trustline",
+                chain = %chain_id,
+                error = %e,
+                "denomination resolver refused trustline"
+            );
+        }
+        Envelope::<()>::err_raw("trustline.denomination_refused", e.to_string())
+    })
+}
+
+/// Maps primary-client construction errors: credential errors keep their own
+/// code, while transport URL refusals use `trustline.rpc_init_failed`.
+fn init_primary_client(
+    client_result: Result<StellarRpcClient, WalletError>,
+) -> Result<StellarRpcClient, Envelope<()>> {
+    match client_result {
+        Ok(c) => Ok(c),
+        Err(e) if is_credential_error(&e) => Err(Envelope::<()>::err(&e)),
+        Err(e) => Err(Envelope::<()>::err_raw(
+            "trustline.rpc_init_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+/// Fetches the issuer account view and extracts its flags, returning `None`
+/// when the issuer account does not exist on chain.
+async fn fetch_issuer_account(
+    client: &StellarRpcClient,
+    issuer: &str,
+    log_flags: bool,
+) -> Result<(Option<AccountView>, Option<AccountFlagsView>), Envelope<()>> {
+    let view = match fetch_account(client, issuer, &[]).await {
+        Ok(account_view) => {
+            if log_flags {
+                let flags_opt = &account_view.account_flags;
+                tracing::info!(
+                    subcommand = "trustline",
+                    issuer = %redact_strkey_first5_last5(issuer),
+                    auth_required = ?flags_opt.as_ref().map(|f| f.auth_required),
+                    auth_revocable = ?flags_opt.as_ref().map(|f| f.auth_revocable),
+                    auth_clawback_enabled = ?flags_opt.as_ref().map(|f| f.auth_clawback_enabled),
+                    "issuer flags fetched"
+                );
+            }
+            Some(account_view)
+        }
+        Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => None,
+        Err(error) => return Err(Envelope::<()>::err(&error)),
+    };
+    let flags = view.as_ref().and_then(|v| v.account_flags.clone());
+    Ok((view, flags))
+}
+
+/// Parses `--fee` and maps parse failures to `trustline.invalid_fee`.
+fn parse_trustline_fee_choice(
+    classic_base: Option<&str>,
+) -> Result<ClassicFeeChoice, Envelope<()>> {
+    parse_classic_fee_choice(classic_base)
+        .map_err(|e| Envelope::<()>::err_raw("trustline.invalid_fee", e.code().to_string()))
 }
 
 /// Resolves the fee and builds the unsigned `ChangeTrust` envelope of `from`
@@ -859,8 +915,8 @@ fn default_fee_per_op(profile: &Profile) -> u32 {
 ///
 /// # Errors
 ///
-/// `trustline.invalid_fee`, `trustline.fee_resolution_failed`,
-/// `trustline.asset_build_failed` or `trustline.envelope_build_failed`.
+/// `trustline.fee_resolution_failed`, `trustline.asset_build_failed`, or
+/// `trustline.envelope_build_failed`.
 async fn build_change_trust(
     args: &TrustlineArgs,
     profile: &Profile,
@@ -868,9 +924,8 @@ async fn build_change_trust(
     chain: stellar_agent_core::profile::caip2::Caip2,
     resolved: &ResolvedAsset,
     source: &AccountView,
+    fee_choice: ClassicFeeChoice,
 ) -> Result<BuiltTrustline, Envelope<()>> {
-    let fee_choice = parse_classic_fee_choice(args.classic_base.as_deref())
-        .map_err(|e| Envelope::<()>::err_raw("trustline.invalid_fee", e.code().to_string()))?;
     let fee_selection =
         resolve_classic_fee_selection(rpc_client, default_fee_per_op(profile), fee_choice)
             .await
@@ -938,7 +993,7 @@ fn clawback_gate(
     limit_stroops: Option<i64>,
     mainnet_policy: Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>,
 ) -> Result<TrustlinePreview, i32> {
-    // ── GATE 5: Wallet-controlled clawback opt-in lookup (HMAC-verified) ────
+    // ── Wallet-controlled clawback opt-in lookup (HMAC-verified) ─────────────
     //
     // `opt_in_present` is NOT a CLI flag; it is derived from the wallet-controlled
     // approval store only.
@@ -1012,7 +1067,7 @@ fn clawback_gate(
         }
     };
 
-    // ── GATE 6: Build trustline preview (includes clawback gate decision) ─────
+    // ── Build trustline preview (includes clawback gate decision) ─────────────
     let preview = TrustlinePreview::build(
         resolved.clone(),
         limit_stroops,
@@ -1020,16 +1075,14 @@ fn clawback_gate(
         opt_in_present,
     );
 
-    // ── GATE 7: Clawback gate decision (fail-closed) ──────────────────────────
+    // ── Clawback gate decision (fail-closed) ──────────────────────────────────
     //
     // RefuseWithWarning: `auth_clawback_enabled = true` and no VERIFIED opt-in.
     // Mint a `TrustlineClawbackOptIn` pending entry and tell the operator to run
     // `stellar-agent approve --id <nonce> --profile <name>`.  On the next trustline invocation the
     // HMAC-verified opt-in clears the gate.
     match &preview.gate_decision {
-        GateDecisionView::Proceed => {
-            // The gate passed; the preview is returned below.
-        }
+        GateDecisionView::Proceed => {}
         GateDecisionView::RefuseWithWarning { warning } => {
             tracing::info!(
                 subcommand = "trustline",
@@ -1215,7 +1268,7 @@ fn parse_denomination_input(asset: &str) -> DenominationInput {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Attestation key loader — for HMAC-verified opt-in gate
+// Attestation key loader (for HMAC-verified opt-in gate)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Loads the per-profile HMAC-SHA256 attestation key from the platform keyring.
@@ -1278,14 +1331,9 @@ fn load_attestation_key_for_verify(
     Ok(arr)
 }
 
-/// The keyring loader reports authentication errors under their own codes.
-/// The fallback uses `trustline.signer_load_failed` to name the verb for any other error.
-/// Both preserve the error message.
-fn signer_load_failure_parts(e: &WalletError) -> (&'static str, String) {
-    match e {
-        WalletError::Auth(_) => (e.code(), e.to_string()),
-        _ => ("trustline.signer_load_failed", e.to_string()),
-    }
+/// Renders a keyring signer-load error preserving its original code and message.
+fn signer_load_failure_envelope(e: &WalletError) -> Envelope<()> {
+    Envelope::<()>::err_raw(e.code(), e.to_string())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1326,28 +1374,12 @@ where
         Ok(dir) => dir,
         Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
     };
-    if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(&args.from) {
-        return write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "trustline.invalid_from",
-                format!("invalid from address (expected G-strkey): {err}"),
-            ),
-            1,
-        );
+    if let Err(envelope) = validate_from_address(&args.from) {
+        return write_envelope(out, &envelope, 1);
     }
-    let asset = match resolve_denomination(
-        parse_denomination_input(&args.asset),
-        context.network_passphrase(),
-    ) {
+    let asset = match resolve_trustline_asset(&args.asset, context.network_passphrase(), None) {
         Ok(asset) => asset,
-        Err(e) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw("trustline.denomination_refused", e.to_string()),
-                1,
-            );
-        }
+        Err(envelope) => return write_envelope(out, &envelope, 1),
     };
     // The reconcile pass below can settle, so the enablement verifies the
     // snapshot's primary and oracle hosts before any client is built; the
@@ -1365,18 +1397,9 @@ where
     };
 
     // One client serves every read, the resolver and the send.
-    let client = match context.primary_client() {
+    let client = match init_primary_client(context.primary_client()) {
         Ok(client) => client,
-        Err(e) if is_credential_error(&e) => {
-            return write_envelope(out, &Envelope::<()>::err(&e), 1);
-        }
-        Err(e) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw("trustline.rpc_init_failed", e.to_string()),
-                1,
-            );
-        }
+        Err(envelope) => return write_envelope(out, &envelope, 1),
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
     if let Err(e) = check_endpoint_identity(
@@ -1397,14 +1420,11 @@ where
         Ok(report) => report,
         Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
     };
-    let issuer_account_view = match fetch_account(&client, &asset.issuer, &[]).await {
-        Ok(view) => Some(view),
-        Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => None,
-        Err(error) => return write_envelope(out, &Envelope::<()>::err(&error), 1),
-    };
-    let issuer_flags: Option<AccountFlagsView> = issuer_account_view
-        .as_ref()
-        .and_then(|v| v.account_flags.clone());
+    let (issuer_account_view, issuer_flags) =
+        match fetch_issuer_account(&client, &asset.issuer, false).await {
+            Ok(fetched) => fetched,
+            Err(envelope) => return write_envelope(out, &envelope, 1),
+        };
     let requested = Asset::trustline_request(&asset.code, &asset.issuer);
     let source_account_view = match read_within_readiness_deadline(
         readiness_deadline,
@@ -1457,15 +1477,9 @@ where
         Ok(policy) => policy,
         Err(envelope) => return write_envelope(out, &envelope, 1),
     };
-    let fee_choice = match parse_classic_fee_choice(args.classic_base.as_deref()) {
+    let fee_choice = match parse_trustline_fee_choice(args.classic_base.as_deref()) {
         Ok(choice) => choice,
-        Err(e) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw("trustline.invalid_fee", e.code().to_string()),
-                1,
-            );
-        }
+        Err(envelope) => return write_envelope(out, &envelope, 1),
     };
     // The id is checked where the run first needs it, after every refusal
     // a run without one gives, so their codes stay.
@@ -1501,6 +1515,7 @@ where
         context.chain(),
         &asset,
         &source_account_view,
+        fee_choice,
     )
     .await
     {
@@ -1649,18 +1664,13 @@ where
         let SubmissionResult {
             tx_hash, ledger, ..
         } = submitted.result;
-        Ok(TrustlineSubmitted {
-            status: "submitted",
-            action: "change_trust",
-            code: asset.code.clone(),
-            issuer_redacted: redact_strkey_first5_last5(&asset.issuer),
-            limit_stroops: args.limit_stroops.map(|v| v.to_string()),
-            is_pinned: asset.is_pinned,
+        Ok(TrustlineSubmitted::new(
+            args,
+            &asset,
             tx_hash,
             ledger,
-            cross_check: Some(cross_check),
-            business_id: args.business_id.clone(),
-        })
+            cross_check,
+        ))
     }
     .await;
     render_trustline_outcome(out, preview_view, outcome)
@@ -1804,6 +1814,7 @@ pub(crate) mod tests {
             None,
             None,
         );
+        let fee_choice = parse_trustline_fee_choice(args.classic_base.as_deref()).unwrap();
         for limit in [None, Some(12345), Some(0)] {
             args.limit_stroops = limit;
             profile = bounds::profile(false, &args.from, "https://rpc.example");
@@ -1814,6 +1825,7 @@ pub(crate) mod tests {
                 profile.chain_id,
                 &resolved,
                 &source,
+                fee_choice,
             )
             .await
             .unwrap();
@@ -1825,6 +1837,7 @@ pub(crate) mod tests {
                 profile.chain_id,
                 &resolved,
                 &source,
+                fee_choice,
             )
             .await
             .unwrap();
@@ -1839,6 +1852,7 @@ pub(crate) mod tests {
             profile.chain_id,
             &resolved,
             &source,
+            fee_choice,
         )
         .await
         .err()
@@ -2095,6 +2109,9 @@ pub(crate) mod tests {
             ),
             "expected UsdtRefused, got: {err:?}"
         );
+        let env = resolve_trustline_asset("USDT", "Test SDF Network ; September 2015", None)
+            .expect_err("USDT must produce trustline.denomination_refused");
+        assert_eq!(env.error.unwrap().code, "trustline.denomination_refused");
     }
 
     #[test]
@@ -2356,7 +2373,12 @@ pub(crate) mod tests {
             is_pinned: preview.is_pinned,
             tx_hash: "ab".repeat(32),
             ledger: 7,
-            cross_check: None,
+            cross_check: CrossCheckView {
+                status: "skipped".to_owned(),
+                reason: Some("oracle_not_configured".to_owned()),
+                provider: None,
+                ledger: None,
+            },
             business_id: None,
         }
     }
@@ -2377,7 +2399,11 @@ pub(crate) mod tests {
         assert_eq!(data["status"], "submitted", "{envelope}");
         assert_eq!(data["tx_hash"], "ab".repeat(32), "{envelope}");
         assert_eq!(data["ledger"], 7, "{envelope}");
-        assert!(data.get("cross_check").is_none());
+        assert_eq!(
+            data["cross_check"],
+            json!({"status": "skipped", "reason": "oracle_not_configured"}),
+            "{envelope}"
+        );
         assert_eq!(data["preview"]["code"], "USDC", "{envelope}");
         assert_eq!(data["preview"]["issuer"], ONE_ENVELOPE_ISSUER, "{envelope}");
         assert_eq!(
@@ -2553,6 +2579,10 @@ pub(crate) mod tests {
                 .any(|m| m == "getFeeStats" || m == "sendTransaction"),
             "the fee parse fails before any later request: {methods:?}"
         );
+        let invalid_from = validate_from_address("not-a-g-strkey")
+            .expect_err("non-G-strkey must produce trustline.invalid_from");
+        assert_eq!(invalid_from.error.unwrap().code, "trustline.invalid_from");
+        assert!(validate_from_address(ONE_ENVELOPE_FROM).is_ok());
     }
 
     // ── Submit timeout ────────────────────────────────────────────────────────
@@ -2645,6 +2675,7 @@ pub(crate) mod tests {
             None,
             None,
         );
+        let fee_choice = parse_trustline_fee_choice(args.classic_base.as_deref()).unwrap();
         let built = build_change_trust(
             &args,
             &profile,
@@ -2652,9 +2683,11 @@ pub(crate) mod tests {
             stellar_agent_core::profile::caip2::Caip2::Testnet,
             &resolved,
             &source,
+            fee_choice,
         )
         .await
         .unwrap();
+        assert_eq!(built.fee_per_op, 100);
 
         let forwarded = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&forwarded);
@@ -2832,6 +2865,22 @@ pub(crate) mod tests {
             ["getNetwork"],
             "the endpoint check precedes the issuer read and every later read"
         );
+        let cred_err = init_primary_client(Err(WalletError::Auth(
+            stellar_agent_core::error::AuthError::KeyringNotFound {
+                cause: stellar_agent_core::error::KeyringMissingCause::MissingEntry,
+            },
+        )))
+        .err()
+        .expect("credential errors keep their own code");
+        assert_eq!(cred_err.error.unwrap().code, "auth.keyring_not_found");
+        let rpc_err =
+            init_primary_client(Err(WalletError::Network(NetworkError::RpcUnreachable {
+                url: "http://rpc.invalid".to_owned(),
+                reason: "invalid url".to_owned(),
+            })))
+            .err()
+            .expect("transport init errors map to trustline.rpc_init_failed");
+        assert_eq!(rpc_err.error.unwrap().code, "trustline.rpc_init_failed");
     }
 
     /// Runs a `USDC` trustline of the seeded profile `name` against `server`
@@ -2952,11 +3001,11 @@ pub(crate) mod tests {
 
     mod enrolled_failure_tests {
         use super::*;
-        use stellar_agent_core::error::{AuthError, NetworkError};
+        use stellar_agent_core::error::AuthError;
 
         #[test]
         fn signer_load_failure_codes() {
-            let cases: [(WalletError, &str); 5] = [
+            let cases: [(WalletError, &str); 4] = [
                 (
                     WalletError::Auth(AuthError::EnrolledSignerUnpinned {
                         profile: "mainnet".into(),
@@ -2984,15 +3033,12 @@ pub(crate) mod tests {
                     }),
                     "auth.keyring_platform_error",
                 ),
-                (
-                    WalletError::Network(NetworkError::AccountNotFound {
-                        account_id: "missing".into(),
-                    }),
-                    "trustline.signer_load_failed",
-                ),
             ];
             for (e, code) in cases {
-                assert_eq!(signer_load_failure_parts(&e), (code, e.to_string()));
+                let envelope = signer_load_failure_envelope(&e);
+                let err = envelope.error.expect("error envelope");
+                assert_eq!(err.code, code);
+                assert_eq!(err.message, e.to_string());
             }
         }
 
@@ -4242,7 +4288,7 @@ pub(crate) mod tests {
         const FEE_CROSSING_MARGIN: i64 = BALANCE - RESERVE - ADDED_RESERVE;
 
         /// The envelope fee of the one-operation trustline.
-        const TRUSTLINE_FEE: i64 = 100;
+        const TRUSTLINE_FEE: i64 = DEFAULT_CLASSIC_FEE_STROOPS as i64;
 
         /// The trustline opens a subentry on mainnet: at the raised reserve
         /// plus the fee it signs and sends, and one stroop under it refuses

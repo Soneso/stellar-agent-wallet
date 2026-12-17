@@ -298,7 +298,8 @@ impl MainnetSubmitted {
     }
 }
 
-/// How a refusal from the consent drain on is reported.
+/// How a refusal from the post-confirmation rebuild or readiness check on is
+/// reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderStage {
     /// The refusal came before a signature left the attach.
@@ -307,8 +308,8 @@ enum RenderStage {
     AfterSigning,
 }
 
-/// The step of [`authorize_and_submit`] a refusal came from, from the consent
-/// drain on.
+/// The step of [`authorize_and_submit`] a refusal came from, from the
+/// post-confirmation rebuild or readiness check on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PipelineStep {
     /// The consent drain before the signing key loads.
@@ -378,7 +379,8 @@ fn refusal_stage(step: PipelineStep) -> (RenderStage, Option<InvalidationStage>)
     }
 }
 
-/// Renders a mainnet refusal from the consent drain on.
+/// Renders a mainnet refusal from the post-confirmation rebuild or readiness
+/// check on.
 ///
 /// The envelope is the submit path's, so a policy denial keeps its
 /// `policy.deny.*` code and an unknown outcome keeps its details. A
@@ -555,7 +557,7 @@ async fn authorize_and_submit_inner(
     // during the passkey ceremony, whose store closes before recorder use.
     let summary = MainnetWriteSummary::from_envelope(unsigned_xdr, consumer, effective_cap)
         .map_err(|e| Envelope::<()>::err(&e))?
-        .with_ledger(ledger.clone());
+        .with_ledger(ledger);
     let store_path = approval_store_dir()
         .map_err(|e| Envelope::<()>::err(&e))?
         .join(format!("{name}.toml"));
@@ -580,11 +582,11 @@ async fn authorize_and_submit_inner(
     let canonical = match (operation, rebuild) {
         (Some(handle), Some(inputs)) => preparation_intent(handle, profile, &policy.verified)
             .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?
-            .map(|intent| (handle, intent, inputs)),
+            .map(|_intent| (handle, inputs)),
         _ => None,
     };
     let (rebuilt, post_consent_report) = match &canonical {
-        Some((handle, _intent, inputs)) => {
+        Some((handle, inputs)) => {
             let request = CanonicalRebuildRequest {
                 policy: &policy.verified,
                 client,
@@ -696,7 +698,7 @@ async fn authorize_and_submit_inner(
     // commit together, so a refused begin leaves no authorization to
     // invalidate.
     let (auth, attempt) = match &canonical {
-        Some((handle, _, _)) => {
+        Some((handle, _)) => {
             let pending = resolve_canonical_tx_sign(request)
                 .await
                 .map_err(resolver_refused)?;

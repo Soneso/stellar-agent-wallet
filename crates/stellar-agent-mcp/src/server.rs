@@ -513,18 +513,14 @@ fn profile_name_from_key_ref(profile: &Profile) -> Result<String, BuildRegistryE
         })
 }
 
-fn counterparty_cache_dir(profile_name: &str) -> Option<std::path::PathBuf> {
-    stellar_agent_core::profile::schema::canonical_data_root()
-        .ok()
-        .map(|root| root.join("counterparty").join(profile_name))
-}
-
 fn build_counterparty_resolver(profile: &Profile) -> Arc<dyn CounterpartyResolver> {
     let Ok(profile_name) = profile_name_from_key_ref(profile) else {
         tracing::debug!("counterparty resolver disabled: profile name derivation failed");
         return Arc::new(NoopCounterpartyResolver);
     };
-    let Some(cache_dir) = counterparty_cache_dir(&profile_name) else {
+    let Ok(cache_dir) =
+        stellar_agent_core::profile::schema::default_counterparty_cache_dir(&profile_name)
+    else {
         tracing::debug!("counterparty resolver disabled: OS cache directory unavailable");
         return Arc::new(NoopCounterpartyResolver);
     };

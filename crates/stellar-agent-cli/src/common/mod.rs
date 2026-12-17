@@ -2,19 +2,19 @@
 //!
 //! # Modules
 //!
-//! - [`network`] — `TargetNetwork` enum unifying the network selector across
+//! - [`network`]: `TargetNetwork` enum unifying the network selector across
 //!   write subcommands.  Carries passphrase constants and implements
 //!   `FromStr` / `Display` for clap.
 //! - `private_open`: opens a bearer URL in the browser through a private
 //!   redirect file, so no launcher argument ever carries the secret.
-//! - [`profile_access`] — the profile-access choke point: the one place that
+//! - [`profile_access`]: the profile-access choke point, the one place that
 //!   decides whether a missing profile file may be replaced by the synthesised
 //!   zero-config profile, keyed on the resolved name's provenance.
-//! - [`render`] — `render_json` and `sanitize_for_table` output helpers
+//! - [`render`]: `render_json` and `sanitize_for_table` output helpers
 //!   shared by `pay` and `accounts create`.
-//! - [`served_pages`] — the profile's `[served_pages]` block turned into the
+//! - [`served_pages`]: the profile's `[served_pages]` block turned into the
 //!   identity every operator-facing HTTP listener renders.
-//! - [`signer_ceremony`] — `resolve_software_signer_from_env`, the single
+//! - [`signer_ceremony`]: `resolve_software_signer_from_env`, the single
 //!   mlock-protected secret-env signer ceremony shared by every write
 //!   subcommand that accepts a `--*-secret-env <VAR>` flag.
 //! - `spending_preview`: the spending bounds `profile init` and
@@ -22,7 +22,7 @@
 //!
 //! # Free helpers
 //!
-//! - [`display_available`] — whether a graphical display is available for a
+//! - [`display_available`]: whether a graphical display is available for a
 //!   browser auto-launch, shared by every subcommand that offers one.
 //! - `interrupted`: resolves when the operator interrupts a ceremony wait,
 //!   shared by every subcommand that holds a browser handoff while it waits.
@@ -31,10 +31,10 @@
 //!
 //! # Re-exports
 //!
-//! - [`resolve_profile_name`] — resolve the effective profile name from an
+//! - [`resolve_profile_name`]: resolve the effective profile name from an
 //!   explicit CLI arg, `STELLAR_AGENT_PROFILE` env var, or `"default"`, with
 //!   the provenance of the result.
-//! - [`validate_path_component_ascii_safe`] — validates that a string is safe
+//! - [`validate_path_component_ascii_safe`]: validates that a string is safe
 //!   to use as a path component (no path traversal, no special characters).
 
 #[cfg(test)]
@@ -168,7 +168,7 @@ pub(crate) fn log_pair_refusal(
 /// [`resolve_profile_name`] returns the name together with its provenance;
 /// CLI call sites that treat every profile name alike take `.name`. Sites
 /// that decide whether a missing profile file may be synthesised take the
-/// whole [`ResolvedProfileName`] — see [`profile_access`].
+/// whole [`ResolvedProfileName`] (see [`profile_access`]).
 pub use stellar_agent_core::profile::name::{
     ResolvedProfileName, resolve_profile_name, validate_path_component_ascii_safe,
 };

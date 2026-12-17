@@ -317,6 +317,37 @@ fn the_pinned_codes_are_the_library_wire_codes() {
     );
 }
 
+/// `settlement reconcile` reads at most 128 reference bytes before it opens
+/// the store: 128 bytes reach the lookup, 129 refuse as too large.
+#[test]
+#[serial]
+fn a_reconcile_reference_is_bounded_at_128_bytes() {
+    let home = fresh_home();
+    let args = [
+        "mpp",
+        "settlement",
+        "reconcile",
+        "--profile",
+        PROFILE,
+        "--authorization-id",
+        UNKNOWN_ID,
+        "--reference-stdin",
+    ];
+    for (length, expected) in [
+        (128, NOT_FOUND_CODE),
+        (129, stellar_agent_mpp::MppErrorCode::InputTooLarge.as_str()),
+    ] {
+        let run = run_cli(home.path(), &args, Some("a".repeat(length).as_bytes()));
+        assert_eq!(
+            run.code_field(),
+            expected,
+            "{length} bytes; stdout={} stderr={}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
 /// A profile that has never prepared a charge: the lookup reports an unknown
 /// authorization and housekeeping succeeds with nothing pruned.
 ///

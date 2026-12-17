@@ -132,7 +132,10 @@ mod proptest_properties;
 pub use approval_credentials::parse_approval_credentials;
 pub use criteria::Criterion;
 pub use criteria::PolicyStateStore;
-pub use loader::{PolicyDocument, PolicyRule, RuleMatch, ScopeId, validate_unsigned_policy};
+pub use loader::{
+    PolicyDocument, PolicyRule, RuleMatch, ScopeId, validate_unsigned_policy,
+    validate_unsigned_policy_document,
+};
 pub use schema::validate_policy_keys;
 mod sizing;
 pub use sizing::{CheckedSizing, SizingBasis, SizingOutcome};

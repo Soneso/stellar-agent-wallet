@@ -30,7 +30,8 @@ use stellar_agent_mpp::{
     ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
     absent_state_approval_lookup_error, absent_state_lookup_error, authorization_status,
     commit_authorization, mpp_value_effects, parse_receipt, persist_prepared_authorization,
-    prepare_sponsored, reconcile_transaction, select_and_validate, verify_pending_approval,
+    prepare_sponsored, reconcile_transaction, select_and_validate, service::accounting_error,
+    verify_pending_approval,
 };
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::{
@@ -49,6 +50,10 @@ use crate::common::resolve_profile_name;
 
 const MAX_INPUT_BYTES: usize = 128 * 1024;
 const MAX_REASON_BYTES: usize = 4 * 1024;
+/// Upper bound on the settlement reference input: a Stellar transaction hash
+/// is 64 hex characters, and the bound leaves room for the surrounding
+/// whitespace the command trims.
+const MAX_REFERENCE_BYTES: usize = 128;
 
 /// MPP command group.
 #[derive(Debug, Args)]
@@ -265,7 +270,8 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         Ok(now) => now,
         Err(_) => return render_error(&state_error()),
     };
-    let now_unix = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+    // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
+    let now_unix = (now_ms / 1_000).cast_signed();
     if let Some(approval_id) = args.approval_id.as_deref() {
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -603,7 +609,7 @@ fn status(args: &MppStatusArgs) -> i32 {
     ) {
         Ok(Some(state)) => state,
         // A profile that has never prepared a charge holds no authorization
-        // under any identifier — the store's own answer for an unknown one.
+        // under any identifier, the store's own answer for an unknown one.
         Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
         Err(error) => return render_error(&error),
     };
@@ -626,11 +632,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
     if init_platform_keyring_store().is_err() {
         return render_error(&state_error());
     }
-    let bytes = match read_selected_input(
-        args.receipt_stdin,
-        args.receipt_file.as_deref(),
-        MAX_INPUT_BYTES,
-    ) {
+    let bytes = match read_selected_input(args.receipt_file.as_deref(), MAX_INPUT_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => return render_error(&error),
     };
@@ -667,7 +669,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
     let entry = AuditEntry::new_mpp_receipt_observed(
         hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
         hex::encode(receipt.digest()),
-        redact_reference(receipt.reference()),
+        stellar_agent_network::redact_tx_hash(receipt.reference()),
         match args.transport {
             ReceiptTransport::Http => "http",
             ReceiptTransport::Mcp => "mcp",
@@ -703,14 +705,13 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
     if init_platform_keyring_store().is_err() {
         return render_error(&state_error());
     }
-    let reference =
-        match read_selected_input(args.reference_stdin, args.reference_file.as_deref(), 128) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(value) => value.trim().to_owned(),
-                Err(_) => return render_error(&reconciliation_error()),
-            },
-            Err(error) => return render_error(&error),
-        };
+    let reference = match read_selected_input(args.reference_file.as_deref(), MAX_REFERENCE_BYTES) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(value) => value.trim().to_owned(),
+            Err(_) => return render_error(&reconciliation_error()),
+        },
+        Err(error) => return render_error(&error),
+    };
     let state = match MppAuthorizationStore::open_for_read(
         &profile_name,
         &profile,
@@ -757,11 +758,7 @@ fn prune(args: &MppPruneArgs) -> i32 {
             Err(error) => return render_profile_error(&error),
         };
 
-    let reason = match read_selected_input(
-        args.reason_stdin,
-        args.reason_file.as_deref(),
-        MAX_REASON_BYTES,
-    ) {
+    let reason = match read_selected_input(args.reason_file.as_deref(), MAX_REASON_BYTES) {
         Ok(reason) if !reason.is_empty() => reason,
         _ => return render_error(&state_error()),
     };
@@ -891,8 +888,8 @@ fn testnet_context(profile: &Profile) -> Result<NetworkContext, MppProfileError>
 
 /// Renders an [`MppProfileError`] and returns the CLI exit code.
 ///
-/// The access arm keeps the profile subsystem's own wire code — including
-/// `profile.name_mismatch` — so an agent can tell a mistyped or copied profile
+/// The access arm keeps the profile subsystem's own wire code (including
+/// `profile.name_mismatch`), so an agent can tell a mistyped or copied profile
 /// apart from an MPP state failure.
 fn render_profile_error(error: &MppProfileError) -> i32 {
     match error {
@@ -910,11 +907,7 @@ fn approval_store(profile_name: &str) -> Result<PendingApprovalStore, MppError> 
 }
 
 fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppError> {
-    let bytes = read_selected_input(
-        args.input_stdin,
-        args.input_file.as_deref(),
-        MAX_INPUT_BYTES,
-    )?;
+    let bytes = read_selected_input(args.input_file.as_deref(), MAX_INPUT_BYTES)?;
     let value = stellar_agent_mpp::json::parse_strict_json(&bytes)?;
     serde_json::from_value(value).map_err(|_| {
         MppError::new(
@@ -924,18 +917,15 @@ fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppEr
     })
 }
 
-fn read_selected_input(
-    stdin_selected: bool,
-    file: Option<&Path>,
-    limit: usize,
-) -> Result<Vec<u8>, MppError> {
-    match (stdin_selected, file) {
-        (true, None) => read_bounded(io::stdin().lock(), limit),
-        (false, Some(path)) => read_regular_file(path, limit),
-        _ => Err(MppError::new(
-            MppErrorCode::ChallengeInvalid,
-            "exactly one stdin or file input must be selected",
-        )),
+/// Reads the input source the parser selected: `file` when given, and
+/// otherwise stdin.
+///
+/// Each input's required argument group admits exactly one of its stdin flag
+/// and its file flag, so an absent file means the stdin flag was given.
+fn read_selected_input(file: Option<&Path>, limit: usize) -> Result<Vec<u8>, MppError> {
+    match file {
+        Some(path) => read_regular_file(path, limit),
+        None => read_bounded(io::stdin().lock(), limit),
     }
 }
 
@@ -1035,44 +1025,20 @@ fn render_wallet_error(error: &WalletError) -> i32 {
     1
 }
 
+/// The current Unix time in seconds, or `i64::MAX` when the clock is
+/// unreadable.
 pub(crate) fn now_unix() -> i64 {
+    // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
     stellar_agent_core::timefmt::now_unix_ms()
-        .map(|ms| i64::try_from(ms / 1_000).unwrap_or(i64::MAX))
+        .map(|ms| (ms / 1_000).cast_signed())
         .unwrap_or(i64::MAX)
-}
-
-fn redact_reference(value: &str) -> String {
-    format!("{}...{}", &value[..8], &value[value.len() - 8..])
-}
-
-/// Retains a typed policy refusal, a denial or a total-budget epoch refusal,
-/// across the service's MPP error boundary.
-fn accounting_error(
-    error: stellar_agent_network::policy_state::WindowStoreError,
-    refusal: &Mutex<Option<WalletError>>,
-) -> stellar_agent_mpp::BeforeSignError {
-    let typed = match error {
-        stellar_agent_network::policy_state::WindowStoreError::PolicyDenied { reason } => {
-            Some(WalletError::PolicyDenied { reason })
-        }
-        other => other.total_epoch_error().map(WalletError::Validation),
-    };
-    if let Some(typed) = typed {
-        if let Ok(mut slot) = refusal.lock() {
-            *slot = Some(typed);
-        }
-        stellar_agent_mpp::BeforeSignError::PolicyRefused(state_error())
-    } else {
-        stellar_agent_mpp::BeforeSignError::Accounting(state_error())
-    }
 }
 
 /// The uniform state refusal.
 ///
 /// Byte-identical to `stellar_agent_mpp::store`'s definition and to
-/// `stellar-agent-mcp`'s MPP adapter: the three exist because this code is
-/// raised on paths that hold no store handle, and one refusal must not be
-/// distinguishable from another by its text.
+/// `stellar-agent-mcp`'s MPP adapter, so one refusal is not distinguishable
+/// from another by its text.
 const fn state_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
@@ -1118,7 +1084,7 @@ impl MppArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     ///

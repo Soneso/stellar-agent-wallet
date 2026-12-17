@@ -1,13 +1,13 @@
-//! `stellar-agent trade` subcommand — Soroswap swap adapter.
+//! `stellar-agent trade` subcommand: Soroswap swap adapter.
 //!
 //! # What this command does
 //!
 //! Submits a `swap_exact_tokens_for_tokens` call to the Soroswap ROUTER-DIRECT
 //! path through the wallet's smart-account.  Enforces the ordered trust gate:
 //!
-//! 1. Venue allowlist — Soroswap router for the network (fail-closed).
-//! 2. Router WASM-hash pin — two-RPC check against pinned value.
-//! 3. Slippage re-verify — on-chain `router_get_amounts_out` re-fetch
+//! 1. Venue allowlist: Soroswap router for the network (fail-closed).
+//! 2. Router WASM-hash pin: two-RPC check against pinned value.
+//! 3. Slippage re-verify: on-chain `router_get_amounts_out` re-fetch
 //!    immediately before signing.
 //!
 //! All gate steps run inside `DexSwapAdapter::submit` (no inline duplication).
@@ -16,7 +16,7 @@
 //!
 //! Loads the operator-signed `PolicyEngineV1` (if `profile.policy.engine == V1`)
 //! or a permissive `NoopPolicyEngine` (if `Noop`) and evaluates before submit,
-//! value-carrying via `evaluate_with_value` — mirroring the MCP
+//! value-carrying via `evaluate_with_value`, mirroring the MCP
 //! `stellar_dex_trade` twin's `dispatch_gate_with_value` mechanism. The debit
 //! leg is built from the SAME `amount_in` / canonicalised path later placed
 //! into `DexTradeArgs` (the single-decode invariant). Fail-closed on build
@@ -46,8 +46,11 @@ use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate, require_approval_error};
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_dex::{
-    abi::TradeArgs as DexTradeArgs, adapter::DexSwapAdapter, pins::pinned_router_for_network,
-    sac::canonicalise_path, value::dex_trade_value_leg,
+    abi::TradeArgs as DexTradeArgs,
+    adapter::DexSwapAdapter,
+    pins::{SOROSWAP_ROUTER_ADDRESS_TESTNET, SOROSWAP_ROUTER_WASM_HASH_TESTNET},
+    sac::canonicalise_path,
+    value::dex_trade_value_leg,
 };
 use stellar_agent_network::{
     StellarRpcClient, enrolled_keyring_signer, init_platform_keyring_store,
@@ -219,17 +222,9 @@ where
     let network_passphrase = context.network_passphrase();
     let chain_id = context.chain_id.caip2_str();
 
-    // ── Resolve pinned router address and WASM hash ───────────────────────────
-    let (router_address, router_wasm_hash) = match pinned_router_for_network(chain_id) {
-        Ok(r) => r,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "dex.unrecognised_network",
-                format!("{e}"),
-            ));
-            return 1;
-        }
-    };
+    // ── Pinned router address and WASM hash ───────────────────────────────────
+    // The mainnet refusal above leaves testnet, so the testnet pins apply.
+    let router_address = SOROSWAP_ROUTER_ADDRESS_TESTNET;
 
     // ── Build RPCs ────────────────────────────────────────────────────────────
     let primary_rpc = match StellarRpcClient::new(rpc_url) {
@@ -308,11 +303,6 @@ where
             }
         };
     let value_leg = dex_trade_value_leg(args.amount_in, &canonical_path, router_address);
-    // Capture the gate-derived leg as an audit record before the descriptor
-    // moves into the gate (single-derivation invariant).
-    let audit_legs = vec![stellar_agent_core::audit_log::ValueLegRecord::from(
-        &value_leg,
-    )];
     let policy_args = json!({
         "from_address": args.from,
         "amount_in": args.amount_in.to_string(),
@@ -388,18 +378,17 @@ where
     // ── Construct DefiAdapterCtx with full submit context ─────────────────────
     // The synthetic DefiContractPin carries the router address and network;
     // the actual WASM-hash pin is verified inside DexSwapAdapter::submit.
-    // Hash resolved per-network from pinned_router_for_network — not hardcoded.
     let router_pin = DefiContractPin::new(
         "soroswap",
         "router-direct",
         "default",
         chain_id,
         router_address,
-        router_wasm_hash,
+        SOROSWAP_ROUTER_WASM_HASH_TESTNET,
         "bb90a65",
     );
 
-    let timeout = std::time::Duration::from_secs(60);
+    // No timeout: the adapter applies its default submit timeout.
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
         "default",
         &router_pin,
@@ -408,16 +397,13 @@ where
         Some(network_passphrase),
         Some(chain_id),
         secondary_rpc.as_ref(),
-        Some(timeout),
+        None,
     );
-    // Thread the pre-flight-acquired audit writer and the gate-derived leg into
-    // the context. With a recorder attached, the adapter emits no
-    // `ValueActionSubmitted` row on success. Failure paths emit
-    // `SaRawInvocation` when an audit writer is available. The audit pre-flight
-    // fails closed.
+    // Thread the pre-flight-acquired audit writer into the context. With a
+    // recorder attached, the adapter emits no `ValueActionSubmitted` row on
+    // success. Failure paths emit `SaRawInvocation` when an audit writer is
+    // available. The audit pre-flight fails closed.
     ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-    ctx.audit_legs = Some(&audit_legs);
-    ctx.audit_tool = Some("stellar_dex_trade");
 
     // Record the submission before the bytes leave: the receipt, the pending
     // audit row and the spending-window reservation. A reported success

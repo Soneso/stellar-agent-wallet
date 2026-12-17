@@ -151,7 +151,7 @@ impl Fixture {
                         &self.name,
                         outcome.discarded_generation,
                         outcome.carried_generation,
-                        outcome.stale_carry,
+                        outcome.stale_carry.is_some(),
                         "operator recovery",
                         uuid::Uuid::new_v4().to_string(),
                     ),
@@ -518,7 +518,7 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     assert_eq!(outcome.carried_records, 4);
     assert_eq!(outcome.carried_generation, Some(1));
     assert!(
-        !outcome.stale_carry,
+        outcome.stale_carry.is_none(),
         "a gap of one is an interrupted commit"
     );
     assert_eq!(fx.generation(), Some(3));
@@ -589,7 +589,13 @@ async fn reset_reports_a_stale_carry_and_refuses_challenges_it_may_have_lost() {
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(3));
     assert_eq!(outcome.carried_generation, Some(1));
-    assert!(outcome.stale_carry);
+    assert_eq!(
+        outcome.stale_carry,
+        Some(StaleCarry {
+            carried_generation: 1,
+            committed_generation: 3,
+        })
+    );
     assert_eq!(outcome.carried_records, 4);
     assert_eq!(fx.generation(), Some(4));
     assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);
@@ -824,7 +830,7 @@ async fn reset_publishes_above_a_burned_intent() {
     write_intent(&fx.intent_entry(), 6).expect("burned intent");
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(3));
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(7));
     assert_eq!(fx.intent(), Some(7));
 }
@@ -881,7 +887,7 @@ async fn reset_discards_a_file_that_does_not_authenticate() {
     assert_eq!(outcome.discarded_generation, Some(1));
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_ne!(*load_hmac_key_32(&fx.key_ref).expect("rotated key"), *key);
     assert_eq!(fx.generation(), Some(2));
     assert_eq!(fx.intent(), Some(2));
@@ -1011,7 +1017,7 @@ async fn an_absent_anchor_refuses_a_carry_and_recovers_by_discarding() {
     assert_eq!(outcome.discarded_generation, None);
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(1));
     assert_eq!(fx.intent(), Some(1));
     assert_ne!(*load_hmac_key_32(&fx.key_ref).expect("rotated key"), *key);
@@ -1087,7 +1093,7 @@ async fn reset_discards_under_a_malformed_anchor_and_missing_state_key() {
     assert_eq!(outcome.discarded_generation, None);
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(10));
     assert_eq!(fx.intent(), Some(10));
     assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);

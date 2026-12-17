@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account timelock execute` — execute a ready timelock operation.
+//! `stellar-agent smart-account timelock execute`: execute a ready timelock operation.
 //!
 //! Submits a `Timelock::execute` transaction to the OZ timelock contract.
 //! Performs a pre-flight cross-RPC `get_operation_state` check (guards against
@@ -41,24 +41,17 @@
 //! before the command returns success.
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::commands::smart_account::common::{
-    SignerSourceFlags, emit_sa_error, load_command_profile, map_access_error, open_audit_writer,
-    resolve_signer, signing_secondary_rpc_url,
-};
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, mainnet_write_refusal,
-    network_context_for_command,
-};
+use super::{SigningEntry, signing_entry};
+use crate::commands::smart_account::common::{SignerSourceFlags, WriteEntry, emit_sa_error};
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
-use crate::common::signer_ceremony::record_mlock_degradation;
 
 /// Arguments for `smart-account timelock execute`.
 #[derive(Debug, Args)]
@@ -131,7 +124,8 @@ pub struct ExecuteArgs {
 }
 
 /// JSON envelope for a successful `execute` invocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct ExecuteResult {
     /// Redacted operation identifier (first-8-last-8 hex).
@@ -144,136 +138,64 @@ pub struct ExecuteResult {
     pub request_id: String,
 }
 
-/// Decodes a 64-char hex string to a `[u8; 32]` array.
-///
-/// Delegates to [`stellar_agent_core::hex::decode_hex32`].
-fn decode_hex32(s: &str) -> Option<[u8; 32]> {
-    stellar_agent_core::hex::decode_hex32(s).ok()
-}
-
 /// Runs `smart-account timelock execute`.
 ///
 /// Returns exit code `0` on success, `1` on any error.
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: &ExecuteArgs) -> i32 {
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
+    let request_id = Uuid::new_v4().to_string();
+    // The operation id, then the salt, decode before any network or key
+    // access.
+    let decode = |hex: &str, flag: &str| {
+        stellar_agent_core::hex::decode_hex32(hex).map_err(|_| {
+            WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
+                format!("{flag} must be a 64-char lowercase hex string"),
+            ))
+        })
     };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name) {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &resolved_profile.name,
+    let (
+        SigningEntry {
+            entry:
+                WriteEntry {
+                    resolved,
+                    profile,
+                    origin,
+                    context,
+                },
+            audit_writer,
+            secondary_rpc_url,
+            signer,
+        },
+        (op_bytes, salt_bytes),
+    ) = match signing_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
-    ) {
-        Ok(context) => context,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    // Structural mainnet pre-reject: refuse before loading any signer key.
-    // The downstream submit_transaction_and_wait passphrase check also
-    // blocks mainnet writes, but rejecting here avoids key access for a
-    // doomed submission and makes the refusal explicit at the CLI layer.
-    if let Some(err) = mainnet_write_refusal(context.chain_id) {
-        let envelope: Envelope<()> = Envelope::err(&err);
-        render_json(&envelope);
-        return 1;
-    }
-
-    let profile_name = resolved_profile.name.clone();
-    let request_id = Uuid::new_v4().to_string();
-
-    // Decode operation_id before hitting the network.
-    let op_bytes = match decode_hex32(&args.operation_id) {
-        Some(b) => b,
-        None => {
-            let wallet_err =
-                WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
-                    "--operation-id must be a 64-char lowercase hex string",
-                ));
-            let envelope: Envelope<()> = Envelope::err(&wallet_err);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-
-    // Decode salt before hitting the network.
-    let salt_bytes = match decode_hex32(&args.salt) {
-        Some(b) => b,
-        None => {
-            let wallet_err =
-                WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
-                    "--salt must be a 64-char lowercase hex string",
-                ));
-            let envelope: Envelope<()> = Envelope::err(&wallet_err);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-
-    let (audit_writer, _audit_log_path) =
-        match open_audit_writer(&profile, origin, &resolved_profile.name) {
-            Ok(opened) => opened,
-            Err(e) => {
-                let envelope: Envelope<()> = Envelope::err(&e);
-                render_json(&envelope);
-                return 1;
-            }
-        };
-
-    // The signature rests on a second endpoint's ledger observation; a command
-    // without one refuses before any key access.
-    let secondary_rpc_url = match signing_secondary_rpc_url(&context) {
-        Ok(url) => url.to_owned(),
-        Err(e) => return emit_sa_error(&e),
-    };
-
-    let (signer, mlock_degradation) = match resolve_signer(
         &args.signer_source,
-        &profile,
-        &resolved_profile.name,
-        "smart-account-write",
+        &request_id,
+        || {
+            Ok((
+                decode(&args.operation_id, "--operation-id")?,
+                decode(&args.salt, "--salt")?,
+            ))
+        },
     )
     .await
     {
-        Ok(pair) => pair,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
+        Ok(setup) => setup,
+        Err(code) => return code,
     };
-
-    record_mlock_degradation(
-        &audit_writer,
-        mlock_degradation.as_ref(),
-        &profile_name,
-        &request_id,
-    );
+    let profile_name = resolved.name;
 
     tracing::debug!(
         rpc_url = %stellar_agent_core::redact::redact_url_authority(&context.rpc_url),
@@ -365,17 +287,15 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
         Err(e) => return emit_sa_error(&e),
     };
 
-    // Redact tx hash (first-8-last-8).
+    // Redact tx hash (first-8-last-8); a hash shorter than 16 characters
+    // stays whole.
     let tx_hash_redacted = if tx_hash.len() >= 16 {
-        format!("{}...{}", &tx_hash[..8], &tx_hash[tx_hash.len() - 8..])
+        stellar_agent_core::hex::redact_hex_first8_last8(&tx_hash)
     } else {
         tx_hash.clone()
     };
 
-    let operation_id_redacted = {
-        let hex = stellar_agent_core::hex::encode(&op_bytes);
-        format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
-    };
+    let operation_id_redacted = user_supplied_op_id.redacted();
 
     info!(
         operation_id = %operation_id_redacted,
@@ -488,17 +408,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn decode_hex32_accepts_valid() {
-        let s = "b".repeat(64);
-        let bytes = decode_hex32(&s).expect("valid 64-char hex");
-        assert_eq!(bytes, [0xbb; 32]);
+    /// Testnet `execute` arguments against the fixture's endpoint, with no
+    /// signer source.
+    fn refusing_args(
+        fixture: &crate::common::refusal_fixture::RefusalFixture,
+        operation_id: String,
+        secondary_rpc_url: Option<String>,
+    ) -> ExecuteArgs {
+        ExecuteArgs {
+            timelock: "CTESTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACN7ALK".to_owned(),
+            target: "CTESTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACN7ALK".to_owned(),
+            function: "upgrade".to_owned(),
+            operation_id,
+            salt: "c".repeat(64),
+            rpc_url: Some(fixture.rpc.https_uri()),
+            secondary_rpc_url,
+            network: Some(crate::common::network::TargetNetwork::Testnet),
+            profile: None,
+            signer_source: SignerSourceFlags {
+                signer_secret_env: None,
+                sign_with_ledger: false,
+                account_index: None,
+            },
+        }
     }
 
-    #[test]
-    fn decode_hex32_rejects_65_chars() {
-        let s = "a".repeat(65);
-        assert!(decode_hex32(&s).is_none());
+    /// An `--operation-id` that is not hex refuses before the signer and any
+    /// endpoint contact.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_malformed_operation_id_refuses_before_the_signer() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let args = refusing_args(&fixture, "z".repeat(64), None);
+        assert_eq!(run(&args).await, 1);
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &["--operation-id must be a 64-char lowercase hex string"],
+        );
+    }
+
+    /// A signing verb without a secondary endpoint refuses before the signer
+    /// and any endpoint contact.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_missing_secondary_endpoint_refuses_before_the_signer() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("default");
+        let args = refusing_args(&fixture, "b".repeat(64), None);
+        assert_eq!(run(&args).await, 1);
+        fixture.assert_refusal(
+            Some("smart_account.ledger_witness_unavailable"),
+            &["no secondary RPC endpoint is configured"],
+        );
+    }
+
+    /// A signing verb with no signer source refuses at signer resolution,
+    /// before any endpoint contact.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_missing_signer_source_refuses_before_endpoint_contact() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("default");
+        let secondary = "https://127.0.0.2:9".to_owned();
+        let args = refusing_args(&fixture, "b".repeat(64), Some(secondary));
+        assert_eq!(run(&args).await, 1);
+        fixture.assert_refusal(Some("validation.signer_source_required"), &[]);
     }
 
     #[test]

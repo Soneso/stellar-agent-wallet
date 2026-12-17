@@ -10,7 +10,7 @@
 //!   delegate to it, so every envelope it writes carries no raw character
 //!   [`escape_json_format_characters`] escapes.
 //! - `sanitize_for_table` is the sole call site for stripping terminal-escape
-//!   sequences from user-facing table output (N6).
+//!   sequences from user-facing table output.
 //! - A command that computes a typed preview before its later stages reports
 //!   one envelope: the preview rides in the success data or, through
 //!   [`with_preview_detail`], in the failure's `error.details.preview`.
@@ -20,12 +20,12 @@
 
 use std::io::Write;
 
-use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::envelope::{Envelope, OutputFormat};
 
 /// Renders an `Envelope<T>` as compact JSON to stdout.
 ///
 /// Used as the fallback for all non-table output formats so the JSON rendering
-/// logic has a single implementation (M13).
+/// logic has a single implementation.
 ///
 /// Rendering is the last step of every command that calls this function. An
 /// envelope that cannot be serialized, written, or flushed ends the process
@@ -157,38 +157,21 @@ pub(crate) fn write_envelope<T: serde::Serialize>(
     envelope: &Envelope<T>,
     exit_code: i32,
 ) -> i32 {
-    write_envelope_reporting_to(out, &mut std::io::stderr(), envelope, exit_code)
-}
-
-/// [`write_envelope`] with the diagnostic stream injected, so a test can read
-/// the failure line.
-fn write_envelope_reporting_to<T: serde::Serialize>(
-    out: &mut dyn Write,
-    diagnostics: &mut dyn Write,
-    envelope: &Envelope<T>,
-    exit_code: i32,
-) -> i32 {
-    exit_code_reporting_to(diagnostics, render_json_to(out, envelope), exit_code)
+    exit_code_after_output(render_json_to(out, envelope), exit_code)
 }
 
 /// Returns `exit_code` when the output reached its writer, and otherwise
 /// reports the failure on stderr and returns `1`.
 #[must_use]
 pub(crate) fn exit_code_after_output(written: std::io::Result<()>, exit_code: i32) -> i32 {
-    exit_code_reporting_to(&mut std::io::stderr(), written, exit_code)
-}
-
-/// [`exit_code_after_output`] with the diagnostic stream injected, so a test
-/// can read the failure line.
-fn exit_code_reporting_to(
-    diagnostics: &mut dyn Write,
-    written: std::io::Result<()>,
-    exit_code: i32,
-) -> i32 {
     match written {
         Ok(()) => exit_code,
         Err(e) => {
-            report_output_failure_to(diagnostics, &e);
+            #[cfg(test)]
+            if tests::capture_output_failure(&e) {
+                return 1;
+            }
+            report_output_failure_to(&mut std::io::stderr(), &e);
             1
         }
     }
@@ -252,7 +235,7 @@ pub(crate) fn with_preview_detail(
 /// Strips non-ASCII-printable characters from a string for safe table rendering.
 ///
 /// Filters out any character that is not `is_ascii_graphic()` or a plain space,
-/// preventing terminal-escape injection in `--output table` output (N6).
+/// preventing terminal-escape injection in `--output table` output.
 ///
 /// # Examples
 ///
@@ -265,6 +248,59 @@ pub fn sanitize_for_table(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .collect()
+}
+
+/// Writes the `--output table` error line `Error: {code}{separator}{message}`
+/// with `message` passed through [`sanitize_for_table`], then flushes `out`.
+///
+/// # Errors
+///
+/// Returns the I/O error when the line cannot be written or flushed.
+pub(crate) fn write_table_error(
+    out: &mut dyn Write,
+    code: &str,
+    message: &str,
+    separator: &str,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Error: {code}{separator}{}",
+        sanitize_for_table(message)
+    )
+    .and_then(|()| out.flush())
+}
+
+/// Prints a failure envelope: the [`write_table_error`] line with the ` — `
+/// separator for `--output table`, the JSON envelope for every other format.
+/// A table envelope without an error prints nothing.
+///
+/// # Panics
+///
+/// When the table line cannot be written to stdout, with the message
+/// `println!` panics with.
+pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
+    match format {
+        OutputFormat::Table => {
+            let Some(err) = &envelope.error else {
+                return;
+            };
+            if let Err(e) = write_table_error(
+                &mut std::io::stdout().lock(),
+                &err.code,
+                &err.message,
+                " — ",
+            ) {
+                #[allow(
+                    clippy::panic,
+                    reason = "an unwritable stdout panics as the `println!` this line replaced"
+                )]
+                {
+                    panic!("failed printing to stdout: {e}");
+                }
+            }
+        }
+        _ => render_json(envelope),
+    }
 }
 
 /// Renders untrusted text for a terminal with every control character shown
@@ -350,7 +386,49 @@ impl Write for FailingWriter {
 mod tests {
     #![allow(clippy::expect_used, reason = "test-only assertions")]
 
+    use std::cell::RefCell;
+
     use super::*;
+
+    thread_local! {
+        /// The output-failure lines [`exit_code_after_output`] reports on this
+        /// thread while a [`DiagnosticsCapture`] is held.
+        static DIAGNOSTICS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    /// Routes this thread's output-failure lines into a buffer until dropped.
+    struct DiagnosticsCapture;
+
+    impl DiagnosticsCapture {
+        fn start() -> Self {
+            DIAGNOSTICS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+            Self
+        }
+
+        fn text(&self) -> String {
+            DIAGNOSTICS.with(|slot| {
+                String::from_utf8_lossy(slot.borrow().as_deref().unwrap_or_default()).into_owned()
+            })
+        }
+    }
+
+    impl Drop for DiagnosticsCapture {
+        fn drop(&mut self) {
+            DIAGNOSTICS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Writes the output-failure line for `error` into the held capture and
+    /// returns `true`, or returns `false` when no capture is held.
+    pub(super) fn capture_output_failure(error: &std::io::Error) -> bool {
+        DIAGNOSTICS.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(buffer) => {
+                report_output_failure_to(buffer, error);
+                true
+            }
+            None => false,
+        })
+    }
 
     /// A rule name holding bidirectional, zero-width, C1 and tag characters
     /// reaches the terminal as JSON escapes and parses back to itself.
@@ -425,11 +503,11 @@ mod tests {
             (FailingWriter::Write, "write refused"),
             (FailingWriter::Flush, "flush refused"),
         ] {
-            let mut diagnostics = Vec::new();
-            let code = write_envelope_reporting_to(&mut writer, &mut diagnostics, &envelope, 1);
+            let diagnostics = DiagnosticsCapture::start();
+            let code = write_envelope(&mut writer, &envelope, 1);
             assert_eq!(code, 1, "{writer:?}");
             assert_eq!(
-                String::from_utf8_lossy(&diagnostics),
+                diagnostics.text(),
                 format!("stellar-agent: writing the command output failed: {cause}\n"),
                 "{writer:?}"
             );
@@ -442,19 +520,15 @@ mod tests {
     fn a_delivered_envelope_keeps_the_callers_code() {
         let envelope = Envelope::<()>::err_raw("network.rpc_unreachable", "unreachable");
         let mut out = Vec::new();
-        let mut diagnostics = Vec::new();
-        assert_eq!(
-            write_envelope_reporting_to(&mut out, &mut diagnostics, &envelope, 7),
-            7
-        );
+        let diagnostics = DiagnosticsCapture::start();
+        assert_eq!(write_envelope(&mut out, &envelope, 7), 7);
         assert_eq!(
             single_json_document(&out)["error"]["code"],
             "network.rpc_unreachable"
         );
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(exit_code_reporting_to(&mut diagnostics, Ok(()), 7), 7);
+        assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
         assert_eq!(exit_code_after_output(Ok(()), 7), 7);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
     }
 
     /// The helper the single-envelope tests rely on refuses a second

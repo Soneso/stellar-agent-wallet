@@ -219,9 +219,6 @@ pub(crate) fn seed_payment_subject(
     }
     let writer = open_unregistered_keyed_writer(profile, profile_name)
         .map_err(|_| refused("seed", "writer_not_released"))?;
-    if !writer.has_tip_anchor() {
-        return Err(refused("seed", "anchor_missing"));
-    }
     drop(writer);
     Ok(record)
 }
@@ -236,9 +233,6 @@ impl ContentionHolder {
     pub(crate) fn acquire(profile: &Profile, profile_name: &str) -> Result<Self, Refusal> {
         let writer = open_unregistered_keyed_writer(profile, profile_name)
             .map_err(|_| refused("contention", "writer_unavailable"))?;
-        if !writer.has_tip_anchor() {
-            return Err(refused("contention", "anchor_missing"));
-        }
         Ok(Self {
             writer: Some(writer),
         })

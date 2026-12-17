@@ -1829,6 +1829,70 @@ fn every_guarded_path_refuses_a_mainnet_flag_without_a_profile() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A `deploy-*` verb renders `--output table`: a refusal as one
+/// `Error: <code> — <message>` line, and a dry run as the derived address,
+/// the WASM hash, and the dry-run transaction marker.
+#[test]
+fn deploy_verbs_render_the_table_output() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let refused = run_cli(
+        home.path(),
+        None,
+        &[
+            "smart-account",
+            "deploy-policy",
+            "--kind",
+            "simple-threshold",
+            "--deployer-secret-env",
+            UNSET_SEED,
+            "--network",
+            "mainnet",
+            "--output",
+            "table",
+        ],
+    );
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stdout
+            .starts_with("Error: profile.network_flag_mismatch — "),
+        "{}",
+        refused.stdout
+    );
+
+    let seed = stellar_strkey::ed25519::PrivateKey([0x42; 32])
+        .as_unredacted()
+        .to_string()
+        .to_string();
+    let dry_run = run_cli_with_env(
+        home.path(),
+        None,
+        &[
+            "smart-account",
+            "deploy-ed25519-verifier",
+            "--deployer-secret-env",
+            "DEPLOY_TABLE_SEED",
+            "--dry-run",
+            "--output",
+            "table",
+        ],
+        &[("DEPLOY_TABLE_SEED", &seed)],
+    );
+    assert_eq!(dry_run.code, 0, "{}", dry_run.stderr);
+    let lines: Vec<&str> = dry_run.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("Ed25519 verifier dry_run: C"),
+        "{}",
+        dry_run.stdout
+    );
+    assert!(
+        lines[1].starts_with("  wasm_sha256    "),
+        "{}",
+        dry_run.stdout
+    );
+    assert_eq!(lines[2], "  tx_hash        (dry-run)", "{}", dry_run.stdout);
+}
+
 /// Both rule-list spellings require explicit selection of a protected profile.
 /// An environment-only mainnet or protected-testnet profile is refused before
 /// source validation or any connection to the profile's endpoint.

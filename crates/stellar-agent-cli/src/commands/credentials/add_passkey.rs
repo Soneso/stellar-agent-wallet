@@ -1,4 +1,4 @@
-//! `stellar-agent credentials add-passkey <name>` — register a WebAuthn passkey.
+//! `stellar-agent credentials add-passkey <name>`: register a WebAuthn passkey.
 //!
 //! Registration path:
 //! 1. Validate the profile name and load the reconciled profile; every load
@@ -38,7 +38,7 @@
 //! The `PendingApprovalStore` is opened exactly once per invocation. The same
 //! `Arc<tokio::sync::Mutex<PendingApprovalStore>>` is handed to both
 //! `start_bridge_register_only` and `CredentialsManager::new`. All store interactions use the
-//! tokio mutex — no re-opening, no OS-level file-lock contention.
+//! tokio mutex, with no re-opening and no OS-level file-lock contention.
 //!
 //! # Output envelope (registered)
 //!
@@ -60,20 +60,18 @@
 //! `docs/remote-approval.md#making-rp_id-resolve` and exits with code 1.
 
 use std::{
-    io::{self, BufRead as _, Write as _},
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use clap::Args;
-use serde::Serialize;
 use stellar_agent_core::approval::retry::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::redact_first5_last5;
 use stellar_agent_smart_account::managers::credentials::{
     AddPasskeyOutcome, CredentialsError, CredentialsManager, PendingPasskeyRegistration,
     UnconfirmedEnd,
@@ -81,7 +79,7 @@ use stellar_agent_smart_account::managers::credentials::{
 use stellar_agent_webauthn_bridge::{BridgeHandle, BridgeStartError, start_bridge_register_only};
 use tokio::sync::Mutex;
 
-use crate::commands::credentials::credentials_error_code;
+use super::{CredentialSummary, credentials_error_code, emit_error, read_stdin_yes_no};
 use crate::commands::value_audit::{audit_writer_open_failed, require_value_audit_writer};
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -89,19 +87,6 @@ use crate::common::render::{escape_for_terminal, render_json};
 use crate::common::served_pages::page_identity_for;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
 use crate::common::{interrupted, resolve_profile_name, validate_path_component_ascii_safe};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Successful registration payload, carried under the envelope `data` field.
-#[derive(Debug, Serialize)]
-struct RegisteredSuccess {
-    credential_id: String,
-    credential_name: String,
-    rp_id: String,
-    registered_at_unix_ms: u64,
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Args
@@ -301,7 +286,7 @@ pub async fn run(args: &AddPasskeyArgs) -> i32 {
     let bridge_addr = bridge.local_addr();
 
     // ── Prepare registration (insert PendingApproval, build URL) ──────────
-    // The manager uses the shared store mutex — no re-opening occurs.
+    // The manager uses the shared store mutex; no re-opening occurs.
     let handle = match mgr
         .prepare_registration(&args.name, bridge_addr, None)
         .await
@@ -519,12 +504,7 @@ fn finish_registration(
         RegistrationEnd::Typed { pending, line } => {
             return match mgr.confirm_registration(pending, &line, Instant::now(), audit_writer) {
                 Ok(metadata) => {
-                    render_json(&Envelope::ok(RegisteredSuccess {
-                        credential_id: redact_first5_last5(&metadata.credential_id_b64url),
-                        credential_name: metadata.credential_name,
-                        rp_id: metadata.rp_id,
-                        registered_at_unix_ms: metadata.registered_at_unix_ms,
-                    }));
+                    render_json(&Envelope::ok(CredentialSummary::from_metadata(metadata)));
                     0
                 }
                 Err(e) => emit_error(credentials_error_code(&e), e.to_string()),
@@ -611,15 +591,7 @@ fn show_rp_id_binding_warning(rp_id: &str) -> bool {
         println!("  Do you have a Delegated-fallback signer, or understand the RP-ID binding");
         print!("  risk and wish to proceed? [y/N]: ");
     }
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match io::stdin().lock().read_line(&mut line) {
-        Ok(0) | Err(_) => false,
-        Ok(_) => {
-            let trimmed = line.trim().to_ascii_lowercase();
-            trimmed == "y" || trimmed == "yes"
-        }
-    }
+    read_stdin_yes_no()
 }
 
 /// Emits the refusal result (operator declined the RP-ID binding warning) and
@@ -664,11 +636,6 @@ fn bridge_start_refusal(error: &BridgeStartError) -> (&'static str, String) {
     )
 }
 
-fn emit_error(code: &'static str, message: String) -> i32 {
-    render_json(&Envelope::<()>::err_raw(code, message));
-    1
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -687,6 +654,7 @@ mod tests {
     };
     use stellar_agent_core::audit_log::schema::EventKind;
     use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
+    use stellar_agent_core::redact_first5_last5;
     use stellar_agent_loopback_http::brand::PageIdentity;
     use stellar_agent_smart_account::managers::credentials::CredentialMetadata;
 
@@ -957,6 +925,8 @@ mod tests {
         envelope: serde_json::Value,
         registered: Vec<CredentialMetadata>,
         statuses: Vec<String>,
+        passkeys_dir: std::path::PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     /// Runs a registration whose browser side completes, with `typing` at
@@ -1035,6 +1005,8 @@ mod tests {
             envelope: rendered.into_iter().next().unwrap(),
             registered: mgr.list().unwrap(),
             statuses,
+            passkeys_dir: dir.path().join(format!("{tag}-passkeys")),
+            _dir: dir,
         }
     }
 
@@ -1042,15 +1014,14 @@ mod tests {
     /// the redacted ID, the registry holds the key, and the log holds one
     /// `registered` row.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
     async fn a_matching_code_registers_the_passkey() {
         let case = prompt_case("matching", Typing::PageCode, Duration::from_secs(30)).await;
         assert_eq!(case.exit, 0, "{}", case.envelope);
         assert_eq!(case.envelope["ok"], true, "{}", case.envelope);
         let registrar = registrar();
-        assert_eq!(
-            case.envelope["data"]["credential_id"],
-            redact_first5_last5(&registrar.credential_id_b64url())
-        );
+        let redacted_id = redact_first5_last5(&registrar.credential_id_b64url());
+        assert_eq!(case.envelope["data"]["credential_id"], redacted_id);
         let [registered] = case.registered.as_slice() else {
             panic!("expected one registered passkey: {:?}", case.registered)
         };
@@ -1064,6 +1035,33 @@ mod tests {
             URL_SAFE_NO_PAD.encode(registrar.public_key_sec1())
         );
         assert_eq!(case.statuses, ["registered"]);
+
+        // Pin `credentials show` serialized key order (`transports` before `registered_at_unix_ms`).
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dest_dir = home.path().join("passkeys");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        for entry in std::fs::read_dir(&case.passkeys_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest_dir.join(entry.file_name())).unwrap();
+        }
+        crate::common::render::take_rendered_raw_for_test();
+        let show_exit = super::super::show::run(&super::super::show::ShowArgs {
+            name: "laptop".to_owned(),
+            profile: Some("matching".to_owned()),
+            rp_id: "localhost".to_owned(),
+        });
+        assert_eq!(show_exit, 0);
+        let raw_show = crate::common::render::take_rendered_raw_for_test();
+        assert_eq!(raw_show.len(), 1, "{raw_show:?}");
+        let expected_prefix = format!(
+            "\"data\":{{\"credential_id\":\"{redacted_id}\",\"credential_name\":\"laptop\",\"rp_id\":\"localhost\",\"transports\":\"",
+        );
+        assert!(
+            raw_show[0].contains(&expected_prefix),
+            "show key order changed: {}",
+            raw_show[0]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

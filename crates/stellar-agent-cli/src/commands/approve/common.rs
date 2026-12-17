@@ -3,15 +3,61 @@
 use std::path::PathBuf;
 
 use stellar_agent_core::approval::error::ApprovalError;
-use stellar_agent_core::error::{ApprovalFailure, WalletError};
+use stellar_agent_core::approval::{
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalStore, open_with_retry,
+};
+use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
 use stellar_agent_core::profile::loader::list_profiles;
 use stellar_agent_core::profile::schema::default_approval_dir;
+
+use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 /// Resolves the approval directory or returns its approval-specific refusal.
 pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     default_approval_dir().map_err(|_| {
         WalletError::Approval(ApprovalFailure::StoreDirError {
             detail: "could not determine approval store directory".to_owned(),
+        })
+    })
+}
+
+/// The pending-approval store file of `profile_name`:
+/// `<approval_dir>/<profile_name>.toml`.
+pub(super) fn approval_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
+    Ok(approval_store_dir()?.join(format!("{profile_name}.toml")))
+}
+
+/// Resolves the profile name of `approve gc` and `approve list`.
+///
+/// Both commands join the name into the store path without the profile
+/// loader, which validates names on the other paths, so it is validated
+/// here and a name that would leave the data root is refused.
+pub(super) fn store_profile_name(flag: Option<&str>) -> Result<String, WalletError> {
+    let name = resolve_profile_name(flag).name;
+    validate_path_component_ascii_safe(&name).map_err(|reason| {
+        WalletError::Validation(ValidationError::ConfigInvalid {
+            component: "profile",
+            reason: format!("the profile name is not a valid profile name: {reason}"),
+        })
+    })?;
+    Ok(name)
+}
+
+/// Opens the pending-approval store of `profile_name` with the default retry.
+pub(super) fn open_profile_store(profile_name: &str) -> Result<PendingApprovalStore, WalletError> {
+    open_with_retry(
+        &approval_store_path(profile_name)?,
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    )
+    .map_err(|e| approval_store_open_error(&e))
+}
+
+/// The current Unix time in milliseconds, or `approval.clock_error`.
+pub(super) fn approval_now_unix_ms() -> Result<u64, WalletError> {
+    stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
+        WalletError::Approval(ApprovalFailure::ClockError {
+            detail: format!("system clock error: {e}"),
         })
     })
 }
@@ -72,6 +118,23 @@ mod tests {
         let err = approval_store_open_error(&ApprovalError::WriterLocked);
         assert_eq!(err.code(), "approval.writer_locked");
         assert_eq!(err.message(), "approval store is locked by another writer");
+    }
+
+    /// `approve gc` and `approve list` report an unreadable clock as
+    /// `approval.clock_error`.
+    #[test]
+    fn an_unreadable_clock_is_the_approval_clock_error() {
+        use stellar_agent_core::timefmt::{MockClock, test_clock};
+        let _clock = test_clock::install(std::sync::Arc::new(MockClock::new(|| {
+            Err(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "system clock is before UNIX_EPOCH".to_owned(),
+                    source: None,
+                },
+            )
+        })));
+        let err = approval_now_unix_ms().unwrap_err();
+        assert_eq!(err.code(), "approval.clock_error");
     }
 
     #[test]

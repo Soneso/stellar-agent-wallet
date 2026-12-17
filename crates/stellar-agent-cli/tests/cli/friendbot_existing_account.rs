@@ -107,6 +107,34 @@ async fn friendbot_refuses_an_unlisted_url_without_a_request() {
     );
 }
 
+/// A mainnet refusal under `--output table` prints one plain line with the
+/// code and the message, and no JSON.
+#[tokio::test]
+async fn friendbot_table_refusal_prints_one_line() {
+    let home = StateSandbox::new().expect("isolated home");
+    let mut command =
+        cli_command(env!("CARGO_BIN_EXE_stellar-agent"), home.path()).expect("isolated CLI child");
+    command.args([
+        "friendbot",
+        "--account",
+        ACCOUNT,
+        "--network",
+        "mainnet",
+        "--output",
+        "table",
+    ]);
+    let output = tokio::task::spawn_blocking(move || command.output().expect("CLI runs"))
+        .await
+        .expect("CLI task");
+    let stdout = String::from_utf8(output.stdout).expect("stdout text");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.starts_with("Error: network.friendbot_mainnet_forbidden — "),
+        "{stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
 #[tokio::test]
 async fn friendbot_reports_an_account_created_by_an_earlier_attempt() {
     assert_existing_account(&[
@@ -143,6 +171,28 @@ async fn accounts_create_refuses_an_unlisted_url_without_a_request() {
         "the friendbot URL must use HTTPS",
     )
     .await;
+
+    // `--output table` prints the refusal as one `Error:` line.
+    let home = StateSandbox::new().expect("isolated home");
+    let mut command =
+        cli_command(env!("CARGO_BIN_EXE_stellar-agent"), home.path()).expect("isolated CLI child");
+    command
+        .args(["accounts", "create", ACCOUNT, "--fund-with-friendbot"])
+        .args(["--output", "table", "--friendbot-url", &mock.uri()]);
+    let output = tokio::task::spawn_blocking(move || command.output().expect("CLI runs"))
+        .await
+        .expect("CLI task");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 table");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.starts_with("Error: network.rpc_unreachable — "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("the friendbot URL must use HTTPS"),
+        "{stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
 
     mock.verify().await;
     assert!(

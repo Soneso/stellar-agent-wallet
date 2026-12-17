@@ -2,22 +2,20 @@
 //!
 //! `profile show` is the sole exemption from the profile-access choke point:
 //! it exists to DISPLAY a profile that other verbs refuse, so it loads
-//! directly. That exemption is about reconciliation, not about error
-//! classification — an out-of-bounds field in an operator-authored TOML is the
-//! operator's to repair no matter which verb reports it.
+//! directly. That exemption covers reconciliation, not error classification.
+//! An out-of-bounds field in an operator-authored TOML is the operator's to
+//! repair no matter which verb reports it.
 //!
-//! `internal.unexpected_state` is the code that claims the wallet is broken.
-//! Rendering an operator-correctable profile fault under it sends an operator
-//! to the issue tracker over a file they could have edited, and it is what
-//! `show`'s catch-all did for every load failure except `NotFound` and
-//! `InvalidName`.
+//! `profile show` delegates error conversion to
+//! `ProfileLoadError::to_validation_error`, so operator-correctable load
+//! failures map to validation codes rather than `internal.unexpected_state`.
 //!
 //! # What these tests observe
 //!
 //! The wire `error.code` from the release BINARY, for the same profile
 //! directory, across two verbs: `profile show` (direct load) and
-//! `counterparty list` (choke point). Asserting the two AGREE is the point —
-//! either code alone could drift without the other noticing.
+//! `counterparty list` (choke point). Asserting that the two agree prevents
+//! either surface from drifting on its own.
 //!
 //! # Hermetic fixtures
 //!
@@ -104,9 +102,9 @@ fn run_cli(home: &Path, args: &[&str]) -> Run {
 
 /// Inserts a top-level key into a written profile TOML.
 ///
-/// The bound violations cannot be produced through `Profile`'s builder — the
-/// builder's own validation refuses them — so the fixture is written valid and
-/// then edited, which is exactly how an operator produces one.
+/// The tests edit a valid fixture TOML to mirror an operator-edited file and
+/// exercise bound validation in the profile loader (`ProfileBuilder` does not
+/// validate these bounds).
 ///
 /// The key goes at the HEAD of the file. A top-level key appended after the
 /// first `[table]` header belongs to that table under TOML's own rules, so the
@@ -152,8 +150,8 @@ fn out_of_bounds_scan_id_is_operator_correctable_on_both_surfaces() {
     );
 }
 
-/// The same for an out-of-bounds horizon cap — a second variant reaching the
-/// same catch-all, so the fix is not special-cased to one field.
+/// An out-of-bounds horizon cap also reports `validation.config_invalid` on
+/// both surfaces, exercising a second bound-validation variant.
 #[test]
 fn out_of_bounds_horizon_is_operator_correctable_on_both_surfaces() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -172,9 +170,8 @@ fn out_of_bounds_horizon_is_operator_correctable_on_both_surfaces() {
     assert_eq!(show.error_code(), choke.error_code(), "surfaces must agree");
 }
 
-/// A profile that does not exist stays `validation.profile_not_found` on both
-/// surfaces. The classification change must not swallow the missing-file case
-/// into the generic config code.
+/// A profile that does not exist reports `validation.profile_not_found` on
+/// both surfaces rather than the generic config code.
 #[test]
 fn a_missing_profile_is_still_not_found_on_both_surfaces() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -197,17 +194,17 @@ fn a_missing_profile_is_still_not_found_on_both_surfaces() {
 
 /// A path-bearing load failure is redacted on the same terms by both surfaces.
 ///
-/// `MissingPolicySection`'s `Display` embeds the path it read, and `show`
-/// formats the loader error into its envelope. Both surfaces run the message
-/// through `redact_path_in_message`, so whatever that redactor does, they do
-/// identically — the failure this pins is `show` skipping the redactor that the
-/// choke point applies.
+/// `MissingPolicySection`'s `Display` embeds the path it read. `profile show`
+/// delegates error conversion to `ProfileLoadError::to_validation_error`,
+/// where the shared converter applies `redact_path_in_message`. Both surfaces
+/// therefore redact identically, and this test catches `show` diverging from
+/// the choke point.
 ///
-/// Note what this does NOT assert: that no absolute path appears. The redactor
-/// strips the OS home prefix, and a `STELLAR_AGENT_HOME` pointed outside the
-/// home directory — as this fixture's temp dir is, and as a service-account
-/// deployment would be — is not covered by it. That gap is pre-existing, is
-/// identical on both surfaces, and is out of scope here.
+/// This test does not assert that no absolute path appears. The redactor
+/// strips the OS `HOME` prefix, whereas `StateSandbox::new` places fixtures
+/// under the workspace `target` directory (which may or may not sit under
+/// `HOME`), and a `STELLAR_AGENT_HOME` outside `HOME` is left unredacted on
+/// both surfaces.
 #[test]
 fn a_path_bearing_load_failure_is_redacted_identically_on_both_surfaces() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");

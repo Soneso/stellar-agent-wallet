@@ -298,12 +298,7 @@ async fn signed_presence_until_done(
                 signed_approval_link(handle.public_origin(), nonce)
             );
         }
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap_or(u64::MAX);
-        let deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_millis(
-                expires_at.saturating_sub(now),
-            ))
-            .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
+        let deadline = presence_deadline(expires_at)?;
         tokio::select! {
             result = completion.await_presence(deadline) => result,
             _ = interrupt => Err(WalletError::Approval(ApprovalFailure::PresenceCanceled)),
@@ -315,6 +310,17 @@ async fn signed_presence_until_done(
         .await
         .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     result
+}
+
+/// The monotonic deadline of a ceremony that expires at `expires_at`, in
+/// Unix milliseconds. An unreadable clock leaves no time.
+fn presence_deadline(expires_at: u64) -> Result<std::time::Instant, WalletError> {
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap_or(u64::MAX);
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_millis(
+            expires_at.saturating_sub(now),
+        ))
+        .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))
 }
 
 /// The environment variable that, in a build with the `test-helpers`
@@ -355,12 +361,7 @@ async fn presence_until_done(
             ));
         }
     };
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap_or(u64::MAX);
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_millis(
-            expires_at.saturating_sub(now),
-        ))
-        .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
+    let deadline = presence_deadline(expires_at)?;
     #[cfg(test)]
     expiry_trace::arm(deadline);
     let result = tokio::select! {

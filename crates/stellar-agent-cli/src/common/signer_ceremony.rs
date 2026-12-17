@@ -480,37 +480,16 @@ pub(crate) enum MainnetSignerChoice {
 }
 
 impl MainnetSignerChoice {
-    /// The protected runtime signer of a verb that takes `--sign-with-ledger`
-    /// and `--secret-env`, chosen from the flags alone under `requirements`:
+    /// The mainnet runtime signer of a verb that takes `--sign-with-ledger`
+    /// and `--secret-env`, chosen from the flags alone:
     ///
     /// - `--sign-with-ledger` selects the Ledger at `account_index`, also when
     ///   `--secret-env` is given beside it.
-    /// - `--secret-env` without `--sign-with-ledger` is refused when
-    ///   `requirements.is_protected()` is `true` via
-    ///   [`check_runtime_signer_source`].
+    /// - `--secret-env` without `--sign-with-ledger` is refused under the
+    ///   mainnet protection requirements via [`check_runtime_signer_source`].
     /// - No signer flag selects the profile's enrolled seed in the keyring.
     ///
     /// The variable named by `secret_env` is never read.
-    ///
-    /// # Errors
-    ///
-    /// `validation.mainnet_secret_env_refused` when `requirements.is_protected()`
-    /// and `secret_env` is given without `sign_with_ledger`.
-    pub(crate) fn from_flags_for(
-        requirements: ProtectionRequirements,
-        sign_with_ledger: bool,
-        account_index: u32,
-        secret_env: Option<&str>,
-    ) -> Result<Self, WalletError> {
-        check_runtime_signer_source(requirements, sign_with_ledger, secret_env)?;
-        if sign_with_ledger {
-            Ok(Self::Ledger { account_index })
-        } else {
-            Ok(Self::Keyring)
-        }
-    }
-
-    /// Mainnet-specific wrapper over [`Self::from_flags_for`].
     ///
     /// # Errors
     ///
@@ -530,12 +509,12 @@ impl MainnetSignerChoice {
                 )]
                 Err(_) => panic!("mainnet protection requirements derivation is infallible"),
             };
-        Self::from_flags_for(
-            MAINNET_REQUIREMENTS,
-            sign_with_ledger,
-            account_index,
-            secret_env,
-        )
+        check_runtime_signer_source(MAINNET_REQUIREMENTS, sign_with_ledger, secret_env)?;
+        if sign_with_ledger {
+            Ok(Self::Ledger { account_index })
+        } else {
+            Ok(Self::Keyring)
+        }
     }
 
     /// The signer kind the submission records.
@@ -2058,7 +2037,7 @@ mod tests {
         use stellar_agent_core::profile::ProtectionSetting;
 
         let expected_msg = "runtime signing for a profile with mainnet protections does not read a seed from the environment";
-        // Mainnet wrapper delegates to requirements-aware source policy.
+        // The mainnet choice applies the requirements-aware source policy.
         let refused = MainnetSignerChoice::from_flags(false, 0, Some("PROBE_SECRET_VAR"))
             .expect_err("mainnet env-only must refuse");
         assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
@@ -2073,7 +2052,7 @@ mod tests {
             MainnetSignerChoice::Ledger { account_index: 4 }
         );
 
-        // Requirements-aware helper enforces identical policy for protected testnet and mainnet.
+        // The source policy is identical for protected testnet and mainnet.
         for requirements in [
             ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
             ProtectionRequirements::derive(
@@ -2083,19 +2062,11 @@ mod tests {
             .unwrap(),
         ] {
             let err =
-                MainnetSignerChoice::from_flags_for(requirements, false, 0, Some("NEVER_READ"))
-                    .unwrap_err();
+                check_runtime_signer_source(requirements, false, Some("NEVER_READ")).unwrap_err();
             assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
             assert_eq!(err.to_string(), expected_msg);
-            assert_eq!(
-                MainnetSignerChoice::from_flags_for(requirements, true, 2, Some("NEVER_READ"))
-                    .unwrap(),
-                MainnetSignerChoice::Ledger { account_index: 2 }
-            );
-            assert_eq!(
-                MainnetSignerChoice::from_flags_for(requirements, false, 0, None).unwrap(),
-                MainnetSignerChoice::Keyring
-            );
+            assert!(check_runtime_signer_source(requirements, true, Some("NEVER_READ")).is_ok());
+            assert!(check_runtime_signer_source(requirements, false, None).is_ok());
         }
 
         // Standard testnet admits environment signing under the same policy helper.

@@ -665,6 +665,10 @@ fn matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
 #[test]
 fn from_flag_is_confined_to_explicit_argument_boundaries() {
     let allowed = [
+        ("commands/profile/add_counterparty.rs", "recheck_profile"),
+        ("commands/profile/add_counterparty.rs", "start"),
+        ("commands/profile/apply_fragment.rs", "run"),
+        ("commands/profile/bind_signer.rs", "run_with_dependencies"),
         ("commands/profile/enable_mainnet.rs", "run_with_keyring"),
         (
             "commands/profile/rotate_nonce_key.rs",
@@ -692,10 +696,8 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         ("commands/profile/halt.rs", "run_resume"),
         ("commands/fees/stats.rs", "resolve_rpc_url"),
         ("commands/mpp.rs", "prune"),
-        ("commands/audit/verify.rs", "resolve_profile_inputs"),
+        ("commands/audit/mod.rs", "load_profile"),
         ("commands/audit/bind_carriers.rs", "run"),
-        ("commands/audit/reanchor.rs", "load_profile"),
-        ("commands/audit/acknowledge_outbox_loss.rs", "load_profile"),
         ("commands/approve/credential.rs", "run_enroll"),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -711,6 +713,9 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         for (index, line) in production.lines().enumerate() {
             if let Some((_, rest)) = line.split_once("fn ") {
                 function = rest.split(['(', '<', ' ']).next().expect("function name");
+            }
+            if let Some((_, rest)) = line.split_once("macro_rules! ") {
+                function = rest.split([' ', '{']).next().expect("macro name");
             }
             let calls = line.matches("::from_flag(").count();
             if calls == 0 {
@@ -892,7 +897,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         std::fs::read_to_string(root.join("common/signer_ceremony.rs")).expect("ceremony source");
     for entry in [
         "pub(crate) fn runtime_env_signer_preflight(",
-        "pub(crate) fn from_flags_for(",
+        "pub(crate) fn from_flags(",
     ] {
         stellar_agent_test_support::source_order::assert_calls_in_order(
             "common/signer_ceremony.rs",

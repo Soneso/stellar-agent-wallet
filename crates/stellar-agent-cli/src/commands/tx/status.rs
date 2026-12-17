@@ -1,4 +1,4 @@
-//! `stellar-agent tx status <HASH>` — reconcile one submitted transaction
+//! `stellar-agent tx status <HASH>`: reconcile one submitted transaction
 //! against the chain.
 //!
 //! # What it is for
@@ -140,11 +140,13 @@ use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_network::policy_state::{
     BusinessId, OperationProjection, PersistedWindowStore, StatusSelectors,
 };
-use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
+use stellar_agent_network::submission_flow::{
+    self, ReceiptStatusProjection, StatusFailure, StatusRequest, is_tx_hash,
+};
 
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::render_json;
@@ -488,23 +490,19 @@ fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> Status
 }
 
 fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
+    let projected = ReceiptStatusProjection::from_receipt(receipt, reservation_open);
     RecordView {
-        envelope_hash: receipt.envelope_hash.clone(),
-        status: receipt.status.label().to_owned(),
-        failure_code: match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        ledger: receipt.ledger,
-        source_redacted: stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        sequence: receipt.sequence,
-        submitted: receipt.submitted,
-        reservation_open,
-        release_code: receipt.release_code.map(ReleaseEvidence::code),
-        settlement_evidence: "unavailable",
-        settlement_decision_id: receipt.settlement_decision_id.clone(),
+        envelope_hash: projected.envelope_hash,
+        status: projected.status.to_owned(),
+        failure_code: projected.failure_code,
+        ledger: projected.ledger,
+        source_redacted: projected.source_redacted,
+        sequence: projected.sequence,
+        submitted: projected.submitted,
+        reservation_open: projected.reservation_open,
+        release_code: projected.release_code,
+        settlement_evidence: projected.settlement_evidence,
+        settlement_decision_id: projected.settlement_decision_id,
         destinations: stellar_agent_core::profile::receipt::DestinationFields(
             receipt.destinations.clone(),
         ),
@@ -540,29 +538,14 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
 }
 
 fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
-    match error {
-        StatusFailure::WindowUnreadable(e) => Envelope::err_raw(
-            e.submission_code(),
-            format!("the spending-window file could not be read: {e}"),
-        ),
-        StatusFailure::ReceiptStoreOpen { detail } => {
-            Envelope::err_raw("submission.record_unavailable", detail)
-        }
-        StatusFailure::ApprovalDirUnavailable(e) => {
-            Envelope::err_raw("submission.record_unavailable", e.to_string())
-        }
-        StatusFailure::ReceiptStoreRead(e) => Envelope::err_raw(
-            "submission.record_unavailable",
-            format!("the submission receipt store could not be read: {e}"),
-        ),
-        StatusFailure::ClockUnavailable(e) => {
-            Envelope::err_raw("wallet.clock_error", e.to_string())
-        }
-        StatusFailure::ReconcileRefused(e) => Envelope::err_raw(e.submission_code(), e.to_string()),
-        StatusFailure::RepairRefused(e) => Envelope::err(&e),
-        StatusFailure::ChainQueryFailed(e) => Envelope::err(&WalletError::Network(e)),
-        StatusFailure::SelectorRefused(e) => Envelope::err(&e),
-    }
+    let (code, message) = error.to_wire_error(
+        |e| e.to_string(),
+        |e| {
+            let wallet_err = WalletError::Network(e);
+            (wallet_err.code(), wallet_err.message())
+        },
+    );
+    Envelope::err_raw(code, message)
 }
 
 #[cfg(test)]

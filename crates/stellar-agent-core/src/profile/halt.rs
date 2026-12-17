@@ -193,25 +193,47 @@ pub enum HaltError {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// Failure to validate an operator-supplied halt reason.
+///
+/// Carries the rule the reason breaks so callers can format it without matching
+/// unrelated marker-storage errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("reason {0}")]
+pub struct HaltReasonError(String);
+
+impl HaltReasonError {
+    /// Returns the rule description without the `"reason "` prefix.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<HaltReasonError> for HaltError {
+    fn from(error: HaltReasonError) -> Self {
+        Self::InvalidReason(error.0)
+    }
+}
+
 /// Validates an operator-supplied halt reason.
 ///
 /// # Errors
 ///
-/// [`HaltError::InvalidReason`] when `reason` is empty after trimming, longer
-/// than [`HALT_REASON_MAX_CHARS`] characters, or holds a control character.
-pub fn validate_halt_reason(reason: &str) -> Result<(), HaltError> {
+/// [`HaltReasonError`] when `reason` is empty after trimming, longer than
+/// [`HALT_REASON_MAX_CHARS`] characters, or holds a control character.
+pub fn validate_halt_reason(reason: &str) -> Result<(), HaltReasonError> {
     if reason.trim().is_empty() {
-        return Err(HaltError::InvalidReason(
+        return Err(HaltReasonError(
             "must contain non-whitespace text".to_owned(),
         ));
     }
     if reason.chars().count() > HALT_REASON_MAX_CHARS {
-        return Err(HaltError::InvalidReason(format!(
+        return Err(HaltReasonError(format!(
             "must be at most {HALT_REASON_MAX_CHARS} characters"
         )));
     }
     if reason.chars().any(char::is_control) {
-        return Err(HaltError::InvalidReason(
+        return Err(HaltReasonError(
             "must not contain control characters".to_owned(),
         ));
     }
@@ -701,7 +723,12 @@ mod tests {
     fn reason_validation_bounds() {
         validate_halt_reason("incident 42").unwrap();
         validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS)).unwrap();
-        assert!(validate_halt_reason("   ").is_err());
+        let blank = validate_halt_reason("   ").unwrap_err();
+        assert_eq!(blank.detail(), "must contain non-whitespace text");
+        assert!(matches!(
+            HaltError::from(blank),
+            HaltError::InvalidReason(_)
+        ));
         assert!(validate_halt_reason("line\nbreak").is_err());
         assert!(HaltMarker::now(Some("\u{7}".to_owned())).is_err());
     }

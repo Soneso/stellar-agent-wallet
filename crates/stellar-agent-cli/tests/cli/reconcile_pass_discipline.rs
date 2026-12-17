@@ -28,7 +28,7 @@
 /// `pay` and `claim` carry three pipelines each (the full one,
 /// `--submit-only` and the mainnet one), and `trustline` and sponsored
 /// `accounts create` two each (the full one and the mainnet one), which the
-/// occurrence count covers.
+/// occurrence count covers. `vault` deposit and withdraw share one pipeline.
 const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
     ("pay", include_str!("../../src/commands/pay.rs"), 3),
     ("claim", include_str!("../../src/commands/claim.rs"), 3),
@@ -43,7 +43,7 @@ const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
         2,
     ),
     ("trade", include_str!("../../src/commands/trade.rs"), 1),
-    ("vault", include_str!("../../src/commands/vault.rs"), 2),
+    ("vault", include_str!("../../src/commands/vault.rs"), 1),
     (
         "smart-account execute",
         include_str!("../../src/commands/smart_account/execute.rs"),

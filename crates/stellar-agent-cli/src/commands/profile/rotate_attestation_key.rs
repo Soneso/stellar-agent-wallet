@@ -1,4 +1,4 @@
-//! `stellar-agent profile rotate-attestation-key <name>` — rotate the
+//! `stellar-agent profile rotate-attestation-key <name>`: rotate the
 //! wallet-owned approval spine attestation HMAC key.
 //!
 //! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
@@ -9,7 +9,7 @@
 //!
 //! Rotation changes the HMAC key used to sign attestation blobs at
 //! `stellar-agent approve` time.  Attestations minted under the old key fail
-//! HMAC verify at commit time, returning `policy.approval_required` — the
+//! HMAC verify at commit time, returning `policy.approval_required`; the
 //! operator (or the issuing agent) re-initiates the simulation + approval
 //! round trip for them.  Unattested pending requests can still be approved
 //! under the new key: a pending request carries no key binding, and
@@ -44,17 +44,16 @@ use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::profile::{ResolvedProfileName, loader, owner_key};
+use stellar_agent_core::profile::{ResolvedProfileName, loader};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
-use crate::common::profile_access::{
-    injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
-};
+use crate::common::profile_access::injected_profile_load;
 use crate::common::render;
 
 use super::audit_emit::emit_keyring_key_written;
-use super::key_ops::rotate_hmac_like_key;
+use super::key_ops::{prepare_key_rotation, rotate_hmac_like_key};
+use super::profile_target;
 
 /// Arguments for `stellar-agent profile rotate-attestation-key`.
 #[derive(Debug, Args)]
@@ -79,15 +78,8 @@ pub(crate) struct RotateAttestationKeyArgs {
 
 impl RotateAttestationKeyArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -107,10 +99,6 @@ struct RotateAttestationKeyData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -119,11 +107,11 @@ pub async fn run(args: &RotateAttestationKeyArgs) -> i32 {
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
+/// initializer injected.
 ///
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser over a mock keyring store.
+/// a spy initializer over a mock keyring store.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateAttestationKeyArgs,
     load_profile: LoadProfile,
@@ -133,40 +121,23 @@ where
     LoadProfile: FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
-    // ── Step 1: load the profile FIRST so a nonexistent profile never reaches
-    // the keyring init.  Eliminates the process-global keyring-store race.
-    // Reconciled in the CALLER of the injected loader: a check inside the
-    // closure would be bypassed by every test that supplies its own.
-    let profile = match reconcile_loaded_profile(
-        load_profile(args.profile_name()),
-        &ResolvedProfileName::from_flag(args.profile_name()),
+    let resolved = ResolvedProfileName::from_flag(args.profile_name());
+    let profile = match prepare_key_rotation(
+        &resolved,
+        load_profile,
+        init_keyring,
+        |p| &p.attestation_key_id,
+        ATTESTATION_KEY_FIELD,
     ) {
         Ok(p) => p,
         Err(e) => {
-            tracing::debug!(error = %e, "profile access refused");
-            render::render_json(&profile_access_envelope(&e));
+            render::render_json(&e.into_envelope(|err| {
+                tracing::debug!(error = %err, "profile access refused");
+            }));
             return 1;
         }
     };
-
-    // Step 2: installation and owner namespaces refuse before the keyring
-    // opens, so rotation preserves their reserved entries.
     let entry_ref = &profile.attestation_key_id;
-    if let Err(e) = owner_key::refuse_installation_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD)
-    {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-    if let Err(e) = owner_key::refuse_owner_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD) {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-
-    // ── Step 3: initialise the platform keyring store.
-    if let Err(e) = init_keyring() {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
 
     match rotate_hmac_like_key(entry_ref, "rotate_attestation_key") {
         Ok(()) => {
@@ -264,7 +235,7 @@ mod tests {
         }
     }
 
-    // Defensive #[serial] — see enroll_signer.rs for full rationale; the
+    // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
     #[tokio::test(flavor = "current_thread")]
@@ -296,7 +267,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let name = "rotate-attestation-owner";
         let owner = KeyringEntryRef::default_owner_key(name);
-        let owner_value = owner_key::encode_owner_public_key(&[0x5b; 32]);
+        let owner_value =
+            stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x5b; 32]);
         keyring_core::Entry::new(&owner.service, &owner.account)
             .unwrap()
             .set_password(&owner_value)

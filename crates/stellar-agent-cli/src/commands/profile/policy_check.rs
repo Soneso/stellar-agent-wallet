@@ -45,8 +45,9 @@ pub(crate) enum Classification {
     Invalid(&'static str),
 }
 
-/// The validated bootstrap table and its paired origin and certificate pin.
+/// The validated bootstrap table, parsed document, and paired origin and certificate pin.
 pub(crate) struct BootstrapPolicy {
+    pub document: toml_edit::DocumentMut,
     pub table: Option<&'static str>,
     pub origin: Option<stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin>,
     pub pin: Option<[u8; 32]>,
@@ -62,14 +63,15 @@ pub(crate) fn validate_bootstrap_policy(
     name: &str,
     profile: &Profile,
 ) -> Result<BootstrapPolicy, PolicyError> {
-    let mut doc = body
+    let doc = body
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| PolicyError::toml_syntax(body, &e))?;
     let validated = if doc.get("version").and_then(toml_edit::Item::as_integer) == Some(2)
         && doc.get("sequence").is_none()
     {
-        doc["sequence"] = toml_edit::value(1);
-        std::borrow::Cow::Owned(doc.to_string())
+        let mut with_sequence = doc.clone();
+        with_sequence["sequence"] = toml_edit::value(1);
+        std::borrow::Cow::Owned(with_sequence.to_string())
     } else {
         std::borrow::Cow::Borrowed(body)
     };
@@ -93,6 +95,7 @@ pub(crate) fn validate_bootstrap_policy(
         (None, None)
     };
     Ok(BootstrapPolicy {
+        document: doc,
         table: table_key,
         origin,
         pin,
@@ -125,22 +128,19 @@ pub(crate) fn has_signed_origin(name: &str, profile: &Profile) -> bool {
 }
 
 fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
-    match classify(body, &args.profile, profile) {
-        Classification::Invalid(code) => {
-            render_json(&Envelope::<()>::err_raw(code, INVALID_BODY));
-            65
+    match validate_bootstrap_policy(body, &args.profile, profile) {
+        Err(error) => {
+            render_json(&Envelope::<()>::err_raw(error.wire_code(), INVALID_BODY));
+            super::INVALID_INPUT_EXIT_CODE
         }
-        classification => {
-            let signed_origin = classification == Classification::SignedOrigin;
-            let contract_transfer_fee_cap =
-                body.parse::<toml_edit::DocumentMut>().ok().map(|doc| {
-                    contract_transfer_fee_report(
-                        &doc,
-                        &profile.network_passphrase,
-                        AuthorityStatus::Draft,
-                        profile.protection_requirements().is_protected(),
-                    )
-                });
+        Ok(validated) => {
+            let signed_origin = validated.origin.is_some();
+            let contract_transfer_fee_cap = contract_transfer_fee_report(
+                &validated.document,
+                &profile.network_passphrase,
+                AuthorityStatus::Draft,
+                profile.protection_requirements().is_protected(),
+            );
             render_json(&Envelope::ok(
                 serde_json::json!({"valid": true, "signed_origin": signed_origin, "contract_transfer_fee_cap": contract_transfer_fee_cap}),
             ));
@@ -167,14 +167,6 @@ pub fn run(args: &PolicyCheckArgs) -> i32 {
         return 1;
     }
     report(&body, args, &profile)
-}
-
-/// Refuses operator-open before any ceremony resource is acquired.
-pub(crate) fn guard_operator_open(name: &str, profile: &Profile) -> Result<(), Envelope<()>> {
-    if !profile.protection_requirements().is_protected() {
-        return Err(Envelope::err_raw(MAINNET_REQUIRED.0, MAINNET_REQUIRED.1));
-    }
-    guard_consent_operator_open(name, profile)
 }
 
 /// Operator URL handoff for local consent and first credential enrollment.
@@ -429,7 +421,7 @@ pub(crate) mod tests {
             (body(false), 0),
             (body(true), 3),
             (signed, 3),
-            ("[".into(), 65),
+            ("[".into(), super::super::INVALID_INPUT_EXIT_CODE),
         ] {
             assert_eq!(
                 report(
@@ -459,7 +451,7 @@ pub(crate) mod tests {
                         },
                         fixture.profile()
                     ),
-                    65
+                    super::super::INVALID_INPUT_EXIT_CODE
                 );
             }
         }
@@ -563,7 +555,7 @@ pub(crate) mod tests {
             fixture.home().join("saved-policy.toml"),
         )
         .unwrap();
-        assert!(guard_operator_open("main", fixture.profile()).is_ok());
+        assert!(guard_consent_operator_open("main", fixture.profile()).is_ok());
         for args in [MODES[0], MODES[2]] {
             let (exit, envelope) = native(args).await;
             assert_eq!(exit, 1);
@@ -600,7 +592,7 @@ pub(crate) mod tests {
         }
         let profile = Profile::builder_testnet_named("main", "s", "a", "n", "b").build();
         assert_eq!(
-            guard_operator_open("main", &profile)
+            guard_consent_operator_open("main", &profile)
                 .unwrap_err()
                 .error
                 .unwrap()
@@ -690,7 +682,7 @@ pub(crate) mod tests {
                     },
                     &testnet
                 ),
-                65,
+                super::super::INVALID_INPUT_EXIT_CODE,
                 "invalid sequence must be refused: {invalid}"
             );
         }
@@ -736,7 +728,7 @@ pub(crate) mod tests {
                         },
                         &testnet
                     ),
-                    65
+                    super::super::INVALID_INPUT_EXIT_CODE
                 );
                 let rendered = take_rendered_for_test();
                 assert_eq!(

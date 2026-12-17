@@ -27,7 +27,7 @@ use stellar_agent_network::{
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
-use crate::common::render::{sanitize_for_table, write_envelope};
+use crate::common::render::{exit_code_after_output, write_envelope, write_table_error};
 use crate::render::table::render_balances_table;
 
 /// Arguments for the `balances` subcommand.
@@ -75,14 +75,9 @@ pub struct BalancesArgs {
 /// result according to `args.output`. Writes the rendered output to stdout.
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns an `Err` variant; all errors are captured into the envelope
-/// and the exit code; the caller simply exits with the returned integer.
-///
 /// # Panics
 ///
-/// Only if UUID generation or `serde_json` serialisation panics
+/// Only if UUID generation or `serde_json` serialization panics
 /// (effectively never in practice).
 pub async fn run(args: &BalancesArgs) -> i32 {
     match read_balances(
@@ -93,7 +88,7 @@ pub async fn run(args: &BalancesArgs) -> i32 {
     )
     .await
     {
-        Ok(view) => print_success(&Envelope::ok(view), args.output),
+        Ok(view) => print_success(&view, args.output),
         Err(BalanceReadCompositionError::Validation(error)) => {
             let error: WalletError = match error {
                 BalanceReadError::InvalidAccount => {
@@ -105,74 +100,51 @@ pub async fn run(args: &BalancesArgs) -> i32 {
                 }
                 .into(),
             };
-            print_error(&Envelope::err(&error), args.output)
+            print_error(&error, args.output)
         }
-        Err(BalanceReadCompositionError::Asset(error)) => {
-            print_error(&Envelope::err(&error), args.output)
+        Err(BalanceReadCompositionError::Asset(error)) => print_error(&error, args.output),
+        Err(BalanceReadCompositionError::Client(error)) => {
+            print_error(&error.into_wallet_error("--rpc-url"), args.output)
         }
-        Err(BalanceReadCompositionError::Client(error)) => print_error(
-            &Envelope::err(&error.into_wallet_error("--rpc-url")),
-            args.output,
+        Err(BalanceReadCompositionError::Fetch(error)) => print_error(&error, args.output),
+    }
+}
+
+/// Writes the account view and returns its output-aware exit code.
+fn print_success(view: &AccountView, format: OutputFormat) -> i32 {
+    print_success_to(&mut std::io::stdout().lock(), view, format)
+}
+
+fn print_success_to(out: &mut dyn std::io::Write, view: &AccountView, format: OutputFormat) -> i32 {
+    match format {
+        OutputFormat::Table => exit_code_after_output(
+            writeln!(out, "{}", render_balances_table(view)).and_then(|()| out.flush()),
+            0,
         ),
-        Err(BalanceReadCompositionError::Fetch(error)) => {
-            print_error(&Envelope::err(&error), args.output)
-        }
+        _ => write_envelope(out, &Envelope::ok(view), 0),
     }
 }
 
-/// Writes a success envelope and returns its output-aware exit code.
-fn print_success(envelope: &Envelope<AccountView>, format: OutputFormat) -> i32 {
-    print_success_to(&mut std::io::stdout().lock(), envelope, format)
+/// Writes `error` and returns exit code 1.
+fn print_error(error: &WalletError, format: OutputFormat) -> i32 {
+    print_error_to(&mut std::io::stdout().lock(), error, format)
 }
 
-fn print_success_to(
-    out: &mut dyn std::io::Write,
-    envelope: &Envelope<AccountView>,
-    format: OutputFormat,
-) -> i32 {
+fn print_error_to(out: &mut dyn std::io::Write, error: &WalletError, format: OutputFormat) -> i32 {
     match format {
         OutputFormat::Table => {
-            if let Some(view) = &envelope.data {
-                return crate::common::render::exit_code_after_output(
-                    writeln!(out, "{}", render_balances_table(view)).and_then(|()| out.flush()),
-                    0,
-                );
-            }
-            0
+            exit_code_after_output(print_error_table(out, error.code(), &error.message()), 1)
         }
-        _ => write_envelope(out, envelope, 0),
+        _ => write_envelope(out, &Envelope::err(error), 1),
     }
 }
 
-/// Writes an error envelope and returns exit code 1.
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) -> i32 {
-    print_error_to(&mut std::io::stdout().lock(), envelope, format)
-}
-
-fn print_error_to(
+fn print_error_table(
     out: &mut dyn std::io::Write,
-    envelope: &Envelope<()>,
-    format: OutputFormat,
-) -> i32 {
-    match format {
-        OutputFormat::Table => {
-            crate::common::render::exit_code_after_output(print_error_table(out, envelope), 1)
-        }
-        _ => write_envelope(out, envelope, 1),
-    }
-}
-
-fn print_error_table(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> std::io::Result<()> {
-    if let Some(err) = &envelope.error {
-        writeln!(
-            out,
-            "Error: {} — {}",
-            err.code,
-            sanitize_for_table(&err.message)
-        )
-        .and_then(|()| out.flush())?;
-    }
-    Ok(())
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    write_table_error(out, code, message, " — ")
 }
 
 #[cfg(test)]
@@ -203,7 +175,7 @@ mod tests {
     fn json_output_uses_shared_renderer() {
         use stellar_agent_network::ThresholdsView;
         let value = "value\u{202e}";
-        let success = Envelope::ok(AccountView::new(
+        let success = AccountView::new(
             value.into(),
             1,
             0,
@@ -212,8 +184,12 @@ mod tests {
             vec![],
             None,
             None,
-        ));
-        let failure = Envelope::<()>::err_raw("test.code", value);
+        );
+        let failure: WalletError = ValidationError::ConfigInvalid {
+            component: "--asset",
+            reason: value.to_owned(),
+        }
+        .into();
         let mut bytes = Vec::new();
         assert_eq!(
             print_success_to(&mut bytes, &success, OutputFormat::Json),
@@ -229,7 +205,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("\\u202e"));
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["message"],
-            value
+            failure.message()
         );
         struct FailedOutput {
             on_flush: bool,
@@ -271,26 +247,20 @@ mod tests {
             None,
         );
         let expected = format!("{}\n", render_balances_table(&view));
-        let success = Envelope::ok(view);
         let mut bytes = Vec::new();
-        assert_eq!(
-            print_success_to(&mut bytes, &success, OutputFormat::Table),
-            0
-        );
+        assert_eq!(print_success_to(&mut bytes, &view, OutputFormat::Table), 0);
         assert_eq!(bytes, expected.as_bytes());
         bytes.clear();
-        let mut no_data = success.clone();
-        no_data.data = None;
+        let failure: WalletError = ValidationError::address_argument("--account").into();
+        assert_eq!(print_error_to(&mut bytes, &failure, OutputFormat::Table), 1);
         assert_eq!(
-            print_success_to(&mut bytes, &no_data, OutputFormat::Table),
-            0
+            String::from_utf8(bytes).unwrap(),
+            format!(
+                "Error: {} — {}\n",
+                failure.code(),
+                crate::common::render::sanitize_for_table(&failure.message())
+            )
         );
-        assert!(bytes.is_empty());
-        assert_eq!(
-            print_error_to(&mut bytes, &Envelope::ok(()), OutputFormat::Table),
-            1
-        );
-        assert!(bytes.is_empty());
         struct Broken;
         impl std::io::Write for Broken {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -300,14 +270,11 @@ mod tests {
                 Ok(())
             }
         }
-        assert_eq!(
-            print_success_to(&mut Broken, &success, OutputFormat::Table),
-            1
-        );
+        assert_eq!(print_success_to(&mut Broken, &view, OutputFormat::Table), 1);
         assert_eq!(
             print_error_to(
                 &mut Broken,
-                &Envelope::err_raw("test.code", "message"),
+                &ValidationError::address_argument("--account").into(),
                 OutputFormat::Table
             ),
             1
@@ -326,7 +293,6 @@ mod tests {
             None,
             None,
         );
-        let success = Envelope::ok(view);
         struct FlushFail;
         impl std::io::Write for FlushFail {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -337,14 +303,14 @@ mod tests {
             }
         }
         assert_eq!(
-            print_success_to(&mut FlushFail, &success, OutputFormat::Table),
+            print_success_to(&mut FlushFail, &view, OutputFormat::Table),
             1
         );
     }
 
     #[test]
     fn table_error_flush_failure_returns_io_error() {
-        let failure = Envelope::<()>::err_raw("test.code", "message");
+        let failure: WalletError = ValidationError::address_argument("--account").into();
         struct FlushFail;
         impl std::io::Write for FlushFail {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -355,7 +321,7 @@ mod tests {
             }
         }
         assert_eq!(
-            print_error_table(&mut FlushFail, &failure)
+            print_error_table(&mut FlushFail, "test.code", "message")
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
@@ -368,9 +334,8 @@ mod tests {
 
     #[test]
     fn print_error_table_sanitizes_control_characters() {
-        let envelope = Envelope::<()>::err_raw("test.code", "raw\u{1b}[31m\nmessage");
         let mut out = Vec::new();
-        print_error_table(&mut out, &envelope).unwrap();
+        print_error_table(&mut out, "test.code", "raw\u{1b}[31m\nmessage").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "Error: test.code — raw[31mmessage\n"

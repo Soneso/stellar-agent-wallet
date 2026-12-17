@@ -30,7 +30,7 @@ fn terminal_streams() -> (bool, bool) {
 /// Reads one line from the process's stdin on a detached thread named
 /// `thread_name`; `Ok(None)` at end of input.
 ///
-/// A blocking read cannot be cancelled, so the thread is not joined: when
+/// A blocking read cannot be canceled, so the thread is not joined: when
 /// the caller stops waiting, the line it may read later goes nowhere.
 pub(crate) fn read_line_from_terminal(
     thread_name: &'static str,

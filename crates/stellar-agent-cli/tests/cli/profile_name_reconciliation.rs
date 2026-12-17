@@ -1,5 +1,5 @@
 //! A profile file whose owner-key coordinate names a DIFFERENT profile is
-//! refused — pinned through the release binary, per surface.
+//! refused, pinned through the release binary per surface.
 //!
 //! Both binaries derive the paths that hold a profile's authority from the
 //! profile's own contents rather than from the name it was loaded under. On
@@ -23,7 +23,7 @@
 //!
 //! Every fixture here sets `engine = "noop"`. The V1 policy-engine
 //! construction is where an engine-coupled version of this check would sit,
-//! and it returns early for `Noop` — so a `Noop` fixture is the one that tells
+//! and it returns early for `Noop`, so a `Noop` fixture is the one that tells
 //! a correctly-placed check apart from a misplaced one. It is also the engine
 //! the getting-started flow recommends, making this the common case.
 //!
@@ -141,8 +141,8 @@ fn write_profile(home: &Path, file_name: &str, owner_profile: &str) -> String {
     toml
 }
 
-/// A home holding `i107-requested.toml` whose coordinates name `i107-other` —
-/// exactly what copying `i107-other.toml` to `i107-requested.toml` produces.
+/// A home holding `i107-requested.toml` whose coordinates name `i107-other`,
+/// matching what copying `i107-other.toml` to `i107-requested.toml` produces.
 fn mismatched_home() -> stellar_agent_test_support::sandbox::StateSandbox {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
     write_profile(home.path(), REQUESTED, OWNED_BY);
@@ -191,7 +191,7 @@ fn assert_mismatch_refusal(run: &Run, verb: &str) {
 /// profile-access step.
 ///
 /// Each validates its own operands first, so an argument shape that refused
-/// earlier would make these pass without ever exercising the reconciliation —
+/// earlier would make these pass without ever exercising the reconciliation,
 /// hence real strkeys, a well-formed balance id, and parseable amounts.
 /// The third element is the code a run that got PAST profile access ends on.
 /// Each verb reports the endpoint check's failure on the unreachable endpoint.
@@ -251,7 +251,7 @@ const SIGNING_VERBS: &[(&str, &[&str], &str)] = &[
 ];
 
 /// A signing verb refuses a profile whose owner coordinate names another
-/// profile — on a `Noop`-engine profile, which is the placement pin.
+/// profile on a `Noop`-engine profile, which pins the check placement.
 #[test]
 fn a_signing_verb_refuses_a_mismatched_noop_profile() {
     for (verb, argv, _proceeded) in SIGNING_VERBS {
@@ -348,7 +348,7 @@ fn a_service_without_the_prefix_refuses_instead_of_resolving_to_default() {
 ///
 /// With no `--profile` and no `STELLAR_AGENT_PROFILE`, `pay` synthesises an
 /// in-memory permissive profile when `default.toml` is absent. A `default.toml`
-/// that names another profile must not take that path — substituting the
+/// that names another profile must not take that path. Substituting the
 /// permissive fallback for a file the operator authored would answer under a
 /// gate they never chose.
 #[test]
@@ -422,8 +422,8 @@ fn the_environment_selected_profile_is_reconciled_as_well() {
 /// authority under the DERIVED name: `sign-policy` writes
 /// `<policy_dir>/<derived>.toml` and `enroll-owner-key` writes the
 /// `stellar-agent-owner-<derived>` keyring entry. Run against a mismatched
-/// file they would overwrite ANOTHER profile's root of trust, which is
-/// strictly worse than the read defect the reconciliation was introduced for.
+/// file, they would overwrite another profile's root of trust rather than only
+/// reading under the wrong profile.
 ///
 /// `rotate-audit-key` rotates the key named by the loaded file's own
 /// `audit_log_hash_chain_key_id`, destroying the source profile's ability to
@@ -480,8 +480,8 @@ fn the_authority_minting_commands_refuse_a_mismatched_profile() {
 ///
 /// It is the command whose purpose is to display the offending field. A
 /// reconciliation refusal here would make a mismatched profile impossible to
-/// inspect and leave the refusal's own advice — "correct
-/// policy_owner_key_id.service" — uncompletable.
+/// inspect and leave the refusal's own advice ("correct
+/// policy_owner_key_id.service") uncompletable.
 #[test]
 fn profile_show_displays_a_mismatched_profile_instead_of_refusing() {
     let home = mismatched_home();
@@ -501,20 +501,17 @@ fn profile_show_displays_a_mismatched_profile_instead_of_refusing() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The fail-open sites — the refusal must SURFACE, not be swallowed
+// The fail-open sites (the refusal must surface, not be swallowed)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Commands whose profile load is (or was) tolerated on failure, each pinned to
-/// surface the refusal instead of continuing with a default.
-///
-/// A swallowed refusal is the defect class this whole change exists to close:
-/// the check runs, returns a refusal, and the command proceeds anyway.
+/// Commands whose profile load tolerates some failures must still surface a
+/// reconciliation refusal instead of continuing with a default.
 #[test]
 fn every_fail_open_site_surfaces_the_refusal() {
     let sites: &[(&str, &[&str])] = &[
-        // `smart_account/list_rules.rs:511` — the max-scan-id bound. This is
-        // where `list-rules` refuses; it never constructs a
-        // `CommonHandlerContext` and so never reaches the horizon-cap arm.
+        // `smart_account::list_rules::run` loads and reconciles the profile
+        // via `load_command_profile` before resolving the network context or
+        // scan bound (`resolve_max_scan_id` reads the already-loaded `Profile`).
         (
             "smart-account list-rules",
             &[
@@ -528,13 +525,11 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `smart-account rules` — the only family that reaches
-        // `smart_account/common.rs`'s horizon-cap arm. The refusal it emits
-        // fires EARLIER, in `CommonHandlerContext::new`: the signer ceremony
-        // (`common.rs:121`) and the audit-writer open (`common.rs:136`) both
-        // reconcile the same name first. The horizon-cap arm at `common.rs:203`
-        // is therefore defence-in-depth and is not reachable through any
-        // process-level path; it is covered by inspection, not by this pin.
+        // `smart_account::rules::set_name_run` loads and reconciles the profile
+        // via `load_command_profile` before the halt check, network resolution,
+        // and `CommonHandlerContext::new_admitted`, whose
+        // `context_rule_manager` passes the loaded `Profile` to
+        // `construct_context_rule_manager_from_fields`.
         (
             "smart-account rules set-name",
             &[
@@ -555,10 +550,10 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `smart_account/multicall.rs` — the refusal fires at the audit-writer
-        // open (`multicall.rs:262`), which reconciles before the secondary-RPC
-        // resolution at `:323` is reached. That deeper arm — the only site
-        // passing the multicall registry to the loader — is defence-in-depth.
+        // `smart_account::multicall::run` loads and reconciles the profile via
+        // `load_command_profile` before the halt check,
+        // `network_context_for_command`, multicall registry load, and audit
+        // setup.
         (
             "smart-account multicall",
             &[
@@ -578,20 +573,17 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `approve/run.rs` — the refusal fires at the step-3 profile load
-        // (`run.rs:177`). The audit-writer arm at `:266`, which tolerates an
-        // open failure, is defence-in-depth: it cannot see a mismatch because
-        // step 3 refuses the same name first.
+        // `approve::run::run` loads and reconciles the profile via
+        // `load_profile_reconciled` before opening the approval store or
+        // writing any consent audit row.
         (
             "approve",
             &["approve", "--id", "i107-nonce", "--profile", REQUESTED],
         ),
-        // `credentials/add_passkey.rs:147` — reconciled at the TOP of `run`,
-        // before the approval store opens, before the bridge listens, before a
-        // PendingApproval is written, and before a browser is launched. A
-        // refusal placed at the audit-writer open instead would leave all four
-        // behind, and would make this very pin open a browser window on every
-        // test run.
+        // `credentials::add_passkey::run` reconciles the profile via
+        // `load_profile_reconciled` immediately after name validation, before
+        // opening the approval store, starting the bridge, writing a
+        // `PendingApproval`, or launching a browser.
         (
             "credentials add-passkey",
             &[
@@ -605,17 +597,11 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 "1",
             ],
         ),
-        // `accounts/deploy_c.rs:550` — reconciled in the CALLER of the injected
-        // loader.
-        //
-        // This case proves the COMMAND refuses; it does not isolate that arm.
-        // `deploy-c` reconciles the same name twice on independent paths — the
-        // audit-writer resolution here, and the signer ceremony further down
-        // (`deploy_c.rs:947` -> `resolve_wallet_unlock_controls`) — so removing
-        // either one still leaves the other refusing. A mutation on the
-        // audit-writer reconcile was run and did NOT bite for exactly that
-        // reason. The seam PLACEMENT (inject the raw loader, reconcile in the
-        // caller) is a review-enforced property here, not a gated one.
+        // `accounts::deploy_c::run` injects `injected_profile_load` into
+        // `run_with_dependencies`, which reconciles once via
+        // `load_profile_or_synthesize_testnet_with` before the halt check,
+        // `resolve_audit_writer` (taking `Option<&Profile>`), and
+        // `resolve_deployer_keypair`.
         (
             "accounts deploy-c",
             &[
@@ -632,7 +618,7 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `audit/verify.rs` — cause-discarding. The log path must sit in a
+        // `audit/verify.rs` (cause-discarding). The log path must sit in a
         // directory this process owns: the parent-ownership check runs before
         // the profile is resolved, so a nonexistent path would refuse earlier
         // and the pin would prove nothing.
@@ -646,12 +632,12 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `fees/stats.rs` — cause-discarding.
+        // `fees/stats.rs` (cause-discarding).
         ("fees stats", &["fees", "stats", "--profile", REQUESTED]),
-        // `pool/*.rs` — cause-discarding.
+        // `pool/*.rs` (cause-discarding).
         ("pool list", &["pool", "list", "--profile", REQUESTED]),
         ("pool status", &["pool", "status", "--profile", REQUESTED]),
-        // `counterparty/*.rs` — cause-discarding.
+        // `counterparty/*.rs` (cause-discarding).
         (
             "counterparty list",
             &["counterparty", "list", "--profile", REQUESTED],
@@ -707,7 +693,7 @@ fn every_fail_open_site_surfaces_the_refusal() {
 /// `PendingApproval`, or launches a browser.
 ///
 /// Ordering is the whole assertion. A refusal placed at the audit-writer open
-/// — the last profile-touching step in the flow — would still produce
+/// (the last profile-touching step in the flow) would still produce
 /// `profile.name_mismatch`, so the code alone proves nothing. What it would
 /// also do is leave a listening socket and a stray pending approval behind on
 /// every refusal, skip the `bridge.shutdown()` every sibling error path calls,
@@ -754,12 +740,11 @@ fn add_passkey_refuses_before_the_bridge_starts() {
     );
 }
 
-/// `mpp authorize` surfaces the reconciliation's own code instead of the fixed
-/// `"MPP authorization state is unavailable"` its loader failure collapsed into.
+/// `mpp authorize` surfaces the reconciliation refusal code instead of the
+/// generic `"MPP authorization state is unavailable"` message.
 ///
-/// That collapse is the worst of the cause-discarding sites: an operator whose
-/// profile file is a copy of another was told the MPP state subsystem was
-/// broken, which is neither true nor actionable.
+/// Reporting a mismatched profile file as an unavailable MPP state subsystem
+/// misleads the operator and hides the actionable recovery path.
 #[test]
 fn mpp_surfaces_the_reconciliation_refusal_not_state_unavailable() {
     let home = mismatched_home();
@@ -806,7 +791,7 @@ fn mpp_surfaces_the_reconciliation_refusal_not_state_unavailable() {
 ///    output in `noop_profile_copied_from_another_profile_refuses_to_serve_under_the_new_name`.
 ///    Two hand-copied literals could drift; one generator cannot. The MCP's
 ///    call passes a different `rpc_url` (its own unreachable host), which the
-///    reconciliation does not read — the owner-key coordinate asserted below is
+///    reconciliation does not read. The owner-key coordinate asserted below is
 ///    the input that decides the verdict, and it is identical on both sides.
 /// 2. The verdict is one function.
 ///    `stellar_agent_core::profile::name::profile_name_mismatch_refusal` is
@@ -830,7 +815,7 @@ fn the_cli_and_the_mcp_server_agree_on_the_same_mismatched_file() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
     write_profile(home.path(), "alice", "default");
 
-    // Loaded through the profile loader — the same path both binaries take —
+    // Loaded through the profile loader (the same path both binaries take)
     // because the TOML omits the fields the loader derives from `chain_id`.
     let profile = stellar_agent_core::profile::loader::load_from_dir(
         "alice",
@@ -909,11 +894,11 @@ fn the_cli_and_the_mcp_server_agree_on_the_same_mismatched_file() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Issue #109 — an unloadable profile is operator input, not a wallet defect
+// An unloadable profile is operator input, not a wallet defect
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The four commands that reported an unloadable profile as
-/// `internal.unexpected_state` now report a validation-class code.
+/// Profile management commands report an unloadable profile with a
+/// validation-class code rather than `internal.unexpected_state`.
 ///
 /// `internal.*` means the wallet is broken. An absent or malformed profile is
 /// operator-correctable input, and an agent that routes on the code family

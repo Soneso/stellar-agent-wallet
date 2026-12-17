@@ -3902,6 +3902,22 @@ pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirEr
     Ok(canonical_data_root()?.join("operator-approval-credentials"))
 }
 
+/// Returns the OS-conventional counterparty cache directory for `profile_name`.
+///
+/// `<canonical_data_root>/counterparty/<profile_name>`, joining the marked
+/// `STELLAR_AGENT_HOME` root in isolated builds; see [`canonical_data_root`]
+/// for the per-platform root.
+///
+/// # Errors
+///
+/// Returns [`StateDirError`] when the platform directories library cannot
+/// determine the user's data-local directory.
+pub fn default_counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, StateDirError> {
+    Ok(canonical_data_root()?
+        .join("counterparty")
+        .join(profile_name))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4908,6 +4924,13 @@ mod tests {
 
         let policy_dir = default_policy_dir().expect("default_policy_dir must succeed");
         assert_eq!(policy_dir, dir.path().join("policies"));
+
+        let counterparty_dir = default_counterparty_cache_dir("alice")
+            .expect("default_counterparty_cache_dir must succeed");
+        assert_eq!(
+            counterparty_dir,
+            dir.path().join("counterparty").join("alice")
+        );
     }
 
     /// The marked sandbox supplies the root; the directory has a `passkeys` leaf.

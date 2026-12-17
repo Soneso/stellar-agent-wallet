@@ -2,7 +2,7 @@
 //!
 //! Fetches the pending approval entry from the on-disk store, renders a
 //! wallet-controlled summary to stderr (NOT the agent's rendering, and NOT
-//! stdout — stdout is reserved for the single terminal JSON envelope), reads
+//! stdout, which is reserved for the single terminal JSON envelope), reads
 //! y/n from stdin, and on approval:
 //!
 //! - For `PaymentSimulated`, `ClaimSimulated`, `TrustlineSimulated`, and
@@ -13,22 +13,22 @@
 //!
 //! # Security properties
 //!
-//! 1. **Wallet-controlled rendering** — the summary is produced by this
+//! 1. **Wallet-controlled rendering**: the summary is produced by this
 //!    command, not forwarded from agent output. A payment, claim, or trustline
 //!    summary is decoded from the envelope whose digest the attestation binds,
 //!    so the operator sees the transaction an approval signs; an entry whose
 //!    digest does not name its envelope is refused before the prompt. Every
 //!    untrusted value is rendered with control characters escaped.
 //!
-//! 2. **Cross-account-on-host non-replay** — `process_uid_for_attestation()`
+//! 2. **Cross-account-on-host non-replay**: `process_uid_for_attestation()`
 //!    is re-derived at CLI time and compared to `entry.process_uid` stored at
 //!    simulate time.  A different local user cannot produce a valid attestation.
 //!
-//! 3. **Indistinguishability for the MCP commit path** — the MCP `_commit`
+//! 3. **Indistinguishability for the MCP commit path**: the MCP `_commit`
 //!    verifier collapses absent/expired/forged errors to the same
 //!    `policy.approval_required` code.  This CLI layer surfaces
 //!    distinguishable errors to the user (UX clarity is not a security leak
-//!    here — the user is the wallet owner).
+//!    here, because the user is the wallet owner).
 //!
 //! # Output (JSON envelope)
 //!
@@ -54,8 +54,8 @@
 //!
 //! # Exit codes
 //!
-//! - `0` — approved and attested.
-//! - `1` — denied, expired, not found, user mismatch, or I/O error.
+//! - `0`: approved and attested.
+//! - `1`: denied, expired, not found, user mismatch, or I/O error.
 //!
 //! This is the `approve --id <nonce> --profile <name>` CLI path of the wallet-owned approval spine.
 //!
@@ -70,14 +70,14 @@
 //! the ceremony in `presence` and carries its consent request ID.
 
 use std::io::{BufRead as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use clap::Args;
 use serde::Serialize;
 
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::approval::view::format_trustline_limit;
+use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trustline_limit};
 use stellar_agent_core::approval::{
     ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit,
     ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
@@ -100,6 +100,7 @@ use stellar_agent_network::policy_state::{
     ApprovalState, ApprovalStatus, ApprovalView, ConsentRow, PersistedWindowStore,
 };
 
+use super::common::approval_store_path;
 use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
 use crate::common::mainnet_presence::{OpenMode, acquire_mainnet_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -231,16 +232,10 @@ fn missing_id_refusal() -> WalletError {
 ///
 /// Returns `0` on approval and attestation, `1` on any error or denial.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: RunArgs) -> i32 {
-    // ── 1. Require --id ───────────────────────────────────────────────────────
     let nonce = match &args.id {
         Some(n) if !n.is_empty() => n.clone(),
         _ => {
@@ -249,11 +244,9 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 2. Resolve profile name ───────────────────────────────────────────────
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // ── 3. Load the profile for keyring entry ref ─────────────────────────────
     // Reconciled: the attestation and approval-store coordinates below come
     // from this file, so a file that names another profile is refused here
     // rather than used to attest under a name it does not own.
@@ -285,8 +278,7 @@ pub async fn run(args: RunArgs) -> i32 {
     let context =
         stellar_agent_core::approval::ApprovalContext::from_profile(&profile_name, &profile);
 
-    // ── 4. Open the pending-approval store ───────────────────────────────────
-    let store_path = match build_store_path(&profile_name) {
+    let store_path = match approval_store_path(&profile_name) {
         Ok(p) => p,
         Err(e) => {
             render::render_json(&Envelope::<()>::err(&e));
@@ -304,7 +296,7 @@ pub async fn run(args: RunArgs) -> i32 {
             }
         };
 
-    // ── 5. Derive process_uid and validate the stored entry ──────────────────
+    // ── Derive process_uid and validate the stored entry ─────────────────────
     let our_uid = match process_uid_for_attestation() {
         Ok(uid) => uid,
         Err(e) => {
@@ -334,7 +326,7 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 5a. Protected consent: presence, no prompt ──────────────────────────
+    // ── Protected consent: presence, no prompt ──────────────────────────────
     if profile.protection_requirements().is_protected() {
         return match approve_mainnet(
             store,
@@ -368,7 +360,7 @@ pub async fn run(args: RunArgs) -> i32 {
         };
     }
 
-    // ── 6. Render wallet-controlled summary and read y/n ─────────────────────
+    // ── Render wallet-controlled summary and read y/n ────────────────────────
     match prompt_approval(&entry, &context, args.yes) {
         Ok(true) => {}
         Ok(false) => {
@@ -384,7 +376,6 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     }
 
-    // ── 7. Load attestation key from keyring ──────────────────────────────────
     if let Err(e) = init_platform_keyring_store() {
         render::render_json(&Envelope::<()>::err(&e));
         return 1;
@@ -415,7 +406,7 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 8. Write the consent row, then persist the attestation ──────────────
+    // ── Write the consent row, then persist the attestation ─────────────────
     // The row is written through this process's writer, or queued for the
     // draining writer of another process, before anything is persisted. Any
     // audit refusal refuses the approval with nothing persisted.
@@ -430,7 +421,6 @@ pub async fn run(args: RunArgs) -> i32 {
 
     // key_bytes is Zeroizing; erased on drop after this point.
 
-    // ── 9. Emit success envelope ──────────────────────────────────────────────
     render::render_json(&Envelope::ok(ApproveRunData::attested(
         nonce,
         our_uid,
@@ -482,12 +472,7 @@ async fn approve_mainnet(
     profile: &Profile,
     mode: OpenMode,
 ) -> Result<MainnetApproved, WalletError> {
-    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
-    // The stored payment destination refuses before presence starts.
-    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
-    if let Some(Err(error)) = classic_entry_summary(&entry.kind) {
-        return Err(error);
-    }
+    check_entry_terms(entry)?;
     mainnet_consent_subject(entry, &context.binding())?;
     drop(store);
     init_platform_keyring_store()?;
@@ -1006,10 +991,16 @@ fn mainnet_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>
 /// The message of `approve.yes_refused_on_mainnet`.
 const YES_REFUSED_ON_MAINNET: &str = "approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.";
 
-/// Builds the store path for `<profile>` as `<approval_dir>/<profile>.toml`.
-fn build_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
-    let dir = super::common::approval_store_dir()?;
-    Ok(dir.join(format!("{profile_name}.toml")))
+/// Refuses `entry` when its stored terms, its stored payment destination or
+/// its classic summary does not check. Both approval paths run it before
+/// presence, the prompt and the audit sink.
+fn check_entry_terms(entry: &PendingApproval) -> Result<(), WalletError> {
+    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
+    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
+    match classic_entry_summary(&entry.kind) {
+        Some(Err(error)) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Renders the summary, then asks for consent.
@@ -1023,28 +1014,21 @@ fn prompt_approval(
     auto_approve: bool,
 ) -> Result<bool, WalletError> {
     render_summary(entry, context);
-    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
-    // The stored payment destination refuses before the audit sink opens.
-    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
-    if let Some(Err(error)) = classic_entry_summary(&entry.kind) {
-        return Err(error);
-    }
+    check_entry_terms(entry)?;
     if auto_approve {
         return Ok(true);
     }
     Ok(prompt_yn())
 }
 
-/// Renders the FULL resolved rule definition of a `RuleProposalSimulated`
-/// entry: context type (with a prominent account-wide-authority callout for
-/// `Default`), name, expiry, every signer (kind, address/verifier, the FULL
-/// pubkey hex — not a prefix, so it is meaningfully verifiable against the
-/// digest bound into `proposal_sha256` — and a PROPOSER tag), every policy
-/// (typed params where recognized, else the raw base64 XDR params string),
-/// `auth_rule_ids`, and the two override warning lines when set. Shared by
-/// every approval surface's textual rendering (CLI `run.rs`; the
-/// loopback/remote HTML templates render the same fields via their own
-/// markup, not this fn).
+/// Formats the CLI summary block of a `RuleProposalSimulated` entry: the
+/// FULL resolved rule definition with context type (with a prominent
+/// account-wide-authority callout for `Default`), name, expiry, every signer
+/// (kind, address/verifier, the FULL pubkey hex, not a prefix, so it is
+/// meaningfully verifiable against the digest bound into `proposal_sha256`,
+/// and a PROPOSER tag), every policy (typed params where recognized, else
+/// the raw base64 XDR params string), `auth_rule_ids`, and the two override
+/// warning lines when set.
 fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> String {
     use render::escape_for_terminal as esc;
     let mut lines = Vec::new();
@@ -1071,9 +1055,8 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
                 esc(wasm_hash_hex)
             ));
         }
-        // RuleProposalContextType is #[non_exhaustive]; a future variant
-        // renders with a minimal fallback rather than aborting the approval
-        // flow — the operator still sees every other field.
+        // Any other context type renders as unrecognized, and the operator
+        // still sees every other field.
         other => {
             lines.push(format!(
                 "  Context:           (unrecognized: {})",
@@ -1103,14 +1086,13 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
             }
             RuleProposalSignerKind::External => {
                 let verifier = signer.verifier.as_deref().unwrap_or("<missing verifier>");
-                // WYSIWYS: the FULL pubkey is rendered — not a prefix — so
+                // WYSIWYS: the FULL pubkey is rendered, not a prefix, so
                 // the operator can meaningfully verify it against the
                 // signer bytes bound into proposal_sha256.
                 let pubkey_hex = signer
                     .pubkey_data
                     .as_deref()
-                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                    .unwrap_or_else(|| "<none>".to_owned());
+                    .map_or_else(|| "<none>".to_owned(), stellar_agent_core::hex::encode);
                 format!("External   verifier={} pubkey={pubkey_hex}", esc(verifier))
             }
         };
@@ -1247,7 +1229,6 @@ pub(super) fn write_summary(
                     asset,
                     amount_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  To:                {to}\n{base}  \
                          Amount:            {amount}\n  \
@@ -1268,7 +1249,6 @@ pub(super) fn write_summary(
                     dest_asset,
                     dest_amount_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  Kind:              path payment\n  \
                          To:                {to}\n{base}  \
@@ -1291,7 +1271,6 @@ pub(super) fn write_summary(
                     destination,
                     starting_balance_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  To:                {to}\n  \
                          Amount:            {amount}\n  \
@@ -1450,7 +1429,10 @@ pub(super) fn write_summary(
                  Amount min:        {amount_min_stroops} stroops",
                 toolset = esc(toolset_name),
                 version = esc(package_version),
-                shasum_short = esc(&package_shasum.chars().take(12).collect::<String>()),
+                shasum_short = esc(&package_shasum
+                    .chars()
+                    .take(PACKAGE_SHASUM_DISPLAY_LEN)
+                    .collect::<String>()),
                 install_id = esc(install_id),
                 capability = esc(capability),
                 dest = esc(destination),
@@ -1467,12 +1449,7 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            // Redact issuer G-strkey to first-5-last-5.
-            let issuer_redacted = if issuer.len() >= 10 {
-                format!("{}...{}", &issuer[..5], &issuer[issuer.len() - 5..])
-            } else {
-                "<redacted>".to_owned()
-            };
+            let issuer_redacted = stellar_agent_core::approval::store::redact_g_strkey(issuer);
             format!(
                 "  Kind:              TrustlineClawbackOptIn\n  \
                  Network:           {}\n  \
@@ -1495,7 +1472,7 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            let digest_hex: String = proposal_sha256.iter().map(|b| format!("{b:02x}")).collect();
+            let digest_hex = stellar_agent_core::hex::encode(proposal_sha256);
             format!(
                 "  Kind:              RuleProposalSimulated\n  \
                  Smart account:     {}\n  \
@@ -1555,37 +1532,23 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            use stellar_xdr::{
-                ReadXdr as _, ScVal, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-            };
-            let decoded = SorobanAuthorizedInvocation::from_xdr_base64(
+            use stellar_xdr::{ReadXdr as _, SorobanAuthorizedInvocation};
+            let details = SorobanAuthorizedInvocation::from_xdr_base64(
                 root_invocation_xdr,
                 stellar_agent_xdr_limits::untrusted_decode_limits(root_invocation_xdr.len()),
+            )
+            .ok()
+            .as_ref()
+            .and_then(stellar_agent_core::approval::store::x402_transfer_terms)
+            .map_or_else(
+                || "  Invocation cannot be decoded".to_owned(),
+                |terms| {
+                    format!(
+                        "  Payee: {}\n  Amount: {}\n  Asset: {}",
+                        terms.payee, terms.amount, terms.asset
+                    )
+                },
             );
-            let details = decoded
-                .ok()
-                .and_then(|root| {
-                    let SorobanAuthorizedFunction::ContractFn(function) = root.function else {
-                        return None;
-                    };
-                    if function.function_name.0.as_slice() != b"transfer" {
-                        return None;
-                    }
-                    let [
-                        ScVal::Address(_),
-                        ScVal::Address(payee),
-                        ScVal::I128(amount),
-                    ] = function.args.as_slice()
-                    else {
-                        return None;
-                    };
-                    let amount = (i128::from(amount.hi) << 64) | i128::from(amount.lo);
-                    Some(format!(
-                        "  Payee: {payee}\n  Amount: {amount}\n  Asset: {}",
-                        function.contract_address
-                    ))
-                })
-                .unwrap_or_else(|| "  Invocation cannot be decoded".to_owned());
             format!(
                 "  Kind: X402Payment\n{details}\n  Home domain: {}",
                 esc(home_domain.as_deref().unwrap_or("none"))
@@ -1652,7 +1615,7 @@ fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
 ///
 /// Thin production wrapper over [`write_summary`]: routes the human-readable
 /// block to STDERR so STDOUT carries only the single terminal JSON envelope
-/// (the documented programmatic contract — `approve ... > out.json` must yield
+/// (the documented programmatic contract: `approve ... > out.json` must yield
 /// exactly one parseable envelope). Always called regardless of `--yes` so
 /// there is a visible record.
 fn render_summary(
@@ -1669,13 +1632,13 @@ fn render_summary(
 
 /// Prompts `Approve? [y/N]: ` on stderr and reads a line from stdin.
 ///
-/// Accepts `y`, `Y`, or `yes` (case-insensitive prefix of `"yes"`).
+/// Accepts `y` or `yes`, case-insensitive, after trimming whitespace.
 /// Everything else (including empty input, `n`, `N`, EOF) is treated as denial.
 /// No external prompt crate; uses `std::io::stdin().lock().read_line`.
 fn prompt_yn() -> bool {
     #[allow(
         clippy::print_stderr,
-        reason = "CLI binary intentional user output — y/n prompt on stderr"
+        reason = "CLI binary intentional user output: y/n prompt on stderr"
     )]
     {
         eprint!("Approve? [y/N]: ");
@@ -1698,11 +1661,7 @@ fn prompt_yn() -> bool {
 ///
 /// Falls back to `"<timestamp> ms"` if the system time conversion overflows.
 fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
-    // Saturating conversion: very large values clamp to u64::MAX seconds.
-    let secs = unix_ms / 1_000;
-    let nanos = ((unix_ms % 1_000) * 1_000_000) as u32;
-
-    let Some(dt) = UNIX_EPOCH.checked_add(Duration::new(secs, nanos)) else {
+    let Some(dt) = UNIX_EPOCH.checked_add(Duration::from_millis(unix_ms)) else {
         return format!("{unix_ms} ms");
     };
     timefmt::format_rfc3339_utc(dt)
@@ -1813,6 +1772,7 @@ mod tests {
         use super::*;
         use crate::common::mainnet_presence::driver;
         use sha2::Digest as _;
+        use std::path::PathBuf;
         use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_network::policy_state::store::commit_faults::{
@@ -2769,7 +2729,7 @@ mod tests {
             stellar_agent_core::profile::loader::save(name, &profile).unwrap();
             let mut entry = make_entry(300_000);
             entry.process_uid = process_uid_for_attestation().unwrap();
-            PendingApprovalStore::open(build_store_path(name).unwrap())
+            PendingApprovalStore::open(approval_store_path(name).unwrap())
                 .unwrap()
                 .insert(entry.clone(), entry.created_at_unix_ms)
                 .unwrap();
@@ -3069,7 +3029,6 @@ mod tests {
             .join("__stellar_agent_approve_test_uid_mismatch.toml");
         let mut store = PendingApprovalStore::open(path).unwrap();
 
-        // Insert an entry with a different process_uid.
         let mut entry = make_entry(DEFAULT_TTL_MS);
         entry.process_uid = "99999999".to_owned(); // will never match real UID
         let nonce = entry.approval_nonce.clone();
@@ -3077,7 +3036,6 @@ mod tests {
             .insert(entry, timefmt::now_unix_ms().expect("clock"))
             .unwrap();
 
-        // Verify UID mismatch is detectable.
         let stored = store.get(&nonce).unwrap();
         let our_uid = process_uid_for_attestation().expect("UID available on test host");
         assert_ne!(
@@ -3683,7 +3641,7 @@ mod tests {
 
     // ── #32: summary stream routing + block indentation ──────────────────────
 
-    /// The human-readable summary is written to the injected sink — the
+    /// The human-readable summary is written to the injected sink; the
     /// production wrapper wires this to stderr so stdout carries only the JSON
     /// envelope. Guards the sink seam and the block formatting; the stderr
     /// wiring itself lives in `render_summary` and is verified structurally
@@ -3804,6 +3762,39 @@ mod tests {
                 "RuleProposalSimulated field {field:?} must keep its 2-space indent: {s}"
             );
         }
+        let ApprovalKind::RuleProposalSimulated {
+            proposal_sha256, ..
+        } = &entry.kind
+        else {
+            unreachable!()
+        };
+        let digest = stellar_agent_core::hex::encode(proposal_sha256);
+        assert!(s.contains(&format!("  Proposal digest:   {digest}")), "{s}");
+    }
+
+    /// A clawback opt-in summary shows the issuer first-5-last-5.
+    #[test]
+    #[serial_test::serial]
+    fn clawback_opt_in_summary_redacts_the_issuer() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
+            "stellar:testnet".to_owned(),
+            "USDC".to_owned(),
+            USDC_ISSUER_G.to_owned(),
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        let mut sink = Vec::new();
+        write_summary(&entry, &test_context(), &mut sink).unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(
+            text.contains("  Issuer:            GBBD4...LFLA5\n"),
+            "{text}"
+        );
+        assert!(!text.contains(USDC_ISSUER_G), "{text}");
     }
 
     #[test]
@@ -3887,7 +3878,7 @@ mod tests {
             "a non-proposer signer must NOT be tagged PROPOSER: {external_line}"
         );
         // WYSIWYS: the fixture's external signer pubkey is 65 bytes of
-        // 0xAB — the FULL hex encoding (130 chars), not a truncated prefix,
+        // 0xAB; the FULL hex encoding (130 chars), not a truncated prefix,
         // must appear so the rendered value is verifiable against the
         // digest bound into proposal_sha256.
         let full_pubkey_hex = "ab".repeat(65);
@@ -3903,7 +3894,7 @@ mod tests {
         // Build the exact params_xdr_b64 the smart-account crate's
         // build_spending_limit_install_param produces, via its own decode
         // symmetric round-trip (already asserted correct in
-        // stellar-agent-core::approval::rule_proposal's own tests) — here we
+        // stellar-agent-core::approval::rule_proposal's own tests). Here we
         // just need ANY correctly-shaped params blob, so we construct it via
         // the raw ScVal shape directly.
         use base64::Engine as _;
@@ -3985,7 +3976,7 @@ mod tests {
         );
         assert!(!rendered.contains("spending-limit:"));
         // WYSIWYS: the fallback must show the ACTUAL params content, not
-        // merely a byte count — a count is not verifiable against what
+        // merely a byte count, since a count is not verifiable against what
         // gets bound into proposal_sha256.
         assert!(
             rendered.contains(&raw_params),
@@ -4012,7 +4003,7 @@ mod tests {
                     RULE_TEST_G_ADDR.to_owned(),
                     true,
                 )],
-                // Same policy_address in both — only params_xdr_b64 differs.
+                // Same policy_address in both; only params_xdr_b64 differs.
                 vec![RuleProposalPolicy::new(RULE_TEST_C_ADDR.to_owned(), params)],
                 vec![0],
                 false,
@@ -5079,13 +5070,10 @@ mod tests {
         let mut output = Vec::new();
         write_summary(&entry, &test_context(), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
-        assert!(
-            text.contains(
-                &stellar_strkey::ed25519::PublicKey([5; 32])
-                    .to_string()
-                    .to_string()
-            )
-        );
+        let payee = stellar_strkey::ed25519::PublicKey([5; 32])
+            .to_string()
+            .to_string();
+        assert!(text.contains(&format!("  Payee: {payee}\n")), "{text}");
         assert!(text.contains("123"));
         assert!(text.contains("merchant.example.invalid"));
         assert!(!text.contains('\u{1b}'));
@@ -5459,8 +5447,11 @@ mod tests {
         }
         let profile = fixture.profile();
         assert!(
-            crate::commands::profile::policy_check::guard_operator_open(fixture.name(), profile)
-                .is_err(),
+            crate::commands::profile::policy_check::guard_consent_operator_open(
+                fixture.name(),
+                profile
+            )
+            .is_err(),
             "a declared signed origin refuses local enrollment"
         );
     }

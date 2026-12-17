@@ -143,37 +143,37 @@ fn usage_rows_join_scope_and_floor() {
             &[bound(10, vec![0, 2]), bound(20, vec![1])],
             &[used(1, 6), used(9, 9)]
         ),
-        Some(serde_json::json!([
+        serde_json::json!([
             row("10", "6", "4", serde_json::json!([0, 2])),
             row("20", "6", "14", serde_json::json!([1])),
-        ]))
+        ])
     );
     for (use_stroops, remaining) in [(8, "2"), (10, "0"), (12, "0")] {
         assert_eq!(
             usage_rows(&[bound(10, vec![0])], &[used(1, use_stroops)]),
-            Some(serde_json::json!([row(
+            serde_json::json!([row(
                 "10",
                 &use_stroops.to_string(),
                 remaining,
                 rule_zero()
-            )])),
+            )]),
             "use {use_stroops}"
         );
     }
     assert_eq!(
         usage_rows(&[bound(i128::MAX, vec![0])], &[used(1, 1)]),
-        Some(serde_json::json!([row(
+        serde_json::json!([row(
             "170141183460469231731687303715884105727",
             "1",
             "170141183460469231731687303715884105726",
             rule_zero()
-        )]))
+        )])
     );
     assert_eq!(
         usage_rows(&[bound(10, vec![0])], &[used(9, 9)]),
-        Some(serde_json::json!([row("10", "0", "10", rule_zero())]))
+        serde_json::json!([row("10", "0", "10", rule_zero())])
     );
-    assert_eq!(usage_rows(&[], &[used(1, 6)]), Some(serde_json::json!([])));
+    assert_eq!(usage_rows(&[], &[used(1, 6)]), serde_json::json!([]));
 }
 
 /// `--check` reports committed use only for trusted current state. A pin

@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account timelock list-pending` — enumerate pending timelock operations.
+//! `stellar-agent smart-account timelock list-pending`: enumerate pending timelock operations.
 //!
 //! Reads the local audit log for `SaTimelockScheduled` rows that have no
 //! corresponding `SaTimelockCancelled` or `SaTimelockExecuted` row, then
@@ -38,7 +38,7 @@
 //! No signer required. Issues only `simulate_transaction` RPC calls.
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::loader::ProfileLoadError;
@@ -100,21 +100,18 @@ pub struct ListPendingArgs {
 }
 
 /// One pending operation in the `list-pending` JSON envelope.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct PendingOperationEntry {
     /// Redacted operation identifier (first-8-last-8 hex).
     pub operation_id: String,
-    /// State: `"waiting"`, `"ready"`, or `"done"`.
+    /// State: `"waiting"` or `"ready"`.
     pub state: String,
     /// Ledger at which the operation becomes or became ready.
-    ///
-    /// `null` for `"done"` or `"unset"` states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_ledger: Option<u32>,
     /// Current ledger at the time of query.
-    ///
-    /// `null` for `"done"` or `"unset"` states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_ledger: Option<u32>,
     /// Request ID of the originating `schedule_upgrade` call.
@@ -122,7 +119,8 @@ pub struct PendingOperationEntry {
 }
 
 /// Top-level JSON envelope for `smart-account timelock list-pending`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct ListPendingResult {
     /// Pending operations in audit-log order.
@@ -134,6 +132,7 @@ pub struct ListPendingResult {
 }
 
 fn pending_op_to_entry(op: PendingTimelockOperation) -> PendingOperationEntry {
+    // `list_pending` returns waiting and ready operations only.
     let (state_label, ready_ledger, current_ledger) = match op.state {
         TimelockOperationStateView::Waiting {
             ready_ledger,
@@ -147,9 +146,7 @@ fn pending_op_to_entry(op: PendingTimelockOperation) -> PendingOperationEntry {
             ready_ledger,
             current_ledger,
         } => ("ready".to_owned(), Some(ready_ledger), Some(current_ledger)),
-        TimelockOperationStateView::Done => ("done".to_owned(), None, None),
-        TimelockOperationStateView::Unset => ("unset".to_owned(), None, None),
-        // TimelockOperationStateView is #[non_exhaustive]; handle future variants gracefully.
+        // TimelockOperationStateView is #[non_exhaustive].
         _ => ("unknown".to_owned(), None, None),
     };
 
@@ -169,16 +166,14 @@ fn pending_op_to_entry(op: PendingTimelockOperation) -> PendingOperationEntry {
 /// # Mainnet
 ///
 /// Unlike `schedule`, `cancel`, and `execute`, `list-pending` does NOT apply
-/// the `TargetNetwork::Mainnet` structural pre-reject. Rationale: `list-pending`
-/// is a pure read operation — it issues only `simulate_transaction` RPC calls,
-/// accesses no signer key, and modifies no on-chain state. Applying the
-/// mainnet block here would make the operator unable to inspect pending
-/// operations before they expire, which defeats the observability goal of the
-/// command. The pre-reject is appropriate only for write-path verbs.
+/// the `TargetNetwork::Mainnet` structural pre-reject: it is a read
+/// operation that issues only `simulate_transaction` RPC calls, accesses no
+/// signer key, and modifies no on-chain state, so an operator can inspect
+/// pending operations on mainnet.
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
@@ -316,26 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_op_entry_done_omits_ledger_fields() {
-        let entry = PendingOperationEntry {
-            operation_id: "abcdef12...34567890".to_owned(),
-            state: "done".to_owned(),
-            ready_ledger: None,
-            current_ledger: None,
-            scheduled_at_request_id: "req-id-001".to_owned(),
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(
-            !json.contains("ready_ledger"),
-            "done state must omit ready_ledger"
-        );
-        assert!(
-            !json.contains("current_ledger"),
-            "done state must omit current_ledger"
-        );
-    }
-
-    #[test]
     fn list_pending_result_json_round_trip() {
         let result = ListPendingResult {
             operations: vec![],
@@ -355,11 +330,8 @@ mod tests {
     ///
     /// Locks the exemption invariant: `run()` with `network = Mainnet` must NOT
     /// return `network.mainnet_write_forbidden`. `list_pending` accesses no signer
-    /// key and mutates no on-chain state; blocking it on mainnet would prevent
-    /// operators from inspecting pending operations before they expire.
-    ///
-    /// Prevents copy-paste of the `schedule`/`cancel`/`execute` pre-reject
-    /// pattern into `list_pending`.
+    /// key and mutates no on-chain state, and it reaches the inspection RPC on
+    /// a mainnet profile.
     ///
     /// The mainnet profile is injected in memory: the mock serves plaintext
     /// HTTP, which the loader refuses for a mainnet profile file.

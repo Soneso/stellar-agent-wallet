@@ -28,16 +28,15 @@
 //! # Synthesis is keyed on PROVENANCE, never on the name
 //!
 //! [`load_profile_or_synthesize_testnet`] synthesises only when the operator
-//! named no profile at all — [`stellar_agent_core::profile::name::ProfileNameSource::Default`], the case the
-//! zero-config quickstart exists for. A name that came from `--profile` or
-//! `STELLAR_AGENT_PROFILE` is honoured as given: if its file does not exist the
-//! loader's `NotFound` is returned as an error and the command refuses.
+//! named no profile at all ([`stellar_agent_core::profile::name::ProfileNameSource::Default`]),
+//! the case the zero-config quickstart exists for. A name that came from
+//! `--profile` or `STELLAR_AGENT_PROFILE` is honoured as given: if its file
+//! does not exist the loader's `NotFound` is returned as an error and the
+//! command refuses.
 //!
-//! Comparing the resolved name against `"default"` is NOT equivalent and must
-//! not be substituted: `--profile default` on a host with no `default.toml` is
-//! a named profile, and a string comparison would silently replace it with the
-//! permissive testnet fallback. This is the predicate
-//! `stellar-agent-mcp`'s `load_selected_profile` already applies at startup.
+//! `--profile default` on a host with no `default.toml` is therefore a named
+//! profile and refuses. This is the predicate `stellar-agent-mcp`'s
+//! `load_selected_profile` already applies at startup.
 //!
 //! # The dependency-injection seam
 //!
@@ -47,11 +46,9 @@
 //! the provenance decision lives in [`load_profile_or_synthesize_testnet_with`],
 //! which is production code on both the injected and the real path.
 //!
-//! That placement is the whole point. Several injected closures ignore the
-//! name they are handed, so a decision made inside the closure would be
-//! bypassed by every test that supplies one — the refusal would look pinned
-//! while never running. Placing it in the caller of the closure means every
-//! load, injected or real, passes through it.
+//! The provenance decision, reconciliation and the key-scope check run in the
+//! caller of the closure, after the injected or real load returns and before
+//! the profile reaches the command.
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ValidationError, WalletError};
@@ -136,24 +133,7 @@ impl ProfileAccessError {
     /// [`ProfileLoadError::to_validation_error`]: profile_loader::ProfileLoadError::to_validation_error
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Load(
-                profile_loader::ProfileLoadError::NonOverlayableField { .. }
-                | profile_loader::ProfileLoadError::OverlayMayOnlyTighten { .. },
-            ) => "profile.non_overlayable_field",
-            Self::Load(profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
-                ..
-            }) => "profile.mainnet_requires_explicit_profile",
-            Self::Load(profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }) => {
-                "validation.mainnet_rpc_url_required"
-            }
-            Self::Load(
-                profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
-                | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
-                | profile_loader::ProfileLoadError::ProtectionsVersionMismatch { .. },
-            ) => "validation.config_invalid",
-            Self::Load(profile_loader::ProfileLoadError::InvalidProviderAttestation { .. }) => {
-                "validation.provider_attestation_invalid"
-            }
+            Self::Load(e) if self.requires_refusal() => e.to_validation_error().code(),
             Self::Load(_) => "profile.load_failed",
             Self::NameMismatch(_) => PROFILE_NAME_MISMATCH_CODE,
             Self::KeyScopeConflict(conflict) => ValidationError::from(conflict.clone()).code(),
@@ -259,8 +239,7 @@ pub(crate) fn load_profile_reconciled(
 ///
 /// Performs NO reconciliation: the commands that inject it reconcile in the
 /// caller of the closure, through [`reconcile_loaded_profile`] or
-/// [`load_profile_or_synthesize_testnet_with`]. Placing the check inside the
-/// closure instead would put it behind every test-supplied substitute.
+/// [`load_profile_or_synthesize_testnet_with`].
 ///
 /// It exists so `profile::loader::load` keeps exactly one call site in this
 /// crate and the discipline scan stays a structural rule rather than a
@@ -278,11 +257,9 @@ pub(crate) fn injected_profile_load(
 /// Reconciles a profile a caller has already loaded through an injected
 /// dependency seam.
 ///
-/// The `run_with_dependencies` commands replace the loader in tests, and
-/// several of those substitutes ignore the name they are handed. A check
-/// placed inside the injected closure would therefore be bypassed by every one
-/// of them while still looking pinned. This function is called in the CALLER
-/// of the closure, on its result, so injected and real loads reconcile alike.
+/// The `run_with_dependencies` commands replace the loader in tests. This
+/// function is called in the CALLER of the closure, on its result, so injected
+/// and real loads reconcile alike before the profile is returned.
 ///
 /// # Errors
 ///
@@ -330,8 +307,8 @@ fn reconcile(
 /// every command that uses it:
 ///
 /// - an absent file keeps `validation.profile_not_found`;
-/// - any other loader failure — malformed TOML, unsupported schema version, an
-///   out-of-bounds field, a name that is not a path component — is
+/// - any other loader failure (malformed TOML, unsupported schema version, an
+///   out-of-bounds field, a name that is not a path component) is
 ///   `validation.config_invalid` with the cause in the message. It is operator
 ///   input, so it is not `internal.*`, and the cause is carried rather than
 ///   flattened into "not found";
@@ -397,7 +374,7 @@ pub(crate) use stellar_agent_core::profile::loader::ProfileOrigin;
 /// [`PolicyEngineKind::Noop`] regardless of [`Profile::builder_testnet`]'s own
 /// default (`V1`), so an unauthored profile never triggers an
 /// owner-key/policy-file requirement the operator never opted into. Once an
-/// operator persists a real profile — `V1` or `Noop` — that file's configured
+/// operator persists a real profile (`V1` or `Noop`), that file's configured
 /// engine governs instead.
 ///
 /// Returns the resolved profile alongside its [`ProfileOrigin`], so callers
@@ -431,10 +408,9 @@ pub(crate) fn load_profile_or_synthesize_testnet(
 
 /// [`load_profile_or_synthesize_testnet`] with the load step injected.
 ///
-/// The synthesis decision and the reconciliation both live HERE — outside
-/// `load`, and therefore outside every test-supplied closure — because a check
-/// placed inside the injected loader is unreachable for the tests that replace
-/// it. See the module docs.
+/// The synthesis decision and the reconciliation both run HERE, after `load`
+/// returns, whether `load` is the production loader or a test-supplied
+/// closure. See the module docs.
 ///
 /// # Errors
 ///
@@ -725,7 +701,7 @@ mod tests {
         }
     }
 
-    /// A malformed profile TOML file must return `Err` — NOT the permissive
+    /// A malformed profile TOML file must return `Err`, NOT the permissive
     /// `Noop` synthesis, which is reserved for the file-absent case only.
     #[test]
     #[serial_test::serial]
@@ -759,7 +735,7 @@ mod tests {
 
     /// No name supplied and no `default.toml`: the zero-config quickstart
     /// still synthesizes the in-memory `Noop`-engine profile tagged
-    /// [`ProfileOrigin::Synthesized`] — the tag the audit pre-flight relies on
+    /// [`ProfileOrigin::Synthesized`], the tag the audit pre-flight relies on
     /// to stay fail-open.
     #[test]
     #[serial_test::serial]
@@ -1160,8 +1136,7 @@ mod tests {
 
     /// The reconciliation runs in the CALLER of an injected loader, so a
     /// closure that returns a mismatched profile without checking anything is
-    /// still refused. A check inside the closure would be bypassed by every
-    /// test that supplies one.
+    /// still refused.
     #[test]
     #[serial_test::serial]
     fn the_injected_loader_is_not_where_the_reconciliation_lives() {

@@ -394,12 +394,20 @@ fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
 #[test]
 fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
     for (file, source) in MAINNET_VERBS {
-        // The claim probe is its endpoint check, which precedes the record
-        // lookup and the envelope build.
-        let after = if *file == "commands/claim.rs" {
-            "check_claim_endpoint("
-        } else {
-            "check_endpoint_identity("
+        // `pay` performs its client creation and endpoint probe in
+        // `checked_client`; verify that helper carries the underlying probe.
+        // `claim` probes with `check_claim_endpoint` in the pipeline itself.
+        let after = match *file {
+            "commands/claim.rs" => "check_claim_endpoint(",
+            "commands/pay.rs" => {
+                assert!(
+                    item(file, source, "async fn checked_client(")
+                        .contains("check_endpoint_identity("),
+                    "{file}: checked_client must run check_endpoint_identity"
+                );
+                "checked_client("
+            }
+            _ => "check_endpoint_identity(",
         };
         // The engine the evaluation reads is the one rebuilt after the pass.
         assert_called_between(
@@ -418,13 +426,24 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
     for (file, source) in MAINNET_VERBS {
         // The pass settles, so the enablement verifies the snapshot's hosts
         // before the client that serves the probe and the pass is built.
+        let client_call = match *file {
+            "commands/pay.rs" => {
+                assert!(
+                    item(file, source, "async fn checked_client(")
+                        .contains("context.primary_client()"),
+                    "{file}: checked_client must build the primary client"
+                );
+                "checked_client("
+            }
+            _ => "context.primary_client()",
+        };
         assert_called_between(
             file,
             source,
             MAINNET_PIPELINE,
             "mainnet_profiles_dir()",
             "load_mainnet_policy_engine(",
-            "context.primary_client()",
+            client_call,
         );
     }
 }

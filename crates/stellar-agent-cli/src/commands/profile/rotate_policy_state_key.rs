@@ -1,4 +1,4 @@
-//! `stellar-agent profile rotate-policy-state-key <name>` — rotate the
+//! `stellar-agent profile rotate-policy-state-key <name>`: rotate the
 //! persisted policy-window-state HMAC key.
 //!
 //! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
@@ -9,9 +9,9 @@
 //!
 //! The window-state store file (`<state>/stellar-agent/policy/<profile>.window`)
 //! is HMAC-tagged under this key. Rotating it invalidates the existing file's
-//! tag, so the command re-signs the store file with the new key —
-//! re-computing the tag over the SAME body bytes, without needing the old
-//! key — so the accumulated `per_period_cap` / `rate_limit` history is not
+//! tag, so the command re-signs the store file with the new key
+//! (re-computing the tag over the SAME body bytes, without needing the old
+//! key) so the accumulated `per_period_cap` / `rate_limit` history is not
 //! lost. This mirrors `rotate-audit-key`'s chain-root sidecar re-sign.
 //!
 //! Ordering is load-bearing: the store file's tag is verified under the OLD
@@ -80,6 +80,7 @@ use crate::common::render;
 
 use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::rotate_hmac_like_key;
+use super::profile_target;
 
 /// Arguments for `stellar-agent profile rotate-policy-state-key`.
 #[derive(Debug, Args)]
@@ -105,15 +106,8 @@ pub(crate) struct RotatePolicyStateKeyArgs {
 
 impl RotatePolicyStateKeyArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -133,19 +127,15 @@ struct RotatePolicyStateKeyData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RotatePolicyStateKeyArgs) -> i32 {
-    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+pub fn run(args: &RotatePolicyStateKeyArgs) -> i32 {
+    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
 /// Runs the rotation with profile loading and keyring initialization supplied.
-async fn run_with_dependencies(
+fn run_with_dependencies(
     args: &RotatePolicyStateKeyArgs,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     init_keyring: impl FnOnce() -> Result<(), WalletError>,
@@ -181,7 +171,7 @@ async fn run_with_dependencies(
     let store = PersistedWindowStore::for_profile(args.profile_name());
 
     // ── Step 1: verify the store file's tag under the OLD key BEFORE that
-    // key is destroyed — closes the tamper-laundering surface (see the
+    // key is destroyed, closing the tamper-laundering surface (see the
     // module docs). A store file that exists under an OLD key that was
     // never minted cannot be verified against anything and is refused too.
     // An owner refusal rotates nothing, so the owner entry is never
@@ -222,7 +212,6 @@ async fn run_with_dependencies(
             return 1;
         }
     };
-    let store = PersistedWindowStore::for_profile(args.profile_name());
     if let Err(e) = store.resign(&profile, &new_key) {
         tracing::error!(
             error = ?e,
@@ -236,7 +225,7 @@ async fn run_with_dependencies(
         return 1;
     }
 
-    // ── Step 4: emit the KeyringKeyWritten row under the new key (non-fatal).
+    // ── Step 4: record the KeyringKeyWritten row through the profile audit writer (non-fatal).
     let request_id = Uuid::new_v4().to_string();
     emit_keyring_key_written(
         &profile,
@@ -383,18 +372,18 @@ mod tests {
         }
     }
 
-    // Defensive #[serial] — see enroll_signer.rs for full rationale; the
+    // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn rotate_policy_state_key_nonexistent_profile_returns_exit_1() {
+    fn rotate_policy_state_key_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = RotatePolicyStateKeyArgs {
             name: Some("__nonexistent_rotate_policy_state_key__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
@@ -496,7 +485,7 @@ mod tests {
                     name: Some(name.to_owned()),
                     profile: None,
                 };
-                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init()).await
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init())
             },
         )
         .await;
@@ -528,7 +517,7 @@ mod tests {
         (dir, profile, store)
     }
 
-    async fn assert_rotation_refuses(
+    fn assert_rotation_refuses(
         path: &std::path::Path,
         profile: &stellar_agent_core::profile::schema::Profile,
         store: &PersistedWindowStore,
@@ -556,7 +545,7 @@ mod tests {
             profile: None,
         };
         assert_eq!(
-            run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await,
+            run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())),
             1
         );
         assert_eq!(std::fs::read(path).ok(), before);
@@ -565,9 +554,9 @@ mod tests {
         error
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotation_with_a_loadable_key_checks_scope() {
+    fn rotation_with_a_loadable_key_checks_scope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -579,15 +568,14 @@ mod tests {
                 &profile,
                 &store
             )
-            .await
             .code(),
             "policy.window_chain_mismatch"
         );
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotation_with_an_unloadable_key_and_file_refuses() {
+    fn rotation_with_an_unloadable_key_and_file_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -599,15 +587,14 @@ mod tests {
                 &profile,
                 &store
             )
-            .await
             .code(),
             "submission.record_unavailable"
         );
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotation_without_key_or_file_refuses_protected_history() {
+    fn rotation_without_key_or_file_refuses_protected_history() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -626,7 +613,6 @@ mod tests {
                 &profile,
                 &store
             )
-            .await
             .code(),
             "submission.record_unavailable"
         );
@@ -634,9 +620,9 @@ mod tests {
 
     /// Rotation passes with nothing recorded yet, and on a verified file it
     /// leaves the store readable under the new key alone.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotation_passes_on_first_use_and_on_a_verified_file() {
+    fn rotation_passes_on_first_use_and_on_a_verified_file() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -661,7 +647,7 @@ mod tests {
             profile: None,
         };
         assert_eq!(
-            run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await,
+            run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())),
             0
         );
         let new_key = load_old_key(&profile, "rotate-scope").unwrap().unwrap();
@@ -677,9 +663,9 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn rotation_checks_the_tag_before_scope() {
+    fn rotation_checks_the_tag_before_scope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -692,8 +678,7 @@ mod tests {
             &dir.path().join("policy/rotate-scope.window"),
             &profile,
             &store,
-        )
-        .await;
+        );
         assert_eq!(error.code(), "internal.unexpected_state");
         assert!(
             error

@@ -1,4 +1,4 @@
-//! `stellar-agent credentials delete <name>` — delete a registered passkey.
+//! `stellar-agent credentials delete <name>`: delete a registered passkey.
 //!
 //! Removes the named credential from the per-profile passkeys registry after
 //! an optional confirmation prompt. Use `--yes` to skip the prompt in
@@ -16,16 +16,12 @@
 //! {"ok":false,"error":{"code":"credentials.not_found","message":"the requested credential was not found"},"request_id":"..."}
 //! ```
 
-use std::io::{self, BufRead as _, Write as _};
-
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
 
-use crate::commands::credentials::credentials_error_code;
+use super::{credentials_error_code, emit_error, open_readonly_manager, read_stdin_yes_no};
 use crate::common::render::render_json;
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire types
@@ -74,19 +70,9 @@ pub struct DeleteArgs {
 ///
 /// Returns `0` on success, `1` on any error or user cancellation.
 pub fn run(args: &DeleteArgs) -> i32 {
-    let profile = resolve_profile_name(args.profile.as_deref()).name;
-
-    // Validate profile name as a path component.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile) {
-        return emit_error(
-            "credentials.invalid_profile_name",
-            format!("the profile name is not a valid profile name: {reason}"),
-        );
-    }
-
-    let mgr = match CredentialsManager::from_defaults_readonly(&profile, &args.rp_id) {
+    let mgr = match open_readonly_manager(args.profile.as_deref(), &args.rp_id) {
         Ok(m) => m,
-        Err(e) => return emit_error(credentials_error_code(&e), e.to_string()),
+        Err(code) => return code,
     };
 
     // Verify the credential exists before asking for confirmation.
@@ -125,18 +111,5 @@ fn confirm_delete(name: &str) -> bool {
     {
         print!("Delete passkey '{name}'? This cannot be undone. [y/N]: ");
     }
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match io::stdin().lock().read_line(&mut line) {
-        Ok(0) | Err(_) => false,
-        Ok(_) => {
-            let trimmed = line.trim().to_ascii_lowercase();
-            trimmed == "y" || trimmed == "yes"
-        }
-    }
-}
-
-fn emit_error(code: &'static str, message: String) -> i32 {
-    render_json(&Envelope::<()>::err_raw(code, message));
-    1
+    read_stdin_yes_no()
 }

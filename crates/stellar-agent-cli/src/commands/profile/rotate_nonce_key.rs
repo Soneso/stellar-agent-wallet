@@ -1,4 +1,4 @@
-//! `stellar-agent profile rotate-nonce-key <name>` — rotate the HMAC nonce key.
+//! `stellar-agent profile rotate-nonce-key <name>`: rotate the HMAC nonce key.
 //!
 //! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
 //! and atomically replaces the keyring entry for the named profile's
@@ -27,16 +27,16 @@ use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::profile::{ResolvedProfileName, loader, owner_key};
+use stellar_agent_core::profile::{ResolvedProfileName, loader};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
-use crate::common::profile_access::{
-    injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
-};
+use crate::common::profile_access::injected_profile_load;
 use crate::common::render;
 
 use super::audit_emit::emit_keyring_key_written;
+use super::key_ops::prepare_key_rotation;
+use super::profile_target;
 
 /// Arguments for `stellar-agent profile rotate-nonce-key`.
 #[derive(Debug, Args)]
@@ -61,15 +61,8 @@ pub(crate) struct RotateNonceKeyArgs {
 
 impl RotateNonceKeyArgs {
     /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
@@ -86,24 +79,20 @@ struct RotateNonceKeyData {
 ///
 /// Returns `0` on success, `1` on error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RotateNonceKeyArgs) -> i32 {
-    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+pub fn run(args: &RotateNonceKeyArgs) -> i32 {
+    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
+/// initializer injected.
 ///
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser over a mock keyring store.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+/// a spy initializer over a mock keyring store.
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateNonceKeyArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -112,43 +101,22 @@ where
     LoadProfile: FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
-    // Load the profile first, so a nonexistent profile never reaches the
-    // keyring init. Reconciled in the caller of the injected loader: a check
-    // inside the closure would be bypassed by every test that supplies its own.
-    let profile = match reconcile_loaded_profile(
-        load_profile(args.profile_name()),
-        &ResolvedProfileName::from_flag(args.profile_name()),
+    let resolved = ResolvedProfileName::from_flag(args.profile_name());
+    let profile = match prepare_key_rotation(
+        &resolved,
+        load_profile,
+        init_keyring,
+        |p| &p.mcp_nonce_key_alias,
+        stellar_agent_nonce::mint::NONCE_KEY_FIELD,
     ) {
         Ok(p) => p,
         Err(e) => {
-            tracing::debug!(error = %e, "profile access refused");
-            render::render_json(&profile_access_envelope(&e));
+            render::render_json(&e.into_envelope(|err| {
+                tracing::debug!(error = %err, "profile access refused");
+            }));
             return 1;
         }
     };
-
-    // A coordinate in the owner key namespace refuses before the keyring
-    // opens, so the rotation never writes over an owner entry.
-    if let Err(e) = owner_key::refuse_installation_key_coordinate(
-        &profile.mcp_nonce_key_alias,
-        stellar_agent_nonce::mint::NONCE_KEY_FIELD,
-    ) {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-    if let Err(e) = owner_key::refuse_owner_key_coordinate(
-        &profile.mcp_nonce_key_alias,
-        stellar_agent_nonce::mint::NONCE_KEY_FIELD,
-    ) {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-
-    // Initialise the platform keyring store before any keyring operation.
-    if let Err(e) = init_keyring() {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
 
     // Rotate the nonce key.
     match stellar_agent_nonce::rotate_nonce_key(&profile) {
@@ -242,18 +210,18 @@ mod tests {
         }
     }
 
-    // Defensive #[serial] — see enroll_signer.rs for full rationale; the
+    // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn rotate_nonexistent_profile_returns_exit_1() {
+    fn rotate_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = RotateNonceKeyArgs {
             name: Some("__nonexistent_rotate_nonce_key__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
@@ -263,9 +231,9 @@ mod tests {
 
     /// A nonce-key coordinate in the owner key namespace refuses before the
     /// keyring opens, and the owner entry is not overwritten.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn an_owner_namespace_coordinate_refuses_the_rotation() {
+    fn an_owner_namespace_coordinate_refuses_the_rotation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -274,7 +242,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let name = "rotate-nonce-owner";
         let owner = KeyringEntryRef::default_owner_key(name);
-        let owner_value = owner_key::encode_owner_public_key(&[0x5d; 32]);
+        let owner_value =
+            stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x5d; 32]);
         keyring_core::Entry::new(&owner.service, &owner.account)
             .unwrap()
             .set_password(&owner_value)
@@ -296,8 +265,7 @@ mod tests {
                 init_calls.set(init_calls.get() + 1);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(
             keyring_core::Entry::new(&owner.service, &owner.account)
                 .unwrap()
@@ -321,7 +289,7 @@ mod tests {
                     name: Some(name.to_owned()),
                     profile: None,
                 };
-                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init()).await
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init())
             },
         )
         .await;

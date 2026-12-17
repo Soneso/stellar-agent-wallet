@@ -2,9 +2,9 @@
 //!
 //! Parent module for audit-log management subcommands.  Provides:
 //!
-//! - [`verify`] — walk a hash-chained audit log file and verify the chain
+//! - [`verify`]: walk a hash-chained audit log file and verify the chain
 //!   integrity from the oldest rotated file to the current active file.
-//! - [`reanchor`] — move the log's keyring-held tip anchor to its current tip
+//! - [`reanchor`]: move the log's keyring-held tip anchor to its current tip
 //!   after an operator-acknowledged rollback or audit binding change.
 //! - `acknowledge-outbox-loss`: remove the profile's decided approvals from
 //!   its approval inbox and revoke its toolset grants, then record the loss
@@ -26,6 +26,26 @@ pub mod verify;
 use clap::{Args, Subcommand};
 use stellar_agent_core::audit_log::{TipAnchorStoreError, WriterError};
 use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
+
+/// Loads the profile named by an audit verb's `--profile`, reconciled, and
+/// maps the failure into the CLI envelope model. A refusal is logged at debug
+/// level as `message` under `target`, the verb's module path.
+///
+/// The cause is carried through rather than flattened: "the file names
+/// another profile" and "the file is malformed" stay distinguishable in the
+/// refusal.
+macro_rules! load_profile {
+    ($profile_name:expr, $target:literal, $message:literal) => {
+        $crate::common::profile_access::load_profile_reconciled(
+            &stellar_agent_core::profile::ResolvedProfileName::from_flag($profile_name),
+        )
+        .map_err(|e| {
+            tracing::debug!(target: $target, error = %e, $message);
+            e.to_wallet_error()
+        })
+    };
+}
+use load_profile;
 
 /// Returns `true` when `text` already starts with an `audit.<subcode>:` wire
 /// code.
@@ -186,7 +206,6 @@ fn fallback_writer_error(e: &WriterError, fallback_code: &str) -> WalletError {
 
 /// Arguments for the `audit` subcommand group.
 #[derive(Debug, Args)]
-#[non_exhaustive]
 pub struct AuditArgs {
     /// The audit subcommand to run.
     #[command(subcommand)]
@@ -195,7 +214,6 @@ pub struct AuditArgs {
 
 /// Subcommands of `stellar-agent audit`.
 #[derive(Debug, Subcommand)]
-#[non_exhaustive]
 pub enum AuditSubcommand {
     /// Verify the integrity of a hash-chained audit log file.
     ///
@@ -233,10 +251,6 @@ pub enum AuditSubcommand {
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
 /// # Panics
 ///
 /// Never panics.
@@ -244,7 +258,7 @@ pub async fn run(args: &AuditArgs) -> i32 {
     match &args.subcommand {
         AuditSubcommand::Verify(a) => verify::run(a).await,
         AuditSubcommand::BindCarriers(a) => bind_carriers::run(a).await,
-        AuditSubcommand::Reanchor(a) => reanchor::run(a).await,
+        AuditSubcommand::Reanchor(a) => reanchor::run(a),
         AuditSubcommand::AcknowledgeOutboxLoss(a) => acknowledge_outbox_loss::run(a).await,
     }
 }
@@ -255,7 +269,7 @@ impl AuditArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {

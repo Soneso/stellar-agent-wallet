@@ -1,4 +1,4 @@
-//! `stellar-agent counterparty warm-up [--profile <name>]` — refresh all
+//! `stellar-agent counterparty warm-up [--profile <name>]`: refresh all
 //! HOME_DOMAIN entries from the profile's counterparty allowlist.
 //!
 //! The command reads the owner-signed policy TOML from the conventional policy
@@ -20,13 +20,11 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_core::profile::schema::default_policy_dir;
 use stellar_agent_core::profile::toml_diagnostic::toml_error_position;
-use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
-use crate::commands::counterparty::list::{counterparty_cache_dir, format_system_time};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -192,31 +190,16 @@ pub async fn run(args: &WarmUpArgs) -> i32 {
         Vec::new()
     };
 
-    let cache_dir = match counterparty_cache_dir(&profile_name) {
-        Ok(d) => d,
-        Err(e) => {
-            render::render_json(&Envelope::err(&e));
-            return 1;
-        }
-    };
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-        tracing::debug!(error = %e, "failed to create counterparty cache directory");
-        render::render_json(&Envelope::<()>::err_raw(
-            "counterparty.io",
-            "could not create cache directory".to_owned(),
-        ));
-        return 1;
-    }
-
-    let resolver = match StellarTomlResolver::new(
+    // The hook logs under this module's target, as the base event did.
+    let resolver = match super::prepare_resolver(
         &profile_name,
-        profile.counterparty_cache_key_id.clone(),
-        &cache_dir,
-        DEFAULT_TTL,
+        &profile,
+        |e| tracing::debug!(error = %e, "failed to create counterparty cache directory"),
+        None,
     ) {
         Ok(r) => r,
-        Err(e) => {
-            render::render_json(&to_counterparty_envelope(&e));
+        Err(envelope) => {
+            render::render_json(&envelope);
             return 1;
         }
     };
@@ -227,8 +210,8 @@ pub async fn run(args: &WarmUpArgs) -> i32 {
             Ok(binding) => entries.push(WarmUpEntry {
                 home_domain: binding.home_domain,
                 ok: true,
-                fetched_at: Some(format_system_time(binding.fetched_at)),
-                expires_at: Some(format_system_time(binding.expires_at)),
+                fetched_at: Some(format_rfc3339_utc(binding.fetched_at)),
+                expires_at: Some(format_rfc3339_utc(binding.expires_at)),
                 error_code: None,
             }),
             Err(e) => {

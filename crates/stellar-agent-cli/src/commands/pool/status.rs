@@ -20,7 +20,7 @@
 use std::io::Write;
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::OutputFormat;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::PoolInitialization;
@@ -46,8 +46,7 @@ pub struct PoolStatusArgs {
 }
 
 /// Result of `pool status`.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Debug, Serialize)]
 pub struct PoolStatusResult {
     /// Whether the pool has been initialised (`pool init` completed).
     pub initialised: bool,
@@ -67,7 +66,7 @@ pub struct PoolStatusResult {
     /// Number of in-flight channels.
     ///
     /// Always `0` in a fresh CLI invocation.  This field reflects the
-    /// persisted config of a stateless CLI process — do NOT interpret
+    /// persisted config of a stateless CLI process; do NOT interpret
     /// `in_flight: 0` as "safe to flood"; live utilisation is tracked
     /// by the concurrent-submission allocator.
     pub in_flight: usize,
@@ -79,17 +78,6 @@ pub struct PoolStatusResult {
     pub note: &'static str,
 }
 
-/// Runs `stellar-agent pool status`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err`; errors are captured in the exit code.
-///
-/// # Panics
-///
-/// Never panics.
 /// The acknowledgement command for a pending initialization whose submission
 /// receipt records an unknown outcome or `failed`.
 ///
@@ -134,6 +122,13 @@ fn render_table(result: &PoolStatusResult) -> String {
     lines.join("\n")
 }
 
+/// Runs `stellar-agent pool status`.
+///
+/// Returns `0` on success, `1` on error.
+///
+/// # Panics
+///
+/// Never panics.
 pub async fn run(args: &PoolStatusArgs) -> i32 {
     run_to(args, &mut std::io::stdout()).await
 }

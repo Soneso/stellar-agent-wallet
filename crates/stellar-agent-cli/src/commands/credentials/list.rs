@@ -1,4 +1,4 @@
-//! `stellar-agent credentials list` — list registered passkeys.
+//! `stellar-agent credentials list`: list registered passkeys.
 //!
 //! Prints a JSON envelope with the list of credential metadata records for
 //! the resolved profile. `credential_id` values are redacted to
@@ -13,32 +13,19 @@
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::redact_first5_last5;
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
 
-use crate::commands::credentials::credentials_error_code;
+use super::{CredentialSummary, credentials_error_code, emit_error, open_readonly_manager};
 use crate::common::render::render_json;
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Output envelope for `credentials list`.
+/// Success payload for `credentials list`, carried under the envelope `data`
+/// field.
 #[derive(Debug, Serialize)]
-struct ListEnvelope {
-    credentials: Vec<CredentialListItem>,
-}
-
-/// Per-credential item in the `list` output.
-///
-/// `credential_id` is redacted to first-5-last-5 base64url.
-#[derive(Debug, Serialize)]
-struct CredentialListItem {
-    credential_id: String,
-    credential_name: String,
-    rp_id: String,
-    registered_at_unix_ms: u64,
+struct ListData {
+    credentials: Vec<CredentialSummary>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -69,19 +56,9 @@ pub struct ListArgs {
 ///
 /// Returns `0` on success, `1` on any error.
 pub fn run(args: &ListArgs) -> i32 {
-    let profile = resolve_profile_name(args.profile.as_deref()).name;
-
-    // Validate profile name as a path component.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile) {
-        return emit_error(
-            "credentials.invalid_profile_name",
-            format!("the profile name is not a valid profile name: {reason}"),
-        );
-    }
-
-    let mgr = match CredentialsManager::from_defaults_readonly(&profile, &args.rp_id) {
+    let mgr = match open_readonly_manager(args.profile.as_deref(), &args.rp_id) {
         Ok(m) => m,
-        Err(e) => return emit_error(credentials_error_code(&e), e.to_string()),
+        Err(code) => return code,
     };
 
     let creds = match mgr.list() {
@@ -90,25 +67,11 @@ pub fn run(args: &ListArgs) -> i32 {
     };
 
     // Redact credential_id before display.
-    let items: Vec<CredentialListItem> = creds
+    let items: Vec<CredentialSummary> = creds
         .into_iter()
-        .map(|c| CredentialListItem {
-            credential_id: redact_first5_last5(&c.credential_id_b64url),
-            credential_name: c.credential_name,
-            rp_id: c.rp_id,
-            registered_at_unix_ms: c.registered_at_unix_ms,
-        })
+        .map(CredentialSummary::from_metadata)
         .collect();
 
-    render_json(&Envelope::ok(ListEnvelope { credentials: items }));
+    render_json(&Envelope::ok(ListData { credentials: items }));
     0
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn emit_error(code: &'static str, message: String) -> i32 {
-    render_json(&Envelope::<()>::err_raw(code, message));
-    1
 }

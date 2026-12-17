@@ -899,12 +899,11 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     time.store(revoked_at, Ordering::SeqCst);
     crate::common::render::take_rendered_for_test();
     let code =
-        crate::commands::approve::revoke::run(crate::commands::approve::revoke::RevokeArgs {
+        crate::commands::approve::revoke::run(&crate::commands::approve::revoke::RevokeArgs {
             id: entry.approval_nonce.clone(),
             profile: Some(fixture.name().into()),
             output: stellar_agent_core::envelope::OutputFormat::Json,
-        })
-        .await;
+        });
     let output = crate::common::render::take_rendered_for_test();
     assert_eq!(code, 0, "the revocation reports success: {output:?}");
     let view = &output.last().unwrap()["data"];
