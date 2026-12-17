@@ -18,9 +18,6 @@ use crate::tools::common::{
     total_classic_fee_stroops, validate_g_strkey, validate_plain_account, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpAmountArgument;
-use stellar_agent_core::approval::retry::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
-};
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
@@ -279,41 +276,27 @@ impl WalletServer {
         summary_simulated_seq_num: i64,
         profile_name: &str,
         request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, String> {
-        let approvals_dir = self
-            .resolve_approval_dir()
-            .map_err(|e| format!("approval dir resolution failed: {e}"))?;
-        std::fs::create_dir_all(&approvals_dir)
-            .map_err(|e| format!("approval dir create_all failed: {e}"))?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-            .map_err(|e| format!("approval store open failed: {e}"))?;
-
-        let entry = Self::send_pending_entry(
-            envelope_xdr,
-            summary_destination,
-            summary_asset,
-            summary_amount_stroops,
-            summary_simulated_total_stroops,
-            summary_simulated_seq_num,
-            request,
-            intent,
-        )?;
-
-        let now_ms = now_unix_ms()
-            .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
-        store
-            .insert(entry.clone(), now_ms)
-            .map_err(|e| format!("approval store insert failed: {e}"))?;
-
-        Ok(entry)
+        self.insert_classic_pending_with(profile_name, || {
+            let entry = Self::send_pending_entry(
+                envelope_xdr,
+                summary_destination,
+                summary_asset,
+                summary_amount_stroops,
+                summary_simulated_total_stroops,
+                summary_simulated_seq_num,
+                request,
+            )?;
+            let now_ms = now_unix_ms()
+                .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
+            Ok((entry, now_ms))
+        })
     }
 
     /// Builds the unattested payment [`PendingApproval`] entry that sends
     /// `summary_amount_stroops` of `summary_asset` to `summary_destination`
-    /// and stages its canonical `intent`. A `stellar_create_account` simulate
-    /// call stores its starting balance in XLM, and
+    /// and sets its waiting interval from `request`. A `stellar_create_account`
+    /// simulate call stores its starting balance in XLM, and
     /// [`WalletServer::insert_classic_pending`] stores the entry.
     ///
     /// # Errors
@@ -332,7 +315,6 @@ impl WalletServer {
         summary_simulated_total_stroops: u32,
         summary_simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, String> {
         let uid =
             process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
@@ -353,7 +335,7 @@ impl WalletServer {
         let mut entry = entry.with_policy_request(request);
         stellar_agent_network::operation_entry::stage_pending(
             &mut entry,
-            intent,
+            None,
             u64::from(request.ttl_seconds) * 1000,
         )
         .map_err(|error| error.to_string())?;
@@ -806,7 +788,6 @@ impl WalletServer {
                     total_fee_stroops,
                     source_sequence.saturating_add(1),
                     &approval.request,
-                    None,
                 ),
             ) {
                 Ok(entry) => Some(json!({
@@ -1258,20 +1239,11 @@ impl WalletServer {
             Err(_) => return Ok(commit_path_error_result("nonce parse failed")),
         };
 
-        let total_fee_from_envelope = match authoritative_args
-            .get("total_fee_stroops")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|fee| u32::try_from(fee).ok())
-        {
-            Some(f) => f,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not contain a valid fee",
-                ));
-            }
-        };
-        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
+        let fee_per_op_stroops =
+            match crate::tools::common::single_op_fee_per_op_stroops(&authoritative_args) {
+                Ok(fee) => fee,
+                Err(result) => return Ok(result),
+            };
         if let Err(err) = self.check_write_fee(
             fee_per_op_stroops,
             stellar_agent_core::error::FeeSource::Envelope,
@@ -1365,7 +1337,7 @@ impl WalletServer {
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
         // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
@@ -1493,34 +1465,35 @@ struct CreatePreparation<'a> {
 }
 
 impl CreatePreparation<'_> {
-    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
-        let error =
-            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
-        let mut builder = ClassicOpBuilder::new(
-            &self.args.source,
-            self.sequence,
-            self.server.context.network_passphrase(),
-            self.fee,
-        );
+    fn common(&self) -> crate::tools::common::ClassicPreparationBuilder<'_> {
+        crate::tools::common::ClassicPreparationBuilder {
+            server: self.server,
+            source: &self.args.source,
+            sequence: self.sequence,
+            fee: self.fee,
+        }
+    }
+
+    fn add_op(&self, builder: &mut ClassicOpBuilder) -> Result<(), rmcp::ErrorData> {
         builder
             .create_account(
                 &self.args.destination,
                 *self.args.starting_balance.as_stellar_amount(),
             )
-            .map_err(error)?;
-        builder
-            .with_protection_deadline(self.server.security_profile().protection_requirements())
-            .map_err(error)?;
-        Ok(builder)
+            .map(drop)
+            .map_err(|err| {
+                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            })
+    }
+
+    #[cfg(test)]
+    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        self.common().builder(|builder| self.add_op(builder))
     }
 
     fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
-        match stored {
-            Some(stored) => Ok(stored.to_owned()),
-            None => self.builder()?.build().map_err(|err| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            }),
-        }
+        self.common()
+            .assemble(stored, |builder| self.add_op(builder))
     }
 }
 

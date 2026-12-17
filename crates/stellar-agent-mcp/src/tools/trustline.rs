@@ -69,7 +69,6 @@ use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::profile::schema::default_approval_dir;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     AccountView, Asset, ClassicOpBuilder, account::AccountFlagsView, fetch_account,
@@ -925,28 +924,29 @@ impl WalletServer {
                 };
 
                 // Open the approval store and insert the TrustlineClawbackOptIn entry.
-                let approvals_dir = default_approval_dir().map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: dir resolution failed: {e}"),
-                        None,
-                    )
-                })?;
-                std::fs::create_dir_all(&approvals_dir).map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: create_dir_all failed: {e}"),
-                        None,
-                    )
-                })?;
                 let profile_name = self.profile_name_for_approval();
-                let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-                let mut store =
-                    open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-                        .map_err(|e| {
+                let mut store = self
+                    .open_approval_store(&profile_name)
+                    .map_err(|e| match e {
+                        crate::tools::business_entry::ApprovalStoreOpenError::DirResolution(e) => {
+                            rmcp::ErrorData::internal_error(
+                                format!("approval.store_error: dir resolution failed: {e}"),
+                                None,
+                            )
+                        }
+                        crate::tools::business_entry::ApprovalStoreOpenError::CreateDir(e) => {
+                            rmcp::ErrorData::internal_error(
+                                format!("approval.store_error: create_dir_all failed: {e}"),
+                                None,
+                            )
+                        }
+                        crate::tools::business_entry::ApprovalStoreOpenError::Open(e) => {
                             rmcp::ErrorData::internal_error(
                                 format!("approval.store_error: open failed: {e}"),
                                 None,
                             )
-                        })?;
+                        }
+                    })?;
 
                 let opt_in_entry = PendingApproval::new_trustline_clawback_opt_in_pending(
                     network_key.to_owned(),
@@ -1366,20 +1366,11 @@ impl WalletServer {
             .get("limit_stroops")
             .and_then(crate::tools::amount_wire::value_as_stroops_i64);
 
-        let total_fee_from_envelope = match authoritative_args
-            .get("total_fee_stroops")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|fee| u32::try_from(fee).ok())
-        {
-            Some(f) => f,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not contain a valid fee",
-                ));
-            }
-        };
-        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
+        let fee_per_op_stroops =
+            match crate::tools::common::single_op_fee_per_op_stroops(&authoritative_args) {
+                Ok(fee) => fee,
+                Err(result) => return Ok(result),
+            };
         if let Err(err) = TrustlineFeeStage::Early.check(self, fee_per_op_stroops) {
             return Ok(ledger_err_result(&err));
         }
@@ -1627,15 +1618,7 @@ impl WalletServer {
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
         // ── Nonce verification + replay window ────────────────────────────────
@@ -1801,36 +1784,35 @@ struct TrustlinePreparation<'a> {
 }
 
 impl TrustlinePreparation<'_> {
-    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
-        let error =
-            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
-        let mut builder = ClassicOpBuilder::new(
-            self.source,
-            self.sequence,
-            self.server.context.network_passphrase(),
-            self.fee,
-        );
+    fn common(&self) -> crate::tools::common::ClassicPreparationBuilder<'_> {
+        crate::tools::common::ClassicPreparationBuilder {
+            server: self.server,
+            source: self.source,
+            sequence: self.sequence,
+            fee: self.fee,
+        }
+    }
+
+    fn add_op(&self, builder: &mut ClassicOpBuilder) -> Result<(), rmcp::ErrorData> {
         builder
             .change_trust(self.asset, self.limit)
+            .map(drop)
             .map_err(|err| {
                 rmcp::ErrorData::internal_error(
                     format!("envelope_build_error: change_trust: {err}"),
                     None,
                 )
-            })?;
-        builder
-            .with_protection_deadline(self.server.security_profile().protection_requirements())
-            .map_err(error)?;
-        Ok(builder)
+            })
+    }
+
+    #[cfg(test)]
+    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        self.common().builder(|builder| self.add_op(builder))
     }
 
     fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
-        match stored {
-            Some(stored) => Ok(stored.to_owned()),
-            None => self.builder()?.build().map_err(|err| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            }),
-        }
+        self.common()
+            .assemble(stored, |builder| self.add_op(builder))
     }
 }
 
@@ -2354,6 +2336,172 @@ pub(crate) mod tests {
         )?;
         assert!(!server.verified_clawback_opt_in("USDC", issuer, now));
         Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test fixtures and assertions"
+    )]
+    async fn clawback_refuse_with_warning_uses_approval_dir_override() {
+        use stellar_agent_core::approval::store::PendingApprovalStore;
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let from = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x26; 32]);
+        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+        let rpc = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "method": "getNetwork" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                stellar_agent_test_support::signed_envelope::get_network_result(
+                    stellar_agent_test_support::signed_envelope::TESTNET_PASSPHRASE,
+                ),
+            ))
+            .mount(&rpc)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "method": "getHealth" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
+                "status": "healthy",
+                "latestLedger": 100,
+                "oldestLedger": 1,
+                "ledgerRetentionWindow": 99,
+                "oldestLedgerCloseTime": 1,
+                "latestLedgerCloseTime": now_s,
+            })))
+            .mount(&rpc)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "method": "getLedgers" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
+                "latestLedger": 100,
+                "oldestLedger": 1,
+                "latestLedgerCloseTime": now_s.to_string(),
+                "oldestLedgerCloseTime": 1,
+                "cursor": "100",
+                "ledgers": [],
+            })))
+            .mount(&rpc)
+            .await;
+
+        let mut issuer_data = LedgerEntryData::from_xdr_base64(
+            stellar_agent_test_support::xdr_fixtures::account_entry_xdr_with_balance(
+                issuer,
+                100_000_000_000,
+            ),
+            Limits::none(),
+        )
+        .unwrap();
+        let LedgerEntryData::Account(ref mut account) = issuer_data else {
+            panic!("expected account entry");
+        };
+        // AUTH_CLAWBACK_ENABLED_FLAG (0x8) triggers GateDecisionView::RefuseWithWarning.
+        account.flags = 8;
+        let issuer_xdr = issuer_data.to_xdr_base64(Limits::none()).unwrap();
+        let mut ledger = stellar_agent_test_support::KeyedLedgerEntriesResponder::new();
+        for entry in
+            stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[from.as_str()])
+                ["entries"]
+                .as_array()
+                .unwrap()
+        {
+            ledger = ledger.with_entry(entry.clone());
+        }
+        ledger = ledger.with_entry(json!({
+            "key": stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(issuer),
+            "xdr": issuer_xdr,
+            "lastModifiedLedgerSeq": 100,
+        }));
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "method": "getLedgerEntries" }),
+            ))
+            .respond_with(ledger)
+            .mount(&rpc)
+            .await;
+
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            "clawback-override",
+            "svc",
+            "acct",
+            "n-svc",
+            "n-acct",
+        )
+        .with_noop_engine()
+        .rpc_url(rpc.uri())
+        .build();
+        let mut server = WalletServer::new(profile).unwrap();
+        let override_dir = home.path().join("custom-approvals");
+        server.set_approval_dir_for_test(override_dir.clone());
+        let args: StellarTrustlineArgs = serde_json::from_value(json!({
+            "chain_id": "stellar:testnet",
+            "from": from,
+            "asset": format!("USDC:{issuer}"),
+        }))
+        .unwrap();
+
+        let result = server.call_stellar_trustline(args.clone()).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "trustline.clawback_opt_in_required");
+        let name = server.profile_name_for_approval();
+        let override_store_path = override_dir.join(format!("{name}.toml"));
+        assert!(
+            override_store_path.is_file(),
+            "opt-in pending entry must be written under approval_dir_override"
+        );
+        let default_store_path = stellar_agent_core::profile::schema::default_approval_dir()
+            .unwrap()
+            .join(format!("{name}.toml"));
+        assert!(
+            !default_store_path.exists(),
+            "opt-in pending entry must not bypass approval_dir_override into default_approval_dir"
+        );
+        let store = PendingApprovalStore::open(override_store_path).unwrap();
+        assert_eq!(store.len(), 1);
+        drop(store);
+
+        // CreateDir failure mapping.
+        let blocking_file = home.path().join("not-a-dir");
+        std::fs::write(&blocking_file, "file").unwrap();
+        server.set_approval_dir_for_test(blocking_file);
+        let err = server
+            .call_stellar_trustline(args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            err.message
+                .starts_with("approval.store_error: create_dir_all failed:"),
+            "{err:?}"
+        );
+
+        // Open failure mapping.
+        let bad_dir = home.path().join("bad-store-dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(format!("{name}.toml")), "not valid = [toml").unwrap();
+        server.set_approval_dir_for_test(bad_dir);
+        let err = server.call_stellar_trustline(args).await.unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            err.message
+                .starts_with("approval.store_error: open failed:"),
+            "{err:?}"
+        );
     }
 
     /// `Debug` shows whether the attestation is set and never its value; every

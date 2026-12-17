@@ -747,7 +747,7 @@ impl WalletServer {
 
         // 4. Load signer from keyring (before any primary readiness RPC).
         let signer_result = if approval_proof.is_some() {
-            crate::tools::x402_create_payment::x402_mainnet_signing_handle(
+            stellar_agent_network::keyring::lazy_signer_from_keyring(
                 &self.profile.mcp_signer_default,
                 account,
             )
@@ -871,7 +871,7 @@ impl WalletServer {
         // Preparation uses the fixed 30-second readiness budget (never the
         // profile submit timeout); `submit_timeout` bounds the post-sign phase.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
-        let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
+        let submit_timeout = self.profile.submit_timeout();
         let created = create_payment_with_pre_sign_and_timeout(
             &requirements,
             signer.as_ref(),
@@ -1365,7 +1365,7 @@ impl WalletServer {
             Ok(readiness) => readiness,
             Err(error) => return Ok(endpoint_refusal_result(&error)),
         };
-        let handle = match crate::tools::x402_create_payment::x402_mainnet_signing_handle(
+        let handle = match stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
             &payer,
         ) {
@@ -1410,7 +1410,7 @@ impl WalletServer {
                     base_units: amount,
                 },
                 stellar_agent_network::operational::readiness_deadline(),
-                crate::tools::common::submit_timeout(profile),
+                profile.submit_timeout(),
                 |authorization| audit.before_transmit(authorization),
                 |_, send_by_ms| steps.before_sign_with_bound(send_by_ms),
                 steps.expose_hook(),

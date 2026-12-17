@@ -15,9 +15,9 @@ use stellar_xdr::Memo;
 use crate::server::WalletServer;
 use crate::tools::common::{
     CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
-    commit_envelope_and_verify_nonce, commit_path_error_result, hash_to_lower_hex,
-    ledger_err_result, nonce_id_prefix, total_classic_fee_stroops, validate_g_strkey,
-    validate_payment_destination, verify_attestation_gate,
+    commit_envelope_and_verify_nonce, commit_path_error_result, ledger_err_result, nonce_id_prefix,
+    total_classic_fee_stroops, validate_g_strkey, validate_payment_destination,
+    verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpMemoTextArgument;
 use stellar_agent_core::amount::StellarAmount;
@@ -29,7 +29,6 @@ use stellar_agent_core::approval::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
-use stellar_agent_core::profile::schema::default_approval_dir;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     Asset, BASE_RESERVE_STROOPS, ClassicOpBuilder, fetch_account, parse_memo_fields,
@@ -396,11 +395,11 @@ fn memo_json(memo: &Memo) -> serde_json::Value {
         Memo::Id(id) => json!({ "type": "id", "value": id }),
         Memo::Hash(h) => {
             // Encode hash bytes as lowercase hex for agent readability.
-            let hex = hash_to_lower_hex(h);
+            let hex = stellar_agent_core::hex::encode(&h.0);
             json!({ "type": "hash", "value": hex })
         }
         Memo::Return(h) => {
-            let hex = hash_to_lower_hex(h);
+            let hex = stellar_agent_core::hex::encode(&h.0);
             json!({ "type": "return", "value": hex })
         }
     }
@@ -704,6 +703,52 @@ impl WalletServer {
         )
     }
 
+    fn payment_recovery_context<'a>(
+        &'a self,
+        profile: &'a str,
+        queue: PaymentQueue,
+    ) -> Result<Option<PaymentRecoveryContext<'a>>, ApprovalError> {
+        let requirements = self.security_profile().protection_requirements();
+        if requirements.chain() != self.context.chain_id {
+            return Err(ApprovalError::InvalidEntry {
+                detail: "payment recovery chain disagrees with stored profile".to_owned(),
+            });
+        }
+        let policy = match (self.verified_policy.as_deref(), queue) {
+            (Some(policy), _) => policy,
+            (None, PaymentQueue::Toolset(_)) if !requirements.is_protected() => return Ok(None),
+            (None, _) => {
+                return Err(ApprovalError::InvalidEntry {
+                    detail: "payment recovery requires a verified policy".to_owned(),
+                });
+            }
+        };
+        let (PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation)) = queue;
+        Ok(Some(PaymentRecoveryContext {
+            profile,
+            chain: self.context.chain_id,
+            requirements,
+            policy,
+            operation,
+        }))
+    }
+
+    fn open_payment_approval_store(
+        &self,
+        profile_name: &str,
+    ) -> Result<stellar_agent_core::approval::PendingApprovalStore, ApprovalError> {
+        self.open_approval_store(profile_name)
+            .map_err(|error| match error {
+                super::business_entry::ApprovalStoreOpenError::DirResolution(e) => {
+                    approval_storage_error(e)
+                }
+                super::business_entry::ApprovalStoreOpenError::CreateDir(e) => {
+                    approval_storage_error(e)
+                }
+                super::business_entry::ApprovalStoreOpenError::Open(e) => e,
+            })
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the recovery binding and captured insertion time are explicit"
@@ -719,39 +764,11 @@ impl WalletServer {
         subject_kind: SubjectKind,
         now_ms: u64,
     ) -> Result<PendingApproval, ApprovalError> {
-        let requirements = self.security_profile().protection_requirements();
-        if requirements.chain() != self.context.chain_id {
-            return Err(ApprovalError::InvalidEntry {
-                detail: "payment recovery chain disagrees with stored profile".to_owned(),
-            });
-        }
-        let policy = match (self.verified_policy.as_deref(), queue) {
-            (Some(policy), _) => Some(policy),
-            (None, PaymentQueue::Toolset(_)) if !requirements.is_protected() => None,
-            (None, _) => {
-                return Err(ApprovalError::InvalidEntry {
-                    detail: "payment recovery requires a verified policy".to_owned(),
-                });
-            }
-        };
-        let operation = match queue {
-            PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
-        };
-        #[cfg(any(test, feature = "test-helpers"))]
-        let approvals_dir = match self.approval_dir_override {
-            Some(ref override_dir) => override_dir.clone(),
-            None => default_approval_dir().map_err(approval_storage_error)?,
-        };
-        #[cfg(not(any(test, feature = "test-helpers")))]
-        let approvals_dir = default_approval_dir().map_err(approval_storage_error)?;
-        // Create the directory if it does not exist.
-        std::fs::create_dir_all(&approvals_dir).map_err(approval_storage_error)?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store =
-            open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)?;
+        let context = self.payment_recovery_context(profile_name, queue)?;
+        let mut store = self.open_payment_approval_store(profile_name)?;
 
         let uid = process_uid_for_attestation()?;
-        let Some(policy) = policy else {
+        let Some(context) = context else {
             let entry = PendingApproval::new_payment_pending_until(
                 envelope_xdr.to_owned(),
                 uid,
@@ -764,13 +781,7 @@ impl WalletServer {
             return Ok(entry);
         };
         store.recover_payment(
-            PaymentRecoveryContext {
-                profile: profile_name,
-                chain: self.context.chain_id,
-                requirements,
-                policy,
-                operation,
-            },
+            context,
             envelope_xdr,
             uid,
             created_at_ms,
@@ -1108,28 +1119,11 @@ pub(crate) struct PaymentWrite<'a> {
 
 impl PaymentWrite<'_> {
     fn recovery_context(&self) -> Result<PaymentRecoveryContext<'_>, ApprovalError> {
-        let requirements = self.server.security_profile().protection_requirements();
-        if requirements.chain() != self.server.context.chain_id {
-            return Err(ApprovalError::InvalidEntry {
-                detail: "payment recovery chain disagrees with stored profile".to_owned(),
-            });
-        }
-        let policy =
-            self.server
-                .verified_policy
-                .as_deref()
-                .ok_or_else(|| ApprovalError::InvalidEntry {
-                    detail: "payment recovery requires a verified policy".to_owned(),
-                })?;
-        Ok(PaymentRecoveryContext {
-            profile: self.profile_name,
-            chain: self.server.context.chain_id,
-            requirements,
-            policy,
-            operation: match self.queue {
-                PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
-            },
-        })
+        self.server
+            .payment_recovery_context(self.profile_name, self.queue)?
+            .ok_or_else(|| ApprovalError::InvalidEntry {
+                detail: "payment recovery requires a verified policy".to_owned(),
+            })
     }
 }
 
@@ -1177,16 +1171,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
 
     fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
         let context = self.recovery_context()?;
-        let directory = self
-            .server
-            .resolve_approval_dir()
-            .map_err(approval_storage_error)?;
-        std::fs::create_dir_all(&directory).map_err(approval_storage_error)?;
-        let mut store = open_with_retry(
-            &directory.join(format!("{}.toml", self.profile_name)),
-            DEFAULT_RETRY_ATTEMPTS,
-            DEFAULT_RETRY_BACKOFF,
-        )?;
+        let mut store = self.server.open_payment_approval_store(self.profile_name)?;
         store.bind_payment(context, entry, self.now_ms)
     }
 
@@ -1383,7 +1368,7 @@ impl WalletServer {
             args.memo_return_hex.as_deref(),
         ) {
             Ok(parsed) => parsed,
-            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
         policy_memo.insert_policy_fields(&mut args_value);
         let memo_present = !matches!(memo, Memo::None);
@@ -1649,7 +1634,7 @@ impl WalletServer {
 
         // Preparation applies the primary memo gate before building the envelope.
         if let Err(err) = check_memo_required(&client, &args.destination, memo_present).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&err));
+            return Ok(crate::tools::common::wallet_error_result(&err));
         }
 
         // ── Build unsigned envelope ───────────────────────────────────────────
@@ -1744,29 +1729,28 @@ impl WalletServer {
         // of the authority a commit resolves that is known here, as the
         // resolver requires. Only the deadline changes, which no decision
         // reads.
-        let envelope_xdr = match (built, operation.as_ref()) {
-            (true, Some(operation)) if operation.stages_canonical() => {
-                let (_, end) = match dispatch_outcome.captured_interval() {
-                    Ok(interval) => interval,
+        let envelope_xdr = if built && operation.is_some() {
+            let (_, end) = match dispatch_outcome.captured_interval() {
+                Ok(interval) => interval,
+                Err(error) => return error.into_result(),
+            };
+            // An unreadable clock is the business refusal
+            // `wallet.clock_error`; nothing is stored yet.
+            let now_ms = match stellar_agent_network::clock::now_ms() {
+                Ok(now_ms) => now_ms,
+                Err(error) => return Ok(ledger_err_result(&error)),
+            };
+            let cap = stellar_agent_network::operation_entry::canonical_max_time_s(now_ms, end);
+            match crate::tools::common::presented_classic_deadline(&envelope_xdr) {
+                Ok(max_time) if max_time <= cap => envelope_xdr,
+                Ok(_) => match build(Some(cap)) {
+                    Ok(envelope_xdr) => envelope_xdr,
                     Err(error) => return error.into_result(),
-                };
-                // An unreadable clock is the business refusal
-                // `wallet.clock_error`; nothing is stored yet.
-                let now_ms = match stellar_agent_network::clock::now_ms() {
-                    Ok(now_ms) => now_ms,
-                    Err(error) => return Ok(ledger_err_result(&error)),
-                };
-                let cap = stellar_agent_network::operation_entry::canonical_max_time_s(now_ms, end);
-                match crate::tools::common::presented_classic_deadline(&envelope_xdr) {
-                    Ok(max_time) if max_time <= cap => envelope_xdr,
-                    Ok(_) => match build(Some(cap)) {
-                        Ok(envelope_xdr) => envelope_xdr,
-                        Err(error) => return error.into_result(),
-                    },
-                    Err(result) => return Ok(result),
-                }
+                },
+                Err(result) => return Ok(result),
             }
-            _ => envelope_xdr,
+        } else {
+            envelope_xdr
         };
 
         let prepared = match self.prepared_envelope(
@@ -2454,20 +2438,11 @@ impl WalletServer {
         // the policy gate) and are reused here for the envelope rebuild.
         // A matched floor has its own observed source read for policy.
 
-        let total_fee_from_envelope = match authoritative_args
-            .get("total_fee_stroops")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|fee| u32::try_from(fee).ok())
-        {
-            Some(f) => f,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not contain a valid fee",
-                ));
-            }
-        };
-        let fee_per_op_stroops = total_fee_from_envelope / CLASSIC_SINGLE_OPERATION_COUNT;
+        let fee_per_op_stroops =
+            match crate::tools::common::single_op_fee_per_op_stroops(&authoritative_args) {
+                Ok(fee) => fee,
+                Err(result) => return Ok(result),
+            };
         if let Err(err) = self.check_write_fee(
             fee_per_op_stroops,
             stellar_agent_core::error::FeeSource::Envelope,
@@ -2540,7 +2515,7 @@ impl WalletServer {
         // `value_action_pending` row it writes before the send.
         let (audit_writer, audit_readiness) = match self.write_audit() {
             Ok(w) => w,
-            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
         // The grant lease holds off every grant and installation writer from
@@ -3844,6 +3819,30 @@ pub(crate) mod tests {
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2, "each clock read succeeded");
         assert!(!blocked.join("approvals").exists());
+
+        // Open failure mapping (invalid TOML store file).
+        let bad_dir = fixture.home().join("bad-payment-store");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("producer.toml"), "not valid = [toml").unwrap();
+        server.set_approval_dir_for_test(bad_dir);
+        let result = server.payment_pending_approval(
+            None,
+            PolicyDecision::RequireApproval,
+            (now, sample.expires_at_unix_ms),
+            |now_ms| PaymentWrite {
+                now_ms,
+                server: &server,
+                envelope_xdr: envelope,
+                interval: (now, sample.expires_at_unix_ms),
+                profile_name: "producer",
+                request: &request,
+                queue: PaymentQueue::Toolset(None),
+            },
+        );
+        assert!(
+            matches!(result, Ok(Err(ApprovalError::Toml { .. }))),
+            "invalid TOML store must surface ApprovalError::Toml: {result:?}"
+        );
         server.set_clock_for_test(failing_clock);
 
         let clock = server.clock.clone();

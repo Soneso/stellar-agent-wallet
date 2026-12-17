@@ -996,9 +996,17 @@ const LAZY_KEYRING_SIGNER_SITES: &[(&str, usize, &str)] = &[
          testnet branch keeps the enrollment helper",
     ),
     (
+        "stellar-agent-mcp/tools/x402_authenticated_payment.rs",
+        2,
+        "mainnet and approved testnet payments read the seed only inside signing, after \
+         the preparation gates; an approved testnet payment verifies enrollment after the \
+         preparation callback, and an unapproved testnet call keeps the enrollment helper",
+    ),
+    (
         "stellar-agent-mcp/tools/x402_create_payment.rs",
-        1,
-        "the mainnet x402 payment reads the seed only inside authorized signing; the \
-         testnet path keeps the enrollment helper",
+        2,
+        "mainnet and approved testnet payments read the seed only inside signing, after \
+         the preparation gates; an approved testnet payment verifies enrollment after the \
+         preparation callback, and an unapproved testnet call keeps the enrollment helper",
     ),
 ];

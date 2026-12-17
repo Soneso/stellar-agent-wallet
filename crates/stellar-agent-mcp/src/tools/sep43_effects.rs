@@ -836,7 +836,6 @@ impl WalletServer {
                     *seq_num,
                     &profile_name,
                     request,
-                    None,
                 )
                 .map_err(store_error)?,
             Approvable::Payment => {
@@ -1073,15 +1072,6 @@ impl WalletServer {
             &self.profile_name_for_approval(),
             entry,
         );
-    }
-
-    fn registered_descriptor(&self, tool: &str) -> Result<ToolDescriptor, ToolError> {
-        self.policy_descriptor(tool).ok_or_else(|| {
-            ToolError::Protocol(ErrorData::internal_error(
-                format!("tool.registry_missing: {tool} not found in registry"),
-                None,
-            ))
-        })
     }
 
     /// Checks the fee the wallet account pays.

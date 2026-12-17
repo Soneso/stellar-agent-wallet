@@ -365,7 +365,7 @@ impl WalletServer {
         };
 
         // ── Submit via submit_transaction_and_wait ────────────────────────────
-        let timeout = crate::tools::common::submit_timeout(&self.profile);
+        let timeout = self.profile.submit_timeout();
         let network_passphrase = self.context.network_passphrase();
 
         // The opaque submission reserves its rate-limit entries before the send.

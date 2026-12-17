@@ -532,7 +532,10 @@ impl WalletServer {
 
         // ── Load signer from keyring ──────────────────────────────────────────
         let signer_result = if approval_proof.is_some() {
-            x402_mainnet_signing_handle(&self.profile.mcp_signer_default, account)
+            stellar_agent_network::keyring::lazy_signer_from_keyring(
+                &self.profile.mcp_signer_default,
+                account,
+            )
         } else {
             enrolled_keyring_signer(
                 &self.profile_name_for_approval(),
@@ -629,7 +632,7 @@ impl WalletServer {
         // Preparation uses the fixed 30-second readiness budget (never the
         // profile submit timeout); `submit_timeout` bounds the post-sign phase.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
-        let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
+        let submit_timeout = self.profile.submit_timeout();
         let created = create_payment_with_pre_sign_and_timeout(
             &requirements,
             signer.as_ref(),
@@ -887,7 +890,10 @@ impl WalletServer {
                 Ok(readiness) => readiness,
                 Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
             };
-        let handle = match x402_mainnet_signing_handle(signer.seed_entry(), &payer) {
+        let handle = match stellar_agent_network::keyring::lazy_signer_from_keyring(
+            signer.seed_entry(),
+            &payer,
+        ) {
             Ok(handle) => handle,
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
@@ -937,7 +943,7 @@ impl WalletServer {
                     base_units: amount,
                 },
                 early_deadline.get(),
-                crate::tools::common::submit_timeout(profile),
+                profile.submit_timeout(),
                 |authorization| audit.before_transmit(authorization),
                 |_, send_by_ms| steps.before_sign_with_bound(send_by_ms),
                 steps.expose_hook(),
@@ -1679,18 +1685,6 @@ pub(super) fn require_terminal_consumption(
     } else {
         Err(stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.into())
     }
-}
-
-/// The keyring handle that signs an x402 payment for `payer`.
-///
-/// Mainnet and approved testnet payments share this lazy handle factory.
-/// Approved testnet payments verify enrollment after the preparation callback.
-/// The handle reads the seed inside signing, after the preparation gates pass.
-pub(super) fn x402_mainnet_signing_handle(
-    entry: &stellar_agent_core::profile::KeyringEntryRef,
-    payer: &str,
-) -> Result<stellar_agent_network::keyring::KeyringSignHandle, stellar_agent_core::WalletError> {
-    stellar_agent_network::keyring::lazy_signer_from_keyring(entry, payer)
 }
 
 /// Every mainnet x402 error reply after the transmit gate passes appends this

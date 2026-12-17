@@ -36,7 +36,6 @@ use stellar_agent_core::wallet::WalletLifecycleError;
 use stellar_agent_nonce::{
     Nonce, NonceError, NonceMint, NonceVerifyHmacOnlyRequest, ReplayWindow, ToolCatalogue,
 };
-use stellar_xdr::Hash;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::server::WalletServer;
@@ -379,14 +378,6 @@ const _: () = {
     );
 };
 
-/// Resolves the submit timeout for a profile through
-/// [`Profile::submit_timeout`], which falls back to the documented 60-second
-/// default when the profile omits an override.
-#[must_use]
-pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
-    profile.submit_timeout()
-}
-
 /// Asks the RPC endpoint which network it serves and which protocol it runs,
 /// and requires the network to be the profile's.
 ///
@@ -563,6 +554,14 @@ fn envelope_error_result(
 pub(crate) fn endpoint_refusal_result(
     err: &stellar_agent_core::error::WalletError,
 ) -> rmcp::model::CallToolResult {
+    wallet_error_result(err)
+}
+
+/// Renders a [`stellar_agent_core::error::WalletError`] as an `is_error`
+/// [`rmcp::model::CallToolResult`] carrying its unredacted JSON error envelope.
+pub(crate) fn wallet_error_result(
+    err: &stellar_agent_core::error::WalletError,
+) -> rmcp::model::CallToolResult {
     envelope_error_result(&stellar_agent_core::envelope::Envelope::err(err))
 }
 
@@ -583,15 +582,6 @@ pub(crate) const APPROVAL_TTL_MS: u64 = stellar_agent_core::approval::store::DEF
 pub(crate) fn nonce_id_prefix(nonce: &Nonce) -> String {
     let b64 = nonce.to_base64();
     b64[..b64.len().min(8)].to_owned()
-}
-
-/// Renders a Stellar `Hash` byte array as a lowercase-hex string.
-///
-/// 32 bytes -> 64-character lowercase-hex (no `0x` prefix, no separators).
-/// Used for memo-hash and memo-return wire rendering.
-#[must_use]
-pub(crate) fn hash_to_lower_hex(h: &Hash) -> String {
-    h.0.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Validates that `value` is a well-formed G-strkey, naming `field_label` in
@@ -703,6 +693,29 @@ pub(crate) fn total_classic_fee_stroops(
     per_op_stroops
         .checked_mul(operation_count)
         .ok_or_else(|| ErrorData::internal_error("internal_error: classic fee overflow", None))
+}
+
+/// Extracts the per-operation fee from authoritative single-operation classic
+/// commit arguments produced by `decode_authoritative_args`.
+///
+/// # Errors
+///
+/// Returns a `simulation.divergence` business error result if `total_fee_stroops`
+/// is missing, not a non-negative integer, or exceeds `u32::MAX`.
+pub(super) fn single_op_fee_per_op_stroops(
+    authoritative_args: &Value,
+) -> Result<u32, rmcp::model::CallToolResult> {
+    let total_fee = authoritative_args
+        .get("total_fee_stroops")
+        .and_then(Value::as_u64)
+        .and_then(|fee| u32::try_from(fee).ok())
+        .ok_or_else(|| {
+            business_error_result(
+                "simulation.divergence",
+                "envelope_xdr did not contain a valid fee",
+            )
+        })?;
+    Ok(total_fee / CLASSIC_SINGLE_OPERATION_COUNT)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -833,6 +846,53 @@ impl ClassicCommit<'_> {
             ));
         }
         Ok(rebuilt)
+    }
+}
+
+/// Shared builder and assembly helper for unsigned classic preparation envelopes.
+/// Fresh bounds follow the security profile while stored envelopes keep their bytes.
+/// The server context supplies the network passphrase for the unsigned envelope.
+pub(super) struct ClassicPreparationBuilder<'a> {
+    pub server: &'a WalletServer,
+    pub source: &'a str,
+    pub sequence: i64,
+    pub fee: u32,
+}
+
+impl ClassicPreparationBuilder<'_> {
+    /// Builds a [`stellar_agent_network::ClassicOpBuilder`] with the caller's
+    /// operation and the profile's protection deadline.
+    pub fn builder(
+        &self,
+        add_op: impl FnOnce(&mut stellar_agent_network::ClassicOpBuilder) -> Result<(), ErrorData>,
+    ) -> Result<stellar_agent_network::ClassicOpBuilder, ErrorData> {
+        let mut builder = stellar_agent_network::ClassicOpBuilder::new(
+            self.source,
+            self.sequence,
+            self.server.context.network_passphrase(),
+            self.fee,
+        );
+        add_op(&mut builder)?;
+        builder
+            .with_protection_deadline(self.server.security_profile().protection_requirements())
+            .map_err(|err| {
+                ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            })?;
+        Ok(builder)
+    }
+
+    /// Returns `stored` unchanged, or builds a fresh envelope with `add_op`.
+    pub fn assemble(
+        &self,
+        stored: Option<&str>,
+        add_op: impl FnOnce(&mut stellar_agent_network::ClassicOpBuilder) -> Result<(), ErrorData>,
+    ) -> Result<String, ErrorData> {
+        match stored {
+            Some(stored) => Ok(stored.to_owned()),
+            None => self.builder(add_op)?.build().map_err(|err| {
+                ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            }),
+        }
     }
 }
 
@@ -2981,6 +3041,17 @@ impl WalletServer {
         );
     }
 
+    /// Looks up the profile-bound policy descriptor for `tool`, returning an
+    /// internal protocol error when the tool is missing from the registry.
+    pub(super) fn registered_descriptor(&self, tool: &str) -> Result<ToolDescriptor, ToolError> {
+        self.policy_descriptor(tool).ok_or_else(|| {
+            ToolError::Protocol(ErrorData::internal_error(
+                format!("tool.registry_missing: {tool} not found in registry"),
+                None,
+            ))
+        })
+    }
+
     /// Checks policy inputs against the profile-bound descriptor.
     pub(super) fn checked_policy_descriptor(
         &self,
@@ -3007,15 +3078,7 @@ impl WalletServer {
         })?;
 
         // Resolve the profile-bound policy descriptor.
-        let descriptor = match self.policy_descriptor(tool_name) {
-            Some(d) => d,
-            None => {
-                return Err(ToolError::Protocol(ErrorData::internal_error(
-                    format!("tool.registry_missing: {tool_name} not found in registry"),
-                    None,
-                )));
-            }
-        };
+        let descriptor = self.registered_descriptor(tool_name)?;
 
         // Required call chains match the profile before policy evaluation.
         if descriptor.chain_id_required
@@ -4783,7 +4846,7 @@ pub(crate) async fn verify_attestation_subject_gate(
                 home_domain.as_deref(),
                 server.context.network_passphrase(),
             ) {
-                Ok(subject) => hash_to_lower_hex(&Hash(subject)),
+                Ok(subject) => stellar_agent_core::hex::encode(&subject),
                 Err(error) => {
                     tracing::debug!(
                         code = error.code(),
@@ -4805,7 +4868,7 @@ pub(crate) async fn verify_attestation_subject_gate(
         }
     };
     let presented_sha256 = expected.subject;
-    let presented_sha256_hex = hash_to_lower_hex(&Hash(presented_sha256));
+    let presented_sha256_hex = stellar_agent_core::hex::encode(&presented_sha256);
     if presented_sha256_hex != stored_sha256_hex {
         tracing::debug!(
             presented = %presented_sha256_hex,
@@ -6201,24 +6264,6 @@ pub(crate) mod tests {
              or value (line 1, column 52)"
         );
         assert!(!format!("{err} {err:?}").contains("MARKER"), "{err:?}");
-    }
-
-    // ── submit_timeout ──────────────────────────────────────────────────────────
-
-    /// An unset `submit_timeout_seconds` gives the 60-second default and a
-    /// configured one its own value.
-    #[test]
-    #[serial_test::serial]
-    fn submit_timeout_resolves_the_default_and_the_configured_value() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct").build();
-        profile.submit_timeout_seconds = None;
-        assert_eq!(submit_timeout(&profile), std::time::Duration::from_secs(60));
-
-        profile.submit_timeout_seconds = Some(17);
-        assert_eq!(submit_timeout(&profile), std::time::Duration::from_secs(17));
     }
 
     // ── x402 value-descriptor helpers ───────────────────────────────────────────
@@ -7831,12 +7876,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hash_to_lower_hex_returns_64_lowercase_hex_chars() {
-        let h = Hash([0xAB; 32]);
-        let hex = hash_to_lower_hex(&h);
+    #[serial_test::serial]
+    fn registered_descriptor_returns_descriptor_or_registry_missing() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+        let server = WalletServer::new(profile).unwrap();
+        let desc = server.registered_descriptor("stellar_balances").unwrap();
+        assert_eq!(desc.name, "stellar_balances");
+        let Err(ToolError::Protocol(err)) = server.registered_descriptor("stellar_nonexistent")
+        else {
+            panic!("missing tool must return ToolError::Protocol");
+        };
+        assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            err.message,
+            "tool.registry_missing: stellar_nonexistent not found in registry"
+        );
+    }
 
-        assert_eq!(hex.len(), 64);
-        assert_eq!(hex, "ab".repeat(32));
+    #[test]
+    fn single_op_fee_per_op_stroops_extracts_valid_fee_and_refuses_invalid() {
+        assert_eq!(
+            single_op_fee_per_op_stroops(&serde_json::json!({ "total_fee_stroops": 250 })).unwrap(),
+            250
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "total_fee_stroops": "100" }),
+            serde_json::json!({ "total_fee_stroops": u64::from(u32::MAX) + 1 }),
+        ] {
+            let refusal = single_op_fee_per_op_stroops(&bad).unwrap_err();
+            let (code, message, _) = assert_business_envelope(&refusal);
+            assert_eq!(code, "simulation.divergence");
+            assert_eq!(message, "envelope_xdr did not contain a valid fee");
+        }
     }
 
     // ── nonce error formatting: indistinguishability ─────────────────────────
