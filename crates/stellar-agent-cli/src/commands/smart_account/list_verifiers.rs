@@ -51,9 +51,11 @@ use serde::{Deserialize, Serialize};
 
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::hex::wasm_hash_first8_hex;
-use stellar_agent_smart_account::verifier_allowlist::{VERIFIER_ALLOWLIST, VerifierAuditStatus};
+use stellar_agent_smart_account::verifier_allowlist::{
+    VERIFIER_ALLOWLIST, VerifierAllowlistEntry, VerifierAuditStatus,
+};
 
-use crate::common::render::render_json;
+use crate::common::render::{exit_on_output_failure, render_json};
 
 // ── CLI Args ───────────────────────────────────────────────────────────────────
 
@@ -158,9 +160,7 @@ impl ListVerifiersResult {
         Self::from_entries(VERIFIER_ALLOWLIST)
     }
 
-    fn from_entries(
-        allowlist: &[stellar_agent_smart_account::verifier_allowlist::VerifierAllowlistEntry],
-    ) -> Self {
+    fn from_entries(allowlist: &[VerifierAllowlistEntry]) -> Self {
         let entries: Vec<ListVerifiersEntry> = allowlist
             .iter()
             .map(|entry| {
@@ -266,16 +266,18 @@ impl ListVerifiersResult {
     /// Renders a human-readable table to stdout.
     ///
     /// Called when `--output table` is passed. Prints a header line followed
-    /// by one row per entry.
-    #[allow(
-        clippy::print_stdout,
-        clippy::print_literal,
-        reason = "table output is the intended operator-visible CLI surface for --output table"
-    )]
+    /// by one row per entry. A table that cannot be written or flushed ends
+    /// the process through `exit_on_output_failure`, so the command exits
+    /// `1`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
     pub fn render_table(&self) {
         let mut stdout = io::stdout().lock();
-        self.write_table(&mut stdout)
-            .expect("write table to stdout");
+        if let Err(e) = self.write_table(&mut stdout).and_then(|()| stdout.flush()) {
+            exit_on_output_failure(&e);
+        }
     }
 
     fn write_table(&self, output: &mut impl Write) -> io::Result<()> {
@@ -367,8 +369,9 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_agent_smart_account::verifier_allowlist::VerifierAllowlistEntry;
 
+    /// Entry `index` hashes to bytes `index * 0x20 ..= index * 0x20 + 0x1f`, so
+    /// every byte differs and the first-8 slice and byte order are observable.
     fn synthetic_entries() -> Vec<VerifierAllowlistEntry> {
         [
             VerifierAuditStatus::Audited {
@@ -392,7 +395,9 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, status)| {
-            VerifierAllowlistEntry::new_for_test([u8::try_from(index + 1).unwrap(); 32], status)
+            let hash: [u8; 32] =
+                std::array::from_fn(|byte| u8::try_from(index * 0x20 + byte).unwrap());
+            VerifierAllowlistEntry::new_for_test(hash, status)
         })
         .collect()
     }
@@ -405,20 +410,41 @@ mod tests {
         assert_eq!(result.entries.len(), 5);
 
         let json: serde_json::Value = serde_json::to_value(&result).expect("serialise");
+        assert_eq!(json["entry_count"], 5);
         let projected = json["entries"].as_array().expect("entries array");
-        let statuses = ["audited", "provisional", "unaudited", "revoked", "retired"];
-        assert_eq!(projected.len(), statuses.len());
+        let expected = [
+            (
+                "audited",
+                "0001020304050607",
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ),
+            (
+                "provisional",
+                "2021222324252627",
+                "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            ),
+            (
+                "unaudited",
+                "4041424344454647",
+                "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+            ),
+            (
+                "revoked",
+                "6061626364656667",
+                "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+            ),
+            (
+                "retired",
+                "8081828384858687",
+                "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            ),
+        ];
+        assert_eq!(projected.len(), expected.len());
 
-        for (index, expected_status) in statuses.iter().enumerate() {
-            assert_eq!(projected[index]["audit_status"], *expected_status);
-            assert_eq!(
-                projected[index]["wasm_hash_first8"],
-                format!("{:02x}", index + 1).repeat(8)
-            );
-            assert_eq!(
-                projected[index]["wasm_hash_full"],
-                format!("{:02x}", index + 1).repeat(32)
-            );
+        for (entry, (status, first8, full)) in projected.iter().zip(expected) {
+            assert_eq!(entry["audit_status"], status);
+            assert_eq!(entry["wasm_hash_first8"], first8);
+            assert_eq!(entry["wasm_hash_full"], full);
         }
         assert_eq!(projected[0]["auditor"], "Auditor");
         assert_eq!(projected[0]["audited_at"], "2026-01-02");
@@ -484,11 +510,11 @@ mod tests {
             concat!(
                 "WASM_HASH_FIRST8    STATUS        DETAIL\n",
                 "------------------------------------------------------------------------\n",
-                "0101010101010101    audited       auditor=Auditor audited_at=2026-01-02\n",
-                "0202020202020202    provisional   attested_by=Attestor attested_at=2026-02-03\n",
-                "0303030303030303    unaudited     unaudited\n",
-                "0404040404040404    revoked       revoked_at=2026-03-04 reason=disclosed issue\n",
-                "0505050505050505    retired       revoked_at=2026-04-05 retired_at=2028-04-05\n",
+                "0001020304050607    audited       auditor=Auditor audited_at=2026-01-02\n",
+                "2021222324252627    provisional   attested_by=Attestor attested_at=2026-02-03\n",
+                "4041424344454647    unaudited     unaudited\n",
+                "6061626364656667    revoked       revoked_at=2026-03-04 reason=disclosed issue\n",
+                "8081828384858687    retired       revoked_at=2026-04-05 retired_at=2028-04-05\n",
             )
         );
 
@@ -570,6 +596,204 @@ mod tests {
         assert!(
             json.contains("\"entry_count\""),
             "JSON must contain 'entry_count' key"
+        );
+    }
+
+    #[test]
+    fn list_verifiers_entry_audited_wire_format() {
+        // Validates the audited-variant JSON envelope wire shape.
+        let entry = ListVerifiersEntry {
+            wasm_hash_first8: "9427e3dd71fb2911".to_owned(),
+            wasm_hash_full: "9427e3dd71fb29115c6f0efdf2f703b32fec566b151421f991c3b4e248ebb1f7"
+                .to_owned(),
+            audit_status: "audited".to_owned(),
+            auditor: Some("OpenZeppelin".to_owned()),
+            audited_at: Some("2026-07-04".to_owned()),
+            attested_by: None,
+            attested_at: None,
+            revoked_at: None,
+            reason: None,
+            retired_at: None,
+        };
+        let json = serde_json::to_string(&entry).expect("serialise");
+        assert!(json.contains(r#""audit_status":"audited""#), "json={json}");
+        assert!(json.contains(r#""auditor":"OpenZeppelin""#), "json={json}");
+        assert!(json.contains(r#""audited_at":"2026-07-04""#), "json={json}");
+        // attested_by / attested_at / revoked_at / reason / retired_at must be
+        // absent (skip_serializing_if).
+        assert!(
+            !json.contains("attested_by"),
+            "attested_by must be absent for audited: {json}"
+        );
+        assert!(
+            !json.contains("attested_at"),
+            "attested_at must be absent for audited: {json}"
+        );
+        assert!(
+            !json.contains("revoked_at"),
+            "revoked_at must be absent for audited: {json}"
+        );
+        assert!(
+            !json.contains("\"reason\""),
+            "reason must be absent for audited: {json}"
+        );
+        assert!(
+            !json.contains("retired_at"),
+            "retired_at must be absent for audited: {json}"
+        );
+    }
+
+    #[test]
+    fn list_verifiers_entry_provisional_wire_format() {
+        // Validates the provisional-variant JSON envelope wire shape.
+        let entry = ListVerifiersEntry {
+            wasm_hash_first8: "9427e3dd71fb2911".to_owned(),
+            wasm_hash_full: "9427e3dd71fb29115c6f0efdf2f703b32fec566b151421f991c3b4e248ebb1f7"
+                .to_owned(),
+            audit_status: "provisional".to_owned(),
+            auditor: None,
+            audited_at: None,
+            attested_by: Some("OpenZeppelin".to_owned()),
+            attested_at: Some("2026-07-04".to_owned()),
+            revoked_at: None,
+            reason: None,
+            retired_at: None,
+        };
+        let json = serde_json::to_string(&entry).expect("serialise");
+        assert!(
+            json.contains(r#""audit_status":"provisional""#),
+            "json={json}"
+        );
+        assert!(
+            json.contains(r#""attested_by":"OpenZeppelin""#),
+            "json={json}"
+        );
+        assert!(
+            json.contains(r#""attested_at":"2026-07-04""#),
+            "json={json}"
+        );
+        // auditor / audited_at / revoked_at / reason / retired_at must be
+        // absent (skip_serializing_if).
+        assert!(
+            !json.contains("\"auditor\""),
+            "auditor must be absent for provisional: {json}"
+        );
+        assert!(
+            !json.contains("audited_at"),
+            "audited_at must be absent for provisional: {json}"
+        );
+        assert!(
+            !json.contains("revoked_at"),
+            "revoked_at must be absent for provisional: {json}"
+        );
+        assert!(
+            !json.contains("\"reason\""),
+            "reason must be absent for provisional: {json}"
+        );
+        assert!(
+            !json.contains("retired_at"),
+            "retired_at must be absent for provisional: {json}"
+        );
+    }
+
+    #[test]
+    fn list_verifiers_entry_revoked_wire_format() {
+        let entry = ListVerifiersEntry {
+            wasm_hash_first8: "aabbccdd00112233".to_owned(),
+            wasm_hash_full: "aabbccdd0011223344556677889900112233445566778899001122334455667788"
+                .to_owned(),
+            audit_status: "revoked".to_owned(),
+            auditor: None,
+            audited_at: None,
+            attested_by: None,
+            attested_at: None,
+            revoked_at: Some("2026-03-01".to_owned()),
+            reason: Some("CVE-2026-0001 bypass".to_owned()),
+            retired_at: None,
+        };
+        let json = serde_json::to_string(&entry).expect("serialise");
+        assert!(json.contains(r#""audit_status":"revoked""#), "json={json}");
+        assert!(json.contains(r#""revoked_at":"2026-03-01""#), "json={json}");
+        assert!(
+            json.contains(r#""reason":"CVE-2026-0001 bypass""#),
+            "json={json}"
+        );
+        assert!(
+            !json.contains("\"auditor\""),
+            "auditor must be absent for revoked: {json}"
+        );
+        assert!(
+            !json.contains("attested_by"),
+            "attested_by must be absent for revoked: {json}"
+        );
+        assert!(
+            !json.contains("retired_at"),
+            "retired_at must be absent for revoked: {json}"
+        );
+    }
+
+    #[test]
+    fn list_verifiers_entry_retired_wire_format() {
+        // Per the rotation policy: `reason` field is omitted for retired entries.
+        let entry = ListVerifiersEntry {
+            wasm_hash_first8: "aabbccdd00112233".to_owned(),
+            wasm_hash_full: "aabbccdd0011223344556677889900112233445566778899001122334455667788"
+                .to_owned(),
+            audit_status: "retired".to_owned(),
+            auditor: None,
+            audited_at: None,
+            attested_by: None,
+            attested_at: None,
+            revoked_at: Some("2026-03-01".to_owned()),
+            reason: None,
+            retired_at: Some("2028-03-01".to_owned()),
+        };
+        let json = serde_json::to_string(&entry).expect("serialise");
+        assert!(json.contains(r#""audit_status":"retired""#), "json={json}");
+        assert!(json.contains(r#""revoked_at":"2026-03-01""#), "json={json}");
+        assert!(json.contains(r#""retired_at":"2028-03-01""#), "json={json}");
+        // reason must be absent per rotation policy.
+        assert!(
+            !json.contains("\"reason\""),
+            "reason must be absent for retired: {json}"
+        );
+        assert!(
+            !json.contains("attested_by"),
+            "attested_by must be absent for retired: {json}"
+        );
+    }
+
+    #[test]
+    fn list_verifiers_entry_unaudited_wire_format() {
+        let entry = ListVerifiersEntry {
+            wasm_hash_first8: "1122334455667788".to_owned(),
+            wasm_hash_full: "11223344556677889900aabbccddee0011223344556677889900aabbccddee00"
+                .to_owned(),
+            audit_status: "unaudited".to_owned(),
+            auditor: None,
+            audited_at: None,
+            attested_by: None,
+            attested_at: None,
+            revoked_at: None,
+            reason: None,
+            retired_at: None,
+        };
+        let json = serde_json::to_string(&entry).expect("serialise");
+        assert!(
+            json.contains(r#""audit_status":"unaudited""#),
+            "json={json}"
+        );
+        assert!(
+            !json.contains("\"auditor\""),
+            "auditor must be absent for unaudited: {json}"
+        );
+        assert!(
+            !json.contains("attested_by"),
+            "attested_by must be absent for unaudited: {json}"
+        );
+        assert!(
+            !json.contains("\"reason\""),
+            "reason must be absent for unaudited: {json}"
         );
     }
 }
