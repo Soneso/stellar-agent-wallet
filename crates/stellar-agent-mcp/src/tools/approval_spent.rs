@@ -12,11 +12,33 @@ use crate::server::WalletServer;
 /// the record once and writes all markers together before releasing authority.
 pub(crate) struct LockedApprovalSpent<'a> {
     _lock: WindowStoreLock,
-    keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore,
-    backend_override: Option<&'a dyn RuleApprovalSpentStore>,
+    record: SpentRecord<'a>,
     spent: SpentSet,
     marker: [u8; 32],
     profile: String,
+}
+
+/// The protected spent record: the keyring entry, or the test override when
+/// one is set.
+struct SpentRecord<'a> {
+    keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore,
+    backend_override: Option<&'a dyn RuleApprovalSpentStore>,
+}
+
+impl SpentRecord<'_> {
+    fn backend(&self) -> &dyn RuleApprovalSpentStore {
+        self.backend_override.unwrap_or(&self.keyring)
+    }
+
+    /// Loads and parses the record.
+    fn load(&self) -> Result<SpentSet, ApprovalSpentError> {
+        let value = self
+            .backend()
+            .load()
+            .map_err(|_| ApprovalSpentError::Unavailable("it cannot be read"))?;
+        SpentSet::parse(value.as_deref())
+            .map_err(|_| ApprovalSpentError::Unavailable("it does not parse"))
+    }
 }
 
 /// Refusal returned when the protected spent-approval record blocks an action.
@@ -72,14 +94,26 @@ impl LockedApprovalSpent<'_> {
         self.spent
             .insert(self.marker, expiry, now)
             .map_err(|_| unavailable("it is full until an approval expires"))?;
-        self.backend_override
-            .unwrap_or(&self.keyring)
+        self.record
+            .backend()
             .store(&self.spent.encode())
             .map_err(|_| unavailable("it cannot be written"))
     }
 }
 
 impl WalletServer {
+    fn spent_record(&self) -> SpentRecord<'_> {
+        SpentRecord {
+            keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
+                &self.profile.attestation_key_id,
+            ),
+            #[cfg(any(test, feature = "test-helpers"))]
+            backend_override: self.rule_approval_spent_store_override.as_deref(),
+            #[cfg(not(any(test, feature = "test-helpers")))]
+            backend_override: None,
+        }
+    }
+
     /// Checks the protected nonce before any payload read. A matching marker
     /// proves consumption even when the writer still holds the lock. Only a
     /// caller holding the lock can receive a session that permits writes.
@@ -103,24 +137,8 @@ impl WalletServer {
                 _ => ApprovalSpentError::Unavailable("its lock cannot be opened"),
             })
         })();
-        let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
-            &self.profile.attestation_key_id,
-        );
-        #[cfg(any(test, feature = "test-helpers"))]
-        let backend_override = self.rule_approval_spent_store_override.as_deref();
-        #[cfg(not(any(test, feature = "test-helpers")))]
-        let backend_override: Option<&dyn RuleApprovalSpentStore> = None;
-
-        #[cfg(any(test, feature = "test-helpers"))]
-        let backend: &dyn RuleApprovalSpentStore = backend_override.unwrap_or(&keyring);
-        #[cfg(not(any(test, feature = "test-helpers")))]
-        let backend: &dyn RuleApprovalSpentStore = &keyring;
-
-        let value = backend
-            .load()
-            .map_err(|_| ApprovalSpentError::Unavailable("it cannot be read"))?;
-        let spent = SpentSet::parse(value.as_deref())
-            .map_err(|_| ApprovalSpentError::Unavailable("it does not parse"))?;
+        let record = self.spent_record();
+        let spent = record.load()?;
         let profile = self.profile_name_for_approval();
         let marker =
             approval_nonce_spent_marker(&profile, self.context.chain_id.caip2_str(), nonce);
@@ -129,8 +147,7 @@ impl WalletServer {
         }
         Ok(LockedApprovalSpent {
             _lock: lock?,
-            keyring,
-            backend_override,
+            record,
             spent,
             marker,
             profile,
@@ -144,17 +161,7 @@ impl WalletServer {
         let required = || {
             super::common::approval_required_indistinguishable(&self.profile_name_for_approval())
         };
-        let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
-            &self.profile.attestation_key_id,
-        );
-        let backend: &dyn RuleApprovalSpentStore = &keyring;
-        #[cfg(any(test, feature = "test-helpers"))]
-        let backend = self
-            .rule_approval_spent_store_override
-            .as_deref()
-            .unwrap_or(backend);
-        let value = backend.load().map_err(|_| required())?;
-        let spent = SpentSet::parse(value.as_deref()).map_err(|_| required())?;
+        let spent = self.spent_record().load().map_err(|_| required())?;
         if spent.lapsed(expiry) {
             return Err(required());
         }
@@ -345,10 +352,22 @@ mod tests {
         let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
         server.rule_approval_spent_store_override = Some(backend.clone());
         let _session = server.lock_approval_spent("nonce").unwrap();
+        assert!(server.check_approval_floor(u64::MAX).is_ok());
         backend.store("malformed").unwrap();
         assert_eq!(
             server.lock_approval_spent("nonce").err().unwrap(),
             ApprovalSpentError::Unavailable("it does not parse")
+        );
+        assert_floor_refuses(&server);
+    }
+
+    /// The floor check answers an unusable record with the approval-required
+    /// refusal, whatever the expiry.
+    fn assert_floor_refuses(server: &WalletServer) {
+        let refusal = server.check_approval_floor(u64::MAX).unwrap_err();
+        assert_eq!(
+            super::super::common::assert_business_envelope(&refusal).0,
+            "policy.approval_required"
         );
     }
 
@@ -363,11 +382,13 @@ mod tests {
         server.rule_approval_spent_store_override = Some(backend.clone());
         let mut session = server.lock_approval_spent("nonce").unwrap();
         session.record(None, 100, 10).unwrap();
+        assert!(server.check_approval_floor(u64::MAX).is_ok());
         backend.fail_read.store(true, Ordering::SeqCst);
         assert_eq!(
             server.lock_approval_spent("nonce").err().unwrap(),
             ApprovalSpentError::Unavailable("it cannot be read")
         );
+        assert_floor_refuses(&server);
     }
 
     #[test]

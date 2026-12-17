@@ -790,7 +790,7 @@ async fn a_present_empty_nonce_or_zero_expiry_answers_the_nonce_refusal_on_testn
             OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp { balance_id }),
         ),
     ];
-    let valid_nonce = URL_SAFE_NO_PAD.encode([0; 48]);
+    let valid_nonce = URL_SAFE_NO_PAD.encode([0; stellar_agent_nonce::mint::NONCE_LEN]);
     for (tool, own, body) in tools {
         for (field, nonce, expires_at_unix_ms) in [
             ("nonce", json!(""), json!(u64::MAX)),

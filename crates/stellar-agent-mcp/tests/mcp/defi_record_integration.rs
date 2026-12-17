@@ -540,19 +540,24 @@ async fn exercise(
         tool.call(case, &server).await
     } else {
         let submit_timeout = profile.submit_timeout();
+        let (sent, polls) = (Arc::clone(&sent), Arc::clone(&polls));
         // The joined run is bounded in real time, so a deadline the advance
-        // does not reach fails rather than leaving the call pending.
-        drive_call(tool.call(case, &server), |_probe| async {
+        // does not reach fails rather than leaving the call pending. A call
+        // refused before its send finishes first; the checks below report it.
+        drive_call(tool.call(case, &server), |probe| async move {
             let label = format!("case {case}: the send and the first confirmation poll");
             wait_until(&label, || {
-                !sent
-                    .lock()
-                    .unwrap_or_else(|e| panic!("case {case}: sent lock poisoned: {e}"))
-                    .is_empty()
-                    && polls.load(Ordering::SeqCst) > 0
+                probe.finished()
+                    || (!sent
+                        .lock()
+                        .unwrap_or_else(|e| panic!("case {case}: sent lock poisoned: {e}"))
+                        .is_empty()
+                        && polls.load(Ordering::SeqCst) > 0)
             })
             .await;
-            tokio::time::advance(submit_timeout).await;
+            if !probe.finished() {
+                tokio::time::advance(submit_timeout).await;
+            }
         })
         .await
     };
@@ -681,11 +686,9 @@ async fn exercise(
         assert_eq!(receipt.status, ReceiptStatus::Pending, "case {case}");
         assert!(receipt.submitted, "case {case}");
         let rows = crate::common::audit_rows_for(&profile, case);
-        assert_eq!(
-            crate::common::rows_of_kind(&rows, "value_action_pending").len(),
-            1,
-            "case {case}"
-        );
+        let pending_rows = crate::common::rows_of_kind(&rows, "value_action_pending");
+        assert_eq!(pending_rows.len(), 1, "case {case}");
+        assert_eq!(pending_rows[0]["tool"], tool.name(), "case {case}");
         assert!(
             crate::common::rows_of_kind(&rows, "value_action_submitted").is_empty(),
             "case {case}"
@@ -709,6 +712,59 @@ async fn exercise(
         confirming.store(true, Ordering::SeqCst);
     } else {
         assert_ne!(result.is_error, Some(true), "case {case}: {response}");
+        if let Some(action) = match tool {
+            Tool::Trade => None,
+            Tool::Deposit => Some("deposit"),
+            Tool::Withdraw => Some("withdraw"),
+        } {
+            let mut keys: Vec<&str> = response
+                .as_object()
+                .unwrap_or_else(|| panic!("case {case}: {response}"))
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "action",
+                    "from_address_redacted",
+                    "management_mode",
+                    "preview",
+                    "roles",
+                    "status",
+                    "upgradable",
+                    "vault_address_redacted"
+                ],
+                "case {case}"
+            );
+            let redact = stellar_agent_core::observability::redact_strkey_first5_last5;
+            let wallet = redact(&contract(WALLET));
+            assert_eq!(response["status"], "submitted", "case {case}");
+            assert_eq!(response["action"], action, "case {case}");
+            assert_eq!(
+                response["vault_address_redacted"],
+                redact(&contract(VAULT)),
+                "case {case}"
+            );
+            assert_eq!(response["from_address_redacted"], wallet, "case {case}");
+            assert_eq!(response["management_mode"], "SelfManaged", "case {case}");
+            assert_eq!(response["upgradable"], false, "case {case}");
+            assert_eq!(
+                response["roles"],
+                format!(
+                    "manager={wallet} emergency_manager={wallet} rebalance_manager={wallet} \
+                     fee_receiver={wallet}"
+                ),
+                "case {case}"
+            );
+            assert!(
+                response["preview"]
+                    .as_str()
+                    .is_some_and(|preview| preview.starts_with(&format!("vault={action} "))),
+                "case {case}: {response}"
+            );
+        }
         assert_eq!(
             receipts
                 .get(envelope_hash)

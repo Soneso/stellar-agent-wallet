@@ -8,8 +8,6 @@
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::Profile;
 
-use crate::error::Sep43Error;
-
 /// Dispatches the SEP-43 `getNetwork` method.
 ///
 /// Returns `{ "network": "...", "networkPassphrase": "..." }` from the
@@ -23,22 +21,16 @@ use crate::error::Sep43Error;
 /// This derivation mirrors the Wallets-Kit convention used in
 /// Stellar-Wallets-Kit `freighter.module.ts`.
 ///
-/// # Errors
-///
-/// This method does not return errors in the current implementation; the
-/// profile's `network_passphrase` and `chain_id` are validated at profile
-/// load time. The `Result` return type is retained for trait-compliance.
-///
 /// # Panics
 ///
 /// Never panics.
-pub fn dispatch(profile: &Profile) -> Result<serde_json::Value, Sep43Error> {
+pub fn dispatch(profile: &Profile) -> serde_json::Value {
     let passphrase = profile.network_passphrase.as_str();
     let network = chain_id_to_network_name(profile.chain_id);
-    Ok(serde_json::json!({
+    serde_json::json!({
         "network": network,
         "networkPassphrase": passphrase,
-    }))
+    })
 }
 
 /// Converts a [`Caip2`] chain identifier to a human-readable network name.
@@ -77,7 +69,7 @@ mod tests {
         use stellar_agent_core::profile::schema::Profile;
 
         let profile = Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct").build();
-        let result = dispatch(&profile).unwrap();
+        let result = dispatch(&profile);
         assert_eq!(result["network"], "TESTNET");
         let passphrase = result["networkPassphrase"].as_str().unwrap();
         assert!(
@@ -102,7 +94,7 @@ mod tests {
             "nonce-acct",
         )
         .build();
-        let result = dispatch(&profile).unwrap();
+        let result = dispatch(&profile);
         assert_eq!(result["network"], "PUBLIC");
         let passphrase = result["networkPassphrase"].as_str().unwrap();
         assert!(

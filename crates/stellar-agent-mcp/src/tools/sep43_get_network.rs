@@ -1,14 +1,11 @@
-//! `stellar_sep43_get_network` MCP tool — SEP-43 `getNetwork`.
+//! `stellar_sep43_get_network` MCP tool: SEP-43 `getNetwork`.
 //!
 //! Returns the active network name and passphrase from the loaded profile.
 //! Per `sep-0043.md` lines :101-104.
 
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
-    schemars, serde, tool, tool_router,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
 };
-use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
@@ -21,15 +18,14 @@ use crate::server::WalletServer;
 ///
 /// # Schema
 ///
-/// - `chain_id` — Optional CAIP-2 chain identifier.  If `None`, defaults to
+/// - `chain_id`: Optional CAIP-2 chain identifier.  If `None`, defaults to
 ///   the active profile's chain (CAIP-2 derived from `network_passphrase`).
-///   If `Some`, validated against the profile per the existing `dispatch_gate`
-///   logic.
+///   A supplied `chain_id` must match the profile's chain.
 ///
 /// The Optional shape supports SEP-43 spec `getNetwork`'s chain-agnostic
 /// semantics (`sep-0043.md:101-104`) while preserving chain-ID validation for
-/// callers that explicitly supply a chain hint.  Mirrors the empty-args
-/// handling in `sep43_get_address`.
+/// callers that explicitly supply a chain hint.  The WalletConnect host passes
+/// `{}` (no `chain_id`).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43GetNetworkArgs {
@@ -52,12 +48,12 @@ pub struct Sep43GetNetworkArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — does not modify chain state.
-/// - `destructiveHint = false` — safe to call without user confirmation.
+/// - `readOnlyHint = true`: does not modify chain state.
+/// - `destructiveHint = false`: safe to call without user confirmation.
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :101-104 — `getNetwork()`.
+/// `sep-0043.md` lines :101-104: `getNetwork()`.
 ///
 /// # Errors
 ///
@@ -93,43 +89,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43GetNetworkArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Resolve the effective chain_id: caller-supplied (Some) or profile default (None).
-        // SEP-43 `getNetwork` is chain-agnostic per `sep-0043.md:101-104`; callers may omit
-        // `chain_id` entirely.  When omitted, fall back to the profile's CAIP-2 chain so
-        // `dispatch_gate`'s chain-ID validation step always receives a non-empty string.
-        // Mirrors the empty-args handling in sep43_get_address.
-        let profile_chain = self.context.chain_id.caip2_str();
-        let effective_chain: &str = args.chain_id.as_deref().unwrap_or(profile_chain);
-        let args_value = json!({ "chain_id": effective_chain });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
-        if let Err(e) = self
-            .dispatch_gate("stellar_sep43_get_network", &args_value, effective_chain)
-            .await
-        {
-            return e.into_result();
-        }
-
-        use std::sync::Arc;
-        use stellar_agent_sep43::StellarAgentModule;
-        use stellar_agent_sep43::module::ModuleAdapter;
-
-        let profile = Arc::clone(&self.profile);
-        let dummy_key =
-            Arc::new(stellar_agent_network::signing::SoftwareSigningKey::new_from_bytes([0u8; 32]));
-        let module = StellarAgentModule::new(profile, dummy_key);
-
-        match module.get_network().await {
-            Ok(value) => {
-                let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-                let json_str = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
-            }
-            Err(err) => Ok(crate::tools::common::business_error_result(
-                err.wire_code(),
-                err.to_string(),
-            )),
-        }
+        self.sep43_profile_read(
+            "stellar_sep43_get_network",
+            args.chain_id.as_deref(),
+            |profile| Ok(stellar_agent_sep43::module::get_network::dispatch(profile)),
+        )
+        .await
     }
 }

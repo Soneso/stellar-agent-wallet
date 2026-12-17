@@ -1,4 +1,4 @@
-//! `stellar_sep43_sign_message` MCP tool — SEP-43 `signMessage`.
+//! `stellar_sep43_sign_message` MCP tool: SEP-43 `signMessage`.
 //!
 //! Signs an arbitrary UTF-8 message string and returns the signature as
 //! standard base64 with the signer's address.
@@ -23,10 +23,10 @@ use crate::server::WalletServer;
 ///
 /// # Schema
 ///
-/// - `chain_id` — CAIP-2 chain identifier.
-/// - `message` — UTF-8 message to sign (must be non-empty).
-/// - `network_passphrase` — optional network passphrase; if provided, must match the active profile.
-/// - `address` — optional signer address; if provided must match active signer.
+/// - `chain_id`: CAIP-2 chain identifier.
+/// - `message`: UTF-8 message to sign (must be non-empty).
+/// - `network_passphrase`: optional network passphrase; if provided, must match the active profile.
+/// - `address`: optional signer address; if provided must match active signer.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
@@ -69,12 +69,12 @@ pub struct Sep43SignMessageArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = false` — creates a signature over the message.
-/// - `destructiveHint = false` — signing does not submit a transaction.
+/// - `readOnlyHint = false`: creates a signature over the message.
+/// - `destructiveHint = false`: signing does not submit a transaction.
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :90-100 — `signMessage(message, opts?)`.
+/// `sep-0043.md` lines :90-100: `signMessage(message, opts?)`.
 ///
 /// # Errors
 ///
@@ -113,7 +113,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignMessageArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
+        // Mainnet structural refusal, before any key access or signing.
         // This tool returns a signature the caller can use externally; refuse on
         // a mainnet profile so no mainnet signature is ever produced. Wire code:
         // network.mainnet_write_forbidden.
@@ -146,52 +146,12 @@ impl WalletServer {
             Err(refusal) => return Ok(refusal),
         };
 
-        use std::sync::Arc;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_sep43::StellarAgentModule;
         use stellar_agent_sep43::module::ModuleAdapter;
 
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let module = match self.load_sep43_module().await {
+            Ok(module) => module,
+            Err(refusal) => return Ok(refusal),
         };
-
-        let signer_g = account.to_owned();
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
 
         match module
             .sign_message(
@@ -210,7 +170,7 @@ impl WalletServer {
                         "stellar_sep43_sign_message",
                         args.chain_id.as_str(),
                         args.message.as_bytes(),
-                        &signer_g,
+                        &self.profile.mcp_signer_default.account,
                     ),
                 );
 

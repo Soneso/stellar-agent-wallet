@@ -1,4 +1,4 @@
-//! `stellar_sep43_sign_transaction` MCP tool — SEP-43 `signTransaction`.
+//! `stellar_sep43_sign_transaction` MCP tool: SEP-43 `signTransaction`.
 //!
 //! Signs a base64-encoded `TransactionEnvelope` XDR and returns the signed
 //! envelope with the signer's address.
@@ -37,10 +37,10 @@ use crate::server::WalletServer;
 ///
 /// # Schema
 ///
-/// - `chain_id` — CAIP-2 chain identifier; validated against the active profile.
-/// - `transaction_xdr` — base64-encoded `TransactionEnvelope` XDR.
-/// - `network_passphrase` — optional; if provided must match profile passphrase.
-/// - `address` — optional signer address (G-strkey); if provided must match
+/// - `chain_id`: CAIP-2 chain identifier; validated against the active profile.
+/// - `transaction_xdr`: base64-encoded `TransactionEnvelope` XDR.
+/// - `network_passphrase`: optional; if provided must match profile passphrase.
+/// - `address`: optional signer address (G-strkey); if provided must match
 ///   the active signer.
 /// - `approval_nonce`, `approval_attestation`: the approval proof of the
 ///   repeat call after an approval response.
@@ -107,13 +107,13 @@ impl std::fmt::Debug for Sep43SignTransactionArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = false` — creates a signature over the transaction.
-/// - `destructiveHint = false` — `signTransaction` per SEP-43 does NOT submit;
+/// - `readOnlyHint = false`: creates a signature over the transaction.
+/// - `destructiveHint = false`: `signTransaction` per SEP-43 does NOT submit;
 ///   the `submit?` opt defaults to `false`. Submission is a separate step.
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :62-76 — `signTransaction(xdr, opts?)`.
+/// `sep-0043.md` lines :62-76: `signTransaction(xdr, opts?)`.
 ///
 /// # Errors
 ///
@@ -157,7 +157,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignTransactionArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
+        // Mainnet structural refusal, before any key access or signing.
         // This tool returns a signature the caller broadcasts externally; the
         // submit-layer mainnet gate never fires because the wallet does not
         // submit. Refuse on a mainnet profile so no valid mainnet signature is
@@ -213,7 +213,7 @@ impl WalletServer {
         // Runs AFTER the dispatch gate: a policy denial or approval
         // escalation signs nothing and needs no audit setup, so it must
         // surface its own code rather than audit.chain_key_unavailable. The
-        // pre-flight still precedes every signing-key access — sign-only
+        // pre-flight still precedes every signing-key access: sign-only
         // tools produce a signature the caller broadcasts externally, so the
         // signature must not exist unless the row recording its production
         // can be written.
@@ -237,53 +237,12 @@ impl WalletServer {
             return Ok(result);
         }
 
-        use std::sync::Arc;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_sep43::StellarAgentModule;
         use stellar_agent_sep43::module::ModuleAdapter;
 
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        // Load the signer from the keyring.
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let module = match self.load_sep43_module().await {
+            Ok(module) => module,
+            Err(refusal) => return Ok(refusal),
         };
-
-        let signer_g = signer_handle.public_key().to_string();
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
 
         match module
             .sign_transaction(
@@ -296,38 +255,19 @@ impl WalletServer {
             Ok(value) => {
                 // An approved signature spends its approval before it is
                 // returned; a failed spend withholds the signature.
-                if let Some(nonce) = &effects.approval_nonce {
-                    let signed = value
-                        .get("signedTxXdr")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    if let Err(result) = self.sep43_spend_approval(nonce, signed) {
-                        return Ok(result);
-                    }
+                if let Some(nonce) = &effects.approval_nonce
+                    && let Err(result) = signed_tx_xdr(&value)
+                        .and_then(|signed| self.sep43_spend_approval(nonce, signed))
+                {
+                    return Ok(result);
                 }
-                // Record that the signature was produced: the payload digest
-                // (redacted) and the redacted signer — never the signature or
-                // the payload. Best-effort past this point: the signature
-                // exists, so a write failure warns and never changes the
-                // result.
-                let payload_digest = {
-                    use sha2::{Digest as _, Sha256};
-                    hex::encode(Sha256::digest(args.transaction_xdr.as_bytes()))
-                };
-                let entry =
-                    stellar_agent_core::audit_log::entry::AuditEntry::new_opaque_payload_signed(
-                        "stellar_sep43_sign_transaction",
-                        args.chain_id.as_str(),
-                        stellar_agent_network::submit::redact_tx_hash(&payload_digest),
-                        stellar_agent_core::observability::RedactedStrkey::from_full(&signer_g),
-                        uuid::Uuid::new_v4().to_string(),
-                        effects.legs,
-                        effects.decision,
-                    );
-                crate::tools::value_audit::emit_value_audit_row_with_writer(
+                self.emit_sep43_signed_row(
                     &audit_writer,
-                    &self.profile_name_for_approval(),
-                    entry,
+                    "stellar_sep43_sign_transaction",
+                    &args.chain_id,
+                    &args.transaction_xdr,
+                    effects.legs,
+                    effects.decision,
                 );
 
                 let envelope = stellar_agent_core::envelope::Envelope::ok(value);
@@ -342,6 +282,24 @@ impl WalletServer {
             )),
         }
     }
+}
+
+/// The signed envelope of a SEP-43 `sign_transaction` answer.
+///
+/// # Errors
+///
+/// `sep43.xdr_serialization_failed` when the answer carries no `signedTxXdr`
+/// string.
+pub(super) fn signed_tx_xdr(value: &serde_json::Value) -> Result<&str, CallToolResult> {
+    value
+        .get("signedTxXdr")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            let error = stellar_agent_sep43::Sep43Error::XdrSerializationFailed {
+                detail: "sign_transaction response missing signedTxXdr field".to_owned(),
+            };
+            crate::tools::common::business_error_result(error.wire_code(), error.to_string())
+        })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -499,7 +457,7 @@ mod tests {
             .build();
         // No audit chain key is seeded at this profile's coordinate: gate
         // verdicts (RequireApproval here) precede the audit pre-flight, so
-        // this scenario must complete without one — the test's assertion on
+        // this scenario must complete without one; the test's assertion on
         // the fail-closed approval error doubles as the ordering pin.
         let mut server = crate::server::WalletServer::new(profile)
             .expect("WalletServer::new must not fail in tests");
@@ -571,7 +529,7 @@ mod tests {
 
     /// A policy denial precedes the audit pre-flight: with a denying engine
     /// AND an unminted audit chain key, the surfaced wire code is the policy
-    /// denial — a denial signs nothing and needs no audit setup, so it must
+    /// denial. A denial signs nothing and needs no audit setup, so it must
     /// never be masked by `audit.chain_key_unavailable`.
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -791,7 +749,7 @@ mod tests {
                 .with_noop_engine()
                 .audit_log_path(dir.path().join("audit.jsonl"))
                 .build();
-        // Seed the audit chain-root key (unique profile name — no registry
+        // Seed the audit chain-root key (unique profile name: no registry
         // contention with other tests).
         let coord = profile.audit_log_hash_chain_key_id.clone();
         let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x41u8; 32]);
@@ -844,6 +802,11 @@ mod tests {
         assert!(
             log.contains(&redacted),
             "the row must carry the redacted payload digest {redacted}; got:\n{log}"
+        );
+        let signer = stellar_agent_core::observability::redact_strkey_first5_last5(&derived_g);
+        assert!(
+            log.contains(&format!("\"signer_redacted\":\"{signer}\"")),
+            "the row must carry the redacted signer {signer}; got:\n{log}"
         );
     }
 

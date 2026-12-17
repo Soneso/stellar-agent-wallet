@@ -5,31 +5,28 @@
 //! backs JSON numbers with `f64`, which cannot represent an `i128` exactly
 //! above `2^53`, and no standard-conforming JSON parser round-trips an
 //! integer literal past that bound either. A raw JSON number for one of these
-//! fields is REJECTED — the field is String-typed, so the schema itself
-//! refuses a number — rather than silently accepted and possibly corrupted
-//! client-side before the server ever sees it.
+//! fields is REJECTED: the field is String-typed, so the schema itself
+//! refuses a number, rather than silently accepting a value the client may
+//! already have corrupted before the server sees it.
 //!
-//! This module generalises the parse-at-use error shape already established
-//! by `stellar_rule_create.policies[].limit_stroops` (`rule_create.rs`) and
-//! both x402 tools (`amount: String` end-to-end). The same convention
+//! The helpers parse at use and name the failing field in the error, the same
+//! shape `stellar_rule_create.policies[].limit_stroops` (`rule_create.rs`) and
+//! both x402 tools (`amount: String` end-to-end) use. The same convention
 //! applies to every raw `i64` Stellar stroop field (payment amounts,
 //! trustline limits, starting balances): [`parse_stroops_i64_field`] and
 //! [`parse_stroops_u64_field`] are the `i64`/`u64`-width siblings of
 //! [`parse_i128_field`], and [`value_as_stroops_i64`] reads a stroop field
-//! back out of a `serde_json::Value` that may carry either the current
-//! decimal-string encoding or a legacy JSON number, for callers decoding
-//! [`crate::server::WalletServer`]-internal values that cross a version
-//! boundary (e.g. [`stellar_agent_core::envelope_decode::decode_authoritative_args`]
-//! output).
+//! out of a `serde_json::Value` that carries it as a decimal string or as a
+//! JSON number, such as the output of
+//! [`stellar_agent_core::envelope_decode::decode_authoritative_args`].
 //!
 //! # Dispatch-safety
 //!
 //! The toolset dispatch matrix (`route_to_matrix_tool`) deserialises tool
 //! args via `serde_json::from_value`, which cannot decode an `i128`-typed
 //! field at all. String-typed fields are what make an args struct eligible
-//! for toolset dispatch; every MCP args struct migrated to use this module
-//! becomes eligible-by-shape as a result, whether or not it is currently
-//! wired into the matrix.
+//! for toolset dispatch; every MCP args struct that uses this module is
+//! eligible by shape, whether or not the matrix routes it.
 
 use rmcp::ErrorData;
 
@@ -39,8 +36,8 @@ use rmcp::ErrorData;
 /// (leading zeros permitted, e.g. `"007"` parses to `7`); rejects
 /// surrounding whitespace, decimal points, exponents, empty input, and any
 /// value outside `i128::MIN..=i128::MAX`. This function only proves `s`
-/// denotes a well-formed decimal integer — domain constraints such as
-/// non-negativity are enforced by the caller after a successful parse.
+/// denotes a well-formed decimal integer; the caller enforces domain
+/// constraints such as non-negativity after a successful parse.
 ///
 /// # Errors
 ///
@@ -76,12 +73,12 @@ pub(crate) fn parse_i128_vec_field(field: &str, v: &[String]) -> Result<Vec<i128
 ///
 /// Accepts an optional leading `-` or `+` sign followed by ASCII digits
 /// only, identically to [`parse_i128_field`] but bounded to `i64::MIN..=
-/// i64::MAX` — the width of every classic-operation amount and limit field
+/// i64::MAX`, the width of every classic-operation amount and limit field
 /// in Stellar XDR (`Payment.amount`, `ChangeTrustOp.limit`,
 /// `CreateAccountOp.starting_balance`). This function only proves `s`
-/// denotes a well-formed decimal `i64` — domain constraints such as
-/// non-negativity are enforced by the caller after a successful parse, the
-/// same discipline as [`parse_i128_field`].
+/// denotes a well-formed decimal `i64`; as with [`parse_i128_field`], the
+/// caller enforces domain constraints such as non-negativity after a
+/// successful parse.
 ///
 /// # Errors
 ///
@@ -110,8 +107,8 @@ pub(crate) fn parse_stroops_i64_opt_field(
 /// Parses a single decimal-string field to `u64` (a raw, structurally
 /// non-negative Stellar stroop amount).
 ///
-/// Used where the field's domain never permits a sign — e.g. an input
-/// amount before its `<= i64::MAX` bound is checked — so the non-negativity
+/// Used where the field's domain never permits a sign (for example an input
+/// amount before its `<= i64::MAX` bound is checked), so the non-negativity
 /// guarantee is carried by this parse: a decimal string has no type-level
 /// sign restriction on its own.
 ///
@@ -129,14 +126,13 @@ pub(crate) fn parse_stroops_u64_field(field: &str, s: &str) -> Result<u64, Error
     })
 }
 
-/// Reads a stroop amount from a decoded `serde_json::Value`, tolerating
-/// both the current decimal-string wire encoding and a legacy JSON number.
+/// Reads a stroop amount from a decoded `serde_json::Value` that carries it
+/// as a decimal string or as a JSON number.
 ///
 /// `stellar_agent_core::envelope_decode::decode_authoritative_args` emits
 /// `amount_stroops` / `starting_balance_stroops` / `limit_stroops` as decimal
-/// strings; this reader accepts both forms so a caller on either side of the
-/// wire-format migration can decode a value produced by either an old or a
-/// new build of this crate. Delegates to the single shared implementation in
+/// strings; this reader also accepts a JSON number. Delegates to the single
+/// shared implementation in
 /// [`stellar_agent_core::wire_stroops::value_as_stroops_i64`], which also
 /// rejects a negative value (every consumer here is a non-negative amount or
 /// a `0..=i64::MAX` limit).

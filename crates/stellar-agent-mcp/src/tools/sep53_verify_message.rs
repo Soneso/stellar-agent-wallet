@@ -1,4 +1,4 @@
-//! `stellar_sep53_verify_message` MCP tool — SEP-53 message verification.
+//! `stellar_sep53_verify_message` MCP tool: SEP-53 message verification.
 //!
 //! Verifies a SEP-53 message signature by recomputing
 //! `SHA-256("Stellar Signed Message:\n" ‖ message)` and ed25519-verifying
@@ -66,7 +66,7 @@ pub struct Sep53VerifyMessageArgs {
 
 /// Verifies a SEP-53 message signature.
 ///
-/// Implements `stellar_sep53_verify_message`. Pure verification — no keyring
+/// Implements `stellar_sep53_verify_message`. Pure verification: no keyring
 /// access, no network calls, no state mutation.
 ///
 /// Recomputes `SHA-256("Stellar Signed Message:\n" ‖ message_bytes)` and
@@ -79,8 +79,8 @@ pub struct Sep53VerifyMessageArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — pure verification; no keyring access or state change.
-/// - `destructiveHint = false` — does not modify any state.
+/// - `readOnlyHint = true`: pure verification; no keyring access or state change.
+/// - `destructiveHint = false`: does not modify any state.
 ///
 /// # SEP-53 reference
 ///
@@ -140,31 +140,15 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Decode the message bytes (same logic as sign tool). Every failure
-        // below is a business refusal on caller-supplied input, not a
-        // JSON-RPC protocol fault, so it surfaces via the documented result
-        // envelope with a `sep53.*` wire code.
-        let encoding = args.message_encoding.as_deref().unwrap_or("utf8");
-        let message_bytes: Vec<u8> = match encoding {
-            "base64" => match base64::engine::general_purpose::STANDARD.decode(&args.message) {
-                Ok(bytes) => bytes,
-                // The decoder's error quotes an offending byte of the
-                // message, so the refusal names the field and the form only.
-                Err(_) => {
-                    return Ok(crate::tools::common::business_error_result(
-                        "sep53.invalid_message_base64",
-                        "message must be standard padded base64 when message_encoding is \
-                         'base64'",
-                    ));
-                }
-            },
-            "utf8" => args.message.as_bytes().to_vec(),
-            _ => {
-                return Ok(crate::tools::common::business_error_result(
-                    "sep53.invalid_encoding",
-                    "message_encoding must be 'utf8' or 'base64'",
-                ));
-            }
+        // Every failure below is a business refusal on caller-supplied input,
+        // not a JSON-RPC protocol fault, so it surfaces via the documented
+        // result envelope with a `sep53.*` wire code.
+        let message_bytes = match crate::tools::sep53_sign_message::decode_sep53_message(
+            &args.message,
+            args.message_encoding.as_deref().unwrap_or("utf8"),
+        ) {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(refusal),
         };
 
         // Parse the G-strkey public key.

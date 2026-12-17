@@ -1,11 +1,11 @@
-//! `stellar_sep43_sign_and_submit_transaction` MCP tool — SEP-43 sign-and-submit.
+//! `stellar_sep43_sign_and_submit_transaction` MCP tool: SEP-43 sign-and-submit.
 //!
 //! Signs a base64-encoded `TransactionEnvelope` XDR, submits it via the Stellar
 //! RPC, and returns `{ signedTxXdr, txHash, status }`.
 //!
 //! # SEP-43 spec reference
 //!
-//! Per `sep-0043.md` lines :62-76 — `signTransaction(xdr, opts?)` where the
+//! Per `sep-0043.md` lines :62-76, `signTransaction(xdr, opts?)`, where the
 //! optional `submit` flag requests the wallet to sign AND submit. This tool
 //! implements the submit variant as a dedicated method per the WalletConnect v2
 //! `stellar_signAndSubmitXDR` method.
@@ -46,7 +46,7 @@
 //! [`stellar_agent_network::submit::SubmissionResult`] is returned by
 //! `submit_transaction_and_wait` only after the transaction has been confirmed
 //! in a ledger (status `"SUCCESS"` from `getTransaction`). There is no separate
-//! `Pending` variant — the function polls until `SUCCESS` or returns a
+//! `Pending` variant: the function polls until `SUCCESS` or returns a
 //! `WalletError::Submission(TxTimeout)` if the timeout elapses.
 //!
 //! Therefore: `Ok(result)` → `status: "success"`;
@@ -76,9 +76,6 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use crate::server::WalletServer;
 use crate::tools::common::redact_rpc_error_detail;
 
-// Re-export the args type at the crate root (via server.rs) for test use.
-// The server.rs re-export is the canonical public surface.
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument type
 // ─────────────────────────────────────────────────────────────────────────────
@@ -89,11 +86,11 @@ use crate::tools::common::redact_rpc_error_detail;
 ///
 /// - `chain_id`: CAIP-2 chain identifier, `stellar:testnet` or
 ///   `stellar:mainnet`; validated against the active profile.
-/// - `transaction_xdr` — base64-encoded `TransactionEnvelope` XDR to sign and
+/// - `transaction_xdr`: base64-encoded `TransactionEnvelope` XDR to sign and
 ///   submit.
-/// - `network_passphrase` — optional; if provided must equal the profile's
+/// - `network_passphrase`: optional; if provided must equal the profile's
 ///   configured passphrase.
-/// - `address` — optional signer address (G-strkey); if provided must match
+/// - `address`: optional signer address (G-strkey); if provided must match
 ///   the active signer enrolled in the profile.
 /// - `approval_nonce`, `approval_attestation`: the approval proof of the
 ///   repeat call after an approval response.
@@ -164,7 +161,7 @@ impl std::fmt::Debug for Sep43SignAndSubmitTransactionArgs {
 /// Returns `{ ok: true, data: { "signedTxXdr": "<base64>", "txHash": "<hex64>",
 /// "status": "success" }, request_id }` on confirmed submission, or the same
 /// shape with `"txHash": ""` and `"status": "pending"` when the polling window
-/// expired before ledger confirmation (`ok: true` in both cases — pending is
+/// expired before ledger confirmation (`ok: true` in both cases; pending is
 /// not a failure).
 ///
 /// Errors return `{ ok: false, error: { code, message }, request_id }` with a
@@ -173,13 +170,13 @@ impl std::fmt::Debug for Sep43SignAndSubmitTransactionArgs {
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = false` — creates a signed transaction and submits it.
-/// - `destructiveHint = true` — this tool DOES submit to the network, unlike
+/// - `readOnlyHint = false`: creates a signed transaction and submits it.
+/// - `destructiveHint = true`: this tool DOES submit to the network, unlike
 ///   `stellar_sep43_sign_transaction` which is sign-only.
 ///
 /// # SEP-43 reference
 ///
-/// `sep-0043.md` lines :62-76 — `signTransaction` with `submit?` option.
+/// `sep-0043.md` lines :62-76: `signTransaction` with `submit?` option.
 /// Implements the WalletConnect v2 `stellar_signAndSubmitXDR` submit-and-status
 /// response shape.
 ///
@@ -232,13 +229,9 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignAndSubmitTransactionArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use std::sync::Arc;
-
         use stellar_agent_core::policy::v1::OpaqueReason;
         use stellar_agent_network::StellarRpcClient;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
         use stellar_agent_network::submit::submit_transaction_and_wait;
-        use stellar_agent_sep43::StellarAgentModule;
         use stellar_agent_sep43::module::ModuleAdapter;
 
         // Structural mainnet refusal, keyed on the server's profile context:
@@ -254,7 +247,7 @@ impl WalletServer {
         }
 
         // ── Telemetry preamble ────────────────────────────────────────────────
-        // Redact account IDs to first-5-last-5; tx XDR length only (no content).
+        // tx XDR length only (no content).
         let args_value = json!({
             "chain_id": &args.chain_id,
             "transaction_xdr_len": args.transaction_xdr.len(),
@@ -300,7 +293,7 @@ impl WalletServer {
         // signs and submits nothing and needs no audit setup, so it must
         // surface its own code rather than audit.chain_key_unavailable. The
         // pre-flight still precedes the signer load, the signature, and the
-        // submit — the transaction must not exist unless the row recording its
+        // submit: the transaction must not exist unless the row recording its
         // production can be written.
         let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
@@ -328,50 +321,12 @@ impl WalletServer {
             return Ok(result);
         }
 
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        // ── Load signer from keyring ──────────────────────────────────────────
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let module = match self.load_sep43_module().await {
+            Ok(module) => module,
+            Err(refusal) => return Ok(refusal),
         };
 
         // ── Sign the transaction via the SEP-43 module ───────────────────────
-        // Dispatches to `stellar_agent_sep43::StellarAgentModule::sign_transaction`.
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
-
         let signed_value = match module
             .sign_transaction(
                 &args.transaction_xdr,
@@ -389,22 +344,9 @@ impl WalletServer {
             }
         };
 
-        // Extract the signed XDR from the module response.
-        // `sign_transaction` returns `{ "signedTxXdr": "...", "signerAddress": "..." }`.
-        let signed_xdr = match signed_value
-            .get("signedTxXdr")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(xdr) => xdr.to_owned(),
-            None => {
-                let sep43_err = stellar_agent_sep43::Sep43Error::XdrSerializationFailed {
-                    detail: "sign_transaction response missing signedTxXdr field".to_owned(),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let signed_xdr = match crate::tools::sep43_sign_transaction::signed_tx_xdr(&signed_value) {
+            Ok(xdr) => xdr.to_owned(),
+            Err(refusal) => return Ok(refusal),
         };
 
         // ── Construct RPC client from active profile ──────────────────────────
@@ -423,8 +365,6 @@ impl WalletServer {
         };
 
         // ── Submit via submit_transaction_and_wait ────────────────────────────
-        // Reuses `stellar_agent_network::submit::submit_transaction_and_wait`.
-        // Timeout from profile or default (60 s).
         let timeout = crate::tools::common::submit_timeout(&self.profile);
         let network_passphrase = self.context.network_passphrase();
 
@@ -484,15 +424,8 @@ impl WalletServer {
         .await
         {
             Ok(result) => {
-                // `SubmissionResult` carries `tx_hash: String` (64-char lowercase
-                // hex) and `ledger: u32`.  `Ok(_)` here means the RPC confirmed
-                // STATUS = "SUCCESS"; map to `status: "success"`.
-                // SAFETY: `result.tx_hash` is the raw 64-char hex hash.
-                // MUST be redacted before passing to any telemetry sink.
-                // `response` is the MCP tool output — sent to callers, NOT to
-                // tracing — so the full hash appears only in the response object,
-                // never in a `tracing::info!` call.  All telemetry below uses
-                // `redact_tx_hash`.
+                // The response carries the full transaction hash; telemetry
+                // carries only the redacted one.
                 let redacted = stellar_agent_network::submit::redact_tx_hash(&result.tx_hash);
                 tracing::info!(
                     tx_hash = %redacted,
@@ -860,7 +793,7 @@ mod tests {
             .build();
         // No audit chain key is seeded at this profile's coordinate: gate
         // verdicts (RequireApproval here) precede the audit pre-flight, so
-        // this scenario must complete without one — the test's assertion on
+        // this scenario must complete without one; the test's assertion on
         // the fail-closed approval error doubles as the ordering pin.
         let mut server = crate::server::WalletServer::new(profile)
             .expect("WalletServer::new must not fail in tests");
@@ -949,7 +882,7 @@ mod tests {
 
     /// A policy denial precedes the audit pre-flight: with a denying engine
     /// AND an unminted audit chain key, the surfaced wire code is the policy
-    /// denial — a denial signs and submits nothing and needs no audit setup, so
+    /// denial. A denial signs and submits nothing and needs no audit setup, so
     /// it must never be masked by `audit.chain_key_unavailable`.
     #[tokio::test]
     #[serial_test::serial(keyring)]

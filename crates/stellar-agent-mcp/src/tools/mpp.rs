@@ -108,7 +108,7 @@ impl WalletServer {
         }
         let now_ms = stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let now_unix = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+        let now_unix = unix_seconds(now_ms);
         let selected = match select_and_validate(&args.challenge, now_unix) {
             Ok(selected) => selected,
             Err(error) => return Ok(mpp_error_result(&error)),
@@ -274,7 +274,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
         let nonce = match Nonce::from_base64(&args.nonce) {
@@ -288,6 +288,7 @@ impl WalletServer {
         };
         let now_ms = stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
+        let now_unix = unix_seconds(now_ms);
         if let Err(error) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -304,6 +305,10 @@ impl WalletServer {
             return error.into_result();
         }
         let profile_name = self.profile_name_for_approval();
+        let binding = stellar_agent_core::approval::AttestationBinding::new(
+            &profile_name,
+            self.context.chain_id.caip2_str(),
+        );
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
             &self.profile,
@@ -364,12 +369,9 @@ impl WalletServer {
             &state,
             approval_store.as_ref(),
             approval_key.as_deref(),
-            &stellar_agent_core::approval::AttestationBinding::new(
-                &self.profile_name_for_approval(),
-                self.context.chain_id.caip2_str(),
-            ),
+            &binding,
             &args.authorization_id,
-            i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX),
+            now_unix,
         ) {
             return Ok(mpp_error_result(&error));
         }
@@ -427,12 +429,9 @@ impl WalletServer {
             &state,
             approval_store.as_ref(),
             approval_key.as_deref(),
-            &stellar_agent_core::approval::AttestationBinding::new(
-                &self.profile_name_for_approval(),
-                self.context.chain_id.caip2_str(),
-            ),
+            &binding,
             &args.authorization_id,
-            i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX),
+            now_unix,
             self.context.network_passphrase(),
             &signer,
             &rpc,
@@ -541,7 +540,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
         let receipt = match parse_receipt(&args.receipt) {
@@ -559,7 +558,7 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|ms| i64::try_from(ms / 1_000).unwrap_or(i64::MAX))
+            .map(unix_seconds)
             .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         let record = match state.record_receipt(&args.authorization_id, &receipt, now) {
             Ok(record) => record,
@@ -606,7 +605,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppReconcileArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
         let profile_name = self.profile_name_for_approval();
@@ -624,7 +623,7 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|ms| i64::try_from(ms / 1_000).unwrap_or(i64::MAX))
+            .map(unix_seconds)
             .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         let result = match reconcile_transaction(
             &state,
@@ -669,7 +668,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppStatusArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
         let profile_name = self.profile_name_for_approval();
@@ -683,7 +682,7 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let now_unix = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|now| i64::try_from(now / 1_000).unwrap_or(i64::MAX))
+            .map(unix_seconds)
             .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         match authorization_status(&state, &args.authorization_id, now_unix) {
             Ok(status) => Ok(success(status)),
@@ -691,13 +690,18 @@ impl WalletServer {
         }
     }
 
-    fn mpp_preflight_profile(&self, requested_profile: &str) -> Result<(), CallToolResult> {
+    fn mpp_testnet_only(&self) -> Result<(), CallToolResult> {
         if self.context.network_passphrase() != TESTNET_PASSPHRASE {
             return Err(mpp_error_result(&MppError::new(
                 MppErrorCode::NetworkForbidden,
                 "MPP charge is enabled only on Stellar testnet",
             )));
         }
+        Ok(())
+    }
+
+    fn mpp_preflight_profile(&self, requested_profile: &str) -> Result<(), CallToolResult> {
+        self.mpp_testnet_only()?;
         if requested_profile != self.profile_name_for_approval() {
             return Err(mpp_error_result(&MppError::new(
                 MppErrorCode::ChallengeMismatch,
@@ -772,7 +776,7 @@ fn mpp_state_error() -> CallToolResult {
 
 /// The identifier-lookup refusal for a profile with no MPP state, rendered
 /// from the shared classifier so this surface cannot drift from the store's own
-/// not-found arms or from the CLI — including on a malformed identifier, which
+/// not-found arms or from the CLI, including on a malformed identifier, which
 /// must classify the same way whether or not the profile has ever minted state.
 fn mpp_absent_state_lookup_error(authorization_id: &str) -> CallToolResult {
     mpp_error_result(&stellar_agent_mpp::absent_state_lookup_error(
@@ -804,6 +808,11 @@ fn state_error() -> MppError {
         MppErrorCode::StateUnavailable,
         "MPP authorization state is unavailable",
     )
+}
+
+/// Whole Unix seconds of a millisecond clock reading, saturating at `i64::MAX`.
+fn unix_seconds(ms: u64) -> i64 {
+    i64::try_from(ms / 1_000).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -1121,9 +1130,9 @@ mod tests {
     /// The canonical state path for [`FIRST_RUN_PROFILE`] under `home`.
     ///
     /// Derived here the way `MppAuthorizationStore::for_profile` derives it. A
-    /// drift in that convention makes the fabricated-file test fail — the file
+    /// drift in that convention makes the fabricated-file test fail (the file
     /// would land somewhere the store never looks and the run would report
-    /// first run instead of the refusal asserted below — so this duplication
+    /// first run instead of the refusal asserted below), so this duplication
     /// cannot go quietly stale.
     fn state_path(home: &Path) -> PathBuf {
         let stem = hex::encode(Sha256::digest(FIRST_RUN_PROFILE.as_bytes()));
@@ -1134,7 +1143,7 @@ mod tests {
     /// charge with `mpp.authorization_not_found`, not with the state refusal.
     ///
     /// The mock keyring store is installed and empty, so the state key is
-    /// provably absent rather than unreadable for an environmental reason —
+    /// provably absent rather than unreadable for an environmental reason, and
     /// a keyring-less runner cannot make this pass for the wrong cause.
     ///
     /// The code is asserted against `MppErrorCode`'s own wire string, which is
@@ -1210,8 +1219,8 @@ mod tests {
     /// An identifier a minted but still empty store does not hold gets the same
     /// refusal as a profile with no store at all.
     ///
-    /// The key is minted and no file has been written yet — the legitimate
-    /// post-mint, pre-first-write state — so these runs reach the store's own
+    /// The key is minted and no file has been written yet (the legitimate
+    /// post-mint, pre-first-write state), so these runs reach the store's own
     /// not-found arms rather than the first-run path. `record_receipt` is
     /// included because its lookup is a mutation rather than a `load`: one user
     /// error must not read two ways depending on store state the caller cannot
@@ -1270,7 +1279,7 @@ mod tests {
 
         // Proof the minted key was actually used: a lookup through a real
         // store takes the store lock, which establishes the store directory,
-        // while the first-run path — which answers the same code — touches
+        // while the first-run path, which answers the same code, touches
         // nothing. Without this the mint could be a no-op and the assertions
         // above would still pass.
         assert!(

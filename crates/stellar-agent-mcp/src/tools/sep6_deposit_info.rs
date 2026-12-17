@@ -1,4 +1,4 @@
-//! `stellar_sep6_deposit_info` MCP tool — SEP-6 anchor capability discovery.
+//! `stellar_sep6_deposit_info` MCP tool: SEP-6 anchor capability discovery.
 //!
 //! Calls ONLY `GET {transfer_server}/info` (the public, non-authenticated SEP-6
 //! discovery endpoint).  Returns the decoded anchor capabilities including the
@@ -8,8 +8,8 @@
 //!
 //! This tool NEVER calls `/deposit`, `/withdraw`, `/deposit-exchange`,
 //! `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
-//! It NEVER transmits any KYC field.  The bound is structural — see
-//! `stellar-agent-anchor/src/sep6.rs` module docs.
+//! It NEVER transmits any KYC field.  The bound is structural; the
+//! `stellar-agent-anchor/src/sep6.rs` module docs describe it.
 //!
 //! # SEP-6 reference
 //!
@@ -23,8 +23,13 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
-use stellar_agent_anchor::{Sep6Info, get_sep6_info};
-use stellar_agent_network::counterparty::{fetch::fetch_stellar_toml, parser::parse_minimal_sep1};
+use std::collections::HashMap;
+
+use stellar_agent_anchor::{AssetInfo, Sep6Info, get_sep6_info};
+use stellar_agent_network::counterparty::{
+    fetch::fetch_stellar_toml,
+    parser::{MinimalSep1, parse_minimal_sep1},
+};
 
 use crate::server::WalletServer;
 
@@ -122,9 +127,12 @@ impl WalletServer {
         // Resolve transfer_server URL. A resolution failure is a business
         // refusal on caller-supplied input (bad domain, unreachable anchor,
         // malformed stellar.toml), not a JSON-RPC protocol fault.
-        let (transfer_server, anchor_domain_str) = match resolve_transfer_server(
+        let (transfer_server, anchor_domain_str, _) = match resolve_transfer_server(
             args.anchor_domain.as_deref(),
             args.transfer_server.as_deref(),
+            "TRANSFER_SERVER",
+            "transfer_server",
+            |sep1| sep1.transfer_server.take(),
         )
         .await
         {
@@ -164,14 +172,23 @@ impl WalletServer {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resolves the transfer-server URL from either an anchor domain (stellar.toml
-/// lookup) or a direct URL.
+/// Resolves a transfer-server URL from an anchor domain's stellar.toml or from
+/// a direct URL; the domain takes precedence.
 ///
-/// Returns `(transfer_server_url, anchor_domain_for_ssrf_bind)`.
-async fn resolve_transfer_server(
+/// `read` takes the URL from the parsed stellar.toml, and `toml_key` names
+/// that entry in the refusal when it is absent. `argument` names the
+/// direct-URL tool argument in the refusal when neither input is given.
+///
+/// Returns `(transfer_server_url, anchor_domain_for_ssrf_bind,
+/// anchor_network_passphrase)`; a direct URL carries neither the domain nor
+/// the passphrase.
+pub(super) async fn resolve_transfer_server(
     anchor_domain: Option<&str>,
-    direct_transfer_server: Option<&str>,
-) -> Result<(String, Option<String>), stellar_agent_anchor::AnchorError> {
+    direct_url: Option<&str>,
+    toml_key: &str,
+    argument: &str,
+    read: fn(&mut MinimalSep1) -> Option<String>,
+) -> Result<(String, Option<String>, Option<String>), stellar_agent_anchor::AnchorError> {
     use stellar_agent_anchor::AnchorError;
 
     if let Some(domain) = anchor_domain {
@@ -183,24 +200,22 @@ async fn resolve_transfer_server(
                     authority_hint: authority_hint.clone(),
                     detail: "stellar.toml fetch failed".to_owned(),
                 })?;
-        let sep1 = parse_minimal_sep1(&toml_body).map_err(|_| {
+        let mut sep1 = parse_minimal_sep1(&toml_body).map_err(|_| {
             AnchorError::AnchorResponseDecodeFailed {
                 authority_hint: authority_hint.clone(),
                 detail: "stellar.toml parse failed".to_owned(),
             }
         })?;
-        let ts = sep1
-            .transfer_server
-            .ok_or(AnchorError::AnchorResponseDecodeFailed {
-                authority_hint,
-                detail: "stellar.toml does not declare TRANSFER_SERVER".to_owned(),
-            })?;
-        Ok((ts, Some(domain.to_owned())))
-    } else if let Some(direct) = direct_transfer_server {
-        Ok((direct.to_owned(), None))
+        let ts = read(&mut sep1).ok_or_else(|| AnchorError::AnchorResponseDecodeFailed {
+            authority_hint,
+            detail: format!("stellar.toml does not declare {toml_key}"),
+        })?;
+        Ok((ts, Some(domain.to_owned()), sep1.network_passphrase))
+    } else if let Some(direct) = direct_url {
+        Ok((direct.to_owned(), None, None))
     } else {
         Err(AnchorError::InvalidAnchorDomain {
-            detail: "either anchor_domain or transfer_server must be provided".to_owned(),
+            detail: format!("either anchor_domain or {argument} must be provided"),
         })
     }
 }
@@ -209,45 +224,9 @@ async fn resolve_transfer_server(
 ///
 /// Surfaces `authentication_required` prominently.
 fn build_sep6_output(info: &Sep6Info) -> serde_json::Value {
-    let deposit: serde_json::Map<String, serde_json::Value> = info
-        .deposit
-        .iter()
-        .map(|(asset, ai)| {
-            (
-                asset.clone(),
-                json!({
-                    "enabled": ai.enabled,
-                    "authentication_required": ai.authentication_required,
-                    "fee_fixed": ai.fee_fixed,
-                    "fee_percent": ai.fee_percent,
-                    "min_amount": ai.min_amount,
-                    "max_amount": ai.max_amount,
-                }),
-            )
-        })
-        .collect();
-
-    let withdraw: serde_json::Map<String, serde_json::Value> = info
-        .withdraw
-        .iter()
-        .map(|(asset, ai)| {
-            (
-                asset.clone(),
-                json!({
-                    "enabled": ai.enabled,
-                    "authentication_required": ai.authentication_required,
-                    "fee_fixed": ai.fee_fixed,
-                    "fee_percent": ai.fee_percent,
-                    "min_amount": ai.min_amount,
-                    "max_amount": ai.max_amount,
-                }),
-            )
-        })
-        .collect();
-
     json!({
-        "deposit": deposit,
-        "withdraw": withdraw,
+        "deposit": serialize_asset_map(&info.deposit),
+        "withdraw": serialize_asset_map(&info.withdraw),
         "deposit_exchange": info.deposit_exchange.keys().collect::<Vec<_>>(),
         "withdraw_exchange": info.withdraw_exchange.keys().collect::<Vec<_>>(),
         "features": {
@@ -258,6 +237,29 @@ fn build_sep6_output(info: &Sep6Info) -> serde_json::Value {
                         It never initiates a deposit/withdraw or transmits KYC data \
                         (positive capability bound).",
     })
+}
+
+/// Renders a deposit or withdraw asset map of the /info response, one object
+/// of six fields per asset code.
+fn serialize_asset_map(
+    assets: &HashMap<String, AssetInfo>,
+) -> serde_json::Map<String, serde_json::Value> {
+    assets
+        .iter()
+        .map(|(asset, ai)| {
+            (
+                asset.clone(),
+                json!({
+                    "enabled": ai.enabled,
+                    "authentication_required": ai.authentication_required,
+                    "fee_fixed": ai.fee_fixed,
+                    "fee_percent": ai.fee_percent,
+                    "min_amount": ai.min_amount,
+                    "max_amount": ai.max_amount,
+                }),
+            )
+        })
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -306,5 +308,91 @@ pub(crate) fn anchor_error_to_wire(
         AnchorError::InvalidDirectUrl { detail } => ("anchor.invalid_direct_url", detail.clone()),
         // Non-exhaustive: catch-all for future variants.
         _ => ("anchor.error", format!("{err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test-only failure path")]
+
+    use super::*;
+
+    /// The deposit and withdraw maps each render the six fields of every asset.
+    #[test]
+    fn the_output_renders_every_field_of_both_asset_maps() {
+        let info: Sep6Info = serde_json::from_value(json!({
+            "deposit": { "USDC": {
+                "enabled": true, "authentication_required": true, "fee_fixed": 1.5,
+                "fee_percent": 0.5, "min_amount": 2.0, "max_amount": 3.0
+            } },
+            "withdraw": { "EURC": { "enabled": true } },
+        }))
+        .unwrap();
+        let output = build_sep6_output(&info);
+        assert_eq!(
+            output["deposit"],
+            json!({ "USDC": {
+                "enabled": true, "authentication_required": true, "fee_fixed": 1.5,
+                "fee_percent": 0.5, "min_amount": 2.0, "max_amount": 3.0
+            } })
+        );
+        assert_eq!(
+            output["withdraw"],
+            json!({ "EURC": {
+                "enabled": true, "authentication_required": false, "fee_fixed": null,
+                "fee_percent": null, "min_amount": null, "max_amount": null
+            } })
+        );
+    }
+
+    /// Without an anchor domain or a direct URL the refusal names the argument
+    /// that supplies the transfer server.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_missing_transfer_server_names_its_argument() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let result = fixture
+            .server()
+            .stellar_sep6_deposit_info(Parameters(Sep6DepositInfoArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                anchor_domain: None,
+                transfer_server: None,
+                asset_code: None,
+                lang: None,
+            }))
+            .await
+            .unwrap();
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "anchor.invalid_domain");
+        assert_eq!(
+            message,
+            "either anchor_domain or transfer_server must be provided"
+        );
+    }
+
+    /// A direct transfer server URL is used as given, so a non-HTTPS URL is
+    /// refused by the anchor's URL guard before any request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_direct_transfer_server_reaches_the_https_guard() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let result = fixture
+            .server()
+            .stellar_sep6_deposit_info(Parameters(Sep6DepositInfoArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                anchor_domain: None,
+                transfer_server: Some("http://example.invalid".to_owned()),
+                asset_code: None,
+                lang: None,
+            }))
+            .await
+            .unwrap();
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "anchor.invalid_direct_url");
+        assert_eq!(message, "transfer server URL must use https://");
     }
 }
