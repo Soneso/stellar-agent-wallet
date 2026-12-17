@@ -14,9 +14,9 @@
 //! [`fetch_account_with_sequence_catchup_within`] never fabricates a sequence number
 //! and never blocks indefinitely. If the node has not caught up within the
 //! bounded window, the caller proceeds with the fetched value exactly as it
-//! would without this module, and the eventual submit fails typed
-//! `SubmissionError::SequenceNumberStale` exactly as it would today — the
-//! mitigation only removes AVOIDABLE staleness from ordinary
+//! would without this module, and the eventual submit fails with
+//! `SubmissionError::SequenceNumberStale`. The mitigation only removes
+//! AVOIDABLE staleness from ordinary
 //! read-after-write propagation lag between the node that served the confirm
 //! and the node that serves the next build.
 //!
@@ -49,7 +49,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 /// Maximum distinct source accounts tracked at once.
 ///
-/// Eviction policy: FIFO by first-insertion order (not LRU — an account's
+/// Eviction policy: FIFO by first-insertion order (not LRU; an account's
 /// position in the eviction queue does not move on update, only on first
 /// insertion). This tracker is advisory: evicting a still-active account
 /// costs at most one avoidable extra poll on its next build, never a wrong
@@ -210,7 +210,7 @@ async fn fetch_account_with_sequence_catchup_using(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TrackerHook — SequenceFloorHook adapter for DefiAdapterCtx threading
+// TrackerHook: SequenceFloorHook adapter for DefiAdapterCtx threading
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Local newtype satisfying Rust's orphan rules for implementing the shared

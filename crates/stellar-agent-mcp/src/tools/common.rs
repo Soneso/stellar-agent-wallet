@@ -2,16 +2,16 @@
 //!
 //! This module contains items used by two or more tool implementation modules:
 //! nonce TTL and fee constants, the `ToolCatalogueAdapter` bridge, the
-//! link-time tool-registry builder, and the two centralised dispatch helpers:
+//! link-time tool-registry builder, and the three centralized dispatch helpers:
 //!
 //! - [`WalletServer::dispatch_gate`]: the gated-handler preamble performs
 //!   registry lookup, validates the call chain, and evaluates policy with the
 //!   profile-bound descriptor. Returns [`DispatchOutcome`] so simulate handlers
 //!   can observe `Decision::RequireApproval` and persist the pending-approval
 //!   entry.
-//! - [`commit_envelope_and_verify_nonce`] — the nonce HMAC verify + replay-window
+//! - [`commit_envelope_and_verify_nonce`]: the nonce HMAC verify + replay-window
 //!   record block shared by every `*_commit` MCP tool handler.
-//! - [`approval_required_indistinguishable`] — the uniform wire error for
+//! - [`approval_required_indistinguishable`]: the uniform wire error for
 //!   all attestation-gate failure modes (absent, forged, expired, hash-mismatch).
 
 use std::{collections::HashMap, sync::Arc};
@@ -42,7 +42,7 @@ use tokio::sync::Mutex as TokioMutex;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DispatchOutcome — returned by dispatch_gate
+// DispatchOutcome: returned by dispatch_gate
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Outcome returned by [`WalletServer::dispatch_gate`].
@@ -292,18 +292,18 @@ pub(crate) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ToolError — split error channel (business envelope vs protocol fault)
+// ToolError: split error channel (business envelope vs protocol fault)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Failure from a shared tool-substrate helper that can fail in two ways which
 /// surface differently on the wire.
 ///
-/// - **Business** — a domain refusal or policy/nonce/approval outcome the agent
+/// - **Business**: a domain refusal or policy/nonce/approval outcome the agent
 ///   is expected to branch on (`policy.deny.<reason>`, `policy.engine_required`,
 ///   `nonce.*`, …). These surface through the documented result envelope
 ///   (`is_error = true`, `ok: false`, `error.code`) like every other business
 ///   error, carried here as a ready-to-return [`CallToolResult`].
-/// - **Protocol** — a genuine protocol fault or internal invariant (malformed
+/// - **Protocol**: a genuine protocol fault or internal invariant (malformed
 ///   arguments via the dangerous-key guard, `tool.registry_missing`,
 ///   `chain_id mismatch`, a `spawn_blocking` join failure). These stay JSON-RPC
 ///   [`ErrorData`] because they indicate a protocol-contract violation or an
@@ -403,7 +403,7 @@ pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
 /// a refusal there comes after the nonce is consumed. This adapter preserves
 /// the absolute deadline from Server. `stellar_pay` reaches it through Server
 /// under its shared pay deadline. An ordinary mainnet context retains the
-/// legacy mainnet endpoint refusal; protected testnet enforces the protocol range.
+/// endpoint-identity mainnet refusal; protected testnet enforces the protocol range.
 ///
 /// # Errors
 ///
@@ -450,21 +450,18 @@ where
     }
 
     pub(crate) fn get(&mut self) -> Result<&stellar_agent_network::StellarRpcClient, WalletError> {
-        if self.client.is_none() {
-            let build = self.build.take().ok_or_else(|| {
-                WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
-                    url: String::new(),
-                    reason: "primary client builder already consumed".to_owned(),
-                })
-            })?;
-            self.client = Some(build()?);
+        match self.client {
+            Some(ref client) => Ok(client),
+            None => {
+                let build = self.build.take().ok_or_else(|| {
+                    WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
+                        url: String::new(),
+                        reason: "primary client builder already consumed".to_owned(),
+                    })
+                })?;
+                Ok(self.client.insert(build()?))
+            }
         }
-        self.client.as_ref().ok_or_else(|| {
-            WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
-                url: String::new(),
-                reason: "primary client unavailable".to_owned(),
-            })
-        })
     }
 }
 
@@ -545,6 +542,17 @@ pub(crate) async fn check_x402_entry_ready(
         .map_err(|error| endpoint_refusal_result(&error))
 }
 
+fn envelope_error_result(
+    envelope: &stellar_agent_core::Envelope<()>,
+) -> rmcp::model::CallToolResult {
+    let json = envelope
+        .to_json_pretty()
+        .unwrap_or_else(|_| String::from("{}"));
+    let mut result = rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(json)]);
+    result.is_error = Some(true);
+    result
+}
+
 /// Renders an endpoint identity refusal of a prepare or commit tool as an
 /// error tool result.
 ///
@@ -555,16 +563,11 @@ pub(crate) async fn check_x402_entry_ready(
 pub(crate) fn endpoint_refusal_result(
     err: &stellar_agent_core::error::WalletError,
 ) -> rmcp::model::CallToolResult {
-    let json = stellar_agent_core::envelope::Envelope::<()>::err(err)
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(json)]);
-    result.is_error = Some(true);
-    result
+    envelope_error_result(&stellar_agent_core::envelope::Envelope::err(err))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// APPROVAL_TTL_MS — 24-hour pending-approval TTL
+// APPROVAL_TTL_MS: 24-hour pending-approval TTL
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Default pending-approval lifetime when a rule supplies no TTL: 24 hours.
@@ -593,9 +596,6 @@ pub(crate) fn hash_to_lower_hex(h: &Hash) -> String {
 
 /// Validates that `value` is a well-formed G-strkey, naming `field_label` in
 /// the refusal.
-///
-/// Used by every classic-op MCP tool (`pay`, `create_account`) that accepts
-/// operator-supplied source/destination account fields.
 ///
 /// # Errors
 ///
@@ -677,12 +677,9 @@ pub(crate) fn validate_plain_account(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Classic-op fee constant — re-exported from stellar-agent-core
+// Classic-op fee constant (re-exported from stellar-agent-core)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// DEFAULT_CLASSIC_FEE_STROOPS lives in stellar_agent_core::protocol_consts;
-// re-export here so existing `crate::tools::common::DEFAULT_CLASSIC_FEE_STROOPS`
-// call sites compile without change.
 pub(crate) use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 
 pub(crate) use stellar_agent_network::CLASSIC_SINGLE_OPERATION_COUNT;
@@ -709,14 +706,14 @@ pub(crate) fn total_classic_fee_stroops(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ledger_err_result — shared error-envelope helper
+// ledger_err_result: shared error-envelope helper
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Wraps a [`stellar_agent_core::WalletError`] in an error envelope and returns
 /// a `CallToolResult` with `is_error = Some(true)`.
 ///
-/// Deduplicates the four-line error-envelope pattern that appears in every
-/// pre-flight failure arm across `create_account.rs` and `pay.rs`.
+/// Shared error-envelope renderer for pre-flight and ledger failure arms across
+/// MCP tool handlers.
 ///
 /// # Panics
 ///
@@ -724,19 +721,8 @@ pub(crate) fn total_classic_fee_stroops(
 pub(crate) fn ledger_err_result(
     err: &stellar_agent_core::WalletError,
 ) -> rmcp::model::CallToolResult {
-    use rmcp::model::{CallToolResult, Content};
-    let envelope = redacted_wallet_error_envelope(err);
-    let json = envelope
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
-    result.is_error = Some(true);
-    result
+    envelope_error_result(&redacted_wallet_error_envelope(err))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// business_error_result — documented business-error envelope
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Validates the deadline a protected commit copies into its rebuilt envelope
 /// and returns its `max_time` in Unix seconds.
@@ -850,22 +836,25 @@ impl ClassicCommit<'_> {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// business_error_result: documented business-error envelope
+// ─────────────────────────────────────────────────────────────────────────────
+
 /// Builds the documented result envelope `{ ok: false, error: { code, message },
 /// request_id }` for a **business error** and returns a `CallToolResult` with
 /// `is_error = Some(true)`.
 ///
 /// A business error is any domain refusal, precondition failure, policy/approval
 /// outcome, keyring/signing failure, submit failure, pin mismatch, quote failure,
-/// or gate refusal — anything the agent should branch on via the documented
+/// or gate refusal, anything the agent should branch on via the documented
 /// `ok`/`error.code` contract (see `SKILL.md` §1).  These are tool-execution
 /// failures and belong in the tool result, not in a JSON-RPC transport error:
 /// this matches the MCP guidance that execution failures are surfaced via
 /// `is_error` in the result while JSON-RPC errors are reserved for protocol
 /// faults (malformed arguments, internal invariant breakage).
 ///
-/// Every business error routed through this helper gains a `request_id`
-/// correlating the wire response with the audit log — a correlation the bare
-/// `{code,message}` and JSON-RPC error shapes lacked.
+/// Every business error routed through this helper carries a `request_id`
+/// correlating the wire response with the audit log.
 ///
 /// `code` is the stable wire code (e.g. `"policy.approval_required"`,
 /// `"nonce.expired"`, `"vault.wasm_pin_failed"`); `message` is the
@@ -879,14 +868,7 @@ pub(crate) fn business_error_result(
     code: impl Into<String>,
     message: impl Into<String>,
 ) -> rmcp::model::CallToolResult {
-    use rmcp::model::{CallToolResult, Content};
-    let envelope = stellar_agent_core::Envelope::<()>::err_raw(code, message);
-    let json = envelope
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
-    result.is_error = Some(true);
-    result
+    envelope_error_result(&stellar_agent_core::Envelope::err_raw(code, message))
 }
 
 /// Refuses W envelopes with the SEP-43 tool code before persistence or key access.
@@ -1952,11 +1934,11 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 ///
 /// Redacted variants:
 ///
-/// - [`NetworkError::AccountNotFound`] — `account_id` field is a full G-strkey;
+/// - [`NetworkError::AccountNotFound`]: `account_id` field is a full G-strkey;
 ///   redacted to first-5-last-5.
-/// - [`LedgerError::TrustlineMissing`] — `account` field is a full G-strkey;
+/// - [`LedgerError::TrustlineMissing`]: `account` field is a full G-strkey;
 ///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
-/// - [`LedgerError::DestinationInvalid`] — `destination` field may be a full
+/// - [`LedgerError::DestinationInvalid`]: `destination` field may be a full
 ///   G-strkey; redacted to first-5-last-5.
 ///
 /// All other variants are rendered verbatim via `Envelope::err`, which uses the
@@ -2004,36 +1986,24 @@ pub(crate) fn redacted_wallet_error_envelope(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// decode_payment_required_input — shared x402 PaymentRequirements decode helper
+// decode_payment_required_input: shared x402 decode helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Decodes a `payment_required` input string to a [`stellar_agent_x402::wire::PaymentRequirements`].
-///
-/// Tries the crate's canonical base64 decode path first
-/// ([`stellar_agent_x402::wire::decode_payment_required`]; RFC 4648 §4 standard
-/// alphabet, `JSON.parse`); on error falls back to direct raw-JSON parse.
-/// Returns an x402 error if both paths fail.
-///
-/// Used by `x402_create_payment.rs` and `x402_authenticated_payment.rs`.
-///
-/// # Errors
-///
-/// - [`stellar_agent_x402::X402Error::InvalidPaymentRequired`] when both
-///   base64+JSON and direct-JSON parsing fail. An input that decodes as
-///   base64 reports the JSON failure of its decoded payload; any other input
-///   reports the raw-JSON failure.
-///
-/// # Panics
-///
-/// Never panics.
-pub(crate) fn decode_payment_required_input(
+/// Decodes a base64-encoded x402 JSON input via `decode_base64`, falling back
+/// to raw JSON deserialization when `input` is not valid standard base64.
+pub(super) fn decode_x402_base64_or_json<T>(
     input: &str,
-) -> Result<stellar_agent_x402::wire::PaymentRequirements, stellar_agent_x402::X402Error> {
+    type_name: &str,
+    decode_base64: impl FnOnce(&str) -> Result<T, stellar_agent_x402::X402Error>,
+    raw_json_error: impl FnOnce(String) -> stellar_agent_x402::X402Error,
+) -> Result<T, stellar_agent_x402::X402Error>
+where
+    T: serde::de::DeserializeOwned,
+{
     use base64::Engine as _;
-    use stellar_agent_x402::wire::decode_payment_required;
 
     // Try the crate's canonical base64 decode (RFC 4648 §4 standard alphabet).
-    let base64_error = match decode_payment_required(input) {
+    let base64_error = match decode_base64(input) {
         Ok(parsed) => return Ok(parsed),
         Err(e) => e,
     };
@@ -2051,18 +2021,46 @@ pub(crate) fn decode_payment_required_input(
     // Fall back: parse as raw JSON string (caller-supplied unencoded JSON).
     // The detail names the JSON error class and position only, because the
     // decoder's own text quotes the offending value.
-    serde_json::from_str::<stellar_agent_x402::wire::PaymentRequirements>(input).map_err(|e| {
-        stellar_agent_x402::X402Error::InvalidPaymentRequired {
-            detail: format!(
-                "the PaymentRequirements input {}",
-                stellar_agent_x402::wire::describe_json_error(&e)
-            ),
-        }
+    serde_json::from_str::<T>(input).map_err(|e| {
+        raw_json_error(format!(
+            "the {type_name} input {}",
+            stellar_agent_x402::wire::describe_json_error(&e)
+        ))
     })
 }
 
+/// Decodes a `payment_required` input string to a [`stellar_agent_x402::wire::PaymentRequirements`].
+///
+/// Tries the crate's canonical base64 decode path first
+/// ([`stellar_agent_x402::wire::decode_payment_required`]; RFC 4648 §4 standard
+/// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
+/// direct raw-JSON parse. Returns an x402 error if both paths fail.
+///
+/// Used by `x402_create_payment.rs` and `x402_authenticated_payment.rs`.
+///
+/// # Errors
+///
+/// - [`stellar_agent_x402::X402Error::InvalidPaymentRequired`] when both
+///   base64+JSON and direct-JSON parsing fail. An input that decodes as
+///   base64 reports the JSON failure of its decoded payload; any other input
+///   reports the raw-JSON failure.
+///
+/// # Panics
+///
+/// Never panics.
+pub(crate) fn decode_payment_required_input(
+    input: &str,
+) -> Result<stellar_agent_x402::wire::PaymentRequirements, stellar_agent_x402::X402Error> {
+    decode_x402_base64_or_json(
+        input,
+        "PaymentRequirements",
+        stellar_agent_x402::wire::decode_payment_required,
+        |detail| stellar_agent_x402::X402Error::InvalidPaymentRequired { detail },
+    )
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// x402 value-descriptor helpers — shared by both x402 payment tools
+// x402 value-descriptor helpers (shared by both x402 payment tools)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Builds the single x402-payment [`ValueLeg`] from `requirements` and the
@@ -2104,7 +2102,7 @@ pub(crate) fn x402_canonical_asset(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// x402_error_to_tool_result — shared x402 error-envelope helper
+// x402_error_to_tool_result: shared x402 error-envelope helper
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Wraps an [`stellar_agent_x402::X402Error`] in the documented business-error
@@ -2136,7 +2134,7 @@ pub(crate) fn x402_error_to_tool_result(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ToolCatalogueAdapter — bridges tool_registry HashMap to NonceMint::mint
+// ToolCatalogueAdapter: bridges tool_registry HashMap to NonceMint::mint
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Adapts the `tool_registry` `HashMap` to the [`ToolCatalogue`] trait.
@@ -2213,7 +2211,7 @@ where
 ///
 /// Called once at `WalletServer::new` startup.  Returns
 /// `Err(BuildRegistryError::DuplicateRegistration { name })` if two
-/// `McpToolRegistration` values claim the same tool name — **fail-closed**.
+/// `McpToolRegistration` values claim the same tool name (**fail-closed**).
 ///
 /// # Security rationale
 ///
@@ -2236,15 +2234,11 @@ pub(crate) fn build_tool_registry()
     check_duplicate_registrations(inventory::iter::<McpToolRegistration>())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// redact_deny_reason — account-ID redaction at the wire boundary
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Renders a typed policy denial as the wire error an agent branches on.
 ///
 /// The wire code is the reason's `policy.deny.*` or `account.*` code; the message
-/// carries the redacted reason, so no structured detail is lost in the move
-/// from the JSON-RPC `data` field.
+/// carries the redacted reason so structured denial detail stays in the result
+/// envelope.
 ///
 /// Used by the dispatch gate and by every surface that reports a denial the
 /// spending-window reservation write decided, so one refusal reads the same
@@ -2257,6 +2251,10 @@ pub(crate) fn policy_denial_error_result(reason: &DenyReason) -> rmcp::model::Ca
         format!("policy denied this operation: {detail}"),
     )
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// redact_deny_reason: account-ID redaction at the wire boundary
+// ─────────────────────────────────────────────────────────────────────────────
 
 /// Applies first-5-last-5 redaction to any account-ID-bearing
 /// fields inside a [`DenyReason`] before the value is serialised into the MCP
@@ -2279,19 +2277,6 @@ pub(crate) fn redact_deny_reason(reason: &DenyReason) -> DenyReason {
         },
         DenyReason::Sep45SessionMissing { contract_id } => DenyReason::Sep45SessionMissing {
             contract_id: redact_account_id_value(contract_id),
-        },
-        // `BundleDenied` wraps an inner criterion's deny reason, which may itself
-        // be a strkey-bearing variant (e.g. `CounterpartyDenied`). Recurse so the
-        // inner reason is redacted too. (Today `BundleDenied` is produced only by
-        // the smart-account bundle evaluator and does not reach this formatter,
-        // but recursing here closes the latent leak if a future MCP tool routes a
-        // bundle through `dispatch_gate`.)
-        DenyReason::BundleDenied {
-            inner_index,
-            deny_reason,
-        } => DenyReason::BundleDenied {
-            inner_index: *inner_index,
-            deny_reason: Box::new(redact_deny_reason(deny_reason)),
         },
         // All other variants carry no account IDs; pass through.
         other => other.clone(),
@@ -2349,7 +2334,7 @@ impl std::fmt::Debug for AttestationPresence<'_> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// approval_required_indistinguishable — uniform wire error
+// approval_required_indistinguishable: uniform wire error
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the uniform `policy.approval_required` wire error used at every
@@ -2493,19 +2478,6 @@ pub(crate) fn single_shot_require_approval_error() -> rmcp::model::CallToolResul
     )
 }
 
-/// Returns the shared refusal `detail` string for the structural mainnet-signing
-/// guard, carrying the canonical `network.mainnet_write_forbidden` wire code.
-///
-/// Single-sourced in [`stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL`],
-/// so every SEP-43, SEP-53, and x402 surface embeds the identical canonical
-/// code, keeping cross-surface audit correlation exact. The SEP-43 surfaces
-/// include both refusals of `stellar_sep43_sign_and_submit_transaction`, at
-/// entry and at the submit layer. The x402 surfaces include the library's
-/// `create_payment`, which reads the constant directly.
-pub(crate) fn mainnet_signing_refusal_detail() -> String {
-    stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned()
-}
-
 /// Returns the structural mainnet-signing refusal for the SEP-43 tools.
 ///
 /// The sign-only tools (`signTransaction`, `signAuthEntry`, `signMessage`)
@@ -2529,7 +2501,7 @@ pub(crate) fn mainnet_signing_refusal_detail() -> String {
 /// them.
 pub(crate) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep43::Sep43Error::MainnetSigningForbidden {
-        detail: mainnet_signing_refusal_detail(),
+        detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     };
     business_error_result(
         stellar_agent_core::error::NetworkError::MainnetWriteForbidden.code(),
@@ -2560,7 +2532,7 @@ pub(crate) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult 
 /// [`mainnet_signing_forbidden_result`].
 pub(crate) fn x402_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     x402_error_to_tool_result(&stellar_agent_x402::X402Error::MainnetSigningForbidden {
-        detail: mainnet_signing_refusal_detail(),
+        detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     })
 }
 
@@ -2574,11 +2546,11 @@ pub(crate) fn x402_mainnet_signing_forbidden_result() -> rmcp::model::CallToolRe
 /// business-error envelope (`is_error = true`) with the canonical
 /// `network.mainnet_write_forbidden` code, correlating with the CLI, submit-layer,
 /// and SEP-43/x402 signing guards; the
-/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`] Display — which
-/// also embeds that canonical code — is the `error.message`.
+/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`] Display (which
+/// also embeds that canonical code) is the `error.message`.
 pub(crate) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep53::Sep53Error::MainnetSigningForbidden {
-        detail: mainnet_signing_refusal_detail(),
+        detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     };
     business_error_result(
         stellar_agent_core::error::NetworkError::MainnetWriteForbidden.code(),
@@ -2606,7 +2578,7 @@ pub(crate) fn mainnet_write_forbidden_result() -> rmcp::model::CallToolResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// load_attestation_key — load HMAC key from keyring
+// load_attestation_key: load HMAC key from keyring
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Loads the per-profile HMAC-SHA256 attestation key from the platform keyring.
@@ -2752,7 +2724,7 @@ impl WalletServer {
     ///    and a counterparty-cache snapshot.
     ///    - `Decision::Allow` → `Ok(DispatchOutcome::Allow(value_effects))`, the
     ///      gate-sized effects (`Some` for a value-moving allow).
-    ///    - `Decision::Deny(reason)` → `Err(ToolError::Business)` — a business
+    ///    - `Decision::Deny(reason)` → `Err(ToolError::Business)`, a business
     ///      refusal surfaced as the documented result envelope with wire code
     ///      `reason.wire_code()` and the redacted `DenyReason`
     ///      (first-5-last-5 on account IDs) carried in the message.
@@ -2870,7 +2842,7 @@ impl WalletServer {
     /// is being checked, consumed by the `home_domain_resolved` criterion.
     /// Tools that fetch these accounts (e.g. `stellar_pay`,
     /// `stellar_create_account`) call this variant; all other tools call
-    /// [`Self::dispatch_gate`], which passes `None` for both — those criteria
+    /// [`Self::dispatch_gate`], which passes `None` for both; those criteria
     /// then fail closed if an operator has configured them.
     pub(crate) async fn dispatch_gate_with_views(
         &self,
@@ -2898,7 +2870,7 @@ impl WalletServer {
     ///
     /// The handler decodes the operation ONCE, derives the
     /// [`ValueClass`](stellar_agent_core::policy::v1::ValueClass) from that SAME
-    /// decode (single-decode invariant §2.1), and passes it here. The gate feeds
+    /// decode, and passes it here. The gate feeds
     /// it to [`PolicyEngine::evaluate_with_value`](stellar_agent_core::policy::PolicyEngine::evaluate_with_value)
     /// so the value criteria size the exact effect that will be signed. A
     /// `MovesValue` tool that reaches this gate MUST supply
@@ -2946,7 +2918,7 @@ impl WalletServer {
     /// [`WalletServer::settlement_allowed`] holds, so its clients are the
     /// startup snapshot's, whose hosts the enablement binds.
     /// The recovery stage checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
-    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+    /// The ordinary reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     /// An oracle client that cannot be built is logged and yields no oracle client for recovery.
     ///
     /// Every owed accounting obligation is then drained, also after a pass
@@ -3222,9 +3194,9 @@ impl WalletServer {
                 Err(MainnetRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
             };
         }
-        // The `_full` evaluation additionally surfaces the value descriptor the
-        // gate sized on the allow path, threaded into `DispatchOutcome::Allow` so
-        // the value-verb handlers record exactly what the gate evaluated.
+        // Snapshot evaluation also returns the value descriptor the gate sized
+        // on the allow path, threaded into `DispatchOutcome::Allow` so
+        // value-verb handlers record what the gate evaluated.
         let evaluation = self.policy_engine.evaluate_in_snapshot(
             PolicyEvaluationInputs {
                 tool: descriptor,
@@ -3262,22 +3234,9 @@ impl WalletServer {
         if self.policy_engine.window_state_store().is_some() {
             let profile_name = self.profile_name_for_approval();
             let window_store = self.window_store.clone();
-            if let Err(e) =
-                window_store.load_into_at(&profile_name, self.security_profile(), &store, now_ms)
-            {
-                if e.chain_validation_error().is_some() || e.operation_error().is_some() {
-                    return Err(ToolError::Business(business_error_result(
-                        e.submission_code(),
-                        e.to_string(),
-                    )));
-                }
-                return Err(ToolError::Business(business_error_result(
-                    "policy.engine_required",
-                    e.with_recovery_notice(format!(
-                        "policy window-state store failed to refresh ({e})"
-                    )),
-                )));
-            }
+            window_store
+                .load_into_at(&profile_name, self.security_profile(), &store, now_ms)
+                .map_err(|e| window_refresh_error(&e))?;
         }
         self.gate_frame(tool, store, now_ms).await
     }
@@ -3866,8 +3825,8 @@ impl WalletServer {
                 // agent branches on, so it surfaces as the documented result
                 // envelope with wire code `reason.wire_code()`. The
                 // redacted `DenyReason` (first-5-last-5 on account IDs) is carried
-                // in the message so no structured detail is lost in the move from
-                // the JSON-RPC `data` field.
+                // in the message so structured denial detail stays in the
+                // result envelope.
                 return Err(ToolError::Business(policy_denial_error_result(&reason)));
             }
 
@@ -3875,7 +3834,7 @@ impl WalletServer {
                 // Return the ApprovalRequest to the caller; simulate handlers
                 // persist a PendingApproval entry; commit handlers verify
                 // the attestation before proceeding.  Do NOT produce a wire
-                // error here — that is the job of commit handlers that receive
+                // error here; that is the job of commit handlers that receive
                 // a commit call without valid attestation.
                 DispatchOutcome::RequireApproval(ApprovalOutcome {
                     request: req,
@@ -4131,16 +4090,16 @@ fn envelope_decode_error_kind(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// commit_envelope_and_verify_nonce — nonce commit substrate
+// commit_envelope_and_verify_nonce: nonce commit substrate
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies the nonce's HMAC + expiry + chain binding, then atomically records
-/// it in the replay window — the shared substrate of `*_commit` MCP tools.
+/// it in the replay window, the shared substrate of `*_commit` MCP tools.
 ///
 /// # Steps
 ///
 /// 1. Spawn-blocking call to [`NonceMint::verify_hmac_only`] (keyring-sync I/O).
-///    On failure: indistinguishability — `Expired`/`HmacMismatch` collapse
+///    On failure (indistinguishability), `Expired`/`HmacMismatch` collapse
 ///    to a single generic message; other variants use `wire_code()` + Display.
 /// 2. Acquire `replay_window` lock briefly (no I/O inside lock). With a
 ///    `restriction` or a rebuilt `candidate`, on any chain, read the
@@ -4189,12 +4148,7 @@ fn envelope_decode_error_kind(
 /// check or presents the same 48 bytes and fails the window with `Replayed`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "minimal decomposition of the nonce-commit protocol: nonce authority \
-              (1 Arc + 1 mutex ref), nonce identity + envelope binding (3 params), \
-              chain+tool binding (2 params), and clock (1 param). Grouping them into an \
-              intermediate struct would create a single-use type that increases indirection \
-              without reducing cognitive load at the call sites; callers already spell each \
-              argument out explicitly from their local context, which is the clearest form."
+    reason = "nonce authority, identity, envelope, chain, tool, clock, and optional toolset restriction"
 )]
 pub(crate) async fn commit_envelope_and_verify_nonce(
     nonce_mint: &Arc<NonceMint>,
@@ -4240,7 +4194,7 @@ pub(crate) async fn commit_envelope_and_verify_nonce_with_candidate(
     restriction: Option<&stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
     candidate: Option<(u64, u64)>,
 ) -> Result<(), ToolError> {
-    // Phase 1 — HMAC + expiry + chain check inside spawn_blocking (keyring sync I/O;
+    // Phase 1: HMAC + expiry + chain check inside spawn_blocking (keyring sync I/O;
     // must not block the Tokio executor).
     let nonce_mint_clone = Arc::clone(nonce_mint);
     let nonce_for_hmac = nonce.clone();
@@ -4352,7 +4306,7 @@ pub(crate) fn nonce_replayed_error_result() -> rmcp::model::CallToolResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// verify_attestation_gate — shared attestation-gate helper
+// verify_attestation_gate: shared attestation-gate helper
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Envelope approval kind required by a commit tool.
@@ -4475,9 +4429,8 @@ pub(crate) async fn mainnet_authority<'w>(
 /// The tool result of a mainnet authority refusal.
 ///
 /// An approval requirement renders the uniform approval-required refusal,
-/// the answer to an absent proof. A gate refusal renders unchanged. A denial,
-/// an engine failure and a clock failure render as the dispatch gate renders
-/// them, and an internal error renders `internal.unexpected_state`.
+/// the answer to an absent proof. A gate refusal renders unchanged. Every
+/// other refusal renders `internal.unexpected_state`.
 pub(crate) fn authority_refusal_result(
     server: &WalletServer,
     refusal: stellar_agent_network::mainnet::authority::AuthorityRefusal<
@@ -4490,14 +4443,14 @@ pub(crate) fn authority_refusal_result(
             approval_required_indistinguishable(&server.profile_name_for_approval())
         }
         AuthorityRefusal::Gate(result) => result,
-        AuthorityRefusal::Refusal(MainnetRefusal::Denied { reason, .. }) => {
-            policy_denial_error_result(&reason)
+        AuthorityRefusal::Refusal(error) => {
+            tracing::debug!(error = ?error, "mainnet authority refused");
+            ledger_err_result(&WalletError::Internal(
+                stellar_agent_core::error::InternalError::UnexpectedState {
+                    detail: "unexpected mainnet evaluation refusal".to_owned(),
+                },
+            ))
         }
-        AuthorityRefusal::Refusal(MainnetRefusal::Engine(error)) => business_error_result(
-            "policy.engine_required",
-            format!("policy engine evaluation failed: {error}"),
-        ),
-        AuthorityRefusal::Refusal(MainnetRefusal::Clock(error)) => policy_clock_result(&error),
         AuthorityRefusal::Internal(error) => {
             tracing::debug!(error = %error, "mainnet authority refused");
             ledger_err_result(&WalletError::Internal(
@@ -4615,7 +4568,6 @@ pub(crate) async fn verify_attestation_subject_gate(
     use stellar_agent_core::approval::{
         DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry, verify_attestation,
     };
-    use stellar_agent_core::profile::schema::default_approval_dir;
 
     // Off an admitted mainnet server an `Allow` needs no proof. On one, a
     // proof presented under `Allow` verifies like an approval requirement,
@@ -4700,26 +4652,7 @@ pub(crate) async fn verify_attestation_subject_gate(
         .transpose()?;
 
     // 3. Open store and look up entry.
-    //
-    // In production, resolve the approval dir via `default_approval_dir()`.
-    // Under the `test-helpers` feature (or `#[cfg(test)]`), prefer the per-test
-    // override injected by `WalletServer::set_approval_dir_for_test` so that
-    // integration tests write to a `tempfile::TempDir` and never touch the
-    // developer's real wallet state.
-    #[cfg(any(test, feature = "test-helpers"))]
-    let approvals_dir: std::path::PathBuf = {
-        if let Some(ref override_dir) = server.approval_dir_override {
-            override_dir.clone()
-        } else {
-            default_approval_dir().map_err(|e| {
-                tracing::debug!(tool = tool_name, "approval dir resolution failed");
-                tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
-                approval_required_indistinguishable(&profile_name)
-            })?
-        }
-    };
-    #[cfg(not(any(test, feature = "test-helpers")))]
-    let approvals_dir = default_approval_dir().map_err(|e| {
+    let approvals_dir = server.resolve_approval_dir().map_err(|e| {
         tracing::debug!(tool = tool_name, "approval dir resolution failed");
         tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
         approval_required_indistinguishable(&profile_name)
@@ -4761,7 +4694,7 @@ pub(crate) async fn verify_attestation_subject_gate(
     let rule_expires_at_unix_ms = entry
         .created_at_unix_ms
         .saturating_add(dispatch_outcome.governing_ttl_ms());
-    if (!server.context.chain_id.is_mainnet() && now_ms_attest < entry.created_at_unix_ms)
+    if now_ms_attest < entry.created_at_unix_ms
         || entry.is_expired(now_ms_attest)
         || rule_expires_at_unix_ms <= now_ms_attest
     {
@@ -8767,8 +8700,9 @@ pub(crate) mod tests {
             .with_noop_engine()
             .build();
         let clock = Arc::new(FailingClock);
-        let mut server = crate::server::WalletServer::new_with_clock(profile, clock)
-            .expect("WalletServer::new_with_clock must not fail");
+        let mut server =
+            crate::server::WalletServer::new(profile).expect("WalletServer::new must not fail");
+        server.set_clock_for_test(clock);
         let approvals_dir = tempfile::tempdir().unwrap();
         server.set_approval_dir_for_test(approvals_dir.path().to_path_buf());
 
@@ -9388,38 +9322,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn redact_deny_reason_bundle_denied_redacts_inner_strkey() {
-        let full = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        let reason = DenyReason::BundleDenied {
-            inner_index: 2,
-            deny_reason: Box::new(DenyReason::CounterpartyDenied {
-                kind: "ADDRESS".into(),
-                value: full.to_owned(),
-            }),
-        };
-        let redacted = redact_deny_reason(&reason);
-        match redacted {
-            DenyReason::BundleDenied {
-                inner_index,
-                deny_reason,
-            } => {
-                assert_eq!(inner_index, 2, "inner_index preserved");
-                match *deny_reason {
-                    DenyReason::CounterpartyDenied { value, .. } => {
-                        assert_eq!(
-                            value, "GAQAA...QSTVY",
-                            "inner strkey redacted via recursion"
-                        );
-                        assert!(!value.contains(full), "full inner strkey must not appear");
-                    }
-                    other => panic!("expected inner CounterpartyDenied, got {other:?}"),
-                }
-            }
-            other => panic!("expected BundleDenied, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn redact_deny_reason_session_missing_variants_redact_strkeys() {
         let account_id = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
         let contract_id = "CAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
@@ -9467,6 +9369,45 @@ pub(crate) mod tests {
             ),
             "non-counterparty variants must pass through: {redacted:?}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn authority_refusal_result_maps_refusal_variants_to_unexpected_state() {
+        use stellar_agent_core::mainnet::decision::MainnetRefusal;
+        use stellar_agent_core::wallet::WalletLifecycleError;
+        use stellar_agent_network::mainnet::authority::AuthorityRefusal;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let server = crate::server::WalletServer::new(
+            Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        let refusals = [
+            MainnetRefusal::Denied {
+                rule_index: Some(0),
+                reason: DenyReason::NoMatchingRule,
+            },
+            MainnetRefusal::Engine(PolicyError::NotImplemented),
+            MainnetRefusal::Clock(WalletLifecycleError::ClockError {
+                detail: "clock unavailable".to_owned(),
+                source: None,
+            }),
+        ];
+        for refusal in refusals {
+            let result = authority_refusal_result(&server, AuthorityRefusal::Refusal(refusal));
+            let (is_err, code, message) = error_envelope_parts(&result);
+            assert!(is_err);
+            assert_eq!(code, "internal.unexpected_state");
+            assert!(
+                message.contains("unexpected mainnet evaluation refusal"),
+                "unexpected message: {message}"
+            );
+        }
     }
 
     #[test]

@@ -1119,7 +1119,6 @@ fn workspace_audit_acquisition_discipline_holds() {
         keyed_access_sites,
         vec![
             "crates/stellar-agent-cli/src/commands/audit/bind_carriers.rs::bind_profile".to_owned(),
-            "crates/stellar-agent-mcp/src/tools/business_entry.rs::consent_outbox".to_owned(),
             "crates/stellar-agent-network/src/audit_acquisition.rs::keyed_access".to_owned(),
             "crates/stellar-agent-network/src/mainnet/audit_readiness.rs::audit_readiness"
                 .to_owned(),

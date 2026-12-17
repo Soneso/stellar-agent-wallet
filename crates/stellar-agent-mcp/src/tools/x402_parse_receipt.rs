@@ -1,17 +1,17 @@
-//! `stellar_x402_parse_receipt` MCP tool — x402 `PAYMENT-RESPONSE` receipt decode.
+//! `stellar_x402_parse_receipt` MCP tool: x402 `PAYMENT-RESPONSE` receipt decode.
 //!
 //! Decodes a base64-encoded `PAYMENT-RESPONSE` header (or raw JSON) into a
 //! [`SettleResponse`] and returns a structured receipt object.  This tool is
-//! **read-only** — it does not interact with the keyring or the network.
+//! **read-only**, and it does not interact with the keyring or the network.
 //!
 //! # Input
 //!
 //! `payment_response` may be supplied in two forms:
 //!
-//! 1. **Base64-encoded JSON** — standard-base64 (RFC 4648 §4) encoded
+//! 1. **Base64-encoded JSON**: standard-base64 (RFC 4648 §4) encoded
 //!    `SettleResponse` JSON, as it appears in the raw `PAYMENT-RESPONSE`
 //!    HTTP header value.
-//! 2. **Raw JSON string** — the `SettleResponse` JSON object directly.
+//! 2. **Raw JSON string**: the `SettleResponse` JSON object directly.
 //!
 //! # Output
 //!
@@ -59,8 +59,8 @@ pub struct X402ParseReceiptArgs {
 ///
 /// Tries the crate's canonical base64 decode path first
 /// ([`stellar_agent_x402::wire::decode_payment_response`]; RFC 4648 §4 standard
-/// alphabet, `JSON.parse`); on error falls back to direct raw-JSON parse.
-/// Returns an x402 error if both paths fail.
+/// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
+/// direct raw-JSON parse. Returns an x402 error if both paths fail.
 ///
 /// # Errors
 ///
@@ -70,36 +70,12 @@ pub struct X402ParseReceiptArgs {
 fn decode_payment_response_input(
     input: &str,
 ) -> Result<stellar_agent_x402::wire::SettleResponse, stellar_agent_x402::X402Error> {
-    use base64::Engine as _;
-    use stellar_agent_x402::wire::decode_payment_response;
-
-    // Try the crate's canonical base64 decode (RFC 4648 §4 standard alphabet).
-    let base64_error = match decode_payment_response(input) {
-        Ok(parsed) => return Ok(parsed),
-        Err(e) => e,
-    };
-
-    // An input that decodes as base64 is not raw JSON, because `{` and `[`
-    // are outside the alphabet, so the failure of its decoded payload is the
-    // one to report. That detail names the JSON error class and position.
-    if base64::engine::general_purpose::STANDARD
-        .decode(input.trim())
-        .is_ok()
-    {
-        return Err(base64_error);
-    }
-
-    // Fall back: parse as raw JSON string (caller-supplied unencoded JSON).
-    // The detail names the JSON error class and position only, because the
-    // decoder's own text quotes the offending value.
-    serde_json::from_str::<stellar_agent_x402::wire::SettleResponse>(input).map_err(|e| {
-        stellar_agent_x402::X402Error::ReceiptParseFailed {
-            detail: format!(
-                "the SettleResponse input {}",
-                stellar_agent_x402::wire::describe_json_error(&e)
-            ),
-        }
-    })
+    crate::tools::common::decode_x402_base64_or_json(
+        input,
+        "SettleResponse",
+        stellar_agent_x402::wire::decode_payment_response,
+        |detail| stellar_agent_x402::X402Error::ReceiptParseFailed { detail },
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -109,7 +85,7 @@ fn decode_payment_response_input(
 /// Decodes an x402 v2 `PAYMENT-RESPONSE` header value into a structured receipt.
 ///
 /// Accepts a `SettleResponse` object (as the base64-encoded `PAYMENT-RESPONSE`
-/// header value OR raw JSON).  This tool is read-only — it only parses the
+/// header value OR raw JSON).  This tool is read-only; it only parses the
 /// response, it does not sign or submit anything.
 ///
 /// Returns `{ success, transaction, payer, network, errorReason }` on success.
@@ -119,8 +95,8 @@ fn decode_payment_response_input(
 ///
 /// # Tool annotations
 ///
-/// - `readOnlyHint = true` — pure decode; does not access keyring or network.
-/// - `destructiveHint = false` — safe to call without user confirmation.
+/// - `readOnlyHint = true`: pure decode; does not access keyring or network.
+/// - `destructiveHint = false`: safe to call without user confirmation.
 ///
 /// # Errors
 ///
@@ -155,24 +131,8 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<X402ParseReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // ── No dispatch_gate call — deliberate exemption ──────────────────────
-        //
-        // This tool is a PURE OFFLINE DECODE: it deserialises a caller-supplied
-        // string and does not access the keyring, the active profile, or the
-        // network.  There is no operator-controlled resource for the policy
-        // chokepoint to gate.
-        //
-        // Context: `sep43_get_network` calls `dispatch_gate` because it reads
-        // the profile passphrase, which IS a profile-level resource requiring
-        // policy evaluation. `stellar_x402_parse_receipt` has no such
-        // dependency — it only parses the bytes provided by the caller. A
-        // `dispatch_gate` call here would require inventing a spurious
-        // `chain_id` argument and a profile lookup for a tool that has zero
-        // network/profile semantics.
-        //
-        // `chain_id_required = false` in the `mcp_tool_item` annotation records
-        // this decision at the tool-registry level; the inline comment above
-        // documents the architectural rationale.
+        // No dispatch gate: this tool only deserializes caller input and reads no
+        // profile, keyring, or network.
         tracing::debug!(
             payment_response_len = args.payment_response.len(),
             "x402_parse_receipt: decode request",

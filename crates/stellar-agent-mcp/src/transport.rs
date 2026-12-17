@@ -46,8 +46,8 @@ use stellar_agent_core::profile::schema::Profile;
 ///
 /// Render [`ProfileNameMismatch`] with
 /// [`ProfileNameMismatch::message`] and [`ProfileStateLayout::DerivedThroughout`]:
-/// this server keys every per-profile store — signed policy, approval store,
-/// window state, audit log, counterparty cache — on the derived name.
+/// this server keys every per-profile store (signed policy, approval store,
+/// window state, audit log, counterparty cache) on the derived name.
 pub use stellar_agent_core::profile::name::{
     ProfileNameMismatch, ProfileStateLayout, profile_name_mismatch_refusal,
 };
@@ -130,7 +130,7 @@ type BoundedWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<Role
 ///
 /// # Implements
 ///
-/// `rmcp::transport::Transport<RoleServer>` — the trait required by
+/// `rmcp::transport::Transport<RoleServer>`, the trait required by
 /// `ServiceExt::serve` to drive the MCP JSON-RPC loop.
 pub struct BoundedTransport<R, W> {
     read: BufReader<R>,
@@ -167,7 +167,7 @@ impl BoundedStdioTransport {
     ///
     /// # Panics
     ///
-    /// Never panics — `tokio::io::stdin()` and `tokio::io::stdout()` are
+    /// Never panics, because `tokio::io::stdin()` and `tokio::io::stdout()` are
     /// infallible on all supported platforms.
     #[must_use]
     pub fn new() -> Self {
@@ -400,7 +400,7 @@ where
 /// # Errors
 ///
 /// Returns a boxed error if the rmcp service encounters a fatal error during
-/// initialisation or operation.
+/// initialization or operation.
 pub async fn run(
     profile: Profile,
     binding: stellar_agent_core::audit_log::BindingCheck,
@@ -465,7 +465,7 @@ pub fn build_selected_server(
 /// # Errors
 ///
 /// Returns a boxed error if the rmcp service encounters a fatal error during
-/// initialisation or operation.
+/// initialization or operation.
 pub async fn serve(server: WalletServer) -> Result<(), Box<dyn std::error::Error>> {
     serve_until(server, std::future::pending::<()>()).await
 }
@@ -490,20 +490,7 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    // ── Max-line mitigation: BoundedStdioTransport with 1 MiB max-line bound ──
-    // Do NOT use `.serve(rmcp::transport::stdio())` or `.serve((stdin, stdout))`
-    // — those paths call `AsyncRwTransport::new` which internally uses
-    // `JsonRpcMessageCodec::default()` (max_length = usize::MAX, a DoS surface).
-    //
-    // `BoundedTransport` is a wallet-owned `Transport<RoleServer>` impl
-    // that constructs both codec instances with explicit
-    // `JsonRpcMessageCodec::new_with_max_length(STELLAR_AGENT_MCP_MAX_LINE_BYTES)`.
-    // It is passed directly to `.serve()`, which accepts any `T: IntoTransport`
-    // and the blanket impl `T: Transport<Role> => T: IntoTransport` applies.
-    //
-    // Verification point: the codec construction is in
-    // `BoundedTransport::over()` above in this file; the `default()`
-    // constructor is never called.
+    // BoundedStdioTransport enforces the STELLAR_AGENT_MCP_MAX_LINE_BYTES inbound line bound.
     serve_on_until(server, BoundedStdioTransport::new(), shutdown).await
 }
 
