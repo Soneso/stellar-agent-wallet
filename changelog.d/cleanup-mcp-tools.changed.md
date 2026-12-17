@@ -1,0 +1,1 @@
+- Breaking: `stellar_agent_sep43::module::get_network::dispatch` returns `serde_json::Value`. It previously returned `Result<serde_json::Value, Sep43Error>` and never an error. Code that calls it must drop the `?`, `unwrap` or `match` on the answer and use the value. The `get_network` method of `ModuleAdapter` still returns a `Result`.

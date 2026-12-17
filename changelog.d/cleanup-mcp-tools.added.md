@@ -1,0 +1,1 @@
+- The library crates export three limits as constants: `stellar_agent_sep7::parse::MSG_MAX_CHARS` (300, the longest SEP-7 `msg`), `stellar_agent_sep7::parse::MAX_CHAIN_DEPTH` (7, the deepest SEP-7 `chain` nesting), and `stellar_agent_nonce::mint::NONCE_LEN` (48, the byte length of a nonce).
