@@ -1,0 +1,1 @@
+- Refuse an idempotent submission before sending when its receipt cannot be marked submitted, and return a storage error instead of success when a confirmed result cannot be saved. Thanks to @ifaizk5.
