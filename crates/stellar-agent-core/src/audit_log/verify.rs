@@ -290,8 +290,8 @@ pub enum VerifyWarning {
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] when `log_path` has no parent
-/// directory or no UTF-8 file name, or another [`VerifyError`] on the first
+/// Returns [`VerifyError::PathContract`] when `log_path` is a root or empty
+/// path, or has no UTF-8 file name, or another [`VerifyError`] on the first
 /// integrity violation found.
 ///
 /// # Examples
@@ -936,9 +936,7 @@ pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, Verify
 
 fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &str), VerifyError> {
     let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
-        detail: "audit log path must have a parent directory component \
-                 (e.g. /path/to/audit/default.jsonl, not a bare filename)"
-            .to_owned(),
+        detail: "audit log path must not be a root or empty path".to_owned(),
     })?;
     let stem = utf8_log_file_name(log_path).map_err(|_| VerifyError::PathContract {
         detail: "log path has no UTF-8 file name".to_owned(),
@@ -3360,10 +3358,10 @@ mod tests {
         );
     }
 
-    /// A path with no parent component (e.g. the filesystem root `/`) is a
-    /// path-shape contract violation and must surface `audit.path_contract`
-    /// rather than `audit.io_error` so operators see one error class for
-    /// "the supplied path is structurally unusable".
+    /// A root or empty path (e.g. the filesystem root `/`) has no parent; it
+    /// is a path-shape contract violation and must surface
+    /// `audit.path_contract` rather than `audit.io_error` so operators see one
+    /// error class for "the supplied path is structurally unusable".
     #[test]
     fn verify_log_rejects_path_without_parent_as_path_contract() {
         // `Path::parent()` returns `None` for the root-only path `/` (and the
@@ -3375,7 +3373,7 @@ mod tests {
             matches!(
                 result,
                 Err(VerifyError::PathContract { ref detail })
-                    if detail.contains("must have a parent directory component")
+                    if detail == "audit log path must not be a root or empty path"
             ),
             "expected PathContract for parent-less path, got {result:?}"
         );

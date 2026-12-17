@@ -611,7 +611,7 @@ fn load_audit_hmac_key(
 /// # Errors
 ///
 /// Returns a human-readable error string when:
-/// - The path has no parent directory component.
+/// - The path is a root or empty path.
 /// - The parent directory's metadata cannot be read.
 /// - The parent directory's owner UID does not match the invoking user's UID.
 #[cfg(unix)]
@@ -620,7 +620,7 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
 
     let parent = path
         .parent()
-        .ok_or_else(|| "audit log path must have a parent directory component".to_owned())?;
+        .ok_or_else(|| "audit log path must not be a root or empty path".to_owned())?;
 
     let meta = std::fs::metadata(parent)
         .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;
@@ -720,6 +720,17 @@ mod tests {
         assert_eq!(
             inputs.anchor_skip_reason.as_deref(),
             Some("no --profile supplied; the tip anchor is held per profile")
+        );
+    }
+
+    /// A root path has no parent, so the owner check refuses it before any
+    /// metadata read.
+    #[cfg(unix)]
+    #[test]
+    fn check_parent_owner_refuses_a_root_path() {
+        assert_eq!(
+            check_parent_owner(std::path::Path::new("/")),
+            Err("audit log path must not be a root or empty path".to_owned())
         );
     }
 

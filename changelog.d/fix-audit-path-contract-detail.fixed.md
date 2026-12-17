@@ -1,0 +1,1 @@
+- When `stellar-agent audit verify`, the audit log reader or verifier, or `AuditWriter::open` of `stellar-agent-core` refuses a path that has no parent, such as `/`, the detail reads `audit log path must not be a root or empty path`. The detail previously asked for a parent directory component. Thanks to @RandomMoaz.
