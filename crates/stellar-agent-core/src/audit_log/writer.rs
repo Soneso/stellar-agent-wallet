@@ -8044,7 +8044,7 @@ impl AuditWriterRegistry {
     ///   passes none.
     /// - [`WriterError::PathContract`] if `log_path` has no UTF-8 file name
     ///   (checked before cache lookup, even when `profile_name` is already
-    ///   cached), or if `log_path` has no parent directory component.
+    ///   cached), or if `log_path` is a root or empty path.
     /// - [`WriterError::Io`] on I/O failure during `AuditWriter::open`, or if
     ///   the process-global registry mutex is poisoned.
     /// - Other [`WriterError`] variants propagated from [`AuditWriter::open`].
