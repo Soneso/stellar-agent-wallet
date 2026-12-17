@@ -2041,6 +2041,7 @@ pub(crate) struct ClassicCase<C: CheckedChain> {
     authority: Option<MainnetAuthority<'static>>,
     pub(crate) approval: Option<ClassicApproval>,
     pub(crate) store: PersistedWindowStore,
+    #[cfg(feature = "test-hooks")]
     pub(crate) anchor_failure: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -2055,6 +2056,7 @@ struct ClassicCaseOptions {
     require_approval: bool,
     witness_optional: bool,
     zero_ledger: bool,
+    #[cfg(feature = "test-hooks")]
     failing_anchor: bool,
 }
 
@@ -2110,6 +2112,7 @@ impl<C: CheckedChain> ClassicCase<C> {
         .await
     }
 
+    #[cfg(feature = "test-hooks")]
     pub(crate) async fn restricted_with_anchor_failure(
         name: &str,
         context_for: impl Fn(
@@ -2267,6 +2270,7 @@ impl<C: CheckedChain> ClassicCase<C> {
             require_approval,
             witness_optional,
             zero_ledger,
+            #[cfg(feature = "test-hooks")]
             failing_anchor,
         } = options.into();
         use crate::cross_check::*;
@@ -2284,8 +2288,10 @@ impl<C: CheckedChain> ClassicCase<C> {
         let destination = SignedTestEnvelope::builder(CONSUMER_SIGNER_SEED)
             .unsigned()
             .build();
+        #[cfg(feature = "test-hooks")]
         let mut anchor_failure = None;
         let f = MainnetConsentFixture::with_profile(name, |p| {
+            #[cfg(feature = "test-hooks")]
             if failing_anchor {
                 let anchors = crate::keyring::KeyringTipAnchorStore::new(
                     &p.audit_log_hash_chain_key_id,
@@ -2695,6 +2701,7 @@ impl<C: CheckedChain> ClassicCase<C> {
             (!require_approval).then(|| MainnetAuthority::from_decision(&decision, None).unwrap());
         Ok(Self {
             f,
+            #[cfg(feature = "test-hooks")]
             anchor_failure,
             consumer,
             tools,
