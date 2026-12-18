@@ -45,7 +45,7 @@ fn staged_as(
                 asset: issued,
                 amount_stroops: amount,
             },
-            MainnetConsumer::CliPay,
+            ClassicCliConsumer::Pay,
             OperationTool::CliPay,
             OperationKind::Pay,
         ),
@@ -54,7 +54,7 @@ fn staged_as(
                 destination,
                 starting_balance_stroops: 53,
             },
-            MainnetConsumer::CliCreateAccount,
+            ClassicCliConsumer::CreateAccount,
             OperationTool::CliAccountsCreate,
             OperationKind::CreateAccount,
         ),
@@ -64,7 +64,7 @@ fn staged_as(
                 code: "UsD".into(),
                 limit_stroops: limit,
             },
-            MainnetConsumer::CliTrustline,
+            ClassicCliConsumer::Trustline,
             OperationTool::CliTrustline,
             OperationKind::Trustline,
         ),
@@ -75,7 +75,7 @@ fn staged_as(
                 asset: issued,
                 amount_stroops: 71,
             },
-            MainnetConsumer::CliClaim,
+            ClassicCliConsumer::Claim,
             OperationTool::CliClaim,
             OperationKind::Claim,
         ),
@@ -128,11 +128,11 @@ async fn confirm_staged(
 ) -> Result<ApprovalWitness, WalletError> {
     confirm_mainnet_write(
         summary,
-        ConfirmDecision::RequireApproval { ttl_ms: 120_000 },
+        120_000,
         context,
         &fixture.current_policy(),
         &fixture.store_path(),
-        Some(handle),
+        handle,
         PolicyDecision::RequireApproval,
         &governing(context, &fixture.current_policy(), 120_000),
     )
@@ -425,7 +425,7 @@ async fn integrated_intent_entry_of_another_envelope_refuses() {
         clock_now().unwrap() / 1000 + 600,
     )
     .unwrap();
-    let mut swapped = MainnetWriteSummary::from_envelope(&other, MainnetConsumer::CliPay, 500)
+    let mut swapped = MainnetWriteSummary::from_envelope(&other, ClassicCliConsumer::Pay, 500)
         .unwrap()
         .pending(parked.process_uid.clone(), 120_000)
         .unwrap();
@@ -941,7 +941,7 @@ fn both_cli_starts_respect_shared_producer() {
     for integrated in [false, true] {
         let (fixture, context, envelope) = confirmation_fixture("producer-lock");
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let handle = prepared_operation(&context, "producer-lock", &envelope);
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
@@ -997,7 +997,7 @@ fn integrated_cli_releases_writer_before_inbox_and_guard_before_return() {
     use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
     let (fixture, context, envelope) = confirmation_fixture("producer-order");
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let handle = prepared_operation(&context, "producer-order", &envelope);
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
@@ -1099,7 +1099,7 @@ fn consent_inbox_holder_can_acquire_writer_before_cli_presentation() {
     let (fixture, context, envelope) = confirmation_fixture("producer-opposing-order");
     let handle = prepared_operation(&context, "opposing-order", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1153,7 +1153,7 @@ fn assert_cli_winner_refusal(missing: bool) {
             confirmation_fixture(&format!("winner-refusal-{missing}-{integrated}"));
         let handle = prepared_operation(&context, "winner-clocks", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
             &entry,
@@ -1235,7 +1235,7 @@ fn cli_and_mcp_producers_converge_under_one_guard() {
     let (fixture, context, envelope) = confirmation_fixture("producer-cross-surface");
     let handle = prepared_operation(&context, "cross-surface", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1307,13 +1307,20 @@ fn cli_and_mcp_producers_converge_under_one_guard() {
 fn ordinary_cli_conflicting_open_reuses_committed_winner() {
     let (fixture, context, envelope) = confirmation_fixture("cli-open-conflict");
     let handle = prepared_operation(&context, "cli-conflict", &envelope);
-    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let summary =
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let winner = summary.pending("1000".into(), 300_000).unwrap();
     let mut candidate = summary.pending("2000".into(), 300_000).unwrap();
     candidate.attestation_blob_b64 = Some("retained-loser".into());
-    let facts = |entry| pending_approval_facts(
-        entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000,
-    );
+    let facts = |entry| {
+        pending_approval_facts(
+            entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        )
+    };
     let win_facts = facts(&winner);
     let candidate_facts = facts(&candidate);
     let profile = context.profile().clone();
@@ -1321,20 +1328,37 @@ fn ordinary_cli_conflicting_open_reuses_committed_winner() {
     let path = fixture.store_path();
     let target = path.clone();
     let win_entry = winner.clone();
-    PRODUCER_STAGE.with_borrow_mut(|hook| *hook = Some(Box::new(move |stage| {
-        assert_eq!(stage, "parked");
-        open_store(&target).unwrap().insert(win_entry.clone(), win_entry.created_at_unix_ms).unwrap();
-        let window = PersistedWindowStore::for_profile("cli-open-conflict");
-        ApprovalRecorder::new(&window, &profile, &mut NoRows, "competing")
-            .open_pending(operation, &win_facts, PolicyDecision::RequireApproval).unwrap();
-    })));
-    let result = start_durable(&context, &path, &handle, candidate.clone(), &candidate_facts, PolicyDecision::RequireApproval);
+    PRODUCER_STAGE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |stage| {
+            assert_eq!(stage, "parked");
+            open_store(&target)
+                .unwrap()
+                .insert(win_entry.clone(), win_entry.created_at_unix_ms)
+                .unwrap();
+            let window = PersistedWindowStore::for_profile("cli-open-conflict");
+            ApprovalRecorder::new(&window, &profile, &mut NoRows, "competing")
+                .open_pending(operation, &win_facts, PolicyDecision::RequireApproval)
+                .unwrap();
+        }));
+    });
+    let result = start_durable(
+        &context,
+        &path,
+        &handle,
+        candidate.clone(),
+        &candidate_facts,
+        PolicyDecision::RequireApproval,
+    );
     PRODUCER_STAGE.with_borrow_mut(|hook| *hook = None);
-    let Ok(DurableStart::Ceremony(selected)) = result else { panic!("ordinary CLI must return the authenticated competing winner") };
+    let Ok(DurableStart::Ceremony(selected)) = result else {
+        panic!("ordinary CLI must return the authenticated competing winner")
+    };
     assert_eq!(selected.approval_nonce, winner.approval_nonce);
     let inbox = open_store(&path).unwrap();
-    assert_eq!(serde_json::to_value(inbox.get(&candidate.approval_nonce)).unwrap(),
-               serde_json::to_value(Some(candidate)).unwrap());
+    assert_eq!(
+        serde_json::to_value(inbox.get(&candidate.approval_nonce)).unwrap(),
+        serde_json::to_value(Some(candidate)).unwrap()
+    );
 }
 
 #[test]
@@ -1345,7 +1369,7 @@ fn both_cli_fresh_winners_validate_the_persisted_payload() {
             confirmation_fixture(&format!("fresh-winner-{integrated}"));
         let handle = prepared_operation(&context, "fresh-winner", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let mut entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
             &entry,
@@ -1402,7 +1426,8 @@ fn cli_outbox_refuses_expired_before_reacquisition() {
 fn integrated_admission_preserves_expiry_without_payload() {
     let (fixture, context, envelope) = confirmation_fixture("expired-admission");
     let handle = prepared_operation(&context, "expired", &envelope);
-    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let summary =
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(&entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000);
     let window = PersistedWindowStore::for_profile(context.profile_name());
@@ -1422,7 +1447,7 @@ fn assert_outbox_refuses_before_reacquisition(expired: bool) {
     let (fixture, context, envelope) = confirmation_fixture("producer-outbox");
     let handle = prepared_operation(&context, "outbox", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1489,7 +1514,7 @@ fn both_cli_starts_preserve_recovery_bound_work() {
         let (fixture, context, envelope) =
             confirmation_fixture(&format!("producer-bound-{integrated}"));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let handle = prepared_operation(&context, "producer-bound", &envelope);
         let bound = summary.pending("1000".into(), 300_000).unwrap();
         let orphan = summary.pending("1000".into(), 300_000).unwrap();
@@ -1563,7 +1588,7 @@ fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
             let (fixture, context, envelope) =
                 confirmation_fixture(&format!("insert-failure-{integrated}-{written}"));
             let summary =
-                MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500)
+                MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500)
                     .unwrap();
             let handle = prepared_operation(&context, "insert-failure", &envelope);
             let entry = summary.pending("1000".into(), 300_000).unwrap();
@@ -1626,7 +1651,7 @@ fn both_cli_starts_fail_before_selection_when_inbox_unreadable() {
         let (fixture, context, envelope) =
             confirmation_fixture(&format!("unreadable-start-{integrated}"));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let handle = prepared_operation(&context, "unreadable-start", &envelope);
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
@@ -1724,7 +1749,7 @@ fn orphan_cleanup_clock_failure_releases_store() {
     use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
     let (fixture, context, envelope) = confirmation_fixture("cleanup-clock");
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
     let handle = prepared_operation(&context, "cleanup-clock", &envelope);
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
@@ -1908,7 +1933,7 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
         let (fixture, context, envelope) = confirmation_fixture("failed-open-cleanup");
         let handle = prepared_operation(&context, "failed-open", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let make = || summary.pending("1000".into(), 300_000).unwrap();
         let orphan = make();
         let bystander = make();
@@ -2033,7 +2058,7 @@ fn cleanup_forwards_trustline_kind() {
     let envelope = trustline_envelope(&envelope, *b"USD\0", b"");
     let handle = prepared_operation(&context, "cleanup-kind", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliTrustline, 500).unwrap();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Trustline, 500).unwrap();
     let orphan = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &orphan,
@@ -2073,7 +2098,7 @@ fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     let (fixture, context, envelope) = confirmation_fixture("producer-live-outbox");
     let handle = prepared_operation(&context, "live-outbox", &envelope);
     let summary = MainnetWriteSummary::from_envelope(
-        &envelope, MainnetConsumer::CliPay, 500,
+        &envelope, ClassicCliConsumer::Pay, 500,
     ).unwrap();
     let winner = summary.pending("1000".into(), 300_000).unwrap();
     let candidate = summary.pending("1000".into(), 300_000).unwrap();

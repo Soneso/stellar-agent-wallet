@@ -814,7 +814,7 @@ fn write_not_transmitted_row(
         open.approval_nonce,
         uuid::Uuid::new_v4().to_string(),
     );
-    crate::commands::value_audit::append_value_audit_row_strict(&mut guard, profile_name, entry)
+    stellar_agent_network::audit_acquisition::append_strict(&mut guard, profile_name, entry)
 }
 
 fn complete(

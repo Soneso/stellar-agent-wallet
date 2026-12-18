@@ -56,7 +56,6 @@ use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, Profile, default_policy_window_state_path_for,
 };
-use stellar_agent_network::Signer as _;
 use stellar_agent_network::keyring::{KeyringOperation, init_platform_keyring_store};
 use uuid::Uuid;
 
@@ -188,13 +187,7 @@ where
     )
     .await
     {
-        Ok(outcome) => match outcome.signer.public_key().await {
-            Ok(pk) => pk,
-            Err(e) => {
-                render::render_json(&Envelope::<()>::err(&e));
-                return 1;
-            }
-        },
+        Ok(outcome) => outcome.public_key,
         Err(e) => {
             render::render_json(&Envelope::<()>::err(&e));
             return 1;

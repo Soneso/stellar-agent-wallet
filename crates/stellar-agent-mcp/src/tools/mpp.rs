@@ -476,7 +476,7 @@ impl WalletServer {
                     if let Ok(mut slot) = delivery_refusal.lock() {
                         *slot = Some(error);
                     }
-                    state_error()
+                    MppError::state_unavailable()
                 })
             },
             move |withheld| {
@@ -692,10 +692,7 @@ impl WalletServer {
 
     fn mpp_testnet_only(&self) -> Result<(), CallToolResult> {
         if self.context.network_passphrase() != TESTNET_PASSPHRASE {
-            return Err(mpp_error_result(&MppError::new(
-                MppErrorCode::NetworkForbidden,
-                "MPP charge is enabled only on Stellar testnet",
-            )));
+            return Err(mpp_error_result(&MppError::network_forbidden()));
         }
         Ok(())
     }
@@ -771,7 +768,7 @@ fn mpp_error_result(error: &MppError) -> CallToolResult {
 }
 
 fn mpp_state_error() -> CallToolResult {
-    mpp_error_result(&state_error())
+    mpp_error_result(&MppError::state_unavailable())
 }
 
 /// The identifier-lookup refusal for a profile with no MPP state, rendered
@@ -785,29 +782,11 @@ fn mpp_absent_state_lookup_error(authorization_id: &str) -> CallToolResult {
 }
 
 fn mpp_approval_error() -> CallToolResult {
-    mpp_error_result(&MppError::new(
-        MppErrorCode::ApprovalInvalid,
-        "MPP approval is missing, invalid, or expired",
-    ))
+    mpp_error_result(&MppError::approval_invalid())
 }
 
 fn mpp_signing_error() -> CallToolResult {
-    mpp_error_result(&MppError::new(
-        MppErrorCode::SigningFailed,
-        "sponsored authorization signing failed",
-    ))
-}
-
-/// The uniform state refusal.
-///
-/// Byte-identical to `stellar_agent_mpp::store`'s definition and to
-/// `stellar-agent-cli`'s MPP command module, so one refusal is not
-/// distinguishable from another by its text.
-fn state_error() -> MppError {
-    MppError::new(
-        MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
-    )
+    mpp_error_result(&MppError::signing_failed())
 }
 
 /// Whole Unix seconds of a millisecond clock reading, saturating at `i64::MAX`.

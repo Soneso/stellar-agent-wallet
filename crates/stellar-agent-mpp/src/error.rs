@@ -130,6 +130,46 @@ impl MppError {
             "no MPP authorization matches the supplied identifier",
         )
     }
+
+    /// The uniform refusal when MPP authorization state is unavailable.
+    ///
+    /// Shared across the store, service, CLI, and MCP adapters so one state
+    /// refusal cannot be distinguished from another by its text.
+    #[must_use]
+    pub const fn state_unavailable() -> Self {
+        Self::new(
+            MppErrorCode::StateUnavailable,
+            "MPP authorization state is unavailable",
+        )
+    }
+
+    /// The refusal when MPP charge is invoked on a network other than Stellar
+    /// testnet.
+    #[must_use]
+    pub const fn network_forbidden() -> Self {
+        Self::new(
+            MppErrorCode::NetworkForbidden,
+            "MPP charge is enabled only on Stellar testnet",
+        )
+    }
+
+    /// The uniform refusal when MPP approval is missing, invalid, or expired.
+    #[must_use]
+    pub const fn approval_invalid() -> Self {
+        Self::new(
+            MppErrorCode::ApprovalInvalid,
+            "MPP approval is missing, invalid, or expired",
+        )
+    }
+
+    /// The uniform refusal when sponsored authorization signing fails.
+    #[must_use]
+    pub const fn signing_failed() -> Self {
+        Self::new(
+            MppErrorCode::SigningFailed,
+            "sponsored authorization signing failed",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +239,37 @@ mod tests {
             error.message(),
             "no MPP authorization matches the supplied identifier"
         );
+    }
+
+    /// The shared constructors return the exact wire codes and messages that
+    /// every MPP adapter and store surface shares.
+    #[test]
+    fn shared_error_constructors_carry_their_wire_codes_and_messages() {
+        let cases = [
+            (
+                MppError::state_unavailable(),
+                "mpp.state_unavailable",
+                "MPP authorization state is unavailable",
+            ),
+            (
+                MppError::network_forbidden(),
+                "mpp.network_forbidden",
+                "MPP charge is enabled only on Stellar testnet",
+            ),
+            (
+                MppError::approval_invalid(),
+                "mpp.approval_invalid",
+                "MPP approval is missing, invalid, or expired",
+            ),
+            (
+                MppError::signing_failed(),
+                "mpp.signing_failed",
+                "sponsored authorization signing failed",
+            ),
+        ];
+        for (error, code, message) in cases {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.message(), message);
+        }
     }
 }

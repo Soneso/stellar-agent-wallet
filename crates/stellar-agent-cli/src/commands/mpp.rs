@@ -33,15 +33,13 @@ use stellar_agent_mpp::{
     prepare_sponsored, reconcile_transaction, select_and_validate, service::accounting_error,
     verify_pending_approval,
 };
-use stellar_agent_network::NetworkContext;
 use stellar_agent_network::{
-    init_platform_keyring_store,
+    NetworkContext, audit_acquisition, init_platform_keyring_store,
     keyring::{lazy_signer_from_keyring, load_hmac_key_32},
 };
 
 use crate::commands::{
-    policy_engine::build_v1_policy_engine,
-    value_audit::{drain_consent_rows_before_signing, emit_value_audit_row_strict},
+    policy_engine::build_v1_policy_engine, value_audit::drain_consent_rows_before_signing,
 };
 use crate::common::profile_access::{
     ProfileAccessError, load_profile_reconciled, profile_access_envelope,
@@ -264,11 +262,11 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
     }
 
     if init_platform_keyring_store().is_err() {
-        return render_error(&state_error());
+        return render_error(&MppError::state_unavailable());
     }
     let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
         Ok(now) => now,
-        Err(_) => return render_error(&state_error()),
+        Err(_) => return render_error(&MppError::state_unavailable()),
     };
     // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
     let now_unix = (now_ms / 1_000).cast_signed();
@@ -346,7 +344,7 @@ async fn persist_and_maybe_commit(
     let engine =
         match build_v1_policy_engine("mpp charge", &profile.policy.engine, profile, profile_name) {
             Ok(engine) => engine,
-            Err(_) => return render_error(&state_error()),
+            Err(_) => return render_error(&MppError::state_unavailable()),
         };
     let disposition = match evaluate_policy(
         context,
@@ -368,7 +366,7 @@ async fn persist_and_maybe_commit(
     };
     let uid = match process_uid_for_attestation() {
         Ok(uid) => uid,
-        Err(_) => return render_error(&state_error()),
+        Err(_) => return render_error(&MppError::state_unavailable()),
     };
     let preview = match persist_prepared_authorization(
         profile_name,
@@ -417,7 +415,7 @@ async fn commit_cli(
     let engine =
         match build_v1_policy_engine("mpp charge", &profile.policy.engine, profile, profile_name) {
             Ok(engine) => engine,
-            Err(_) => return render_error(&state_error()),
+            Err(_) => return render_error(&MppError::state_unavailable()),
         };
     let prepared = match record.prepared_charge() {
         Ok(prepared) => prepared,
@@ -434,7 +432,7 @@ async fn commit_cli(
         Err(error) => return render_error(&error),
     };
     if disposition == ApprovalDisposition::RequireApproval && record.approval_nonce().is_none() {
-        return render_error(&approval_error());
+        return render_error(&MppError::approval_invalid());
     }
     let mut approvals = None;
     let mut approval_key = None;
@@ -445,7 +443,7 @@ async fn commit_cli(
         };
         approval_key = match load_mpp_attestation_key(profile, profile_name) {
             Ok(key) => Some(key),
-            Err(_) => return render_error(&approval_error()),
+            Err(_) => return render_error(&MppError::approval_invalid()),
         };
     }
     if let Err(error) = verify_pending_approval(
@@ -480,7 +478,7 @@ async fn commit_cli(
         &profile.mcp_signer_default.account,
     ) {
         Ok(signer) => signer,
-        Err(_) => return render_error(&signing_error()),
+        Err(_) => return render_error(&MppError::signing_failed()),
     };
     let rpc = match StellarSponsoredRpc::new(&context.rpc_url) {
         Ok(rpc) => rpc,
@@ -534,7 +532,7 @@ async fn commit_cli(
                 PolicyDecision::Allow,
                 uuid::Uuid::new_v4().to_string(),
             );
-            emit_value_audit_row_strict(
+            audit_acquisition::write_strict(
                 profile,
                 profile_name,
                 stellar_agent_core::audit_log::BindingCheck::Enforce,
@@ -544,7 +542,7 @@ async fn commit_cli(
                 if let Ok(mut slot) = delivery_refusal.lock() {
                     *slot = Some(error);
                 }
-                state_error()
+                MppError::state_unavailable()
             })
         },
         |withheld| {
@@ -560,7 +558,7 @@ async fn commit_cli(
             );
             // The primary error is what the caller sees; a withheld row that
             // cannot be written is logged and does not replace it.
-            if let Err(error) = emit_value_audit_row_strict(
+            if let Err(error) = audit_acquisition::write_strict(
                 profile,
                 profile_name,
                 stellar_agent_core::audit_log::BindingCheck::Enforce,
@@ -600,7 +598,7 @@ fn status(args: &MppStatusArgs) -> i32 {
         Err(error) => return render_profile_error(&error),
     };
     if init_platform_keyring_store().is_err() {
-        return render_error(&state_error());
+        return render_error(&MppError::state_unavailable());
     }
     let state = match MppAuthorizationStore::open_for_read(
         &profile_name,
@@ -630,7 +628,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         Err(error) => return render_profile_error(&error),
     };
     if init_platform_keyring_store().is_err() {
-        return render_error(&state_error());
+        return render_error(&MppError::state_unavailable());
     }
     let bytes = match read_selected_input(args.receipt_file.as_deref(), MAX_INPUT_BYTES) {
         Ok(bytes) => bytes,
@@ -677,7 +675,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         receipt.status(),
         uuid::Uuid::new_v4().to_string(),
     );
-    if let Err(error) = emit_value_audit_row_strict(
+    if let Err(error) = audit_acquisition::write_strict(
         &profile,
         &profile_name,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
@@ -703,7 +701,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
     };
 
     if init_platform_keyring_store().is_err() {
-        return render_error(&state_error());
+        return render_error(&MppError::state_unavailable());
     }
     let reference = match read_selected_input(args.reference_file.as_deref(), MAX_REFERENCE_BYTES) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -739,7 +737,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         result.outcome.clone(),
         uuid::Uuid::new_v4().to_string(),
     );
-    if let Err(error) = emit_value_audit_row_strict(
+    if let Err(error) = audit_acquisition::write_strict(
         &profile,
         &profile_name,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
@@ -760,10 +758,10 @@ fn prune(args: &MppPruneArgs) -> i32 {
 
     let reason = match read_selected_input(args.reason_file.as_deref(), MAX_REASON_BYTES) {
         Ok(reason) if !reason.is_empty() => reason,
-        _ => return render_error(&state_error()),
+        _ => return render_error(&MppError::state_unavailable()),
     };
     if init_platform_keyring_store().is_err() {
-        return render_error(&state_error());
+        return render_error(&MppError::state_unavailable());
     }
     let state = match MppAuthorizationStore::open_for_read(
         &args.profile,
@@ -782,7 +780,7 @@ fn prune(args: &MppPruneArgs) -> i32 {
         uuid::Uuid::new_v4().to_string(),
     );
     audit.decision_reason = Some(format!("reason_sha256={reason_sha256}"));
-    if let Err(error) = emit_value_audit_row_strict(
+    if let Err(error) = audit_acquisition::write_strict(
         &profile,
         &args.profile,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
@@ -817,7 +815,8 @@ fn evaluate_policy(
     effects: &stellar_agent_core::policy::v1::ValueEffects,
 ) -> Result<ApprovalDisposition, MppError> {
     let descriptor = policy_descriptor(context, tool_name);
-    let now_ms = stellar_agent_core::policy::policy_now_ms().map_err(|_| state_error())?;
+    let now_ms =
+        stellar_agent_core::policy::policy_now_ms().map_err(|_| MppError::state_unavailable())?;
     let evaluation = engine
         .evaluate_with_value_full(
             &descriptor,
@@ -831,7 +830,7 @@ fn evaluate_policy(
             None,
             now_ms,
         )
-        .map_err(|_| state_error())?;
+        .map_err(|_| MppError::state_unavailable())?;
     match evaluation.decision {
         Decision::Allow => Ok(ApprovalDisposition::Allow),
         Decision::RequireApproval(_) => Ok(ApprovalDisposition::RequireApproval),
@@ -839,7 +838,7 @@ fn evaluate_policy(
             MppErrorCode::ApprovalInvalid,
             "MPP authorization was denied by operator policy",
         )),
-        _ => Err(state_error()),
+        _ => Err(MppError::state_unavailable()),
     }
 }
 
@@ -860,7 +859,7 @@ fn policy_descriptor(context: &NetworkContext, tool_name: &'static str) -> ToolD
 ///
 /// The profile step is the one place in this command where a failure is about
 /// the operator's configuration rather than about MPP state, so it carries its
-/// own cause instead of collapsing into `state_error()`. "The profile file is a
+/// own cause instead of collapsing into `MppError::state_unavailable()`. "The profile file is a
 /// copy of another profile" and "MPP authorization state is unavailable" have
 /// nothing in common and are not recoverable by the same action.
 enum MppProfileError {
@@ -881,7 +880,7 @@ fn load_testnet_profile(
 fn testnet_context(profile: &Profile) -> Result<NetworkContext, MppProfileError> {
     let context = NetworkContext::from_profile(profile);
     if context.chain_id != Caip2::Testnet {
-        return Err(MppProfileError::Network(network_error()));
+        return Err(MppProfileError::Network(MppError::network_forbidden()));
     }
     Ok(context)
 }
@@ -902,8 +901,9 @@ fn render_profile_error(error: &MppProfileError) -> i32 {
 }
 
 fn approval_store(profile_name: &str) -> Result<PendingApprovalStore, MppError> {
-    let root = default_approval_dir().map_err(|_| state_error())?;
-    PendingApprovalStore::open(root.join(format!("{profile_name}.toml"))).map_err(|_| state_error())
+    let root = default_approval_dir().map_err(|_| MppError::state_unavailable())?;
+    PendingApprovalStore::open(root.join(format!("{profile_name}.toml")))
+        .map_err(|_| MppError::state_unavailable())
 }
 
 fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppError> {
@@ -930,14 +930,17 @@ fn read_selected_input(file: Option<&Path>, limit: usize) -> Result<Vec<u8>, Mpp
 }
 
 fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, MppError> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| state_error())?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| MppError::state_unavailable())?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > limit
     {
-        return Err(state_error());
+        return Err(MppError::state_unavailable());
     }
-    read_bounded(fs::File::open(path).map_err(|_| state_error())?, limit)
+    read_bounded(
+        fs::File::open(path).map_err(|_| MppError::state_unavailable())?,
+        limit,
+    )
 }
 
 fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, MppError> {
@@ -945,7 +948,7 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, MppError> {
     reader
         .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| state_error())?;
+        .map_err(|_| MppError::state_unavailable())?;
     if bytes.len() > limit {
         return Err(MppError::new(
             MppErrorCode::InputTooLarge,
@@ -1032,39 +1035,6 @@ pub(crate) fn now_unix() -> i64 {
     stellar_agent_core::timefmt::now_unix_ms()
         .map(|ms| (ms / 1_000).cast_signed())
         .unwrap_or(i64::MAX)
-}
-
-/// The uniform state refusal.
-///
-/// Byte-identical to `stellar_agent_mpp::store`'s definition and to
-/// `stellar-agent-mcp`'s MPP adapter, so one refusal is not distinguishable
-/// from another by its text.
-const fn state_error() -> MppError {
-    MppError::new(
-        MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
-    )
-}
-
-const fn network_error() -> MppError {
-    MppError::new(
-        MppErrorCode::NetworkForbidden,
-        "MPP charge is enabled only on Stellar testnet",
-    )
-}
-
-const fn approval_error() -> MppError {
-    MppError::new(
-        MppErrorCode::ApprovalInvalid,
-        "MPP approval is missing, invalid, or expired",
-    )
-}
-
-const fn signing_error() -> MppError {
-    MppError::new(
-        MppErrorCode::SigningFailed,
-        "sponsored authorization signing failed",
-    )
 }
 
 const fn receipt_error() -> MppError {
@@ -1311,7 +1281,7 @@ pub(in crate::commands) mod tests {
         .build();
         assert!(matches!(
             testnet_context(&profile),
-            Err(MppProfileError::Network(error)) if error.code() == network_error().code()
+            Err(MppProfileError::Network(error)) if error.code() == MppError::network_forbidden().code()
         ));
     }
 

@@ -966,13 +966,12 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
         claim_policy_args, create_policy_args, evaluate_mainnet_policy, load_mainnet_policy_engine,
         pay_policy_args, trustline_policy_args,
     };
-    use crate::common::mainnet_confirm::render_authority_refusal;
+    use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
     use crate::common::mainnet_write::{mainnet_context, mainnet_profiles_dir};
     use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
     use stellar_agent_core::mainnet::decision::MainnetRefusal;
     use stellar_agent_core::policy::ToolValueKind;
     use stellar_agent_core::profile::name::{ProfileNameSource, resolve_profile_name};
-    use stellar_agent_network::mainnet::authority::AuthorityRefusal;
     let names = [
         [
             "boundary-pay-deny",
@@ -1043,9 +1042,9 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 panic!("the evaluation must refuse")
             };
             match (&refusal, case) {
-                (AuthorityRefusal::Refusal(MainnetRefusal::Denied { .. }), 0)
-                | (AuthorityRefusal::Refusal(MainnetRefusal::Engine(_)), 1)
-                | (AuthorityRefusal::Refusal(MainnetRefusal::Clock(_)), 2) => {}
+                (CliAuthorityRefusal::Refusal(MainnetRefusal::Denied { .. }), 0)
+                | (CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(_)), 1)
+                | (CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(_)), 2) => {}
                 _ => panic!("unexpected typed refusal: {refusal:?}"),
             }
             let (code, message) = match case {

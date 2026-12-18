@@ -1128,7 +1128,26 @@ fn workspace_audit_acquisition_discipline_holds() {
         "keyed_audit_access production sites"
     );
 
-    for target in ["for_origin", "best_effort", "open_unregistered"] {
+    for (target, expected) in [
+        (
+            "for_origin",
+            vec![
+                "crates/stellar-agent-cli/src/commands/accounts/create.rs".to_owned(),
+                "crates/stellar-agent-cli/src/commands/claim.rs".to_owned(),
+                "crates/stellar-agent-cli/src/commands/pay.rs".to_owned(),
+                "crates/stellar-agent-cli/src/commands/submission_record.rs".to_owned(),
+                "crates/stellar-agent-cli/src/commands/tx/receipt.rs".to_owned(),
+            ],
+        ),
+        (
+            "best_effort",
+            vec!["crates/stellar-agent-cli/src/commands/smart_account/common.rs".to_owned()],
+        ),
+        (
+            "open_unregistered",
+            vec!["crates/stellar-agent-cli/src/main.rs".to_owned()],
+        ),
+    ] {
         let mut files_calling: Vec<String> = all_calls
             .iter()
             .filter(|site| is_audit_acquisition_call(site, &file_imports, target))
@@ -1138,71 +1157,10 @@ fn workspace_audit_acquisition_discipline_holds() {
             .collect();
         files_calling.sort();
         assert_eq!(
-            files_calling,
-            vec!["crates/stellar-agent-cli/src/commands/value_audit.rs".to_owned()],
-            "audit_acquisition::{target} may only be called from CLI commands/value_audit.rs"
+            files_calling, expected,
+            "audit_acquisition::{target} production sites"
         );
     }
-
-    let mut for_origin_files: Vec<String> = all_calls
-        .iter()
-        .filter(|site| {
-            site.path
-                .last()
-                .is_some_and(|seg| seg == "require_value_audit_writer_for_origin")
-        })
-        .map(|site| site.file.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    for_origin_files.sort();
-    assert_eq!(
-        for_origin_files,
-        vec![
-            "crates/stellar-agent-cli/src/commands/accounts/create.rs".to_owned(),
-            "crates/stellar-agent-cli/src/commands/claim.rs".to_owned(),
-            "crates/stellar-agent-cli/src/commands/pay.rs".to_owned(),
-            "crates/stellar-agent-cli/src/commands/submission_record.rs".to_owned(),
-            "crates/stellar-agent-cli/src/commands/tx/receipt.rs".to_owned(),
-        ],
-        "value_audit::require_value_audit_writer_for_origin production sites"
-    );
-
-    let mut best_effort_files: Vec<String> = all_calls
-        .iter()
-        .filter(|site| {
-            site.path
-                .last()
-                .is_some_and(|seg| seg == "acquire_best_effort_audit_writer")
-        })
-        .map(|site| site.file.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    best_effort_files.sort();
-    assert_eq!(
-        best_effort_files,
-        vec!["crates/stellar-agent-cli/src/commands/smart_account/common.rs".to_owned()],
-        "value_audit::acquire_best_effort_audit_writer production sites"
-    );
-
-    let mut open_best_effort_files: Vec<String> = all_calls
-        .iter()
-        .filter(|site| {
-            site.path
-                .last()
-                .is_some_and(|seg| seg == "open_best_effort_audit_writer")
-        })
-        .map(|site| site.file.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    open_best_effort_files.sort();
-    assert_eq!(
-        open_best_effort_files,
-        vec!["crates/stellar-agent-cli/src/main.rs".to_owned()],
-        "value_audit::open_best_effort_audit_writer production sites"
-    );
 }
 
 #[derive(Default)]
@@ -1321,7 +1279,7 @@ fn surface_value_audit_files_are_thin_delegates() {
         (
             "crates/stellar-agent-cli/src/commands/value_audit.rs",
             "write_row_logged",
-            9,
+            2,
         ),
         (
             "crates/stellar-agent-mcp/src/tools/value_audit.rs",

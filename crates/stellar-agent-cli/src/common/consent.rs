@@ -2,7 +2,6 @@
 //! the approval surfaces, and the halt and resume rows of `profile halt` and
 //! `profile resume`.
 
-use crate::commands::value_audit::KeyedAcquireError;
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::approval::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF};
 use stellar_agent_core::audit_log::{
@@ -10,6 +9,7 @@ use stellar_agent_core::audit_log::{
     writer::{AuditWriter, WriterError},
 };
 use stellar_agent_core::{error::WalletError, profile::schema::Profile};
+use stellar_agent_network::audit_acquisition::KeyedAcquireError;
 
 /// The keyed outbox for reservation and publication under this profile.
 pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbox, WalletError> {
@@ -361,7 +361,7 @@ mod tests {
             store.load_outbox_owner_state(1).unwrap().is_some(),
             "the writer's open drain records the owner state"
         );
-        crate::commands::value_audit::append_value_audit_row_strict(
+        stellar_agent_network::audit_acquisition::append_strict(
             &mut writer.lock().unwrap(),
             "standalone-holder",
             AuditEntry::new_profile_resumed("fixture", true, "direct"),

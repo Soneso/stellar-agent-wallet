@@ -102,7 +102,7 @@
 //!
 //! Before `sponsored_create` touches the signer or submits, sponsored mode
 //! resolves the audit writer via
-//! [`crate::commands::value_audit::require_value_audit_writer_for_origin`].
+//! [`stellar_agent_network::audit_acquisition::for_origin`].
 //! For a persisted `<name>.toml` profile this fails closed with
 //! `audit.chain_key_unavailable` if the profile's audit chain-root HMAC key
 //! is not acquirable; an init-minted profile has no audit key until
@@ -146,7 +146,6 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::fees::{
     check_built_fee_cap, check_classic_fee_cap_signed, classic_fee_source,
 };
-use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use zeroize::Zeroizing;
 
@@ -1128,17 +1127,15 @@ where
     // Where `Some`, the submission recorder reuses the writer (not
     // re-acquired) for the `value_action_pending` row it writes before the
     // send.
-    let audit_writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        &resolved.name,
-        origin,
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
+    let audit_writer =
+        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
+        {
+            Ok(w) => w,
+            Err(e) => {
+                print_error(&Envelope::<()>::err(&e), args.output);
+                return 1;
+            }
+        };
 
     // Record, then sign and submit. The recorder writes the receipt, the
     // pending audit row and the spending-window reservation before the bytes
@@ -1233,11 +1230,9 @@ async fn sign_envelope(
             }
             (false, Some(var_name)) => {
                 let identity = runtime_env_signer_preflight(profile)?;
-                let SignerCeremonyOutcome {
-                    signer,
-                    mlock_degradation: _,
-                } = software_signer_after_preflight(&identity, var_name, "create-account-commit")
-                    .await?;
+                let SignerCeremonyOutcome { signer, .. } =
+                    software_signer_after_preflight(&identity, var_name, "create-account-commit")
+                        .await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != sponsor {
                     return Err(AuthError::SignerKeyMismatch {
@@ -1727,7 +1722,7 @@ where
         return fail(&Envelope::<()>::err(&e));
     }
     let effective_cap = effective_classic_fee_cap(profile, body.classic_max_fee_per_op_stroops);
-    if let Err(e) = crate::commands::value_audit::require_value_audit_writer_for_origin(
+    if let Err(e) = stellar_agent_network::audit_acquisition::for_origin(
         profile,
         name,
         ProfileOrigin::Persisted,
@@ -1767,7 +1762,7 @@ where
         profiles_dir: &profiles_dir,
         verb: "accounts create",
         tool: "stellar_create_account",
-        consumer: MainnetConsumer::CliCreateAccount,
+        consumer: crate::common::mainnet_confirm::ClassicCliConsumer::CreateAccount,
         unsigned_xdr: signing.stored(),
         client: &client,
         probe_deadline: budget,
@@ -1780,7 +1775,7 @@ where
         effective_cap,
         witness: cross_check.witness(),
         ledger: operational,
-        operation: Some(signing.handle()),
+        operation: signing.handle(),
         rebuild: signing.rebuild(
             fee_choice,
             (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
@@ -3281,7 +3276,7 @@ pub(crate) mod tests {
 
     /// Even when the resolved profile's engine is `Noop`, the keyring
     /// initialiser IS invoked: the origin-aware audit pre-flight
-    /// (`require_value_audit_writer_for_origin`) reads the profile's audit
+    /// (`stellar_agent_network::audit_acquisition::for_origin`) reads the profile's audit
     /// chain-root HMAC key from the platform keyring regardless of the policy
     /// engine, so `run_sponsored` registers the store unconditionally. The
     /// halt check reads the marker under the data root, so the data root is a
@@ -4327,7 +4322,7 @@ pub(crate) mod tests {
             // The enrollment ceremony left this process's registry holding the
             // writer; dropping that entry leaves the log to the handle below.
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = crate::commands::value_audit::open_best_effort_audit_writer(
+            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
                 &profile,
                 fixture.name,
                 crate::common::profile_access::ProfileOrigin::Persisted,

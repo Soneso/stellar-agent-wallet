@@ -129,7 +129,7 @@ impl Fixture {
             &self.name,
             |generation| self.adopt_row(generation),
         )?
-        .ok_or_else(state_error)
+        .ok_or_else(MppError::state_unavailable)
     }
 
     fn reset(&self) -> Result<MppStateReset, MppError> {
@@ -466,7 +466,9 @@ async fn an_interrupted_adoption_completes_on_the_next_open() {
     .enumerate()
     {
         let fx = Fixture::new(&format!("adopt-interrupted-{index}"), 1, 0).await;
-        hook.with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+        hook.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable())))
+        });
         assert_eq!(
             fx.open().expect_err("interrupted adoption").code(),
             "mpp.state_unavailable"
@@ -1152,10 +1154,12 @@ async fn discard_crash_boundaries_have_documented_recovery() {
                 .delete_credential()
                 .expect("absent key");
             let observed = Counter::read(&anchor).expect("observed counter");
-            hook.with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+            hook.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable())))
+            });
             assert_eq!(
                 fx.reset().expect_err("interrupted discard").message(),
-                state_error().message()
+                MppError::state_unavailable().message()
             );
             assert_eq!(
                 Counter::read(&anchor).expect("uncommitted counter"),
@@ -1173,7 +1177,7 @@ async fn discard_crash_boundaries_have_documented_recovery() {
                     if malformed {
                         anchor_error().message()
                     } else {
-                        state_error().message()
+                        MppError::state_unavailable().message()
                     }
                 );
                 if published {
@@ -1221,12 +1225,12 @@ async fn a_resumed_adoption_interrupted_before_publication_requires_discard() {
     let fx = Fixture::new("adopt-resume-interrupted", 1, 0).await;
     Fixture::put(&fx.intent_entry(), "1");
     tests::BEFORE_PUBLICATION
-        .with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable()))));
     assert_eq!(
         fx.open()
             .expect_err("interrupted resumed adoption")
             .message(),
-        state_error().message()
+        MppError::state_unavailable().message()
     );
     assert_eq!(fx.generation(), None);
     assert_eq!(fx.intent(), Some(2));

@@ -970,13 +970,13 @@ fn preview(
     scope: &[RuleScope],
 ) -> Result<Value, Failure> {
     let mut preview = SpendingPreview::new(stderr);
-    preview.show_with(
+    let shown = preview.show_with(
         Some(summary),
         None,
         &[("edit_scope", edit_scope(scope))],
         OutputFormat::Json,
     )?;
-    Ok(preview.shown().cloned().unwrap_or(Value::Null))
+    Ok(shown)
 }
 
 /// Writes the notes the envelope repeats, then renders the envelope.

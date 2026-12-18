@@ -289,11 +289,12 @@ async fn committed_check_decides_at_the_evidence_floor() {
 #[serial_test::serial]
 async fn consented_entry_without_a_record_refuses_not_found() {
     let (fixture, context, envelope) = confirmation_fixture("committed-no-record");
-    let _presence = driver::install(driver::fixture_credential());
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
-    let witness = confirm(&fixture, &context, &summary).await.unwrap();
-    let nonce = witness.nonce().to_owned();
+        MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+    let entry = summary.pending("1000".into(), 600_000).unwrap();
+    let (pending, _) = fixture.consent(&entry);
+    drop(pending);
+    let nonce = entry.approval_nonce.clone();
     assert!(inbox(&fixture)[0].attestation_blob_b64.is_some());
     let handle = prepared_operation(&context, "committed-no-record", &envelope);
     let admission = MainnetApprovalAuthority::for_profile(context.profile_name())
@@ -319,7 +320,7 @@ async fn consented_entry_without_a_record_refuses_not_found() {
         "{message}"
     );
     assert!(!message.contains("not_found"), "{message}");
-    let rendered = render_authority_refusal("pay", AuthorityRefusal::Gate(error));
+    let rendered = render_authority_refusal("pay", CliAuthorityRefusal::Gate(error));
     let rendered = serde_json::to_value(&rendered).unwrap();
     assert_eq!(rendered["ok"], false, "{rendered}");
     assert_eq!(
@@ -532,11 +533,11 @@ mod intent {
         );
         let error = confirm_mainnet_write(
             &summary,
-            ConfirmDecision::RequireApproval { ttl_ms: 120_000 },
+            120_000,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&handle),
+            &handle,
             PolicyDecision::RequireApproval,
             &other,
         )

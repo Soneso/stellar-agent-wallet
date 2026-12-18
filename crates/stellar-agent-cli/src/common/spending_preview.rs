@@ -119,11 +119,12 @@ impl<'a> SpendingPreview<'a> {
         plan: Option<&PresetPlan>,
         format: OutputFormat,
     ) -> Result<(), (&'static str, String)> {
-        self.show_with(summary, plan, &[], format)
+        self.show_with(summary, plan, &[], format).map(|_| ())
     }
 
     /// [`Self::show`] with each `extra` pair inserted after the summary and
-    /// the plan. The table layout states no `extra` pair.
+    /// the plan, returning the written preview value. The table layout states
+    /// no `extra` pair.
     ///
     /// # Errors
     ///
@@ -135,7 +136,7 @@ impl<'a> SpendingPreview<'a> {
         plan: Option<&PresetPlan>,
         extra: &[(&'static str, Value)],
         format: OutputFormat,
-    ) -> Result<(), (&'static str, String)> {
+    ) -> Result<Value, (&'static str, String)> {
         let unwritable = |error: &dyn std::fmt::Display| {
             (
                 SPENDING_PREVIEW_UNWRITABLE,
@@ -172,8 +173,8 @@ impl<'a> SpendingPreview<'a> {
             .write_all(text.as_bytes())
             .and_then(|()| self.out.flush())
             .map_err(|e| unwritable(&e))?;
-        self.shown = Some(value);
-        Ok(())
+        self.shown = Some(value.clone());
+        Ok(value)
     }
 }
 
@@ -533,10 +534,11 @@ mod tests {
         let extra = [("edit_scope", serde_json::json!([{"rule": 0}]))];
         let mut out = Vec::new();
         let mut preview = SpendingPreview::new(&mut out);
-        preview
+        let shown = preview
             .show_with(Some(&summary), None, &extra, OutputFormat::Json)
             .unwrap();
-        assert_eq!(preview.shown().unwrap()["edit_scope"], extra[0].1);
+        assert_eq!(shown["edit_scope"], extra[0].1);
+        assert_eq!(preview.shown(), Some(&shown));
         let mut table = Vec::new();
         SpendingPreview::new(&mut table)
             .show_with(Some(&summary), None, &extra, OutputFormat::Table)

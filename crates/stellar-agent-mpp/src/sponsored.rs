@@ -401,9 +401,9 @@ pub(crate) async fn commit_sponsored_staged(
     let signer_key = signer
         .public_key()
         .await
-        .map_err(|_error| (signing_error(), PreSigning))?;
+        .map_err(|_error| (MppError::signing_failed(), PreSigning))?;
     if signer_key.to_string().as_str() != prepared.payer {
-        return Err((signing_error(), PreSigning));
+        return Err((MppError::signing_failed(), PreSigning));
     }
     let expiration_ledger = compute_expiration_ledger(prepared.latest_ledger, remaining);
     let nonce = match &mut prepared.auth_entry.credentials {
@@ -425,21 +425,21 @@ pub(crate) async fn commit_sponsored_staged(
     });
     let preimage_xdr = preimage
         .to_xdr_base64(Limits::none())
-        .map_err(|_error| (signing_error(), PreSigning))?;
+        .map_err(|_error| (MppError::signing_failed(), PreSigning))?;
 
     // ── From the sign call to just before the send ───────────────────────────
     let signature =
         sign_soroban_auth_entry(&preimage_xdr, signer, &signer_key, network_passphrase, None)
             .await
-            .map_err(|_error| (signing_error(), Signing))?;
+            .map_err(|_error| (MppError::signing_failed(), Signing))?;
     let signature: [u8; 64] = STANDARD
         .decode(signature)
-        .map_err(|_error| (signing_error(), Signing))?
+        .map_err(|_error| (MppError::signing_failed(), Signing))?
         .try_into()
-        .map_err(|_bytes: Vec<u8>| (signing_error(), Signing))?;
+        .map_err(|_bytes: Vec<u8>| (MppError::signing_failed(), Signing))?;
     let payer_key = match Strkey::from_string(&prepared.payer) {
         Ok(Strkey::PublicKeyEd25519(key)) => key.0,
-        _ => return Err((signing_error(), Signing)),
+        _ => return Err((MppError::signing_failed(), Signing)),
     };
     let signature_value = account_signature_scval(&payer_key, &signature).map_err(at(Signing))?;
     let SorobanCredentials::Address(credentials) = &mut prepared.auth_entry.credentials else {
@@ -718,7 +718,9 @@ fn account_signature_scval(key: &[u8; 32], signature: &[u8; 64]) -> Result<ScVal
     let public_key = ScMapEntry {
         key: symbol("public_key")?,
         val: ScVal::Bytes(ScBytes(
-            key.to_vec().try_into().map_err(|_error| signing_error())?,
+            key.to_vec()
+                .try_into()
+                .map_err(|_error| MppError::signing_failed())?,
         )),
     };
     let signature = ScMapEntry {
@@ -727,24 +729,26 @@ fn account_signature_scval(key: &[u8; 32], signature: &[u8; 64]) -> Result<ScVal
             signature
                 .to_vec()
                 .try_into()
-                .map_err(|_error| signing_error())?,
+                .map_err(|_error| MppError::signing_failed())?,
         )),
     };
     let map = ScMap(
         vec![public_key, signature]
             .try_into()
-            .map_err(|_error| signing_error())?,
+            .map_err(|_error| MppError::signing_failed())?,
     );
     let vector = ScVec(
         vec![ScVal::Map(Some(map))]
             .try_into()
-            .map_err(|_error| signing_error())?,
+            .map_err(|_error| MppError::signing_failed())?,
     );
     Ok(ScVal::Vec(Some(vector)))
 }
 
 fn symbol(value: &str) -> Result<ScVal, MppError> {
-    let string: StringM<32> = value.try_into().map_err(|_error| signing_error())?;
+    let string: StringM<32> = value
+        .try_into()
+        .map_err(|_error| MppError::signing_failed())?;
     Ok(ScVal::Symbol(ScSymbol(string)))
 }
 
@@ -794,10 +798,7 @@ fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> u32 
 
 fn require_testnet(passphrase: &str) -> Result<(), MppError> {
     if passphrase != TESTNET_PASSPHRASE {
-        return Err(MppError::new(
-            MppErrorCode::NetworkForbidden,
-            "MPP charge is enabled only on Stellar testnet",
-        ));
+        return Err(MppError::network_forbidden());
     }
     Ok(())
 }
@@ -813,13 +814,6 @@ const fn simulation_error() -> MppError {
     MppError::new(
         MppErrorCode::SimulationFailed,
         "sponsored transaction simulation failed validation",
-    )
-}
-
-const fn signing_error() -> MppError {
-    MppError::new(
-        MppErrorCode::SigningFailed,
-        "sponsored authorization signing failed",
     )
 }
 

@@ -25,3 +25,15 @@ pub const SIMULATE_SENTINEL_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 ///
 /// 100,000 XLM × 10,000,000 stroops/XLM = 1,000,000,000,000 stroops.
 pub const HIGH_VALUE_THRESHOLD_STROOPS: i64 = 1_000_000_000_000;
+
+/// Unix mode for wallet-private directories (`rwx------`).
+///
+/// Matches the wallet filesystem permission rule for private state directories,
+/// such as approval store parents.
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// Unix mode for wallet-private files (`rw-------`).
+///
+/// Matches the wallet filesystem permission rule for persisted approval stores,
+/// lock files, and private TLS material.
+pub const PRIVATE_FILE_MODE: u32 = 0o600;

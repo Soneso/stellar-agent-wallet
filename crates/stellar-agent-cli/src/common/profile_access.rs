@@ -348,7 +348,7 @@ pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> 
 ///   read-only opener logs the failure at `warn` for either origin and
 ///   continues.
 /// - The audit pre-flight (see
-///   [`crate::commands::value_audit::require_value_audit_writer_for_origin`])
+///   [`stellar_agent_network::audit_acquisition::for_origin`])
 ///   stays fail-open (warn-only) for a `ProfileOrigin::Synthesized` profile
 ///   when the audit chain-root key is unavailable. A changed audit binding
 ///   refuses on both origins.
@@ -379,7 +379,7 @@ pub(crate) use stellar_agent_core::profile::loader::ProfileOrigin;
 ///
 /// Returns the resolved profile alongside its [`ProfileOrigin`], so callers
 /// can apply origin-aware policy to the audit pre-flight (see
-/// [`crate::commands::value_audit::require_value_audit_writer_for_origin`])
+/// [`stellar_agent_network::audit_acquisition::for_origin`])
 /// without re-deriving which branch fired.
 ///
 /// A loaded [`ProfileOrigin::Persisted`] profile is reconciled against the

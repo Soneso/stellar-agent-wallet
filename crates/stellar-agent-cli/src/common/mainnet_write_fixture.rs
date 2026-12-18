@@ -272,7 +272,7 @@ impl LateWriter {
         };
         drop(target);
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
-        let writer = crate::commands::value_audit::open_best_effort_audit_writer(
+        let writer = stellar_agent_network::audit_acquisition::open_unregistered(
             &profile,
             name,
             crate::common::profile_access::ProfileOrigin::Persisted,
@@ -838,8 +838,7 @@ impl MainnetFixture {
             rotate_attestation_key::run(&rotate_attestation_key::RotateAttestationKeyArgs {
                 name: Some(name.to_owned()),
                 profile: None,
-            })
-            .await,
+            }),
         );
 
         let mut document = format!(
@@ -1093,16 +1092,18 @@ impl MainnetFixture {
             .try_begin(envelope_hash, tx_hash, &source, 7, since_ms / 1_000, 1_000)
             .unwrap();
         receipts.mark_submitted(envelope_hash).unwrap();
+        let one_day =
+            stellar_agent_core::policy::v1::criteria::per_period_cap::Window::parse("1d").unwrap();
         PersistedWindowStore::for_profile(self.name)
             .record_pending(
                 &profile,
                 &[WindowEntry::new(
-                    StateKey::new(self.name, 1, "native", 86_400),
+                    StateKey::new(self.name, 1, "native", one_day.as_secs()),
                     since_ms,
                     75,
                     WindowLimit::Amount {
                         asset: "native".to_owned(),
-                        window: "1d".to_owned(),
+                        window: one_day.label().to_owned(),
                         max_stroops: 1_000_000,
                     },
                 )],

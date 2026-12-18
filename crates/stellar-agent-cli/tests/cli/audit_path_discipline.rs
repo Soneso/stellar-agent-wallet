@@ -782,7 +782,7 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
                 "evaluate_staged_pay_policy(",
                 "evaluate_mainnet_policy(",
             ][..],
-            &["value_audit::require_value_audit_writer_for_origin("][..],
+            &["audit_acquisition::for_origin("][..],
             &[
                 "sign_envelope(",
                 "submit_envelope(",
@@ -797,7 +797,7 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
                 "evaluate_staged_claim_policy(",
                 "evaluate_mainnet_policy(",
             ][..],
-            &["value_audit::require_value_audit_writer_for_origin("][..],
+            &["audit_acquisition::for_origin("][..],
             &[
                 "sign_envelope(",
                 "submit_envelope(",
@@ -815,7 +815,7 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
         (
             "commands/accounts/create.rs",
             &["evaluate_create_policy(", "evaluate_mainnet_policy("][..],
-            &["value_audit::require_value_audit_writer_for_origin("][..],
+            &["audit_acquisition::for_origin("][..],
             &["sponsored_create(", "authorize_and_submit("][..],
             &["obtain_classic_witness("][..],
         ),
@@ -899,7 +899,7 @@ fn the_tx_verbs_acquire_the_audit_writer_by_profile_origin() {
         .and_then(|body| body.split("\n}\n").next())
         .expect("the accounting delivery writer");
     assert!(
-        delivery_writer.contains("value_audit::require_value_audit_writer_for_origin("),
+        delivery_writer.contains("audit_acquisition::for_origin("),
         "the accounting delivery writer must be acquired by profile origin"
     );
     for (file, acquisition) in [
@@ -907,10 +907,7 @@ fn the_tx_verbs_acquire_the_audit_writer_by_profile_origin() {
             "commands/tx/status.rs",
             "submission_record::accounting_audit_writer(",
         ),
-        (
-            "commands/tx/receipt.rs",
-            "value_audit::require_value_audit_writer_for_origin(",
-        ),
+        ("commands/tx/receipt.rs", "audit_acquisition::for_origin("),
     ] {
         let source = read(file);
         assert!(

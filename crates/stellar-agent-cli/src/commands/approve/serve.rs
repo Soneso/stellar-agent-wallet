@@ -1262,7 +1262,7 @@ pub(crate) mod tests {
         #[cfg(feature = "mainnet-write")]
         {
             use crate::common::mainnet_confirm::{
-                ConfirmDecision, MainnetWriteSummary, confirm_mainnet_write,
+                ClassicCliConsumer, MainnetWriteSummary, confirm_mainnet_write,
             };
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
@@ -1281,19 +1281,24 @@ pub(crate) mod tests {
                 .build();
             let summary = MainnetWriteSummary::from_envelope(
                 envelope.envelope_xdr(),
-                stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                ClassicCliConsumer::Pay,
                 100,
             )
             .unwrap();
+            let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+                &context,
+                "serve-browser-refusal",
+                envelope.envelope_xdr(),
+            );
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 confirm_mainnet_write(
                     &summary,
-                    ConfirmDecision::Allow,
+                    600_000,
                     &context,
                     &fixture.current_policy(),
                     &fixture.store_path(),
-                    None,
+                    &handle,
                     stellar_agent_core::audit_log::PolicyDecision::Allow,
                     &crate::common::mainnet_confirm::tests::governing(
                         &context,

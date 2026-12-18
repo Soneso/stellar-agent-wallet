@@ -102,8 +102,8 @@ struct RotateAttestationKeyData {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RotateAttestationKeyArgs) -> i32 {
-    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+pub fn run(args: &RotateAttestationKeyArgs) -> i32 {
+    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
@@ -112,7 +112,7 @@ pub async fn run(args: &RotateAttestationKeyArgs) -> i32 {
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
 /// a spy initializer over a mock keyring store.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateAttestationKeyArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -238,15 +238,15 @@ mod tests {
     // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn rotate_attestation_key_nonexistent_profile_returns_exit_1() {
+    fn rotate_attestation_key_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = RotateAttestationKeyArgs {
             name: Some("__nonexistent_rotate_attestation_key__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
@@ -256,9 +256,9 @@ mod tests {
 
     /// An attestation-key coordinate in the owner key namespace refuses
     /// before the keyring opens, and the owner entry is not overwritten.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn an_owner_namespace_coordinate_refuses_the_rotation() {
+    fn an_owner_namespace_coordinate_refuses_the_rotation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -290,8 +290,7 @@ mod tests {
                 init_calls.set(init_calls.get() + 1);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(
             keyring_core::Entry::new(&owner.service, &owner.account)
                 .unwrap()
@@ -315,7 +314,7 @@ mod tests {
                     name: Some(name.to_owned()),
                     profile: None,
                 };
-                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init()).await
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init())
             },
         )
         .await;

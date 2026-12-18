@@ -117,7 +117,6 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::fees::{
     check_classic_fee_cap, check_classic_fee_cap_signed, classic_fee_source,
 };
-use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::{ClassicFeeChoice, MainnetEndpointFlags};
 
 use crate::commands::policy_engine::{
@@ -1638,7 +1637,7 @@ where
             profiles_dir: &profiles_dir,
             verb: "trustline",
             tool: "stellar_trustline",
-            consumer: MainnetConsumer::CliTrustline,
+            consumer: crate::common::mainnet_confirm::ClassicCliConsumer::Trustline,
             unsigned_xdr: signing.stored(),
             client: &client,
             probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
@@ -1651,7 +1650,7 @@ where
             effective_cap,
             witness: cross_check.witness(),
             ledger: operational,
-            operation: Some(signing.handle()),
+            operation: signing.handle(),
             rebuild: signing.rebuild(
                 built.fee_choice,
                 (default_fee_per_op(profile), FeeSource::ProfileDefault),
@@ -3757,7 +3756,7 @@ pub(crate) mod tests {
             // The enrollment ceremony left this process's registry holding the
             // writer; dropping that entry leaves the log to the handle below.
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = crate::commands::value_audit::open_best_effort_audit_writer(
+            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
                 &profile,
                 fixture.name,
                 crate::common::profile_access::ProfileOrigin::Persisted,

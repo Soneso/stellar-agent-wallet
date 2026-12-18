@@ -114,10 +114,13 @@ impl StoreLock {
             if error.kind() == std::io::ErrorKind::NotFound {
                 concurrent_update_error()
             } else {
-                state_error()
+                MppError::state_unavailable()
             }
         };
-        let held = self.file.metadata().map_err(|_error| state_error())?;
+        let held = self
+            .file
+            .metadata()
+            .map_err(|_error| MppError::state_unavailable())?;
         let named = fs::symlink_metadata(&self.path).map_err(path_error)?;
         if !held.is_file() || !named.is_file() || named.file_type().is_symlink() {
             return Err(concurrent_update_error());
@@ -166,7 +169,7 @@ impl Counter {
     /// A missing entry is `Absent`; a keyring access error refuses.
     fn read(entry_ref: &KeyringEntryRef) -> Result<Self, MppError> {
         let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         Ok(match entry.get_password() {
             Ok(text) => match text.parse() {
                 Ok(value) => Self::Value(value),
@@ -174,7 +177,7 @@ impl Counter {
             },
             Err(keyring_core::Error::NoEntry) => Self::Absent,
             Err(keyring_core::Error::BadEncoding(bytes)) => Self::Malformed(bytes),
-            Err(_error) => return Err(state_error()),
+            Err(_error) => return Err(MppError::state_unavailable()),
         })
     }
 
@@ -261,7 +264,7 @@ impl MppAuthorizationStore {
     /// Returns `mpp.state_unavailable` if the canonical data root is unavailable.
     pub fn for_profile(profile_name: &str, key: [u8; 32]) -> Result<Self, MppError> {
         let stem = hex::encode(Sha256::digest(profile_name.as_bytes()));
-        let root = canonical_data_root().map_err(|_error| state_error())?;
+        let root = canonical_data_root().map_err(|_error| MppError::state_unavailable())?;
         Ok(Self::at_path(
             root.join("mpp").join(format!("{stem}.state")),
             key,
@@ -324,7 +327,7 @@ impl MppAuthorizationStore {
         let minted = key_is_absent(entry_ref)?;
         if minted {
             if !provably_absent(&store.path) || generation.is_some_and(|value| value > 0) {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
             if generation.is_none() {
                 store.initialize_generation(&lock)?;
@@ -336,12 +339,12 @@ impl MppAuthorizationStore {
             lock.verify_identity()?;
             rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).map_err(|error| {
                 tracing::debug!(error = %error, "mpp state key mint failed");
-                state_error()
+                MppError::state_unavailable()
             })?;
         }
         store.key = load_hmac_key_32(entry_ref).map_err(|error| {
             tracing::debug!(error = %error, "mpp state key load failed");
-            state_error()
+            MppError::state_unavailable()
         })?;
         // A freshly minted random key is not compared.
         let owner = OwnerKeyContext::for_profile_name(profile_name);
@@ -405,10 +408,10 @@ impl MppAuthorizationStore {
             return if provably_absent(&store.path) {
                 Ok(None)
             } else {
-                Err(state_error())
+                Err(MppError::state_unavailable())
             };
         }
-        store.key = load_hmac_key_32(entry_ref).map_err(|_error| state_error())?;
+        store.key = load_hmac_key_32(entry_ref).map_err(|_error| MppError::state_unavailable())?;
         let owner = OwnerKeyContext::for_profile_name(profile_name);
         refuse_owner_public_key(store.key.as_slice(), &owner)?;
         store.state_key_entry = Some(entry_ref.clone());
@@ -562,7 +565,7 @@ impl MppAuthorizationStore {
             .unwrap_or(0)
             .max(observed.intent.value().unwrap_or(0))
             .checked_add(1)
-            .ok_or_else(state_error)?;
+            .ok_or_else(MppError::state_unavailable)?;
         let carried = store.read_for_reset(key_ref, profile_name)?;
         if carried.is_some()
             && (discarded.is_none() || matches!(observed.intent, Counter::Malformed(_)))
@@ -600,8 +603,11 @@ impl MppAuthorizationStore {
                 }
             }
             wire.version = STORE_VERSION;
-            wire.generation =
-                next_generation.max(wire.generation.checked_add(1).ok_or_else(state_error)?);
+            wire.generation = next_generation.max(
+                wire.generation
+                    .checked_add(1)
+                    .ok_or_else(MppError::state_unavailable)?,
+            );
             store.write_atomic(&lock, &wire, &observed)?;
             return Ok(outcome);
         }
@@ -610,14 +616,14 @@ impl MppAuthorizationStore {
             &key_ref.service,
             &key_ref.account,
         )
-        .map_err(|_error| state_error())?;
+        .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_KEY_ROTATION)?;
         // Valid counters survive key rotation and a partial reset. The guarded
         // writes replace an absent or malformed counter only while it still
         // holds what this reset observed.
         store.key = stellar_agent_network::keyring::load_hmac_key_32(key_ref)
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         let empty = WireStore {
             version: STORE_VERSION,
             generation: next_generation,
@@ -644,18 +650,18 @@ impl MppAuthorizationStore {
     ) -> Result<Option<WireStore>, MppError> {
         let bytes = self.read_snapshot_bytes()?;
         let entry = keyring_core::Entry::new(&key_ref.service, &key_ref.account)
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         match entry.get_password().map(Zeroizing::new) {
             Ok(_) => {}
             Err(keyring_core::Error::NoEntry | keyring_core::Error::BadEncoding(_)) => {
                 return Ok(None);
             }
-            Err(_error) => return Err(state_error()),
+            Err(_error) => return Err(MppError::state_unavailable()),
         }
         let key = match stellar_agent_network::keyring::load_hmac_key_32(key_ref) {
             Ok(key) => key,
             Err(WalletError::Internal(_)) => return Ok(None),
-            Err(_error) => return Err(state_error()),
+            Err(_error) => return Err(MppError::state_unavailable()),
         };
         if owner_public_key_matches(&key[..], &OwnerKeyContext::for_profile_name(profile_name))? {
             return Ok(None);
@@ -697,10 +703,10 @@ impl MppAuthorizationStore {
                 .filter(|existing| !existing.status().is_terminal())
                 .count();
             if active >= MAX_ACTIVE_RECORDS {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
             if wire.records.len() >= MAX_TOTAL_RECORDS {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
             wire.records.push(record.clone());
             Ok(record)
@@ -785,7 +791,7 @@ impl MppAuthorizationStore {
             .next()
             .ok_or_else(MppError::authorization_not_found)?;
         if matching.next().is_some() {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         Ok(record)
     }
@@ -814,7 +820,7 @@ impl MppAuthorizationStore {
         approval_nonce: String,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             record.set_approval_nonce(approval_nonce);
             record.transition(AuthorizationStatus::ApprovalPending, now_unix)
         })
@@ -830,7 +836,7 @@ impl MppAuthorizationStore {
         authorization_id: &str,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             if record.expires_at().saturating_sub(now_unix)
                 < crate::limits::MIN_CHALLENGE_LIFETIME_SECS
             {
@@ -852,7 +858,7 @@ impl MppAuthorizationStore {
         &self,
         authorization_id: &str,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             if record.status() != AuthorizationStatus::Authorizing {
                 return Err(replay_error());
             }
@@ -872,7 +878,7 @@ impl MppAuthorizationStore {
         credential_digest: [u8; 32],
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             record.set_credential_digest(credential_digest);
             record.transition(AuthorizationStatus::DeliveryPending, now_unix)
         })
@@ -1012,7 +1018,7 @@ impl MppAuthorizationStore {
         outcome: LedgerOutcome,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             if !matches!(record.ledger_outcome(), LedgerOutcome::Unknown) {
                 let same = matches!(
                     (record.ledger_outcome(), &outcome),
@@ -1084,7 +1090,7 @@ impl MppAuthorizationStore {
         status: AuthorizationStatus,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
-        self.update_record(authorization_id, state_error, |record| {
+        self.update_record(authorization_id, MppError::state_unavailable, |record| {
             record.transition(status, now_unix)
         })
     }
@@ -1134,7 +1140,7 @@ impl MppAuthorizationStore {
         wire.generation = generation
             .max(intent.unwrap_or(0))
             .checked_add(1)
-            .ok_or_else(state_error)?;
+            .ok_or_else(MppError::state_unavailable)?;
         self.write_atomic(&lock, &wire, &Observed::new(Some(generation), intent))?;
         Ok(result)
     }
@@ -1148,18 +1154,18 @@ impl MppAuthorizationStore {
     /// function, so what it refuses and why should not depend on a platform's
     /// `mkdir` semantics.
     fn ensure_parent(&self) -> Result<(), MppError> {
-        let parent = self.path.parent().ok_or_else(state_error)?;
+        let parent = self.path.parent().ok_or_else(MppError::state_unavailable)?;
         match fs::symlink_metadata(parent) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(state_error());
+                    return Err(MppError::state_unavailable());
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent).map_err(|_error| state_error())?;
+                fs::create_dir_all(parent).map_err(|_error| MppError::state_unavailable())?;
                 reject_symlink(parent)?;
             }
-            Err(_error) => return Err(state_error()),
+            Err(_error) => return Err(MppError::state_unavailable()),
         }
         Ok(())
     }
@@ -1189,7 +1195,7 @@ impl MppAuthorizationStore {
                 .truncate(false)
                 .mode(0o600)
                 .open(&path)
-                .map_err(|_error| state_error())?
+                .map_err(|_error| MppError::state_unavailable())?
         };
         #[cfg(windows)]
         let file = {
@@ -1201,7 +1207,7 @@ impl MppAuthorizationStore {
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&path)
-                .map_err(|_error| state_error())?
+                .map_err(|_error| MppError::state_unavailable())?
         };
         #[cfg(not(any(unix, windows)))]
         let file = OpenOptions::new()
@@ -1209,8 +1215,8 @@ impl MppAuthorizationStore {
             .write(true)
             .truncate(false)
             .open(&path)
-            .map_err(|_error| state_error())?;
-        let file = HeldFileLock::try_lock(file).map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
+        let file = HeldFileLock::try_lock(file).map_err(|_error| MppError::state_unavailable())?;
         let lock = StoreLock { file, path };
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_LOCK_ACQUIRED)?;
@@ -1221,7 +1227,7 @@ impl MppAuthorizationStore {
     fn read_verified(&self, lock: &StoreLock) -> Result<WireStore, MppError> {
         if let Some(key_ref) = &self.state_key_entry {
             let current = stellar_agent_network::keyring::load_hmac_key_32(key_ref)
-                .map_err(|_error| state_error())?;
+                .map_err(|_error| MppError::state_unavailable())?;
             if let Some(owner) = &self.owner {
                 refuse_owner_public_key(current.as_slice(), owner)?;
             }
@@ -1268,7 +1274,9 @@ impl MppAuthorizationStore {
     }
 
     fn read_authenticated(&self) -> Result<WireStore, MppError> {
-        let bytes = self.read_snapshot_bytes()?.ok_or_else(state_error)?;
+        let bytes = self
+            .read_snapshot_bytes()?
+            .ok_or_else(MppError::state_unavailable)?;
         self.verify_snapshot(&bytes)
     }
 
@@ -1280,39 +1288,40 @@ impl MppAuthorizationStore {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_error) => return Err(state_error()),
+            Err(_error) => return Err(MppError::state_unavailable()),
         };
         if metadata.file_type().is_symlink() {
             return Ok(None);
         }
         if !metadata.is_file() {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_STORE_BYTES {
             return Ok(None);
         }
         fs::read(&self.path)
             .map(Some)
-            .map_err(|_error| state_error())
+            .map_err(|_error| MppError::state_unavailable())
     }
 
     /// Checks the HMAC, the format and every record of snapshot `bytes`.
     fn verify_snapshot(&self, bytes: &[u8]) -> Result<WireStore, MppError> {
         if bytes.len() < HMAC_TAG_BYTES {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         let (tag, body) = bytes.split_at(HMAC_TAG_BYTES);
         let expected = compute_tag(&self.key, body)?;
         if !bool::from(tag.ct_eq(&expected)) {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
-        let wire: WireStore = serde_json::from_slice(body).map_err(|_error| state_error())?;
+        let wire: WireStore =
+            serde_json::from_slice(body).map_err(|_error| MppError::state_unavailable())?;
         if !matches!(
             (wire.version, wire.generation),
             (1, 0) | (STORE_VERSION, 1..)
         ) || wire.records.len() > MAX_TOTAL_RECORDS
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         let mut authorization_ids = HashSet::with_capacity(wire.records.len());
         let mut fingerprints = HashSet::with_capacity(wire.records.len());
@@ -1325,7 +1334,7 @@ impl MppAuthorizationStore {
                     .approval_nonce()
                     .is_some_and(|nonce| !approval_nonces.insert(nonce))
             {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
         }
         Ok(wire)
@@ -1341,34 +1350,38 @@ impl MppAuthorizationStore {
         wire: &WireStore,
         expected: &Observed,
     ) -> Result<(), MppError> {
-        let body = serde_json::to_vec(wire).map_err(|_error| state_error())?;
+        let body = serde_json::to_vec(wire).map_err(|_error| MppError::state_unavailable())?;
         if body.len() > MAX_STORE_BYTES {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         let tag = compute_tag(&self.key, &body)?;
-        let parent = self.path.parent().ok_or_else(state_error)?;
+        let parent = self.path.parent().ok_or_else(MppError::state_unavailable)?;
         self.reserve_generation(lock, expected, wire.generation)?;
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_RESERVATION)?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(parent).map_err(|_error| state_error())?;
-        temporary.write_all(&tag).map_err(|_error| state_error())?;
-        temporary.write_all(&body).map_err(|_error| state_error())?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|_error| MppError::state_unavailable())?;
+        temporary
+            .write_all(&tag)
+            .map_err(|_error| MppError::state_unavailable())?;
+        temporary
+            .write_all(&body)
+            .map_err(|_error| MppError::state_unavailable())?;
         temporary
             .as_file()
             .sync_data()
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(test)]
         tests::run_hook(&tests::BEFORE_PUBLICATION)?;
         lock.verify_identity()?;
         temporary
             .persist(&self.path)
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(unix)]
         if let Some(parent) = self.path.parent() {
             fs::File::open(parent)
                 .and_then(|directory| directory.sync_all())
-                .map_err(|_error| state_error())?;
+                .map_err(|_error| MppError::state_unavailable())?;
         }
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_PUBLICATION)?;
@@ -1459,7 +1472,7 @@ impl MppAuthorizationStore {
             &self.generation_entry,
             "mpp_generation_entry",
         )
-        .map_err(|_| state_error())?;
+        .map_err(|_| MppError::state_unavailable())?;
         let intent = *entry_ref == self.generation_intent_entry;
         lock.verify_identity()?;
         #[cfg(test)]
@@ -1469,7 +1482,7 @@ impl MppAuthorizationStore {
         }
         keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
             .and_then(|entry| entry.set_password(&value.to_string()))
-            .map_err(|_error| state_error())?;
+            .map_err(|_error| MppError::state_unavailable())?;
         if lock.verify_identity().is_err() {
             tracing::warn!(
                 counter = if intent { "intent" } else { "committed" },
@@ -1573,7 +1586,7 @@ fn load_generation(entry_ref: &KeyringEntryRef) -> Result<Option<u64>, MppError>
 fn write_generation(entry_ref: &KeyringEntryRef, generation: u64) -> Result<(), MppError> {
     keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
         .and_then(|entry| entry.set_password(&generation.to_string()))
-        .map_err(|_| state_error())
+        .map_err(|_| MppError::state_unavailable())
 }
 
 #[cfg(test)]
@@ -1583,11 +1596,11 @@ fn write_intent(entry_ref: &KeyringEntryRef, generation: u64) -> Result<(), MppE
 
 fn key_is_absent(entry_ref: &KeyringEntryRef) -> Result<bool, MppError> {
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
-        .map_err(|_error| state_error())?;
+        .map_err(|_error| MppError::state_unavailable())?;
     match entry.get_password().map(Zeroizing::new) {
         Ok(_) => Ok(false),
         Err(keyring_core::Error::NoEntry) => Ok(true),
-        Err(_error) => Err(state_error()),
+        Err(_error) => Err(MppError::state_unavailable()),
     }
 }
 
@@ -1640,7 +1653,7 @@ fn owner_public_key_matches(key: &[u8], owner: &OwnerKeyContext) -> Result<bool,
                 WalletError::Validation(ValidationError::KeyMatchesOwnerPublicKey { .. }) => {
                     Ok(true)
                 }
-                _ => Err(state_error()),
+                _ => Err(MppError::state_unavailable()),
             }
         }
     }
@@ -1684,7 +1697,8 @@ const fn lock_window_error() -> MppError {
 }
 
 fn compute_tag(key: &[u8; 32], body: &[u8]) -> Result<[u8; 32], MppError> {
-    let mut mac = HmacSha256::new_from_slice(key).map_err(|_error| state_error())?;
+    let mut mac =
+        HmacSha256::new_from_slice(key).map_err(|_error| MppError::state_unavailable())?;
     mac.update(HMAC_DOMAIN);
     mac.update(body);
     Ok(mac.finalize().into_bytes().into())
@@ -1715,9 +1729,9 @@ fn provably_absent(path: &Path) -> bool {
 }
 
 fn reject_symlink(path: &Path) -> Result<(), MppError> {
-    let metadata = fs::symlink_metadata(path).map_err(|_error| state_error())?;
+    let metadata = fs::symlink_metadata(path).map_err(|_error| MppError::state_unavailable())?;
     if metadata.file_type().is_symlink() {
-        return Err(state_error());
+        return Err(MppError::state_unavailable());
     }
     Ok(())
 }
@@ -1729,7 +1743,7 @@ fn validate_authorization_id(value: &str) -> Result<(), MppError> {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(state_error());
+        return Err(MppError::state_unavailable());
     }
     Ok(())
 }
@@ -1740,7 +1754,7 @@ fn validate_approval_nonce(value: &str) -> Result<(), MppError> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(state_error());
+        return Err(MppError::state_unavailable());
     }
     Ok(())
 }
@@ -1766,22 +1780,6 @@ pub fn absent_state_approval_lookup_error(approval_nonce: &str) -> MppError {
     validate_approval_nonce(approval_nonce)
         .err()
         .unwrap_or_else(MppError::authorization_not_found)
-}
-
-/// The uniform state refusal.
-///
-/// The message stays generic because the code is raised well beyond the store:
-/// oversize or non-regular input files, an unusable clock, approval-store
-/// failures, capacity ceilings, and malformed identifiers all reach it. The
-/// same two lines are defined in `stellar-agent-cli`'s and `stellar-agent-mcp`'s
-/// MPP adapters, where the code is raised without a store handle in hand; the
-/// three definitions MUST stay byte-identical so one refusal cannot be told
-/// from another by its text.
-const fn state_error() -> MppError {
-    MppError::new(
-        MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
-    )
 }
 
 const fn replay_error() -> MppError {

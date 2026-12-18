@@ -451,12 +451,17 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
 #[test]
 fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
     for (file, source) in MAINNET_VERBS {
+        let audit_call = if *file == "commands/trustline.rs" {
+            "require_value_audit_writer("
+        } else {
+            "audit_acquisition::for_origin("
+        };
         assert_called_between(
             file,
             source,
             MAINNET_PIPELINE,
             "check_classic_fee_cap_signed(",
-            "require_value_audit_writer",
+            audit_call,
             "obtain_classic_witness_bound(",
         );
     }
