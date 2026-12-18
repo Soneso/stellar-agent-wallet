@@ -25,8 +25,8 @@
 //!    (low-S canonical form): if s > n/2 replace with n − s. Returns `None`
 //!    if already low-S; the `was_high_s_normalised` boolean is `Some(_)`.
 //!
-//! 3. Serialise to 64-byte compact via `Signature::to_bytes` — 32-byte
-//!    big-endian r followed by 32-byte big-endian s, matching the
+//! 3. Serialise to 64-byte compact via `Signature::to_bytes` (32-byte
+//!    big-endian r followed by 32-byte big-endian s), matching the
 //!    OpenZeppelin smart-account on-chain wire format
 //!    (`signature: BytesN<64>`).
 //!    Canonical source: `ecdsa` crate, `Signature::to_bytes`.
@@ -37,7 +37,7 @@
 //! `e.crypto().secp256r1_verify(...)` which delegates to the Soroban host's
 //! `secp256r1_verify_signature` (soroban-env-host crypto module), which calls
 //! `p256::ecdsa::VerifyingKey::verify_prehash`.
-//! `verify_prehash` accepts both low-S and high-S signatures — low-S is
+//! `verify_prehash` accepts both low-S and high-S signatures; low-S is
 //! NOT enforced on-chain at this surface. The wallet
 //! enforces low-S off-chain as malleability hardening (a high-S signature
 //! has a low-S twin that produces an identical commitment, allowing
@@ -65,8 +65,8 @@ pub use stellar_agent_core::approval::webauthn::NormalisedSignature;
 /// representation (32-byte big-endian r ‖ 32-byte big-endian s) with low-S
 /// enforced.
 ///
-/// Returns the compact bytes and a `was_high_s_normalised` boolean — `true`
-/// iff the input had `s > n/2` and was replaced with `n - s`. The boolean
+/// Returns the compact bytes and a `was_high_s_normalised` boolean (`true`
+/// iff the input had `s > n/2` and was replaced with `n - s`). The boolean
 /// is consumed by the audit-log emission site (see SECURITY below).
 ///
 /// # Errors
@@ -189,7 +189,7 @@ mod tests {
     /// # Note on DER encoding
     ///
     /// The original reference vector uses a non-minimal DER encoding for the s INTEGER
-    /// (`02 20 0000...0005` — 32 bytes with 31 unnecessary leading zeros). The
+    /// (`02 20 0000...0005`, 32 bytes with 31 unnecessary leading zeros). The
     /// `der 0.7.10` crate used by `p256::ecdsa::Signature::from_der` enforces
     /// strict DER minimal encoding and rejects this form per the DER standard.
     /// The semantically equivalent properly-minimal DER is constructed here via
@@ -323,7 +323,7 @@ mod tests {
     //
     // Boundary values verified against `ecdsa` crate `Signature::normalize_s` semantics.
 
-    /// Boundary: s == (n − 1)/2, the largest LOW-S value — no normalisation.
+    /// Boundary: s == (n − 1)/2, the largest LOW-S value (no normalisation).
     ///
     /// `ecdsa` crate `Signature::normalize_s`: `is_high()` returns false when
     /// s ≤ n/2, so the value is returned unchanged.
@@ -356,7 +356,7 @@ mod tests {
         );
     }
 
-    /// Boundary: s == (n + 1)/2, the smallest HIGH-S value — must normalise to (n − 1)/2.
+    /// Boundary: s == (n + 1)/2, the smallest HIGH-S value (must normalise to (n − 1)/2).
     ///
     /// `ecdsa` crate `Signature::normalize_s`: `is_high()` returns true when
     /// s > n/2; negation produces `n - s`.
@@ -462,7 +462,7 @@ mod tests {
     ///    the bytes match `sig.normalize_s().unwrap().to_bytes()`.
     ///
     /// Note: `p256::ecdsa::SigningKey::sign_prehash` uses RFC 6979 but does NOT
-    /// automatically enforce low-S — the resulting signature may be high-S.
+    /// automatically enforce low-S, so the resulting signature may be high-S.
     /// `normalize_der_to_compact_low_s` corrects this unconditionally.
     ///
     /// 1024 iterations.

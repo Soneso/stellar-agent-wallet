@@ -48,9 +48,6 @@ use stellar_agent_core::audit_log::schema::WasmHashPin;
 /// `SaVerifierDiversificationOverride` audit row and proceed
 /// (when `accept_single_verifier = true`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-// Keep the enum forward-compatible before any future visibility promotion; it
-// is currently `pub(crate)`, so this is intentionally a no-op outside the crate.
-#[non_exhaustive]
 pub(crate) enum DiversificationCheck {
     /// Rule's pinned verifiers belong to at least two parties, OR the value
     /// threshold is at or below `HIGH_VALUE_THRESHOLD_STROOPS`. Signing
@@ -84,7 +81,7 @@ pub(crate) enum DiversificationCheck {
         /// sentinel value chosen so the forensic field is non-zero and
         /// operators can distinguish "extractor fired but returned sentinel" from
         /// "extracted Stroops(0)", while staying within `i64` range). Callers
-        /// Callers MUST treat the sentinel as "above threshold" (fail-CLOSED).
+        /// MUST treat the sentinel as "above threshold" (fail-CLOSED).
         observed_value_threshold_stroops: i64,
     },
 }
@@ -101,15 +98,15 @@ impl DiversificationCheck {
 ///
 /// # Arguments
 ///
-/// - `rule_id` — context rule identifier.
-/// - `smart_account_redacted` — pre-redacted (first-5-last-5) C-strkey of the
+/// - `rule_id`: context rule identifier.
+/// - `smart_account_redacted`: pre-redacted (first-5-last-5) C-strkey of the
 ///   smart-account contract. The caller applies redaction before this function
 ///   to avoid logging the full contract address.
-/// - `pinned_hashes` — audit-log-derived pinned hash record for the rule.
+/// - `pinned_hashes`: audit-log-derived pinned hash record for the rule.
 ///   An absent record (no pin row found) carries
 ///   `pinned_verifier_hashes = []`, which is treated as single-verifier
 ///   (fail-CLOSED: a missing baseline means we cannot confirm diversity).
-/// - `criteria` — the rule's policy criteria `ScVal`. Pass `ScVal::Void` when
+/// - `criteria`: the rule's policy criteria `ScVal`. Pass `ScVal::Void` when
 ///   the criteria cannot be fetched (maps to `Undetermined` → fail-CLOSED).
 ///
 /// # Trigger conditions
@@ -165,7 +162,7 @@ pub(crate) fn check_diversification_required(
     let threshold_result = extract_value_threshold(criteria);
     match threshold_result {
         ValueThresholdResult::Stroops(n) if n <= HIGH_VALUE_THRESHOLD_STROOPS => {
-            // Low-value rule — diversification not required regardless of
+            // Low-value rule: diversification not required regardless of
             // verifier count.
             return DiversificationCheck::NotRequired;
         }
@@ -181,8 +178,9 @@ pub(crate) fn check_diversification_required(
         .map(|hash| hash.first8_display())
         .unwrap_or_default();
 
-    // Sentinel when Undetermined (cannot fit a real stroop value in the field;
-    // operators read it as "criteria not extractable").
+    // Sentinel when Undetermined: no stroop value was extracted, and `-1`
+    // differs from a valid `Stroops(0)`; operators read it as "criteria not
+    // extractable".
     let observed_value_threshold_stroops = match threshold_result {
         ValueThresholdResult::Stroops(n) => n,
         ValueThresholdResult::Undetermined => {
@@ -346,7 +344,7 @@ mod tests {
             result,
             DiversificationCheck::NotRequired,
             "value_threshold == HIGH_VALUE_THRESHOLD_STROOPS must return NotRequired \
-             (threshold is not exclusive — equal means low-value)"
+             (threshold is not exclusive; equal means low-value)"
         );
     }
 

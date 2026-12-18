@@ -5671,7 +5671,8 @@ async fn an_add_the_chain_assigns_another_id_refuses_with_the_hash() {
 
 /// A batch returns the id the chain assigned to each signer in input order,
 /// whatever order the chain assigned the ids in, and writes one row per
-/// signer in that order.
+/// signer in that order. A batch that would exceed `MAX_SIGNERS` (14 + 2 > 15) is
+/// refused before any send.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_batch_returns_the_observed_ids_in_input_order() {
@@ -5707,6 +5708,43 @@ async fn a_batch_returns_the_observed_ids_in_input_order() {
         })
         .collect();
     assert_eq!(row_ids, vec![9, 8]);
+
+    let near_cap_signers: Vec<(u32, ScVal)> = (0..14)
+        .map(|id| (id, delegated_account(u8::try_from(0x30 + id).unwrap())))
+        .collect();
+    let h_cap = Harness::new(
+        Chain::default()
+            .with_rule(1, verb_rule(near_cap_signers))
+            .with_wasm(&policy_p(), KNOWN_WASM_HASH)
+            .with_threshold(&policy_p(), 1, 2),
+    )
+    .await;
+    h_cap.baseline_v2(1);
+    let err = h_cap
+        .manager
+        .batch_add_signers(
+            smart_account(),
+            1,
+            vec![delegated_account(0x50), delegated_account(0x51)],
+            &signer,
+            "req-batch-cap".to_owned(),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SaError::ContextRuleCapsExceeded {
+                kind: "signers",
+                cur: 14,
+                max: 15,
+            }
+        ),
+        "expected ContextRuleCapsExceeded for 14 + 2 > 15; got {err:?}"
+    );
+    assert_eq!(h_cap.sends(), 0);
 }
 
 /// A secondary endpoint one ledger behind the confirmation for one read is

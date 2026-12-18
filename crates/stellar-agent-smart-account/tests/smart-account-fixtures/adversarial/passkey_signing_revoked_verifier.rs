@@ -1,4 +1,4 @@
-//! A verifier status refusal precedes every passkey bridge request.
+//! A verifier status refusal or a verifier hash drift precedes every passkey bridge request.
 
 #![cfg(feature = "test-helpers")]
 
@@ -15,7 +15,9 @@ use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_smart_account::managers::auth_entry::PartialSorobanAuthorizationEntry;
 use stellar_agent_smart_account::managers::auth_entry::test_helpers::partial_authorization_entry;
-use stellar_agent_smart_account::managers::credentials::{CredentialsError, CredentialsManager};
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsError, CredentialsManager, SignWithPasskeyOutcome,
+};
 use stellar_xdr::{ContractId, Hash, LedgerKey, Limits, ReadXdr, ScAddress, ScVal, WriteXdr};
 use wiremock::{
     Mock, MockServer, Request, Respond, ResponseTemplate,
@@ -109,9 +111,16 @@ impl Respond for SequencedLedgerResponder {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn passkey_signing_refuses_a_revoked_verifier_before_bridge_io() {
+/// Signs over a rule whose one External signer's verifier is pinned at
+/// `[0xee; 32]` while the endpoint reports `live` as its executable; returns
+/// the result, the audit rows and the bridge server.
+async fn sign_with_live_verifier(
+    live: [u8; 32],
+) -> (
+    Result<SignWithPasskeyOutcome, CredentialsError>,
+    Vec<AuditEntry>,
+    MockServer,
+) {
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let (audit_writer, audit_log_path, dir) = tmp_audit_writer();
     let smart_account_redacted =
@@ -157,14 +166,13 @@ async fn passkey_signing_refuses_a_revoked_verifier_before_bridge_io() {
         .to_xdr_base64(Limits::none())
         .unwrap();
     // Both endpoints share this server. The drift check reads the rule, then
-    // the verifier's instance from each endpoint; the live hash matches the
-    // pin, so the status gate on the match path refuses. A ledger read past
-    // those two fails the responder's range assertion.
+    // the verifier's instance from each endpoint. A ledger read past those
+    // two fails the responder's range assertion.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(SequencedLedgerResponder::new(
-            vec![[0xee; 32]; 2],
+            vec![live; 2],
             vec![build_simulate_response(&rule)],
         ))
         .mount(&server)
@@ -190,12 +198,20 @@ async fn passkey_signing_refuses_a_revoked_verifier_before_bridge_io() {
             true,
         )
         .await;
+    (result, verified_audit_entries(&audit_writer), bridge)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn passkey_signing_refuses_a_revoked_verifier_before_bridge_io() {
+    // The live hash matches the pin, so the status gate on the match path
+    // refuses.
+    let (result, entries, bridge) = sign_with_live_verifier([0xee; 32]).await;
     assert!(
         matches!(result, Err(CredentialsError::VerifierStatusRefused { ref source })
         if matches!(source.as_ref(), stellar_agent_smart_account::SaError::VerifierWasmRevoked { rule_id: Some(1), .. })),
         "{result:?}"
     );
-    let entries = verified_audit_entries(&audit_writer);
     assert_eq!(
         entries
             .iter()
@@ -209,5 +225,25 @@ async fn passkey_signing_refuses_a_revoked_verifier_before_bridge_io() {
             .iter()
             .any(|entry| matches!(entry.event_kind, EventKind::SaVerifierHashDrift { .. }))
     );
+    assert!(bridge.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn passkey_signing_records_verifier_drift_before_bridge_io() {
+    let (result, entries, bridge) = sign_with_live_verifier([0xdd; 32]).await;
+    assert!(
+        matches!(result, Err(CredentialsError::WasmHashDrift { ref source })
+        if matches!(source.as_ref(), stellar_agent_smart_account::SaError::VerifierHashDrift { rule_id: 1, .. })),
+        "{result:?}"
+    );
+    let tags: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event_kind {
+            EventKind::PasskeyAssertion { result, .. } => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, ["failure:verifier_hash_drift"]);
     assert!(bridge.received_requests().await.unwrap().is_empty());
 }

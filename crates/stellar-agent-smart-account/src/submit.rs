@@ -1,13 +1,7 @@
 //! Free-function submit substrate for signed `InvokeHostFunction` transactions.
 //!
-//! Extracted from the two instance methods:
-//!
-//! - `crates/stellar-agent-smart-account/src/managers/rules.rs`
-//!   (`ContextRuleManager::submit_signed_invoke`)
-//! - `crates/stellar-agent-smart-account/src/managers/signers.rs`
-//!   (`SignersManager::submit_signed_invoke`)
-//!
-//! Both instance methods become thin delegating wrappers that call
+//! The rules manager (`ContextRuleManager::submit_signed_invoke`) and the
+//! signers manager (`SignersManager::submit_signed_invoke`) delegate to
 //! [`submit_signed_invoke`].
 //!
 //! # Audit-emission discipline
@@ -101,6 +95,10 @@ use stellar_agent_network::{
     SigningPayload,
 };
 use stellar_xdr::{ReadXdr as _, WriteXdr as _};
+
+/// Leading bytes of each network passphrase that a `MulticallCheck`
+/// passphrase-mismatch refusal shows, cut down to a character boundary.
+const PASSPHRASE_PREFIX_BYTES: usize = 8;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MulticallCheck
@@ -348,13 +346,7 @@ impl CheckedSigningRules {
 
     // A quorum uses the same checked rule set for each group's shared entry.
     pub(crate) fn into_groups(self, count: usize) -> Vec<Self> {
-        (0..count)
-            .map(|_| Self {
-                smart_account: self.smart_account.clone(),
-                network_id: self.network_id,
-                rule_ids: self.rule_ids.clone(),
-            })
-            .collect()
+        (0..count).map(|_| self.for_planned_signing()).collect()
     }
 }
 
@@ -692,7 +684,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// Optional auth-address override (C-strkey).
     ///
     /// When `None`, the auth-entry locator uses `target_contract` as the
-    /// credential address — correct for all OZ entrypoints that call
+    /// credential address, correct for all OZ entrypoints that call
     /// `e.current_contract_address().require_auth()`. Pass `Some(c_strkey)`
     /// for entrypoints that require a different C-strkey credential address.
     /// G-strkey addresses are rejected with
@@ -777,8 +769,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// Whether to emit `info!` observability logs at submit and confirm points.
     ///
     /// `rules.rs` callers set `true`. `signers.rs` callers leave `false`
-    /// (the default) — the instance method did not emit at these points so
-    /// adding logs there would be a behaviour change.
+    /// (the default).
     #[builder(default)]
     pub emit_observability_logs: bool,
 
@@ -786,9 +777,9 @@ pub struct SubmitInvokeArgs<'a> {
     ///
     /// For each name in this slice, the corresponding `Option<*Check>` field
     /// MUST be `Some`. If `None`, the function refuses immediately with
-    /// [`SaError::SubmitCheckMissing`] — fail-CLOSED enforcement.
+    /// [`SaError::SubmitCheckMissing`] (fail-CLOSED enforcement).
     ///
-    /// Single-invocation callers pass `&[]` — no required checks. The
+    /// Single-invocation callers pass `&[]` (no required checks). The
     /// `submit_multicall_bundle` caller passes `&["multicall"]` and supplies
     /// `Some(MulticallCheck { .. })`.
     ///
@@ -850,14 +841,14 @@ pub struct SubmitInvokeArgs<'a> {
     pub signers: &'a [&'a (dyn Signer + Send + Sync)],
 
     /// External-Ed25519 rule signer for the single-signer path (`None` for
-    /// single-signer callers, which keeps the original `Signer::Delegated`
-    /// G-key path unchanged).
+    /// single-signer callers, which sign through the `Signer::Delegated`
+    /// G-key path).
     ///
     /// When `Some`, `submit_signed_invoke`'s single-signer branch routes to
     /// the crate-internal `collect_mixed_signer_entries` mixed-signer
     /// collector with a single `ExternalEd25519` descriptor instead of
     /// calling `complete_authorization_entry` +
-    /// `build_and_sign_delegated_g_key_entry` — see [`Ed25519RuleSigner`] for
+    /// `build_and_sign_delegated_g_key_entry`; see [`Ed25519RuleSigner`] for
     /// the on-chain rationale and the recommended-agent-signer doctrine.
     ///
     /// # Fail-closed invariant
@@ -874,9 +865,9 @@ pub struct SubmitInvokeArgs<'a> {
     /// When `Some`, the initial source-account fetch (Step 1's pre-submit
     /// stage) routes through the hook's bounded catch-up poll instead of a
     /// plain fetch, and a confirmed submit (Step 6) records its consumed
-    /// sequence back into the hook. `None` (the default) reproduces the
-    /// original plain-fetch, no-recording behaviour exactly — every caller
-    /// other than the DeFi adapter submit paths leaves this unset.
+    /// sequence back into the hook. `None` (the default) fetches the source
+    /// account plainly and records nothing; every caller other than the DeFi
+    /// adapter submit paths leaves this unset.
     pub sequence_floor: Option<&'a dyn stellar_agent_network::SequenceFloorHook>,
 
     /// The admission capability that charges this intent before its first signature.
@@ -998,35 +989,18 @@ pub async fn submit_signed_invoke(
     check_invoke_address_forms(&args.host_function)?;
     validate_submit_invoke_args(&args)?;
 
-    // ── Signing-path mutual-exclusivity guard — execute FIRST before any I/O ──
-    // `ed25519_rule_signer` (External-Ed25519, no G-key sub-entry) and
-    // `authorization` (the quorum path) select different auth-entry
-    // construction strategies; supplying both is a caller programming error.
-    // Fail-CLOSED before any network round-trip, mirroring the required-check
-    // enforcement below.
-    if args.authorization.is_some() && args.ed25519_rule_signer.is_some() {
-        return Err(SaError::AuthEntryConstructionFailed {
-            stage: "ed25519_rule_signer_quorum_guard",
-            redacted_reason: format!(
-                "{}: ed25519_rule_signer and authorization (quorum) are mutually exclusive; \
-                 a caller must supply at most one signing-path selector",
-                args.op_label
-            ),
-        });
-    }
-
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
     };
 
-    // ── Step 3 (required-check enforcement) — execute FIRST before any I/O ──
+    // ── Required-check enforcement, before any I/O ───────────────────────────
     // Fail-CLOSED: a caller who declares "multicall" in required_checks but
     // passes None for multicall_check gets a typed refusal before any network
     // round-trip. This surfaces programming errors at the call site, not at
     // submit time.
     //
-    // Host-function kind string for the error envelope — derived here once and
+    // Host-function kind string for the error envelope, derived here once and
     // reused in any SubmitCheckMissing that fires.
     let hf_kind = host_function_kind_str(&args.host_function);
     for &required in args.required_checks {
@@ -1046,23 +1020,21 @@ pub async fn submit_signed_invoke(
         args.network_passphrase,
     )?;
 
-    // ── Derive source-account pubkey from the signer (four-axis migration #3) ──
-    // Computed inline; signers.rs callers no longer pre-compute.
+    // ── Derive source-account pubkey from the signer ─────────────────────────
     let source_pubkey = args
         .signer
         .public_key()
         .await
         .map_err(|e| auth_payload_err(format!("signer public_key fetch failed: {e}")))?;
-    // `stellar_strkey` 0.0.16 returns `heapless::String<56>` from `to_string()`.
-    // Convert explicitly via `.as_str().to_owned()` to obtain `std::string::String`
-    // (mirrors the scaddress_to_strkey pattern in rules.rs:4359-4360).
+    // `stellar_strkey` returns `heapless::String<56>` from `to_string()`.
+    // Convert explicitly via `.as_str().to_owned()` to obtain `std::string::String`.
     let source_pubkey_strkey: String = stellar_strkey::ed25519::PublicKey(source_pubkey.0)
         .to_string()
         .as_str()
         .to_owned();
 
     // ── Parse target_contract / auth_address strkeys to ScAddress ────────────
-    // Auth-address defaults to target_contract when None (four-axis migration #4).
+    // Auth-address defaults to target_contract when None.
     let target_contract_scaddr = parse_c_strkey_to_smart_account(args.target_contract)?;
     let auth_scaddr: ScAddress = if let Some(addr) = args.auth_address {
         parse_c_strkey_to_smart_account(addr)?
@@ -1108,6 +1080,9 @@ pub async fn submit_signed_invoke(
     // The secondary simulation consumes the remaining pre-submit budget.
     // An in-flight send and confirmation polling use their separate timeout.
     let pre_submit_budget = PreSubmitBudget::new(args.timeout);
+    // Network ID (sha256 of passphrase) for the checked rules and the
+    // auth-digest preimage.
+    let network_id = crate::managers::auth_entry::network_id_of(args.network_passphrase);
 
     // ── Step 1: rule locks and rule checks, before anything is simulated ──
     // `validate_submit_invoke_args` refused a submission naming a non-zero
@@ -1131,7 +1106,7 @@ pub async fn submit_signed_invoke(
             Vec::new(),
             CheckedSigningRules {
                 smart_account: auth_scaddr.clone(),
-                network_id: Sha256::digest(args.network_passphrase.as_bytes()).into(),
+                network_id,
                 rule_ids: vec![0],
             },
         ),
@@ -1170,24 +1145,16 @@ pub async fn submit_signed_invoke(
     let sim_envelope = tx_for_simulate
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("to_envelope failed: {e:?}")))?;
-    let mut sim_response = bound_pre_submit_stage(
+    let simulate_failure =
+        |e: stellar_rpc_client::Error| format!("simulate_transaction_envelope failed: {e}");
+    let mut sim_response = simulate_within_budget(
+        &server,
+        &sim_envelope,
         pre_submit_budget,
         "simulate_initial",
-        "auth_payload",
-        stellar_agent_network::retry::retry_preflight_busy(
-            Some(pre_submit_budget.deadline),
-            || server.simulate_transaction_envelope(&sim_envelope, None),
-        ),
+        simulate_failure,
     )
-    .await?
-    .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-            auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
-        }
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            pre_submit_budget.elapsed("simulate_initial", "auth_payload")
-        }
-    })?;
+    .await?;
 
     // ── Step 3 continued: ledger witness + Option<*Check> dispatch ────────────
     //
@@ -1205,24 +1172,14 @@ pub async fn submit_signed_invoke(
     // All response validation below consumes the accepted response in full.
     validate_latest_ledger(sim_response.latest_ledger)?;
     if simulation_witness.is_behind(sim_response.latest_ledger) {
-        sim_response = bound_pre_submit_stage(
+        sim_response = simulate_within_budget(
+            &server,
+            &sim_envelope,
             pre_submit_budget,
             "simulate_recovery",
-            "auth_payload",
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || server.simulate_transaction_envelope(&sim_envelope, None),
-            ),
+            simulate_failure,
         )
-        .await?
-        .map_err(|e| match e {
-            stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-                auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
-            }
-            stellar_agent_network::retry::BusyRetryError::Expired => {
-                pre_submit_budget.elapsed("simulate_recovery", "auth_payload")
-            }
-        })?;
+        .await?;
         validate_latest_ledger(sim_response.latest_ledger)?;
     }
     simulation_witness.check_simulation_height(sim_response.latest_ledger)?;
@@ -1238,10 +1195,10 @@ pub async fn submit_signed_invoke(
     // ── Step 4: Cross-RPC trust-anchor check ─────────────────────────────────
     // When multicall_check.is_some(), dispatch to the cross-RPC WASM-hash +
     // simulate comparators (4-way equality):
-    //   (a) cross_rpc_compare_wasm_hashes — verifies registry SHA, primary RPC
+    //   (a) cross_rpc_compare_wasm_hashes verifies that registry SHA, primary RPC
     //       on-chain hash, secondary RPC on-chain hash, and MULTICALL_WASM_SHA256
     //       binary const are byte-exactly equal.
-    //   (b) cross_rpc_compare_simulate_responses — verifies both RPCs produce
+    //   (b) cross_rpc_compare_simulate_responses verifies that both RPCs produce
     //       identical simulation results for the multicall invocation by
     //       re-simulating on the secondary RPC and comparing responses.
     //
@@ -1258,8 +1215,12 @@ pub async fn submit_signed_invoke(
                 phase: "build",
                 redacted_reason: format!(
                     "MulticallCheck network_passphrase mismatch: check={}, submission={}",
-                    &mc.network_passphrase[..8.min(mc.network_passphrase.len())],
-                    &args.network_passphrase[..8.min(args.network_passphrase.len())],
+                    &mc.network_passphrase[..mc
+                        .network_passphrase
+                        .floor_char_boundary(PASSPHRASE_PREFIX_BYTES)],
+                    &args.network_passphrase[..args
+                        .network_passphrase
+                        .floor_char_boundary(PASSPHRASE_PREFIX_BYTES)],
                 ),
                 post_submit_kind: None,
             });
@@ -1488,9 +1449,6 @@ pub async fn submit_signed_invoke(
     };
     let signature_expiration_ledger = ledger_bound.signature_expiration_ledger()?;
 
-    // Network ID (sha256 of passphrase) for the auth-digest preimage.
-    let network_id: [u8; 32] = Sha256::digest(args.network_passphrase.as_bytes()).into();
-
     // A singleton `auth_rule_ids` list is replicated to every invocation context.
     // The caller must choose a rule valid for every context receiving that ID.
     // An explicit list passes through unchanged and must contain one ID per context.
@@ -1538,7 +1496,7 @@ pub async fn submit_signed_invoke(
 
     ledger_bound.ensure_fresh(pre_submit_budget)?;
     // Every partial and delegated nonce is fixed before admission.
-    let (quorum_plan, single_plan, subjects) = if let Some(authz) = args.authorization {
+    let (signing_plan, subjects) = if let Some(authz) = args.authorization {
         if invoke.contract_address != auth_scaddr || !signed_root.sub_invocations.is_empty() {
             return Err(SaError::AuthEntryConstructionFailed {
                 stage: "quorum_external_contract_guard",
@@ -1565,7 +1523,7 @@ pub async fn submit_signed_invoke(
         .await
         .map_err(|failure| quorum_failure_error(failure, args.op_label))?;
         let subjects = quorum.intent_subjects();
-        (Some(quorum), None, subjects)
+        (SigningPlan::Quorum(quorum), subjects)
     } else {
         let mut partial: PartialSorobanAuthorizationEntry =
             build_authorization_entry_with_sub_invocations(
@@ -1608,7 +1566,14 @@ pub async fn submit_signed_invoke(
             )
             .map_err(|field| SaError::IntentBindingMismatch { field })?,
         ];
-        let nonce = if rule_signer.is_none() {
+        let plan = if let Some((signer, verifier)) = &rule_signer {
+            SigningPlan::SingleExternal {
+                checked: checked_rules,
+                partial,
+                signer,
+                verifier,
+            }
+        } else {
             use rand_core::RngCore as _;
             let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
             let root = crate::managers::auth_entry::delegated_g_key_invocation(
@@ -1622,11 +1587,13 @@ pub async fn submit_signed_invoke(
                 IntentSubject::account_key(&address, nonce, signature_expiration_ledger, &root)
                     .map_err(|field| SaError::IntentBindingMismatch { field })?,
             );
-            Some(nonce)
-        } else {
-            None
+            SigningPlan::SingleDelegated {
+                checked: checked_rules,
+                partial,
+                nonce,
+            }
         };
-        (None, Some((checked_rules, partial, nonce)), subjects)
+        (plan, subjects)
     };
     let host_bytes = args
         .host_function
@@ -1657,21 +1624,25 @@ pub async fn submit_signed_invoke(
     let gate = SigningGate::new(proof);
     let signing_result = async {
         ledger_bound.ensure_fresh(pre_submit_budget)?;
-        let auth_entries = if let Some(quorum) = &quorum_plan {
-            sign_quorum_plan_within_budget(
-                quorum,
+        let auth_entries = match signing_plan {
+            SigningPlan::Quorum(quorum) => sign_quorum_plan_within_budget(
+                &quorum,
                 &quorum_signer_refs,
                 &gate,
                 Some(pre_submit_budget),
             )
             .await
-            .map_err(|failure| quorum_failure_error(failure, args.op_label))?
-        } else if let Some((checked, partial, nonce)) = single_plan {
-            if let Some((resolved, verifier)) = &rule_signer {
+            .map_err(|failure| quorum_failure_error(failure, args.op_label))?,
+            SigningPlan::SingleExternal {
+                checked,
+                partial,
+                signer,
+                verifier,
+            } => {
                 let mixed_signers = [crate::managers::auth_entry::MixedSigner {
-                    signer: resolved,
+                    signer,
                     kind: crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 {
-                        verifier: (*verifier).clone(),
+                        verifier: verifier.clone(),
                     },
                 }];
                 collect_mixed_signer_entries_within_budget(
@@ -1684,7 +1655,12 @@ pub async fn submit_signed_invoke(
                     Some(pre_submit_budget),
                 )
                 .await?
-            } else {
+            }
+            SigningPlan::SingleDelegated {
+                checked,
+                partial,
+                nonce,
+            } => {
                 let signed = complete_authorization_entry_within_budget(
                     &gate,
                     checked,
@@ -1695,7 +1671,7 @@ pub async fn submit_signed_invoke(
                 .await?;
                 let delegated = build_and_sign_delegated_g_key_entry(
                     &gate,
-                    nonce.ok_or(SaError::IntentBindingMismatch { field: "plan" })?,
+                    nonce,
                     &auth_scaddr,
                     &partial.auth_digest,
                     signature_expiration_ledger,
@@ -1706,26 +1682,13 @@ pub async fn submit_signed_invoke(
                 .await?;
                 vec![signed, delegated]
             }
-        } else {
-            return Err(SaError::IntentBindingMismatch { field: "plan" });
         };
         // ── Simulation-audit fingerprint capture ─────────────────────────────────
-        // Capture the expected fingerprint after the auth entries are built.
-        // The later check compares the assembled invocation with the simulation.
-        //
-        // Inside submit_signed_invoke there is no sign→submit substitution boundary:
-        // auth_entries is built here, threaded into build_signed_invoke_envelope,
-        // and the resulting envelope is never sourced from outside.  The guard
-        // enforces the byte-identity invariant at runtime: if a future refactor
-        // mutates auth_entries between this capture point and the
-        // build_signed_invoke_envelope call, the tripwire fires loudly rather than
-        // silently producing a bad submission.
-        //
-        // The WalletConnect-host / MCP external-submit boundary is the real
-        // TOCTOU-protected surface where a pre-signed blob arrives from outside
-        // the wallet's own build path.  Not yet supported: wiring
-        // verify_auth_entries_unchanged at that entry point.
-        let c7_expected_fp =
+        // The fingerprint of the signed auth entries, captured before they are
+        // threaded into `build_signed_invoke_envelope`. After signing, the
+        // byte-identity check below compares it with the auth entries of the
+        // signed envelope.
+        let expected_auth_fp =
             stellar_agent_network::simulation_audit::AuthEntryFingerprint::from_entries(
                 &auth_entries,
             )
@@ -1806,10 +1769,10 @@ pub async fn submit_signed_invoke(
             redacted_reason: format!("{} envelope signing failed: {e}", args.op_label),
         })?;
 
-        Ok::<_, SaError>((final_signed_xdr, c7_expected_fp))
+        Ok::<_, SaError>((final_signed_xdr, expected_auth_fp))
     }
     .await;
-    let (final_signed_xdr, c7_expected_fp) = match signing_result {
+    let (final_signed_xdr, expected_auth_fp) = match signing_result {
         Ok(value) => value,
         Err(error) => {
             cancel_unexposed_admission(&args.admission, &gate).await;
@@ -1817,23 +1780,15 @@ pub async fn submit_signed_invoke(
         }
     };
 
-    // ── Byte-identity invariant tripwire ─────────────────────────────────────
-    // Verify that the just-built final_signed_xdr carries exactly the auth
-    // entries we captured above.  See the capture-point comment for the honest
-    // scope of this check: it is an internal invariant assertion, NOT a
-    // live-intermediary TOCTOU gate.
-    //
-    // A mismatch here indicates a refactor re-ordered, re-serialised, or mutated
-    // auth entries between capture and build.  On mismatch the tripwire returns
-    // SaError::AuthMismatch; the caller's sa_error_to_invocation_result arm
-    // surfaces this as SaInvocationResult::PreSubmissionRefused.  The dedicated
-    // EventKind::SubmissionAuthMismatch event is emitted at the external-submit
-    // boundary when that entry point lands; this path is audit-silent
-    // by design (see module-level doc of this file). The
-    // EventKind::SubmissionAuthMismatch event emission at the external-submit
-    // boundary is not yet implemented.
+    // ── Byte-identity invariant check ────────────────────────────────────────
+    // Compares the auth entries of the signed envelope with the fingerprint
+    // captured before the envelope was built. A mismatch returns
+    // SaError::AuthMismatch, which the caller's sa_error_to_invocation_result
+    // arm surfaces as SaInvocationResult::PreSubmissionRefused; this path emits
+    // no audit row (see the module-level doc of this file). Any other
+    // verification error returns SaError::DeploymentFailed at phase `submit`.
     stellar_agent_network::simulation_audit::verify_auth_entries_unchanged(
-        &c7_expected_fp,
+        &expected_auth_fp,
         &final_signed_xdr,
     )
     .map_err(|wallet_err| {
@@ -1855,12 +1810,8 @@ pub async fn submit_signed_invoke(
                 };
             }
         };
-        // Redaction computed lazily — only on the cold mismatch path.
-        let smart_account_redacted = stellar_agent_core::observability::redact_strkey_first5_last5(
-            &scaddress_to_strkey(&target_contract_scaddr).unwrap_or_else(|_| "unknown".to_owned()),
-        );
         tracing::warn!(
-            smart_account = %smart_account_redacted,
+            smart_account = %redact_strkey_first5_last5(args.target_contract),
             reason = %reason.label(),
             op_label = %args.op_label,
             "simulation-audit tripwire fired: auth-entry fingerprint mismatch \
@@ -1873,10 +1824,7 @@ pub async fn submit_signed_invoke(
     if args.emit_observability_logs {
         let op = args.op_label;
         info!(
-            smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(
-                &scaddress_to_strkey(&target_contract_scaddr)
-                    .unwrap_or_else(|_| "unknown".to_owned())
-            ),
+            smart_account = %redact_strkey_first5_last5(args.target_contract),
             op_label = %op,
             "{op}: submitting transaction",
         );
@@ -1933,13 +1881,10 @@ pub async fn submit_signed_invoke(
     // Record the confirmed sequence for this source account so a later build
     // in this same process (e.g. the next DeFi submit for the same signer)
     // can wait out avoidable read-after-write propagation lag.
-    // `source_view.sequence_number` is the PRE-submit value fetched at Step 1
-    // (via the catch-up-aware fetch above); the submitted envelope's sequence
-    // is that value plus one, mirroring the MCP classic-verb tool layer's own
-    // `record_confirmed(&args.source, source_sequence + 1)` call.
+    // `sequence` is the submitted envelope's sequence: the pre-submit value
+    // fetched at Step 1 (via the catch-up-aware fetch above) plus one.
     if let Some(hook) = args.sequence_floor {
-        hook.record_confirmed(&source_pubkey_strkey, source_view.sequence_number + 1)
-            .await;
+        hook.record_confirmed(&source_pubkey_strkey, sequence).await;
     }
 
     // ── Step 7: Return ────────────────────────────────────────────────────────
@@ -1950,6 +1895,62 @@ pub async fn submit_signed_invoke(
         tx_hash: submission.tx_hash,
         ledger: submission.ledger,
     })
+}
+
+/// Simulates `envelope` on `server` as the pre-submit stage `stage` of
+/// `budget`.
+///
+/// A busy endpoint is retried until the deadline. An elapsed deadline refuses
+/// as [`PreSubmitBudget::elapsed`] at stage `auth_payload`; an RPC failure
+/// refuses with [`SaError::AuthEntryConstructionFailed`] at stage
+/// `auth_payload`, with the reason `rpc_failure` gives it.
+pub(crate) async fn simulate_within_budget(
+    server: &Client,
+    envelope: &stellar_xdr::TransactionEnvelope,
+    budget: PreSubmitBudget,
+    stage: &'static str,
+    rpc_failure: impl FnOnce(stellar_rpc_client::Error) -> String,
+) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+    bound_pre_submit_stage(
+        budget,
+        stage,
+        "auth_payload",
+        stellar_agent_network::retry::retry_preflight_busy(Some(budget.deadline), || {
+            server.simulate_transaction_envelope(envelope, None)
+        }),
+    )
+    .await?
+    .map_err(|e| match e {
+        stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                redacted_reason: rpc_failure(e),
+            }
+        }
+        stellar_agent_network::retry::BusyRetryError::Expired => {
+            budget.elapsed(stage, "auth_payload")
+        }
+    })
+}
+
+/// The signatures a submission collects, fixed before admission.
+enum SigningPlan<'s, 'k> {
+    /// The planned quorum signs.
+    Quorum(crate::managers::authorization::QuorumPlan),
+    /// The external Ed25519 rule signer signs the partial entry.
+    SingleExternal {
+        checked: CheckedSigningRules,
+        partial: PartialSorobanAuthorizationEntry,
+        signer: &'s ResolvedKeySigner<'k>,
+        verifier: &'s ScAddress,
+    },
+    /// The source key signs the partial entry and the delegated G-key entry
+    /// with the frozen `nonce`.
+    SingleDelegated {
+        checked: CheckedSigningRules,
+        partial: PartialSorobanAuthorizationEntry,
+        nonce: i64,
+    },
 }
 
 /// Runs the checks of a submission that read a ledger height, against the
@@ -2048,15 +2049,8 @@ pub(crate) fn map_sent_by_error(
     }
 }
 
-/// Maps a submit-layer failure into the smart-account error surface.
-///
-/// A submission whose outcome is unknown, and one refused because it could not
-/// be recorded, keep their own wire code and their identifiers: the caller's
-/// next step is to reconcile a transaction hash, and a generic deployment
-/// failure would send it to rebuild and re-submit instead. A policy denial
-/// keeps the criterion's own code for the same reason. A mainnet refusal keeps
-/// the canonical `network.mainnet_write_forbidden` code. Every other failure is
-/// a deployment failure at the submit phase.
+/// Maps a signing-admission failure into the smart-account error surface, as
+/// [`map_submit_error`] maps a failure with no signed transaction.
 pub(crate) fn map_admission_error(
     error: &stellar_agent_core::WalletError,
     op_label: &'static str,
@@ -2085,6 +2079,15 @@ fn quorum_failure_error(failure: QuorumFailure, op_label: &str) -> SaError {
     }
 }
 
+/// Maps a submit-layer failure into the smart-account error surface.
+///
+/// A submission whose outcome is unknown, and one refused because it could not
+/// be recorded, keep their own wire code and their identifiers: the caller's
+/// next step is to reconcile a transaction hash, and a generic deployment
+/// failure would send it to rebuild and re-submit instead. A policy denial
+/// keeps the criterion's own code for the same reason. A mainnet refusal keeps
+/// the canonical `network.mainnet_write_forbidden` code. Every other failure is
+/// a deployment failure at the submit phase.
 pub(crate) fn map_submit_error(
     error: &stellar_agent_core::error::WalletError,
     op_label: &'static str,
@@ -2424,6 +2427,9 @@ pub(crate) fn check_invoke_address_forms(host_function: &HostFunction) -> Result
 /// - `pin_check.migrating_rule: Some(rule)`, which skips the rule's
 ///   verifier check, is accepted only when `auth_rule_ids` is exactly that
 ///   rule (stage `"migrating_rule_mismatch"`).
+/// - `ed25519_rule_signer` and `authorization` (the quorum path) select
+///   different auth-entry construction strategies and are mutually exclusive
+///   (stage `"ed25519_rule_signer_quorum_guard"`).
 ///
 /// # Errors
 ///
@@ -2486,6 +2492,16 @@ fn validate_submit_invoke_args(args: &SubmitInvokeArgs<'_>) -> Result<(), SaErro
             migrating_rule: None,
             ..
         }) => {}
+    }
+    if args.authorization.is_some() && args.ed25519_rule_signer.is_some() {
+        return Err(SaError::AuthEntryConstructionFailed {
+            stage: "ed25519_rule_signer_quorum_guard",
+            redacted_reason: format!(
+                "{}: ed25519_rule_signer and authorization (quorum) are mutually exclusive; \
+                 a caller must supply at most one signing-path selector",
+                args.op_label
+            ),
+        });
     }
     Ok(())
 }
@@ -3350,7 +3366,7 @@ mod tests {
     /// point and envelope build, this test will fail loudly — surfacing the
     /// break here rather than as a mysterious production false-abort.
     #[test]
-    fn c7_auth_entry_byte_identity_round_trip() {
+    fn auth_entry_byte_identity_round_trip() {
         // Uses the workspace `stellar_xdr` types, a direct dependency of
         // stellar-agent-smart-account, so every value below shares one XDR
         // type family.
@@ -3430,11 +3446,11 @@ mod tests {
 
     // ── Ed25519RuleSigner: mutual-exclusivity guard ──────────────────────────
 
-    /// `submit_signed_invoke` refuses immediately — before any network I/O —
+    /// `submit_signed_invoke` refuses immediately, before any network I/O,
     /// when a caller supplies both `authorization` (quorum) and
-    /// `ed25519_rule_signer`. The guard is the first statement in the
-    /// function body, ahead of the required-check loop and every `.await`
-    /// that touches the network, so this test drives the real production
+    /// `ed25519_rule_signer`. The guard runs in `validate_submit_invoke_args`,
+    /// ahead of the required-check loop and every `.await` that touches the
+    /// network, so this test drives the real production
     /// function (not a stand-in) without a live RPC endpoint: `primary_rpc_url`
     /// is a URL that is never dialed.
     #[tokio::test]
@@ -4218,7 +4234,29 @@ mod tests {
             multicall: bool,
             timeout: Duration,
         ) -> Result<SubmitInvokeResult, SaError> {
+            submit_on_path(
+                primary,
+                secondary,
+                multicall.then_some(TESTNET_PASSPHRASE),
+                timeout,
+                None,
+                false,
+            )
+            .await
+        }
+
+        /// Submits on the multicall path with a check built for
+        /// `check_passphrase`, or on the single path when it is `None`.
+        async fn submit_on_path(
+            primary: &str,
+            secondary: &str,
+            check_passphrase: Option<&str>,
+            timeout: Duration,
+            sequence_floor: Option<&dyn stellar_agent_network::SequenceFloorHook>,
+            emit_observability_logs: bool,
+        ) -> Result<SubmitInvokeResult, SaError> {
             let target = wallet_strkey();
+            let multicall = check_passphrase.is_some();
             let path = if multicall {
                 SigningPath::Multicall
             } else {
@@ -4248,14 +4286,121 @@ mod tests {
                     .timeout(timeout)
                     .op_label("busy_submit")
                     .required_checks(if multicall { &["multicall"][..] } else { &[] })
-                    .maybe_multicall_check(multicall.then(|| MulticallCheck {
+                    .maybe_multicall_check(check_passphrase.map(|passphrase| MulticallCheck {
                         registry_entry_address: target.clone(),
                         registry_entry_wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
-                        network_passphrase: TESTNET_PASSPHRASE.to_owned(),
+                        network_passphrase: passphrase.to_owned(),
                     }))
+                    .maybe_sequence_floor(sequence_floor)
+                    .emit_observability_logs(emit_observability_logs)
                     .build(),
             )
             .await
+        }
+
+        /// A multicall check built for another network is refused at Step 4,
+        /// showing each passphrase's first 8 bytes cut down to a character
+        /// boundary.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_multicall_check_for_another_network_shows_both_passphrase_prefixes() {
+            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _guard_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let primary = endpoint(LEDGER).start().await;
+            let secondary = endpoint(LEDGER).start().await;
+            // Byte 8 falls inside the two-byte `é` (bytes 7 and 8).
+            let result = submit_on_path(
+                &primary.uri(),
+                &second_loopback_host(&secondary.uri()),
+                Some("Test SD\u{e9} Network"),
+                Duration::from_secs(30),
+                None,
+                false,
+            )
+            .await;
+            let Err(SaError::MulticallFailed {
+                phase: "build",
+                redacted_reason,
+                post_submit_kind: None,
+            }) = &result
+            else {
+                panic!("a check for another network is refused: {result:?}")
+            };
+            assert_eq!(
+                redacted_reason,
+                "MulticallCheck network_passphrase mismatch: check=Test SD, submission=Test SDF"
+            );
+            assert!(primary.sent().is_empty());
+        }
+
+        /// The floor hook's records, in call order.
+        #[derive(Default)]
+        struct RecordingFloor(Mutex<Vec<(String, i64)>>);
+
+        #[async_trait]
+        impl stellar_agent_network::SequenceFloorHook for RecordingFloor {
+            async fn floor(&self, _: &str) -> Option<i64> {
+                None
+            }
+
+            async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((account_id.to_owned(), consumed_sequence));
+            }
+        }
+
+        /// A confirmed submission records the source account and the sequence
+        /// of the sent envelope in the floor hook, and logs the smart account
+        /// cut to its first and last 5 characters.
+        #[test]
+        #[serial_test::serial]
+        fn a_confirmed_submission_records_its_sequence_in_the_floor_hook() {
+            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _guard_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let floor = RecordingFloor::default();
+            let mut outcome = None;
+            let logs = stellar_agent_test_support::with_captured_logs(|| {
+                outcome = Some(runtime.block_on(async {
+                    let primary = endpoint(LEDGER).start().await;
+                    let secondary = endpoint(LEDGER).start().await;
+                    let result = submit_on_path(
+                        &primary.uri(),
+                        &second_loopback_host(&secondary.uri()),
+                        None,
+                        Duration::from_secs(30),
+                        Some(&floor as &dyn stellar_agent_network::SequenceFloorHook),
+                        true,
+                    )
+                    .await;
+                    (result, primary.sent())
+                }));
+            });
+            let (result, sent) = outcome.unwrap();
+            assert!(result.is_ok(), "{result:?}");
+            let [TransactionEnvelope::Tx(envelope)] = sent.as_slice() else {
+                panic!("one sent v1 envelope")
+            };
+            assert_eq!(
+                *floor.0.lock().unwrap(),
+                [(account_id_for_seed(SEED), envelope.tx.seq_num.0)]
+            );
+            assert!(
+                logs.contains(&format!(
+                    "busy_submit: submitting transaction smart_account={} op_label=busy_submit",
+                    stellar_agent_core::observability::redact_strkey_first5_last5(&wallet_strkey())
+                )),
+                "{logs}"
+            );
         }
 
         #[tokio::test]

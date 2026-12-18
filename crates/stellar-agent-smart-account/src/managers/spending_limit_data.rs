@@ -11,7 +11,7 @@
 //! `SpendingLimitData` and `SpendingEntry` are soroban-sdk `#[contracttype]`
 //! structs. Each encodes to `ScVal::Map` with one entry per field, keyed by
 //! `ScVal::Symbol(field_name)`, in ascending byte-lexicographic key order (the
-//! soroban host's ScMap validity rule — the same convention documented in
+//! soroban host's ScMap validity rule, the same convention documented in
 //! `crate::spending_limit_policy::build_spending_limit_install_param`):
 //!
 //! - `SpendingLimitData`: `cached_total_spent`, `period_ledgers`,
@@ -20,7 +20,7 @@
 //! - `SpendingEntry`: `amount`, `ledger_sequence`.
 //!
 //! [`decode_spending_limit_data`] scans map entries by key regardless of
-//! position, so it does not depend on this ordering for correctness — the
+//! position, so it does not depend on this ordering for correctness. The
 //! ordering is documented here only because it is what a hand-built test
 //! fixture or a `stellar-xdr` CLI dump will show.
 //!
@@ -64,7 +64,7 @@ pub struct SpendingLimitData {
     /// History of spending transactions with their ledger sequences.
     ///
     /// `get_spending_limit_data` performs no eviction on read
-    /// (`spending_limit.rs:175-192`, SHA `a9c4216`) — eviction runs lazily
+    /// (`spending_limit.rs:175-192`, SHA `a9c4216`); eviction runs lazily
     /// inside `enforce` (`spending_limit.rs:250`), so this history may
     /// contain entries already outside the rolling window. Use
     /// [`compute_spending_window`] to derive the in-window subset.
@@ -231,9 +231,9 @@ fn decode_u32_field(val: &ScVal, field_name: &'static str) -> Result<u32, SaErro
 
 /// Reconstructs an `i128` from its `Int128Parts { hi, lo }` split.
 ///
-/// `value == ((hi as i128) << 64) | (lo as i128)` — the same reconstruction
+/// `value == ((hi as i128) << 64) | (lo as i128)`, the reconstruction
 /// [`crate::spending_limit_policy::build_spending_limit_install_param`]'s
-/// tests already round-trip in the opposite (encode) direction.
+/// tests round-trip in the opposite (encode) direction.
 fn i128_from_parts(parts: &Int128Parts) -> i128 {
     (i128::from(parts.hi) << 64) | i128::from(parts.lo)
 }
@@ -262,7 +262,7 @@ fn missing_field_err(field_name: &'static str) -> SaError {
 /// [`compute_spending_window`]. Forward ledger movement past that point only
 /// grows headroom (older entries fall out of the window through eviction);
 /// an intervening spend, however, shrinks it. `remaining` is therefore an
-/// estimate, not a guarantee — a transfer sized against a stale snapshot can
+/// estimate, not a guarantee: a transfer sized against a stale snapshot can
 /// still fail on-chain with `SpendingLimitError::SpendingLimitExceeded`
 /// (code 3221).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,12 +285,12 @@ pub struct SpendingWindow {
 /// `a9c4216`): the contract evicts an entry when
 /// `entry.ledger_sequence <= current_ledger.saturating_sub(period_ledgers)`,
 /// so an entry counts toward `in_window_spent` iff
-/// `entry.ledger_sequence > current_ledger.saturating_sub(period_ledgers)`
-/// — the strict-greater-than complement of the eviction condition.
+/// `entry.ledger_sequence > current_ledger.saturating_sub(period_ledgers)`,
+/// the strict-greater-than complement of the eviction condition.
 ///
 /// Deliberately ignores `data.cached_total_spent`: `get_spending_limit_data`
-/// performs no eviction on read (`spending_limit.rs:175-192`, SHA `a9c4216`
-/// — eviction runs lazily inside `enforce`, `spending_limit.rs:250`), so
+/// performs no eviction on read (`spending_limit.rs:175-192`, SHA `a9c4216`;
+/// eviction runs lazily inside `enforce`, `spending_limit.rs:250`), so
 /// `cached_total_spent` can include entries that have already fallen outside
 /// the rolling window. Summing the in-window entries directly avoids
 /// surfacing that stale total.

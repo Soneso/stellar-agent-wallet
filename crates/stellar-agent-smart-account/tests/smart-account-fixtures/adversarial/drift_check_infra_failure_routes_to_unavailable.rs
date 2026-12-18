@@ -11,7 +11,9 @@
 //!
 //! When the policy drift re-fetch hits a cross-RPC divergence error, the signing
 //! path must route to `DriftCheckUnavailable` rather than reporting `WasmHashDrift`,
-//! because no concrete drift row was emitted.
+//! because no concrete drift row was emitted. When both endpoints agree on an
+//! executable the pin does not hold, the path reports `WasmHashDrift` and the
+//! assertion row carries `failure:policy_hash_drift`.
 
 #![cfg(feature = "test-helpers")]
 
@@ -28,7 +30,9 @@ use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_smart_account::managers::auth_entry::PartialSorobanAuthorizationEntry;
 use stellar_agent_smart_account::managers::auth_entry::test_helpers::partial_authorization_entry;
-use stellar_agent_smart_account::managers::credentials::{CredentialsError, CredentialsManager};
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsError, CredentialsManager, SignWithPasskeyOutcome,
+};
 use stellar_xdr::{ContractId, Hash, LedgerKey, Limits, ReadXdr, ScAddress};
 use wiremock::{
     Mock, MockServer, Request, Respond, ResponseTemplate,
@@ -123,9 +127,16 @@ impl Respond for SequencedLedgerResponder {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
+/// Signs over a rule whose one policy is pinned at [`KNOWN_WASM_HASH`] while
+/// the primary and the secondary endpoint report `primary_hash` and
+/// `secondary_hash` as its executable; returns the result and the audit rows.
+async fn sign_with_live_policy(
+    primary_hash: [u8; 32],
+    secondary_hash: [u8; 32],
+) -> (
+    Result<SignWithPasskeyOutcome, CredentialsError>,
+    Vec<AuditEntry>,
+) {
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let (audit_writer, audit_log_path, dir) = tmp_audit_writer();
     let smart_account_strkey = format!("{}", stellar_strkey::Contract([0u8; 32]));
@@ -167,15 +178,14 @@ async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
     let context_rule_response = build_simulate_response(&context_rule_xdr);
 
     // The drift check reads the rule from the primary, then the policy's
-    // instance from each endpoint; the endpoints disagree on the policy's
-    // executable. The comparison's reads would follow; the refusal ends the
-    // check first. A ledger read past the first per endpoint fails the
-    // responder's range assertion.
+    // instance from each endpoint. The comparison's reads would follow; a
+    // refusal ends the check first. A ledger read past the first per endpoint
+    // fails the responder's range assertion.
     let primary = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(SequencedLedgerResponder::new(
-            vec![KNOWN_WASM_HASH],
+            vec![primary_hash],
             vec![context_rule_response.clone()],
         ))
         .mount(&primary)
@@ -185,7 +195,7 @@ async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(SequencedLedgerResponder::new(
-            vec![UNKNOWN_WASM_HASH],
+            vec![secondary_hash],
             vec![context_rule_response],
         ))
         .mount(&secondary)
@@ -212,6 +222,14 @@ async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
             true, // accept_single_verifier: bypass diversification (fixture tests drift infra)
         )
         .await;
+    (result, verified_audit_entries(&audit_writer))
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
+    // The endpoints disagree on the policy's executable.
+    let (result, entries) = sign_with_live_policy(KNOWN_WASM_HASH, UNKNOWN_WASM_HASH).await;
 
     match &result {
         Err(CredentialsError::DriftCheckUnavailable { source }) => assert!(
@@ -226,7 +244,6 @@ async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
         }
     }
 
-    let entries = verified_audit_entries(&audit_writer);
     assert!(
         !entries.iter().any(|entry| matches!(
             entry.event_kind,
@@ -241,4 +258,24 @@ async fn policy_rpc_divergence_routes_to_drift_check_unavailable() {
         )),
         "PasskeyAssertion(failure:drift_check_unavailable) row must be emitted"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn policy_drift_records_the_policy_drift_tag() {
+    // Both endpoints agree on an executable the pin does not hold.
+    let (result, entries) = sign_with_live_policy(UNKNOWN_WASM_HASH, UNKNOWN_WASM_HASH).await;
+    assert!(
+        matches!(&result, Err(CredentialsError::WasmHashDrift { source })
+        if matches!(source.as_ref(), stellar_agent_smart_account::SaError::PolicyHashDrift { rule_id: RULE_ID, .. })),
+        "{result:?}"
+    );
+    let tags: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event_kind {
+            EventKind::PasskeyAssertion { result, .. } => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, ["failure:policy_hash_drift"]);
 }

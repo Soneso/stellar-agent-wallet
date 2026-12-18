@@ -1,8 +1,8 @@
 //! Deployed-contract registry (`<canonical_data_root>/networks.toml`).
 //!
 //! Maps Stellar network passphrases to the wallet's per-network deployed
-//! contracts — the WebAuthn verifier, the Ed25519 verifier, and the
-//! spending-limit policy — together with their vendored WASM SHA-256
+//! contracts (the WebAuthn verifier, the Ed25519 verifier, and the
+//! spending-limit policy) together with their vendored WASM SHA-256
 //! fingerprints.  Backed by a TOML file at the OS-conventional data root (see
 //! [`stellar_agent_core::profile::schema::canonical_data_root`]),
 //! overridable via `STELLAR_AGENT_NETWORKS_TOML` for tests and non-standard
@@ -15,8 +15,8 @@
 //! TOML fields are all optional with `#[serde(default, skip_serializing_if =
 //! "Option::is_none")]`, so:
 //!
-//! - TOML written before the schema was widened (WebAuthn-only, carrying the
-//!   three `webauthn_verifier_*` fields) parses unchanged.
+//! - A WebAuthn-only TOML entry carrying only the three `webauthn_verifier_*`
+//!   fields parses unchanged.
 //! - A network entry with only an Ed25519 verifier, only a spending-limit
 //!   policy, or any subset is representable; absent slots are omitted from the
 //!   serialised output rather than written as explicit nulls.
@@ -24,11 +24,11 @@
 //!
 //! # Key types
 //!
-//! - [`VerifierRegistry`] — the registry itself; load with [`VerifierRegistry::open`],
+//! - [`VerifierRegistry`]: the registry itself; load with [`VerifierRegistry::open`],
 //!   mutate with the `record_*` methods, persist with [`VerifierRegistry::persist`].
 //! - [`WebAuthnVerifierEntry`] / [`Ed25519VerifierEntry`] /
-//!   [`SpendingLimitPolicyEntry`] — the three per-network contract records.
-//! - [`RecordOutcome`] — result of a `record_*` call.
+//!   [`SpendingLimitPolicyEntry`]: the three per-network contract records.
+//! - [`RecordOutcome`]: result of a `record_*` call.
 //!
 //! # Invariants enforced
 //!
@@ -242,7 +242,7 @@ pub struct WeightedThresholdPolicyEntry {
 /// Each contract slot is independently optional: a network may have only a
 /// WebAuthn verifier, only an Ed25519 verifier, only a spending-limit policy,
 /// any combination, or none.  This is the load-bearing part of the additive
-/// schema — a network entry is representable with any subset present.
+/// schema: a network entry is representable with any subset present.
 #[derive(Debug, Clone, Default)]
 struct NetworkRecord {
     /// Deployed WebAuthn verifier, if any.
@@ -284,8 +284,8 @@ struct RegistryFile {
 /// contract fields at the same TOML level).  Every field is optional with
 /// `#[serde(default, skip_serializing_if = "Option::is_none")]`, so:
 ///
-/// - TOML written before the schema widening (WebAuthn-only, with the three
-///   `webauthn_verifier_*` fields present) parses unchanged.
+/// - A WebAuthn-only TOML entry with only the three `webauthn_verifier_*`
+///   fields present parses unchanged.
 /// - A network entry with only an Ed25519 verifier, only a spending-limit
 ///   policy, or any subset is representable, and absent contract slots are
 ///   omitted from the serialised output rather than written as explicit nulls.
@@ -470,7 +470,7 @@ impl From<NetworkEntry> for NetworkRecord {
 ///
 /// # Thread safety
 ///
-/// `VerifierRegistry` is not `Sync` — it is intended for use from a single operator
+/// `VerifierRegistry` is not `Sync`; it is intended for use from a single operator
 /// CLI invocation.  Concurrent mutation across threads or processes is not supported;
 /// the TOML file is NOT protected by an advisory lock.
 ///
@@ -501,16 +501,16 @@ impl VerifierRegistry {
     ///
     /// # Default path resolution
     ///
-    /// `<canonical_data_root>/networks.toml` — see
+    /// `<canonical_data_root>/networks.toml` (see
     /// [`stellar_agent_core::profile::schema::canonical_data_root`] for the
-    /// per-platform root. The env-var `STELLAR_AGENT_NETWORKS_TOML` overrides
+    /// per-platform root). The env-var `STELLAR_AGENT_NETWORKS_TOML` overrides
     /// the platform default when set to a non-empty value.
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — the file exists but cannot be read.
-    /// - [`SaError::NetworksTomlParse`] — the file exists but contains invalid TOML.
-    /// - [`SaError::NetworksTomlIo`] — the default data directory cannot be
+    /// - [`SaError::NetworksTomlIo`]: the file exists but cannot be read.
+    /// - [`SaError::NetworksTomlParse`]: the file exists but contains invalid TOML.
+    /// - [`SaError::NetworksTomlIo`]: the default data directory cannot be
     ///   determined (home-dir resolution failure).
     ///
     /// # Panics
@@ -539,8 +539,8 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — the file exists but cannot be read.
-    /// - [`SaError::NetworksTomlParse`] — the file exists but contains invalid TOML.
+    /// - [`SaError::NetworksTomlIo`]: the file exists but cannot be read.
+    /// - [`SaError::NetworksTomlParse`]: the file exists but contains invalid TOML.
     ///
     /// # Panics
     ///
@@ -712,7 +712,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::WebAuthnVerifierSha256Drift`] — existing entry for this network uses a
+    /// - [`SaError::WebAuthnVerifierSha256Drift`]: existing entry for this network uses a
     ///   different `wasm_sha256`.
     ///
     /// # Panics
@@ -774,7 +774,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::Ed25519VerifierSha256Drift`] — existing Ed25519-verifier
+    /// - [`SaError::Ed25519VerifierSha256Drift`]: existing Ed25519-verifier
     ///   entry for this network uses a different `wasm_sha256`.
     ///
     /// # Panics
@@ -834,7 +834,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::SpendingLimitPolicySha256Drift`] — existing
+    /// - [`SaError::SpendingLimitPolicySha256Drift`] when an existing
     ///   spending-limit-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -895,7 +895,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::SimpleThresholdPolicySha256Drift`] — existing
+    /// - [`SaError::SimpleThresholdPolicySha256Drift`] when an existing
     ///   simple-threshold-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -941,7 +941,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::WeightedThresholdPolicySha256Drift`] — existing
+    /// - [`SaError::WeightedThresholdPolicySha256Drift`] when an existing
     ///   weighted-threshold-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -985,7 +985,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — any I/O failure during directory creation,
+    /// - [`SaError::NetworksTomlIo`]: any I/O failure during directory creation,
     ///   temp-file write, `fsync`, or rename.
     ///
     /// # Panics
@@ -1051,8 +1051,7 @@ impl VerifierRegistry {
 
 /// Returns the current wall-clock time as Unix milliseconds.
 ///
-/// Falls back to `0` if `SystemTime::now()` predates the Unix epoch (impossible in
-/// practice; guarded for forward-compat with no-std / mocked time environments).
+/// Falls back to `0` if the system clock predates the Unix epoch.
 fn unix_now_ms() -> u64 {
     unix_duration_to_ms(SystemTime::now().duration_since(UNIX_EPOCH))
 }
@@ -1076,7 +1075,7 @@ fn unix_duration_to_ms(duration: Result<Duration, std::time::SystemTimeError>) -
 ///
 /// A build with `test` or the `test-helpers` feature reads it through
 /// `sandboxed::read_override`, which accepts only a path inside a marked
-/// sandbox. Every other build reads it through [`read_override`].
+/// sandbox. Every other build reads it through `read_override`.
 pub(crate) fn networks_toml_override() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-helpers"))]
     use sandboxed::read_override;
@@ -1085,6 +1084,10 @@ pub(crate) fn networks_toml_override() -> Option<PathBuf> {
 
 /// Returns the non-empty value of [`STELLAR_AGENT_NETWORKS_TOML_ENV`] as a
 /// path, or `None` when the variable is unset, empty, or not valid Unicode.
+///
+/// Compiled in every build so the unit tests can reach it; a non-test build
+/// with the `test-helpers` feature reads through `sandboxed::read_override`
+/// instead and leaves this function unused.
 #[cfg_attr(feature = "test-helpers", allow(dead_code))]
 fn read_override() -> Option<PathBuf> {
     std::env::var(STELLAR_AGENT_NETWORKS_TOML_ENV)
@@ -1118,33 +1121,28 @@ mod sandboxed {
 ///
 /// 1. `STELLAR_AGENT_NETWORKS_TOML`, if set to a non-empty value, is used
 ///    verbatim in production; isolated builds honor it only inside a marked sandbox.
-/// 2. Otherwise, `<canonical_data_root>/networks.toml` — see
+/// 2. Otherwise, `<canonical_data_root>/networks.toml` (see
 ///    [`stellar_agent_core::profile::schema::canonical_data_root`] for the
-///    per-platform root.
+///    per-platform root).
 ///
 /// # Errors
 ///
 /// Returns [`SaError::NetworksTomlIo`] if the env-var override is unset (or
 /// empty) and the canonical data root cannot be determined.
 pub fn default_networks_toml_path() -> Result<PathBuf, SaError> {
-    let env_override =
-        networks_toml_override().and_then(|path| path.into_os_string().into_string().ok());
-    default_networks_toml_path_with_override(env_override.as_deref())
+    default_networks_toml_path_with_override(networks_toml_override())
 }
 
-/// Inner helper for [`default_networks_toml_path`] that takes the override
-/// as a pure parameter.
+/// Inner helper for [`default_networks_toml_path`] that takes the resolved
+/// override path directly.
 ///
-/// The override branch is unit-testable here without process-global env-var
-/// mutation, which is `unsafe fn` in Rust 2024 and incompatible with the
-/// crate's `#![forbid(unsafe_code)]`. The outer function reads the override
-/// through [`networks_toml_override`], which never returns an empty path,
-/// and forwards it.
+/// Returns `env_override` when present; otherwise resolves
+/// `<canonical_data_root>/networks.toml`.
 fn default_networks_toml_path_with_override(
-    env_override: Option<&str>,
+    env_override: Option<PathBuf>,
 ) -> Result<PathBuf, SaError> {
     if let Some(val) = env_override {
-        return Ok(PathBuf::from(val));
+        return Ok(val);
     }
 
     let root = stellar_agent_core::profile::schema::canonical_data_root().map_err(|_| {
@@ -1277,7 +1275,7 @@ mod tests {
     }
 
     /// `open_at()` on a non-existent path returns an empty registry; `persist()`
-    /// creates the file and sets the parent directory to mode `0700` on Unix.
+    /// creates the file with mode `0600` on Unix.
     #[test]
     fn open_creates_empty_registry_when_file_absent() {
         let (_guard, path) = temp_registry();
@@ -1295,23 +1293,18 @@ mod tests {
         reg.persist().expect("persist empty registry");
         assert!(path.exists(), "persist must create the file");
 
-        // Check parent dir permissions on Unix.
+        // Check persisted file permissions on Unix; newly-created parent
+        // directory mode `0700` is asserted by
+        // `persist_creates_parent_dir_with_mode_0700`.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let parent_meta = std::fs::metadata(path.parent().unwrap()).unwrap();
-            // The temp dir itself is created by `tempfile::tempdir()` with 0700;
-            // our `create_dir_0700` is called on the parent but the dir already exists.
-            // We assert the FILE permissions are 0600.
             let file_meta = std::fs::metadata(&path).unwrap();
             assert_eq!(
                 file_meta.permissions().mode() & 0o777,
                 0o600,
                 "persisted file must have mode 0600"
             );
-            // parent dir is the tempdir; mode may not be exactly 0700 due to tempfile
-            // crate defaults; we check ours at persist_file_perms_0600 instead.
-            let _ = parent_meta;
         }
     }
 
@@ -1452,8 +1445,8 @@ mod tests {
         "0e8da0ccff5c444520085ac1973d3c8023fdd04f727ee11ae7290a49dffbbaf5".to_owned()
     }
 
-    /// A pre-widening on-disk TOML fixture (WebAuthn-only, using the three
-    /// `webauthn_verifier_*` fields) still parses unchanged, and the WebAuthn
+    /// A WebAuthn-only TOML fixture carrying only the three
+    /// `webauthn_verifier_*` fields parses unchanged, and the WebAuthn
     /// entry is materialised while the Ed25519 / spending-limit slots are absent.
     #[test]
     fn legacy_webauthn_only_toml_parses_unchanged() {
@@ -1671,18 +1664,11 @@ mod tests {
 
     /// `default_networks_toml_path_with_override(Some(path))` returns the
     /// env-supplied path verbatim, bypassing canonical-root resolution.
-    ///
-    /// Tested via the inner `default_networks_toml_path_with_override(env_override)`
-    /// helper rather than `default_networks_toml_path()` directly so the test
-    /// does not need to mutate process-global env state — env-var mutation is
-    /// `unsafe fn` in Rust 2024 and incompatible with the crate's
-    /// `#![forbid(unsafe_code)]`.
     #[test]
     fn default_networks_toml_path_honours_env_override() {
         let (_guard, override_path) = temp_registry();
-        let override_str = override_path.to_str().expect("path must be utf-8");
 
-        let resolved = default_networks_toml_path_with_override(Some(override_str))
+        let resolved = default_networks_toml_path_with_override(Some(override_path.clone()))
             .expect("override path must resolve");
         assert_eq!(
             resolved, override_path,
@@ -1803,7 +1789,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        // Nested subdir does NOT exist yet — `persist()` must create it.
+        // Nested subdir does not exist yet; `persist()` must create it.
         let subdir = dir.path().join("nested-config");
         let path = subdir.join("networks.toml");
         assert!(!subdir.exists(), "pre-condition: subdir must not exist");

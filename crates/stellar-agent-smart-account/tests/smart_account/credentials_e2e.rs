@@ -768,5 +768,17 @@ async fn an_abandoned_registration_records_why() {
         assert!(mgr.list().unwrap().is_empty(), "nothing is registered");
         drop(writer);
         assert_eq!(passkey_statuses(&audit_path), [status], "{end:?}");
+        let ids: Vec<String> = verified_audit_entries_from_path(&audit_path)
+            .into_iter()
+            .filter_map(|entry| match entry.event_kind {
+                EventKind::PasskeyRegistered {
+                    credential_id_redacted,
+                    ..
+                } => Some(credential_id_redacted),
+                _ => None,
+            })
+            .collect();
+        let id = stellar_agent_core::redact_first5_last5(&URL_SAFE_NO_PAD.encode([0u8; 32]));
+        assert_eq!(ids, [id], "{end:?}");
     }
 }

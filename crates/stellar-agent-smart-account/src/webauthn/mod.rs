@@ -10,11 +10,9 @@
 //! | `passkey_signer` | `PasskeySignHandle` + `AssertionInput` type                       |
 //! | `verifiers`      | Verifier-contract address registry (pending)                      |
 //!
-//! The `authenticator` sub-module (macOS + Linux in-process platform-authenticator
-//! shells) was removed per the browser-handoff architecture: WebAuthn ceremony
-//! bytes are now produced by the browser and stored in the approval spine
-//! before this signer pipeline runs. The replacement substrate is
-//! `stellar-agent-webauthn-bridge`.
+//! WebAuthn ceremony bytes are produced by the browser-handoff path
+//! (`stellar-agent-webauthn-bridge`) and stored in the approval spine before
+//! this signer pipeline runs.
 //!
 //! # Wraps
 //!

@@ -131,23 +131,21 @@ pub const MIRRORED_UPPER_BOUND_MAX_SCAN_ID: u32 = 10_000;
 /// across crate boundaries.
 pub const MIRRORED_UPPER_BOUND_HORIZON_LEDGERS: u32 = 10_000;
 
-/// Mirror of `stellar_agent_smart_account::multicall::MULTICALL_BUNDLE_CAP`.
+/// Default maximum number of inner operations in a single multicall bundle:
+/// the policy engine's hard floor,
+/// [`DEFAULT_INNER_INVOCATION_COUNT_CAP`](crate::policy::v1::criteria::inner_invocation_count_cap::DEFAULT_INNER_INVOCATION_COUNT_CAP).
 ///
-/// Default maximum number of inner operations in a single multicall bundle.
-/// The canonical constant lives in `stellar-agent-smart-account`, which
-/// enforces the cap at bundle build time; the profile loader does not read
-/// this mirror. Only the in-crate literal test pins this value; no cross-crate
-/// parity test checks it against `stellar-agent-smart-account`.
-pub const MIRRORED_MULTICALL_BUNDLE_CAP: u32 = 50;
+/// `stellar_agent_smart_account::multicall::MULTICALL_BUNDLE_CAP` is this
+/// value and enforces it at bundle build time; the profile loader does not
+/// read it.
+pub const MIRRORED_MULTICALL_BUNDLE_CAP: u32 =
+    crate::policy::v1::criteria::inner_invocation_count_cap::DEFAULT_INNER_INVOCATION_COUNT_CAP;
 
-/// Mirror of
-/// `stellar_agent_smart_account::multicall::UPPER_BOUND_MULTICALL_BUNDLE_CAP`.
+/// Absolute ceiling on multicall bundle size: the OZ
+/// `MAX_SIGNERS × MAX_POLICIES = 75` storage-entry upper bound.
 ///
-/// Absolute ceiling on multicall bundle size. The canonical constant lives in
-/// `stellar-agent-smart-account`, which enforces the ceiling; the profile
-/// loader does not read this mirror. Only the in-crate literal test pins this
-/// value; no cross-crate parity test checks it against
-/// `stellar-agent-smart-account`.
+/// `stellar_agent_smart_account::multicall::UPPER_BOUND_MULTICALL_BUNDLE_CAP`
+/// is this value and enforces it; the profile loader does not read it.
 pub const MIRRORED_UPPER_BOUND_MULTICALL_BUNDLE_CAP: u32 = 75;
 
 // ─────────────────────────────────────────────────────────────────────────────

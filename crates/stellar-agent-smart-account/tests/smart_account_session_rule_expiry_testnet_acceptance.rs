@@ -421,7 +421,7 @@ async fn h_1_revocation_audit_log_timeline() {
 
     // Expect at minimum: install rows + revocation SaRawInvocation.
     // `SaRawInvocation` carries `wire_code` and `result`; there is no `op` field —
-    // the op-label is used only at emission time (passed to `emit_metadata_update_audit`).
+    // the op-label is used only at emission time (passed to `write_metadata_update_audit`).
     // Successful revocation emits `wire_code = "sa.ok"` and `result = Success`.
     let raw_rows: Vec<_> = entries
         .iter()

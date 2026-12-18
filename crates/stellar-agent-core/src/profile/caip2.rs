@@ -41,6 +41,11 @@ pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 /// This is the workspace definition.
 pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
+/// Canonical wire-format passphrase for Stellar futurenet, defined by the
+/// Stellar Development Foundation network specification.
+/// This is the workspace definition.
+pub const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+
 /// CAIP-2 chain identifier for the Stellar blockchain networks.
 ///
 /// The enum is `#[non_exhaustive]` so future variants (`stellar:futurenet`,
@@ -362,6 +367,10 @@ mod tests {
         assert_eq!(
             Caip2::Mainnet.network_passphrase(),
             "Public Global Stellar Network ; September 2015"
+        );
+        assert_eq!(
+            FUTURENET_PASSPHRASE,
+            "Test SDF Future Network ; October 2022"
         );
     }
 

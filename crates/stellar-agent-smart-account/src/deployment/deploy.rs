@@ -21,35 +21,24 @@ use sha2::{Digest, Sha256};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::SaInvocationResult;
 use stellar_agent_core::audit_log::writer::AuditWriter;
-use stellar_agent_core::error::{SubmissionError, WalletError};
-use stellar_agent_core::profile::caip2::Caip2;
-use stellar_agent_core::rpc_budget::{
-    SequentialRpcBudget, SequentialRpcBudgetElapsed, bound_stage,
-};
+use stellar_agent_core::error::WalletError;
+use stellar_agent_core::profile::caip2::{Caip2, FUTURENET_PASSPHRASE};
+use stellar_agent_network::Signer;
 #[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_network::SoftwareSigningKey;
-use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
-use stellar_agent_network::{
-    Signer, StellarRpcClient, fetch_account, signing::envelope_signing::attach_signature,
-    submit_transaction_and_wait,
-};
-use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
-use stellar_baselib::transaction::{Transaction, TransactionBehavior};
-use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
-use stellar_rpc_client::{Client, LedgerEntryResult};
-use stellar_strkey::Contract as ContractStrkey;
+use stellar_rpc_client::LedgerEntryResult;
 use stellar_xdr::{
-    AccountId, BytesM, ContractDataDurability, ContractExecutable, ContractId, ContractIdPreimage,
-    ContractIdPreimageFromAddress, CreateContractArgsV2, Hash, HostFunction, InvokeHostFunctionOp,
-    LedgerEntryData, LedgerKey, LedgerKeyContractCode, LedgerKeyContractData, Limits, Operation,
-    OperationBody, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScMap, ScSymbol, ScVal, ScVec,
-    SorobanAuthorizationEntry, Uint256, VecM, WriteXdr,
+    AccountId, ContractExecutable, Hash, LedgerEntryData, PublicKey as XdrPublicKey, ReadXdr,
+    ScAddress, ScMap, ScSymbol, ScVal, ScVec, Uint256, VecM,
 };
 use tracing::info;
 
 use crate::SaError;
 use crate::deployment::address::derive_smart_account_address;
-use crate::deployment::map_budget_elapsed;
+use crate::deployment::pipeline::{
+    CreateContractParams, DeployClients, DeployTxProfile, UploadWasmParams, ensure_wasm_uploaded,
+    execute_create_contract_v2, fetch_deployer_account, verify_deployed_instance,
+};
 use crate::submit::refuse_mainnet_sa;
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -177,7 +166,7 @@ impl DeployerKeypair {
     }
 
     /// Returns a short description for tracing (does not carry secret material).
-    fn description(&self) -> &str {
+    pub(super) fn description(&self) -> &str {
         match self {
             Self::SecretEnv { var_name, .. } => var_name.as_str(),
             Self::Ledger { .. } => "ledger",
@@ -245,7 +234,7 @@ pub struct DeploymentArgs {
     /// `Signer::Delegated(Address)` from `initial_signer`. Set this to swap
     /// in an External-shaped genesis signer (WebAuthn passkey, first-class
     /// Ed25519, or the raw External escape hatch) built via the canonical
-    /// [`crate::managers::signers::build_external_signer_scval`] — the OZ
+    /// [`crate::managers::signers::build_external_signer_scval`]; the OZ
     /// constructor accepts any `Signer` variant
     /// (`examples/multisig-smart-account/account/src/contract.rs:32`,
     /// `storage.rs:96-102`, SHA `a9c4216`).
@@ -299,10 +288,6 @@ pub struct DeploymentResult {
 // ── Private helpers ───────────────────────────────────────────────────────────
 
 // ── Hex helpers (delegated to stellar-agent-core::hex) ───────────────────────
-//
-// The triplicate decode_hex32 / char_to_nibble / to_hex is eliminated by delegating
-// all sites to stellar_agent_core::hex. The thin wrappers below keep internal
-// call sites unchanged.
 
 /// Encodes `bytes` as lowercase hex.
 ///
@@ -323,10 +308,11 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 /// unexpected RPC response.
 pub(crate) fn parse_min_resource_fee_deploy(
     sim: &stellar_rpc_client::SimulateTransactionResponse,
+    reason_prefix: &str,
 ) -> Result<u32, SaError> {
     u32::try_from(sim.min_resource_fee).map_err(|e| SaError::DeploymentFailed {
         phase: "simulate",
-        redacted_reason: format!("min_resource_fee u64->u32 cast failed: {e}"),
+        redacted_reason: format!("{reason_prefix}: {e}"),
     })
 }
 
@@ -349,7 +335,7 @@ pub(crate) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
     Caip2::from_passphrase(passphrase)
         .map(|chain| chain.caip2_str().to_owned())
         .unwrap_or_else(|| match passphrase {
-            "Test SDF Future Network ; October 2022" => "stellar:futurenet".to_owned(),
+            FUTURENET_PASSPHRASE => "stellar:futurenet".to_owned(),
             _ => "stellar:unknown".to_owned(),
         })
 }
@@ -369,39 +355,20 @@ pub(crate) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
 /// Extracted as a named helper so the mapping is unit-tested independently of the async
 /// emission path (the phase literals of [`super::failed_invocation_result`] must stay a
 /// subset of `crate::deployment::ON_CHAIN_REJECTED_PHASES`).
-pub(crate) fn map_sa_invocation_result(
-    outcome: &Result<DeploymentResult, SaError>,
-) -> SaInvocationResult {
+pub(crate) fn map_sa_invocation_result<T>(outcome: &Result<T, SaError>) -> SaInvocationResult {
     match outcome {
         Ok(_) => SaInvocationResult::Success,
         Err(e) => super::failed_invocation_result(e),
     }
 }
 
-/// Generates a short unique request-ID for audit-log correlation.
-///
-/// Returns 16 random lowercase hex chars (8 bytes from `OsRng`).
-/// This is not a UUIDv4 but is sufficient for single-deployment correlation
-/// without a `uuid` dep.
-///
-/// `pub(crate)` so sibling deployment modules (`deploy_webauthn_verifier`) can
-/// share this helper for audit-log request-ID generation.
-pub(crate) fn uuid_v4_hex() -> String {
+/// Generates a 16-character random lowercase hex request identifier (8 bytes
+/// from `OsRng`) for correlating audit-log entries of a single deployment.
+pub(crate) fn random_request_id_hex() -> String {
     use rand_core::RngCore as _;
     let mut bytes = [0u8; 8];
     rand_core::OsRng.fill_bytes(&mut bytes);
     stellar_agent_core::hex::encode(&bytes)
-}
-
-/// Redacts a salt hex string to first-8-last-8 for tracing output.
-///
-/// The salt is NOT secret for pure ed25519 deployment with a random salt, but is
-/// redacted pre-emptively for WebAuthn deployments where `salt = SHA256(credential_id)`
-/// makes the salt privacy-sensitive.
-///
-/// Delegates to `stellar_agent_core::hex::redact_hex_first8_last8`.
-fn redact_salt(salt_hex: &str) -> String {
-    stellar_agent_core::hex::redact_hex_first8_last8(salt_hex)
 }
 
 /// Redacts a WASM hash hex string to first-8-last-8 for tracing/table output.
@@ -592,13 +559,13 @@ pub(crate) fn verify_post_deploy_wasm_hash(
 /// If `audit_writer` is `Some(writer)`, two entries MAY be emitted:
 ///
 /// - **Always (non-dry-run):** `EventKind::SaRawInvocation { wire_code,
-///   auth_digest_prefix: None, context_rule_ids_count: 0, result }` — the `wire_code`
+///   auth_digest_prefix: None, context_rule_ids_count: 0, result }`. The `wire_code`
 ///   is `"sa.ok"` on success or the `SaError::wire_code()` on failure.
 ///   `result` is `Success` on success; `PreSubmissionRefused` for errors whose `phase`
 ///   is one of `"build" | "simulate" | "constructor"`; `OnChainRejected` for errors
 ///   at `phase ∈ {"upload", "deploy", "submit", "post_deploy_verification"}`.
 /// - **On success only (non-dry-run):** `EventKind::SmartAccountDeployed { smart_account,
-///   deployer, wasm_hash_prefix, wasm_uploaded, tx_hash_redacted, ledger }` — all fields
+///   deployer, wasm_hash_prefix, wasm_uploaded, tx_hash_redacted, ledger }`, with all fields
 ///   pre-redacted. `tx_hash_redacted` carries the deploy tx hash (not the
 ///   upload tx hash); the upload tx hash is in `DeploymentResult::upload_tx_hash`.
 ///
@@ -637,7 +604,7 @@ pub async fn deploy_smart_account(
     let is_dry_run = args.dry_run;
 
     // Pre-derive the C-strkey before consuming args so it is available on the failure
-    // audit path. Failures before this point use "unknown" as a fallback — that case
+    // audit path. Failures before this point use "unknown" as a fallback; that case
     // covers only keypair-resolve failures which have no computable C-strkey.
     //
     // Gate on audit_writer presence and non-dry-run so that Ledger deployers don't pay
@@ -653,7 +620,7 @@ pub async fn deploy_smart_account(
         None
     };
 
-    // Run the inner deployment body (no writer — audit emission is handled here).
+    // Run the inner deployment body (audit emission is handled here).
     let outcome =
         deploy_smart_account_body(args, MULTISIG_ACCOUNT_WASM, MULTISIG_ACCOUNT_WASM_SHA256).await;
 
@@ -665,7 +632,7 @@ pub async fn deploy_smart_account(
     // Dry-run is developer-only; no audit emission on dry-run paths.
     // Both entries share one request_id for forensic correlation.
     //
-    // A write failure is logged at warn level and does NOT affect the return value —
+    // A write failure is logged at warn level and does NOT affect the return value:
     // on success the deployment is already confirmed on-chain; on error the error is
     // propagated regardless of audit write success.
     if let Some(writer) = audit_writer {
@@ -675,7 +642,7 @@ pub async fn deploy_smart_account(
         }
 
         // Single request_id shared across both entries from this operation.
-        let request_id = uuid_v4_hex();
+        let request_id = random_request_id_hex();
 
         // Delegate phase-to-result mapping to the named helper.
         // See `map_sa_invocation_result` doc for the 7-phase rule.
@@ -763,7 +730,7 @@ pub async fn deploy_smart_account(
     outcome
 }
 
-/// Core deployment body — no audit-log writes.
+/// Core deployment body (no audit-log writes).
 ///
 /// All audit-log emission is handled by the public `deploy_smart_account` wrapper
 /// after this function returns, so the `audit_writer` borrow is not held during
@@ -831,323 +798,36 @@ async fn deploy_smart_account_body(
         });
     }
 
-    // Step 4: construct the RPC clients.
-    // The stellar-rpc-client Client is used for simulate + getLedgerEntries.
-    // The StellarRpcClient is used for fetch_account and submit_transaction_and_wait.
-    let rpc_server = Client::new(&args.rpc_url).map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("rpc-server construction failed: {e}"),
-    })?;
-
-    // Construct the wallet-substrate RPC client.
-    // Routes deployer-account sequence fetch through stellar-agent-network::fetch_account.
-    // Reused for submit_transaction_and_wait (avoids a second construction).
-    let network_client =
-        StellarRpcClient::new(&args.rpc_url).map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("StellarRpcClient construction failed: {e}"),
-        })?;
-
-    // One collective wall-clock budget for every RPC stage below (account
-    // fetch, WASM pre-flight, simulate, submit-and-wait, post-deploy
-    // verification). Each stage is individually bounded at 60s by the
-    // transport; without a shared deadline the flow's total wall time is the
-    // SUM of every stage's transport bound plus up to two independent
-    // `args.timeout` polls (upload + deploy submissions), which can exceed
-    // `args.timeout` by several multiples. Reusing `args.timeout` — the
-    // caller's existing polling budget — as the ONE total makes the whole
-    // flow's wall-clock ceiling match what the caller already configured,
-    // rather than each stage re-arming its own allowance.
-    let deploy_budget = SequentialRpcBudget::new(args.timeout);
-
-    // Step 5: fetch the deployer's account-id sequence via the wallet substrate.
-    let deployer_view = bound_stage(
-        deploy_budget,
-        "fetch_deployer_account",
-        fetch_account(&network_client, &deployer_pubkey, &[]),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deployer account fetch failed: {e}"),
-    })?;
-
-    // Construct the baselib Account from the returned sequence.
-    let mut deployer_account =
-        BaselibAccount::new(&deployer_pubkey, &deployer_view.sequence_number.to_string()).map_err(
-            |e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("BaselibAccount::new failed: {e:?}"),
-            },
-        )?;
-
-    // Step 6: check whether the WASM is already on-chain.
-    let wasm_key = LedgerKey::ContractCode(LedgerKeyContractCode {
-        hash: Hash(wasm_hash_bytes),
-    });
-
-    let wasm_query_resp = bound_stage(
-        deploy_budget,
-        "wasm_preflight_get_ledger_entries",
-        rpc_server.get_ledger_entries(&[wasm_key]),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("getLedgerEntries (wasm pre-flight) failed: {e}"),
-    })?;
-
-    // Explicit match: `entries` is `None` when the RPC response contains no `entries` field,
-    // which means the WASM is not on-chain (same semantic as an empty vec).
-    let wasm_already_on_chain = match wasm_query_resp.entries.as_ref() {
-        Some(entries) => !entries.is_empty(),
-        None => false,
-    };
-
-    if wasm_already_on_chain {
-        info!(
-            wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-            "deploy_smart_account: WASM already on-chain; skipping upload"
-        );
-    } else {
-        info!(
-            wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-            "deploy_smart_account: WASM not on-chain; will upload in deployment tx"
-        );
-    }
-
+    // Step 4: construct RPC clients with one shared wall-clock budget,
+    // fetch deployer account sequence, and upload WASM if not already on-chain.
+    let clients = DeployClients::new(&args.rpc_url, args.timeout)?;
+    let mut deployer_account = fetch_deployer_account(&clients, &deployer_pubkey, false).await?;
     let base_fee = args.fee.stroops;
 
-    // Step 7a: Upload transaction (single-op, conditional).
-    //
-    // Each transaction carries exactly one `InvokeHostFunction` operation.
-    // A combined `UploadContractWasm + CreateContractV2` transaction is rejected
-    // by the network. The upload and deploy are therefore submitted as two
-    // sequential single-op transactions.
-    //
-    // All XDR types use stellar_xdr to match the crate-wide xdr-28 stack.
-    let upload_tx_hash: Option<String> = if wasm_already_on_chain {
-        None
-    } else {
-        // Build the upload operation.
-        let wasm_bytes: BytesM =
-            wasm.to_vec()
-                .try_into()
-                .map_err(|_| SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: "WASM exceeds BytesM maximum length".to_owned(),
-                })?;
-        let upload_op = Operation {
-            source_account: None,
-            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-                host_function: HostFunction::UploadContractWasm(wasm_bytes),
-                auth: VecM::default(),
-            }),
-        };
+    let upload_outcome = ensure_wasm_uploaded(
+        &mut deployer_account,
+        UploadWasmParams {
+            profile: DeployTxProfile::SMART_ACCOUNT,
+            clients: &clients,
+            deployer: &args.deployer,
+            deployer_pubkey: &deployer_pubkey,
+            network_passphrase: &args.network_passphrase,
+            timeout: args.timeout,
+            base_fee,
+            wasm,
+            wasm_hash_bytes,
+            wasm_hash_hex: &wasm_hash_hex,
+        },
+    )
+    .await?;
 
-        // Build the upload transaction (single op).
-        let mut upload_tx_builder =
-            TransactionBuilder::new(&mut deployer_account, &args.network_passphrase, None);
-        upload_tx_builder.fee(base_fee);
-        upload_tx_builder.add_operation(upload_op);
-        let upload_tx: Transaction = upload_tx_builder.build_for_simulation();
-
-        // Simulate the upload transaction.
-        let upload_envelope = upload_tx
-            .to_envelope()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("upload to_envelope (pre-sim) failed: {e}"),
-            })?;
-        let upload_stage = "upload_simulate";
-        let upload_sim = bound_stage(
-            deploy_budget,
-            upload_stage,
-            retry_preflight_busy(Some(deploy_budget.deadline), || {
-                rpc_server.simulate_transaction_envelope(&upload_envelope, None)
-            }),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "simulate"))?
-        .map_err(|e| match e {
-            BusyRetryError::Rpc(e) => SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!("upload simulate_transaction_envelope failed: {e}"),
-            },
-            BusyRetryError::Expired => map_budget_elapsed(
-                SequentialRpcBudgetElapsed {
-                    stage: upload_stage,
-                    total_secs: deploy_budget.total.as_secs(),
-                },
-                "simulate",
-            ),
-        })?;
-
-        // Panic-insulation pre-check.
-        if let Some(sim_error) = &upload_sim.error {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "upload simulation returned error: {}",
-                    crate::managers::rules::refusal_text(
-                        sim_error,
-                        &upload_sim.events,
-                        &upload_envelope
-                    )
-                ),
-            });
-        }
-        if upload_sim.min_resource_fee == 0 || upload_sim.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: "upload rpc returned response without simulation result \
-                    (no error field and no min_resource_fee/transaction_data)"
-                    .to_owned(),
-            });
-        }
-
-        // Assemble the prepared upload transaction from simulation results.
-        let upload_resource_fee = parse_min_resource_fee_deploy(&upload_sim)?;
-        let mut prepared_upload = upload_tx.clone();
-        prepared_upload.fee = prepared_upload.fee.saturating_add(upload_resource_fee);
-        prepared_upload.soroban_data =
-            Some(
-                upload_sim
-                    .transaction_data()
-                    .map_err(|e| SaError::DeploymentFailed {
-                        phase: "simulate",
-                        redacted_reason: format!("upload transaction_data decode failed: {e}"),
-                    })?,
-            );
-
-        // Sign the upload transaction.
-        let signed_upload_xdr = attach_signature(
-            &prepared_upload
-                .to_envelope()
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: format!("upload to_envelope failed: {e}"),
-                })?
-                .to_xdr_base64(Limits::none())
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: format!("upload XDR encode failed: {e}"),
-                })?,
-            args.deployer.signer(),
-            &args.network_passphrase,
-        )
-        .await
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("upload signing failed: {e}"),
-        })?;
-
-        info!(
-            deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&deployer_pubkey),
-            wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-            "deploy_smart_account: submitting WASM upload transaction"
-        );
-
-        // Submit the upload transaction and wait for confirmation. Wrapped in
-        // the SAME collective budget as every other stage: a shared-budget
-        // timeout here means the tx may already be broadcast, so it
-        // classifies under phase "upload" (see `map_sa_invocation_result`),
-        // matching the other submission-failure arms below.
-        let upload_submission = bound_stage(
-            deploy_budget,
-            "upload_submit_and_wait",
-            submit_transaction_and_wait(
-                &network_client,
-                &signed_upload_xdr,
-                args.timeout,
-                &args.network_passphrase,
-                None,
-                None,
-            ),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "upload"))?
-        .map_err(|e| {
-            // Map upload-tx envelope rejections to phase "submit". The match is
-            // intentionally asymmetric with the deploy-side classifier below: the
-            // upload-side retains a SequenceNumberStale arm defensively, while the
-            // deploy-side omits it because txBadSeq strings flow through
-            // TxMalformed::detail in submit::map_send_error.
-            let reason = e.to_string();
-            let phase = match &e {
-                WalletError::Submission(
-                    SubmissionError::TxMalformed { .. } | SubmissionError::SequenceNumberStale,
-                ) => "submit",
-                _ => "upload",
-            };
-            SaError::DeploymentFailed {
-                phase,
-                redacted_reason: format!("upload submission failed: {reason}"),
-            }
-        })?;
-
-        info!(
-            upload_tx_hash = %stellar_agent_network::redact_tx_hash(&upload_submission.tx_hash),
-            ledger = upload_submission.ledger,
-            "deploy_smart_account: WASM uploaded successfully"
-        );
-
-        // Re-fetch the deployer account sequence number after the upload transaction
-        // has been confirmed. The sequence number is consumed by the upload transaction
-        // and must be refreshed before building the deploy transaction.
-        let deployer_view_post_upload = bound_stage(
-            deploy_budget,
-            "fetch_deployer_account_post_upload",
-            fetch_account(&network_client, &deployer_pubkey, &[]),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("deployer account re-fetch after upload failed: {e}"),
-        })?;
-        deployer_account = BaselibAccount::new(
-            &deployer_pubkey,
-            &deployer_view_post_upload.sequence_number.to_string(),
-        )
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("BaselibAccount::new (post-upload) failed: {e:?}"),
-        })?;
-
-        Some(upload_submission.tx_hash)
-    };
-
-    // Step 7b: Build the CreateContractV2 deploy transaction (single op).
-    // Build the deployer ScAddress for the contract-id preimage.
-    let deployer_pk =
-        stellar_strkey::ed25519::PublicKey::from_string(&deployer_pubkey).map_err(|_| {
-            SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: "deployer G-strkey parse failed after fetch_account succeeded \
-                                  (unexpected internal inconsistency)"
-                    .to_owned(),
-            }
-        })?;
-
-    let deployer_sc_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-        Uint256(deployer_pk.0),
-    )));
-
-    // Build the constructor arguments ScVec.
-    // The signers argument is a single-element vec; the policies argument is an empty map.
-    // `genesis_signer_scval_override` swaps in an External-shaped genesis
-    // signer (built by the caller via the canonical
-    // `build_external_signer_scval`) when present; the OZ constructor
-    // accepts any `Signer` variant.
+    // Step 5: build constructor arguments and submit CreateContractV2.
     let signer_scval = match &args.genesis_signer_scval_override {
         Some(scval) => scval.clone(),
         None => build_signer_delegated_scval(&args.initial_signer)?,
     };
 
-    // signers: Vec<Signer> — wrap the single signer in a ScVec.
+    // signers: Vec<Signer> (wrap the single signer in an ScVec).
     let signers_vec: VecM<ScVal> =
         vec![signer_scval]
             .try_into()
@@ -1156,7 +836,7 @@ async fn deploy_smart_account_body(
                 redacted_reason: "VecM conversion for signers arg failed".to_owned(),
             })?;
 
-    // policies: Map<Address, Val> — empty map.
+    // policies: Map<Address, Val> (empty map).
     let constructor_args: VecM<ScVal> = vec![
         ScVal::Vec(Some(ScVec(signers_vec))),
         ScVal::Map(Some(ScMap::default())),
@@ -1167,236 +847,35 @@ async fn deploy_smart_account_body(
         redacted_reason: "VecM conversion for constructor_args failed".to_owned(),
     })?;
 
-    // Build the CreateContractV2 host function.
-    let create_contract_fn = HostFunction::CreateContractV2(CreateContractArgsV2 {
-        contract_id_preimage: ContractIdPreimage::Address(ContractIdPreimageFromAddress {
-            address: deployer_sc_address,
-            salt: Uint256(args.salt),
-        }),
-        executable: ContractExecutable::Wasm(Hash(wasm_hash_bytes)),
-        constructor_args,
-    });
-
-    let create_op = Operation {
-        source_account: None,
-        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-            host_function: create_contract_fn,
-            auth: VecM::default(),
-        }),
-    };
-
-    // Assemble the deploy transaction (single op).
-    let mut tx_builder = TransactionBuilder::new(
+    let submission = execute_create_contract_v2(
         &mut deployer_account,
-        &args.network_passphrase,
-        None, // no time bounds
-    );
-    tx_builder.fee(base_fee);
-    tx_builder.add_operation(create_op);
-    let tx: Transaction = tx_builder.build_for_simulation();
-
-    // Step 8: simulate + assemble the deploy transaction (panic-insulation pre-check).
-    let deploy_envelope_pre = tx.to_envelope().map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deploy to_envelope (pre-sim) failed: {e}"),
-    })?;
-    let deploy_stage = "deploy_simulate";
-    let sim_response = bound_stage(
-        deploy_budget,
-        deploy_stage,
-        retry_preflight_busy(Some(deploy_budget.deadline), || {
-            rpc_server.simulate_transaction_envelope(&deploy_envelope_pre, None)
-        }),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "simulate"))?
-    .map_err(|e| match e {
-        BusyRetryError::Rpc(e) => SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("deploy simulate_transaction_envelope failed: {e}"),
+        CreateContractParams {
+            profile: DeployTxProfile::SMART_ACCOUNT,
+            clients: &clients,
+            deployer: &args.deployer,
+            deployer_pubkey: &deployer_pubkey,
+            network_passphrase: &args.network_passphrase,
+            timeout: args.timeout,
+            base_fee,
+            salt: args.salt,
+            salt_hex: &salt_hex,
+            wasm_hash_bytes,
+            wasm_hash_hex: &wasm_hash_hex,
+            constructor_args,
         },
-        BusyRetryError::Expired => map_budget_elapsed(
-            SequentialRpcBudgetElapsed {
-                stage: deploy_stage,
-                total_secs: deploy_budget.total.as_secs(),
-            },
-            "simulate",
-        ),
-    })?;
-
-    // Panic-insulation pre-check.
-    // Check sim_response.error FIRST: when the RPC returns a simulation error (low fee,
-    // resource limit exceeded, contract panic, etc.), `error` is Some and
-    // `min_resource_fee`/`transaction_data` are absent.
-    if let Some(sim_error) = &sim_response.error {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!(
-                "deploy simulation returned error: {}",
-                crate::managers::rules::refusal_text(
-                    sim_error,
-                    &sim_response.events,
-                    &deploy_envelope_pre
-                )
-            ),
-        });
-    }
-    if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "deploy rpc returned response without simulation result \
-                (no error field and no min_resource_fee/transaction_data)"
-                .to_owned(),
-        });
-    }
-
-    // Assemble the prepared deploy transaction from simulation results.
-    let deploy_resource_fee = parse_min_resource_fee_deploy(&sim_response)?;
-    // CreateContractV2 from the deployer address requires the SourceAccount-credential
-    // authorization entry the simulation computes. Attach the simulated auth entries to
-    // the single InvokeHostFunction operation before signing; without them the on-chain
-    // host-function execution is unauthorized and traps.
-    let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = sim_response
-        .results()
-        .ok()
-        .and_then(|rs| rs.into_iter().next())
-        .map(|r| r.auth)
-        .unwrap_or_default()
-        .try_into()
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("deploy auth VecM encode failed: {e:?}"),
-        })?;
-    let mut prepared_tx = tx.clone();
-    prepared_tx.fee = prepared_tx.fee.saturating_add(deploy_resource_fee);
-    prepared_tx.soroban_data =
-        Some(
-            sim_response
-                .transaction_data()
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "simulate",
-                    redacted_reason: format!("deploy transaction_data decode failed: {e}"),
-                })?,
-        );
-    if let Some(op) = prepared_tx
-        .operations
-        .as_mut()
-        .and_then(|ops| ops.get_mut(0))
-        && let OperationBody::InvokeHostFunction(ihf) = &mut op.body
-    {
-        ihf.auth = deploy_sim_auth;
-    }
-
-    // Step 9: sign the deploy transaction with the deployer keypair.
-    let signed_xdr = attach_signature(
-        &prepared_tx
-            .to_envelope()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("deploy to_envelope failed: {e}"),
-            })?
-            .to_xdr_base64(Limits::none())
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("deploy XDR encode failed: {e}"),
-            })?,
-        args.deployer.signer(),
-        &args.network_passphrase,
     )
-    .await
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deploy signing failed: {e}"),
-    })?;
+    .await?;
 
-    info!(
-        deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&deployer_pubkey),
-        deployer_mode = args.deployer.description(),
-        salt = %redact_salt(&salt_hex),
-        wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-        "deploy_smart_account: submitting deploy transaction"
-    );
-
-    // Step 10: submit + poll the deploy transaction via the existing primitive.
-    // Wrapped in the SAME collective budget as every prior stage.
-    let submission = bound_stage(
-        deploy_budget,
-        "deploy_submit_and_wait",
-        submit_transaction_and_wait(
-            &network_client,
-            &signed_xdr,
-            args.timeout,
-            &args.network_passphrase,
-            None,
-            None,
-        ),
+    // Step 6: post-deploy WASM-hash verification.
+    verify_deployed_instance(
+        &clients,
+        &derived_smart_account,
+        wasm_sha256,
+        DeployTxProfile::SMART_ACCOUNT,
     )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "deploy"))?
-    .map_err(|e| {
-        // Map RPC envelope-rejection failures to phase "submit". `TxMalformed`
-        // wraps the RPC client's `txMalformed`-class responses, including the
-        // `TxBadSeq` and `TxBadAuth` Debug-formatted result strings packed into
-        // `TxMalformed::detail`. On-chain post-submission failures
-        // (`LedgerError::OpFailed`, including `op_bad_auth`) fall through to phase
-        // "deploy" because the transaction reached the network and was executed.
-        let reason = e.to_string();
-        let phase = match &e {
-            // The direct stale-sequence submission variant is wrapped in
-            // TxMalformed::detail by submit::map_send_error today; if a future
-            // direct-mapping path is added, extend this arm to match.
-            WalletError::Submission(SubmissionError::TxMalformed { .. }) => "submit",
-            _ => "deploy",
-        };
-        SaError::DeploymentFailed {
-            phase,
-            redacted_reason: format!("deploy submission failed: {reason}"),
-        }
-    })?;
+    .await?;
 
-    // Step 11: post-deploy WASM-hash verification.
-    // Build the LedgerKey for the contract-instance entry.
-    let c_strkey_decoded = ContractStrkey::from_string(&derived_smart_account).map_err(|e| {
-        SaError::DeploymentFailed {
-            phase: "post_deploy_verification",
-            redacted_reason: format!("c-strkey decode failed: {e}"),
-        }
-    })?;
-
-    let contract_sc_address = ScAddress::Contract(ContractId(Hash(c_strkey_decoded.0)));
-    let instance_key = LedgerKey::ContractData(LedgerKeyContractData {
-        contract: contract_sc_address,
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-    });
-
-    let post_deploy_resp = bound_stage(
-        deploy_budget,
-        "post_deploy_get_ledger_entries",
-        rpc_server.get_ledger_entries(&[instance_key]),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "post_deploy_verification"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "post_deploy_verification",
-        redacted_reason: format!("get_ledger_entries (post-deploy) failed: {e}"),
-    })?;
-
-    // `entries` is `None` when `getLedgerEntries` returns a response with no entries field;
-    // the `ok_or_else` below handles the no-entry case with a typed error.
-    let entries = post_deploy_resp.entries.unwrap_or_default();
-    let entry = entries.first().ok_or_else(|| SaError::DeploymentFailed {
-        phase: "post_deploy_verification",
-        redacted_reason: format!(
-            "rpc returned no contract-instance entry for newly-deployed account {}",
-            stellar_agent_core::observability::redact_strkey_first5_last5(&derived_smart_account)
-        ),
-    })?;
-
-    // Delegate panic-insulation + destructuring + hash-comparison to the helper.
-    verify_post_deploy_wasm_hash(entry, wasm_sha256, &derived_smart_account)?;
-
-    // Step 12: log and return result.
+    // Step 7: log and return result.
     // Audit-log emission is handled by the public `deploy_smart_account` wrapper.
     info!(
         smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_smart_account),
@@ -1404,7 +883,7 @@ async fn deploy_smart_account_body(
         tx_hash = %stellar_agent_network::redact_tx_hash(&submission.tx_hash),
         ledger = submission.ledger,
         wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-        wasm_uploaded = !wasm_already_on_chain,
+        wasm_uploaded = !upload_outcome.wasm_already_on_chain,
         "deploy_smart_account: smart-account deployed successfully"
     );
 
@@ -1413,8 +892,8 @@ async fn deploy_smart_account_body(
         salt_hex,
         deployer_pubkey,
         wasm_hash: wasm_hash_hex,
-        wasm_uploaded: !wasm_already_on_chain,
-        upload_tx_hash,
+        wasm_uploaded: !upload_outcome.wasm_already_on_chain,
+        upload_tx_hash: upload_outcome.upload_tx_hash,
         tx_hash: Some(submission.tx_hash),
         ledger: Some(submission.ledger),
         selected_fee_per_op_stroops: args.fee.stroops,
@@ -1440,27 +919,53 @@ pub(crate) mod tests {
     // operates on consistent XDR encoding.
     use serde_json::json;
     use sha2::Sha256;
+    use stellar_agent_core::error::WalletError;
+    use stellar_agent_core::rpc_budget::SequentialRpcBudgetElapsed;
     use stellar_xdr::{
-        ContractDataDurability, ContractDataEntry, ExtensionPoint,
-        LedgerEntryData as SorobanLedgerEntryData,
+        ContractDataDurability, ContractDataEntry, ContractId, ExtensionPoint,
+        LedgerEntryData as SorobanLedgerEntryData, Limits, WriteXdr,
     };
 
     use super::*;
+    use crate::deployment::map_budget_elapsed;
 
     #[test]
     fn caip2_chain_id_for_passphrase_maps_all_networks() {
-        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use stellar_agent_core::profile::caip2::{
+            FUTURENET_PASSPHRASE, MAINNET_PASSPHRASE, TESTNET_PASSPHRASE,
+        };
         for (passphrase, expected) in [
             (TESTNET_PASSPHRASE, "stellar:testnet"),
             (MAINNET_PASSPHRASE, "stellar:mainnet"),
-            (
-                "Test SDF Future Network ; October 2022",
-                "stellar:futurenet",
-            ),
+            (FUTURENET_PASSPHRASE, "stellar:futurenet"),
             ("unknown", "stellar:unknown"),
         ] {
             assert_eq!(caip2_chain_id_for_passphrase(passphrase), expected);
         }
+    }
+
+    #[test]
+    fn parse_min_resource_fee_deploy_accepts_u32_and_refuses_overflow() {
+        let mut sim: stellar_rpc_client::SimulateTransactionResponse =
+            serde_json::from_value(json!({ "minResourceFee": "1000", "latestLedger": 1 }))
+                .expect("valid SimulateTransactionResponse");
+        assert_eq!(
+            parse_min_resource_fee_deploy(&sim, "deploy min_resource_fee overflow").unwrap(),
+            1000
+        );
+        sim.min_resource_fee = u64::from(u32::MAX) + 1;
+        let err =
+            parse_min_resource_fee_deploy(&sim, "upload min_resource_fee overflow").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SaError::DeploymentFailed {
+                    phase: "simulate",
+                    ref redacted_reason,
+                } if redacted_reason.starts_with("upload min_resource_fee overflow: ")
+            ),
+            "{err:?}"
+        );
     }
 
     /// Asserts that `SHA256(MULTISIG_ACCOUNT_WASM)` equals `MULTISIG_ACCOUNT_WASM_SHA256`.
@@ -1556,57 +1061,281 @@ pub(crate) mod tests {
         }
     }
 
-    /// Exercises both simulation stages through a deployment entry point.
-    pub(crate) async fn check_deployment_busy<F, Fut>(mut deploy: F)
-    where
-        F: FnMut(String, Duration) -> Fut,
-        Fut: std::future::Future<Output = Result<(), SaError>>,
-    {
+    pub(crate) enum MockContractDataBehavior {
+        Empty,
+        Entry(String),
+        RpcError,
+    }
+
+    pub(crate) enum MockSimBehavior {
+        Normal {
+            busy: usize,
+            delayed: bool,
+            auth_b64: Option<String>,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        },
+        EmptyResult,
+        OverflowMinResourceFee,
+    }
+
+    pub(crate) enum MockSendBehavior {
+        Pending,
+        ErrorResult {
+            error_result_xdr: String,
+            sent_tx: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        },
+    }
+
+    pub(crate) struct DeployRpcMockConfig {
+        pub(crate) wasm_on_chain: bool,
+        pub(crate) contract_data: MockContractDataBehavior,
+        pub(crate) simulate: MockSimBehavior,
+        pub(crate) send: MockSendBehavior,
+    }
+
+    /// Mounts a shared Soroban JSON-RPC mock responder covering the methods
+    /// exercised by the offline deployment unit tests.
+    pub(crate) async fn mount_deploy_rpc_mock(
+        server: &wiremock::MockServer,
+        config: DeployRpcMockConfig,
+    ) {
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_xdr::{LedgerKey, ReadXdr, ScVal, SorobanTransactionData};
-        for upload in [true, false] {
-            for (busy, delayed) in [(1, false), (4, false), (1, true)] {
-                let server = wiremock::MockServer::start().await;
-                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let observed = calls.clone();
-                wiremock::Mock::given(wiremock::matchers::method("POST"))
-                    .respond_with(move |request: &wiremock::Request| {
-                        let body: serde_json::Value = request.body_json().unwrap();
-                        let result = match body["method"].as_str().unwrap() {
-                            "getLedgerEntries" => {
-                                let key = LedgerKey::from_xdr_base64(body["params"]["keys"][0].as_str().unwrap(), Limits::none()).unwrap();
-                                if matches!(key, LedgerKey::Account(_)) || (!upload && matches!(key, LedgerKey::ContractCode(_))) {
-                                    let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x61; 32]);
-                                    stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[&source])
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let method = body["method"].as_str().unwrap();
+                let mut delay: Option<Duration> = None;
+                let result = match method {
+                    "getLedgerEntries" => {
+                        let key_b64 = body["params"]["keys"][0].as_str().unwrap();
+                        let key = LedgerKey::from_xdr_base64(key_b64, Limits::none()).unwrap();
+                        match key {
+                            LedgerKey::Account(_) => {
+                                let source =
+                                    stellar_agent_test_support::signed_envelope::account_id_for_seed(
+                                        [0x61; 32],
+                                    );
+                                stellar_agent_test_support::signed_envelope::ledger_entries_result_for(
+                                    &[&source],
+                                )
+                            }
+                            LedgerKey::ContractCode(_) => {
+                                if config.wasm_on_chain {
+                                    let source =
+                                        stellar_agent_test_support::signed_envelope::account_id_for_seed(
+                                            [0x61; 32],
+                                        );
+                                    stellar_agent_test_support::signed_envelope::ledger_entries_result_for(
+                                        &[&source],
+                                    )
                                 } else {
                                     serde_json::json!({"entries": [], "latestLedger": 100})
                                 }
                             }
-                            "getNetwork" => stellar_agent_test_support::signed_envelope::get_network_result(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE),
-                            "simulateTransaction" => {
-                                let n = observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                if n < busy {
-                                    return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                                        "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32004, "message": "preflight queue full"}
-                                    }));
+                            LedgerKey::ContractData(_) => match &config.contract_data {
+                                MockContractDataBehavior::Empty => {
+                                    serde_json::json!({"entries": [], "latestLedger": 1001})
                                 }
-                                serde_json::json!({
-                                    "latestLedger": 100, "minResourceFee": "1000",
-                                    "transactionData": SorobanTransactionData::default().to_xdr_base64(Limits::none()).unwrap(),
-                                    "results": [{"auth": [], "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap()}]
-                                })
+                                MockContractDataBehavior::Entry(instance_xdr) => {
+                                    serde_json::json!({
+                                        "entries": [{
+                                            "key": key_b64,
+                                            "xdr": instance_xdr,
+                                            "lastModifiedLedgerSeq": 1001,
+                                            "liveUntilLedgerSeq": 99999
+                                        }],
+                                        "latestLedger": 1001
+                                    })
+                                }
+                                MockContractDataBehavior::RpcError => {
+                                    return wiremock::ResponseTemplate::new(200).set_body_json(
+                                        serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": body["id"],
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "mock contract-instance rpc error"
+                                            }
+                                        }),
+                                    );
+                                }
+                            },
+                            other => panic!("unexpected ledger key {other:?}"),
+                        }
+                    }
+                    "getNetwork" => {
+                        stellar_agent_test_support::signed_envelope::get_network_result(
+                            TESTNET_PASSPHRASE,
+                        )
+                    }
+                    "simulateTransaction" => match &config.simulate {
+                        MockSimBehavior::Normal {
+                            busy,
+                            delayed,
+                            auth_b64,
+                            calls,
+                        } => {
+                            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if n < *busy {
+                                return wiremock::ResponseTemplate::new(200).set_body_json(
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": body["id"],
+                                        "error": {"code": -32004, "message": "preflight queue full"}
+                                    }),
+                                );
                             }
-                            "sendTransaction" => return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                                "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32602, "message": "submission boundary"}
-                            })),
-                            other => panic!("unexpected method {other}"),
-                        };
-                        let response = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                            "jsonrpc": "2.0", "id": body["id"], "result": result
-                        }));
-                        if delayed && body["method"] == "simulateTransaction" {
-                            response.set_delay(Duration::from_secs(3))
-                        } else { response }
-                    }).mount(&server).await;
+                            if *delayed {
+                                delay = Some(Duration::from_secs(3));
+                            }
+                            let auth: Vec<&str> = auth_b64.iter().map(String::as_str).collect();
+                            serde_json::json!({
+                                "latestLedger": 100,
+                                "minResourceFee": "1000",
+                                "transactionData": SorobanTransactionData::default()
+                                    .to_xdr_base64(Limits::none())
+                                    .unwrap(),
+                                "results": [{
+                                    "auth": auth,
+                                    "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap()
+                                }]
+                            })
+                        }
+                        MockSimBehavior::EmptyResult => serde_json::json!({
+                            "latestLedger": 100,
+                            "transactionData": SorobanTransactionData::default()
+                                .to_xdr_base64(Limits::none())
+                                .unwrap()
+                        }),
+                        MockSimBehavior::OverflowMinResourceFee => serde_json::json!({
+                            "latestLedger": 100,
+                            "minResourceFee": (u64::from(u32::MAX) + 1).to_string(),
+                            "transactionData": SorobanTransactionData::default()
+                                .to_xdr_base64(Limits::none())
+                                .unwrap(),
+                            "results": [{
+                                "auth": [],
+                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap()
+                            }]
+                        }),
+                    },
+                    "sendTransaction" => match &config.send {
+                        MockSendBehavior::Pending => serde_json::json!({
+                            "status": "PENDING",
+                            "hash": stellar_agent_test_support::send_transaction_hash_hex(
+                                &body,
+                                TESTNET_PASSPHRASE,
+                            ),
+                            "latestLedger": 1001,
+                            "latestLedgerCloseTime": "1234567890"
+                        }),
+                        MockSendBehavior::ErrorResult {
+                            error_result_xdr,
+                            sent_tx,
+                        } => {
+                            *sent_tx.lock().unwrap() = body["params"]["transaction"]
+                                .as_str()
+                                .map(str::to_owned);
+                            serde_json::json!({
+                                "status": "ERROR",
+                                "hash": "00".repeat(32),
+                                "latestLedger": 100,
+                                "latestLedgerCloseTime": "1234567890",
+                                "errorResultXdr": error_result_xdr,
+                                "diagnosticEventsXdr": []
+                            })
+                        }
+                    },
+                    "getTransaction" => serde_json::json!({
+                        "status": "SUCCESS",
+                        "latestLedger": 1001,
+                        "latestLedgerCloseTime": "1234567890",
+                        "oldestLedger": 1,
+                        "oldestLedgerCloseTime": "1234000000",
+                        "createdAt": "1234567890",
+                        "ledger": 1001
+                    }),
+                    other => panic!("unexpected method {other}"),
+                };
+                let response = wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": result
+                    }),
+                );
+                if let Some(d) = delay {
+                    response.set_delay(d)
+                } else {
+                    response
+                }
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// Exercises both simulation stages through a deployment entry point,
+    /// pinning busy retries, budget expiry, send-error phase classification
+    /// (`expected_send_phases = (upload_phase, deploy_phase)`), and deploy
+    /// authorization-entry attachment.
+    pub(crate) async fn check_deployment_busy<F, Fut>(
+        expected_send_phases: (&'static str, &'static str),
+        mut deploy: F,
+    ) where
+        F: FnMut(String, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<(), SaError>>,
+    {
+        use stellar_xdr::{
+            ContractId, InvokeContractArgs, OperationBody, ReadXdr, SorobanAuthorizationEntry,
+            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+            TransactionEnvelope, TransactionResult, TransactionResultExt, TransactionResultResult,
+            WriteXdr,
+        };
+        let expected_auth = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::SourceAccount,
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: ScAddress::Contract(ContractId(Hash([0xAB; 32]))),
+                    function_name: ScSymbol::try_from("auth_probe").unwrap(),
+                    args: VecM::default(),
+                }),
+                sub_invocations: VecM::default(),
+            },
+        };
+        let expected_auth_b64 = expected_auth.to_xdr_base64(Limits::none()).unwrap();
+        let tx_malformed_xdr = TransactionResult {
+            fee_charged: 0,
+            result: TransactionResultResult::TxMalformed,
+            ext: TransactionResultExt::V0,
+        }
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        for upload in [true, false] {
+            for (busy, delayed) in [(1, false), (4, false), (1, true)] {
+                let server = wiremock::MockServer::start().await;
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sent_tx_xdr: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                mount_deploy_rpc_mock(
+                    &server,
+                    DeployRpcMockConfig {
+                        wasm_on_chain: !upload,
+                        contract_data: MockContractDataBehavior::Empty,
+                        simulate: MockSimBehavior::Normal {
+                            busy,
+                            delayed,
+                            auth_b64: Some(expected_auth_b64.clone()),
+                            calls: calls.clone(),
+                        },
+                        send: MockSendBehavior::ErrorResult {
+                            error_result_xdr: tx_malformed_xdr.clone(),
+                            sent_tx: sent_tx_xdr.clone(),
+                        },
+                    },
+                )
+                .await;
                 let timeout = Duration::from_secs(if delayed { 2 } else { 30 });
                 let error = deploy(server.uri(), timeout).await.unwrap_err();
                 assert_eq!(
@@ -1648,6 +1377,44 @@ pub(crate) mod tests {
                         1,
                         "{error:?}"
                     );
+                    let expected_phase = if upload {
+                        expected_send_phases.0
+                    } else {
+                        expected_send_phases.1
+                    };
+                    assert!(
+                        matches!(
+                            error,
+                            SaError::DeploymentFailed { phase, .. } if phase == expected_phase
+                        ),
+                        "expected send-error phase {expected_phase:?}, got {error:?}"
+                    );
+                    let raw_tx = sent_tx_xdr
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("sendTransaction must carry a transaction envelope");
+                    let env = TransactionEnvelope::from_xdr_base64(&raw_tx, Limits::none())
+                        .expect("sent envelope must decode as TransactionEnvelope");
+                    let TransactionEnvelope::Tx(tx_env) = env else {
+                        panic!("expected v1 TransactionEnvelope::Tx");
+                    };
+                    let OperationBody::InvokeHostFunction(ihf) = &tx_env.tx.operations[0].body
+                    else {
+                        panic!("expected InvokeHostFunction operation");
+                    };
+                    if upload {
+                        assert!(
+                            ihf.auth.is_empty(),
+                            "upload envelope must not attach simulation auth entries"
+                        );
+                    } else {
+                        assert_eq!(
+                            ihf.auth.as_slice(),
+                            std::slice::from_ref(&expected_auth),
+                            "deploy envelope must carry the simulation auth entry"
+                        );
+                    }
                 }
             }
         }
@@ -1655,7 +1422,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn deployment_simulates_retry_busy() {
-        check_deployment_busy(|url, timeout| async move {
+        check_deployment_busy(("submit", "submit"), |url, timeout| async move {
             let signer =
                 stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
             let mut args = dry_run_args(DeployerKeypair::from_signer(
@@ -1754,7 +1521,7 @@ pub(crate) mod tests {
     /// NOTE: the `extXdr` field is omitted from this JSON shape.
     /// `LedgerEntryResult.ext_xdr` is typed `Option<String>` WITHOUT a `#[serde(default)]`
     /// attribute. serde-derive's impl special-cases `Option<T>` to deserialize a missing field as
-    /// `None` automatically, so the omission is sound — do NOT add `"extXdr": null` defensively
+    /// `None` automatically, so the omission is sound; do NOT add `"extXdr": null` defensively
     /// (it would conflate "absent" with "explicitly null" if the upstream type ever switches to a
     /// non-Option representation).
     #[test]
@@ -1820,8 +1587,8 @@ pub(crate) mod tests {
         .expect("constructed via Deserialize impl");
 
         // Use the all-zeros C-strkey as the derived_smart_account for this test.
-        // Its first-5-last-5 redacted form is "CAAAA...AAAD2" (from the all-zeros
-        // contract ID, which encodes to "CAAAA...AAAD2KM").
+        // Its first-5-last-5 redacted form is "CAAAA...AD2KM" (from the all-zeros
+        // contract ID, which encodes to "CAAAA...AD2KM").
         let test_c_strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
         let result = verify_post_deploy_wasm_hash(
@@ -1922,8 +1689,7 @@ pub(crate) mod tests {
     //
     // One test per canonical phase value + the success arm.
     // Each constructs the appropriate `Result`, calls the helper, and asserts the
-    // expected `SaInvocationResult` variant. These tests are compile-linked to the
-    // phase mapping via `ON_CHAIN_REJECTED_PHASES` (defined in mod.rs).
+    // expected `SaInvocationResult` variant.
 
     fn deployment_err(phase: &'static str) -> Result<DeploymentResult, SaError> {
         Err(SaError::DeploymentFailed {

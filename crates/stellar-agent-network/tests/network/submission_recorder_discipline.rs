@@ -23,34 +23,9 @@ use syn::{Expr, Member};
 /// Each allowance states its scope and pins its number of literal omissions.
 const ALLOWED_NONE: &[(&str, usize, &str)] = &[
     (
-        "crates/stellar-agent-smart-account/src/deployment/deploy.rs",
-        2,
-        "Account deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_ed25519_verifier.rs",
-        2,
-        "Verifier deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_policy.rs",
-        2,
-        "Policy deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_spending_limit_policy.rs",
-        2,
-        "Spending-limit policy deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_timelock_controller.rs",
-        2,
-        "Controller deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_webauthn_verifier.rs",
-        2,
-        "Verifier deployment is fee-only with no value legs.",
+        "crates/stellar-agent-smart-account/src/deployment/pipeline.rs",
+        1,
+        "Contract deployment is fee-only with no value legs.",
     ),
     (
         "crates/stellar-agent-defi/src/adapter.rs",
@@ -1164,7 +1139,7 @@ fn every_value_submission_carries_a_recorder() {
     );
     let count: usize = found.values().map(Vec::len).sum();
     assert!(
-        count >= 40,
-        "expected at least 40 submission/recorder sites, found {count}"
+        count >= 29,
+        "expected at least 29 submission/recorder sites, found {count}"
     );
 }

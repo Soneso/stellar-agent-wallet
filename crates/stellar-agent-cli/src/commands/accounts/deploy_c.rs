@@ -50,6 +50,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 use stellar_agent_network::{
     StellarRpcClient, parse_classic_fee_choice, resolve_classic_fee_selection,
 };
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::deployment::{
     DeploymentArgs, DeploymentResult, ResolvedFeePerOp, deploy_smart_account,
 };
@@ -73,13 +74,6 @@ use crate::common::profile_access::{
 use crate::common::render::{print_error, render_json};
 use crate::common::signer_ceremony::{record_mlock_degradation, resolve_deployer_keypair};
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DeployCArgs

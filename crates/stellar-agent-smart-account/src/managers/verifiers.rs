@@ -1,7 +1,7 @@
 //! Verifier-contract mutability detection.
 //!
 //! Implements [`MutabilityStatus`] and
-//! [`detect_contract_mutability`][fn@detect_contract_mutability] — the
+//! [`detect_contract_mutability`][fn@detect_contract_mutability], the
 //! off-chain helper that determines whether a deployed Soroban contract has an
 //! active admin / owner storage key that would allow post-deploy code upgrades.
 //!
@@ -11,7 +11,7 @@
 //! install pins its owner, tag and resolved hash
 //! ([`pin_referenced_contracts`]) for the signing-time drift check.
 //!
-//! # Architectural note — instance storage
+//! # Architectural note: instance storage
 //!
 //! OpenZeppelin `stellar-contracts` v0.7.2 stores admin / owner roles in
 //! **instance storage** (`e.storage().instance().set/get`), which Soroban
@@ -20,13 +20,13 @@
 //! ledger entry.
 //!
 //! Canonical sources:
-//! - `packages/access/src/ownable/storage.rs:13-16` (SHA `a9c4216`) —
+//! - `packages/access/src/ownable/storage.rs:13-16` (SHA `a9c4216`):
 //!   `OwnableStorageKey::{ Owner, PendingOwner }`, stored via
 //!   `e.storage().instance().get/set`.
-//! - `packages/access/src/access_control/storage.rs:20-29` (SHA `a9c4216`) —
+//! - `packages/access/src/access_control/storage.rs:20-29` (SHA `a9c4216`):
 //!   `AccessControlStorageKey::Admin`, stored via `e.storage().instance().get/set`.
-//! - `soroban-sdk`, `storage.rs` testutils (`Storage::instance` read-back path) —
-//!   confirms that instance storage is embedded in `ScContractInstance.storage`
+//! - `soroban-sdk`, `storage.rs` testutils (`Storage::instance` read-back path),
+//!   which confirms that instance storage is embedded in `ScContractInstance.storage`
 //!   (the `LedgerKeyContractInstance` entry's `ScContractInstance.storage` field).
 //!
 //! Consequence: instance-storage keys are NOT separate `LedgerKey::ContractData`
@@ -47,9 +47,9 @@
 //! `ScVal::Vec(Some(...))` at the `TryFrom<Enum> for ScVal` level.
 //! Confirmed from `soroban-sdk-macros` (`derive_enum.rs`):
 //!
-//! - `map_empty_variant` `into_xdr` arm — `let val = ScVal::Symbol(symbol);
+//! - `map_empty_variant` `into_xdr` arm: `let val = ScVal::Symbol(symbol);
 //!   (val,).try_into()?` → `ScVec([Symbol])`.
-//! - `TryFrom<&Enum> for ScVal` impl — `ScVal::Vec(Some(val.try_into()?))` wraps
+//! - `TryFrom<&Enum> for ScVal` impl: `ScVal::Vec(Some(val.try_into()?))` wraps
 //!   the `ScVec`.
 //!
 //! So the on-wire key for `AccessControlStorageKey::Admin` is
@@ -73,7 +73,7 @@
 //!   admin / owner key. Uses only `SimpleThresholdStorageKey::AccountContext(sa, rule_id)`.
 //!   Confirmed at `examples/multisig-smart-account/threshold-policy/src/contract.rs` (SHA `a9c4216`).
 //! - `packages/accounts/src/smart_account/`: no top-level admin / owner key.
-//!   Uses `SmartAccountStorageKey` variants (`Count`, `NextId`, `SignerData(u32)`, etc.) —
+//!   Uses `SmartAccountStorageKey` variants (`Count`, `NextId`, `SignerData(u32)`, etc.),
 //!   confirmed at `packages/accounts/src/smart_account/storage.rs:27-94` (SHA `a9c4216`).
 //!
 //! **Conclusion:** canonical OZ convention is Pascal-case: `"Admin"` and `"Owner"`.
@@ -103,7 +103,7 @@ use stellar_agent_core::audit_log::schema::{
 };
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_network::{ExternalRefExecutable, StellarRpcClient};
-use stellar_xdr::{LedgerKey, ScAddress, ScVal};
+use stellar_xdr::{LedgerKey, ScAddress, ScMap, ScVal};
 use tracing::{debug, warn};
 
 use crate::managers::rules::{
@@ -381,21 +381,21 @@ impl PendingOverride {
 ///   `detect_contract_mutability`.
 /// - `smart_account`: accepted and unused; the audit fields use
 ///   `smart_account_redacted`.
-/// - `rule_definition` — the rule to be installed.
-/// - `smart_account_redacted` — pre-computed first-5-last-5 of the smart-account
+/// - `rule_definition`: the rule to be installed.
+/// - `smart_account_redacted`: pre-computed first-5-last-5 of the smart-account
 ///   strkey, used for every audit field and error.
 /// - `rule_id`: `None` before install, when the rule has no on-chain id yet.
 ///   Every refusal carries it as is, so a refusal raised before a rule
 ///   exists carries no rule id.
 /// - `source_account_strkey`: accepted and unused; identification needs no
 ///   source account.
-/// - `accept_mutable_verifier` — when `true`, contracts with an active admin
+/// - `accept_mutable_verifier`: when `true`, contracts with an active admin
 ///   key or an external-reference executable proceed with a pending override
 ///   instead of returning an error. It does not admit an unpinnable instance.
 /// - `accept_unknown_verifier`: when `true`, contracts whose effective hash
 ///   is outside the allowlist proceed with a pending override instead of
 ///   returning an error.
-/// - `request_id` — caller-supplied UUID for forensic correlation.
+/// - `request_id`: caller-supplied UUID for forensic correlation.
 ///
 /// # Errors
 ///
@@ -413,8 +413,8 @@ impl PendingOverride {
 ///   allowlist and `accept_unknown_verifier` is `false`.
 /// - [`SaError::PolicyWasmNotInAllowlist`]: policy effective hash not in
 ///   allowlist and `accept_unknown_verifier` is `false`.
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree.
-/// - [`SaError::DeploymentFailed`] — RPC fetch failed.
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree.
+/// - [`SaError::DeploymentFailed`]: RPC fetch failed.
 /// - [`SaError::ScAddressEncodingFailed`]: an external reference's tag key
 ///   cannot be XDR-encoded for its digest.
 ///
@@ -474,7 +474,7 @@ pub async fn pin_referenced_contracts(
         result.pending_overrides.extend(pinned.pending_overrides);
         result
             .pinned_verifier_wasm_hashes
-            .push((verifier.clone(), pinned.hash));
+            .push((verifier.clone(), *pinned.hash.as_bytes()));
         result
             .pinned_verifier_executable_refs
             .push(pinned.executable_ref);
@@ -495,7 +495,7 @@ pub async fn pin_referenced_contracts(
         result.pending_overrides.extend(pinned.pending_overrides);
         result
             .pinned_policy_wasm_hashes
-            .push((policy.policy_address.clone(), pinned.hash));
+            .push((policy.policy_address.clone(), *pinned.hash.as_bytes()));
         result
             .pinned_policy_executable_refs
             .push(pinned.executable_ref);
@@ -506,11 +506,13 @@ pub async fn pin_referenced_contracts(
 
 // ── Pin-record updates after a wallet mutation ────────────────────────────────
 
-/// The pin of a verifier or policy a wallet mutation adds to an existing
-/// rule.
+/// The pin of one verifier or policy contract, for a rule install or for a
+/// wallet mutation that adds the contract to an existing rule.
 #[derive(Clone, Debug)]
 pub(crate) struct AddedContractPin {
-    /// The contract's full effective hash.
+    /// The contract's full effective hash: the Wasm hash or the resolved hash
+    /// of an external reference. A contract with no Wasm code is refused
+    /// before it is pinned.
     pub(crate) hash: WasmHashPin,
     /// Pin of an external-reference executable; `None` otherwise.
     pub(crate) executable_ref: Option<ExecutableRefPin>,
@@ -518,8 +520,8 @@ pub(crate) struct AddedContractPin {
     pub(crate) mutable_override: bool,
     /// The unknown-hash override was applied.
     pub(crate) unknown_override: bool,
-    /// The overrides applied to the contract, written once the mutation
-    /// confirms.
+    /// The overrides applied to the contract, unknown-hash before mutable,
+    /// written once the install or the mutation confirms.
     pub(crate) pending_overrides: Vec<PendingOverride>,
 }
 
@@ -558,14 +560,7 @@ pub(crate) async fn pin_added_contract(
         accept_unknown_verifier,
         request_id,
     };
-    let pinned = pin_contract(&context, contract, kind).await?;
-    Ok(AddedContractPin {
-        hash: WasmHashPin::new(pinned.hash),
-        executable_ref: pinned.executable_ref,
-        mutable_override: pinned.mutable_override,
-        unknown_override: pinned.unknown_override,
-        pending_overrides: pinned.pending_overrides,
-    })
+    pin_contract(&context, contract, kind).await
 }
 
 /// The pin record a wallet mutation writes for a rule once it confirms, and
@@ -743,21 +738,6 @@ struct PinContext<'a> {
     request_id: &'a str,
 }
 
-/// The pin of one verifier or policy contract.
-struct PinnedContract {
-    /// Effective hash: the Wasm hash or the resolved hash of an external
-    /// reference. A contract with no Wasm code is refused before it is pinned.
-    hash: [u8; 32],
-    /// Pin of an external-reference executable; `None` otherwise.
-    executable_ref: Option<ExecutableRefPin>,
-    /// The mutable-contract override was applied.
-    mutable_override: bool,
-    /// The unknown-hash override was applied.
-    unknown_override: bool,
-    /// The overrides applied, unknown-hash before mutable.
-    pending_overrides: Vec<PendingOverride>,
-}
-
 /// Identifies, probes and pins one verifier or policy contract; see
 /// [`pin_referenced_contracts`] for the steps and errors. Writes nothing:
 /// an applied override is returned as a pending override.
@@ -765,7 +745,7 @@ async fn pin_contract(
     context: &PinContext<'_>,
     contract_addr: &ScAddress,
     kind: PinnedKind,
-) -> Result<PinnedContract, SaError> {
+) -> Result<AddedContractPin, SaError> {
     let contract_kind = kind.contract_kind();
     let signers_manager = context.signers_manager;
     let smart_account_redacted = context.smart_account_redacted;
@@ -843,26 +823,13 @@ async fn pin_contract(
     // The pin of an external reference is taken from the identification
     // observation, which carries the resolved hash.
     let executable_ref = match &observation.observed {
-        ObservedExecutable::ExternalRef(external) => {
-            let resolved = external.resolved.ok_or_else(|| {
-                // `observe_contract` refuses an unresolved reference; this
-                // arm keeps the invariant local.
-                unsupported_instance(
-                    contract_kind,
-                    rule_id,
-                    smart_account_redacted,
-                    AdminOrOwnerKey::ExternalRefUnresolved,
-                    request_id,
-                )
-            })?;
-            Some(
-                ExecutableRefPin::new(&external.owner, &external.tag, &resolved).map_err(|e| {
-                    SaError::ScAddressEncodingFailed {
-                        redacted_reason: format!("executable tag key XDR encoding failed: {e}"),
-                    }
-                })?,
-            )
-        }
+        ObservedExecutable::ExternalRef(external) => Some(
+            ExecutableRefPin::new(&external.owner, &external.tag, &effective_hash).map_err(
+                |e| SaError::ScAddressEncodingFailed {
+                    redacted_reason: format!("executable tag key XDR encoding failed: {e}"),
+                },
+            )?,
+        ),
         _ => None,
     };
 
@@ -950,8 +917,8 @@ async fn pin_contract(
         });
     }
 
-    Ok(PinnedContract {
-        hash: effective_hash,
+    Ok(AddedContractPin {
+        hash: WasmHashPin::new(effective_hash),
         executable_ref,
         mutable_override,
         unknown_override,
@@ -1114,14 +1081,14 @@ pub(crate) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> 
 /// - `Ok(Some(record))`: the rule's pin record, its newest pin row of either
 ///   version, holds full hashes; the returned [`PinnedHashesRecord`] carries
 ///   all 32 bytes of each pinned hash plus the override flags.
-/// - `Ok(None)` — no matching rule entry found; drift-detection is skipped.
+/// - `Ok(None)`: no matching rule entry found; drift-detection is skipped.
 ///
 /// # Errors
 ///
 /// - [`SaError::WasmPinIncomplete`]: the newest pin row holds eight-byte
 ///   hash prefixes. No older row is used in its place and no override flag
 ///   bypasses the refusal.
-/// - [`SaError::AuditLog`] — audit-log integrity error (chain break, rotation gap,
+/// - [`SaError::AuditLog`]: audit-log integrity error (chain break, rotation gap,
 ///   HMAC mismatch, parse error, I/O failure).
 ///
 pub(crate) fn read_pinned_hashes_for_rule(
@@ -1291,25 +1258,25 @@ pub(crate) enum VerifierStatusGate {
 ///
 /// # Arguments
 ///
-/// - `signers_manager` — provides RPC clients and audit writer.
-/// - `verifier_addr` — the verifier contract address to check.
+/// - `signers_manager`: provides RPC clients and audit writer.
+/// - `verifier_addr`: the verifier contract address to check.
 /// - `rule_id`: the context rule whose pinned verifier to compare.
-/// - `smart_account_redacted` — pre-computed first-5-last-5 of the
+/// - `smart_account_redacted`: pre-computed first-5-last-5 of the
 ///   smart-account strkey (for audit fields).
-/// - `request_id` — caller-supplied UUID for forensic correlation.
+/// - `request_id`: caller-supplied UUID for forensic correlation.
 /// - `wasm_hash_cache`: shared per-call cache of observed executables keyed
 ///   by verifier `ScAddress` XDR bytes.
 ///
 /// # Returns
 ///
-/// - `Ok(())` — no drift detected; signing may proceed.
+/// - `Ok(())`: no drift detected; signing may proceed.
 ///
 /// # Errors
 ///
 /// - [`SaError::VerifierWasmRevoked`] and [`SaError::VerifierWasmRetired`]:
 ///   the verifier status refuses the operation; no flag overrides it.
 ///
-/// - [`SaError::NetworkRpcDivergence`] — RPCs disagree before drift check.
+/// - [`SaError::NetworkRpcDivergence`]: RPCs disagree before drift check.
 /// - [`SaError::VerifierHashDrift`]: the live executable differs from the pin
 ///   in kind, reference or hash.
 /// - [`SaError::PinnedVerifierAbsent`]: the rule has a pin record that pins
@@ -1321,7 +1288,7 @@ pub(crate) enum VerifierStatusGate {
 ///   verifier.
 /// - [`SaError::AuditLog`]: audit-log integrity error, including a malformed
 ///   pin record.
-/// - [`SaError::DeploymentFailed`] — RPC fetch failed.
+/// - [`SaError::DeploymentFailed`]: RPC fetch failed.
 ///
 /// Emits [`EventKind::SaVerifierHashDrift`] on the drift path via the shared
 /// `Arc<Mutex<AuditWriter>>` from `signers_manager`.
@@ -1473,12 +1440,12 @@ pub(crate) async fn verify_pinned_verifier_against_chain(
 ///
 /// # Arguments
 ///
-/// - `signers_manager` — provides RPC clients and audit writer.
-/// - `policy_addr` — the policy contract address to verify.
+/// - `signers_manager`: provides RPC clients and audit writer.
+/// - `policy_addr`: the policy contract address to verify.
 /// - `rule_id`: the context rule whose pinned policy to compare.
-/// - `smart_account_redacted` — pre-computed first-5-last-5 of the
+/// - `smart_account_redacted`: pre-computed first-5-last-5 of the
 ///   smart-account strkey (for audit fields).
-/// - `request_id` — caller-supplied UUID for forensic correlation.
+/// - `request_id`: caller-supplied UUID for forensic correlation.
 /// - `wasm_hash_cache`: shared per-call cache of observed executables keyed
 ///   by policy `ScAddress` XDR bytes.
 ///
@@ -1524,9 +1491,8 @@ pub(crate) async fn verify_pinned_policy_against_chain(
     }
 
     // Multi-policy indexing guard (parallel to verifier path above).
-    // The check supports at most one distinct policy address per rule.
-    // SaError::MultiplePinnedHashesUnsupported is the typed variant for a
-    // signing-time guard (not a deployment failure).
+    // The check supports one policy pin per rule; more pins refuse with
+    // SaError::MultiplePinnedHashesUnsupported.
     if policy_hashes.len() > 1 {
         return Err(SaError::MultiplePinnedHashesUnsupported {
             kind: "policy",
@@ -1707,7 +1673,7 @@ fn write_drift_row(
 /// `stellar-contracts` v0.7.2 (SHA `a9c4216`).
 ///
 /// Survey result per `packages/access/src/ownable/storage.rs:14` and
-/// `packages/access/src/access_control/storage.rs:27` — Pascal-case on the wire.
+/// `packages/access/src/access_control/storage.rs:27`: Pascal-case on the wire.
 ///
 /// Expanding this set requires extending the `AdminOrOwnerKey` enum.
 const ADMIN_KEY_NAMES: &[AdminOrOwnerKey] = &[AdminOrOwnerKey::Admin, AdminOrOwnerKey::Owner];
@@ -1732,7 +1698,7 @@ const ADMIN_KEY_NAMES: &[AdminOrOwnerKey] = &[AdminOrOwnerKey::Admin, AdminOrOwn
 #[non_exhaustive]
 pub enum MutabilityStatus {
     /// Contract has no admin / owner / upgrader instance-storage key with a
-    /// non-zero value.  Safe to pin against — upgrades require on-chain
+    /// non-zero value.  Safe to pin against: upgrades require on-chain
     /// governance rather than a single privileged key.
     Immutable,
     /// Contract has an active admin key, an owner-managed external-reference
@@ -1766,7 +1732,7 @@ pub enum MutabilityStatus {
 /// Fetches the contract instance entry from both primary and secondary RPC
 /// endpoints in parallel (`tokio::join!`) and compares their `ScContractInstance`
 /// results.  If primary and secondary disagree, returns
-/// `SaError::NetworkRpcDivergence` — a compromised primary cannot suppress a
+/// `SaError::NetworkRpcDivergence`, so a compromised primary cannot suppress a
 /// mutable-admin key that the secondary correctly reports.
 ///
 /// # Instance-storage probe
@@ -1780,7 +1746,7 @@ pub enum MutabilityStatus {
 ///
 /// # Return value
 ///
-/// - `Ok(MutabilityStatus::Immutable)` — the instance is absent, or its Wasm
+/// - `Ok(MutabilityStatus::Immutable)`: the instance is absent, or its Wasm
 ///   storage has no active admin key.
 /// - `Ok(MutabilityStatus::Mutable { admin_or_owner_key, holder_redacted,
 ///   executable_ref })`: an active admin key, an owner-managed external
@@ -1793,10 +1759,10 @@ pub enum MutabilityStatus {
 ///
 /// # Errors
 ///
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree on
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree on
 ///   the contract's instance storage. The refusal carries `rule_id`, which is
 ///   `None` when the probe runs before the rule has an on-chain id.
-/// - [`SaError::DeploymentFailed`] (phase `"simulate"`) — either RPC fetch fails
+/// - [`SaError::DeploymentFailed`] (phase `"simulate"`): either RPC fetch fails
 ///   or the storage bytes cannot be decoded.
 pub async fn detect_contract_mutability(
     primary: &StellarRpcClient,
@@ -1807,60 +1773,54 @@ pub async fn detect_contract_mutability(
     request_id: &str,
 ) -> Result<MutabilityStatus, SaError> {
     let instance_key = contract_instance_key(contract_addr);
-    let keys = std::slice::from_ref(&instance_key);
 
-    // Two-RPC parallel fetch (mirrors identify_verifier:1350-1353 in signers.rs).
+    // Two-RPC parallel fetch.
     let (primary_result, secondary_result) = tokio::join!(
-        fetch_contract_instance_storage(primary, keys),
-        fetch_contract_instance_storage(secondary, keys),
+        fetch_contract_instance_storage(primary, &instance_key),
+        fetch_contract_instance_storage(secondary, &instance_key),
     );
 
-    let primary_storages = primary_result.map_err(|e| SaError::DeploymentFailed {
+    let primary_storage = primary_result.map_err(|e| SaError::DeploymentFailed {
         phase: "simulate",
         redacted_reason: format!("primary {e} (request_id={request_id})"),
     })?;
-    let secondary_storages = secondary_result.map_err(|e| SaError::DeploymentFailed {
+    let secondary_storage = secondary_result.map_err(|e| SaError::DeploymentFailed {
         phase: "simulate",
         redacted_reason: format!("secondary {e} (request_id={request_id})"),
     })?;
 
-    // Compare presence, probe failures, and storage bytes from both endpoints.
-    if primary_storages != secondary_storages {
-        let digest_bytes = |storages: &[Option<InstanceStorage>]| {
+    // Compare presence, probe failures, and storage from both endpoints.
+    if primary_storage != secondary_storage {
+        let digest_bytes = |storage: &Option<InstanceStorage>| {
             let mut digest = Sha256::new();
-            for storage in storages {
-                match storage {
-                    None => digest.update([0]),
-                    Some(InstanceStorage::Storage(bytes)) => {
-                        digest.update([1]);
-                        digest.update(Sha256::digest(bytes));
-                    }
-                    Some(InstanceStorage::ExternalRef {
-                        executable,
-                        storage,
-                    }) => {
-                        digest.update([3]);
-                        // Display-only digest: the divergence itself is
-                        // decided by comparing the full observations.
-                        digest.update(executable.tag_key_digest().unwrap_or_default());
-                        digest.update(Sha256::digest(storage));
-                    }
-                    Some(InstanceStorage::Unreadable { reason, entry_xdr }) => {
-                        digest.update([2]);
-                        digest.update(reason.to_string().as_bytes());
-                        digest.update([0]);
-                        digest.update(Sha256::digest(entry_xdr.as_bytes()));
-                    }
+            match storage {
+                None => digest.update([0]),
+                Some(InstanceStorage::Storage(map)) => {
+                    digest.update([1]);
+                    digest.update(Sha256::digest(storage_xdr(map.as_ref())));
+                }
+                Some(InstanceStorage::ExternalRef {
+                    executable,
+                    storage,
+                }) => {
+                    digest.update([3]);
+                    // Display-only digest: the divergence itself is
+                    // decided by comparing the full observations.
+                    digest.update(executable.tag_key_digest().unwrap_or_default());
+                    digest.update(Sha256::digest(storage_xdr(storage.as_ref())));
+                }
+                Some(InstanceStorage::Unreadable { reason, entry_xdr }) => {
+                    digest.update([2]);
+                    digest.update(reason.to_string().as_bytes());
+                    digest.update([0]);
+                    digest.update(Sha256::digest(entry_xdr.as_bytes()));
                 }
             }
             let d: [u8; 32] = digest.finalize().into();
-            d[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            stellar_agent_core::hex::wasm_hash_first8_hex(&d)
         };
-        let primary_first8 = digest_bytes(&primary_storages);
-        let secondary_first8 = digest_bytes(&secondary_storages);
+        let primary_first8 = digest_bytes(&primary_storage);
+        let secondary_first8 = digest_bytes(&secondary_storage);
         return Err(SaError::NetworkRpcDivergence {
             rule_id,
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
@@ -1870,11 +1830,9 @@ pub async fn detect_contract_mutability(
         });
     }
 
-    let status = match primary_storages.into_iter().next().flatten() {
-        None => MutabilityStatus::Immutable,
-        Some(InstanceStorage::Storage(bytes)) => {
-            inspect_storage_for_admin_key(Some(bytes), smart_account_redacted)?
-        }
+    let status = match primary_storage {
+        None | Some(InstanceStorage::Storage(None)) => MutabilityStatus::Immutable,
+        Some(InstanceStorage::Storage(Some(map))) => inspect_storage_for_admin_key(&map)?,
         Some(InstanceStorage::ExternalRef { executable, .. }) => MutabilityStatus::Mutable {
             admin_or_owner_key: AdminOrOwnerKey::ExternalRefExecutable,
             holder_redacted: executable.owner_redacted(),
@@ -1900,17 +1858,16 @@ pub async fn detect_contract_mutability(
 // ── Private helpers ───────────────────────────────────────────────────────────
 
 /// One endpoint's observation of a contract instance entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum InstanceStorage {
-    /// Wasm executable; the instance-storage map as `ScVal::Map` XDR (empty
-    /// when the instance has no storage).
-    Storage(Vec<u8>),
-    /// CAP-85 external-reference executable and its instance storage,
-    /// serialised as for `Storage`, so two-RPC agreement covers the owner,
-    /// the tag and the storage.
+    /// Wasm executable; the instance-storage map (`None` when the instance
+    /// has no storage).
+    Storage(Option<ScMap>),
+    /// CAP-85 external-reference executable and its instance storage, so
+    /// two-RPC agreement covers the owner, the tag and the storage.
     ExternalRef {
         executable: ExternalRefExecutable,
-        storage: Vec<u8>,
+        storage: Option<ScMap>,
     },
     /// An entry that cannot establish immutability, with the original entry
     /// XDR so two-RPC agreement covers it.
@@ -1920,74 +1877,68 @@ enum InstanceStorage {
     },
 }
 
-/// Fetches the raw instance-storage `ScMap` XDR bytes from a contract's instance
-/// entry via `getLedgerEntries`.
+/// The instance-storage map as `ScVal::Map` XDR, empty for an instance with
+/// no storage: the bytes the divergence digest hashes.
+fn storage_xdr(storage: Option<&ScMap>) -> Vec<u8> {
+    use stellar_xdr::WriteXdr;
+    storage.map_or_else(Vec::new, |map| {
+        ScVal::Map(Some(map.clone()))
+            .to_xdr(stellar_xdr::Limits::none())
+            .unwrap_or_default()
+    })
+}
+
+/// Fetches the instance entry of `key` via `getLedgerEntries` and reads its
+/// instance-storage map.
 ///
-/// Returns observations aligned with `keys`. `None` means no matching entry.
-/// A present entry retains its storage bytes or a typed failure reason and
-/// the original entry XDR, so two-RPC agreement includes unreadable instances.
-/// A response entry that cannot be matched to a requested key, whether its
-/// key does not decode or was not requested, makes every position
-/// `Unreadable` with [`AdminOrOwnerKey::UndecodableInstance`], because the
-/// response cannot be aligned with the request.
-///
-/// # Why raw bytes?
-///
-/// We need to compare primary vs secondary responses for the two-RPC agreement
-/// check.  Raw XDR bytes are the cheapest comparable representation — no `ScMap`
-/// `PartialEq` or clone needed.
+/// `None` means no matching entry. A present entry retains its storage map or
+/// a typed failure reason and the original entry XDR, so two-RPC agreement
+/// includes unreadable instances. A response entry whose key does not decode
+/// or is not `key` makes the result `Unreadable` with
+/// [`AdminOrOwnerKey::UndecodableInstance`], because the response cannot be
+/// aligned with the request.
 ///
 /// # Byte-layout citation
 ///
 /// `LedgerEntryResult.xdr` contains `LedgerEntryData` XDR (not full
 /// `LedgerEntry`), confirmed from `stellar-rpc-client` (rs-stellar-rpc-client)
 /// `LedgerEntryResult` struct.
-/// `LedgerEntryResult.key` contains `LedgerKey` XDR, used for position matching.
+/// `LedgerEntryResult.key` contains `LedgerKey` XDR, used to match the requested key.
 ///
 /// `ScContractInstance.storage` is `Option<ScMap>` per the `SCContractInstance`
 /// definition in `Stellar-contract.x`.
 async fn fetch_contract_instance_storage(
     client: &StellarRpcClient,
-    keys: &[LedgerKey],
-) -> Result<Vec<Option<InstanceStorage>>, String> {
+    key: &LedgerKey,
+) -> Result<Option<InstanceStorage>, String> {
     use stellar_xdr::{
-        ContractDataEntry, ContractExecutable, LedgerEntryData, LedgerKey as XdrLedgerKey, ReadXdr,
-        WriteXdr,
+        ContractDataEntry, ContractExecutable, LedgerEntryData, ReadXdr, ScContractInstance,
     };
 
-    if keys.is_empty() {
-        return Ok(vec![]);
-    }
-
     let response = client
-        .get_ledger_entries(keys)
+        .get_ledger_entries(std::slice::from_ref(key))
         .await
         .map_err(|e| e.to_string())?;
 
     let raw_entries = response.entries.unwrap_or_default();
 
-    let mut storage_by_key_pos: std::collections::HashMap<usize, InstanceStorage> =
-        std::collections::HashMap::new();
-
+    let mut observed = None;
     for entry_result in &raw_entries {
-        // Match the response key against the request keys by position. A
-        // response entry that matches no requested key, because its key does
-        // not decode or was not requested, cannot be aligned with the
-        // request, so no requested position can be read as absent: every
-        // position records the entry as an undecodable instance.
-        let pos = XdrLedgerKey::from_xdr_base64(
+        // A response entry that does not match the requested key, because its
+        // key does not decode or is another key, cannot be aligned with the
+        // request, so the key cannot be read as absent: the result records
+        // the entry as an undecodable instance.
+        let aligned = LedgerKey::from_xdr_base64(
             &entry_result.key,
             stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.key.len()),
         )
-        .ok()
-        .and_then(|response_key| keys.iter().position(|k| k == &response_key));
-        let Some(pos) = pos else {
-            let unaligned = InstanceStorage::Unreadable {
+        .is_ok_and(|response_key| &response_key == key);
+        if !aligned {
+            return Ok(Some(InstanceStorage::Unreadable {
                 reason: AdminOrOwnerKey::UndecodableInstance,
                 entry_xdr: entry_result.xdr.clone(),
-            };
-            return Ok(vec![Some(unaligned); keys.len()]);
-        };
+            }));
+        }
 
         let unreadable = |reason| InstanceStorage::Unreadable {
             reason,
@@ -2002,19 +1953,14 @@ async fn fetch_contract_instance_storage(
             stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.xdr.len()),
         ) {
             Ok(LedgerEntryData::ContractData(ContractDataEntry {
-                val: ScVal::ContractInstance(instance),
+                val:
+                    ScVal::ContractInstance(ScContractInstance {
+                        executable,
+                        storage,
+                    }),
                 ..
             })) => {
-                // `instance.storage` is `Option<ScMap>`. Serialise the ScMap
-                // to raw XDR bytes for comparison, wrapped in ScVal::Map for a
-                // self-describing encoding; empty for None.
-                let storage = match instance.storage {
-                    Some(scmap) => ScVal::Map(Some(scmap))
-                        .to_xdr(stellar_xdr::Limits::none())
-                        .unwrap_or_default(),
-                    None => vec![],
-                };
-                match instance.executable {
+                match executable {
                     ContractExecutable::Wasm(_) => InstanceStorage::Storage(storage),
                     ContractExecutable::StellarAsset => {
                         unreadable(AdminOrOwnerKey::NonWasmExecutable)
@@ -2031,69 +1977,27 @@ async fn fetch_contract_instance_storage(
             }
             Ok(_) | Err(_) => unreadable(AdminOrOwnerKey::UndecodableInstance),
         };
-        storage_by_key_pos.insert(pos, observation);
+        observed = Some(observation);
     }
-
-    // Build the aligned result vector: Some(bytes) for resolved keys, None for missing.
-    Ok((0..keys.len())
-        .map(|i| storage_by_key_pos.get(&i).cloned())
-        .collect())
+    Ok(observed)
 }
 
-/// Inspects raw instance-storage XDR bytes for an admin / owner key.
-///
-/// `storage_xdr_opt` is `Some(ScVal::Map(...) XDR)` when the contract has
-/// instance storage, `None` when absent.
+/// Inspects an instance-storage map for an admin / owner key.
 ///
 /// Returns:
-/// - `Ok(MutabilityStatus::Immutable)` — no admin key with a non-zero address.
-/// - `Ok(MutabilityStatus::Mutable { admin_or_owner_key, holder_redacted })` —
-///   first `ADMIN_KEY_NAMES` match with a non-zero `ScVal::Address`.
+/// - `Ok(MutabilityStatus::Immutable)`: no `ADMIN_KEY_NAMES` key holds a value
+///   other than `ScVal::Void`.
+/// - `Ok(MutabilityStatus::Mutable { admin_or_owner_key, holder_redacted,
+///   executable_ref: None })`: the first `ADMIN_KEY_NAMES` key, in that order,
+///   whose value is an `ScVal::Address` (the redacted holder) or any other
+///   non-void value (`[non-address-admin-value]`, fail closed).
 ///
 /// # Errors
 ///
-/// Returns `SaError::DeploymentFailed` if the XDR is present but cannot be
-/// decoded — indicates a corrupt or unexpected RPC response.
-fn inspect_storage_for_admin_key(
-    storage_xdr_opt: Option<Vec<u8>>,
-    smart_account_redacted: &str,
-) -> Result<MutabilityStatus, SaError> {
-    use stellar_xdr::{ReadXdr, ScMap, ScVal, ScVec};
-    // redact_strkey_first5_last5 is already imported at the module top (line 85).
-
-    let Some(storage_xdr) = storage_xdr_opt else {
-        // No instance storage (or contract absent) → Immutable.
-        return Ok(MutabilityStatus::Immutable);
-    };
-
-    if storage_xdr.is_empty() {
-        // Contract instance has `storage: None` → Immutable.
-        return Ok(MutabilityStatus::Immutable);
-    }
-
-    // Decode the raw bytes as `ScVal::Map(Some(ScMap))`.
-    let map: ScMap = match ScVal::from_xdr(
-        &storage_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(storage_xdr.len()),
-    ) {
-        Ok(ScVal::Map(Some(m))) => m,
-        Ok(_) => {
-            // Storage bytes are an encoded `ScVal::Map`; any other shape fails closed.
-            return Ok(MutabilityStatus::Mutable {
-                admin_or_owner_key: AdminOrOwnerKey::Admin,
-                holder_redacted: "[non-map-instance-storage]".to_owned(),
-                executable_ref: None,
-            });
-        }
-        Err(e) => {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "contract instance storage XDR decode failed for {smart_account_redacted}: {e}"
-                ),
-            });
-        }
-    };
+/// Returns `SaError::DeploymentFailed` if a surveyed key name cannot be built
+/// as a storage-map key, which the surveyed names never trigger.
+fn inspect_storage_for_admin_key(map: &ScMap) -> Result<MutabilityStatus, SaError> {
+    use stellar_xdr::ScVec;
 
     // Search the instance-storage ScMap for each surveyed admin-key name.
     //
@@ -2131,10 +2035,10 @@ fn inspect_storage_for_admin_key(
                 continue;
             }
 
-            // Found the key; check whether its value is a non-zero ScVal::Address.
+            // Found the key; check whether its value is an ScVal::Address.
             match &entry.val {
                 ScVal::Address(holder_addr) => {
-                    // Non-zero address → Mutable.
+                    // An address → Mutable.
                     let holder_strkey = xdr_scaddress_to_strkey_or_sentinel(holder_addr);
                     let holder_redacted = redact_strkey_first5_last5(&holder_strkey);
                     return Ok(MutabilityStatus::Mutable {
@@ -2151,7 +2055,7 @@ fn inspect_storage_for_admin_key(
                     // Unexpected ScVal discriminant for an admin/owner key.
                     // fail-CLOSED: a non-Address value at a key OZ canonically stores as
                     // Address indicates either contract drift or an evasion attempt. Treat as
-                    // Mutable defensively — pin-refusal at install is recoverable via
+                    // Mutable defensively: pin-refusal at install is recoverable via
                     // --accept-mutable-verifier; missed mutability is not.
                     return Ok(MutabilityStatus::Mutable {
                         admin_or_owner_key: key_name,
@@ -2421,34 +2325,9 @@ mod tests {
 
     // ── MutabilityStatus unit tests ───────────────────────────────────────────
 
-    /// `MutabilityStatus::Immutable` when storage XDR is None (absent instance storage).
-    #[test]
-    fn mutability_status_immutable_for_no_storage() {
-        let result = inspect_storage_for_admin_key(None, "CAAAA...ABSC4");
-        assert_eq!(
-            result.unwrap(),
-            MutabilityStatus::Immutable,
-            "absent instance storage must yield Immutable"
-        );
-    }
-
-    /// `MutabilityStatus::Immutable` when storage XDR is present but empty
-    /// (contract instance has `storage: None`).
-    #[test]
-    fn mutability_status_immutable_for_empty_storage_bytes() {
-        let result = inspect_storage_for_admin_key(Some(vec![]), "CAAAA...ABSC4");
-        assert_eq!(
-            result.unwrap(),
-            MutabilityStatus::Immutable,
-            "empty storage bytes must yield Immutable"
-        );
-    }
-
     /// `MutabilityStatus::Immutable` when instance storage map has no Admin or Owner key.
     #[test]
     fn mutability_status_immutable_for_no_admin_key() {
-        use stellar_xdr::WriteXdr;
-
         // Build a ScVal::Map with an unrelated key.
         let entry = stellar_xdr::ScMapEntry {
             key: stellar_xdr::ScVal::Symbol(stellar_xdr::ScSymbol(
@@ -2457,11 +2336,8 @@ mod tests {
             val: stellar_xdr::ScVal::U64(42),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
 
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4");
+        let result = inspect_storage_for_admin_key(&map);
         assert_eq!(
             result.unwrap(),
             MutabilityStatus::Immutable,
@@ -2473,8 +2349,6 @@ mod tests {
     /// with a non-zero `ScVal::Address`.
     #[test]
     fn mutability_status_mutable_for_admin_key_set() {
-        use stellar_xdr::WriteXdr;
-
         // A non-zero Ed25519 address: all 0x11 bytes.
         let admin_bytes = [0x11u8; 32];
         let admin_addr = stellar_xdr::ScAddress::Account(stellar_xdr::AccountId(
@@ -2486,11 +2360,7 @@ mod tests {
             val: stellar_xdr::ScVal::Address(admin_addr),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert!(
             matches!(
                 &result,
@@ -2507,8 +2377,6 @@ mod tests {
     /// with a non-zero contract address.
     #[test]
     fn mutability_status_mutable_for_owner_key_set() {
-        use stellar_xdr::WriteXdr;
-
         let owner_addr = stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(
             stellar_xdr::Hash([0x22u8; 32]),
         ));
@@ -2517,11 +2385,7 @@ mod tests {
             val: stellar_xdr::ScVal::Address(owner_addr),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert!(
             matches!(
                 &result,
@@ -2538,8 +2402,6 @@ mod tests {
     /// (first-match-wins per `ADMIN_KEY_NAMES` order).
     #[test]
     fn mutability_status_admin_key_takes_precedence_over_owner() {
-        use stellar_xdr::WriteXdr;
-
         let admin_addr = stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(
             stellar_xdr::Hash([0x11u8; 32]),
         ));
@@ -2557,14 +2419,10 @@ mod tests {
             },
         ];
         // ScMap entries must be sorted by key for XDR validity.
-        // Both keys are ScVal::Vec([Symbol(...)]) — the byte-order of the XDR-encoded
+        // Both keys are ScVal::Vec([Symbol(...)]); the byte-order of the XDR-encoded
         // vecs determines sort order; Admin sorts before Owner in practice.
         let map: stellar_xdr::ScMap = entries.try_into().expect("map entries fit");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert!(
             matches!(
                 &result,
@@ -2581,18 +2439,12 @@ mod tests {
     /// (explicitly cleared / null).
     #[test]
     fn mutability_status_immutable_for_admin_key_void() {
-        use stellar_xdr::WriteXdr;
-
         let entry = stellar_xdr::ScMapEntry {
             key: contracttype_unit_key(b"Admin"),
             val: stellar_xdr::ScVal::Void,
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert_eq!(
             result,
             MutabilityStatus::Immutable,
@@ -2602,18 +2454,12 @@ mod tests {
 
     #[test]
     fn mutability_status_mutable_for_non_address_admin_value() {
-        use stellar_xdr::WriteXdr;
-
         let entry = stellar_xdr::ScMapEntry {
             key: contracttype_unit_key(b"Admin"),
             val: stellar_xdr::ScVal::U32(0),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert_eq!(
             result,
             MutabilityStatus::Mutable {
@@ -2622,27 +2468,6 @@ mod tests {
                 executable_ref: None,
             },
             "non-address Admin value must fail closed as Mutable"
-        );
-    }
-
-    #[test]
-    fn mutability_status_mutable_for_non_map_instance_storage() {
-        use stellar_xdr::WriteXdr;
-
-        let xdr_bytes =
-            stellar_xdr::ScVal::Bytes(stellar_xdr::ScBytes(vec![0xde, 0xad].try_into().unwrap()))
-                .to_xdr(stellar_xdr::Limits::none())
-                .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
-        assert_eq!(
-            result,
-            MutabilityStatus::Mutable {
-                admin_or_owner_key: AdminOrOwnerKey::Admin,
-                holder_redacted: "[non-map-instance-storage]".to_owned(),
-                executable_ref: None,
-            },
-            "non-map instance storage must fail closed as Mutable"
         );
     }
 
@@ -2817,6 +2642,36 @@ mod tests {
             ),
             "diverging RPCs must return NetworkRpcDivergence; got {result:?}"
         );
+        // Each view digest is the first eight bytes, in hex, of SHA-256 over
+        // the Wasm tag and the SHA-256 of the instance-storage map XDR (empty
+        // without storage).
+        let view_first8 = |storage_xdr: &[u8]| {
+            let mut digest = Sha256::new();
+            digest.update([1]);
+            digest.update(Sha256::digest(storage_xdr));
+            hex::encode(&digest.finalize()[..8])
+        };
+        let admin_map: stellar_xdr::ScMap = vec![stellar_xdr::ScMapEntry {
+            key: contracttype_unit_key(b"Admin"),
+            val: stellar_xdr::ScVal::Address(admin_addr),
+        }]
+        .try_into()
+        .unwrap();
+        let admin_xdr = stellar_xdr::WriteXdr::to_xdr(
+            &stellar_xdr::ScVal::Map(Some(admin_map)),
+            stellar_xdr::Limits::none(),
+        )
+        .unwrap();
+        let Err(SaError::NetworkRpcDivergence {
+            primary_view_digest_first8,
+            secondary_view_digest_first8,
+            ..
+        }) = &result
+        else {
+            unreachable!()
+        };
+        assert_eq!(primary_view_digest_first8, &view_first8(&admin_xdr));
+        assert_eq!(secondary_view_digest_first8, &view_first8(&[]));
         assert_eq!(
             result.unwrap_err().wire_code(),
             "network.rpc_divergence",
@@ -2956,7 +2811,7 @@ mod tests {
         use stellar_xdr::{LedgerEntryData, WriteXdr};
 
         // `#[contracttype]` unit variant `Foo` on the wire is
-        // `ScVal::Vec(Some(ScVec([ScVal::Symbol("Foo")])))` — not a bare Symbol.
+        // `ScVal::Vec(Some(ScVec([ScVal::Symbol("Foo")])))`, not a bare Symbol.
         // See `soroban-sdk-macros`, `derive_enum.rs` (`map_empty_variant` +
         // `TryFrom<&Enum> for ScVal`).
         let symbol = ScVal::Symbol(ScSymbol(
@@ -3356,59 +3211,6 @@ mod tests {
         );
     }
 
-    // ── inspect_storage_for_admin_key error-path tests ────────────────────────
-
-    /// `inspect_storage_for_admin_key` returns `SaError::DeploymentFailed` when
-    /// the XDR bytes are present but are not a valid XDR encoding at all (corrupt
-    /// data).
-    ///
-    /// This path is distinct from the non-map path: here decoding fails entirely.
-    #[test]
-    fn inspect_storage_for_admin_key_returns_error_on_corrupt_xdr() {
-        // Random bytes that cannot decode as any valid XDR ScVal.
-        let corrupt_bytes: Vec<u8> = vec![0xffu8; 17]; // odd length + bad discriminant
-
-        let result = inspect_storage_for_admin_key(Some(corrupt_bytes), "CAAAA...ABSC4");
-
-        assert!(
-            matches!(
-                result,
-                Err(SaError::DeploymentFailed {
-                    phase: "simulate",
-                    ..
-                })
-            ),
-            "corrupt XDR must return DeploymentFailed(simulate); got {result:?}"
-        );
-    }
-
-    /// `inspect_storage_for_admin_key` returns `Mutable` (fail-closed) when the
-    /// XDR decodes to a valid ScVal but it is `ScVal::U64` (not `ScVal::Map`).
-    ///
-    /// The non-map path is the fail-closed branch for evasion attempts.
-    #[test]
-    fn inspect_storage_for_admin_key_fails_closed_for_u64_scval() {
-        use stellar_xdr::WriteXdr;
-
-        // Encode a valid ScVal::U64 — decodes successfully, but is not a Map.
-        let xdr_bytes = stellar_xdr::ScVal::U64(0xdead)
-            .to_xdr(stellar_xdr::Limits::none())
-            .expect("ScVal::U64 XDR encode must succeed");
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4")
-            .expect("must not error");
-
-        assert_eq!(
-            result,
-            MutabilityStatus::Mutable {
-                admin_or_owner_key: AdminOrOwnerKey::Admin,
-                holder_redacted: "[non-map-instance-storage]".to_owned(),
-                executable_ref: None,
-            },
-            "a non-map ScVal must fail closed as Mutable"
-        );
-    }
-
     /// `inspect_storage_for_admin_key` returns `Immutable` when the instance
     /// storage map contains the `Owner` key with `ScVal::Void` value, then
     /// finds no other admin key.
@@ -3417,18 +3219,12 @@ mod tests {
     /// (`Owner`), after `Admin` is absent.
     #[test]
     fn mutability_status_immutable_for_owner_key_void() {
-        use stellar_xdr::WriteXdr;
-
         let entry = stellar_xdr::ScMapEntry {
             key: contracttype_unit_key(b"Owner"),
             val: stellar_xdr::ScVal::Void,
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert_eq!(
             result,
             MutabilityStatus::Immutable,
@@ -3440,18 +3236,12 @@ mod tests {
     /// has a non-Address value (fail-closed defensive branch for `Owner`).
     #[test]
     fn mutability_status_mutable_for_non_address_owner_value() {
-        use stellar_xdr::WriteXdr;
-
         let entry = stellar_xdr::ScMapEntry {
             key: contracttype_unit_key(b"Owner"),
             val: stellar_xdr::ScVal::I64(-1),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         assert_eq!(
             result,
             MutabilityStatus::Mutable {
@@ -3697,7 +3487,7 @@ mod tests {
         let entries_response = serde_json::json!({
             "entries": [{
                 "key": instance_key_xdr,
-                "xdr": "bm90dmFsaWR4ZHI=",  // base64("notvalidxdr") — parses as base64 but not LedgerEntryData
+                "xdr": "bm90dmFsaWR4ZHI=",  // base64("notvalidxdr"): parses as base64 but not LedgerEntryData
                 "lastModifiedLedgerSeq": 100
             }],
             "latestLedger": 1000
@@ -3924,14 +3714,36 @@ mod tests {
         );
     }
 
-    /// Endpoints that disagree on an external reference's tag or owner are a
-    /// divergence, not a mutability classification.
+    /// Endpoints that disagree on an external reference's tag, owner or
+    /// instance storage are a divergence, not a mutability classification.
     #[tokio::test]
     async fn detect_mutability_external_ref_divergence_is_network_rpc_divergence() {
         let contract = ScAddress::Contract(ContractId(Hash([0x0b; 32])));
         let owner = ScAddress::Contract(ContractId(Hash([0x0c; 32])));
         let other_owner = ScAddress::Contract(ContractId(Hash([0x0d; 32])));
         let base = external_ref_instance_entry_xdr(&contract, owner.clone(), b"v1");
+        // A view digest is the first eight bytes, in hex, of SHA-256 over the
+        // external-reference tag, the executable's tag key digest and the
+        // SHA-256 of the instance-storage map XDR (empty without storage).
+        let tag_key = ExternalRefExecutable {
+            owner: owner.clone(),
+            tag: stellar_xdr::ScString(b"v1".to_vec().try_into().expect("tag")),
+            resolved: None,
+        }
+        .tag_key_digest()
+        .expect("tag key encodes");
+        let view_first8 = |storage_xdr: &[u8]| {
+            let mut digest = Sha256::new();
+            digest.update([3]);
+            digest.update(tag_key);
+            digest.update(Sha256::digest(storage_xdr));
+            hex::encode(&digest.finalize()[..8])
+        };
+        let empty_map_xdr = stellar_xdr::WriteXdr::to_xdr(
+            &ScVal::Map(Some(stellar_xdr::ScMap::default())),
+            stellar_xdr::Limits::none(),
+        )
+        .expect("empty map encodes");
         for (case, secondary_entry) in [
             (
                 "different tag",
@@ -3945,6 +3757,20 @@ mod tests {
                 "wasm executable",
                 build_contract_instance_entry_xdr_no_storage(&contract),
             ),
+            ("different storage", {
+                use stellar_xdr::{LedgerEntryData, ReadXdr, WriteXdr};
+                let mut entry =
+                    LedgerEntryData::from_xdr_base64(&base, stellar_xdr::Limits::none())
+                        .expect("fixture decodes");
+                if let LedgerEntryData::ContractData(ref mut data) = entry
+                    && let ScVal::ContractInstance(ref mut instance) = data.val
+                {
+                    instance.storage = Some(stellar_xdr::ScMap::default());
+                }
+                entry
+                    .to_xdr_base64(stellar_xdr::Limits::none())
+                    .expect("fixture encodes")
+            }),
         ] {
             let primary_server = instance_rpc(&contract, Some(&base)).await;
             let secondary_server = instance_rpc(&contract, Some(&secondary_entry)).await;
@@ -3959,10 +3785,18 @@ mod tests {
                 "probe",
             )
             .await;
-            assert!(
-                matches!(result, Err(SaError::NetworkRpcDivergence { .. })),
-                "{case}: {result:?}"
-            );
+            let Err(SaError::NetworkRpcDivergence {
+                primary_view_digest_first8,
+                secondary_view_digest_first8,
+                ..
+            }) = &result
+            else {
+                panic!("{case}: {result:?}");
+            };
+            if case == "different storage" {
+                assert_eq!(primary_view_digest_first8, &view_first8(&[]));
+                assert_eq!(secondary_view_digest_first8, &view_first8(&empty_map_xdr));
+            }
         }
     }
 
@@ -4240,7 +4074,7 @@ mod tests {
         };
 
         let contract_addr = ScAddress::Contract(ContractId(Hash([0x0cu8; 32])));
-        // Unrelated contract — the response contains a key for a different address.
+        // Unrelated contract: the response contains a key for a different address.
         let other_addr = ScAddress::Contract(ContractId(Hash([0xeeu8; 32])));
         let other_key_xdr = build_contract_instance_key_xdr(&other_addr);
         let other_entry_xdr = build_contract_instance_entry_xdr_no_storage(&other_addr);
@@ -4298,12 +4132,10 @@ mod tests {
     /// of the holder's strkey string representation.
     ///
     /// This test verifies the exact holder_redacted content rather than using `..`
-    /// to elide it — confirming that the redaction logic is correct for the
+    /// to elide it, confirming that the redaction logic is correct for the
     /// concrete address used in related tests.
     #[test]
     fn mutability_status_mutable_admin_holder_redacted_is_correctly_formatted() {
-        use stellar_xdr::WriteXdr;
-
         // [0x11u8; 32] → ed25519 public key; independently compute the strkey
         // using the production stellar_strkey crate (not the function under test).
         let admin_bytes = [0x11u8; 32];
@@ -4333,11 +4165,7 @@ mod tests {
             val: stellar_xdr::ScVal::Address(admin_addr),
         };
         let map: stellar_xdr::ScMap = vec![entry].try_into().expect("map entry fits");
-        let xdr_bytes = stellar_xdr::ScVal::Map(Some(map))
-            .to_xdr(stellar_xdr::Limits::none())
-            .unwrap();
-
-        let result = inspect_storage_for_admin_key(Some(xdr_bytes), "CAAAA...ABSC4").unwrap();
+        let result = inspect_storage_for_admin_key(&map).unwrap();
         match &result {
             MutabilityStatus::Mutable {
                 admin_or_owner_key,
@@ -4360,22 +4188,11 @@ mod tests {
     }
 }
 
-// ── Test-helper re-exports (feature-gated) ────────────────────────────────────
+// ── Test-helper wrappers (feature-gated) ──────────────────────────────────────
 
-/// Public re-exports of signing-time drift-detection helpers for use in
-/// integration-test adversarial fixtures.
-///
-/// Enabled only when the `test-helpers` feature is active.  NEVER included in
-/// production builds.  Test-only public helpers must be feature-gated with
-/// `#[cfg(any(test, feature = "test-helpers"))]` to prevent inclusion in
-/// production binaries.
-///
-/// # Usage
-///
-/// ```toml
-/// # Cargo.toml dev-dependency or integration-test invocation:
-/// cargo test --features test-helpers
-/// ```
+/// Wraps three private checks for the adversarial fixtures: the pin-record
+/// read, the verifier drift check under `VerifierStatusGate::Refuse`, and
+/// the policy drift check.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers {

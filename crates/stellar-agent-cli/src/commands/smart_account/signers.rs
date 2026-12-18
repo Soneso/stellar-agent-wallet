@@ -98,6 +98,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{CapKind, ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_network::NetworkContext;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::credentials::{
     CredentialsManager, webauthn_signer_key_data,
@@ -122,13 +123,6 @@ use crate::common::network::{EndpointUrlFlag, TargetNetwork, network_context_for
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::render_json;
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Cap-enforcement helper

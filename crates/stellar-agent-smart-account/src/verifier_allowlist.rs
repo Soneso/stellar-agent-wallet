@@ -50,10 +50,10 @@ use serde::Serialize;
 /// `Deserialize` derive cannot satisfy the `'static` bound for borrowed strings
 /// when driven from a `'de` lifetime. Since entries are only serialised for
 /// `smart-account list-verifiers` output and never deserialised from external JSON,
-/// `Serialize`-only is the correct posture — matching the `SaError` pattern in
+/// `Serialize`-only is the correct posture, matching the `SaError` pattern in
 /// this crate. If a future input path requires deserialization, introduce a
 /// parallel owned type. `Serialize`-only (no `Deserialize`) is a defence-in-depth
-/// security property — the typed allowlist cannot be reconstructed from external
+/// security property: the typed allowlist cannot be reconstructed from external
 /// input, blocking config-file-injection paths that could otherwise promote
 /// `Revoked` entries to `Audited`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -76,8 +76,8 @@ pub enum VerifierAuditStatus {
     /// A named party reviewed the artefact internally; no independent external
     /// audit report exists yet.
     ///
-    /// Stronger than [`Unaudited`](Self::Unaudited) — a named reviewer
-    /// examined the artefact — but weaker than [`Audited`](Self::Audited),
+    /// Stronger than [`Unaudited`](Self::Unaudited) (a named reviewer
+    /// examined the artefact), but weaker than [`Audited`](Self::Audited),
     /// which is reserved for an external audit report. `attested_by` names the
     /// reviewing party (e.g., the artefact vendor's own internal review);
     /// `attested_at` is the date of that review. When an external audit report
@@ -168,7 +168,7 @@ impl fmt::Display for VerifierAuditStatus {
 /// output and never deserialised from external JSON, `Serialize`-only matches
 /// the `SaError` pattern in this crate. Introduce a parallel owned type if a
 /// future input path requires deserialization. `Serialize`-only (no
-/// `Deserialize`) is a defence-in-depth security property — the typed allowlist
+/// `Deserialize`) is a defence-in-depth security property: the typed allowlist
 /// cannot be reconstructed from external input, blocking config-file-injection
 /// paths that could otherwise promote `Revoked` entries to `Audited`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -224,20 +224,20 @@ impl VerifierAllowlistEntry {
 ///   - OZ source SHA: `a9c42169000638da937577f592ebf61a7a3c94ca` (tag `v0.7.2`)
 ///   - PROVENANCE: `vendor/oz-webauthn-verifier/v0.7.2/PROVENANCE.md`
 ///   - Audit status: `Provisional { attested_by: "OpenZeppelin", attested_at: "2026-07-04" }`
-///     — OZ internal v0.7.2 artefact review; no external audit report yet.
+///     (OZ internal v0.7.2 artefact review; no external audit report yet).
 /// - Index 1: OZ `multisig-webauthn-verifier-example` v0.7.1 (legacy, still recognised).
 ///   - SHA-256: `678006909b50c6c365c033f137197e910d8396a2c68e9281327a2ed7dbf4b27a`
 ///   - OZ source SHA: `3f81125bed3114cc93f5fca6d13240082050269a` (tag `v0.7.1`)
 ///   - PROVENANCE: `vendor/oz-webauthn-verifier/v0.7.1/PROVENANCE.md`
 ///   - Audit status: `Provisional { attested_by: "OpenZeppelin", attested_at: "2025-11-01" }`
-///     — OZ internal v0.7.1 artefact review; no external audit report yet.
+///     (OZ internal v0.7.1 artefact review; no external audit report yet).
 /// - Index 2: OZ `multisig-ed25519-verifier-example` v0.7.2 (canonical Ed25519
 ///   deploy verifier for External-Ed25519 signers).
 ///   - SHA-256: `ea13b07083a8275e7bade954e4ccc1827495f253c18dc06edcc49104c11fb725`
 ///   - OZ source SHA: `a9c42169000638da937577f592ebf61a7a3c94ca` (tag `v0.7.2`)
 ///   - PROVENANCE: `vendor/oz-ed25519-verifier/v0.7.2/PROVENANCE.md`
 ///   - Audit status: `Provisional { attested_by: "OpenZeppelin", attested_at: "2026-07-04" }`
-///     — OZ internal v0.7.2 artefact review; no external audit report yet.
+///     (OZ internal v0.7.2 artefact review; no external audit report yet).
 ///
 /// The ABI is unchanged between v0.7.1 and v0.7.2; the v0.7.2 bytes differ only
 /// because of the soroban-sdk 26.1.0 bump. When an external audit report is
@@ -267,16 +267,16 @@ pub const VERIFIER_ALLOWLIST: &[VerifierAllowlistEntry] = &[
     // Build: stellar contract build --package multisig-webauthn-verifier-example
     //        stellar-cli 25.2.0, rustc 1.96.0 stable, wasm32v1-none target.
     //
-    // attested_at: "2026-07-04" — OZ internal v0.7.2 artefact review date.
+    // attested_at: "2026-07-04" (OZ internal v0.7.2 artefact review date).
     // Promote to Audited (and update PROVENANCE.md) when an external audit
     // report for this artefact is obtained.
     VerifierAllowlistEntry {
         wasm_hash: [
             // SHA-256: 9427e3dd71fb29115c6f0efdf2f703b32fec566b151421f991c3b4e248ebb1f7
             // Canonical per vendor/oz-webauthn-verifier/v0.7.2/PROVENANCE.md.
-            // Canonical hash is pinned in 3 sites; all must agree. See
-            // verifier_identification.rs supply-chain test + verifier_allowlist.rs
-            // anchor test + this const definition.
+            // Pinned here, in `WEBAUTHN_VERIFIER_WASM_SHA256`, in `WASM_PINS` in
+            // `build.rs`, and in `vendor/oz-webauthn-verifier/v0.7.2/PROVENANCE.md`;
+            // verified by `src/vendored_wasm_tests.rs` and the tests in this module.
             0x94, 0x27, 0xe3, 0xdd, 0x71, 0xfb, 0x29, 0x11, 0x5c, 0x6f, 0x0e, 0xfd, 0xf2, 0xf7,
             0x03, 0xb3, 0x2f, 0xec, 0x56, 0x6b, 0x15, 0x14, 0x21, 0xf9, 0x91, 0xc3, 0xb4, 0xe2,
             0x48, 0xeb, 0xb1, 0xf7,
@@ -295,7 +295,7 @@ pub const VERIFIER_ALLOWLIST: &[VerifierAllowlistEntry] = &[
     // Still recognised for verifier contracts already deployed on-chain from the
     // v0.7.1 bytes; no longer deployed for new verifiers.
     //
-    // attested_at: "2025-11-01" — OZ internal v0.7.1 artefact review date.
+    // attested_at: "2025-11-01" (OZ internal v0.7.1 artefact review date).
     // Promote to Audited (and update PROVENANCE.md) when an external audit
     // report for this artefact is obtained.
     VerifierAllowlistEntry {
@@ -321,7 +321,7 @@ pub const VERIFIER_ALLOWLIST: &[VerifierAllowlistEntry] = &[
     // Build: stellar contract build --package multisig-ed25519-verifier-example
     //        stellar-cli 25.2.0, rustc 1.96.0 stable, wasm32v1-none target.
     //
-    // attested_at: "2026-07-04" — OZ internal v0.7.2 artefact review date.
+    // attested_at: "2026-07-04" (OZ internal v0.7.2 artefact review date).
     // Promote to Audited (and update PROVENANCE.md) when an external audit
     // report for this artefact is obtained.
     VerifierAllowlistEntry {
@@ -512,10 +512,9 @@ mod tests {
 
     #[test]
     fn verifier_allowlist_retains_legacy_v0_7_1_verifier() {
-        // Guards the index-reorder: index 0 is the current v0.7.2 deploy hash and
-        // index 1 must remain the v0.7.1 hash so verifier contracts already
-        // deployed on-chain keep passing identification. A silent loss of the
-        // legacy entry fails here.
+        // Index 0 is the current v0.7.2 deploy hash and index 1 is the v0.7.1
+        // hash so verifier contracts already deployed on-chain keep passing
+        // identification.
         assert!(
             VERIFIER_ALLOWLIST.len() >= 2,
             "VERIFIER_ALLOWLIST must retain the legacy v0.7.1 verifier at index 1"
@@ -566,8 +565,8 @@ mod tests {
     #[test]
     fn verifier_allowlist_serde_wire_format_pin() {
         // `VerifierAuditStatus` is `Serialize`-only (`&'static str` fields are
-        // incompatible with serde `Deserialize`'s `'de` lifetime — see type-level
-        // rustdoc; same pattern as `SaError`). The "round-trip" here serialises
+        // incompatible with serde `Deserialize`'s `'de` lifetime; see type-level
+        // rustdoc, same pattern as `SaError`). The "round-trip" here serialises
         // each variant and verifies the produced JSON value matches the expected
         // structure, locking the wire format without needing `Deserialize`.
 
@@ -641,7 +640,7 @@ mod tests {
         // An empty allowlist or an all-unaudited allowlist would silently disable
         // enforcement. Require at least one entry with a real named-party
         // attestation: `Audited` (an external audit report) or `Provisional` (an
-        // internal artefact review by a named party) both satisfy this — the
+        // internal artefact review by a named party) both satisfy this. The
         // invariant guards against an allowlist containing nothing stronger than
         // `Unaudited`, not specifically against the absence of an external audit.
         let attested_count = VERIFIER_ALLOWLIST

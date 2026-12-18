@@ -96,6 +96,8 @@ struct Rpc {
     on_signed_or_send: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The envelopes this endpoint saw, in order.
     seen: Arc<Mutex<SeenEnvelopes>>,
+    /// The router's `exec` return value, when not one `Void` per inner call.
+    exec_return: Option<ScVal>,
 }
 
 /// The envelopes a mock endpoint received.
@@ -188,11 +190,13 @@ impl Respond for Rpc {
                     "hash_operation" | "schedule" => {
                         ScVal::Bytes(vec![0x46; 32].try_into().unwrap())
                     }
-                    "exec" => ScVal::Vec(Some(
-                        vec![ScVal::Void; exec_subtree(invoke).len()]
-                            .try_into()
-                            .unwrap(),
-                    )),
+                    "exec" => self.exec_return.clone().unwrap_or_else(|| {
+                        ScVal::Vec(Some(
+                            vec![ScVal::Void; exec_subtree(invoke).len()]
+                                .try_into()
+                                .unwrap(),
+                        ))
+                    }),
                     _ => ScVal::Void,
                 };
                 let mut result = rpc_helpers::build_simulate_response(
@@ -661,10 +665,34 @@ async fn rpc_with_hook(
             source_only: false,
             on_signed_or_send: None,
             seen: Arc::default(),
+            exec_return: None,
         })
         .mount(&server)
         .await;
     (server, sends, sent_hash)
+}
+
+/// A confirming endpoint whose router `exec` returns `value`.
+async fn rpc_returning(value: ScVal) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(Rpc {
+            poll_status: "SUCCESS",
+            nonce: 7,
+            sends: Arc::default(),
+            sent_hash: Arc::default(),
+            before_simulate: Arc::default(),
+            exec_subtree: false,
+            extra_transfer: false,
+            fail_signed: false,
+            source_only: false,
+            on_signed_or_send: None,
+            seen: Arc::default(),
+            exec_return: Some(value),
+        })
+        .mount(&server)
+        .await;
+    server
 }
 
 /// A confirming endpoint whose `exec` simulation authorizes a sub-invocation
@@ -707,6 +735,7 @@ async fn rpc_with_tree_failure_nonce(
             source_only: false,
             on_signed_or_send: None,
             seen: Arc::clone(&seen),
+            exec_return: None,
         })
         .mount(&server)
         .await;
@@ -934,6 +963,66 @@ async fn confirmed_multicall_counts_each_leg_once() {
     assert_eq!(fixture.rows("value_action_pending").len(), 1);
     assert!(fixture.rows("value_action_submitted").is_empty());
     assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+/// A landed bundle whose router return has another count or shape is denied
+/// after the submission: a count mismatch with its code and the observed
+/// count, every other shape as a parse failure.
+#[tokio::test]
+#[serial]
+async fn a_landed_bundle_of_another_return_shape_is_denied_with_its_code() {
+    for (value, code, observed) in [
+        (
+            ScVal::Vec(Some(vec![ScVal::Void].try_into().unwrap())),
+            "multicall.post_submit_inner_count_mismatch",
+            json!(1),
+        ),
+        (
+            ScVal::U32(1),
+            "multicall.post_submit_xdr_parse_failed",
+            Value::Null,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let server = rpc_returning(value).await;
+        let error = fixture.multicall(&server.uri()).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SaError::MulticallFailed {
+                    phase: "post_submit_verification",
+                    ..
+                }
+            ),
+            "{code}: {error:?}"
+        );
+        let [row] = <[Value; 1]>::try_from(fixture.rows("sa_multicall_bundle_denied")).unwrap();
+        assert_eq!(row["deny_wire_code"], code);
+        assert_eq!(row["refusal_phase"], "post_submit_verification");
+        assert_eq!(row["observed_inner_count"], observed, "{code}");
+    }
+}
+
+/// Each inner row of a landed bundle keeps at most the first 32 characters
+/// of its base64 return value.
+#[tokio::test]
+#[serial]
+async fn a_landed_bundle_keeps_32_return_characters_per_inner_row() {
+    let long = ScVal::Bytes(vec![7; 32].try_into().unwrap());
+    let long_b64 = long.to_xdr_base64(Limits::none()).unwrap();
+    assert!(long_b64.len() > 32);
+    let fixture = Fixture::new();
+    let server = rpc_returning(ScVal::Vec(Some(
+        vec![long, ScVal::Void].try_into().unwrap(),
+    )))
+    .await;
+    fixture.multicall(&server.uri()).await.unwrap();
+    let prefixes: Vec<Value> = fixture
+        .rows("sa_multicall_inner_executed")
+        .iter()
+        .map(|row| row["return_scval_b64_prefix"].clone())
+        .collect();
+    assert_eq!(prefixes, [json!(&long_b64[..32]), json!("AAAAAQ==")]);
 }
 
 /// An invalid bundle function name is refused with the check before any
@@ -1624,6 +1713,7 @@ async fn the_entry_guard_is_free_at_every_signer_rpc_and_writer_call() {
             source_only: false,
             on_signed_or_send: Some(observer(Arc::clone(&rpc_calls))),
             seen,
+            exec_return: None,
         })
         .mount(&server)
         .await;
@@ -1669,6 +1759,7 @@ async fn cap_refusal_precedes_any_signed_authorization() {
                 source_only: true,
                 on_signed_or_send: None,
                 seen: Arc::clone(&seen),
+                exec_return: None,
             })
             .mount(&server)
             .await;

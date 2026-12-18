@@ -26,16 +26,16 @@
 //! # Constructor args (OZ timelock-controller v0.7.2)
 //!
 //! Per `examples/timelock-controller/src/contract.rs:242-265` (SHA `a9c4216`):
-//! - `min_delay: u32` — minimum ledger delay before ops can execute.
-//! - `proposers: Vec<Address>` — accounts granted PROPOSER + CANCELLER roles.
-//! - `executors: Vec<Address>` — accounts granted EXECUTOR role; empty = open execution.
-//! - `admin: Option<Address>` — initial admin for role management; `None` = no external admin.
+//! - `min_delay: u32`: minimum ledger delay before ops can execute.
+//! - `proposers: Vec<Address>`: accounts granted PROPOSER + CANCELLER roles.
+//! - `executors: Vec<Address>`: accounts granted EXECUTOR role; empty = open execution.
+//! - `admin: Option<Address>`: initial admin for role management; `None` = no external admin.
 //!
 //! # ScVal encoding (byte-layout citations)
 //!
 //! - `u32` → `ScVal::U32` per XDR `Stellar-types.x` (soroban-sdk `IntoVal<Env, Val>` for `u32`).
 //! - `Vec<Address>` → `ScVal::Vec(Some(ScVec([ScVal::Address(...), ...])))` per soroban-sdk
-//!   `IntoVal` for `Vec<T>` (confirmed at `timelock.rs:858` same crate).
+//!   `IntoVal` for `Vec<T>`.
 //! - `Option<Address>` → `ScVal::Address(...)` for `Some(a)`, `ScVal::Void` for `None`
 //!   (soroban stdlib `Option<T>` Val ABI; NOT the contracttype enum form).
 //!
@@ -43,32 +43,21 @@
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::rpc_budget::{
-    SequentialRpcBudget, SequentialRpcBudgetElapsed, bound_stage,
-};
-use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
-use stellar_agent_network::{
-    StellarRpcClient, fetch_account, signing::envelope_signing::attach_signature,
-    submit_transaction_and_wait,
-};
-use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
-use stellar_baselib::transaction::{Transaction, TransactionBehavior};
-use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
-use stellar_rpc_client::Client;
+use stellar_agent_core::rpc_budget::bound_stage;
 use stellar_strkey::Contract as ContractStrkey;
 use stellar_xdr::{
-    AccountId, BytesM, ContractDataDurability, ContractExecutable, ContractId, ContractIdPreimage,
-    ContractIdPreimageFromAddress, CreateContractArgsV2, Hash, HostFunction, InvokeHostFunctionOp,
-    LedgerKey, LedgerKeyContractCode, LedgerKeyContractData, Limits, Operation, OperationBody,
-    PublicKey as XdrPublicKey, ScAddress, ScVal, ScVec, SorobanAuthorizationEntry, Uint256, VecM,
-    WriteXdr,
+    AccountId, ContractDataDurability, ContractId, Hash, LedgerKey, LedgerKeyContractData,
+    PublicKey as XdrPublicKey, ScAddress, ScVal, ScVec, Uint256, VecM,
 };
 use tracing::info;
 
 use crate::SaError;
 use crate::deployment::address::derive_smart_account_address;
-use crate::deployment::deploy::{ResolvedFeePerOp, decode_hex32, redact_wasm_hash, to_hex};
-use crate::deployment::map_budget_elapsed;
+use crate::deployment::deploy::{ResolvedFeePerOp, to_hex};
+use crate::deployment::pipeline::{
+    CreateContractParams, DeployClients, DeployTxProfile, UploadWasmParams, ensure_wasm_uploaded,
+    execute_create_contract_v2, fetch_deployer_account,
+};
 use crate::managers::rules::parse_c_strkey_to_smart_account;
 use crate::submit::refuse_mainnet_sa;
 
@@ -176,7 +165,7 @@ pub struct TimelockControllerDeployResult {
 ///   mainnet or `args.rpc_url` is a mainnet-pattern endpoint; refused at
 ///   entry, before the deployer key is read and any request, dry runs
 ///   included.
-/// - [`SaError::DeploymentFailed`] — runtime SHA gate mismatch, encoding failure,
+/// - [`SaError::DeploymentFailed`]: runtime SHA gate mismatch, encoding failure,
 ///   or Soroban deployment failed at one of the 7 canonical phases.
 ///
 /// # Panics
@@ -190,37 +179,18 @@ pub async fn deploy_timelock_controller(
 ) -> Result<TimelockControllerDeployResult, SaError> {
     refuse_mainnet_sa(&args.network_passphrase, &args.rpc_url)?;
 
-    deploy_timelock_controller_body(args).await
-}
-
-// ── Deploy body ───────────────────────────────────────────────────────────────
-
-async fn deploy_timelock_controller_body(
-    args: TimelockControllerDeployArgs,
-) -> Result<TimelockControllerDeployResult, SaError> {
     // ── Step 1: Runtime SHA gate ──────────────────────────────────────────────
-    // The compile-time build.rs gate and this unconditional runtime check are sufficient.
-    {
-        let mut h = Sha256::new();
-        h.update(TIMELOCK_CONTROLLER_WASM);
-        let actual = to_hex(&h.finalize());
-        if actual != TIMELOCK_CONTROLLER_WASM_SHA256 {
-            return Err(SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!(
-                    "timelock-controller WASM SHA256 mismatch: expected \
-                     {TIMELOCK_CONTROLLER_WASM_SHA256}, got {actual}"
-                ),
-            });
-        }
-    }
-
-    let wasm_hash_bytes: [u8; 32] =
-        decode_hex32(TIMELOCK_CONTROLLER_WASM_SHA256).map_err(|()| SaError::DeploymentFailed {
+    let wasm_hash_bytes: [u8; 32] = Sha256::digest(TIMELOCK_CONTROLLER_WASM).into();
+    let actual = to_hex(&wasm_hash_bytes);
+    if actual != TIMELOCK_CONTROLLER_WASM_SHA256 {
+        return Err(SaError::DeploymentFailed {
             phase: "build",
-            redacted_reason: "TIMELOCK_CONTROLLER_WASM_SHA256 const is not valid 64-char hex"
-                .to_owned(),
-        })?;
+            redacted_reason: format!(
+                "timelock-controller WASM SHA256 mismatch: expected \
+                 {TIMELOCK_CONTROLLER_WASM_SHA256}, got {actual}"
+            ),
+        });
+    }
 
     // ── Step 2: Resolve deployer G-strkey ─────────────────────────────────────
     let deployer_pubkey =
@@ -268,344 +238,68 @@ async fn deploy_timelock_controller_body(
     }
 
     // ── Step 5: Idempotency check ─────────────────────────────────────────────
-    let rpc_server = Client::new(&args.rpc_url).map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("rpc-server construction failed: {e}"),
-    })?;
+    let clients = DeployClients::new(&args.rpc_url, args.timeout)?;
 
-    let network_client =
-        StellarRpcClient::new(&args.rpc_url).map_err(|e| SaError::DeploymentFailed {
+    let c_strkey =
+        ContractStrkey::from_string(&derived_address).map_err(|e| SaError::DeploymentFailed {
             phase: "build",
-            redacted_reason: format!("StellarRpcClient construction failed: {e}"),
+            redacted_reason: format!("c-strkey decode failed: {e}"),
         })?;
-
-    // One collective wall-clock budget for every RPC stage below (idempotency
-    // check, account fetch, WASM pre-flight, simulate, submit-and-wait). Each
-    // stage is individually bounded at 60s by the transport; without a shared
-    // deadline the flow's total wall time is the SUM of every stage's
-    // transport bound plus the submit-and-wait poll(s), which can exceed
-    // `args.timeout` by several multiples. Reusing `args.timeout` — the
-    // caller's existing polling budget — as the ONE total makes the whole
-    // flow's wall-clock ceiling match what the caller already configured,
-    // rather than each stage re-arming its own allowance.
-    let deploy_budget = SequentialRpcBudget::new(args.timeout);
-
-    // Check if the contract instance already exists at the derived address.
-    if let Ok(c_strkey) = ContractStrkey::from_string(&derived_address) {
-        let contract_sc_address = ScAddress::Contract(ContractId(Hash(c_strkey.0)));
-        let instance_key = LedgerKey::ContractData(LedgerKeyContractData {
-            contract: contract_sc_address,
-            key: ScVal::LedgerKeyContractInstance,
-            durability: ContractDataDurability::Persistent,
-        });
-        if let Ok(Ok(resp)) = bound_stage(
-            deploy_budget,
-            "idempotency_get_ledger_entries",
-            rpc_server.get_ledger_entries(&[instance_key]),
-        )
-        .await
-            && resp.entries.as_ref().is_some_and(|e| !e.is_empty())
-        {
-            info!(
-                contract = %stellar_agent_core::observability::redact_strkey_first5_last5(
-                    &derived_address),
-                network = &args.network_passphrase,
-                "deploy_timelock_controller: already deployed; returning existing entry"
-            );
-            return Ok(TimelockControllerDeployResult {
-                contract_address: derived_address,
-                wasm_sha256: TIMELOCK_CONTROLLER_WASM_SHA256.to_owned(),
-                network_passphrase: args.network_passphrase,
-                tx_hash: None,
-                ledger: None,
-                status: "already_deployed",
-            });
-        }
-    }
-
-    // ── Step 6: Fetch deployer account sequence ───────────────────────────────
-    let deployer_view = bound_stage(
-        deploy_budget,
-        "fetch_deployer_account",
-        fetch_account(&network_client, &deployer_pubkey, &[]),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deployer account fetch failed: {e}"),
-    })?;
-
-    let mut deployer_account =
-        BaselibAccount::new(&deployer_pubkey, &deployer_view.sequence_number.to_string()).map_err(
-            |e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("BaselibAccount::new failed: {e:?}"),
-            },
-        )?;
-
-    let base_fee = args.fee.stroops;
-
-    // ── Step 7: Upload WASM (conditional) ─────────────────────────────────────
-    let wasm_key = LedgerKey::ContractCode(LedgerKeyContractCode {
-        hash: Hash(wasm_hash_bytes),
+    let instance_key = LedgerKey::ContractData(LedgerKeyContractData {
+        contract: ScAddress::Contract(ContractId(Hash(c_strkey.0))),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
     });
-
-    let wasm_query_resp = bound_stage(
-        deploy_budget,
-        "wasm_preflight_get_ledger_entries",
-        rpc_server.get_ledger_entries(&[wasm_key]),
+    if let Ok(Ok(resp)) = bound_stage(
+        clients.budget,
+        "idempotency_get_ledger_entries",
+        clients.rpc_server.get_ledger_entries(&[instance_key]),
     )
     .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("getLedgerEntries (wasm pre-flight) failed: {e}"),
-    })?;
-
-    let wasm_already_on_chain = wasm_query_resp
-        .entries
-        .as_ref()
-        .is_some_and(|e| !e.is_empty());
-
-    if !wasm_already_on_chain {
+        && resp.entries.as_ref().is_some_and(|e| !e.is_empty())
+    {
         info!(
-            wasm_hash = %redact_wasm_hash(TIMELOCK_CONTROLLER_WASM_SHA256),
-            "deploy_timelock_controller: uploading WASM"
+            contract = %stellar_agent_core::observability::redact_strkey_first5_last5(
+                &derived_address),
+            network = &args.network_passphrase,
+            "deploy_timelock_controller: already deployed; returning existing entry"
         );
-
-        let wasm_bytes: BytesM = TIMELOCK_CONTROLLER_WASM.to_vec().try_into().map_err(|_| {
-            SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: "TIMELOCK_CONTROLLER_WASM exceeds BytesM maximum length"
-                    .to_owned(),
-            }
-        })?;
-
-        let upload_op = Operation {
-            source_account: None,
-            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-                host_function: HostFunction::UploadContractWasm(wasm_bytes),
-                auth: VecM::default(),
-            }),
-        };
-
-        let mut upload_tx_builder =
-            TransactionBuilder::new(&mut deployer_account, &args.network_passphrase, None);
-        upload_tx_builder.fee(base_fee);
-        upload_tx_builder.add_operation(upload_op);
-        let upload_tx: Transaction = upload_tx_builder.build_for_simulation();
-
-        let upload_envelope = upload_tx
-            .to_envelope()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("upload to_envelope (pre-sim) failed: {e}"),
-            })?;
-        let upload_stage = "upload_simulate";
-        let upload_sim = bound_stage(
-            deploy_budget,
-            upload_stage,
-            retry_preflight_busy(Some(deploy_budget.deadline), || {
-                rpc_server.simulate_transaction_envelope(&upload_envelope, None)
-            }),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "simulate"))?
-        .map_err(|e| match e {
-            BusyRetryError::Rpc(e) => SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!("upload simulate_transaction_envelope failed: {e}"),
-            },
-            BusyRetryError::Expired => map_budget_elapsed(
-                SequentialRpcBudgetElapsed {
-                    stage: upload_stage,
-                    total_secs: deploy_budget.total.as_secs(),
-                },
-                "simulate",
-            ),
-        })?;
-
-        if let Some(sim_error) = &upload_sim.error {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "upload simulation returned error: {}",
-                    crate::managers::rules::refusal_text(
-                        sim_error,
-                        &upload_sim.events,
-                        &upload_envelope
-                    )
-                ),
-            });
-        }
-        if upload_sim.min_resource_fee == 0 || upload_sim.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: "upload rpc returned response without simulation result"
-                    .to_owned(),
-            });
-        }
-
-        // Assemble the prepared upload transaction from simulation results.
-        let upload_resource_fee =
-            u32::try_from(upload_sim.min_resource_fee).map_err(|e| SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!("upload min_resource_fee cast failed: {e}"),
-            })?;
-        let mut prepared_upload = upload_tx.clone();
-        prepared_upload.fee = prepared_upload.fee.saturating_add(upload_resource_fee);
-        prepared_upload.soroban_data =
-            Some(
-                upload_sim
-                    .transaction_data()
-                    .map_err(|e| SaError::DeploymentFailed {
-                        phase: "simulate",
-                        redacted_reason: format!("upload transaction_data decode failed: {e}"),
-                    })?,
-            );
-
-        let signed_upload_xdr = attach_signature(
-            &prepared_upload
-                .to_envelope()
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: format!("upload to_envelope failed: {e}"),
-                })?
-                .to_xdr_base64(Limits::none())
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: format!("upload XDR encode failed: {e}"),
-                })?,
-            args.deployer.signer(),
-            &args.network_passphrase,
-        )
-        .await
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("upload signing failed: {e}"),
-        })?;
-
-        let upload_submission = bound_stage(
-            deploy_budget,
-            "upload_submit_and_wait",
-            submit_transaction_and_wait(
-                &network_client,
-                &signed_upload_xdr,
-                args.timeout,
-                &args.network_passphrase,
-                None,
-                None,
-            ),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "upload"))?
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "upload",
-            redacted_reason: format!("upload submission failed: {e}"),
-        })?;
-
-        info!(
-            upload_tx_hash = %stellar_agent_network::redact_tx_hash(&upload_submission.tx_hash),
-            ledger = upload_submission.ledger,
-            "deploy_timelock_controller: WASM uploaded"
-        );
-
-        // Re-fetch deployer sequence after the upload transaction.
-        let deployer_view2 = bound_stage(
-            deploy_budget,
-            "fetch_deployer_account_post_upload",
-            fetch_account(&network_client, &deployer_pubkey, &[]),
-        )
-        .await
-        .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("deployer account re-fetch after upload failed: {e}"),
-        })?;
-        deployer_account = BaselibAccount::new(
-            &deployer_pubkey,
-            &deployer_view2.sequence_number.to_string(),
-        )
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("BaselibAccount::new (post-upload) failed: {e:?}"),
-        })?;
-    } else {
-        info!(
-            wasm_hash = %redact_wasm_hash(TIMELOCK_CONTROLLER_WASM_SHA256),
-            "deploy_timelock_controller: WASM already on-chain; skipping upload"
-        );
+        return Ok(TimelockControllerDeployResult {
+            contract_address: derived_address,
+            wasm_sha256: TIMELOCK_CONTROLLER_WASM_SHA256.to_owned(),
+            network_passphrase: args.network_passphrase,
+            tx_hash: None,
+            ledger: None,
+            status: "already_deployed",
+        });
     }
 
-    // ── Step 8: Build constructor args ─────────────────────────────────────────
+    // ── Step 6: Fetch deployer account and conditional WASM upload ────────────
+    let mut deployer_account = fetch_deployer_account(&clients, &deployer_pubkey, false).await?;
+    let _ = ensure_wasm_uploaded(
+        &mut deployer_account,
+        UploadWasmParams {
+            profile: DeployTxProfile::TIMELOCK,
+            clients: &clients,
+            deployer: &args.deployer,
+            deployer_pubkey: &deployer_pubkey,
+            network_passphrase: &args.network_passphrase,
+            timeout: args.timeout,
+            base_fee: args.fee.stroops,
+            wasm: TIMELOCK_CONTROLLER_WASM,
+            wasm_hash_bytes,
+            wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
+        },
+    )
+    .await?;
+
+    // ── Step 7: Build constructor args ─────────────────────────────────────────
     //
     // OZ __constructor(e, min_delay: u32, proposers: Vec<Address>,
     //                  executors: Vec<Address>, admin: Option<Address>)
     // examples/timelock-controller/src/contract.rs:242-265 (SHA a9c4216).
-
-    // proposers: Vec<Address> → ScVal::Vec(Some(ScVec([ScVal::Address(...)...])))
-    let proposers_scvals: Result<Vec<ScVal>, SaError> = args
-        .proposers
-        .iter()
-        .map(|g| {
-            parse_c_strkey_to_smart_account(g)
-                .map(ScVal::Address)
-                .or_else(|_| {
-                    // Try as G-strkey (Account)
-                    stellar_strkey::ed25519::PublicKey::from_string(g)
-                        .map_err(|e| SaError::DeploymentFailed {
-                            phase: "build",
-                            redacted_reason: format!("proposer strkey parse failed: {e:?}"),
-                        })
-                        .map(|pk| {
-                            ScVal::Address(ScAddress::Account(AccountId(
-                                XdrPublicKey::PublicKeyTypeEd25519(Uint256(pk.0)),
-                            )))
-                        })
-                })
-        })
-        .collect();
-    let proposers_scvals = proposers_scvals?;
-    let proposers_vecm: VecM<ScVal> =
-        proposers_scvals
-            .try_into()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("proposers VecM encoding failed: {e:?}"),
-            })?;
-    let proposers_scval = ScVal::Vec(Some(ScVec(proposers_vecm)));
-
-    // executors: Vec<Address>
-    let executors_scvals: Result<Vec<ScVal>, SaError> = args
-        .executors
-        .iter()
-        .map(|g| {
-            parse_c_strkey_to_smart_account(g)
-                .map(ScVal::Address)
-                .or_else(|_| {
-                    stellar_strkey::ed25519::PublicKey::from_string(g)
-                        .map_err(|e| SaError::DeploymentFailed {
-                            phase: "build",
-                            redacted_reason: format!("executor strkey parse failed: {e:?}"),
-                        })
-                        .map(|pk| {
-                            ScVal::Address(ScAddress::Account(AccountId(
-                                XdrPublicKey::PublicKeyTypeEd25519(Uint256(pk.0)),
-                            )))
-                        })
-                })
-        })
-        .collect();
-    let executors_scvals = executors_scvals?;
-    let executors_vecm: VecM<ScVal> =
-        executors_scvals
-            .try_into()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("executors VecM encoding failed: {e:?}"),
-            })?;
-    let executors_scval = ScVal::Vec(Some(ScVec(executors_vecm)));
+    let proposers_scval = encode_address_vec_scval(&args.proposers, "proposer")?;
+    let executors_scval = encode_address_vec_scval(&args.executors, "executor")?;
 
     // admin: Option<Address>
     // Soroban stdlib Option<T> ABI: Some(v) = raw inner ScVal, None = ScVal::Void
@@ -636,180 +330,25 @@ async fn deploy_timelock_controller_body(
         redacted_reason: format!("constructor_args VecM encoding failed: {e:?}"),
     })?;
 
-    // ── Step 9: Build CreateContractV2 deploy transaction ─────────────────────
-    let deployer_pk =
-        stellar_strkey::ed25519::PublicKey::from_string(&deployer_pubkey).map_err(|_| {
-            SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: "deployer G-strkey parse failed after fetch_account succeeded"
-                    .to_owned(),
-            }
-        })?;
-
-    let deployer_sc_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-        Uint256(deployer_pk.0),
-    )));
-
-    let create_contract_fn = HostFunction::CreateContractV2(CreateContractArgsV2 {
-        contract_id_preimage: ContractIdPreimage::Address(ContractIdPreimageFromAddress {
-            address: deployer_sc_address,
-            salt: Uint256(salt),
-        }),
-        executable: ContractExecutable::Wasm(Hash(wasm_hash_bytes)),
-        constructor_args,
-    });
-
-    let create_op = Operation {
-        source_account: None,
-        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-            host_function: create_contract_fn,
-            auth: VecM::default(),
-        }),
-    };
-
-    let mut tx_builder =
-        TransactionBuilder::new(&mut deployer_account, &args.network_passphrase, None);
-    tx_builder.fee(base_fee);
-    tx_builder.add_operation(create_op);
-    let tx: Transaction = tx_builder.build_for_simulation();
-
-    // ── Step 10: Simulate + prepare ───────────────────────────────────────────
-    let deploy_envelope_pre = tx.to_envelope().map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deploy to_envelope (pre-sim) failed: {e}"),
-    })?;
-    let deploy_stage = "deploy_simulate";
-    let sim_response = bound_stage(
-        deploy_budget,
-        deploy_stage,
-        retry_preflight_busy(Some(deploy_budget.deadline), || {
-            rpc_server.simulate_transaction_envelope(&deploy_envelope_pre, None)
-        }),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "simulate"))?
-    .map_err(|e| match e {
-        BusyRetryError::Rpc(e) => SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("deploy simulate_transaction_envelope failed: {e}"),
+    // ── Step 8: Build, simulate, sign, and submit CreateContractV2 ───────────
+    let submission = execute_create_contract_v2(
+        &mut deployer_account,
+        CreateContractParams {
+            profile: DeployTxProfile::TIMELOCK,
+            clients: &clients,
+            deployer: &args.deployer,
+            deployer_pubkey: &deployer_pubkey,
+            network_passphrase: &args.network_passphrase,
+            timeout: args.timeout,
+            base_fee: args.fee.stroops,
+            salt,
+            salt_hex: &salt_hex,
+            wasm_hash_bytes,
+            wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
+            constructor_args,
         },
-        BusyRetryError::Expired => map_budget_elapsed(
-            SequentialRpcBudgetElapsed {
-                stage: deploy_stage,
-                total_secs: deploy_budget.total.as_secs(),
-            },
-            "simulate",
-        ),
-    })?;
-
-    if let Some(sim_error) = &sim_response.error {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!(
-                "deploy simulation returned error: {}",
-                crate::managers::rules::refusal_text(
-                    sim_error,
-                    &sim_response.events,
-                    &deploy_envelope_pre
-                )
-            ),
-        });
-    }
-    if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "deploy rpc returned response without simulation result".to_owned(),
-        });
-    }
-
-    // Assemble the prepared deploy transaction from simulation results.
-    let deploy_resource_fee =
-        u32::try_from(sim_response.min_resource_fee).map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("deploy min_resource_fee cast failed: {e}"),
-        })?;
-    // CreateContractV2 from the deployer address requires the SourceAccount-credential
-    // authorization entry the simulation computes. Attach the simulated auth entries to
-    // the single InvokeHostFunction operation before signing; without them the on-chain
-    // host-function execution is unauthorized and traps.
-    let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = sim_response
-        .results()
-        .ok()
-        .and_then(|rs| rs.into_iter().next())
-        .map(|r| r.auth)
-        .unwrap_or_default()
-        .try_into()
-        .map_err(|e| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: format!("deploy auth VecM encode failed: {e:?}"),
-        })?;
-    let mut prepared_tx = tx.clone();
-    prepared_tx.fee = prepared_tx.fee.saturating_add(deploy_resource_fee);
-    prepared_tx.soroban_data =
-        Some(
-            sim_response
-                .transaction_data()
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "simulate",
-                    redacted_reason: format!("deploy transaction_data decode failed: {e}"),
-                })?,
-        );
-    if let Some(op) = prepared_tx
-        .operations
-        .as_mut()
-        .and_then(|ops| ops.get_mut(0))
-        && let OperationBody::InvokeHostFunction(ihf) = &mut op.body
-    {
-        ihf.auth = deploy_sim_auth;
-    }
-
-    // ── Step 11: Sign + submit ────────────────────────────────────────────────
-    let signed_xdr = attach_signature(
-        &prepared_tx
-            .to_envelope()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("deploy to_envelope failed: {e}"),
-            })?
-            .to_xdr_base64(Limits::none())
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "build",
-                redacted_reason: format!("deploy XDR encode failed: {e}"),
-            })?,
-        args.deployer.signer(),
-        &args.network_passphrase,
     )
-    .await
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("deploy signing failed: {e}"),
-    })?;
-
-    info!(
-        deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&deployer_pubkey),
-        salt = %stellar_agent_core::hex::redact_hex_first8_last8(&salt_hex),
-        wasm_hash = %redact_wasm_hash(TIMELOCK_CONTROLLER_WASM_SHA256),
-        "deploy_timelock_controller: submitting deploy transaction"
-    );
-
-    let submission = bound_stage(
-        deploy_budget,
-        "deploy_submit_and_wait",
-        submit_transaction_and_wait(
-            &network_client,
-            &signed_xdr,
-            args.timeout,
-            &args.network_passphrase,
-            None,
-            None,
-        ),
-    )
-    .await
-    .map_err(|elapsed| map_budget_elapsed(elapsed, "deploy"))?
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "deploy",
-        redacted_reason: format!("deploy submission failed: {e}"),
-    })?;
+    .await?;
 
     info!(
         contract = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_address),
@@ -826,6 +365,34 @@ async fn deploy_timelock_controller_body(
         ledger: Some(submission.ledger),
         status: "deployed",
     })
+}
+
+/// Encodes a slice of C-strkeys or G-strkeys as `ScVal::Vec(Some(ScVec([ScVal::Address(..)])))`.
+fn encode_address_vec_scval(addresses: &[String], role: &str) -> Result<ScVal, SaError> {
+    let scvals: Vec<ScVal> = addresses
+        .iter()
+        .map(|s| {
+            parse_c_strkey_to_smart_account(s)
+                .map(ScVal::Address)
+                .or_else(|_| {
+                    stellar_strkey::ed25519::PublicKey::from_string(s)
+                        .map_err(|e| SaError::DeploymentFailed {
+                            phase: "build",
+                            redacted_reason: format!("{role} strkey parse failed: {e:?}"),
+                        })
+                        .map(|pk| {
+                            ScVal::Address(ScAddress::Account(AccountId(
+                                XdrPublicKey::PublicKeyTypeEd25519(Uint256(pk.0)),
+                            )))
+                        })
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    let vecm: VecM<ScVal> = scvals.try_into().map_err(|e| SaError::DeploymentFailed {
+        phase: "build",
+        redacted_reason: format!("{role}s VecM encoding failed: {e:?}"),
+    })?;
+    Ok(ScVal::Vec(Some(ScVec(vecm))))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -850,43 +417,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn encode_address_vec_scval_handles_contract_account_and_invalid_strkey() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned();
+        let account = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N".to_owned();
+        let encoded = encode_address_vec_scval(&[contract, account], "proposer").unwrap();
+        assert!(matches!(
+            encoded,
+            ScVal::Vec(Some(ScVec(ref items)))
+                if items.len() == 2
+                    && matches!(items[0], ScVal::Address(ScAddress::Contract(_)))
+                    && matches!(items[1], ScVal::Address(ScAddress::Account(_)))
+        ));
+
+        let err = encode_address_vec_scval(&["not-a-strkey".to_owned()], "executor").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SaError::DeploymentFailed {
+                    phase: "build",
+                    ref redacted_reason,
+                } if redacted_reason.starts_with("executor strkey parse failed: ")
+            ),
+            "{err:?}"
+        );
+    }
+
     // ── Mainnet refusal before the deployer and the endpoint ────────────────
+
+    #[tokio::test]
+    async fn deployment_simulates_retry_busy() {
+        crate::deployment::deploy::tests::check_deployment_busy(
+            ("upload", "deploy"),
+            |url, timeout| async move {
+                let signer =
+                    stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
+                deploy_timelock_controller(TimelockControllerDeployArgs {
+                    deployer: crate::deployment::deploy::DeployerKeypair::from_signer(
+                        "counting".to_owned(),
+                        Box::new(signer),
+                    ),
+                    network_passphrase: stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
+                        .to_owned(),
+                    rpc_url: url,
+                    timeout,
+                    fee: ResolvedFeePerOp {
+                        stroops: 100,
+                        percentile_label: "profile_default".to_owned(),
+                    },
+                    dry_run: false,
+                    min_delay: 0,
+                    proposers: vec![
+                        stellar_agent_test_support::signed_envelope::account_id_for_seed(
+                            [0x61; 32],
+                        ),
+                    ],
+                    executors: vec![],
+                    admin: None,
+                })
+                .await
+                .map(|_| ())
+            },
+        )
+        .await;
+    }
 
     /// Runs the deployment for `network_passphrase` with a counting deployer
     /// and a mock endpoint that answers nothing. Returns the result, the
     /// deployer's key accesses and the requests the endpoint received.
-    #[tokio::test]
-    async fn deployment_simulates_retry_busy() {
-        crate::deployment::deploy::tests::check_deployment_busy(|url, timeout| async move {
-            let signer =
-                stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
-            deploy_timelock_controller(TimelockControllerDeployArgs {
-                deployer: crate::deployment::deploy::DeployerKeypair::from_signer(
-                    "counting".to_owned(),
-                    Box::new(signer),
-                ),
-                network_passphrase: stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
-                    .to_owned(),
-                rpc_url: url,
-                timeout,
-                fee: ResolvedFeePerOp {
-                    stroops: 100,
-                    percentile_label: "profile_default".to_owned(),
-                },
-                dry_run: false,
-                min_delay: 0,
-                proposers: vec![
-                    stellar_agent_test_support::signed_envelope::account_id_for_seed([0x61; 32]),
-                ],
-                executors: vec![],
-                admin: None,
-            })
-            .await
-            .map(|_| ())
-        })
-        .await;
-    }
-
     async fn deploy_on(
         network_passphrase: &str,
         dry_run: bool,

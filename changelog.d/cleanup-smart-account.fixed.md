@@ -1,0 +1,1 @@
+- `stellar_agent_smart_account::submit::submit_signed_invoke` cuts both network passphrases in its `MulticallCheck network_passphrase mismatch` refusal at a character boundary. It previously panicked when byte 8 of a passphrase fell inside a multi-byte character. Only code that calls the function directly with two different passphrases reaches this refusal.
