@@ -7,34 +7,34 @@
 //!
 //! Provides four off-chain primitives that wrap on-chain OZ Timelock calls:
 //!
-//! - [`schedule_upgrade`] — schedules a timelock operation via `Timelock::schedule`.
-//! - [`cancel`] — cancels a pending operation via `Timelock::cancel`.
-//! - [`execute`] — executes a ready operation via `Timelock::execute`.
-//! - [`list_pending`] — enumerates pending operations from the audit log +
+//! - [`schedule_upgrade`] schedules a timelock operation via `Timelock::schedule`.
+//! - [`cancel`] cancels a pending operation via `Timelock::cancel`.
+//! - [`execute`] executes a ready operation via `Timelock::execute`.
+//! - [`list_pending`] enumerates pending operations from the audit log +
 //!   cross-RPC `get_operation_state` validation.
 //!
 //! # What this module does NOT do
 //!
-//! - Administer timelock roles (PROPOSER / CANCELLER / EXECUTOR / Admin) — that
+//! - Administer timelock roles (PROPOSER / CANCELLER / EXECUTOR / Admin); that
 //!   is the timelock controller contract's own governance surface.
-//! - Update the minimum delay (`update_delay`) — not currently exposed.
-//! - Govern which contracts can be targets — policy is the operator's concern.
+//! - Update the minimum delay (`update_delay`), which is not exposed.
+//! - Govern which contracts can be targets; policy is the operator's concern.
 //!
 //! # Security properties
 //!
-//! 1. **Authorisation model on `schedule`** — proposer = signer's account_id;
+//! 1. **Authorisation model on `schedule`**: proposer = signer's account_id;
 //!    PROPOSER_ROLE must be granted on-chain; unauthorised invocations surface
 //!    as [`SaError::TimelockScheduleFailed`] with reason `Unauthorized`.
-//! 2. **Salt derivation** — `sha256(request_id_bytes || timestamp_nanos_be)`.
+//! 2. **Salt derivation**: `sha256(request_id_bytes || timestamp_nanos_be)`.
 //!    Non-deterministic per call; same args with different request_id or time
 //!    produce different operation_ids.
-//! 3. **Event-emission integrity** — every submit path cross-confirms the
+//! 3. **Event-emission integrity**: every submit path cross-confirms the
 //!    expected OZ event (`OperationScheduled`, `OperationCancelled`,
 //!    `OperationExecuted`) in the transaction's contract events before
 //!    returning `Ok`.
-//! 4. **`execute()` ready-window race** — pre-check `get_operation_state`
+//! 4. **`execute()` ready-window race**: pre-check `get_operation_state`
 //!    cross-RPC before submitting; fail-CLOSED if not `Ready`.
-//! 5. **`list_pending` cross-RPC** — query both RPCs; divergence returns
+//! 5. **`list_pending` cross-RPC**: query both RPCs; divergence returns
 //!    [`SaError::NetworkRpcDivergence`].
 //!
 //! # Canonical authority
@@ -46,10 +46,6 @@
 //! `packages/governance/src/timelock/mod.rs` and
 //! `packages/governance/src/timelock/storage.rs` in the
 //! `stellar-governance v0.7.2` contract source.
-//!
-//! All timelock logic in this module is wallet-only with no off-chain reference
-//! counterpart. The OpenZeppelin on-chain contract is the single authority for
-//! correctness.
 
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, Mutex};
@@ -67,13 +63,14 @@ use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, BytesM, ContractEventBody, ContractEventV0, Hash, HostFunction, InvokeContractArgs,
-    InvokeHostFunctionOp, Operation, OperationBody, ScAddress, ScSymbol, ScVal, ScVec, VecM,
+    AccountId, ContractEventBody, ContractEventV0, Hash, HostFunction, InvokeContractArgs,
+    InvokeHostFunctionOp, Operation, OperationBody, ScAddress, ScBytes, ScSymbol, ScVal, ScVec,
+    VecM,
 };
-// Use the upstream typed error enum from stellar-governance v0.7.2
-// (packages/governance/src/timelock/mod.rs:325-340, SHA a9c4216) instead of
-// hand-rolled u32 constants. TimelockError is #[repr(u32)] so `as u32` is safe and
-// produces the same wire codes as the on-chain contract.
+// The upstream typed error enum from stellar-governance v0.7.2
+// (packages/governance/src/timelock/mod.rs:325-340, SHA a9c4216).
+// TimelockError is #[repr(u32)] so `as u32` is safe and produces the same wire
+// codes as the on-chain contract.
 use stellar_governance::timelock::TimelockError as OzTimelockError;
 use tracing::info;
 
@@ -112,6 +109,18 @@ const DONE_LEDGER: u32 = 1;
 /// cross-RPC scan.
 const LIST_PENDING_TOTAL_BUDGET: Duration = Duration::from_secs(60);
 
+/// Submission polling timeout of the `schedule`, `cancel` and `execute`
+/// submissions, and the deadline their pre-submit steps share.
+const TIMELOCK_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deadline of each read-only operation query: the `get_operation_ledger`
+/// read of one endpoint, and the paired `hash_operation` simulations.
+const TIMELOCK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Leading characters of a transaction hash that the timelock `info` and
+/// `debug` logs show.
+const TX_HASH_LOG_PREFIX_LEN: usize = 16;
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /// Opaque 32-byte operation identifier returned by `schedule_upgrade`.
@@ -119,7 +128,6 @@ const LIST_PENDING_TOTAL_BUDGET: Duration = Duration::from_secs(60);
 /// Corresponds to the `BytesN<32>` returned by `Timelock::schedule` / computed
 /// by `Timelock::hash_operation` on the OZ contract
 /// (`packages/governance/src/timelock/storage.rs:403`, SHA `a9c4216`).
-/// The hash is produced on-chain by `hash_operation` (storage.rs:403, SHA `a9c4216`).
 ///
 /// # Redaction
 ///
@@ -150,7 +158,7 @@ impl TimelockOperationId {
     /// Returns the full 64-character lowercase hex representation.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        self.inner.iter().map(|b| format!("{b:02x}")).collect()
+        hex::encode(self.inner)
     }
 
     /// Returns the redacted form: first-8-last-8 hex chars (32 chars total).
@@ -174,7 +182,7 @@ impl TimelockOperationId {
 /// Carries both the on-chain operation identifier and the 32-byte salt that was
 /// supplied to the OZ `schedule` call. The salt is derived non-deterministically
 /// at schedule time (`sha256(request_id_bytes || timestamp_nanos_be)`) and is not
-/// stored on-chain. The caller MUST persist it — it cannot be recomputed later and
+/// stored on-chain. The caller MUST persist it: it cannot be recomputed later and
 /// is required by the matching `execute` and `cancel` calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledTimelockOperation {
@@ -183,7 +191,7 @@ pub struct ScheduledTimelockOperation {
     /// 32-byte salt supplied to `Timelock::schedule`.
     ///
     /// Must be passed verbatim to the matching `execute` or `cancel` call.
-    /// Non-deterministic and not stored anywhere — record it at schedule time.
+    /// Non-deterministic and not stored anywhere; record it at schedule time.
     pub salt: [u8; 32],
 }
 
@@ -374,10 +382,10 @@ pub struct TimelockExecuteArgs<'a> {
 /// Production code calls `derive_schedule_salt_impl` (private, always compiled).
 /// External test consumers access the public wrapper `derive_schedule_salt` via
 /// the `#[cfg(any(test, feature = "test-helpers"))]`-gated re-export in `src/lib.rs`.
-/// Test-only public helpers must be feature-gated; `#[doc(hidden)] pub fn`
-/// without a feature gate is reviewer-blocking.  The private `_impl` splits
-/// compilation from exposure so the production call site never depends on the
-/// `test-helpers` feature flag.
+/// Test-only public helpers are feature-gated, never a `#[doc(hidden)] pub fn`
+/// without a feature gate. The private `_impl` splits compilation from
+/// exposure so the production call site never depends on the `test-helpers`
+/// feature flag.
 fn derive_schedule_salt_impl(request_id: &str, timestamp_nanos: u128) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(request_id.as_bytes());
@@ -406,7 +414,6 @@ pub fn derive_schedule_salt(request_id: &str, timestamp_nanos: u128) -> [u8; 32]
 /// suffixes (e.g., `"Error(Contract, #4004)"` or `"HostError: Value(Status(ContractError(4004)))"`).
 /// This parser extracts the numeric code and maps it to the typed enum.
 fn classify_schedule_error(sim_error: &str) -> TimelockScheduleFailureReason {
-    // Extract once and reuse; avoids repeated regex/scan over the same input.
     let oz_code = extract_oz_error_code(sim_error);
     if oz_code == Some(OzTimelockError::Unauthorized as u32) {
         TimelockScheduleFailureReason::Unauthorized
@@ -433,9 +440,6 @@ fn classify_schedule_error(sim_error: &str) -> TimelockScheduleFailureReason {
 /// → code 4002 fires. Code 4006 (`OperationNotScheduled`) is NOT reachable
 /// from the canonical OZ cancel path.
 fn classify_cancel_error(sim_error: &str) -> TimelockCancelFailureReason {
-    // Use OzTimelockError typed enum values for comparison.
-    // Code 4006 branch is absent — unreachable from canonical OZ
-    // cancel_operation (storage.rs:376-378, SHA a9c4216).
     match extract_oz_error_code(sim_error) {
         Some(c) if c == OzTimelockError::Unauthorized as u32 => {
             TimelockCancelFailureReason::Unauthorized
@@ -452,7 +456,6 @@ fn classify_cancel_error(sim_error: &str) -> TimelockCancelFailureReason {
 
 /// Maps an OZ Timelock wire error string to a [`TimelockExecuteFailureReason`].
 fn classify_execute_error(sim_error: &str) -> TimelockExecuteFailureReason {
-    // Use OzTimelockError typed enum values for comparison.
     match extract_oz_error_code(sim_error) {
         Some(c) if c == OzTimelockError::InvalidOperationState as u32 => {
             TimelockExecuteFailureReason::InvalidOperationState
@@ -541,11 +544,6 @@ fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) ->
 
     let reason = format!("{}", f.text_error());
     let classified = classify_cancel_error(&reason);
-    // OZ `cancel_operation` fires `InvalidOperationState` (4002) for any
-    // non-pending op (including never-scheduled ones). Code 4006
-    // (`OperationNotScheduled`) is unreachable from the canonical OZ
-    // storage.rs:376-378 (SHA a9c4216); all cancel failures route through
-    // `classify_cancel_error` which extracts the OZ code internally.
     SaError::TimelockCancelFailed {
         failure_reason: classified,
         redacted_reason: shown_reason(f, &reason),
@@ -610,19 +608,19 @@ fn extract_oz_error_code(error: &str) -> Option<u32> {
 
 // ── Cross-RPC operation state query ──────────────────────────────────────────
 
-/// Queries `get_operation_state` and `get_operation_ledger` via primary and
-/// secondary RPCs concurrently and returns the agreed-upon state view.
+/// Queries `get_operation_ledger` via primary and secondary RPCs concurrently
+/// and returns the agreed-upon state view.
 ///
-/// The RPC call is a read-only simulate of `get_operation_state(operation_id)`
-/// followed by `get_operation_ledger(operation_id)` on the timelock contract.
+/// Each RPC call is a read-only simulate of
+/// `get_operation_ledger(operation_id)` on the timelock contract.
 /// Both RPCs must agree on the `ready_ledger` value; divergence is returned
 /// as [`SaError::NetworkRpcDivergence`].
 ///
 /// # Errors
 ///
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPCs return
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs return
 ///   different `ready_ledger` values for the same `operation_id`.
-/// - [`SaError::DeploymentFailed`] — RPC query or parse failure.
+/// - [`SaError::DeploymentFailed`]: RPC query or parse failure.
 pub(crate) async fn query_operation_state_cross_rpc(
     primary: &StellarRpcClient,
     secondary: &StellarRpcClient,
@@ -656,29 +654,36 @@ pub(crate) async fn query_operation_state_cross_rpc(
     })?;
 
     if primary_val != secondary_val {
-        // Compute digest of each value for the divergence forensic spine.
-        let primary_digest = Sha256::digest(primary_val.to_be_bytes());
-        let secondary_digest = Sha256::digest(secondary_val.to_be_bytes());
-        let primary_first8: String = primary_digest[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let secondary_first8: String = secondary_digest[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        return Err(SaError::NetworkRpcDivergence {
-            rule_id: None,
-            smart_account_redacted: RedactedStrkey::from_already_redacted(
-                redact_strkey_first5_last5(timelock_contract_strkey),
-            ),
-            primary_view_digest_first8: primary_first8,
-            secondary_view_digest_first8: secondary_first8,
-            request_id: request_id.to_owned(),
-        });
+        // Each side's digest is the SHA-256 of its `ready_ledger` value.
+        return Err(timelock_rpc_divergence(
+            &Sha256::digest(primary_val.to_be_bytes()),
+            &Sha256::digest(secondary_val.to_be_bytes()),
+            timelock_contract_strkey,
+            request_id,
+        ));
     }
 
     Ok(ready_ledger_to_state_view(primary_val))
+}
+
+/// The divergence of the two endpoints' views of the timelock contract, from
+/// the SHA-256 digest of each view.
+///
+/// The forensic spine carries the first 8 bytes of each digest as 16 hex
+/// chars.
+fn timelock_rpc_divergence(
+    primary_digest: &[u8],
+    secondary_digest: &[u8],
+    timelock_contract_strkey: &str,
+    request_id: &str,
+) -> SaError {
+    SaError::NetworkRpcDivergence {
+        rule_id: None,
+        smart_account_redacted: RedactedStrkey::from_full(timelock_contract_strkey),
+        primary_view_digest_first8: hex::encode(&primary_digest[..8]),
+        secondary_view_digest_first8: hex::encode(&secondary_digest[..8]),
+        request_id: request_id.to_owned(),
+    }
 }
 
 /// Converts the raw `ready_ledger` storage value to a `TimelockOperationStateView`.
@@ -700,12 +705,11 @@ fn ready_ledger_to_state_view(ready_ledger: u32) -> TimelockOperationStateView {
         UNSET_LEDGER => TimelockOperationStateView::Unset,
         DONE_LEDGER => TimelockOperationStateView::Done,
         _ => {
-            // Approximate: use ready_ledger as both ready_ledger and
-            // current_ledger placeholder. Callers that need the accurate
-            // current_ledger (list_pending) enrich via get_latest_ledger.
+            // `current_ledger` stays 0 until a caller enriches the view with
+            // the latest ledger (`enrich_state_view_with_current_ledger`).
             TimelockOperationStateView::Waiting {
                 ready_ledger,
-                current_ledger: 0, // enriched by caller
+                current_ledger: 0,
             }
         }
     }
@@ -744,7 +748,7 @@ fn enrich_state_view_with_current_ledger(
 ///
 /// # Parameters
 ///
-/// - `network_passphrase` — threaded from the caller for testnet/mainnet parity.
+/// - `network_passphrase`: threaded from the caller for testnet/mainnet parity.
 async fn query_operation_ready_ledger(
     rpc: &StellarRpcClient,
     timelock_contract_strkey: &str,
@@ -756,7 +760,7 @@ async fn query_operation_ready_ledger(
         timelock_contract_strkey,
         &operation_id.inner,
         network_passphrase,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        tokio::time::Instant::now() + TIMELOCK_READ_TIMEOUT,
     )
     .await
     .map_err(|error| error.to_string())
@@ -774,6 +778,17 @@ fn unexpected_return_reason(call: &str, expected: &str, value: &ScVal) -> String
 }
 
 // ── Audit emission helpers ────────────────────────────────────────────────────
+
+/// Redacts a transaction hash to its first 8 and last 8 characters joined by
+/// `...`; a hash shorter than 16 characters is returned whole.
+fn redact_hash_first8_last8(tx_hash: &str) -> String {
+    let hash_len = tx_hash.len();
+    if hash_len >= 16 {
+        format!("{}...{}", &tx_hash[..8], &tx_hash[hash_len - 8..])
+    } else {
+        tx_hash.to_owned()
+    }
+}
 
 /// Emits a `SaTimelockScheduled` audit row.
 ///
@@ -800,35 +815,15 @@ fn emit_scheduled_audit(
     schedule_tx_hash: &str,
     request_id: &str,
 ) -> Result<(), SaError> {
-    let op_id_hex = operation_id.to_hex();
-    let op_id_redacted = operation_id.redacted();
-    let hash_len = schedule_tx_hash.len();
-    let tx_redacted = if hash_len >= 16 {
-        format!(
-            "{}...{}",
-            &schedule_tx_hash[..8],
-            &schedule_tx_hash[hash_len - 8..]
-        )
-    } else {
-        schedule_tx_hash.to_owned()
-    };
-
-    let timelock_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(timelock_contract_strkey));
-    let target_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(target_strkey));
-    let proposer_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(proposer_strkey));
-
     let entry = AuditEntry::new_sa_timelock_scheduled(
-        op_id_redacted,
-        op_id_hex,
-        timelock_redacted,
-        target_redacted,
+        operation_id.redacted(),
+        operation_id.to_hex(),
+        RedactedStrkey::from_full(timelock_contract_strkey),
+        RedactedStrkey::from_full(target_strkey),
         function,
         delay_ledgers,
-        proposer_redacted,
-        tx_redacted,
+        RedactedStrkey::from_full(proposer_strkey),
+        redact_hash_first8_last8(schedule_tx_hash),
         None::<&str>, // chain_id: not available in the audit helper scope
         request_id,
     );
@@ -876,29 +871,13 @@ fn emit_cancelled_audit(
     cancel_tx_hash: &str,
     request_id: &str,
 ) -> Result<(), SaError> {
-    let hash_len = cancel_tx_hash.len();
-    let tx_redacted = if hash_len >= 16 {
-        format!(
-            "{}...{}",
-            &cancel_tx_hash[..8],
-            &cancel_tx_hash[hash_len - 8..]
-        )
-    } else {
-        cancel_tx_hash.to_owned()
-    };
-
-    let timelock_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(timelock_contract_strkey));
-    let canceller_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(canceller_strkey));
-
     // Pass operation_id_full_hex so the audit writer can deduplicate exact entries.
     let entry = AuditEntry::new_sa_timelock_cancelled(
         operation_id.redacted(),
         operation_id.to_hex(),
-        timelock_redacted,
-        canceller_redacted,
-        tx_redacted,
+        RedactedStrkey::from_full(timelock_contract_strkey),
+        RedactedStrkey::from_full(canceller_strkey),
+        redact_hash_first8_last8(cancel_tx_hash),
         None::<&str>, // chain_id: not available in the audit helper scope
         request_id,
     );
@@ -942,33 +921,17 @@ fn emit_executed_audit(
     audit_writer: &Arc<Mutex<AuditWriter>>,
     operation_id: &TimelockOperationId,
     timelock_contract_strkey: &str,
-    executor_strkey: Option<&str>,
     execute_tx_hash: &str,
     request_id: &str,
 ) -> Result<(), SaError> {
-    let hash_len = execute_tx_hash.len();
-    let tx_redacted = if hash_len >= 16 {
-        format!(
-            "{}...{}",
-            &execute_tx_hash[..8],
-            &execute_tx_hash[hash_len - 8..]
-        )
-    } else {
-        execute_tx_hash.to_owned()
-    };
-
-    let timelock_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(timelock_contract_strkey));
-    let executor_redacted = executor_strkey
-        .map(|s| RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(s)));
-
-    // Pass operation_id_full_hex so the audit writer can deduplicate exact entries.
+    // Pass operation_id_full_hex so the audit writer can deduplicate exact
+    // entries. Open execution names no executor.
     let entry = AuditEntry::new_sa_timelock_executed(
         operation_id.redacted(),
         operation_id.to_hex(),
-        timelock_redacted,
-        executor_redacted,
-        tx_redacted,
+        RedactedStrkey::from_full(timelock_contract_strkey),
+        None,
+        redact_hash_first8_last8(execute_tx_hash),
         None::<&str>, // chain_id: not available in the audit helper scope
         request_id,
     );
@@ -1003,11 +966,41 @@ fn emit_executed_audit(
 
 // ── Event cross-confirmation (event-emission integrity check) ────────────────
 
+/// The OZ timelock event a submission cross-confirms.
+#[derive(Clone, Copy, Debug)]
+enum TimelockEvent {
+    Scheduled,
+    Cancelled,
+    Executed,
+}
+
+impl TimelockEvent {
+    /// The event's struct name in the OZ contract (`OperationScheduled`, ...).
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scheduled => "OperationScheduled",
+            Self::Cancelled => "OperationCancelled",
+            Self::Executed => "OperationExecuted",
+        }
+    }
+
+    /// The event's first topic: its struct name in snake_case, as the OZ
+    /// `#[contractevent]` macro emits it (rs-soroban-sdk
+    /// soroban-sdk-macros/src/derive_event.rs:105, `to_snake_case`).
+    fn topic(self) -> &'static str {
+        match self {
+            Self::Scheduled => "operation_scheduled",
+            Self::Cancelled => "operation_cancelled",
+            Self::Executed => "operation_executed",
+        }
+    }
+}
+
 /// Error type returned by [`cross_confirm_event`].
 ///
 /// Distinguishes between a missing-event failure (maps to `EventConfirmationMissing`
 /// in callers) and an RPC-divergence failure (propagated as
-/// `SaError::NetworkRpcDivergence` — dual-RPC defence-in-depth).
+/// `SaError::NetworkRpcDivergence`, dual-RPC defence-in-depth).
 enum CrossConfirmError {
     /// The expected event was not found in the transaction's contract events (at
     /// least one RPC), or an endpoint's contract events do not decode.
@@ -1016,8 +1009,8 @@ enum CrossConfirmError {
     ///
     /// A compromised primary RPC that accepted `sendTransaction` could return doctored
     /// `getTransaction` events without the expected event, causing the wallet to treat a
-    /// successfully-scheduled operation as failed and retry with a new salt — duplicate
-    /// ops, fee waste, DoS. Requiring event presence on BOTH RPCs closes this vector.
+    /// successfully-scheduled operation as failed and retry with a new salt (duplicate
+    /// ops, fee waste, DoS). Requiring event presence on BOTH RPCs closes this vector.
     ///
     /// Carries `primary_present` / `secondary_present` so the call site can emit a
     /// `SaTimelockDivergencePostSubmit` audit row before propagating the error.
@@ -1060,7 +1053,7 @@ enum CrossConfirmError {
 /// | event_kind | topic[0] | topic[1] | topic[2] |
 /// |---|---|---|---|
 /// | `OperationScheduled` | `Symbol("operation_scheduled")` | `Bytes(id)` | `Address(target)` |
-/// | `OperationCancelled` | `Symbol("operation_cancelled")` | `Bytes(id)` | — |
+/// | `OperationCancelled` | `Symbol("operation_cancelled")` | `Bytes(id)` | (none) |
 /// | `OperationExecuted` | `Symbol("operation_executed")` | `Bytes(id)` | `Address(target)` |
 ///
 /// Reference: OZ `packages/governance/src/timelock/mod.rs:157,221,279` (SHA a9c4216).
@@ -1068,9 +1061,9 @@ enum CrossConfirmError {
 /// # Cross-RPC divergence digest
 ///
 /// When the two RPCs disagree, the forensic spine encodes each side independently
-/// as `SHA-256(tx_hash || event_kind || presence_byte)[..8]` (first-8 hex chars).
-/// The digest changes per incident, per event kind, and per side — providing
-/// per-incident forensic signal rather than a constant two-value set.
+/// as `SHA-256(tx_hash || event_kind || presence_byte)[..8]` (the first 8 bytes,
+/// 16 hex chars). The digest changes per incident, per event kind, and per side,
+/// so it carries per-incident forensic signal.
 ///
 /// There is no canonical dual-RPC `getTransaction` primitive for this check;
 /// `cross_confirm_event` is wallet-specific defence-in-depth.
@@ -1079,11 +1072,10 @@ enum CrossConfirmError {
 ///
 /// - [`CrossConfirmError::EventMissing`]: event not found on at least one RPC,
 ///   tx fetch failed, or an endpoint's contract events do not decode.
-/// - [`CrossConfirmError::Divergence`] — primary and secondary RPCs disagree on
+/// - [`CrossConfirmError::Divergence`]: primary and secondary RPCs disagree on
 ///   event presence; wraps a [`SaError::NetworkRpcDivergence`].
-#[allow(clippy::too_many_arguments)]
 async fn cross_confirm_event(
-    event_kind: &str,
+    event: TimelockEvent,
     tx_hash: &str,
     expected_operation_id: &TimelockOperationId,
     timelock_contract_strkey: &str,
@@ -1091,10 +1083,7 @@ async fn cross_confirm_event(
     secondary_rpc: &str,
     request_id: &str,
 ) -> Result<(), CrossConfirmError> {
-    // Derive the snake_case topic symbol from the PascalCase event_kind.
-    // OZ macro: struct OperationScheduled → topic[0] = "operation_scheduled".
-    // rs-soroban-sdk soroban-sdk-macros/src/derive_event.rs:105 (to_snake_case).
-    let expected_topic_symbol = to_snake_case(event_kind);
+    let event_kind = event.name();
 
     // Parse the contract_id bytes once; shared between both RPC checks.
     // Fail-CLOSED on malformed C-strkey rather than falling back to zero-hash,
@@ -1116,8 +1105,6 @@ async fn cross_confirm_event(
     let primary_server = build_server(primary_rpc).map_err(CrossConfirmError::EventMissing)?;
     let secondary_server = build_server(secondary_rpc).map_err(CrossConfirmError::EventMissing)?;
 
-    // get_transaction_raw takes &Hash (XDR), not &str.
-    // Convert hex tx_hash string → [u8; 32] → Hash.
     let tx_hash_bytes: [u8; 32] = hex::decode(tx_hash)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -1142,7 +1129,7 @@ async fn cross_confirm_event(
     let primary_found = event_present_in_record(
         &primary_record,
         &expected_contract_bytes,
-        &expected_topic_symbol,
+        event.topic(),
         expected_operation_id,
     )
     .map_err(|e| {
@@ -1151,7 +1138,7 @@ async fn cross_confirm_event(
     let secondary_found = event_present_in_record(
         &secondary_record,
         &expected_contract_bytes,
-        &expected_topic_symbol,
+        event.topic(),
         expected_operation_id,
     )
     .map_err(|e| {
@@ -1161,7 +1148,7 @@ async fn cross_confirm_event(
     match (primary_found, secondary_found) {
         (true, true) => {
             tracing::debug!(
-                tx_hash = %&tx_hash[..tx_hash.len().min(16)],
+                tx_hash = %&tx_hash[..tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
                 event_kind = %event_kind,
                 operation_id = %expected_operation_id.redacted(),
                 "timelock: cross-confirmed event on both RPCs"
@@ -1204,13 +1191,7 @@ async fn cross_confirm_event(
         }
         (false, false) => {
             // Event not found on either RPC.
-            // Redact tx_hash to first-8-last-8 (redaction policy).
-            let hash_len = tx_hash.len();
-            let tx_redacted = if hash_len >= 16 {
-                format!("{}...{}", &tx_hash[..8], &tx_hash[hash_len - 8..])
-            } else {
-                tx_hash.to_owned()
-            };
+            let tx_redacted = redact_hash_first8_last8(tx_hash);
             Err(CrossConfirmError::EventMissing(format!(
                 "event '{event_kind}' with operation_id {} not found in the contract events of tx {tx_redacted} \
                  (checked primary and secondary RPCs)",
@@ -1224,15 +1205,15 @@ async fn cross_confirm_event(
 ///
 /// Each side's digest is `SHA-256(tx_hash_bytes || event_kind_bytes || presence_byte)`:
 ///
-/// - `tx_hash_bytes` — the raw UTF-8 bytes of the submitted transaction hash.
-/// - `event_kind_bytes` — the raw UTF-8 bytes of the OZ PascalCase event name
+/// - `tx_hash_bytes`: the raw UTF-8 bytes of the submitted transaction hash.
+/// - `event_kind_bytes`: the raw UTF-8 bytes of the OZ PascalCase event name
 ///   (e.g. `"OperationCancelled"`).
-/// - `presence_byte` — `0x01` if the event was found on that RPC; `0x00` if absent.
+/// - `presence_byte`: `0x01` if the event was found on that RPC; `0x00` if absent.
 ///
-/// The digest changes per incident (different tx hash), per event kind, and per side —
-/// so the forensic spine carries meaningful signal rather than a constant two-value set.
-/// Each side's digest is computed independently from its own `presence_byte`.
-/// The first-8-hex truncation discipline from `query_operation_state_cross_rpc` is preserved.
+/// The digest changes per incident (different tx hash), per event kind, and per side,
+/// so the forensic spine carries meaningful signal.
+/// Each side's digest is computed independently from its own `presence_byte`,
+/// and [`timelock_rpc_divergence`] keeps its first 8 bytes (16 hex chars).
 ///
 /// `primary_present` and `secondary_present` are asymmetric: the caller passes the
 /// direction so the digest fields are ordered consistently: primary digest first, secondary
@@ -1247,25 +1228,19 @@ fn make_event_confirm_divergence_error(
 ) -> SaError {
     // Digest input: tx_hash || event_kind || presence_byte.
     // Each side hashed independently so the digest reflects its own view.
-    let compute_digest = |present: bool| -> String {
+    let compute_digest = |present: bool| {
         let mut hasher = Sha256::new();
         hasher.update(tx_hash.as_bytes());
         hasher.update(event_kind.as_bytes());
         hasher.update([u8::from(present)]);
-        let digest = hasher.finalize();
-        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+        hasher.finalize()
     };
-    let primary_first8 = compute_digest(primary_present);
-    let secondary_first8 = compute_digest(secondary_present);
-    SaError::NetworkRpcDivergence {
-        rule_id: None,
-        smart_account_redacted: RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(
-            timelock_contract_strkey,
-        )),
-        primary_view_digest_first8: primary_first8,
-        secondary_view_digest_first8: secondary_first8,
-        request_id: request_id.to_owned(),
-    }
+    timelock_rpc_divergence(
+        &compute_digest(primary_present),
+        &compute_digest(secondary_present),
+        timelock_contract_strkey,
+        request_id,
+    )
 }
 
 /// Emits a [`stellar_agent_core::audit_log::schema::EventKind::SaTimelockDivergencePostSubmit`]
@@ -1273,7 +1248,7 @@ fn make_event_confirm_divergence_error(
 ///
 /// The on-chain op may have landed; this forensic row captures what the two RPCs observed
 /// so the operator can reconcile the ledger state.  Write failures are warn-logged but
-/// never propagated — divergence emission is best-effort (the error is the primary signal).
+/// never propagated: divergence emission is best-effort (the error is the primary signal).
 ///
 /// # Redaction
 ///
@@ -1289,28 +1264,16 @@ fn emit_timelock_divergence_audit(
     path: &str,
     primary_present: bool,
     secondary_present: bool,
-    chain_id: Option<&str>,
     request_id: &str,
 ) {
-    let smart_account_redacted =
-        RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(timelock_contract_strkey));
-    let operation_id_redacted = operation_id.redacted();
-    let hash_len = tx_hash.len();
-    let tx_hash_redacted = if hash_len >= 16 {
-        format!("{}...{}", &tx_hash[..8], &tx_hash[hash_len - 8..])
-    } else {
-        tx_hash.to_owned()
-    };
-
-    use stellar_agent_core::audit_log::entry::AuditEntry;
     let entry = AuditEntry::new_sa_timelock_divergence_post_submit(
-        smart_account_redacted,
-        operation_id_redacted,
-        tx_hash_redacted,
+        RedactedStrkey::from_full(timelock_contract_strkey),
+        operation_id.redacted(),
+        redact_hash_first8_last8(tx_hash),
         path,
         primary_present,
         secondary_present,
-        chain_id,
+        None::<&str>, // chain_id: not available in the audit helper scope
         request_id,
     );
 
@@ -1360,8 +1323,6 @@ fn event_present_in_record(
     // Flatten across all operations (we expect exactly one InvokeHostFunction op).
     for events_for_op in &contract_events_by_op {
         for event in events_for_op {
-            // Check contract_id matches the timelock contract.
-            // Hash is stellar_xdr::Hash(Uint256([u8;32])); compare inner bytes.
             let contract_id_matches = event
                 .contract_id
                 .as_ref()
@@ -1372,14 +1333,12 @@ fn event_present_in_record(
 
             // Destructure the ContractEvent body.
             let ContractEventBody::V0(ContractEventV0 { topics, data: _ }) = &event.body;
-            // VecM implements Deref<Target=Vec<T>>; use as_slice() directly.
             let topics_slice = topics.as_slice();
 
             // topic[0] must be ScVal::Symbol matching the expected snake_case name.
             let Some(ScVal::Symbol(sym)) = topics_slice.first() else {
                 continue;
             };
-            // ScSymbol implements as_slice() → &[u8]; compare via UTF-8 decode.
             let sym_str = std::str::from_utf8(sym.as_slice()).unwrap_or("");
             if sym_str != expected_topic_symbol {
                 continue;
@@ -1389,7 +1348,6 @@ fn event_present_in_record(
             let Some(ScVal::Bytes(op_id_bytes)) = topics_slice.get(1) else {
                 continue;
             };
-            // ScBytes implements as_slice() → &[u8].
             if op_id_bytes.as_slice() == expected_operation_id.as_bytes() {
                 return Ok(true);
             }
@@ -1399,23 +1357,86 @@ fn event_present_in_record(
     Ok(false)
 }
 
-/// Converts a PascalCase event name to snake_case for OZ event topic matching.
-///
-/// `OperationScheduled` → `"operation_scheduled"`.
-/// `OperationCancelled` → `"operation_cancelled"`.
-/// `OperationExecuted` → `"operation_executed"`.
-///
-/// This mirrors the `to_snake_case()` conversion in
-/// `rs-soroban-sdk/soroban-sdk-macros/src/derive_event.rs:105`.
-fn to_snake_case(pascal: &str) -> String {
-    let mut out = String::with_capacity(pascal.len() + 4);
-    for (i, ch) in pascal.char_indices() {
-        if ch.is_uppercase() && i > 0 {
-            out.push('_');
+// ── Operation encoding ────────────────────────────────────────────────────────
+
+/// The timelock verb whose simulation failure an operation's encoding or hash
+/// derivation reports.
+#[derive(Clone, Copy, Debug)]
+enum TimelockVerb {
+    Schedule,
+    Execute,
+}
+
+impl TimelockVerb {
+    /// The verb's simulation failure with `redacted_reason`.
+    fn simulation_failed(self, redacted_reason: String, request_id: &str) -> SaError {
+        match self {
+            Self::Schedule => SaError::TimelockScheduleFailed {
+                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
+                redacted_reason,
+                request_id: request_id.to_owned(),
+            },
+            Self::Execute => SaError::TimelockExecuteFailed {
+                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
+                redacted_reason,
+                request_id: request_id.to_owned(),
+            },
         }
-        out.push(ch.to_ascii_lowercase());
     }
-    out
+}
+
+/// The timelock contract and the encoded arguments that identify one
+/// operation.
+struct TimelockOperation {
+    /// The timelock contract.
+    timelock: ScAddress,
+    /// `target`, `function`, `args`, `predecessor` and `salt`, the leading
+    /// parameters of the OZ `schedule` and `execute` calls and the parameters
+    /// of `hash_operation`, in that order (mod.rs:98-108, SHA a9c4216).
+    arguments: [ScVal; 5],
+}
+
+/// Encodes the timelock contract and the operation of `target_strkey`,
+/// `function`, `args`, `predecessor` and `salt`.
+///
+/// # Errors
+///
+/// The reason an address, the function symbol or an argument does not encode.
+fn encode_operation(
+    timelock_contract_strkey: &str,
+    target_strkey: &str,
+    function: &str,
+    args: &[ScVal],
+    predecessor: &[u8; 32],
+    salt: &[u8; 32],
+) -> Result<TimelockOperation, String> {
+    let timelock = parse_c_strkey_to_smart_account(timelock_contract_strkey)
+        .map_err(|e| format!("timelock address parse failed: {e:?}"))?;
+    let target = parse_c_strkey_to_smart_account(target_strkey)
+        .map_err(|e| format!("target address parse failed: {e:?}"))?;
+    let function = ScSymbol::try_from(function)
+        .map_err(|e| format!("function symbol encoding failed: {e:?}"))?;
+    let args: VecM<ScVal> = args
+        .to_vec()
+        .try_into()
+        .map_err(|e| format!("target-function args VecM encoding failed: {e:?}"))?;
+    let bytes = |label: &str, value: &[u8; 32]| {
+        value
+            .to_vec()
+            .try_into()
+            .map(|value| ScVal::Bytes(ScBytes(value)))
+            .map_err(|e| format!("{label} ScBytes failed: {e:?}"))
+    };
+    Ok(TimelockOperation {
+        timelock,
+        arguments: [
+            ScVal::Address(target),
+            ScVal::Symbol(function),
+            ScVal::Vec(Some(ScVec(args))),
+            bytes("predecessor", predecessor)?,
+            bytes("salt", salt)?,
+        ],
+    })
 }
 
 // ── Soroban function name constants ──────────────────────────────────────────
@@ -1465,7 +1486,7 @@ const FN_EXECUTE: &str = "execute";
 ///
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
 ///   submit-layer refusal of an endpoint that reports mainnet.
-/// - [`SaError::TimelockScheduleFailed`] — authorisation, delay, or submission
+/// - [`SaError::TimelockScheduleFailed`]: authorisation, delay, or submission
 ///   failure; typed `failure_reason` from the OZ error code.
 pub async fn schedule_upgrade(
     args: TimelockScheduleArgs<'_>,
@@ -1490,7 +1511,7 @@ pub async fn schedule_upgrade(
 
     let timestamp_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u128 + d.as_secs() as u128 * 1_000_000_000)
+        .map(|d| d.as_nanos())
         .unwrap_or(0u128);
 
     let salt_bytes = derive_schedule_salt_impl(request_id, timestamp_nanos);
@@ -1500,121 +1521,40 @@ pub async fn schedule_upgrade(
     //   fn schedule(e, target: Address, function: Symbol, args: Vec<Val>,
     //               predecessor: BytesN<32>, salt: BytesN<32>, delay: u32, proposer: Address)
     //   -> BytesN<32>
-    let timelock_sc_address =
-        parse_c_strkey_to_smart_account(timelock_contract_strkey).map_err(|e| {
-            SaError::TimelockScheduleFailed {
-                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                redacted_reason: format!("timelock address parse failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            }
-        })?;
+    let operation = encode_operation(
+        timelock_contract_strkey,
+        target_strkey,
+        function,
+        &args,
+        &predecessor,
+        &salt_bytes,
+    )
+    .map_err(|reason| TimelockVerb::Schedule.simulation_failed(reason, request_id))?;
 
-    let target_sc_address = parse_c_strkey_to_smart_account(target_strkey).map_err(|e| {
-        SaError::TimelockScheduleFailed {
-            failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-            redacted_reason: format!("target address parse failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?;
-
-    let fn_sym = ScSymbol::try_from(function).map_err(|e| SaError::TimelockScheduleFailed {
-        failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-        redacted_reason: format!("function symbol encoding failed: {e:?}"),
-        request_id: request_id.to_owned(),
-    })?;
-
-    // Build ScVal arguments for the `schedule` call:
-    // (target: Address, function: Symbol, args: Vec<Val>, predecessor: BytesN<32>,
-    //  salt: BytesN<32>, delay: u32, proposer: Address)
-    let predecessor_bytes: BytesM<32> =
-        predecessor
-            .to_vec()
-            .try_into()
-            .map_err(|e| SaError::TimelockScheduleFailed {
-                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                redacted_reason: format!("predecessor encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-    let salt_bytesm: BytesM<32> =
-        salt_bytes
-            .to_vec()
-            .try_into()
-            .map_err(|e| SaError::TimelockScheduleFailed {
-                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                redacted_reason: format!("salt encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-
-    // args ScVec (the args passed to the target function when executed)
-    let args_vecm: VecM<ScVal> =
-        args.clone()
-            .try_into()
-            .map_err(|e| SaError::TimelockScheduleFailed {
-                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                redacted_reason: format!("target-function args VecM encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-    let args_scval = ScVal::Vec(Some(ScVec(args_vecm)));
-
-    let proposer_strkey = signer
+    let proposer = signer
         .public_key()
         .await
-        .map(|pk| pk.to_string())
         .map_err(|e| SaError::TimelockScheduleFailed {
             failure_reason: TimelockScheduleFailureReason::SimulationFailed,
             redacted_reason: format!("proposer public key fetch failed: {e}"),
             request_id: request_id.to_owned(),
         })?;
-    let proposer_sc_address = {
-        use stellar_strkey::Strkey;
-        let strkey =
-            Strkey::from_string(&proposer_strkey).map_err(|e| SaError::TimelockScheduleFailed {
-                failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                redacted_reason: format!("proposer strkey parse failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-        match strkey {
-            Strkey::PublicKeyEd25519(pk) => ScAddress::Account(AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(pk.0)),
-            )),
-            _ => {
-                return Err(SaError::TimelockScheduleFailed {
-                    failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                    redacted_reason: "proposer must be a G-strkey (ed25519 public key)".to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-        }
-    };
+    let proposer_strkey = proposer.to_string();
+    let proposer_sc_address = ScAddress::Account(AccountId(
+        stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(proposer.0)),
+    ));
 
-    // Invoke arguments for the timelock `schedule` call:
-    let invoke_args: Vec<ScVal> = vec![
-        ScVal::Address(target_sc_address),
-        ScVal::Symbol(fn_sym),
-        args_scval,
-        ScVal::Bytes(stellar_xdr::ScBytes(
-            predecessor_bytes
-                .as_slice()
-                .to_vec()
-                .try_into()
-                .map_err(|e| SaError::TimelockScheduleFailed {
-                    failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                    redacted_reason: format!("predecessor ScBytes failed: {e:?}"),
-                    request_id: request_id.to_owned(),
-                })?,
-        )),
-        ScVal::Bytes(stellar_xdr::ScBytes(
-            salt_bytesm.as_slice().to_vec().try_into().map_err(|e| {
-                SaError::TimelockScheduleFailed {
-                    failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-                    redacted_reason: format!("salt ScBytes failed: {e:?}"),
-                    request_id: request_id.to_owned(),
-                }
-            })?,
-        )),
-        ScVal::U32(delay_ledgers),
-        ScVal::Address(proposer_sc_address),
-    ];
+    // Invoke arguments for the timelock `schedule` call: the operation's five,
+    // then `delay` and `proposer`.
+    let invoke_args: Vec<ScVal> = operation
+        .arguments
+        .iter()
+        .cloned()
+        .chain([
+            ScVal::U32(delay_ledgers),
+            ScVal::Address(proposer_sc_address),
+        ])
+        .collect();
 
     let invoke_args_vecm: VecM<ScVal> =
         invoke_args
@@ -1632,52 +1572,36 @@ pub async fn schedule_upgrade(
             request_id: request_id.to_owned(),
         })?;
 
-    let host_function = HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: timelock_sc_address.clone(),
+    let invocation = InvokeContractArgs {
+        contract_address: operation.timelock.clone(),
         function_name: schedule_fn_sym,
         args: invoke_args_vecm,
-    });
+    };
 
     // The OZ TimelockController is NOT a smart-account; `schedule` calls
-    // `proposer.require_auth()` on the G-key Address argument. The smart-account
-    // submit path (`submit_signed_invoke`) builds `__check_auth` entries which
-    // the OZ TimelockController does not expose — all three production submit
-    // calls were failing at `build_authorization_entry` (empty rule_ids rejected
-    // with `SaError::RuleIdMismatch`). Use the direct G-key auth path instead.
+    // `proposer.require_auth()` on the G-key Address argument, and the
+    // controller exposes no `__check_auth`, so the call is submitted through
+    // the direct G-key auth path rather than `submit_signed_invoke`.
     // OZ mod.rs:180-181 (SHA a9c4216): `proposer.require_auth()`.
     let operation_id = simulate_hash_operation(
         timelock_contract_strkey,
-        target_strkey,
-        function,
-        &args,
-        &predecessor,
-        &salt_bytes,
+        &operation,
         primary_rpc_url,
         secondary_rpc_url,
         network_passphrase,
         request_id,
-        true,
+        TimelockVerb::Schedule,
     )
-    .await
-    .map_err(|error| match error {
-        SaError::TimelockExecuteFailed {
-            redacted_reason, ..
-        } => SaError::TimelockScheduleFailed {
-            failure_reason: TimelockScheduleFailureReason::SimulationFailed,
-            redacted_reason,
-            request_id: request_id.to_owned(),
-        },
-        other => other,
-    })?;
+    .await?;
     let result = crate::timelock_submit::submit_timelock_invoke_described(
         crate::timelock_submit::TimelockSubmitArgs {
             schedule_identity: Some((timelock_contract_strkey, operation_id.inner)),
-            host_function,
+            invocation,
             signer,
             primary_rpc_url,
             secondary_rpc_url,
             network_passphrase,
-            timeout: std::time::Duration::from_secs(60),
+            timeout: TIMELOCK_SUBMIT_TIMEOUT,
             op_label: "timelock_schedule",
             admission: stellar_agent_network::SigningAdmission::Recorded(submission_recorder),
         },
@@ -1692,7 +1616,7 @@ pub async fn schedule_upgrade(
 
     // Cross-confirm OperationScheduled event on BOTH primary and secondary RPCs.
     cross_confirm_event(
-        "OperationScheduled",
+        TimelockEvent::Scheduled,
         &result.tx_hash,
         &operation_id,
         timelock_contract_strkey,
@@ -1723,7 +1647,6 @@ pub async fn schedule_upgrade(
                 "schedule",
                 primary_present,
                 secondary_present,
-                None, // chain_id not available in timelock helper scope
                 request_id,
             );
             sa_err
@@ -1733,7 +1656,7 @@ pub async fn schedule_upgrade(
     info!(
         operation_id = %operation_id.redacted(),
         timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(16)],
+        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
         "timelock: operation scheduled"
     );
 
@@ -1777,12 +1700,12 @@ pub async fn schedule_upgrade(
 ///
 /// # Errors
 ///
-/// - [`SaError::TimelockCancelFailed`] — authorisation, invalid state, or
+/// - [`SaError::TimelockCancelFailed`]: authorisation, invalid state, or
 ///   submission failure; typed `failure_reason` from the OZ error code.
 ///   The canonical cancel failure mode is `InvalidOperationState` (OZ code
 ///   4002), fired by `cancel_operation` (`packages/governance/src/timelock/
 ///   storage.rs:378`, SHA `a9c4216`) when the operation is not in `Pending`
-///   state — including when it was never scheduled. Code 4006
+///   state, including when it was never scheduled. Code 4006
 ///   (`OperationNotScheduled`) is not reachable from the canonical cancel
 ///   path.
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
@@ -1812,36 +1735,18 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
         })?;
 
     // Build canceller ScVal (G-key Address)
-    let canceller_strkey = signer
+    let canceller = signer
         .public_key()
         .await
-        .map(|pk| pk.to_string())
         .map_err(|e| SaError::TimelockCancelFailed {
             failure_reason: TimelockCancelFailureReason::SimulationFailed,
             redacted_reason: format!("canceller public key fetch failed: {e}"),
             request_id: request_id.to_owned(),
         })?;
-    let canceller_sc_address = {
-        use stellar_strkey::Strkey;
-        let strkey =
-            Strkey::from_string(&canceller_strkey).map_err(|e| SaError::TimelockCancelFailed {
-                failure_reason: TimelockCancelFailureReason::SimulationFailed,
-                redacted_reason: format!("canceller strkey parse failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-        match strkey {
-            stellar_strkey::Strkey::PublicKeyEd25519(pk) => ScAddress::Account(AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(pk.0)),
-            )),
-            _ => {
-                return Err(SaError::TimelockCancelFailed {
-                    failure_reason: TimelockCancelFailureReason::SimulationFailed,
-                    redacted_reason: "canceller must be a G-strkey".to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-        }
-    };
+    let canceller_strkey = canceller.to_string();
+    let canceller_sc_address = ScAddress::Account(AccountId(
+        stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(canceller.0)),
+    ));
 
     // Build ScVal for operation_id (BytesN<32>)
     let op_id_scbytes =
@@ -1875,11 +1780,11 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
             request_id: request_id.to_owned(),
         })?;
 
-    let host_function = HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: timelock_sc_address.clone(),
+    let invocation = InvokeContractArgs {
+        contract_address: timelock_sc_address,
         function_name: cancel_fn_sym,
         args: invoke_args_vecm,
-    });
+    };
 
     // The OZ TimelockController is NOT a smart-account; `cancel` calls
     // `canceller.require_auth()` on the G-key Address argument.
@@ -1887,12 +1792,12 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
     let result = crate::timelock_submit::submit_timelock_invoke_described(
         crate::timelock_submit::TimelockSubmitArgs {
             schedule_identity: None,
-            host_function,
+            invocation,
             signer,
             primary_rpc_url,
             secondary_rpc_url,
             network_passphrase,
-            timeout: std::time::Duration::from_secs(60),
+            timeout: TIMELOCK_SUBMIT_TIMEOUT,
             op_label: "timelock_cancel",
             admission: stellar_agent_network::SigningAdmission::NoValue(intent_admission),
         },
@@ -1902,7 +1807,7 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 
     // Cross-confirm OperationCancelled event on BOTH primary and secondary RPCs.
     cross_confirm_event(
-        "OperationCancelled",
+        TimelockEvent::Cancelled,
         &result.tx_hash,
         operation_id,
         timelock_contract_strkey,
@@ -1931,7 +1836,6 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
                 "cancel",
                 primary_present,
                 secondary_present,
-                None, // chain_id not available in timelock helper scope
                 request_id,
             );
             sa_err
@@ -1941,7 +1845,7 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
     info!(
         operation_id = %operation_id.redacted(),
         timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(16)],
+        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
         "timelock: operation cancelled"
     );
 
@@ -1962,7 +1866,7 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 ///
 /// Pre-checks the operation state cross-RPC BEFORE simulating the hash or
 /// submitting the transaction. If the state is not `Ready`, returns
-/// [`SaError::TimelockExecuteFailed`] with reason `OperationNotReady` — fail-CLOSED
+/// [`SaError::TimelockExecuteFailed`] with reason `OperationNotReady`, fail-CLOSED
 /// without wasting a `simulate_hash_operation` round-trip.
 ///
 /// When `expected_operation_id` is `Some`, the pre-check runs against the
@@ -1981,7 +1885,7 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 ///
 /// 1. Build RPC clients.
 /// 2. If `expected_operation_id` is `Some`, query state cross-RPC using it first.
-///    If state is not `Ready`, return early (skip hash simulate — avoids wasted work).
+///    If state is not `Ready`, return early (skip hash simulate; avoids wasted work).
 /// 3. Call `simulate_hash_operation` to derive the authoritative `operation_id`.
 /// 4. If `expected_operation_id` was `Some`, validate against derived id.
 /// 5. If `expected_operation_id` was `None`, query state now using the derived id.
@@ -1995,9 +1899,9 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 ///
 /// # Errors
 ///
-/// - [`SaError::TimelockExecuteFailed`] — pre-check failure, invalid state,
+/// - [`SaError::TimelockExecuteFailed`]: pre-check failure, invalid state,
 ///   operation-id mismatch, or submission failure.
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPCs disagree
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs disagree
 ///   on the operation state during pre-check.
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
 ///   submit-layer refusal of an endpoint that reports mainnet.
@@ -2050,7 +1954,7 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
     // This preserves the fail-CLOSED pre-check while eliminating a
     // wasted simulate for Done / Unset / Waiting operations.
     if let Some(pre_check_id) = expected_operation_id {
-        let state = query_operation_state_cross_rpc(
+        require_operation_ready(
             &primary_rpc,
             &secondary_rpc,
             timelock_contract_strkey,
@@ -2059,83 +1963,29 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
             request_id,
         )
         .await?;
-
-        // query_operation_state_cross_rpc returns current_ledger as a 0
-        // placeholder; enrich with the live ledger so a Ready operation is not
-        // misclassified as Waiting. Fail closed if the ledger cannot be fetched.
-        let current_ledger = fetch_latest_ledger(&primary_rpc).await.ok_or_else(|| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: "fetch_latest_ledger returned None for primary RPC; \
-                                  cannot determine operation readiness"
-                    .to_owned(),
-                request_id: request_id.to_owned(),
-            }
-        })?;
-        let state = enrich_state_view_with_current_ledger(state, current_ledger);
-
-        match &state {
-            TimelockOperationStateView::Ready { .. } => {
-                // Proceed to hash simulate + submission.
-            }
-            TimelockOperationStateView::Waiting {
-                ready_ledger,
-                current_ledger,
-            } => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::OperationNotReady {
-                        observed_state: "Waiting".to_owned(),
-                        // current_ledger was fetched during the cross-RPC state query.
-                        current_ledger: Some(*current_ledger),
-                        ready_ledger: *ready_ledger,
-                    },
-                    redacted_reason: format!(
-                        "operation is Waiting; ready at ledger {ready_ledger}, \
-                         current {current_ledger}"
-                    ),
-                    request_id: request_id.to_owned(),
-                });
-            }
-            TimelockOperationStateView::Unset => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::OperationNotReady {
-                        observed_state: "Unset".to_owned(),
-                        // No current-ledger value is meaningful for an Unset
-                        // operation (never scheduled / already cancelled).
-                        current_ledger: None,
-                        ready_ledger: 0,
-                    },
-                    redacted_reason: "operation is Unset (not scheduled or already cancelled)"
-                        .to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-            TimelockOperationStateView::Done => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::InvalidOperationState,
-                    redacted_reason: "operation is already Done (already executed)".to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-        }
     }
 
     // Derive operation_id by simulating `hash_operation(target, function, args,
-    // predecessor, salt)` on the OZ Timelock contract (mod.rs:98-108, SHA a9c4216)
-    // instead of an off-chain Keccak-256 re-implementation. Both primary and
-    // secondary RPCs simulate; hashes must match (divergence is a security failure).
-    let operation_id = simulate_hash_operation(
+    // predecessor, salt)` on the OZ Timelock contract (mod.rs:98-108, SHA a9c4216).
+    // Both primary and secondary RPCs simulate; hashes must match (divergence is
+    // a security failure).
+    let operation = encode_operation(
         timelock_contract_strkey,
         target_strkey,
         function,
         &args,
         &predecessor,
         &salt,
+    )
+    .map_err(|reason| TimelockVerb::Execute.simulation_failed(reason, request_id))?;
+    let operation_id = simulate_hash_operation(
+        timelock_contract_strkey,
+        &operation,
         primary_rpc_url,
         secondary_rpc_url,
         network_passphrase,
         request_id,
-        false,
+        TimelockVerb::Execute,
     )
     .await?;
 
@@ -2163,7 +2013,7 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
     // tests), the state pre-check runs now using the simulate-derived id.
     // This is the fallback path; the CLI path always provides an id.
     if expected_operation_id.is_none() {
-        let state = query_operation_state_cross_rpc(
+        require_operation_ready(
             &primary_rpc,
             &secondary_rpc,
             timelock_contract_strkey,
@@ -2172,63 +2022,6 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
             request_id,
         )
         .await?;
-
-        // query_operation_state_cross_rpc returns current_ledger as a 0
-        // placeholder; enrich with the live ledger so a Ready operation is not
-        // misclassified as Waiting. Fail closed if the ledger cannot be fetched.
-        let current_ledger = fetch_latest_ledger(&primary_rpc).await.ok_or_else(|| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: "fetch_latest_ledger returned None for primary RPC; \
-                                  cannot determine operation readiness"
-                    .to_owned(),
-                request_id: request_id.to_owned(),
-            }
-        })?;
-        let state = enrich_state_view_with_current_ledger(state, current_ledger);
-
-        match &state {
-            TimelockOperationStateView::Ready { .. } => {
-                // Proceed.
-            }
-            TimelockOperationStateView::Waiting {
-                ready_ledger,
-                current_ledger,
-            } => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::OperationNotReady {
-                        observed_state: "Waiting".to_owned(),
-                        current_ledger: Some(*current_ledger),
-                        ready_ledger: *ready_ledger,
-                    },
-                    redacted_reason: format!(
-                        "operation is Waiting; ready at ledger {ready_ledger}, \
-                         current {current_ledger}"
-                    ),
-                    request_id: request_id.to_owned(),
-                });
-            }
-            TimelockOperationStateView::Unset => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::OperationNotReady {
-                        observed_state: "Unset".to_owned(),
-                        // No current-ledger value is meaningful for Unset state.
-                        current_ledger: None,
-                        ready_ledger: 0,
-                    },
-                    redacted_reason: "operation is Unset (not scheduled or already cancelled)"
-                        .to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-            TimelockOperationStateView::Done => {
-                return Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::InvalidOperationState,
-                    redacted_reason: "operation is already Done (already executed)".to_owned(),
-                    request_id: request_id.to_owned(),
-                });
-            }
-        }
     }
 
     // Build the `execute` call.
@@ -2236,71 +2029,17 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
     //   fn execute(e, target: Address, function: Symbol, args: Vec<Val>,
     //              predecessor: BytesN<32>, salt: BytesN<32>, executor: Option<Address>)
     //   -> Val
-    let timelock_sc_address =
-        parse_c_strkey_to_smart_account(timelock_contract_strkey).map_err(|e| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("timelock address parse failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            }
-        })?;
-
-    let target_sc_address = parse_c_strkey_to_smart_account(target_strkey).map_err(|e| {
-        SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("target address parse failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?;
-
-    let fn_sym = ScSymbol::try_from(function).map_err(|e| SaError::TimelockExecuteFailed {
-        failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-        redacted_reason: format!("function symbol encoding failed: {e:?}"),
-        request_id: request_id.to_owned(),
-    })?;
-
-    let predecessor_scbytes =
-        stellar_xdr::ScBytes(predecessor.to_vec().try_into().map_err(|e| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("predecessor ScBytes failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            }
-        })?);
-    let salt_scbytes = stellar_xdr::ScBytes(salt.to_vec().try_into().map_err(|e| {
-        SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("salt ScBytes failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?);
-
-    let args_vecm: VecM<ScVal> =
-        args.clone()
-            .try_into()
-            .map_err(|e| SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("target-function args VecM encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-    let args_scval = ScVal::Vec(Some(ScVec(args_vecm)));
-
-    // executor: Option<Address> — for open-execution, pass ScVal::Vec(None) (Soroban None).
-    // The OZ timelock-controller allows open execution when no executors are configured
-    // (contract.rs:295-296, SHA a9c4216). We use open-execution as the default.
-    // Expose executor: Option<&str> in the public API for closed-execution mode.
-    let executor_scval = ScVal::Void; // Soroban `None` for Option<Address>
-
-    let executor_strkey: Option<&str> = None;
-
-    let invoke_args: Vec<ScVal> = vec![
-        ScVal::Address(target_sc_address),
-        ScVal::Symbol(fn_sym),
-        args_scval,
-        ScVal::Bytes(predecessor_scbytes),
-        ScVal::Bytes(salt_scbytes),
-        executor_scval,
-    ];
+    //
+    // executor: Option<Address>; open execution passes ScVal::Void (Soroban
+    // `None`). The OZ timelock-controller allows open execution when no
+    // executors are configured (contract.rs:295-296, SHA a9c4216), and the
+    // wallet always executes openly.
+    let invoke_args: Vec<ScVal> = operation
+        .arguments
+        .iter()
+        .cloned()
+        .chain([ScVal::Void])
+        .collect();
     let invoke_args_vecm: VecM<ScVal> =
         invoke_args
             .try_into()
@@ -2317,11 +2056,11 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
             request_id: request_id.to_owned(),
         })?;
 
-    let host_function = HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: timelock_sc_address.clone(),
+    let invocation = InvokeContractArgs {
+        contract_address: operation.timelock,
         function_name: execute_fn_sym,
         args: invoke_args_vecm,
-    });
+    };
 
     // The OZ TimelockController is NOT a smart-account; `execute` calls
     // `executor.require_auth()` on the G-key Address argument (only when an
@@ -2330,12 +2069,12 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
     let result = crate::timelock_submit::submit_timelock_invoke_described(
         crate::timelock_submit::TimelockSubmitArgs {
             schedule_identity: None,
-            host_function,
+            invocation,
             signer,
             primary_rpc_url,
             secondary_rpc_url,
             network_passphrase,
-            timeout: std::time::Duration::from_secs(60),
+            timeout: TIMELOCK_SUBMIT_TIMEOUT,
             op_label: "timelock_execute",
             admission: stellar_agent_network::SigningAdmission::Recorded(submission_recorder),
         },
@@ -2345,7 +2084,7 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
 
     // Cross-confirm OperationExecuted event on BOTH primary and secondary RPCs.
     cross_confirm_event(
-        "OperationExecuted",
+        TimelockEvent::Executed,
         &result.tx_hash,
         &operation_id,
         timelock_contract_strkey,
@@ -2374,7 +2113,6 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
                 "execute",
                 primary_present,
                 secondary_present,
-                None, // chain_id not available in timelock helper scope
                 request_id,
             );
             sa_err
@@ -2384,7 +2122,7 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
     info!(
         operation_id = %operation_id.redacted(),
         timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(16)],
+        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
         "timelock: operation executed"
     );
 
@@ -2393,7 +2131,6 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
         audit_writer,
         &operation_id,
         timelock_contract_strkey,
-        executor_strkey,
         &result.tx_hash,
         request_id,
     )?;
@@ -2411,9 +2148,9 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
 ///
 /// # Errors
 ///
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPCs disagree
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs disagree
 ///   on `get_operation_state` for any candidate operation.
-/// - [`SaError::AuditLog`] — audit-log integrity error.
+/// - [`SaError::AuditLog`]: audit-log integrity error.
 pub async fn list_pending(
     timelock_contract_strkey: &str,
     audit_writer: &Arc<Mutex<AuditWriter>>,
@@ -2451,9 +2188,9 @@ pub async fn list_pending(
 
     // Fetch the current ledger from the primary RPC for state enrichment.
     // Fail-CLOSED: if the RPC is unreachable we cannot determine Waiting vs
-    // Ready for any pending operation. Returning an error (rather than
-    // unwrap_or(0)) prevents Waiting ops from being surfaced as Waiting when
-    // they are actually Ready — stale state could delay a time-sensitive execution.
+    // Ready for any pending operation. The error keeps a Ready operation from
+    // being surfaced as Waiting, since stale state could delay a time-sensitive
+    // execution.
     let current_ledger = fetch_latest_ledger(&primary_rpc).await.ok_or_else(|| {
         SaError::TimelockListPendingFailed {
             redacted_reason: "fetch_latest_ledger returned None for primary RPC; \
@@ -2473,20 +2210,19 @@ pub async fn list_pending(
 
     let mut results = Vec::with_capacity(candidates.len());
     // `candidates` grows with the wallet's own scheduling history (one row per
-    // `schedule` call, uncapped) — the audit log has no expiry or count limit.
+    // `schedule` call, uncapped); the audit log has no expiry or count limit.
     // Each candidate costs a cross-RPC round-trip (primary + secondary), each
-    // individually bounded at 60s by the transport; without a collective
-    // total, a long-lived wallet's `list_pending` call could cost up to
-    // `candidates.len() x 60s` with no cap. `LIST_PENDING_TOTAL_BUDGET`
-    // matches the transport's own per-call bound, applied once across the
-    // whole scan instead of once per candidate.
+    // read bounded by `TIMELOCK_READ_TIMEOUT`. `LIST_PENDING_TOTAL_BUDGET`
+    // bounds the whole scan once, across every candidate.
     let list_pending_budget = SequentialRpcBudget::new(LIST_PENDING_TOTAL_BUDGET);
 
     for (op_id_hex, scheduled_request_id, _timelock_redacted) in candidates {
         // Decode full hex operation_id.
-        let op_bytes = decode_hex32(&op_id_hex).ok_or_else(|| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("invalid operation_id hex in audit log: {op_id_hex}"),
+        let op_bytes = stellar_agent_core::hex::decode_hex32(&op_id_hex).map_err(|_| {
+            SaError::DeploymentFailed {
+                phase: "simulate",
+                redacted_reason: format!("invalid operation_id hex in audit log: {op_id_hex}"),
+            }
         })?;
         let operation_id = TimelockOperationId::from_bytes(op_bytes);
 
@@ -2540,31 +2276,103 @@ async fn fetch_latest_ledger(rpc: &StellarRpcClient) -> Option<u32> {
     Some(info.sequence)
 }
 
-/// Decodes a 64-character hex string to a `[u8; 32]` array.
+/// Refuses to execute `operation_id` unless both endpoints agree that it is
+/// `Ready` at the primary's latest ledger.
 ///
-/// Delegates to [`stellar_agent_core::hex::decode_hex32`].
-fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
-    stellar_agent_core::hex::decode_hex32(hex).ok()
+/// # Errors
+///
+/// - The refusals of [`query_operation_state_cross_rpc`].
+/// - [`SaError::TimelockExecuteFailed`] with reason `SimulationFailed` when the
+///   latest ledger cannot be fetched, `OperationNotReady` for a `Waiting` or
+///   `Unset` operation, and `InvalidOperationState` for a `Done` one.
+async fn require_operation_ready(
+    primary_rpc: &StellarRpcClient,
+    secondary_rpc: &StellarRpcClient,
+    timelock_contract_strkey: &str,
+    operation_id: &TimelockOperationId,
+    network_passphrase: &str,
+    request_id: &str,
+) -> Result<(), SaError> {
+    let state = query_operation_state_cross_rpc(
+        primary_rpc,
+        secondary_rpc,
+        timelock_contract_strkey,
+        operation_id,
+        network_passphrase,
+        request_id,
+    )
+    .await?;
+
+    // query_operation_state_cross_rpc returns current_ledger as a 0
+    // placeholder; enrich with the primary's latest ledger, read by
+    // `fetch_latest_ledger`, so a Ready operation is not misclassified as
+    // Waiting. Fail closed if the ledger cannot be fetched.
+    let current_ledger =
+        fetch_latest_ledger(primary_rpc)
+            .await
+            .ok_or_else(|| SaError::TimelockExecuteFailed {
+                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
+                redacted_reason: "fetch_latest_ledger returned None for primary RPC; \
+                              cannot determine operation readiness"
+                    .to_owned(),
+                request_id: request_id.to_owned(),
+            })?;
+
+    match enrich_state_view_with_current_ledger(state, current_ledger) {
+        TimelockOperationStateView::Ready { .. } => Ok(()),
+        TimelockOperationStateView::Waiting {
+            ready_ledger,
+            current_ledger,
+        } => Err(SaError::TimelockExecuteFailed {
+            failure_reason: TimelockExecuteFailureReason::OperationNotReady {
+                observed_state: "Waiting".to_owned(),
+                current_ledger: Some(current_ledger),
+                ready_ledger,
+            },
+            redacted_reason: format!(
+                "operation is Waiting; ready at ledger {ready_ledger}, \
+                 current {current_ledger}"
+            ),
+            request_id: request_id.to_owned(),
+        }),
+        TimelockOperationStateView::Unset => Err(SaError::TimelockExecuteFailed {
+            failure_reason: TimelockExecuteFailureReason::OperationNotReady {
+                observed_state: "Unset".to_owned(),
+                // No current-ledger value is meaningful for an Unset
+                // operation (never scheduled / already cancelled).
+                current_ledger: None,
+                ready_ledger: 0,
+            },
+            redacted_reason: "operation is Unset (not scheduled or already cancelled)".to_owned(),
+            request_id: request_id.to_owned(),
+        }),
+        TimelockOperationStateView::Done => Err(SaError::TimelockExecuteFailed {
+            failure_reason: TimelockExecuteFailureReason::InvalidOperationState,
+            redacted_reason: "operation is already Done (already executed)".to_owned(),
+            request_id: request_id.to_owned(),
+        }),
+    }
 }
 
 /// Checks endpoint identity and reads one bounded operation hash.
+///
+/// An unavailable endpoint, simulation or deadline refuses with
+/// [`SaError::LedgerWitnessUnavailable`] when `witness_refusal` is set, and
+/// with the simulation failure of `verb` otherwise.
 async fn checked_hash_simulation(
     client: &StellarRpcClient,
     envelope: &stellar_xdr::TransactionEnvelope,
     passphrase: &str,
     deadline: tokio::time::Instant,
     request_id: &str,
+    verb: TimelockVerb,
     witness_refusal: bool,
 ) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
     let unavailable = |reason: &'static str| {
         if witness_refusal {
             SaError::LedgerWitnessUnavailable { reason }
         } else {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: reason.into(),
-                request_id: request_id.into(),
-            }
+            verb.simulation_failed(reason.into(), request_id)
         }
     };
     tokio::time::timeout_at(deadline, async {
@@ -2600,8 +2408,8 @@ async fn checked_hash_simulation(
 /// against BOTH primary and secondary RPCs concurrently.
 ///
 /// Calls `Timelock::hash_operation(e, target, function, args, predecessor, salt) -> BytesN<32>`
-/// (`packages/governance/src/timelock/mod.rs:98-108`, SHA `a9c4216`) rather than
-/// an off-chain Keccak-256 re-implementation — the result is authoritative.
+/// (`packages/governance/src/timelock/mod.rs:98-108`, SHA `a9c4216`); the
+/// on-chain result is authoritative.
 ///
 /// Both RPCs MUST return the identical 32-byte hash. A mismatch yields
 /// [`SaError::NetworkRpcDivergence`]. This prevents a compromised primary RPC
@@ -2614,102 +2422,43 @@ async fn checked_hash_simulation(
 ///
 /// # Errors
 ///
-/// - [`SaError::TimelockExecuteFailed`] with reason `SimulationFailed` — RPC, encoding,
-///   or unexpected return type from either RPC.
-/// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPCs returned different
+/// - The simulation failure of `verb` ([`SaError::TimelockScheduleFailed`] or
+///   [`SaError::TimelockExecuteFailed`], reason `SimulationFailed`): RPC,
+///   encoding, or unexpected return type from either RPC, and every primary
+///   transport failure.
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs returned different
 ///   `hash_operation` results. Wire code `network.rpc_divergence`; forensic spine uses
-///   first-8 hex chars of SHA-256 of each returned hash.
-#[allow(clippy::too_many_arguments)]
+///   the first 8 bytes (16 hex chars) of SHA-256 of each returned hash.
+/// - [`SaError::MainnetWriteForbidden`]: an endpoint reports the mainnet
+///   passphrase.
+/// - [`SaError::LedgerWitnessUnavailable`]: an endpoint serves another network
+///   or an unsupported protocol, the secondary client cannot be built, or, for
+///   the schedule verb, any secondary transport failure.
 async fn simulate_hash_operation(
     timelock_contract_strkey: &str,
-    target_strkey: &str,
-    function: &str,
-    args: &[ScVal],
-    predecessor: &[u8; 32],
-    salt: &[u8; 32],
+    operation: &TimelockOperation,
     primary_rpc_url: &str,
     secondary_rpc_url: &str,
     network_passphrase: &str,
     request_id: &str,
-    signing_schedule: bool,
+    verb: TimelockVerb,
 ) -> Result<TimelockOperationId, SaError> {
-    // Build the shared transaction body once; both RPC simulations use the same tx.
-    let timelock_sc_address =
-        parse_c_strkey_to_smart_account(timelock_contract_strkey).map_err(|e| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("timelock address parse failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            }
-        })?;
-    let target_sc_address = parse_c_strkey_to_smart_account(target_strkey).map_err(|e| {
-        SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("target address parse failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?;
-    let fn_sym = ScSymbol::try_from(function).map_err(|e| SaError::TimelockExecuteFailed {
-        failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-        redacted_reason: format!("function symbol encoding failed: {e:?}"),
-        request_id: request_id.to_owned(),
-    })?;
-
-    // Encode args as ScVal::Vec(Some(ScVec(...)))
-    let args_vecm: VecM<ScVal> =
-        args.to_vec()
-            .try_into()
-            .map_err(|e| SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("args VecM encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
-    let args_scval = ScVal::Vec(Some(ScVec(args_vecm)));
-
-    let predecessor_scbytes =
-        stellar_xdr::ScBytes(predecessor.to_vec().try_into().map_err(|e| {
-            SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("predecessor ScBytes encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            }
-        })?);
-    let salt_scbytes = stellar_xdr::ScBytes(salt.to_vec().try_into().map_err(|e| {
-        SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("salt ScBytes encoding failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?);
+    let failed = |reason: String| verb.simulation_failed(reason, request_id);
 
     // OZ hash_operation(e, target: Address, function: Symbol, args: Vec<Val>,
     //                   predecessor: BytesN<32>, salt: BytesN<32>) -> BytesN<32>
     // mod.rs:98-108 (SHA a9c4216). Argument order mirrors the trait signature exactly.
-    let invoke_args: Vec<ScVal> = vec![
-        ScVal::Address(target_sc_address),
-        ScVal::Symbol(fn_sym),
-        args_scval,
-        ScVal::Bytes(predecessor_scbytes),
-        ScVal::Bytes(salt_scbytes),
-    ];
-    let invoke_args_vecm: VecM<ScVal> =
-        invoke_args
-            .try_into()
-            .map_err(|e| SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("invoke args VecM encoding failed: {e:?}"),
-                request_id: request_id.to_owned(),
-            })?;
+    let invoke_args_vecm: VecM<ScVal> = operation
+        .arguments
+        .to_vec()
+        .try_into()
+        .map_err(|e| failed(format!("invoke args VecM encoding failed: {e:?}")))?;
 
-    let fn_name =
-        ScSymbol::try_from("hash_operation").map_err(|e| SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("'hash_operation' symbol encoding failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        })?;
+    let fn_name = ScSymbol::try_from("hash_operation")
+        .map_err(|e| failed(format!("'hash_operation' symbol encoding failed: {e:?}")))?;
 
     let host_fn = HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: timelock_sc_address.clone(),
+        contract_address: operation.timelock.clone(),
         function_name: fn_name,
         args: invoke_args_vecm,
     });
@@ -2722,51 +2471,32 @@ async fn simulate_hash_operation(
         }),
     };
 
-    // Fee-less simulation — view function `hash_operation` doesn't require auth.
+    // Fee-less simulation: the view function `hash_operation` requires no auth.
     // BaselibAccount::new requires a G-strkey, NOT a C-strkey; use the zero-pubkey
     // G-strkey constant (structurally valid; accepted by Soroban RPC for fee-less
     // view-function simulate when resource_fee=0).
-    let dummy_source_g_strkey: String = stellar_strkey::ed25519::PublicKey([0u8; 32])
-        .to_string()
-        .as_str()
-        .to_owned();
-    let source_account = BaselibAccount::new(&dummy_source_g_strkey, "0").map_err(|e| {
-        SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("BaselibAccount: {e:?}"),
-            request_id: request_id.to_owned(),
-        }
-    })?;
-    let mut source_account_mut = source_account;
+    let dummy_source_g_strkey = stellar_strkey::ed25519::PublicKey([0u8; 32]).to_string();
+    let mut source_account = BaselibAccount::new(&dummy_source_g_strkey, "0")
+        .map_err(|e| failed(format!("BaselibAccount: {e:?}")))?;
 
-    // The caller-supplied `network_passphrase` is used (not a hard-coded network
-    // string) so this path works correctly on mainnet and testnet alike.
-    let mut tx_builder = TransactionBuilder::new(&mut source_account_mut, network_passphrase, None);
+    let mut tx_builder = TransactionBuilder::new(&mut source_account, network_passphrase, None);
     tx_builder.fee(BASE_FEE_STROOPS);
     tx_builder.add_operation(op);
     let tx_for_sim = tx_builder.build_for_simulation();
 
-    let primary_server =
-        StellarRpcClient::new(primary_rpc_url).map_err(|_| SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: "the primary operation hash client is unavailable".to_owned(),
-            request_id: request_id.to_owned(),
-        })?;
+    let primary_server = StellarRpcClient::new(primary_rpc_url)
+        .map_err(|_| failed("the primary operation hash client is unavailable".to_owned()))?;
     let secondary_server = StellarRpcClient::new(secondary_rpc_url).map_err(|_| {
         SaError::LedgerWitnessUnavailable {
             reason: "the secondary operation hash client is unavailable",
         }
     })?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    // Primary transport failures use the operation's simulation error.
+    let deadline = tokio::time::Instant::now() + TIMELOCK_READ_TIMEOUT;
+    // Primary transport failures use the verb's simulation error.
     // The secondary schedule probe keeps the witness refusal.
     let sim_envelope = tx_for_sim
         .to_envelope()
-        .map_err(|e| SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!("to_envelope failed: {e:?}"),
-            request_id: request_id.to_owned(),
-        })?;
+        .map_err(|e| failed(format!("to_envelope failed: {e:?}")))?;
     let (primary_sim, secondary_sim) = tokio::join!(
         checked_hash_simulation(
             &primary_server,
@@ -2774,6 +2504,7 @@ async fn simulate_hash_operation(
             network_passphrase,
             deadline,
             request_id,
+            verb,
             false
         ),
         checked_hash_simulation(
@@ -2782,7 +2513,8 @@ async fn simulate_hash_operation(
             network_passphrase,
             deadline,
             request_id,
-            signing_schedule
+            verb,
+            matches!(verb, TimelockVerb::Schedule)
         ),
     );
 
@@ -2790,24 +2522,16 @@ async fn simulate_hash_operation(
     let secondary_sim = secondary_sim?;
 
     if let Some(err) = &primary_sim.error {
-        return Err(SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!(
-                "primary simulation error: {}",
-                refusal_text(err, &primary_sim.events, &sim_envelope)
-            ),
-            request_id: request_id.to_owned(),
-        });
+        return Err(failed(format!(
+            "primary simulation error: {}",
+            refusal_text(err, &primary_sim.events, &sim_envelope)
+        )));
     }
     if let Some(err) = &secondary_sim.error {
-        return Err(SaError::TimelockExecuteFailed {
-            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-            redacted_reason: format!(
-                "secondary simulation error: {}",
-                refusal_text(err, &secondary_sim.events, &sim_envelope)
-            ),
-            request_id: request_id.to_owned(),
-        });
+        return Err(failed(format!(
+            "secondary simulation error: {}",
+            refusal_text(err, &secondary_sim.events, &sim_envelope)
+        )));
     }
 
     // Extract the 32-byte hash from both responses.
@@ -2816,18 +2540,10 @@ async fn simulate_hash_operation(
      -> Result<[u8; 32], SaError> {
         let return_val = sim
             .results()
-            .map_err(|e| SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("{label} simulate results decode failed: {e}"),
-                request_id: request_id.to_owned(),
-            })?
+            .map_err(|e| failed(format!("{label} simulate results decode failed: {e}")))?
             .into_iter()
             .next()
-            .ok_or_else(|| SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: format!("{label} simulate returned no result"),
-                request_id: request_id.to_owned(),
-            })?
+            .ok_or_else(|| failed(format!("{label} simulate returned no result")))?
             .xdr;
         // hash_operation returns BytesN<32> which the Soroban runtime encodes as ScVal::Bytes.
         match return_val {
@@ -2838,52 +2554,32 @@ async fn simulate_hash_operation(
                     arr.copy_from_slice(slice);
                     Ok(arr)
                 } else {
-                    Err(SaError::TimelockExecuteFailed {
-                        failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                        redacted_reason: format!(
-                            "{label} hash_operation returned {} bytes, expected 32",
-                            slice.len()
-                        ),
-                        request_id: request_id.to_owned(),
-                    })
+                    Err(failed(format!(
+                        "{label} hash_operation returned {} bytes, expected 32",
+                        slice.len()
+                    )))
                 }
             }
-            other => Err(SaError::TimelockExecuteFailed {
-                failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                redacted_reason: unexpected_return_reason(
-                    &format!("{label} hash_operation"),
-                    "32-byte Bytes",
-                    &other,
-                ),
-                request_id: request_id.to_owned(),
-            }),
+            other => Err(failed(unexpected_return_reason(
+                &format!("{label} hash_operation"),
+                "32-byte Bytes",
+                &other,
+            ))),
         }
     };
 
     let primary_hash = extract_hash(&primary_sim, "primary")?;
     let secondary_hash = extract_hash(&secondary_sim, "secondary")?;
 
-    // Dual-RPC divergence check: both RPCs MUST agree on the hash value.
+    // Dual-RPC divergence check: both RPCs MUST agree on the hash value. Each
+    // side's digest is the SHA-256 of its returned hash.
     if primary_hash != secondary_hash {
-        let primary_digest = Sha256::digest(primary_hash);
-        let secondary_digest = Sha256::digest(secondary_hash);
-        let primary_first8: String = primary_digest[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let secondary_first8: String = secondary_digest[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        return Err(SaError::NetworkRpcDivergence {
-            rule_id: None,
-            smart_account_redacted: RedactedStrkey::from_already_redacted(
-                redact_strkey_first5_last5(timelock_contract_strkey),
-            ),
-            primary_view_digest_first8: primary_first8,
-            secondary_view_digest_first8: secondary_first8,
-            request_id: request_id.to_owned(),
-        });
+        return Err(timelock_rpc_divergence(
+            &Sha256::digest(primary_hash),
+            &Sha256::digest(secondary_hash),
+            timelock_contract_strkey,
+            request_id,
+        ));
     }
 
     Ok(TimelockOperationId::from_bytes(primary_hash))
@@ -2894,8 +2590,6 @@ async fn simulate_hash_operation(
 // These items are only compiled when `feature = "test-helpers"` is active
 // or during internal tests.  They expose internal functions for integration-
 // test assertions without leaking them into the production public API.
-//
-// Gate visibility at the re-export, not the definition.
 
 /// URL-based wrapper around `query_operation_state_cross_rpc` for integration tests.
 ///
@@ -3151,14 +2845,8 @@ mod tests {
         let bytes = [0xdeu8; 32];
         let id = TimelockOperationId::from_bytes(bytes);
         let hex = id.to_hex();
-        let decoded = decode_hex32(&hex).unwrap();
+        let decoded = stellar_agent_core::hex::decode_hex32(&hex).unwrap();
         assert_eq!(decoded, bytes);
-    }
-
-    #[test]
-    fn decode_hex32_rejects_wrong_length() {
-        assert!(decode_hex32("abcd").is_none());
-        assert!(decode_hex32(&"ab".repeat(31)).is_none()); // 62 chars
     }
 
     // ── OperationNotReady current_ledger: Option<u32> ────────────────────────
@@ -3166,8 +2854,8 @@ mod tests {
     /// `OperationNotReady` with `current_ledger: None` represents the `Unset`
     /// case where no current-ledger value was meaningful at pre-check time.
     ///
-    /// `current_ledger: None` (rather than a sentinel `0`) makes `Unset`
-    /// distinguishable from a genuine ledger-zero value.
+    /// `current_ledger: None` makes `Unset` distinguishable from a genuine
+    /// ledger-zero value.
     #[test]
     fn operation_not_ready_none_current_ledger_display() {
         use crate::error::TimelockExecuteFailureReason;
@@ -3213,7 +2901,7 @@ mod tests {
     }
 
     /// `OperationNotReady` with `current_ledger: None` serialises to JSON with
-    /// `"current_ledger": null` — not `"current_ledger": 0`.
+    /// `"current_ledger": null`, not `"current_ledger": 0`.
     #[test]
     fn operation_not_ready_none_serialises_as_null() {
         use crate::error::TimelockExecuteFailureReason;
@@ -3256,7 +2944,7 @@ mod tests {
     ///
     /// An unreachable primary RPC (connection refused) causes `Server::get_latest_ledger`
     /// to fail, making `fetch_latest_ledger` return `None`. The function must return
-    /// `SaError::TimelockListPendingFailed` (not a silent `unwrap_or(0)` sentinel).
+    /// `SaError::TimelockListPendingFailed`.
     #[tokio::test]
     async fn list_pending_fails_closed_when_rpc_unreachable() {
         use std::sync::{Arc, Mutex};
@@ -3272,9 +2960,9 @@ mod tests {
         // accepts the URL syntactically but get_latest_ledger will fail at connect time,
         // causing fetch_latest_ledger to return None.
         let result = list_pending(
-            // Use a syntactically valid C-strkey so that parse_c_strkey_to_smart_account
-            // does not fire before the RPC path; the empty audit log makes candidates
-            // = [] so the per-op loop does not run.
+            // Not a valid C-strkey: list_pending fetches the latest ledger before
+            // it parses the timelock address, and the empty audit log leaves no
+            // candidate for the per-op loop.
             "CTESTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACN7ALK",
             &audit_writer,
             "http://127.0.0.1:1",
@@ -3298,6 +2986,141 @@ mod tests {
         }
     }
 
+    /// The execute pre-check admits an operation both endpoints read as ready
+    /// at the primary's latest ledger, and refuses every other state with its
+    /// reason, and a ready operation when the latest ledger is unavailable.
+    #[tokio::test]
+    async fn the_execute_pre_check_admits_only_a_ready_operation() {
+        use stellar_agent_test_support::signed_envelope::get_network_result;
+        use stellar_xdr::WriteXdr as _;
+        async fn endpoint(ready_ledger: u32) -> wiremock::MockServer {
+            endpoint_with_ledger(ready_ledger, true).await
+        }
+        async fn endpoint_with_ledger(ready_ledger: u32, ledger: bool) -> wiremock::MockServer {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let result = match body["method"].as_str().unwrap() {
+                        "getNetwork" => get_network_result(
+                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        ),
+                        "getLatestLedger" if !ledger => {
+                            return wiremock::ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": body["id"],
+                                    "error": {"code": -32000, "message": "ledger unavailable"}
+                                }),
+                            );
+                        }
+                        "getLatestLedger" => serde_json::json!({
+                            "id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 27
+                        }),
+                        "simulateTransaction" => serde_json::json!({
+                            "latestLedger": 1000,
+                            "minResourceFee": "100",
+                            "transactionData": stellar_xdr::SorobanTransactionData::default()
+                                .to_xdr_base64(stellar_xdr::Limits::none())
+                                .unwrap(),
+                            "results": [{
+                                "auth": [],
+                                "xdr": ScVal::U32(ready_ledger)
+                                    .to_xdr_base64(stellar_xdr::Limits::none())
+                                    .unwrap(),
+                            }],
+                        }),
+                        other => panic!("unexpected method {other}"),
+                    };
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": body["id"], "result": result
+                    }))
+                })
+                .mount(&server)
+                .await;
+            server
+        }
+        for ready_ledger in [1000, 1001, UNSET_LEDGER, DONE_LEDGER] {
+            let server = endpoint(ready_ledger).await;
+            let rpc = StellarRpcClient::new(&server.uri()).unwrap();
+            let result = require_operation_ready(
+                &rpc,
+                &rpc,
+                ZERO_CONTRACT,
+                &TimelockOperationId::from_bytes([4; 32]),
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                "req-ready",
+            )
+            .await;
+            match (ready_ledger, result) {
+                (1000, Ok(())) => {}
+                (
+                    1001,
+                    Err(SaError::TimelockExecuteFailed {
+                        failure_reason:
+                            TimelockExecuteFailureReason::OperationNotReady {
+                                observed_state,
+                                current_ledger: Some(1000),
+                                ready_ledger: 1001,
+                            },
+                        redacted_reason,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(observed_state, "Waiting");
+                    assert_eq!(
+                        redacted_reason,
+                        "operation is Waiting; ready at ledger 1001, current 1000"
+                    );
+                }
+                (
+                    UNSET_LEDGER,
+                    Err(SaError::TimelockExecuteFailed {
+                        failure_reason:
+                            TimelockExecuteFailureReason::OperationNotReady {
+                                observed_state,
+                                current_ledger: None,
+                                ready_ledger: 0,
+                            },
+                        ..
+                    }),
+                ) => assert_eq!(observed_state, "Unset"),
+                (
+                    DONE_LEDGER,
+                    Err(SaError::TimelockExecuteFailed {
+                        failure_reason: TimelockExecuteFailureReason::InvalidOperationState,
+                        ..
+                    }),
+                ) => {}
+                (ready_ledger, other) => panic!("ready ledger {ready_ledger}: {other:?}"),
+            }
+        }
+
+        // The identity and state reads succeed; only `getLatestLedger` fails.
+        let server = endpoint_with_ledger(1000, false).await;
+        let rpc = StellarRpcClient::new(&server.uri()).unwrap();
+        let result = require_operation_ready(
+            &rpc,
+            &rpc,
+            ZERO_CONTRACT,
+            &TimelockOperationId::from_bytes([4; 32]),
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            "req-ready",
+        )
+        .await;
+        let Err(SaError::TimelockExecuteFailed {
+            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
+            redacted_reason,
+            ..
+        }) = &result
+        else {
+            panic!("an unavailable latest ledger refuses: {result:?}")
+        };
+        assert_eq!(
+            redacted_reason,
+            "fetch_latest_ledger returned None for primary RPC; cannot determine operation readiness"
+        );
+    }
+
     // ── cross_confirm_event over getTransaction answers ─────────────────────
 
     /// Timelock contract the cross-confirmation fixtures emit from.
@@ -3308,6 +3131,12 @@ mod tests {
     /// Base64 of an `OperationScheduled` event for `operation_id` emitted by
     /// [`EVENT_TIMELOCK`].
     fn scheduled_event_b64(operation_id: &TimelockOperationId) -> String {
+        event_b64("operation_scheduled", operation_id)
+    }
+
+    /// Base64 of an event with first topic `topic` for `operation_id` emitted
+    /// by [`EVENT_TIMELOCK`].
+    fn event_b64(topic: &str, operation_id: &TimelockOperationId) -> String {
         use stellar_xdr::{
             ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractId,
             ExtensionPoint, Limits, ScBytes, ScSymbol, WriteXdr,
@@ -3319,7 +3148,7 @@ mod tests {
             type_: ContractEventType::Contract,
             body: ContractEventBody::V0(ContractEventV0 {
                 topics: vec![
-                    ScVal::Symbol(ScSymbol("operation_scheduled".try_into().expect("symbol"))),
+                    ScVal::Symbol(ScSymbol(topic.try_into().expect("symbol"))),
                     ScVal::Bytes(ScBytes(
                         operation_id
                             .as_bytes()
@@ -3397,7 +3226,7 @@ mod tests {
             ("secondary", &healthy_rpc, &failing_rpc),
         ] {
             let outcome = cross_confirm_event(
-                "OperationScheduled",
+                TimelockEvent::Scheduled,
                 EVENT_TX_HASH,
                 &operation_id,
                 EVENT_TIMELOCK,
@@ -3431,7 +3260,7 @@ mod tests {
         let secondary = serve_events(events).await;
 
         let outcome = cross_confirm_event(
-            "OperationScheduled",
+            TimelockEvent::Scheduled,
             EVENT_TX_HASH,
             &operation_id,
             EVENT_TIMELOCK,
@@ -3463,7 +3292,7 @@ mod tests {
         let secondary = serve_events(serde_json::json!([[good]])).await;
 
         let outcome = cross_confirm_event(
-            "OperationScheduled",
+            TimelockEvent::Scheduled,
             EVENT_TX_HASH,
             &operation_id,
             EVENT_TIMELOCK,
@@ -3485,6 +3314,294 @@ mod tests {
                 panic!("an undecodable event is a typed error, not a divergence")
             }
         }
+    }
+
+    /// `event` confirms on endpoints that emit `topic` and logs the first 16
+    /// characters of the hash with the event's name; endpoints that emit
+    /// another topic refuse, naming the event and the hash cut to its first
+    /// and last 8 characters.
+    fn assert_event_confirms_by_its_topic(event: TimelockEvent, topic: &str, name: &str) {
+        let operation_id = TimelockOperationId::from_bytes([0x5c; 32]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut outcomes = None;
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            outcomes = Some(runtime.block_on(async {
+                let emitting =
+                    serve_events(serde_json::json!([[event_b64(topic, &operation_id)]])).await;
+                let other = serve_events(serde_json::json!([[event_b64(
+                    "operation_other",
+                    &operation_id
+                )]]))
+                .await;
+                let (emitting, other) = (emitting.uri(), other.uri());
+                (
+                    cross_confirm_event(
+                        event,
+                        EVENT_TX_HASH,
+                        &operation_id,
+                        EVENT_TIMELOCK,
+                        &emitting,
+                        &emitting,
+                        "req-event",
+                    )
+                    .await,
+                    cross_confirm_event(
+                        event,
+                        EVENT_TX_HASH,
+                        &operation_id,
+                        EVENT_TIMELOCK,
+                        &other,
+                        &other,
+                        "req-event",
+                    )
+                    .await,
+                )
+            }));
+        });
+        let (confirmed, missing) = outcomes.unwrap();
+        assert!(confirmed.is_ok(), "{name} confirms by {topic}");
+        let Err(CrossConfirmError::EventMissing(reason)) = missing else {
+            panic!("{name} does not confirm by another topic")
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "event '{name}' with operation_id {} not found in the contract events of tx \
+                 abababab...abababab (checked primary and secondary RPCs)",
+                operation_id.redacted()
+            )
+        );
+        assert!(
+            logs.contains(&format!(
+                "tx_hash={} event_kind={name} ",
+                &EVENT_TX_HASH[..16]
+            )),
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn cross_confirm_event_confirms_a_scheduled_operation_by_its_topic() {
+        assert_event_confirms_by_its_topic(
+            TimelockEvent::Scheduled,
+            "operation_scheduled",
+            "OperationScheduled",
+        );
+    }
+
+    #[test]
+    fn cross_confirm_event_confirms_a_cancelled_operation_by_its_topic() {
+        assert_event_confirms_by_its_topic(
+            TimelockEvent::Cancelled,
+            "operation_cancelled",
+            "OperationCancelled",
+        );
+    }
+
+    #[test]
+    fn cross_confirm_event_confirms_an_executed_operation_by_its_topic() {
+        assert_event_confirms_by_its_topic(
+            TimelockEvent::Executed,
+            "operation_executed",
+            "OperationExecuted",
+        );
+    }
+
+    /// A hash of 16 characters or more keeps its first and last 8 characters;
+    /// a shorter one stays whole.
+    #[test]
+    fn redact_hash_first8_last8_cuts_from_sixteen_characters() {
+        assert_eq!(
+            redact_hash_first8_last8("0123456789abcdef"),
+            "01234567...89abcdef"
+        );
+        assert_eq!(
+            redact_hash_first8_last8(&"0123456789abcdef".repeat(4)),
+            "01234567...89abcdef"
+        );
+        assert_eq!(
+            redact_hash_first8_last8("0123456789abcde"),
+            "0123456789abcde"
+        );
+    }
+
+    // ── Timelock audit rows ─────────────────────────────────────────────────
+
+    /// A 64-character hash with distinct ends; its redaction is
+    /// `11112222...33334444`.
+    fn audit_tx_hash() -> String {
+        format!("11112222{}33334444", "0".repeat(48))
+    }
+
+    /// The one row of kind `kind` in the audit log of `dir`.
+    fn audit_row(dir: &tempfile::TempDir, kind: &str) -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(dir.path().join("audit.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["kind"] == kind)
+            .collect();
+        let [row] = <[serde_json::Value; 1]>::try_from(rows).unwrap();
+        row
+    }
+
+    /// The scheduled row carries the timelock, the target and the proposer
+    /// cut to their first and last 5 characters, the hash cut to its first
+    /// and last 8, and no chain.
+    #[test]
+    fn the_scheduled_row_redacts_its_addresses_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = audit_writer(&dir);
+        let proposer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x51; 32]);
+        emit_scheduled_audit(
+            &writer,
+            &TimelockOperationId::from_bytes([6; 32]),
+            EVENT_TIMELOCK,
+            ZERO_CONTRACT,
+            "upgrade",
+            10,
+            &proposer,
+            &audit_tx_hash(),
+            "req-scheduled",
+        )
+        .unwrap();
+        let row = audit_row(&dir, "sa_timelock_scheduled");
+        assert_eq!(
+            row["timelock_contract_redacted"],
+            redact_strkey_first5_last5(EVENT_TIMELOCK)
+        );
+        assert_eq!(
+            row["target_redacted"],
+            redact_strkey_first5_last5(ZERO_CONTRACT)
+        );
+        assert_eq!(
+            row["proposer_redacted"],
+            redact_strkey_first5_last5(&proposer)
+        );
+        assert_eq!(row["schedule_tx_hash_redacted"], "11112222...33334444");
+        assert_eq!(row["chain_id"], serde_json::Value::Null);
+    }
+
+    /// The cancelled row carries the timelock and the canceller cut to their
+    /// first and last 5 characters, the hash cut to its first and last 8,
+    /// and no chain.
+    #[test]
+    fn the_cancelled_row_redacts_its_addresses_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = audit_writer(&dir);
+        let canceller =
+            stellar_agent_test_support::signed_envelope::account_id_for_seed([0x51; 32]);
+        emit_cancelled_audit(
+            &writer,
+            &TimelockOperationId::from_bytes([6; 32]),
+            EVENT_TIMELOCK,
+            &canceller,
+            &audit_tx_hash(),
+            "req-cancelled",
+        )
+        .unwrap();
+        let row = audit_row(&dir, "sa_timelock_cancelled");
+        assert_eq!(
+            row["timelock_contract_redacted"],
+            redact_strkey_first5_last5(EVENT_TIMELOCK)
+        );
+        assert_eq!(
+            row["canceller_redacted"],
+            redact_strkey_first5_last5(&canceller)
+        );
+        assert_eq!(row["cancel_tx_hash_redacted"], "11112222...33334444");
+        assert_eq!(row["chain_id"], serde_json::Value::Null);
+    }
+
+    /// The executed row carries the timelock cut to its first and last 5
+    /// characters, no executor, the hash cut to its first and last 8, and no
+    /// chain.
+    #[test]
+    fn the_executed_row_redacts_its_address_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = audit_writer(&dir);
+        emit_executed_audit(
+            &writer,
+            &TimelockOperationId::from_bytes([6; 32]),
+            EVENT_TIMELOCK,
+            &audit_tx_hash(),
+            "req-executed",
+        )
+        .unwrap();
+        let row = audit_row(&dir, "sa_timelock_executed");
+        assert_eq!(
+            row["timelock_contract_redacted"],
+            redact_strkey_first5_last5(EVENT_TIMELOCK)
+        );
+        assert_eq!(row["executor_redacted"], serde_json::Value::Null);
+        assert_eq!(row["execute_tx_hash_redacted"], "11112222...33334444");
+        assert_eq!(row["chain_id"], serde_json::Value::Null);
+    }
+
+    /// The divergence row carries the timelock cut to its first and last 5
+    /// characters, the hash cut to its first and last 8, and no chain.
+    #[test]
+    fn the_divergence_row_redacts_its_address_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = audit_writer(&dir);
+        emit_timelock_divergence_audit(
+            &writer,
+            EVENT_TIMELOCK,
+            &TimelockOperationId::from_bytes([6; 32]),
+            &audit_tx_hash(),
+            "cancel",
+            true,
+            false,
+            "req-divergence",
+        );
+        let row = audit_row(&dir, "sa_timelock_divergence_post_submit");
+        assert_eq!(
+            row["smart_account_redacted"],
+            redact_strkey_first5_last5(EVENT_TIMELOCK)
+        );
+        assert_eq!(row["tx_hash_redacted"], "11112222...33334444");
+        assert_eq!(row["chain_id"], serde_json::Value::Null);
+    }
+
+    // ── Operation encoding refusals ─────────────────────────────────────────
+
+    /// An operation whose timelock or target is not a C-strkey, or whose
+    /// function name exceeds the 32-byte symbol limit, is refused with the
+    /// part that does not encode.
+    #[test]
+    fn an_operation_that_does_not_encode_names_the_part() {
+        let account = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x51; 32]);
+        let refusal = |timelock: &str, target: &str, function: &str| {
+            encode_operation(timelock, target, function, &[], &[2; 32], &[3; 32])
+                .err()
+                .unwrap_or_else(|| panic!("{timelock} {target} {function} encodes"))
+        };
+        assert!(
+            refusal(&account, ZERO_CONTRACT, "upgrade")
+                .starts_with("timelock address parse failed: "),
+        );
+        assert!(
+            refusal(ZERO_CONTRACT, &account, "upgrade")
+                .starts_with("target address parse failed: "),
+        );
+        assert!(
+            refusal(ZERO_CONTRACT, ZERO_CONTRACT, &"f".repeat(33))
+                .starts_with("function symbol encoding failed: "),
+        );
+        assert!(
+            encode_operation(
+                ZERO_CONTRACT,
+                ZERO_CONTRACT,
+                &"f".repeat(32),
+                &[],
+                &[2; 32],
+                &[3; 32]
+            )
+            .is_ok()
+        );
     }
 
     // ── Mainnet refusal before the signer and the endpoint ──────────────────
@@ -3537,6 +3654,20 @@ mod tests {
     }
 
     const ZERO_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
+    /// The `upgrade(9)` operation of [`ZERO_CONTRACT`] on itself, with
+    /// predecessor `[2; 32]` and salt `[3; 32]`.
+    fn upgrade_operation() -> TimelockOperation {
+        encode_operation(
+            ZERO_CONTRACT,
+            ZERO_CONTRACT,
+            "upgrade",
+            &[ScVal::U32(9)],
+            &[2; 32],
+            &[3; 32],
+        )
+        .unwrap()
+    }
 
     fn audit_writer(dir: &tempfile::TempDir) -> Arc<Mutex<AuditWriter>> {
         Arc::new(Mutex::new(
@@ -3622,16 +3753,12 @@ mod tests {
         let agreed = endpoint(7).await;
         let hash = simulate_hash_operation(
             ZERO_CONTRACT,
-            ZERO_CONTRACT,
-            "upgrade",
-            &[ScVal::U32(9)],
-            &[2; 32],
-            &[3; 32],
+            &upgrade_operation(),
             &primary.uri(),
             &stellar_agent_test_support::second_loopback_host(&agreed.uri()),
             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
             "hash-agree",
-            true,
+            TimelockVerb::Schedule,
         )
         .await
         .unwrap();
@@ -3660,25 +3787,59 @@ mod tests {
             panic!("V1")
         };
         assert!(tx.signatures.is_empty());
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
+            panic!("invoke")
+        };
+        let HostFunction::InvokeContract(call) = &op.host_function else {
+            panic!("contract")
+        };
+        let zero = ScAddress::Contract(stellar_xdr::ContractId(Hash(
+            stellar_strkey::Contract::from_string(ZERO_CONTRACT)
+                .unwrap()
+                .0,
+        )));
+        assert_eq!(call.contract_address, zero);
+        assert_eq!(
+            call.args.as_slice(),
+            [
+                ScVal::Address(zero),
+                ScVal::Symbol("upgrade".try_into().unwrap()),
+                ScVal::Vec(Some(ScVec(vec![ScVal::U32(9)].try_into().unwrap()))),
+                ScVal::Bytes(vec![2; 32].try_into().unwrap()),
+                ScVal::Bytes(vec![3; 32].try_into().unwrap()),
+            ]
+        );
         let direct_primary = endpoint(7).await;
         let direct_divergent = endpoint(8).await;
         let mismatch = simulate_hash_operation(
             ZERO_CONTRACT,
-            ZERO_CONTRACT,
-            "upgrade",
-            &[ScVal::U32(9)],
-            &[2; 32],
-            &[3; 32],
+            &upgrade_operation(),
             &direct_primary.uri(),
             &stellar_agent_test_support::second_loopback_host(&direct_divergent.uri()),
             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
             "direct-hash-divergence",
-            true,
+            TimelockVerb::Schedule,
         )
         .await;
-        assert!(
-            matches!(mismatch, Err(SaError::NetworkRpcDivergence { .. })),
-            "a divergent checked hash pair refuses before admission"
+        let Err(SaError::NetworkRpcDivergence {
+            smart_account_redacted,
+            primary_view_digest_first8,
+            secondary_view_digest_first8,
+            ..
+        }) = &mismatch
+        else {
+            panic!("a divergent checked hash pair refuses before admission: {mismatch:?}")
+        };
+        assert_eq!(
+            smart_account_redacted.as_str(),
+            redact_strkey_first5_last5(ZERO_CONTRACT)
+        );
+        assert_eq!(
+            [
+                primary_view_digest_first8.as_str(),
+                secondary_view_digest_first8
+            ],
+            [7u8, 8].map(|byte| hex::encode(&Sha256::digest([byte; 32])[..8]))
         );
         assert_eq!(
             mismatch.err().unwrap().wire_code(),
@@ -4163,36 +4324,81 @@ mod tests {
     }
 
     /// Both `hash_operation` refusals show the timelock's event code and keep
-    /// the fixed simulation label.
+    /// the fixed simulation label of each verb. An unreachable secondary is a
+    /// witness refusal for the schedule verb and a simulation failure for the
+    /// execute verb.
     #[tokio::test]
     async fn hash_operation_refusal_shows_the_event_code() {
-        for (primary_refuses, prefix) in [(true, "primary"), (false, "secondary")] {
-            let primary = hash_endpoint(primary_refuses).await;
-            let secondary = hash_endpoint(!primary_refuses).await;
-            let result = simulate_hash_operation(
-                ZERO_CONTRACT,
-                ZERO_CONTRACT,
-                "upgrade",
-                &[ScVal::U32(9)],
-                &[2; 32],
-                &[3; 32],
-                &primary.uri(),
-                &stellar_agent_test_support::second_loopback_host(&secondary.uri()),
-                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                "hash-refusal",
-                false,
-            )
-            .await;
-            match result {
-                Err(SaError::TimelockExecuteFailed {
-                    failure_reason: TimelockExecuteFailureReason::SimulationFailed,
-                    redacted_reason,
-                    ..
-                }) => assert_eq!(
+        for verb in [TimelockVerb::Execute, TimelockVerb::Schedule] {
+            for (primary_refuses, prefix) in [(true, "primary"), (false, "secondary")] {
+                let primary = hash_endpoint(primary_refuses).await;
+                let secondary = hash_endpoint(!primary_refuses).await;
+                let result = simulate_hash_operation(
+                    ZERO_CONTRACT,
+                    &upgrade_operation(),
+                    &primary.uri(),
+                    &stellar_agent_test_support::second_loopback_host(&secondary.uri()),
+                    stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                    "hash-refusal",
+                    verb,
+                )
+                .await;
+                let redacted_reason = match (verb, result) {
+                    (
+                        TimelockVerb::Execute,
+                        Err(SaError::TimelockExecuteFailed {
+                            failure_reason: TimelockExecuteFailureReason::SimulationFailed,
+                            redacted_reason,
+                            ..
+                        }),
+                    )
+                    | (
+                        TimelockVerb::Schedule,
+                        Err(SaError::TimelockScheduleFailed {
+                            failure_reason: TimelockScheduleFailureReason::SimulationFailed,
+                            redacted_reason,
+                            ..
+                        }),
+                    ) => redacted_reason,
+                    (verb, other) => {
+                        panic!("{verb:?} {prefix}: expected the simulation refusal, got {other:?}")
+                    }
+                };
+                assert_eq!(
                     redacted_reason,
                     format!("{prefix} simulation error: Error(Contract, #4004) [OZ:Unauthorized]")
+                );
+            }
+            let primary = hash_endpoint(false).await;
+            let result = simulate_hash_operation(
+                ZERO_CONTRACT,
+                &upgrade_operation(),
+                &primary.uri(),
+                "http://127.0.0.2:1",
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                "hash-unreachable",
+                verb,
+            )
+            .await;
+            match (verb, result) {
+                (
+                    TimelockVerb::Schedule,
+                    Err(SaError::LedgerWitnessUnavailable {
+                        reason: "operation hash endpoint identity is unavailable",
+                    }),
+                ) => {}
+                (
+                    TimelockVerb::Execute,
+                    Err(SaError::TimelockExecuteFailed {
+                        failure_reason: TimelockExecuteFailureReason::SimulationFailed,
+                        redacted_reason,
+                        ..
+                    }),
+                ) => assert_eq!(
+                    redacted_reason,
+                    "operation hash endpoint identity is unavailable"
                 ),
-                other => panic!("{prefix}: expected the simulation refusal, got {other:?}"),
+                (verb, other) => panic!("{verb:?}: unreachable secondary, got {other:?}"),
             }
         }
     }

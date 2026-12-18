@@ -2,16 +2,16 @@
 //!
 //! # Surface
 //!
-//! - [`MULTICALL_WASM`] / [`MULTICALL_WASM_SHA256`] — vendored router WASM + pinned digest.
-//! - [`MulticallRegistry`] — per-network address registry with binary-const trust-anchor
+//! - [`MULTICALL_WASM`] / [`MULTICALL_WASM_SHA256`]: vendored router WASM + pinned digest.
+//! - [`MulticallRegistry`]: per-network address registry with binary-const trust-anchor
 //!   enforcement at register, lookup, and load time.
-//! - [`MulticallInvocation`] — typed description of a single inner call in a bundle.
-//! - [`MulticallSubmitArgs`] — full argument set for [`submit_multicall_bundle`].
-//! - [`MulticallResult`] / [`MulticallInnerResult`] — structured return values.
-//! - [`submit_multicall_bundle`] — 8-step submit flow with policy gate + cross-RPC
+//! - [`MulticallInvocation`]: typed description of a single inner call in a bundle.
+//! - [`MulticallSubmitArgs`]: full argument set for [`submit_multicall_bundle`].
+//! - [`MulticallResult`] / [`MulticallInnerResult`]: structured return values.
+//! - [`submit_multicall_bundle`]: 8-step submit flow with policy gate + cross-RPC
 //!   trust-anchor enforcement + audit emission.
-//! - [`build_exec_invocations`] — pure XDR encoder for the router's `invocations` arg.
-//! - `cross_rpc_compare_simulate_responses` / `cross_rpc_compare_wasm_hashes` — comparators
+//! - [`build_exec_invocations`]: pure XDR encoder for the router's `invocations` arg.
+//! - `cross_rpc_compare_simulate_responses` / `cross_rpc_compare_wasm_hashes`: comparators
 //!   consumed by the `submit_signed_invoke` Step 4 dispatch.
 //!
 //! # Canonical-source citations
@@ -30,7 +30,7 @@ use stellar_xdr::{HostFunction, InvokeContractArgs, ScAddress, ScSymbol, ScVal, 
 use tracing::warn;
 
 use stellar_agent_core::audit_log::AuditWriter;
-use stellar_agent_core::audit_log::schema::EventKind;
+use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::policy::v1::PolicyEngineV1;
 use stellar_agent_core::policy::v1::bundle::{
@@ -90,6 +90,12 @@ pub const MULTICALL_WASM: &[u8] =
 pub const MULTICALL_WASM_SHA256: &str =
     "2bf863ffdeba3315e1d9ca4fc2a970b2f16fe72ca92a7fdef0166eb3699db69d";
 
+/// Leading base64 characters of an inner return value that an
+/// `SaMulticallInnerExecuted` audit row keeps: the 32 the row's
+/// `return_scval_b64_prefix` field documents in
+/// `stellar_agent_core::audit_log::schema::EventKind`.
+const RETURN_SCVAL_B64_PREFIX_MAX_BYTES: usize = 32;
+
 // ── Bundle-size caps ──────────────────────────────────────────────────────────
 
 /// Default maximum number of inner invocations in a multicall bundle.
@@ -100,13 +106,21 @@ pub const MULTICALL_WASM_SHA256: &str =
 ///
 /// The operator may register a LOWER cap via the `inner_invocation_count_cap`
 /// policy criterion; they cannot raise above [`UPPER_BOUND_MULTICALL_BUNDLE_CAP`].
-pub const MULTICALL_BUNDLE_CAP: u32 = 50;
+///
+/// The value is
+/// `stellar_agent_core::profile::loader::MIRRORED_MULTICALL_BUNDLE_CAP`, the
+/// policy engine's hard floor.
+pub const MULTICALL_BUNDLE_CAP: u32 =
+    stellar_agent_core::profile::loader::MIRRORED_MULTICALL_BUNDLE_CAP;
 
 /// Absolute ceiling for the multicall bundle size.
 ///
 /// Matches OZ `MAX_SIGNERS × MAX_POLICIES = 75` storage-entry upper bound.
 /// No policy configuration or CLI flag may raise the effective cap above this value.
-pub const UPPER_BOUND_MULTICALL_BUNDLE_CAP: u32 = 75;
+/// The value is
+/// `stellar_agent_core::profile::loader::MIRRORED_UPPER_BOUND_MULTICALL_BUNDLE_CAP`.
+pub const UPPER_BOUND_MULTICALL_BUNDLE_CAP: u32 =
+    stellar_agent_core::profile::loader::MIRRORED_UPPER_BOUND_MULTICALL_BUNDLE_CAP;
 
 /// Compile-time invariant: the effective host-side cap MUST NOT exceed the
 /// absolute amplification ceiling. A future refactor that raises
@@ -205,7 +219,7 @@ pub struct MulticallSubmitArgs<'a> {
     /// Secondary Soroban RPC URL (mandatory for the ledger witness and 4-way
     /// trust-anchor equality).
     ///
-    /// Non-`Option` by design — a secondary RPC URL is unconditionally required
+    /// Non-`Option` by design: a secondary RPC URL is unconditionally required
     /// for multicall submission (cross-RPC trust-anchor model). It must be on
     /// a host other than the primary's and serve the same network: signing
     /// refuses otherwise.
@@ -358,7 +372,7 @@ pub struct MulticallInnerResult {
 /// `<canonical_data_root>/networks.toml`) and operator overrides for
 /// non-standard installation layouts.
 ///
-/// Re-exported from [`crate::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV`] —
+/// Re-exported from [`crate::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV`];
 /// the same env var gates both registries' default-path resolution; see
 /// [`crate::verifiers::default_networks_toml_path`] for the single
 /// derivation point both registries' callers resolve the default path
@@ -396,7 +410,7 @@ pub use crate::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV as STELLAR_AGENT_MULTI
 ///
 /// # Thread safety
 ///
-/// Not `Sync` — designed for single-operator CLI invocation.
+/// Not `Sync`; designed for single-operator CLI invocation.
 ///
 #[derive(Debug)]
 pub struct MulticallRegistry {
@@ -501,8 +515,8 @@ impl MulticallRegistry {
     ///
     /// # Errors
     ///
-    /// - `SaError::NetworksTomlIo` — file exists but cannot be read.
-    /// - `SaError::NetworksTomlParse` — file exists but TOML is invalid.
+    /// - `SaError::NetworksTomlIo`: file exists but cannot be read.
+    /// - `SaError::NetworksTomlParse`: file exists but TOML is invalid.
     pub fn load(config_path: &Path) -> Result<Self, SaError> {
         // Honour the env-var override (test isolation + operator flexibility).
         // The const `STELLAR_AGENT_MULTICALL_REGISTRY_TOML_ENV` is the canonical
@@ -598,12 +612,12 @@ impl MulticallRegistry {
     ///
     /// Returns `None` (not `Err`) when no entry is found. Returns
     /// `Err(SaError::MulticallSha256Drift)` when an entry exists but its
-    /// `wasm_sha256` does not equal [`MULTICALL_WASM_SHA256`] — the entry is
+    /// `wasm_sha256` does not equal [`MULTICALL_WASM_SHA256`]: the entry is
     /// present but cannot be trusted.
     ///
     /// # Errors
     ///
-    /// - `SaError::MulticallSha256Drift` — stored SHA differs from binary const.
+    /// - `SaError::MulticallSha256Drift`: stored SHA differs from binary const.
     pub fn lookup(
         &self,
         network_passphrase: &str,
@@ -636,7 +650,7 @@ impl MulticallRegistry {
     ///
     /// # Errors
     ///
-    /// - `SaError::MulticallSha256Drift` — `entry.wasm_sha256` does not match
+    /// - `SaError::MulticallSha256Drift`: `entry.wasm_sha256` does not match
     ///   `MULTICALL_WASM_SHA256`, or an existing entry has a different SHA.
     pub fn register(&mut self, entry: MulticallRegistryEntry) -> Result<(), SaError> {
         // Binary-const trust-anchor enforcement at register-time.
@@ -705,10 +719,9 @@ impl MulticallRegistry {
     /// This is a destructive recovery path. The `--force` path emits a
     /// `SaMulticallUnregisteredForce` audit row with raw (possibly invalid) values.
     pub fn unregister_force(&mut self, network_safename: &str) -> Result<RawEntry, SaError> {
-        // For force-unregister, we match on the stored passphrase field containing
-        // the safename as a prefix match heuristic, since the registry stores
-        // passphrase not safename. When entries are not parseable, the passphrase
-        // field carries the raw safename from the TOML section key.
+        // The registry stores passphrases, not safenames: an entry matches when
+        // the safename derived from its passphrase equals `network_safename`, or
+        // when its passphrase equals `network_safename` exactly.
         let idx = self
             .entries
             .iter()
@@ -740,7 +753,7 @@ impl MulticallRegistry {
     ///
     /// # Errors
     ///
-    /// - `SaError::NetworksTomlIo` — any I/O failure.
+    /// - `SaError::NetworksTomlIo`: any I/O failure.
     pub fn save(&self) -> Result<(), SaError> {
         let path = &self.config_path;
 
@@ -790,7 +803,7 @@ impl MulticallRegistry {
 /// implementor that collapses both error and present-vs-absent into the trait's
 /// binary `Option<()>` contract. Drift-class lookup errors are folded to `None`
 /// (absent for hook purposes) because the loader's downstream guard cares only
-/// about presence — the drift detection itself fires at `submit_multicall_bundle`
+/// about presence; the drift detection itself fires at `submit_multicall_bundle`
 /// time via the binary-const consistency check.
 impl stellar_agent_core::profile::loader::MulticallRegistryHook for MulticallRegistry {
     fn lookup(&self, network_passphrase: &str) -> Option<()> {
@@ -806,10 +819,10 @@ impl stellar_agent_core::profile::loader::MulticallRegistryHook for MulticallReg
 /// Enforces byte-exact equality between the four WASM hash sources.
 ///
 /// The four sources are:
-/// 1. `registry_sha256` — hex from the local `MulticallRegistry`.
-/// 2. `primary_on_chain_hex` — hex returned by the primary RPC for the deployed contract.
-/// 3. `secondary_on_chain_hex` — hex returned by the secondary RPC.
-/// 4. [`MULTICALL_WASM_SHA256`] — the binary const compiled into the wallet.
+/// 1. `registry_sha256`: hex from the local `MulticallRegistry`.
+/// 2. `primary_on_chain_hex`: hex returned by the primary RPC for the deployed contract.
+/// 3. `secondary_on_chain_hex`: hex returned by the secondary RPC.
+/// 4. [`MULTICALL_WASM_SHA256`]: the binary const compiled into the wallet.
 ///
 /// All four must agree byte-exact.
 ///
@@ -896,7 +909,7 @@ pub(crate) fn rpc_client_divergence(context: &str, error: &dyn std::fmt::Display
 /// under the requested key, refuses.
 ///
 /// Uses `stellar_rpc_client::Client` (not `stellar_agent_network::StellarRpcClient`)
-/// to keep XDR type families consistent — both use the same stellar-xdr version
+/// to keep XDR type families consistent: both use the same stellar-xdr version
 /// as the workspace, avoiding type-incompatibility at the `LedgerKey` site.
 ///
 pub(crate) async fn fetch_wasm_hash_via_rpc(
@@ -1129,7 +1142,7 @@ pub(crate) fn cross_rpc_compare_simulate_responses(
     let primary_fee = primary.min_resource_fee;
     let secondary_fee = secondary.min_resource_fee;
 
-    check_numeric_tolerance("min resource fee", primary_fee, secondary_fee)?;
+    check_numeric_tolerance(primary_fee, secondary_fee)?;
 
     Ok(())
 }
@@ -1251,9 +1264,9 @@ fn normalize_simulated_nonce_keys(
 /// value this function returns as its `invocations` argument.
 ///
 /// Each `MulticallInvocation` becomes a `ScVal::Vec` containing three elements:
-/// 1. `ScVal::Address` — the target contract address.
-/// 2. `ScVal::Symbol` — the function name.
-/// 3. `ScVal::Vec` — the function arguments as a `Vec<Val>`.
+/// 1. `ScVal::Address`, the target contract address.
+/// 2. `ScVal::Symbol`, the function name.
+/// 3. `ScVal::Vec`, the function arguments as a `Vec<Val>`.
 ///
 /// # Errors
 ///
@@ -1303,44 +1316,78 @@ fn bundle_calls(bundle: &[MulticallInvocation]) -> Result<Vec<InvokeContractArgs
     bundle
         .iter()
         .enumerate()
-        .map(|(idx, invocation)| bundle_call(idx, invocation))
+        .map(|(idx, invocation)| bundle_call(idx, invocation).map_err(|(_, error)| error))
         .collect()
 }
 
+/// The check of [`bundle_call`] that refuses an invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvalidCall {
+    /// `target_contract` is not a C-strkey.
+    TargetContract,
+    /// `fn_name` is not a Soroban symbol.
+    FnName,
+    /// `args_json` is neither a JSON array nor null.
+    ArgsShape,
+    /// An element of `args_json` does not encode.
+    ArgsEncoding,
+}
+
 /// Encodes one invocation for valuation, authorization and router dispatch.
+///
+/// # Errors
+///
+/// The check that refuses the invocation, with
+/// `SaError::MulticallFailed { phase: "build", .. }`.
 fn bundle_call(
     idx: usize,
     invocation: &MulticallInvocation,
-) -> Result<InvokeContractArgs, SaError> {
+) -> Result<InvokeContractArgs, (InvalidCall, SaError)> {
     use stellar_xdr::{ContractId, Hash};
 
-    let build_err = |reason: String| SaError::MulticallFailed {
-        phase: "build",
-        redacted_reason: reason,
-        post_submit_kind: None,
+    let build_err = |check: InvalidCall, reason: String| {
+        (
+            check,
+            SaError::MulticallFailed {
+                phase: "build",
+                redacted_reason: reason,
+                post_submit_kind: None,
+            },
+        )
     };
 
     // 1. The target contract address.
     let contract_strkey = stellar_strkey::Contract::from_string(&invocation.target_contract)
         .map_err(|e| {
-            build_err(format!(
-                "inner[{idx}]: invalid target_contract C-strkey: {e}"
-            ))
+            build_err(
+                InvalidCall::TargetContract,
+                format!("inner[{idx}]: invalid target_contract C-strkey: {e}"),
+            )
         })?;
 
     // 2. The function name as a Soroban symbol.
-    let symbol_str = validate_soroban_symbol(&invocation.fn_name)
-        .map_err(|e| build_err(format!("inner[{idx}]: invalid fn_name symbol: {e}")))?;
-    let function_name = ScSymbol(
-        symbol_str
-            .as_bytes()
-            .try_into()
-            .map_err(|_| build_err(format!("inner[{idx}]: fn_name symbol encoding failed")))?,
-    );
+    let symbol_str = validate_soroban_symbol(&invocation.fn_name).map_err(|e| {
+        build_err(
+            InvalidCall::FnName,
+            format!("inner[{idx}]: invalid fn_name symbol: {e}"),
+        )
+    })?;
+    let function_name = ScSymbol(symbol_str.as_bytes().try_into().map_err(|_| {
+        build_err(
+            InvalidCall::FnName,
+            format!("inner[{idx}]: fn_name symbol encoding failed"),
+        )
+    })?);
 
     // 3. The JSON args as the call's argument vector.
-    let args = json_args_to_scval_vec(&invocation.args_json, idx)
-        .map_err(|e| build_err(format!("inner[{idx}]: args encoding failed: {e}")))?;
+    let args = json_args_to_scval_vec(&invocation.args_json, idx).map_err(|e| {
+        let check = if invocation.args_json.is_array() || invocation.args_json.is_null() {
+            InvalidCall::ArgsEncoding
+        } else {
+            InvalidCall::ArgsShape
+        };
+        build_err(check, format!("inner[{idx}]: args encoding failed: {e}"))
+    })?;
 
     Ok(InvokeContractArgs {
         contract_address: ScAddress::Contract(ContractId(Hash(contract_strkey.0))),
@@ -1349,13 +1396,45 @@ fn bundle_call(
     })
 }
 
+/// The deny wire code and the error with which the build step of
+/// [`submit_multicall_bundle`] refuses the invocation at `idx`, given the
+/// `check` and the `error` of [`bundle_call`].
+fn invalid_call_refusal(idx: usize, check: InvalidCall, error: SaError) -> (&'static str, SaError) {
+    let build_failed = |redacted_reason: String| SaError::MulticallFailed {
+        phase: "build",
+        redacted_reason,
+        post_submit_kind: None,
+    };
+    match check {
+        InvalidCall::TargetContract => (
+            "multicall.invalid_target_contract",
+            build_failed(format!("inner[{idx}]: invalid C-strkey target_contract")),
+        ),
+        InvalidCall::FnName => (
+            "multicall.invalid_fn_name",
+            build_failed(
+                "fn_name must be a non-empty Soroban symbol of at most 32 bytes \
+                 using only [A-Za-z0-9_]; correct the bundle function name."
+                    .to_owned(),
+            ),
+        ),
+        InvalidCall::ArgsShape => (
+            "multicall.invalid_args_json",
+            build_failed(format!(
+                "inner[{idx}]: args_json must be a JSON array or null"
+            )),
+        ),
+        InvalidCall::ArgsEncoding => ("multicall.invalid_args_json", error),
+    }
+}
+
 // ── submit_multicall_bundle ───────────────────────────────────────────────────
 
 /// Submits a multicall bundle as a single signed `InvokeHostFunction` transaction.
 ///
 /// # 8-step flow
 ///
-/// 1. **build** — validate bundle size ∈ [1, `MULTICALL_BUNDLE_CAP`]; validate
+/// 1. **build**: validate bundle size ∈ [1, `MULTICALL_BUNDLE_CAP`]; validate
 ///    each invocation shape (C-strkey target, symbol fn_name, JSON args). Fail-CLOSED
 ///    `MulticallFailed { phase: "build" }` + emit `SaMulticallBundleDenied`.
 /// 2. **policy_gate**: decompose the encoded calls via `decompose_bundle_calls`,
@@ -1366,11 +1445,11 @@ fn bundle_call(
 ///    `denied_inner_index`, `RequireApproval` carries `multicall.approval_required`
 ///    (this path has no approval route), and any other decision carries
 ///    `multicall.unexpected_decision`.
-/// 3. **submit** — build `HostFunction` targeting the registered multicall address;
+/// 3. **submit**: build `HostFunction` targeting the registered multicall address;
 ///    build `MulticallCheck`; call `submit_signed_invoke` with
 ///    `required_checks: &["multicall"]`. The free function performs wasm-hash pre-flight
 ///    + simulate + cross-RPC check + sign + submit + post-submit verification.
-/// 4. **audit** — on `Ok`, emit `SaMulticallBundleSubmitted` + N
+/// 4. **audit**: on `Ok`, emit `SaMulticallBundleSubmitted` + N
 ///    `SaMulticallInnerExecuted` rows. On failure, emit `SaMulticallBundleDenied`
 ///    with the appropriate `refusal_phase`. A chain disagreement returns before any audit row.
 ///
@@ -1385,16 +1464,16 @@ fn bundle_call(
 ///   aimed at a mainnet-pattern endpoint, or sent to an endpoint that reports
 ///   the mainnet passphrase. No transaction was sent. It is returned unwrapped
 ///   after a denied row at phase `policy_gate`.
-/// - `SaError::MulticallFailed { phase: "build", .. }` — bundle shape invalid.
+/// - `SaError::MulticallFailed { phase: "build", .. }`: bundle shape invalid.
 /// - `SaError::MulticallFailed { phase: "policy_gate", .. }`: chain disagreement or policy denial.
 ///   A chain disagreement returns before processing or emitting any audit row.
-/// - `SaError::MulticallFailed { phase: "rpc_divergence", .. }` — cross-RPC check failed.
-/// - `SaError::MulticallFailed { phase: "simulate", .. }` — RPC simulate error.
-/// - `SaError::MulticallFailed { phase: "sign", .. }` — auth-entry signing error.
-/// - `SaError::MulticallFailed { phase: "submit", .. }` — on-chain submission error.
-/// - `SaError::MulticallFailed { phase: "post_submit_verification", .. }` — on-chain
+/// - `SaError::MulticallFailed { phase: "rpc_divergence", .. }`: cross-RPC check failed.
+/// - `SaError::MulticallFailed { phase: "simulate", .. }`: RPC simulate error.
+/// - `SaError::MulticallFailed { phase: "sign", .. }`: auth-entry signing error.
+/// - `SaError::MulticallFailed { phase: "submit", .. }`: on-chain submission error.
+/// - `SaError::MulticallFailed { phase: "post_submit_verification", .. }`: on-chain
 ///   result did not match the expected inner count.
-/// - `SaError::MulticallRegistryEntryNotFound` — no multicall router registered for
+/// - `SaError::MulticallRegistryEntryNotFound`: no multicall router registered for
 ///   `args.network_passphrase`.
 ///
 /// # Audit-emission discipline
@@ -1429,19 +1508,18 @@ pub async fn submit_multicall_bundle(
                        inner_count: u32| {
         emit_audit_event(
             writer,
-            EventKind::SaMulticallBundleDenied {
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted.clone(),
-                ),
-                rule_id: args.rule_id,
+            MulticallRow::BundleDenied(AuditEntry::new_sa_multicall_bundle_denied(
+                RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
+                args.rule_id,
                 inner_count,
                 denied_inner_index,
                 observed_inner_count,
                 deny_wire_code,
-                refusal_phase: refusal_phase.to_owned(),
+                refusal_phase.to_owned(),
                 bundle_tx_hash_redacted,
-            },
-            chain_id,
+                chain_id,
+                request_id,
+            )),
             request_id,
         )
     };
@@ -1491,65 +1569,16 @@ pub async fn submit_multicall_bundle(
     // Validate and encode every call before policy evaluation.
     let mut declared_calls = Vec::with_capacity(args.bundle.len());
     for (idx, inv) in args.bundle.iter().enumerate() {
-        if stellar_strkey::Contract::from_string(&inv.target_contract).is_err() {
-            let _ = emit_denied(
-                &args.audit_writer,
-                Some(u32::try_from(idx).unwrap_or(u32::MAX)),
-                None,
-                None,
-                "multicall.invalid_target_contract".to_owned(),
-                "build",
-                inner_count,
-            );
-            return Err(SaError::MulticallFailed {
-                phase: "build",
-                redacted_reason: format!("inner[{idx}]: invalid C-strkey target_contract"),
-                post_submit_kind: None,
-            });
-        }
-        if validate_soroban_symbol(&inv.fn_name).is_err() {
-            let _ = emit_denied(
-                &args.audit_writer,
-                Some(u32::try_from(idx).unwrap_or(u32::MAX)),
-                None,
-                None,
-                "multicall.invalid_fn_name".to_owned(),
-                "build",
-                inner_count,
-            );
-            return Err(SaError::MulticallFailed {
-                phase: "build",
-                redacted_reason: "fn_name must be a non-empty Soroban symbol of at most 32 bytes \
-                                  using only [A-Za-z0-9_]; correct the bundle function name."
-                    .to_owned(),
-                post_submit_kind: None,
-            });
-        }
-        if !inv.args_json.is_array() && !inv.args_json.is_null() {
-            let _ = emit_denied(
-                &args.audit_writer,
-                Some(u32::try_from(idx).unwrap_or(u32::MAX)),
-                None,
-                None,
-                "multicall.invalid_args_json".to_owned(),
-                "build",
-                inner_count,
-            );
-            return Err(SaError::MulticallFailed {
-                phase: "build",
-                redacted_reason: format!("inner[{idx}]: args_json must be a JSON array or null"),
-                post_submit_kind: None,
-            });
-        }
         match bundle_call(idx, inv) {
             Ok(call) => declared_calls.push(call),
-            Err(error) => {
+            Err((check, error)) => {
+                let (deny_wire_code, error) = invalid_call_refusal(idx, check, error);
                 let _ = emit_denied(
                     &args.audit_writer,
                     Some(u32::try_from(idx).unwrap_or(u32::MAX)),
                     None,
                     None,
-                    "multicall.invalid_args_json".to_owned(),
+                    deny_wire_code.to_owned(),
                     "build",
                     inner_count,
                 );
@@ -1801,7 +1830,7 @@ pub async fn submit_multicall_bundle(
             // Build inner results from the on-chain return value.
             // The router returns a Vec<Val> with one entry per inner in bundle order.
             // Failure here means the bundle landed on-chain but the post-submit
-            // verification detected a shape anomaly — emit a denied row and return.
+            // verification detected a shape anomaly: emit a denied row and return.
             let inner_results = match build_inner_results(
                 &args.bundle,
                 &submit_ok.return_val,
@@ -1822,15 +1851,6 @@ pub async fn submit_multicall_bundle(
                             "multicall.post_submit_inner_count_mismatch".to_owned(),
                             Some(observed_inner_count),
                         ),
-                        SaError::MulticallFailed {
-                            post_submit_kind:
-                                Some(
-                                    PostSubmitVerificationKind::XdrEmptyVec
-                                    | PostSubmitVerificationKind::XdrUnexpectedShape { .. },
-                                )
-                                | None,
-                            ..
-                        } => ("multicall.post_submit_xdr_parse_failed".to_owned(), None),
                         _ => ("multicall.post_submit_xdr_parse_failed".to_owned(), None),
                     };
 
@@ -1852,15 +1872,14 @@ pub async fn submit_multicall_bundle(
             // Emit parent row.
             let parent_ok = emit_audit_event(
                 &args.audit_writer,
-                EventKind::SaMulticallBundleSubmitted {
-                    smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted.clone(),
-                    ),
-                    rule_id: args.rule_id,
-                    bundle_tx_hash_redacted: bundle_tx_hash_redacted.clone(),
+                MulticallRow::BundleSubmitted(AuditEntry::new_sa_multicall_bundle_submitted(
+                    RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
+                    args.rule_id,
+                    bundle_tx_hash_redacted.clone(),
                     inner_count,
-                },
-                chain_id,
+                    chain_id,
+                    request_id,
+                )),
                 request_id,
             );
             if parent_ok.is_err() {
@@ -1871,21 +1890,23 @@ pub async fn submit_multicall_bundle(
             for inner in &inner_results {
                 let row_ok = emit_audit_event(
                     &args.audit_writer,
-                    EventKind::SaMulticallInnerExecuted {
-                        bundle_tx_hash_redacted: bundle_tx_hash_redacted.clone(),
-                        inner_index: inner.inner_index,
-                        target_contract_redacted: RedactedStrkey::from_full(&inner.target_contract),
-                        fn_name: inner.fn_name.clone(),
-                        return_scval_b64_prefix: if inner.return_scval_b64.is_empty() {
+                    MulticallRow::InnerExecuted(AuditEntry::new_sa_multicall_inner_executed(
+                        bundle_tx_hash_redacted.clone(),
+                        inner.inner_index,
+                        RedactedStrkey::from_full(&inner.target_contract),
+                        inner.fn_name.clone(),
+                        if inner.return_scval_b64.is_empty() {
                             None
                         } else {
                             Some(
-                                inner.return_scval_b64[..32.min(inner.return_scval_b64.len())]
+                                inner.return_scval_b64[..RETURN_SCVAL_B64_PREFIX_MAX_BYTES
+                                    .min(inner.return_scval_b64.len())]
                                     .to_owned(),
                             )
                         },
-                    },
-                    chain_id,
+                        chain_id,
+                        request_id,
+                    )),
                     request_id,
                 );
                 if row_ok.is_err() {
@@ -1922,9 +1943,10 @@ fn validate_soroban_symbol(s: &str) -> Result<&str, String> {
     if s.is_empty() {
         return Err("symbol must not be empty".to_owned());
     }
-    if s.len() > 32 {
+    if s.len() > stellar_xdr::SCSYMBOL_LIMIT as usize {
         return Err(format!(
-            "symbol must contain at most 32 bytes; got {}",
+            "symbol must contain at most {} bytes; got {}",
+            stellar_xdr::SCSYMBOL_LIMIT,
             s.len()
         ));
     }
@@ -2285,7 +2307,8 @@ fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError
 /// Maps a `SaError` wire-code to the closest `MulticallFailed` phase string.
 ///
 /// Phase mappings:
-/// - `"sa.deployment_failed"` with `phase = "simulate"` or `phase = "submit"` → that phase.
+/// - [`SaError::DeploymentFailed`] with `phase = "submit"` → `"submit"`; any
+///   other phase → `"simulate"`.
 /// - `"sa.auth_entry_construction_failed"` at a rule-check stage (`rule_lock`,
 ///   `rule_lock_missing`, `rule_locks_without_pin_check`, `baseline_read`,
 ///   `signer_set_compare`) → `"policy_gate"`; at any other stage → `"sign"`
@@ -2316,21 +2339,15 @@ fn map_sa_error_to_multicall_phase(err: &SaError) -> &'static str {
     if let SaError::SimulationDivergence { .. } = err {
         return "sign";
     }
+    // A deployment failure routes by its own phase: submit-phase errors map to
+    // "submit", and every other phase to "simulate".
+    if let SaError::DeploymentFailed { phase, .. } = err {
+        return match *phase {
+            "submit" => "submit",
+            _ => "simulate",
+        };
+    }
     match err.wire_code() {
-        "sa.deployment_failed" => {
-            // Inspect the phase field to route correctly: simulate-phase errors
-            // should map to "simulate"; submit-phase errors to "submit".
-            // SaError::DeploymentFailed carries a `phase` field.
-            if let SaError::DeploymentFailed { phase, .. } = err {
-                match *phase {
-                    "simulate" => "simulate",
-                    "submit" => "submit",
-                    _ => "simulate", // conservative default for unknown DeploymentFailed phases
-                }
-            } else {
-                "simulate"
-            }
-        }
         "sa.auth_entry_construction_failed"
             if matches!(
                 err,
@@ -2392,7 +2409,7 @@ fn map_sa_error_to_multicall_phase(err: &SaError) -> &'static str {
 ///
 /// The closed set of recognized variants mirrors `DenyReason` in
 /// `stellar_agent_core::policy`. Unknown future variants fall through to the
-/// `_` wildcard which emits `"policy_denied"` — a safe fallback that does not
+/// `_` wildcard which emits `"policy_denied"`, a safe fallback that does not
 /// leak internal discriminant names.
 fn deny_reason_wire_code(reason: &DenyReason) -> String {
     use stellar_agent_core::policy::DenyReason;
@@ -2421,92 +2438,31 @@ fn deny_reason_wire_code(reason: &DenyReason) -> String {
     }
 }
 
-/// Emits an audit event to `writer`; returns `Ok(())` or `Err(())` if emission fails.
-///
-/// Constructs the appropriate [`AuditEntry`] via the typed constructors in
-/// `stellar_agent_core::audit_log::entry` and forwards to
-/// [`AuditWriter::write_entry`].  Only the three multicall-specific
-/// [`EventKind`] variants are handled here; other variants would require
-/// different constructor signatures.
+/// The three multicall audit rows, each built by its typed constructor in
+/// `stellar_agent_core::audit_log::entry`.
+enum MulticallRow {
+    BundleSubmitted(AuditEntry),
+    InnerExecuted(AuditEntry),
+    BundleDenied(AuditEntry),
+}
+
+/// Writes the multicall audit row `row` to `writer`; returns `Ok(())` or
+/// `Err(())` if emission fails.
 fn emit_audit_event(
     writer: &Option<Arc<Mutex<AuditWriter>>>,
-    kind: EventKind,
-    chain_id: &str,
+    row: MulticallRow,
     request_id: &str,
 ) -> Result<(), ()> {
-    use stellar_agent_core::audit_log::entry::AuditEntry;
-
     let Some(writer) = writer else {
         return Ok(());
     };
 
     // The event kind label travels with the entry, so a row that is not
     // written is logged with the kind it was built as.
-    let (entry, event_kind) = match kind {
-        EventKind::SaMulticallBundleSubmitted {
-            smart_account_redacted,
-            rule_id,
-            bundle_tx_hash_redacted,
-            inner_count,
-        } => (
-            AuditEntry::new_sa_multicall_bundle_submitted(
-                smart_account_redacted,
-                rule_id,
-                bundle_tx_hash_redacted,
-                inner_count,
-                chain_id,
-                request_id,
-            ),
-            "sa_multicall_bundle_submitted",
-        ),
-        EventKind::SaMulticallInnerExecuted {
-            bundle_tx_hash_redacted,
-            inner_index,
-            target_contract_redacted,
-            fn_name,
-            return_scval_b64_prefix,
-        } => (
-            AuditEntry::new_sa_multicall_inner_executed(
-                bundle_tx_hash_redacted,
-                inner_index,
-                target_contract_redacted,
-                fn_name,
-                return_scval_b64_prefix,
-                chain_id,
-                request_id,
-            ),
-            "sa_multicall_inner_executed",
-        ),
-        EventKind::SaMulticallBundleDenied {
-            smart_account_redacted,
-            rule_id,
-            inner_count,
-            denied_inner_index,
-            observed_inner_count,
-            deny_wire_code,
-            refusal_phase,
-            bundle_tx_hash_redacted,
-        } => (
-            AuditEntry::new_sa_multicall_bundle_denied(
-                smart_account_redacted,
-                rule_id,
-                inner_count,
-                denied_inner_index,
-                observed_inner_count,
-                deny_wire_code,
-                refusal_phase,
-                bundle_tx_hash_redacted,
-                chain_id,
-                request_id,
-            ),
-            "sa_multicall_bundle_denied",
-        ),
-        // No other EventKind variants are emitted by submit_multicall_bundle.
-        other => {
-            tracing::error!("emit_audit_event: unexpected EventKind variant in multicall emitter");
-            drop(other);
-            return Err(());
-        }
+    let (entry, event_kind) = match row {
+        MulticallRow::BundleSubmitted(entry) => (entry, "sa_multicall_bundle_submitted"),
+        MulticallRow::InnerExecuted(entry) => (entry, "sa_multicall_inner_executed"),
+        MulticallRow::BundleDenied(entry) => (entry, "sa_multicall_bundle_denied"),
     };
 
     // Callers on the denied paths discard the result, so a row that is not
@@ -2529,20 +2485,16 @@ fn emit_audit_event(
     })
 }
 
-/// Checks that two numeric estimates are within ±5% tolerance.
+/// Checks that the two minimum resource fees are within ±5% tolerance.
 ///
-/// The refusal names `label` and carries neither estimate.
-fn check_numeric_tolerance(
-    label: &'static str,
-    primary: u64,
-    secondary: u64,
-) -> Result<(), SaError> {
+/// The refusal names the minimum resource fee and carries neither estimate.
+fn check_numeric_tolerance(primary: u64, secondary: u64) -> Result<(), SaError> {
     if beyond_five_percent(primary, secondary) {
         return Err(SaError::MulticallFailed {
             phase: "rpc_divergence",
-            redacted_reason: format!(
-                "{label} diverges between primary and secondary RPC beyond the tolerance"
-            ),
+            redacted_reason:
+                "min resource fee diverges between primary and secondary RPC beyond the tolerance"
+                    .to_owned(),
             post_submit_kind: None,
         });
     }
@@ -2786,9 +2738,9 @@ mod tests {
 
     /// The denied-path callers discard the emitter's result, so a row that is
     /// not written is logged at `error` with its event kind, and the emitter
-    /// reports `Err`.
+    /// reports `Err`. Each of the three rows logs its own kind.
     #[test]
-    fn a_denied_row_behind_a_poisoned_writer_is_logged_at_error_with_its_kind() {
+    fn a_row_behind_a_poisoned_writer_is_logged_at_error_with_its_kind() {
         let dir = TempDir::new().unwrap();
         let writer = std::sync::Arc::new(std::sync::Mutex::new(
             AuditWriter::open(dir.path().join("audit.jsonl"), None).unwrap(),
@@ -2799,26 +2751,53 @@ mod tests {
             panic!("poison the audit writer mutex");
         })
         .join();
-        let denied = EventKind::SaMulticallBundleDenied {
-            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...AAAAA"),
-            rule_id: 1,
-            inner_count: 2,
-            denied_inner_index: None,
-            observed_inner_count: None,
-            deny_wire_code: "multicall.bundle_empty".to_owned(),
-            refusal_phase: "build".to_owned(),
-            bundle_tx_hash_redacted: None,
-        };
+        let account = || RedactedStrkey::from_already_redacted("CAAAA...AAAAA");
+        let submitted =
+            MulticallRow::BundleSubmitted(AuditEntry::new_sa_multicall_bundle_submitted(
+                account(),
+                1,
+                "abcd1234...abcd1234",
+                2,
+                "stellar:testnet",
+                "req-submitted",
+            ));
+        let executed = MulticallRow::InnerExecuted(AuditEntry::new_sa_multicall_inner_executed(
+            "abcd1234...abcd1234",
+            0,
+            account(),
+            "transfer",
+            None,
+            "stellar:testnet",
+            "req-executed",
+        ));
+        let denied = MulticallRow::BundleDenied(AuditEntry::new_sa_multicall_bundle_denied(
+            account(),
+            1,
+            2,
+            None,
+            None,
+            "multicall.bundle_empty".to_owned(),
+            "build".to_owned(),
+            None,
+            "stellar:testnet",
+            "req-denied",
+        ));
 
-        let mut result = Ok(());
-        let logs = stellar_agent_test_support::with_captured_logs(|| {
-            result = emit_audit_event(&Some(writer), denied, "stellar:testnet", "req-denied");
-        });
-        assert_eq!(result, Err(()));
-        assert!(logs.contains("ERROR"), "{logs}");
-        assert!(logs.contains("sa_multicall_bundle_denied"), "{logs}");
-        assert!(logs.contains("req-denied"), "{logs}");
-        assert!(logs.contains("mutex poisoned"), "{logs}");
+        for (row, kind, request_id) in [
+            (submitted, "sa_multicall_bundle_submitted", "req-submitted"),
+            (executed, "sa_multicall_inner_executed", "req-executed"),
+            (denied, "sa_multicall_bundle_denied", "req-denied"),
+        ] {
+            let mut result = Ok(());
+            let logs = stellar_agent_test_support::with_captured_logs(|| {
+                result = emit_audit_event(&Some(std::sync::Arc::clone(&writer)), row, request_id);
+            });
+            assert_eq!(result, Err(()), "{kind}");
+            assert!(logs.contains("ERROR"), "{logs}");
+            assert!(logs.contains(kind), "{logs}");
+            assert!(logs.contains(request_id), "{logs}");
+            assert!(logs.contains("mutex poisoned"), "{logs}");
+        }
     }
 
     // ── MULTICALL_FAILED_PHASES closed-7-set ──────────────────────────────────
@@ -2876,7 +2855,7 @@ mod tests {
         );
     }
 
-    /// Empty bundle returns an empty vec (not an error — length validation is in Step 1).
+    /// Empty bundle returns an empty vec (not an error; length validation is in Step 1).
     #[test]
     fn build_exec_invocations_empty_bundle_returns_empty() {
         let result = build_exec_invocations(&[]).expect("empty bundle should not error");
@@ -3073,7 +3052,7 @@ mod tests {
     fn build_exec_invocations_invalid_fn_name_fails_closed() {
         let bundle = vec![MulticallInvocation {
             target_contract: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
-            fn_name: "a".repeat(33), // 33 bytes — exceeds 32-byte symbol limit.
+            fn_name: "a".repeat(33), // 33 bytes, beyond the 32-byte symbol limit.
             args_json: serde_json::json!([]),
         }];
         let err = build_exec_invocations(&bundle).unwrap_err();
@@ -3081,6 +3060,62 @@ mod tests {
             assert_eq!(phase, "build");
         } else {
             panic!("expected MulticallFailed");
+        }
+    }
+
+    /// The build step of `submit_multicall_bundle` refuses an invalid
+    /// invocation with the deny code and the reason of the check that fails.
+    #[test]
+    fn the_build_step_refusal_names_the_failing_check() {
+        const TARGET: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        for (target_contract, fn_name, args_json, code, reason) in [
+            (
+                "NOT_A_STRKEY",
+                "transfer",
+                serde_json::json!([]),
+                "multicall.invalid_target_contract",
+                "inner[2]: invalid C-strkey target_contract",
+            ),
+            (
+                TARGET,
+                "fn-name",
+                serde_json::json!([]),
+                "multicall.invalid_fn_name",
+                "fn_name must be a non-empty Soroban symbol of at most 32 bytes using only \
+                 [A-Za-z0-9_]; correct the bundle function name.",
+            ),
+            (
+                TARGET,
+                "transfer",
+                serde_json::json!("x"),
+                "multicall.invalid_args_json",
+                "inner[2]: args_json must be a JSON array or null",
+            ),
+            (
+                TARGET,
+                "transfer",
+                serde_json::json!([{"scval": 1}]),
+                "multicall.invalid_args_json",
+                "inner[2]: args encoding failed: inner[2] arg[0]: scval must be a base64 XDR \
+                 string",
+            ),
+        ] {
+            let invocation = MulticallInvocation {
+                target_contract: target_contract.to_owned(),
+                fn_name: fn_name.to_owned(),
+                args_json,
+            };
+            let (check, error) = bundle_call(2, &invocation).unwrap_err();
+            let (deny_wire_code, error) = invalid_call_refusal(2, check, error);
+            assert_eq!(deny_wire_code, code, "{check:?}");
+            match error {
+                SaError::MulticallFailed {
+                    phase: "build",
+                    redacted_reason,
+                    post_submit_kind: None,
+                } => assert_eq!(redacted_reason, reason, "{check:?}"),
+                other => panic!("expected a build refusal, got {other:?}"),
+            }
         }
     }
 
@@ -3818,7 +3853,7 @@ wasm_sha256 = "{MULTICALL_WASM_SHA256}"
     // ── From<&MulticallRegistryEntry> for RawMulticallEntry ───────────────────
 
     /// `From<&MulticallRegistryEntry>` produces a `RawMulticallEntry` with
-    /// identical field values — the conversion is a field-wise clone.
+    /// identical field values: the conversion is a field-wise clone.
     #[test]
     fn raw_multicall_entry_from_registry_entry_copies_fields() {
         let entry = MulticallRegistryEntry {
@@ -3890,7 +3925,7 @@ wasm_sha256 = "{MULTICALL_WASM_SHA256}"
         }
     }
 
-    // ── load — TOML parse error ───────────────────────────────────────────────
+    // ── load: TOML parse error ────────────────────────────────────────────────
 
     /// A file that is not valid TOML returns `SaError::NetworksTomlParse`.
     #[test]
@@ -3902,7 +3937,7 @@ wasm_sha256 = "{MULTICALL_WASM_SHA256}"
         assert_eq!(err.wire_code(), "sa.networks_toml_parse");
     }
 
-    // ── load — invalid SHA-256 hex entry (not 64 hex chars) ──────────────────
+    // ── load: invalid SHA-256 hex entry (not 64 hex chars) ───────────────────
 
     /// An entry with invalid hex wasm_sha256 is skipped and produces a warning.
     #[test]
@@ -3935,7 +3970,7 @@ wasm_sha256 = "CREDMARKER7"
         assert!(!format!("{:?}", reg.partial_load_warnings).contains("CREDMARKER7"));
     }
 
-    // ── load — sha drift (valid 64-char hex but != MULTICALL_WASM_SHA256) ────
+    // ── load: sha drift (valid 64-char hex but != MULTICALL_WASM_SHA256) ─────
 
     /// An entry with a syntactically valid 64-char hex SHA that differs from
     /// `MULTICALL_WASM_SHA256` is LOADED (lookup will refuse) with a warning.
@@ -3976,7 +4011,7 @@ wasm_sha256 = "{drifted_sha}"
         assert_eq!(err.wire_code(), "sa.multicall_sha256_drift");
     }
 
-    // ── register — idempotent re-register with same SHA ───────────────────────
+    // ── register: idempotent re-register with same SHA ────────────────────────
 
     /// Re-registering an entry with the correct SHA and same network passphrase
     /// is idempotent: the entry count stays at 1 and the operation returns `Ok`.
@@ -4001,7 +4036,7 @@ wasm_sha256 = "{drifted_sha}"
         );
     }
 
-    // ── unregister_force — passphrase match ──────────────────────────────────
+    // ── unregister_force: passphrase match ───────────────────────────────────
 
     /// `unregister_force` locates an entry via the derived safename and returns
     /// a `RawEntry` with the correct fields.
@@ -4133,7 +4168,7 @@ wasm_sha256 = "{drifted_sha}"
         );
     }
 
-    // ── cross_rpc_compare_wasm_hashes — primary and secondary drift ───────────
+    // ── cross_rpc_compare_wasm_hashes: primary and secondary drift ────────────
 
     /// Primary-RPC leg with wrong SHA returns `MulticallFailed { phase: "rpc_divergence" }`.
     #[test]
@@ -4249,7 +4284,7 @@ wasm_sha256 = "{drifted_sha}"
     #[test]
     fn check_numeric_tolerance_both_zero_ok() {
         assert!(
-            check_numeric_tolerance("write_bytes", 0, 0).is_ok(),
+            check_numeric_tolerance(0, 0).is_ok(),
             "both-zero must be Ok"
         );
     }
@@ -4258,7 +4293,7 @@ wasm_sha256 = "{drifted_sha}"
     /// primary=100, secondary=200 → diff=100, max=200, tolerance=10 → fails.
     #[test]
     fn check_numeric_tolerance_beyond_five_percent_fails() {
-        let err = check_numeric_tolerance("instructions", 100, 200).unwrap_err();
+        let err = check_numeric_tolerance(100, 200).unwrap_err();
         match err {
             SaError::MulticallFailed {
                 phase,
@@ -4267,8 +4302,8 @@ wasm_sha256 = "{drifted_sha}"
             } => {
                 assert_eq!(phase, "rpc_divergence");
                 assert!(
-                    redacted_reason.contains("instructions"),
-                    "error must mention 'instructions': {redacted_reason}"
+                    redacted_reason.contains("min resource fee"),
+                    "error must mention 'min resource fee': {redacted_reason}"
                 );
             }
             other => panic!("expected MulticallFailed, got {other:?}"),
@@ -4281,7 +4316,7 @@ wasm_sha256 = "{drifted_sha}"
     fn check_numeric_tolerance_at_boundary_passes() {
         // 105 - 100 = 5 = floor(105/20) = 5 → not strictly greater, so passes.
         assert!(
-            check_numeric_tolerance("instructions", 100, 105).is_ok(),
+            check_numeric_tolerance(100, 105).is_ok(),
             "5% boundary case must pass"
         );
     }
@@ -5472,7 +5507,7 @@ wasm_sha256 = "{drifted_sha}"
         }
     }
 
-    // ── build_inner_results — ScVal::Vec(None) path ───────────────────────────
+    // ── build_inner_results: ScVal::Vec(None) path ────────────────────────────
 
     /// `ScVal::Vec(None)` return value fires `XdrEmptyVec` post-submit error.
     #[test]
@@ -5490,7 +5525,7 @@ wasm_sha256 = "{drifted_sha}"
         }
     }
 
-    // ── unregister_force — direct passphrase match (fallback arm) ────────────
+    // ── unregister_force: direct passphrase match (fallback arm) ─────────────
 
     /// `unregister_force` also matches when the stored `network_passphrase` equals
     /// the supplied `network_safename` verbatim (the fallback `||` arm in the

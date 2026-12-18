@@ -176,6 +176,31 @@ fn count_emit_sites(workspace: &Path, file_path: &str) -> usize {
         .count()
 }
 
+/// The helper that builds every `SaError::NetworkRpcDivergence` of
+/// `timelock.rs`; each timelock consumer calls it.
+const TIMELOCK_DIVERGENCE_HELPER: &str = "timelock_rpc_divergence";
+
+/// Counts the production lines of `file_path` that call `helper`, outside
+/// comments and the helper's own definition.
+fn count_helper_calls(workspace: &Path, file_path: &str, helper: &str) -> usize {
+    let full = workspace.join(file_path);
+    let contents =
+        fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {full:?} failed: {e}"));
+    let lines: Vec<_> = contents.lines().collect();
+    let call = format!("{helper}(");
+    let definition = format!("fn {helper}(");
+    lines[..test_module_cut(&lines)]
+        .iter()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//")
+                && !trimmed.starts_with("*")
+                && line.contains(&call)
+                && !line.contains(&definition)
+        })
+        .count()
+}
+
 /// The last in-file test module bounds production text, matching
 /// `.github/scripts/check-no-direct-sasignersetbaselined-emit.sh`.
 fn test_module_cut(lines: &[&str]) -> usize {
@@ -314,7 +339,9 @@ fn cross_rpc_consumer_between_test_modules_is_scanned() {
 /// `identify_weighted_threshold_policy`, `fetch_observed_executable`), 1 in
 /// `verifiers.rs`, and 3 in `timelock.rs`
 /// (`query_operation_state_cross_rpc`, `cross_confirm_event`, `simulate_hash_operation`)
-/// = 8 total. The `CROSS_RPC_CONSUMER_SITES` list above MUST account for all 8.
+/// = 8 total. A `timelock.rs` emit site is a call of
+/// [`TIMELOCK_DIVERGENCE_HELPER`], the file's one construction of the variant.
+/// The `CROSS_RPC_CONSUMER_SITES` list above MUST account for all 8.
 ///
 /// A new cross-RPC consumer MUST add an entry here, OR this test fails.
 #[test]
@@ -329,10 +356,13 @@ fn cross_rpc_consumer_audit_list_matches_source_grep() {
         &workspace,
         "crates/stellar-agent-smart-account/src/managers/verifiers.rs",
     );
-    let timelock_emit_count = count_emit_sites(
-        &workspace,
-        "crates/stellar-agent-smart-account/src/timelock.rs",
+    let timelock = "crates/stellar-agent-smart-account/src/timelock.rs";
+    assert_eq!(
+        count_emit_sites(&workspace, timelock),
+        1,
+        "timelock.rs builds SaError::NetworkRpcDivergence only in {TIMELOCK_DIVERGENCE_HELPER}",
     );
+    let timelock_emit_count = count_helper_calls(&workspace, timelock, TIMELOCK_DIVERGENCE_HELPER);
 
     let total_observed = signers_emit_count + verifiers_emit_count + timelock_emit_count;
     let total_canonical = CROSS_RPC_CONSUMER_SITES.len();
