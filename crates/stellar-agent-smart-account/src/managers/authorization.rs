@@ -15,14 +15,13 @@
 //!   `args.authorization` is `Some`, `submit_signed_invoke` calls
 //!   `plan_quorum_signatures` internally instead of a single-signer path.
 //! - Current implementation supports homogeneous signer groups only:
-//!   all members are Ed25519 software signers via the `Signer` trait.
-//!   Heterogeneous groups (Ed25519 + WebAuthn passkey within one group) are
-//!   deferred (not yet supported: heterogeneous `SignerGroup` members).
+//!   all members are Ed25519 software signers via the `Signer` trait. A group
+//!   cannot mix Ed25519 and WebAuthn passkey members.
 //!
 //! # Fail-closed semantics
 //!
 //! An empty `AuthorizationInfo::groups` vec returns
-//! [`QuorumError::EmptyAuthorizationInfo`] — the helper never silently produces
+//! [`QuorumError::EmptyAuthorizationInfo`]; the helper never silently produces
 //! an empty auth-entry set that would pass through to on-chain submission as a
 //! no-auth transaction.
 
@@ -34,11 +33,11 @@ use thiserror::Error;
 
 use crate::SaError;
 use crate::managers::auth_entry::{
-    AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
-    SIGN_AUTH_DIGEST_STAGE, build_authorization_entry,
-    complete_authorization_entry_multi_signer_within_budget, network_id_of, sign_within_budget,
+    AuthorizationSimulation, MULTI_SIGNER_KEY_READ_FAILED, PartialSorobanAuthorizationEntry,
+    PreSubmitBudget, SIGN_AUTH_DIGEST_STAGE, build_and_sign_delegated_g_key_entry,
+    build_authorization_entry, complete_authorization_entry_multi_signer_within_budget,
+    network_id_of, sign_within_budget,
 };
-use crate::managers::rules::build_and_sign_delegated_g_key_entry;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 
@@ -107,11 +106,7 @@ impl SignerGroup {
         if threshold == 0 {
             return Err("SignerGroup threshold must be at least 1".to_owned());
         }
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "members.len() is bounded by u32 max in practice"
-        )]
-        if threshold > members.len() as u32 {
+        if usize::try_from(threshold).map_or(true, |t| t > members.len()) {
             return Err("SignerGroup threshold must not exceed the member count".to_owned());
         }
         Ok(Self {
@@ -180,12 +175,6 @@ pub enum Combinator {
 /// [`plan_quorum_signatures`] to select signing authority and by
 /// the [`crate::managers::policies`]-side `quorum_satisfied` criterion to validate
 /// adequacy before submission.
-///
-/// # Forward-compat serialisation
-///
-/// `Serialize + Deserialize` are implemented so that future TOML-profile
-/// persistence (serialisation is additive) can load this type
-/// without breaking the wire format.
 ///
 /// # Examples
 ///
@@ -296,7 +285,7 @@ pub enum QuorumError {
         detail: String,
     },
 
-    /// `authz.groups` was empty — fail-closed.
+    /// `authz.groups` was empty (fail-closed).
     ///
     /// Wire code: `sa.quorum.empty_authorization_info`.
     #[error("AuthorizationInfo has no groups (fail-closed)")]
@@ -700,6 +689,7 @@ pub(crate) async fn sign_quorum_plan_within_budget(
                 group.partial.clone(),
                 &signers,
                 budget,
+                MULTI_SIGNER_KEY_READ_FAILED,
             )
             .await
             .map_err(|error| QuorumFailure::of_signing(budget, "", error))?,
@@ -725,15 +715,15 @@ pub(crate) async fn sign_quorum_plan_within_budget(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// test_helpers — adversarial fixture construction
+// test_helpers: adversarial fixture construction
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Test-only construction helpers for [`AuthorizationInfo`] and siblings.
 ///
-/// These helpers exist because [`AuthorizationInfo`], [`SignerGroup`], and
-/// [`Combinator`] are `#[non_exhaustive]` — adversarial fixture tests in
-/// `tests/` cannot use struct-literal construction.  Gate-guarded per
-/// `feedback_non_exhaustive_test_helpers_pattern`.
+/// Fixture builders for the unit tests and for the adversarial fixture tests
+/// in `tests/`: `make_group` panics on an invalid
+/// group, and the other builders fix the combinator. The module compiles only
+/// in test builds and with the `test-helpers` feature.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers {
     use super::{AuthorizationInfo, Combinator, SignerGroup};
@@ -744,7 +734,7 @@ pub mod test_helpers {
     /// # Panics
     ///
     /// Panics when `threshold` is 0 or greater than `members.len()`.
-    /// This is intentional — test helpers should fail loudly on invalid inputs
+    /// This is intentional: test helpers should fail loudly on invalid inputs
     /// rather than silently returning `Err`.
     #[must_use]
     #[allow(

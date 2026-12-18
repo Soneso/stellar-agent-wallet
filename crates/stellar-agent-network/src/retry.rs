@@ -43,7 +43,9 @@ use tokio::time::Instant;
 /// The JSON-RPC code for a full simulation queue.
 pub(crate) const PREFLIGHT_BUSY_CODE: i32 = -32004;
 
-const SIMULATE_BUSY_ATTEMPTS: u32 = 4;
+/// The simulation requests [`retry_preflight_busy`] sends before it returns a
+/// busy answer.
+pub const SIMULATE_BUSY_ATTEMPTS: u32 = 4;
 const SIMULATE_BUSY_BASE_DELAY: Duration = Duration::from_millis(250);
 const SIMULATE_BUSY_MAX_DELAY: Duration = Duration::from_secs(1);
 

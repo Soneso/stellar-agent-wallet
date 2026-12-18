@@ -42,10 +42,6 @@ const OWNER_PREFIX: &str = "crates/stellar-agent-soroban-auth/src/";
 /// occurrences expected in the scanned region of each file.
 const ALLOWED_SITES: &[(&str, usize)] = &[
     (
-        "crates/stellar-agent-smart-account/src/managers/auth_entry.rs",
-        2,
-    ),
-    (
         "crates/stellar-agent-smart-account/src/timelock_submit.rs",
         1,
     ),

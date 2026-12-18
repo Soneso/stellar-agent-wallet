@@ -84,11 +84,6 @@ pub trait RuleProposalSpend {
 pub type AcquireRuleProposal<'a, E> =
     Box<dyn FnOnce() -> Result<Box<dyn RuleProposalSpend<Error = E> + Send + 'a>, E> + Send + 'a>;
 
-/// A single-use request minted only after both durable writes succeed.
-struct SpentProposal {
-    request: RuleInstallRequest,
-}
-
 /// An admitted stage of rule creation. Proposal verification precedes surface
 /// attestation, audit draining and signer acquisition; Commit follows them.
 pub enum RuleCreation<'a, E> {
@@ -248,11 +243,8 @@ pub async fn coordinate_rule_creation<E>(
             if !store.consume(&checked.digest).map_err(Storage)? {
                 return Err(NotConsumed);
             }
-            let spent = SpentProposal {
-                request: checked.request,
-            };
             drop(store);
-            (manager, spent.request, signer)
+            (manager, checked.request, signer)
         }
     };
     #[cfg(any(test, feature = "test-helpers"))]

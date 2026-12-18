@@ -7,22 +7,22 @@
 
 use crate::submit::CheckedSigningRules;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::smart_account::auth_digest::compute_auth_digest;
 use stellar_agent_core::smart_account::rule_id::{ContextRuleId, encode_context_rule_ids};
 use stellar_agent_network::signing::{Signer, SmartAccountAuthDigest, SorobanAuthPayload};
 use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_soroban_auth::AuthCredentialsVersion;
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, BytesM, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
-    InvokeContractArgs, InvokeHostFunctionOp, Limits, Operation, OperationBody, PublicKey,
-    ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-    SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-    SorobanCredentials, Uint256, VecM, WriteXdr,
+    AccountId, BytesM, ContractId, Hash, HashIdPreimage, HostFunction, InvokeContractArgs,
+    InvokeHostFunctionOp, Limits, Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap,
+    ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAddressCredentials, SorobanAuthorizationEntry,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
+    WriteXdr,
 };
 
 use crate::SaError;
@@ -55,16 +55,16 @@ impl std::fmt::Display for ClassicSigScValStep {
 /// `SorobanCredentials::Address` whose address is a Stellar account).
 ///
 /// Shared by [`build_and_sign_delegated_g_key_entry`] and
-/// `timelock_submit`'s per-signer re-signing loop — both attach a classic
+/// `timelock_submit`'s per-signer re-signing loop; both attach a classic
 /// G-key signature to a `SorobanCredentials::Address` entry.
 ///
 /// # Errors
 ///
-/// Every step's `TryFrom` conversion is unreachable in practice — `pubkey`
+/// Every step's `TryFrom` conversion is unreachable in practice: `pubkey`
 /// and `signature_bytes` are always fixed-size (32 and 64 bytes) and the
 /// symbol literals are short ASCII, none of which can exceed their target
-/// XDR types' length limits — but the typed [`ClassicSigScValStep`] error
-/// keeps each call site's existing error text exact.
+/// XDR types' length limits. The typed [`ClassicSigScValStep`] error names
+/// the failed step, and each call site prepends its own prefix.
 pub(crate) fn build_classic_signature_scval(
     pubkey: &[u8; 32],
     signature_bytes: &[u8],
@@ -225,14 +225,11 @@ impl PartialSorobanAuthorizationEntry {
                 redacted_reason: format!("context_rule_ids XDR encode failed before signing: {e}"),
             }
         })?;
-        SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).map_err(|e| match e {
-            WalletError::Network(NetworkError::MainnetWriteForbidden) => {
-                SaError::MainnetWriteForbidden
-            }
-            other => SaError::AuthEntryConstructionFailed {
+        SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).map_err(|e| {
+            SaError::AuthEntryConstructionFailed {
                 stage: "signature_payload",
-                redacted_reason: format!("auth digest construction failed before signing: {other}"),
-            },
+                redacted_reason: format!("auth digest construction failed before signing: {e}"),
+            }
         })
     }
 }
@@ -301,12 +298,12 @@ fn check_partial_against_passphrase(
 ///
 /// # Errors
 ///
-/// - [`SaError::RuleIdMismatch`] — index-alignment failures between `rule_ids`
+/// - [`SaError::RuleIdMismatch`]: index-alignment failures between `rule_ids`
 ///   and the simulation auth-context list.
 /// - [`SaError::SimulationDivergence`]: the simulation context differs from
 ///   the envelope context: rule IDs, the per-node auth-context fingerprints
 ///   of the simulated and the signed tree, network, sequence or fee envelope.
-/// - [`SaError::AuthEntryConstructionFailed`] — wallet-internal XDR encoding
+/// - [`SaError::AuthEntryConstructionFailed`]: wallet-internal XDR encoding
 ///   or container-conversion failure during auth-entry assembly. Stage values:
 ///   `"context_rule_ids"` (rule-IDs encode), `"auth_contexts_args"` (args
 ///   `VecM` overflow), `"signature_payload"` (preimage XDR encode).
@@ -444,8 +441,7 @@ fn root_contract_invocation(
 ) -> Result<SorobanAuthorizedInvocation, SaError> {
     // Manual InvokeContractArgs construction. The OZ `stellar-accounts` v0.7.2
     // surface exposes context-rule operations through contract trait/client
-    // methods, not as standalone argument helper types — re-using a generated
-    // helper would tie us to a particular client harness. Constructing the
+    // methods, not as standalone argument helper types. Constructing the
     // ScVal vector here keeps the builder host-agnostic.
     let args: VecM<ScVal> = args
         .try_into()
@@ -474,12 +470,17 @@ pub(crate) fn soroban_authorization_preimage(
     signature_expiration_ledger: u32,
     invocation: SorobanAuthorizedInvocation,
 ) -> HashIdPreimage {
-    HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id),
+    // The type 9 preimage commits to no address; `build_auth_preimage` reads
+    // `address` for the type 10 preimage only.
+    let unbound = ScAddress::Contract(ContractId(Hash([0; 32])));
+    stellar_agent_soroban_auth::build_auth_preimage(
+        AuthCredentialsVersion::V1,
+        network_id,
         nonce,
         signature_expiration_ledger,
+        &unbound,
         invocation,
-    })
+    )
 }
 
 fn compute_signature_payload(
@@ -523,11 +524,11 @@ fn compute_signature_payload(
 ///
 /// # Call sites
 ///
-/// One of the three call sites of [`Signer::sign_auth_digest`] in the
-/// workspace, beside [`complete_authorization_entry_multi_signer`] and the
-/// crate-internal mixed-signer collector; each validates its partial before
-/// any signer key access. Smart-account code paths must not invoke the
-/// `sign_tx_payload` primitive.
+/// Signs through the path of [`complete_authorization_entry_multi_signer`]
+/// with one signer. That path and the crate-internal mixed-signer collector
+/// are the two call sites of [`Signer::sign_auth_digest`] in the workspace;
+/// each validates its partial before any signer key access. Smart-account
+/// code paths must not invoke the `sign_tx_payload` primitive.
 ///
 /// # AuthPayload shape (OZ canonical)
 ///
@@ -555,14 +556,11 @@ fn compute_signature_payload(
 ///   [`SaError::AuthEntryBindingMismatch`]: `partial` fails
 ///   [`PartialSorobanAuthorizationEntry::validate`]; no signer method was
 ///   called.
-/// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"` —
-///   signer `public_key()` fetch or `sign_auth_digest()` failure, or any of
-///   the bounded ScVal/ScMap/VecM/BytesM conversions used to build the
-///   AuthPayload shape. The conversions are infallible by construction for
-///   bounded inputs (1 signer, ≤ 15 rule_ids per OZ caps, fixed
-///   pubkey/signature byte widths) but the result type is preserved for
-///   trait uniformity and for the future hardware-signer paths where the
-///   upstream `WalletError` propagation is the substantive failure case.
+/// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"`:
+///   the signer's `public_key()` or `sign_auth_digest()` call fails, or a
+///   ScVal/ScMap/VecM/BytesM conversion that builds the AuthPayload fails.
+///   The conversions do not fail for one signer, at most 15 rule IDs (the OZ
+///   cap) and the fixed key and signature widths.
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
@@ -593,51 +591,15 @@ pub(crate) async fn complete_authorization_entry_within_budget(
     signer: &(dyn Signer + Send + Sync),
     budget: Option<PreSubmitBudget>,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
-    checked_rules.check_binding(
-        &partial.smart_account,
-        partial.network_id,
-        &partial.context_rule_ids,
-    )?;
-    let digest = partial.signing_digest()?;
-
-    let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, signer.public_key())
-        .await?
-        .map_err(|e| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: format!("signer public_key fetch failed before signing: {e}"),
-        })?;
-
-    gate.authorize(SigningRequest {
-        subject: AuthSubject::smart_account(&partial.smart_account)
-            .map_err(|field| SaError::IntentBindingMismatch { field })?,
-        signer: SignerMatch::Exact(SignerDescriptor::Delegated { account: pubkey.0 }),
-        payload: SigningPayload::AuthDigest(*digest.as_bytes()),
-    })?;
-    let signature_bytes = sign_within_budget(
+    complete_authorization_entry_multi_signer_within_budget(
+        gate,
+        checked_rules,
+        partial,
+        &[signer],
         budget,
-        SIGN_AUTH_DIGEST_STAGE,
-        signer.sign_auth_digest(&digest),
+        "signer public_key fetch failed before signing",
     )
-    .await?
-    .map_err(|e| SaError::AuthEntryConstructionFailed {
-        stage: "auth_payload",
-        redacted_reason: format!("auth-digest signing failed: {e}"),
-    })?;
-
-    let auth_payload =
-        build_auth_payload_scval(pubkey.0, &signature_bytes, &partial.context_rule_ids)?;
-
-    let credentials = SorobanCredentials::Address(SorobanAddressCredentials {
-        address: partial.smart_account,
-        nonce: partial.nonce,
-        signature_expiration_ledger: partial.signature_expiration_ledger,
-        signature: auth_payload,
-    });
-
-    Ok(SorobanAuthorizationEntry {
-        credentials,
-        root_invocation: partial.root_invocation,
-    })
+    .await
 }
 
 /// One signer's contribution to the `AuthPayload` `signers` map.
@@ -655,7 +617,7 @@ pub(crate) enum AuthPayloadSigner {
     /// `Vec([Symbol("Delegated"), Address(g_key)])`; the signature is the raw
     /// ed25519 signature over `auth_digest`, stored for audit-trail
     /// completeness (the on-chain `authenticate(Delegated)` branch does NOT
-    /// verify this value — it calls `addr.require_auth_for_args((auth_digest,))`
+    /// verify this value; it calls `addr.require_auth_for_args((auth_digest,))`
     /// instead, satisfied by a separate G-key sub-entry;
     /// `storage.rs:352-354`, SHA `a9c4216`).
     Delegated {
@@ -667,7 +629,7 @@ pub(crate) enum AuthPayloadSigner {
     /// OZ `Signer::External(Address, Bytes)` verified by an Ed25519 verifier
     /// contract. Map key `Vec([Symbol("External"), Address(verifier),
     /// Bytes(pubkey32)])`; the signature is the raw 64-byte ed25519 signature
-    /// over the 32-byte `auth_digest` and is **load-bearing** — on-chain
+    /// over the 32-byte `auth_digest` and is **load-bearing**: on-chain
     /// `authenticate(External)` passes `sig_payload = auth_digest.to_bytes()`,
     /// `key_data`, and this value to `VerifierClient::verify`
     /// (`storage.rs:341-350`, SHA `a9c4216`), which for the Ed25519 verifier is
@@ -725,24 +687,6 @@ impl AuthPayloadSigner {
     }
 }
 
-/// Constructs the on-chain canonical `AuthPayload` ScVal for a single
-/// Delegated ed25519 signer.
-///
-/// See [`complete_authorization_entry`] for the encoding contract.
-fn build_auth_payload_scval(
-    pubkey_bytes: [u8; 32],
-    signature_bytes: &[u8; 64],
-    context_rule_ids: &[ContextRuleId],
-) -> Result<ScVal, SaError> {
-    build_multi_signer_auth_payload_scval(
-        &[AuthPayloadSigner::Delegated {
-            pubkey: pubkey_bytes,
-            signature: *signature_bytes,
-        }],
-        context_rule_ids,
-    )
-}
-
 /// Constructs the on-chain canonical `AuthPayload` ScVal for a heterogeneous
 /// set of Delegated and/or External-Ed25519 signers.
 ///
@@ -763,8 +707,7 @@ fn build_auth_payload_scval(
 /// entries; within a kind the order reduces to the differing suffix (pubkey /
 /// verifier). For an all-Delegated set this is byte-identical to sorting by
 /// pubkey bytes (the keys share the `"Delegated"` tag and differ only in the
-/// Account address suffix), so there is no regression for the existing
-/// quorum/multi-signer paths.
+/// Account address suffix).
 ///
 /// The on-chain canonical shape is
 /// `AuthPayload { signers: Map<Signer, Bytes>, context_rule_ids: Vec<u32> }`
@@ -775,7 +718,7 @@ fn build_auth_payload_scval(
 /// # Errors
 ///
 /// Returns [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"` on
-/// any XDR encoding failure or `signers` empty.
+/// any XDR encoding failure.
 fn build_multi_signer_auth_payload_scval(
     signers: &[AuthPayloadSigner],
     context_rule_ids: &[ContextRuleId],
@@ -784,12 +727,6 @@ fn build_multi_signer_auth_payload_scval(
         stage: "auth_payload",
         redacted_reason: reason,
     };
-
-    if signers.is_empty() {
-        return Err(auth_payload_err(
-            "build_multi_signer_auth_payload_scval: signers must not be empty".to_owned(),
-        ));
-    }
 
     // Build (key, value) pairs, then sort by the key ScVal's canonical Ord.
     let mut keyed: Vec<(ScVal, ScVal)> = Vec::with_capacity(signers.len());
@@ -860,9 +797,8 @@ fn build_multi_signer_auth_payload_scval(
 /// collected into a single `AuthPayload` with N entries in the `signers` map,
 /// producing ONE `SorobanAuthorizationEntry` for the smart account contract.
 ///
-/// This is the multi-signer counterpart to [`complete_authorization_entry`]:
-/// single-signer callers use the existing function; the quorum path uses this
-/// one.
+/// This is the multi-signer counterpart to [`complete_authorization_entry`],
+/// the single-signer function; the quorum path uses this one.
 ///
 /// # On-chain authentication
 ///
@@ -875,17 +811,15 @@ fn build_multi_signer_auth_payload_scval(
 /// # Signers-map value choice
 ///
 /// The OpenZeppelin `authenticate(Delegated(addr))` path only calls
-/// `addr.require_auth_for_args((auth_digest,))` — it does NOT verify the Map value's
-/// `sig_data` parameter for the `Delegated` variant, so an empty-bytes placeholder
-/// would also pass. The real signature lives in the
+/// `addr.require_auth_for_args((auth_digest,))`; it does NOT verify the Map value's
+/// `sig_data` parameter for the `Delegated` variant. The real signature lives in the
 /// separate per-signer delegated G-key sub-auth-entry which the wallet emits at
 /// `authorization.rs::collect_group_entries`.
 ///
-/// The wallet stores the actual 64-byte Ed25519 signature here (not empty bytes) for
-/// audit-trail completeness — every byte sent on the wire is grep-able to the producing
-/// signer. Functionally both shapes pass `__check_auth`; storing the signature adds ~64 bytes
-/// per signer to the wire payload + chain XDR. This choice is intentional
-/// (audit-trail completeness over minimal wire size).
+/// The wallet stores the actual 64-byte Ed25519 signature here for
+/// audit-trail completeness: every byte sent on the wire is grep-able to the producing
+/// signer. Storing the signature adds ~64 bytes
+/// per signer to the wire payload + chain XDR.
 ///
 /// Consumes the manager's checked rule set. The account, network and rule IDs
 /// must match the entry, or `AuthEntryBindingMismatch` refuses before key access.
@@ -918,14 +852,19 @@ pub async fn complete_authorization_entry_multi_signer(
         partial,
         signers,
         None,
+        MULTI_SIGNER_KEY_READ_FAILED,
     )
     .await
 }
 
+/// The reason prefix of a failed `public_key()` call on the multi-signer path.
+pub(super) const MULTI_SIGNER_KEY_READ_FAILED: &str = "signer public_key fetch failed";
+
 /// [`complete_authorization_entry_multi_signer`] with each signer call
 /// bounded by `budget` when there is one, at [`SIGN_AUTH_DIGEST_STAGE`] (see
 /// [`sign_within_budget`]): a signature cut at the deadline is followed by no
-/// other signer's.
+/// other signer's. `public_key_failure` opens the reason of a failed
+/// `public_key()` call.
 ///
 /// # Errors
 ///
@@ -940,6 +879,7 @@ pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
     partial: PartialSorobanAuthorizationEntry,
     signers: &[&(dyn Signer + Send + Sync)],
     budget: Option<PreSubmitBudget>,
+    public_key_failure: &str,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
     checked_rules.check_binding(
         &partial.smart_account,
@@ -959,14 +899,14 @@ pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
     // Collect Delegated AuthPayload descriptors for all qualifying signers.
     // This is the homogeneous Delegated quorum path; the External-Ed25519 arm
     // is driven through `sign_with_ed25519_rule` /
-    // `complete_authorization_entry_mixed`.
+    // `collect_mixed_signer_entries_within_budget`.
     let mut descriptors: Vec<AuthPayloadSigner> = Vec::with_capacity(signers.len());
     for signer in signers {
         let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, signer.public_key())
             .await?
             .map_err(|e| SaError::AuthEntryConstructionFailed {
                 stage: "auth_payload",
-                redacted_reason: format!("signer public_key fetch failed: {e}"),
+                redacted_reason: format!("{public_key_failure}: {e}"),
             })?;
 
         gate.authorize(SigningRequest {
@@ -1077,14 +1017,13 @@ pub(crate) struct MixedSigner<'a> {
 ///   map, and each one gets a secondary G-key `SorobanAuthorizationEntry` (the
 ///   OZ `authenticate(Delegated)` branch calls
 ///   `addr.require_auth_for_args((auth_digest,))`, which the host requires an
-///   explicit entry for — `storage.rs:352-354`, SHA `a9c4216`).
+///   explicit entry for; `storage.rs:352-354`, SHA `a9c4216`).
 /// - **External-Ed25519** signers are keyed as
 ///   `Vec([Symbol("External"), Address(verifier), Bytes(pubkey32)])`, and the
 ///   signature value is **load-bearing**: the OZ `authenticate(External)` branch
 ///   verifies it inside `VerifierClient::verify` (`storage.rs:341-350`,
-///   SHA `a9c4216`). An External signer therefore gets **no** G-key sub-entry —
-///   building one would target a non-existent G-key address and is unnecessary
-///   because possession is already proven by the verifier-contract call.
+///   SHA `a9c4216`). An External signer therefore gets **no** G-key sub-entry:
+///   the verifier-contract call proves possession.
 ///
 /// The returned vector is `[smart_account_entry, delegated_g_key_entry*]`; its
 /// length is `1 + (number of Delegated signers)`.
@@ -1108,8 +1047,8 @@ pub(crate) struct MixedSigner<'a> {
 ///   `network_passphrase` names another network than `partial.network_id`
 ///   (`field` `"network_id"`).
 /// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"`
-///   when `signers` is empty, when any signer's `public_key()` /
-///   `sign_auth_digest()` fails, or on any XDR encoding failure.
+///   when any signer's `public_key()` / `sign_auth_digest()` fails, or on
+///   any XDR encoding failure.
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
@@ -1161,13 +1100,6 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
         &partial.context_rule_ids,
     )?;
     let digest = check_partial_against_passphrase(&partial, network_passphrase)?;
-
-    if signers.is_empty() {
-        return Err(SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: "collect_mixed_signer_entries: signers must not be empty".to_owned(),
-        });
-    }
 
     let auth_digest: [u8; 32] = *digest.as_bytes();
     let smart_account = partial.smart_account.clone();
@@ -1286,9 +1218,9 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 /// signer holds a raw ed25519 key, so it signs the auth digest directly with no
 /// UI ceremony, no bridge address, and no polling.
 ///
-/// It builds the pre-signature state via [`build_authorization_entry`] — which
+/// It builds the pre-signature state via [`build_authorization_entry`] (which
 /// runs the rule-ID / simulation-divergence checks that defend every signing
-/// path in this crate — then signs the `auth_digest` with the supplied ed25519
+/// path in this crate), then signs the `auth_digest` with the supplied ed25519
 /// capability and assembles the AuthPayload with the OZ `External` signers-map
 /// entry via the crate-internal mixed-signer collector. Because the signer is
 /// External, the returned set contains exactly the smart-account entry and NO
@@ -1296,7 +1228,7 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 ///
 /// The `signature_payload` fed to the OZ verifier is the raw 32-byte
 /// `auth_digest` (`storage.rs:346`, SHA `a9c4216`), so [`Signer::sign_auth_digest`]
-/// — which produces a raw ed25519 signature over exactly those 32 bytes — is the
+/// (which produces a raw ed25519 signature over exactly those 32 bytes) is the
 /// correct primitive.
 ///
 /// # Mainnet
@@ -1316,11 +1248,11 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 ///   `simulation.network_id` names mainnet.
 /// - [`SaError::AuthEntryBindingMismatch`]: `network_passphrase` names
 ///   another network than `simulation.network_id`.
-/// - [`SaError::RuleIdMismatch`] — `rule_ids` empty or misaligned with the
+/// - [`SaError::RuleIdMismatch`]: `rule_ids` empty or misaligned with the
 ///   simulation auth-context list.
-/// - [`SaError::SimulationDivergence`] — the simulation context diverges from
+/// - [`SaError::SimulationDivergence`]: the simulation context diverges from
 ///   the to-be-submitted envelope.
-/// - [`SaError::AuthEntryConstructionFailed`] — signing or XDR-encoding failure.
+/// - [`SaError::AuthEntryConstructionFailed`]: signing or XDR-encoding failure.
 #[allow(
     clippy::too_many_arguments,
     reason = "irreducible invocation (contract/fn/args/rule_ids) + simulation + envelope + \
@@ -1428,11 +1360,6 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
     network_passphrase: &str,
     budget: Option<PreSubmitBudget>,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
-    use stellar_xdr::{
-        AccountId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, PublicKey,
-        SorobanAddressCredentials, SorobanCredentials, Uint256,
-    };
-
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(SaError::MainnetWriteForbidden);
     }
@@ -1460,12 +1387,12 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
 
     // Compute the Soroban auth-entry signature_payload.
     let network_id = network_id_of(network_passphrase);
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id),
+    let preimage = soroban_authorization_preimage(
+        network_id,
         nonce,
         signature_expiration_ledger,
-        invocation: invocation.clone(),
-    });
+        invocation.clone(),
+    );
     let signature_payload = SorobanAuthPayload::from_preimage(&preimage)
         .map_err(|e| auth_payload_err(format!("delegated entry: signature_payload: {e}")))?;
 
@@ -1698,9 +1625,8 @@ pub(crate) async fn sign_within_budget<T>(
 /// the footprint".
 ///
 /// `budget` carries the collective pre-submit deadline `submit_signed_invoke`
-/// computes once at function entry (see [`PreSubmitBudget`]) — the re-fetch
-/// and re-simulate below are bounded against that same deadline, not a fresh
-/// per-call timeout.
+/// computes once at function entry (see [`PreSubmitBudget`]); the re-fetch
+/// and re-simulate below are bounded against that same deadline.
 #[allow(
     clippy::too_many_arguments,
     reason = "irreducible RPC + smart-account + auth-entry-list + source-account + \
@@ -1815,13 +1741,12 @@ pub(crate) async fn resimulate_with_signed_auth(
 /// [`crate::signing::divergence::EnvelopeContext`].
 ///
 /// These helpers exist because [`AuthorizationSimulation`] and the divergence
-/// context types are `#[non_exhaustive]` — adversarial fixture tests in
+/// context types are `#[non_exhaustive]`: adversarial fixture tests in
 /// `tests/` crates (separate compilation units) cannot construct them via
-/// struct literal.  Using these builders isolates the tests from future field
-/// additions.
+/// struct literal.
 ///
-/// Gated under `#[cfg(any(test, feature = "test-helpers", feature = "testnet-integration"))]` per
-/// Test-only public helpers must be feature-gated.
+/// The module compiles only in test builds and with the `test-helpers` or
+/// `testnet-integration` feature, so release builds do not carry the fixtures.
 #[cfg(any(test, feature = "test-helpers", feature = "testnet-integration"))]
 pub mod test_helpers {
     use sha2::{Digest as _, Sha256};
@@ -1849,10 +1774,10 @@ pub mod test_helpers {
     ///
     /// # Arguments
     ///
-    /// * `passphrase` — Stellar network passphrase (e.g.
+    /// * `passphrase`: Stellar network passphrase (e.g.
     ///   `"Test SDF Network ; September 2015"`).
-    /// * `chain_id` — CAIP-2 chain ID (e.g. `"stellar:testnet"`).
-    /// * `rule_ids` — context-rule IDs for the simulated context.
+    /// * `chain_id`: CAIP-2 chain ID (e.g. `"stellar:testnet"`).
+    /// * `rule_ids`: context-rule IDs for the simulated context.
     #[must_use]
     pub fn baseline_authorization_simulation(
         passphrase: &str,
@@ -1983,6 +1908,7 @@ mod tests {
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
     use stellar_agent_network::SignerDescriptor;
     use stellar_agent_network::signing::test_doubles::CountingSigner;
+    use stellar_xdr::HashIdPreimageSorobanAuthorization;
 
     /// A non-mainnet network other than testnet.
     const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
@@ -2168,36 +2094,6 @@ mod tests {
 
     // ── build_multi_signer_auth_payload_scval ────────────────────────────────
 
-    /// `build_multi_signer_auth_payload_scval` (called via `complete_authorization_entry_multi_signer`)
-    /// returns `AuthEntryConstructionFailed` when the signers slice is empty.
-    #[test]
-    fn multi_signer_auth_payload_empty_signers_returns_error() {
-        let rule_ids = vec![ContextRuleId::new(7)];
-        let empty: &[AuthPayloadSigner] = &[];
-        let err = build_multi_signer_auth_payload_scval(empty, &rule_ids).unwrap_err();
-
-        assert!(
-            matches!(
-                err,
-                SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    ..
-                }
-            ),
-            "expected AuthEntryConstructionFailed(auth_payload), got: {err:?}"
-        );
-        let SaError::AuthEntryConstructionFailed {
-            redacted_reason, ..
-        } = &err
-        else {
-            unreachable!()
-        };
-        assert!(
-            redacted_reason.contains("signers must not be empty"),
-            "reason must mention signers-empty, got: {redacted_reason}"
-        );
-    }
-
     /// `build_multi_signer_auth_payload_scval` with a single signer produces the
     /// canonical two-entry outer Map shape with `context_rule_ids` and `signers`
     /// keys in alphabetical order and the signer bytes of the correct length.
@@ -2277,7 +2173,7 @@ mod tests {
         let sig_hi = [0x02u8; 64];
         let rule_ids = vec![ContextRuleId::new(3)];
 
-        // Supply in reversed order — hi before lo.
+        // Supply in reversed order: hi before lo.
         let scval = build_multi_signer_auth_payload_scval(
             &[
                 AuthPayloadSigner::Delegated {
@@ -2950,7 +2846,7 @@ mod tests {
             "key_data must be the raw pubkey"
         );
 
-        // Value: Bytes(64) — the raw ed25519 signature over auth_digest.
+        // Value: Bytes(64), the raw ed25519 signature over auth_digest.
         let ScVal::Bytes(ScBytes(sig_bytesm)) = &signers_map[0].val else {
             panic!("signer val must be Bytes")
         };
@@ -2975,7 +2871,7 @@ mod tests {
         let verifier = contract_address(0xAB);
         let (ext_pk, ext_sig) = ed25519_signature_over([0x06u8; 32], &auth_digest);
         // Delegated pubkey chosen high (0xff..) to prove ordering is by tag,
-        // not by pubkey bytes — a pubkey-only sort could otherwise misorder.
+        // not by pubkey bytes.
         let del_pk = [0xffu8; 32];
         let del_sig = [0x01u8; 64];
         let rule_ids = vec![ContextRuleId::new(9)];
@@ -3245,7 +3141,7 @@ mod tests {
 
     /// A deadline that has already elapsed before the future is polled
     /// surfaces `SaError::AuthEntryConstructionFailed { stage: "auth_payload" }`
-    /// with the stage description and configured budget in the message —
+    /// with the stage description and configured budget in the message,
     /// never the inner future's own `Ok`/`Err` outcome.
     #[tokio::test]
     async fn bound_pre_submit_stage_times_out_when_deadline_already_elapsed() {
@@ -4249,8 +4145,9 @@ mod tests {
         use crate::managers::rules::event_reason_tests::{
             RPC30_ERROR, busy_replies, read_only_server, refusal_result, rpc30_events,
         };
+        use stellar_agent_network::retry::SIMULATE_BUSY_ATTEMPTS;
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
-        for busy in [1, 4] {
+        for busy in [1, u64::from(SIMULATE_BUSY_ATTEMPTS)] {
             let server =
                 read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
             busy_replies(&server, busy).await;
@@ -4280,7 +4177,99 @@ mod tests {
             }
             assert_eq!(
                 stellar_agent_test_support::rpc_request_count(&server, "simulateTransaction").await,
-                if busy == 1 { 2 } else { 4 }
+                if busy == 1 {
+                    2
+                } else {
+                    SIMULATE_BUSY_ATTEMPTS as usize
+                }
+            );
+        }
+    }
+
+    /// A signer whose key cannot be read; every other call is unreachable.
+    struct KeylessSigner;
+
+    #[async_trait::async_trait]
+    impl Signer for KeylessSigner {
+        async fn sign_tx_payload(
+            &self,
+            _: &stellar_agent_network::signing::TxSigningPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_auth_digest(
+            &self,
+            _: &SmartAccountAuthDigest,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_soroban_address_auth_payload(
+            &self,
+            _: &SorobanAuthPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_message(
+            &self,
+            _: &stellar_agent_network::signing::MessagePayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_webauthn_assertion(
+            &self,
+            _: &SmartAccountAuthDigest,
+            _: &[u8],
+        ) -> Result<stellar_agent_network::WebAuthnAssertion, stellar_agent_core::error::WalletError>
+        {
+            unreachable!("the key read fails first")
+        }
+        async fn public_key(
+            &self,
+        ) -> Result<stellar_strkey::ed25519::PublicKey, stellar_agent_core::error::WalletError>
+        {
+            Err(stellar_agent_core::error::WalletError::Auth(
+                stellar_agent_core::error::AuthError::SignerKindMismatch {
+                    signer_kind: "keyless",
+                    requested_primitive: "public_key",
+                },
+            ))
+        }
+    }
+
+    /// A failed key read refuses at stage `auth_payload`; the single-signer
+    /// path names it as failing before signing, the multi-signer path not.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_key_read_names_its_signing_path() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let partial = partial_on(TESTNET_PASSPHRASE);
+        let keyless: &(dyn Signer + Send + Sync) = &KeylessSigner;
+        let single = complete_authorization_entry(
+            &admission_fixture::gate(vec![]),
+            crate::submit::checked_rules_for_test(&partial),
+            partial.clone(),
+            keyless,
+        )
+        .await
+        .unwrap_err();
+        let multi = complete_authorization_entry_multi_signer(
+            &admission_fixture::gate(vec![]),
+            crate::submit::checked_rules_for_test(&partial),
+            partial,
+            &[keyless],
+        )
+        .await
+        .unwrap_err();
+        for (error, reason) in [
+            (single, "signer public_key fetch failed before signing: "),
+            (multi, "signer public_key fetch failed: "),
+        ] {
+            assert!(
+                matches!(&error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", redacted_reason } if redacted_reason.starts_with(reason)),
+                "{error:?}"
             );
         }
     }

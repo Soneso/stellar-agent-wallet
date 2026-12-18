@@ -1,11 +1,11 @@
-//! Credential manager — WebAuthn passkey enrollment, listing, deletion, and
+//! Credential manager: WebAuthn passkey enrollment, listing, deletion, and
 //! show for the Stellar agent wallet.
 //!
 //! # Overview
 //!
 //! `CredentialsManager` orchestrates the browser-handoff registration path
 //! for WebAuthn passkey enrollment. It does NOT perform
-//! signing — only registration.
+//! signing, only registration.
 //!
 //! ## Registration flow
 //!
@@ -67,7 +67,8 @@ use stellar_agent_core::approval::retry::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
 use stellar_agent_core::approval::store::{
-    ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, generate_csrf_token,
+    ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, WEBAUTHN_USER_HANDLE_LEN,
+    generate_csrf_token,
 };
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::approval::webauthn_registration::{
@@ -93,7 +94,7 @@ use stellar_agent_network::signing::{Signer as _, SmartAccountAuthDigest};
 /// Metadata stored per registered passkey credential.
 ///
 /// Persisted in `<passkeys_dir>/<profile>.toml` as a `[[credentials]]` array.
-/// No private-key bytes are ever stored here — only the public metadata
+/// No private-key bytes are ever stored here, only the public metadata
 /// returned by the WebAuthn registration ceremony.
 ///
 /// `credential_id_b64url` is stored in full because it is the canonical
@@ -104,7 +105,7 @@ use stellar_agent_network::signing::{Signer as _, SmartAccountAuthDigest};
 ///
 /// Existing required fields (`credential_name`, `credential_id_b64url`,
 /// `rp_id`, `transports`, `registered_at_unix_ms`) are always required for
-/// a non-corrupt registry entry — no `#[serde(default)]` on these.
+/// a non-corrupt registry entry; no `#[serde(default)]` on these.
 ///
 /// Additive fields added after the initial schema carry
 /// `#[serde(default)]` so that registries written before the field was
@@ -143,7 +144,7 @@ pub struct CredentialMetadata {
     pub registered_at_unix_ms: u64,
 
     /// Base64url-no-pad encoded uncompressed SEC1 P-256 public key
-    /// (`0x04 || X (32 bytes) || Y (32 bytes)`) — exactly 65 raw bytes,
+    /// (`0x04 || X (32 bytes) || Y (32 bytes)`), exactly 65 raw bytes,
     /// 87 base64url characters.
     ///
     /// Required for WebAuthn assertion verification. Populated at
@@ -162,7 +163,7 @@ impl std::fmt::Debug for CredentialMetadata {
     /// `"<first5>...<last5>"` to prevent the full credential ID from
     /// appearing in unstructured log output.
     ///
-    /// `public_key_sec1_b64` is omitted entirely — it is a public key but
+    /// `public_key_sec1_b64` is shown as `[redacted]`: it is a public key but
     /// contains sensitive operational data that should not appear in
     /// unstructured log output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -180,7 +181,7 @@ impl std::fmt::Debug for CredentialMetadata {
     }
 }
 
-/// Outcome of [`CredentialsManager::prepare_registration`] — the nonce
+/// Outcome of [`CredentialsManager::prepare_registration`]: the nonce
 /// and URL for the registration ceremony.
 ///
 /// Returned to the CLI so it can launch the browser and enter the polling
@@ -189,8 +190,8 @@ impl std::fmt::Debug for CredentialMetadata {
 /// # Debug redaction
 ///
 /// `Debug` is hand-implemented (not derived) to redact `nonce` to
-/// first-5-last-5 form to prevent sensitive data leaking into logs. The `url` field is omitted entirely
-/// because it embeds the nonce in the path component.
+/// first-5-last-5 form to prevent sensitive data leaking into logs. The `url` field is shown as
+/// a redacted placeholder because it embeds the nonce in the path component.
 #[non_exhaustive]
 pub struct RegistrationHandle {
     /// The approval nonce identifying this pending registration in the store.
@@ -206,8 +207,8 @@ pub struct RegistrationHandle {
 
 impl std::fmt::Debug for RegistrationHandle {
     /// Redacted `Debug` impl: `nonce` is shown as `"<first5>...<last5>"` to
-    /// prevent sensitive data leaking into logs. `url` is omitted because it embeds the nonce in the URL
-    /// path — displaying the URL would expose the nonce verbatim.
+    /// prevent sensitive data leaking into logs. `url` is shown as a redacted placeholder because it
+    /// embeds the nonce in the URL path.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RegistrationHandle")
             .field("nonce", &redact_first5_last5(&self.nonce))
@@ -227,13 +228,13 @@ impl std::fmt::Debug for RegistrationHandle {
 ///   Nothing is registered yet: the registration waits for
 ///   [`CredentialsManager::confirm_registration`] with the code the
 ///   registration page shows.
-/// - [`AddPasskeyOutcome::Timeout`] — the polling deadline elapsed before
+/// - [`AddPasskeyOutcome::Timeout`]: the polling deadline elapsed before
 ///   a `RegistrationInput` appeared.
-/// - [`AddPasskeyOutcome::UserCanceled`] — the approval store entry exists
+/// - [`AddPasskeyOutcome::UserCanceled`]: the approval store entry exists
 ///   with kind `RegisterPasskey` but carries an unexpected inner kind or other
 ///   state indicating the ceremony was aborted on the bridge side (distinct from
 ///   the nonce simply not being found).
-/// - [`AddPasskeyOutcome::EntryMissing`] — the nonce is no longer present in
+/// - [`AddPasskeyOutcome::EntryMissing`]: the nonce is no longer present in
 ///   the approval store (cleaned up, TTL-expired before the poll loop started,
 ///   or the bridge never saw the entry). This is a different condition from a
 ///   user-driven cancellation.
@@ -266,7 +267,7 @@ pub enum AddPasskeyOutcome {
     ///
     /// This occurs when the nonce has been cleaned up (TTL-expired) or the
     /// bridge never persisted the entry. Distinct from a user-driven
-    /// cancellation — the bridge did not reject the ceremony; the entry simply
+    /// cancellation: the bridge did not reject the ceremony; the entry simply
     /// does not exist.
     EntryMissing,
 }
@@ -333,13 +334,13 @@ pub enum UnconfirmedEnd {
 ///
 /// # Variant triggers
 ///
-/// - [`SignWithPasskeyOutcome::Signed`] — the bridge delivered a valid
+/// - [`SignWithPasskeyOutcome::Signed`]: the bridge delivered a valid
 ///   `AssertionInput` and `PasskeySignHandle::sign_webauthn_assertion`
 ///   returned a `WebAuthnAssertion`.
-/// - [`SignWithPasskeyOutcome::Timeout`] — the polling deadline elapsed.
-/// - [`SignWithPasskeyOutcome::UserCanceled`] — the approval store entry
+/// - [`SignWithPasskeyOutcome::Timeout`]: the polling deadline elapsed.
+/// - [`SignWithPasskeyOutcome::UserCanceled`]: the approval store entry
 ///   carries an unexpected inner state (bridge-side abort or kind mismatch).
-/// - [`SignWithPasskeyOutcome::EntryMissing`] — the nonce is not in the
+/// - [`SignWithPasskeyOutcome::EntryMissing`]: the nonce is not in the
 ///   store (TTL-expired or never persisted).
 ///
 /// # Examples
@@ -352,7 +353,7 @@ pub enum UnconfirmedEnd {
 ///         SignWithPasskeyOutcome::Signed { signature_bytes, credential_metadata } => {
 ///             // `signature_bytes` is the WebAuthn assertion to attach to the
 ///             // transaction's authorization entry (External-arm signing).
-///             // Do NOT log `signature_bytes` — it is a sensitive signing artifact.
+///             // Do NOT log `signature_bytes`: it is a sensitive signing artifact.
 ///             let _ = (signature_bytes, credential_metadata);
 ///         }
 ///         SignWithPasskeyOutcome::Timeout => {
@@ -380,7 +381,7 @@ pub enum SignWithPasskeyOutcome {
         /// This is the bytes the caller submits to
         /// `complete_authorization_entry` as the auth-entry signature.
         ///
-        /// Do NOT log these bytes at any level — they are a sensitive signing artifact.
+        /// Do NOT log these bytes at any level: they are a sensitive signing artifact.
         signature_bytes: stellar_agent_network::signing::WebAuthnAssertion,
         /// The credential metadata resolved from the passkeys registry.
         ///
@@ -458,7 +459,7 @@ pub enum CredentialsError {
         detail: String,
     },
 
-    /// The bridge could not be shut down cleanly (non-fatal — logged as warning).
+    /// The bridge could not be shut down cleanly (non-fatal, logged as warning).
     #[error("bridge shutdown error: {detail}")]
     BridgeShutdown {
         /// Human-readable description of the bridge shutdown error.
@@ -536,10 +537,10 @@ pub enum CredentialsError {
     ///
     /// Wraps the [`crate::SaError`] of the rule locks, the baseline reads and
     /// the signer-set comparisons:
-    /// - `SaError::SignerSetDiverged` — on-chain state mismatches audit-log baseline.
-    /// - `SaError::SignerSetMissingBaseline` — no audit-log baseline exists for the rule.
-    /// - `SaError::NetworkRpcDivergence` — primary and secondary RPC disagree.
-    /// - `SaError::AuditLog` — audit-log integrity violation.
+    /// - `SaError::SignerSetDiverged`: on-chain state mismatches audit-log baseline.
+    /// - `SaError::SignerSetMissingBaseline`: no audit-log baseline exists for the rule.
+    /// - `SaError::NetworkRpcDivergence`: primary and secondary RPC disagree.
+    /// - `SaError::AuditLog`: audit-log integrity violation.
     /// - `SaError::AuthEntryConstructionFailed` at stage `rule_lock`,
     ///   `baseline_read` or `signer_set_compare`: a lock was not acquired, or
     ///   the deadline elapsed, within the manager's timeout.
@@ -562,15 +563,15 @@ pub enum CredentialsError {
     /// Wraps [`crate::SaError`] variants from
     /// `managers::verifiers::verify_pinned_verifier_against_chain` or
     /// `verify_pinned_policy_against_chain`:
-    /// - `SaError::VerifierHashDrift` — live verifier wasm hash differs from pin.
-    /// - `SaError::PolicyHashDrift` — live policy wasm hash differs from pin.
-    /// - `SaError::NetworkRpcDivergence` — RPCs disagreed before drift check ran.
-    /// - `SaError::AuditLog` — audit-log integrity violation during pin read.
+    /// - `SaError::VerifierHashDrift`: live verifier wasm hash differs from pin.
+    /// - `SaError::PolicyHashDrift`: live policy wasm hash differs from pin.
+    /// - `SaError::NetworkRpcDivergence`: RPCs disagreed before drift check ran.
+    /// - `SaError::AuditLog`: audit-log integrity violation during pin read.
     ///
     /// The WebAuthn ceremony is aborted BEFORE any `bridge_local_addr` I/O.
     /// The audit log emits `SaVerifierHashDrift` / `SaPolicyHashDrift` BEFORE
     /// this error is returned and BEFORE the `PasskeyAssertion` result tag row
-    /// is written — forensic evidence is preserved even on abort.
+    /// is written, so forensic evidence is preserved even on abort.
     ///
     #[error("wasm hash drift check refused passkey signing: {source}")]
     WasmHashDrift {
@@ -595,7 +596,7 @@ pub enum CredentialsError {
     ///
     /// Distinct from [`CredentialsError::WasmHashDrift`] (which indicates
     /// actual drift was detected): this variant indicates the drift check could
-    /// not run at all — for example, because the on-chain rule was not found or
+    /// not run at all, for example because the on-chain rule was not found or
     /// an RPC error occurred while fetching the rule's verifier/policy addresses.
     /// It also carries `SaError::PinnedPolicyAbsent`, the refusal of a rule
     /// whose pin record holds policy pins while the rule has no policy on
@@ -609,7 +610,7 @@ pub enum CredentialsError {
     /// No `SaVerifierHashDrift` / `SaPolicyHashDrift` audit row is emitted
     /// (the infrastructure failure is what is being reported, not a hash
     /// mismatch).  The `PasskeyAssertion` result tag is
-    /// `"failure:drift_check_unavailable"` (eleventh class).
+    /// `"failure:drift_check_unavailable"`.
     ///
     #[error("drift-check infrastructure unavailable; signing refused (fail-closed): {source}")]
     DriftCheckUnavailable {
@@ -787,10 +788,10 @@ struct RegistryFile {
 /// `PendingApprovalStore`. The shared handle is an
 /// `Option<Arc<tokio::sync::Mutex<PendingApprovalStore>>>`:
 ///
-/// - `Some(_)` — for the `add-passkey` flow where the manager shares the
+/// - `Some(_)`: for the `add-passkey` flow where the manager shares the
 ///   same `Arc` as the bridge. All approval-store operations acquire the
 ///   tokio mutex and never re-open the store.
-/// - `None` — for read-only subcommands (`list`, `show`, `delete`, `is_empty`)
+/// - `None`: for read-only subcommands (`list`, `show`, `delete`, `is_empty`)
 ///   that never touch the approval store. The OS-level advisory file lock is
 ///   NOT acquired in this mode, so concurrent `add-passkey` invocations are
 ///   not blocked by background `list`/`show`/`delete` calls.
@@ -805,6 +806,7 @@ struct RegistryFile {
 /// held for the lifetime of the single shared store; intra-process concurrency
 /// is mediated by the tokio mutex alone.
 ///
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct CredentialsManager {
     /// Directory that holds per-profile passkeys registry TOML files.
@@ -819,7 +821,7 @@ pub struct CredentialsManager {
     /// `prepare_registration` and `poll_registration`.
     ///
     /// `None`: for read-only operations (`list`, `show`, `delete`,
-    /// `is_empty`) — the OS-level file lock is not held.
+    /// `is_empty`); the OS-level file lock is not held.
     pub approval_store: Option<Arc<Mutex<PendingApprovalStore>>>,
     /// Polling interval for [`CredentialsManager::poll_registration`].
     pub poll_interval: Duration,
@@ -844,18 +846,6 @@ impl std::fmt::Debug for CredentialsManager {
     }
 }
 
-impl Clone for CredentialsManager {
-    fn clone(&self) -> Self {
-        Self {
-            passkeys_dir: self.passkeys_dir.clone(),
-            profile_name: self.profile_name.clone(),
-            rp_id: self.rp_id.clone(),
-            approval_store: self.approval_store.clone(),
-            poll_interval: self.poll_interval,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Sec1Fault {
     Missing,
@@ -864,7 +854,33 @@ enum Sec1Fault {
     Marker,
 }
 
-fn decode_sec1(b64url: &str) -> Result<[u8; 65], Sec1Fault> {
+/// The default interval at which [`CredentialsManager`] polls the approval
+/// store during a ceremony.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The loopback URL of a bridge ceremony page,
+/// `http://localhost:<port>/<route>/<nonce>`.
+///
+/// The host is `localhost`, not the bridge's bound IP, so the browser origin
+/// matches the RP-ID `"localhost"` (WebAuthn Level 2 §5.1.2); Chromium
+/// refuses the IP literal `127.0.0.1` as an RP-ID. The nonce is
+/// base64url-no-pad (RFC 4648 §5), which is URL-path-safe, so it goes into
+/// the path as is and matches the bridge's exact-string `Path(nonce)` lookup.
+fn ceremony_url(bridge_addr: SocketAddr, route: &str, nonce: &str) -> String {
+    let port = bridge_addr.port();
+    let url = format!("http://localhost:{port}/{route}/{nonce}");
+    // Checks that the host of the format string is on the loopback allowlist.
+    debug_assert!(
+        is_loopback_http_url(&url),
+        "constructed URL not loopback-bound: {url}"
+    );
+    url
+}
+
+/// The first byte of an uncompressed SEC1 point (ANSI X9.62 §4.3.6).
+const SEC1_UNCOMPRESSED_POINT_PREFIX: u8 = 0x04;
+
+fn decode_sec1(b64url: &str) -> Result<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN], Sec1Fault> {
     if b64url.is_empty() {
         return Err(Sec1Fault::Missing);
     }
@@ -872,8 +888,9 @@ fn decode_sec1(b64url: &str) -> Result<[u8; 65], Sec1Fault> {
         .decode(b64url)
         .map_err(|_| Sec1Fault::Base64Url)?;
     let got = bytes.len();
-    let key: [u8; 65] = bytes.try_into().map_err(|_| Sec1Fault::Length { got })?;
-    if key[0] != 0x04 {
+    let key: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] =
+        bytes.try_into().map_err(|_| Sec1Fault::Length { got })?;
+    if key[0] != SEC1_UNCOMPRESSED_POINT_PREFIX {
         return Err(Sec1Fault::Marker);
     }
     Ok(key)
@@ -882,12 +899,9 @@ fn decode_sec1(b64url: &str) -> Result<[u8; 65], Sec1Fault> {
 /// Decode and validate a SEC1-uncompressed P-256 public key from base64url.
 ///
 /// Returns the validated 65-byte array on success. Used by both
-/// `public_key_sec1_for_credential_id` (Layer 7 bridge keyring lookup) and
-/// `sign_with_passkey_rule` (signer-session approval entry construction);
-/// extracting the shared validation keeps both sites in lockstep for any
-/// future format tightening (e.g. an explicit point-on-curve check).
-///
-/// Shared SEC1 validation helper, keeping both call sites in lockstep.
+/// `public_key_sec1_for_credential_id` (bridge keyring lookup) and
+/// `sign_with_passkey_rule` (signer-session approval entry construction), so
+/// both sites apply one validation.
 ///
 /// # Errors
 ///
@@ -895,7 +909,10 @@ fn decode_sec1(b64url: &str) -> Result<[u8; 65], Sec1Fault> {
 /// - [`CredentialsError::MalformedPublicKey`] when the base64url decode
 ///   fails, the decoded length is not exactly 65 bytes, OR byte 0 is not
 ///   the SEC1 uncompressed-point marker (`0x04` per ANSI X9.62 §4.3.6).
-fn decode_validated_sec1(name: &str, b64url: &str) -> Result<[u8; 65], CredentialsError> {
+fn decode_validated_sec1(
+    name: &str,
+    b64url: &str,
+) -> Result<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN], CredentialsError> {
     decode_sec1(b64url).map_err(|fault| {
         let reason = match fault {
             Sec1Fault::Missing => {
@@ -986,7 +1003,7 @@ impl CredentialsManager {
     /// Constructs a `CredentialsManager` with an explicit shared approval store.
     ///
     /// The `approval_store` `Arc` MUST be the same one passed to
-    /// `start_bridge_register_only` / `start_bridge_with_pubkey_lookup` — sharing a single in-process store instance avoids
+    /// `start_bridge_register_only` / `start_bridge_with_pubkey_lookup`; sharing a single in-process store instance avoids
     /// OS-level file-lock contention between the bridge and the manager.
     ///
     /// Pass `None` when the manager will only be used for read-only operations
@@ -1009,7 +1026,7 @@ impl CredentialsManager {
             profile_name: profile_name.into(),
             rp_id: rp_id.into(),
             approval_store,
-            poll_interval: Duration::from_millis(500),
+            poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
 
@@ -1026,7 +1043,7 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::StateDirUnavailable`] — the platform directories
+    /// - [`CredentialsError::StateDirUnavailable`]: the platform directories
     ///   library cannot determine the OS-conventional passkeys path.
     ///
     /// # Examples
@@ -1054,7 +1071,7 @@ impl CredentialsManager {
     /// Intended for use from the `add-passkey` subcommand when a shared store
     /// already exists and the caller wants a self-contained manager. In the
     /// production `add-passkey` flow the CLI opens the store once and passes
-    /// the same `Arc` to both `start_bridge_register_only` / `start_bridge_with_pubkey_lookup` and `CredentialsManager::new` —
+    /// the same `Arc` to both `start_bridge_register_only` / `start_bridge_with_pubkey_lookup` and `CredentialsManager::new`;
     /// use that path instead.
     ///
     /// For operations that do not need the approval store (`list`, `show`,
@@ -1062,9 +1079,9 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::StateDirUnavailable`] — the platform directories
+    /// - [`CredentialsError::StateDirUnavailable`]: the platform directories
     ///   library cannot determine the OS-conventional paths.
-    /// - [`CredentialsError::ApprovalStore`] — the approval store cannot be
+    /// - [`CredentialsError::ApprovalStore`]: the approval store cannot be
     ///   opened (IO error or advisory lock conflict).
     pub fn from_defaults_for_registration(
         profile_name: impl Into<String>,
@@ -1231,7 +1248,7 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::NotFound`] — no credential with `name` exists.
+    /// - [`CredentialsError::NotFound`]: no credential with `name` exists.
     /// - [`CredentialsError`] variants on I/O or parse failure.
     ///
     /// # Examples
@@ -1267,7 +1284,7 @@ impl CredentialsManager {
     pub fn public_key_sec1_for_credential_id(
         &self,
         credential_id: &[u8],
-    ) -> Result<Option<[u8; 65]>, CredentialsError> {
+    ) -> Result<Option<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]>, CredentialsError> {
         let credential_id_b64url = URL_SAFE_NO_PAD.encode(credential_id);
         let registry = self.load_registry()?;
         let Some(metadata) = registry
@@ -1287,7 +1304,7 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::NotFound`] — no credential with `name` exists.
+    /// - [`CredentialsError::NotFound`]: no credential with `name` exists.
     /// - [`CredentialsError`] variants on I/O or serialisation failure.
     pub fn delete(&self, name: &str) -> Result<(), CredentialsError> {
         let mut registry = self.load_registry()?;
@@ -1327,19 +1344,19 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::ApprovalStoreUnavailable`] — the manager was
+    /// - [`CredentialsError::ApprovalStoreUnavailable`]: the manager was
     ///   constructed without an approval store (e.g. via
     ///   [`CredentialsManager::from_defaults_readonly`]).
-    /// - [`CredentialsError::InvalidName`] — `credential_name` fails naming rules.
-    /// - [`CredentialsError::DuplicateName`] — a credential with this name already exists.
-    /// - [`CredentialsError::ApprovalStore`] — store insert or persist failed.
+    /// - [`CredentialsError::InvalidName`]: `credential_name` fails naming rules.
+    /// - [`CredentialsError::DuplicateName`]: a credential with this name already exists.
+    /// - [`CredentialsError::ApprovalStore`]: store insert or persist failed.
     pub async fn prepare_registration(
         &self,
         credential_name: &str,
         bridge_addr: SocketAddr,
         nominal_smart_account: Option<&str>,
     ) -> Result<RegistrationHandle, CredentialsError> {
-        // Require approval store — read-only managers cannot prepare registrations.
+        // Require approval store: read-only managers cannot prepare registrations.
         let approval_store = self
             .approval_store
             .as_ref()
@@ -1360,7 +1377,7 @@ impl CredentialsManager {
 
         // Generate CSRF token + user handle.
         let csrf_token = generate_csrf_token();
-        let mut user_handle = [0u8; 32];
+        let mut user_handle = [0u8; WEBAUTHN_USER_HANDLE_LEN];
         OsRng.fill_bytes(&mut user_handle);
 
         let process_uid = stellar_agent_core::approval::user_id::process_uid_for_attestation()
@@ -1407,40 +1424,15 @@ impl CredentialsManager {
                     detail: e.to_string(),
                 })?;
         }
-        // Guard released here — bridge can now observe the pending entry.
+        // Guard released here: the bridge can now observe the pending entry.
 
-        // Build the registration URL.
-        //
-        // The approval nonce is already base64url-no-pad (RFC 4648 §5):
-        // alphabet `[A-Za-z0-9_-]` is URL-path-safe by construction, so no
-        // re-encoding is required. Hex-encoding the ASCII bytes of a
-        // URL-safe string would produce a 44-char hex blob that never matches
-        // the bridge's exact-string `Path(nonce)` lookup in `register_get`.
-        //
-        // The hex-encoding defence-in-depth applies to operator-supplied
-        // URL components or raw byte arrays — NOT to the approval nonce, which is
-        // generated by this process and is URL-path-safe by its base64url
-        // construction.
-        //
-        // Use `localhost:<port>` rather than `127.0.0.1:<port>` so the
-        // browser origin matches the RP-ID `"localhost"` per WebAuthn Level 2
-        // §5.1.2.  The bridge middleware accepts both Host values; the URL
-        // rewrite matters only when a WebAuthn-capable browser drives the page.
-        // Direct-HTTP test callers (integration_callbacks.rs) may still use
-        // 127.0.0.1 URLs — those tests never involve the browser's WebAuthn API.
-        let port = bridge_addr.port();
-        let url = format!("http://localhost:{port}/register/{nonce}");
-        // Refactor-protection: the format-string literal `"localhost"` makes this
-        // assertion structurally true today. The assertion catches a future
-        // refactor that swaps the host literal (e.g. to `127.0.0.1` or to `rp_id`)
-        // for one that resolves outside the loopback allowlist.
-        debug_assert!(
-            is_loopback_http_url(&url),
-            "constructed URL not loopback-bound: {url}"
-        );
+        // The bridge middleware accepts both `localhost` and `127.0.0.1` Host
+        // values; the `localhost` URL matters when a WebAuthn-capable browser
+        // drives the page.
+        let url = ceremony_url(bridge_addr, "register", &nonce);
 
         // Diagnostic hint if rp_id does not match "localhost" on a
-        // loopback-bound bridge — a real Chromium browser would reject the ceremony
+        // loopback-bound bridge: a Chromium browser rejects the ceremony
         // with SecurityError (WebAuthn-2 §5.1.2 requires rpId ≡ origin hostname).
         if bridge_addr.ip().is_loopback() && self.rp_id != "localhost" {
             warn!(
@@ -1477,7 +1469,7 @@ impl CredentialsManager {
     ///
     /// # Errors
     ///
-    /// - [`CredentialsError::ApprovalStoreUnavailable`] — the manager was
+    /// - [`CredentialsError::ApprovalStoreUnavailable`]: the manager was
     ///   constructed without an approval store (e.g. via
     ///   [`CredentialsManager::from_defaults_readonly`]).
     /// - [`CredentialsError::ApprovalStore`]: the entry holds a recorded
@@ -1489,8 +1481,8 @@ impl CredentialsManager {
         deadline: Instant,
         audit_writer: &mut AuditWriter,
     ) -> Result<AddPasskeyOutcome, CredentialsError> {
-        // Require approval store — read-only managers cannot poll registrations.
-        let _store_check = self
+        // Require approval store: read-only managers cannot poll registrations.
+        let store = self
             .approval_store
             .as_ref()
             .ok_or(CredentialsError::ApprovalStoreUnavailable)?;
@@ -1503,7 +1495,7 @@ impl CredentialsManager {
             }
 
             if let Some(outcome) = self
-                .check_store_for_registration(nonce, credential_name, deadline, audit_writer)
+                .check_store_for_registration(store, nonce, credential_name, deadline, audit_writer)
                 .await?
             {
                 return Ok(outcome);
@@ -1530,25 +1522,14 @@ impl CredentialsManager {
     /// recorded `RegistrationInput` (staged as a [`PendingPasskeyRegistration`]
     /// under `deadline`, nothing written), `Ok(None)` if still pending, or an
     /// error on failure.
-    ///
-    /// Callers MUST only invoke this method after verifying that
-    /// `self.approval_store` is `Some`; `poll_registration` enforces this at
-    /// its entry point before entering the loop.
     async fn check_store_for_registration(
         &self,
+        store: &Arc<Mutex<PendingApprovalStore>>,
         nonce: &str,
         credential_name: &str,
         deadline: Instant,
         audit_writer: &mut AuditWriter,
     ) -> Result<Option<AddPasskeyOutcome>, CredentialsError> {
-        // Require approval store. This is a private method called only from
-        // `poll_registration`, which has already verified `Some(_)` at its
-        // entry point. The error path here is a defense-in-depth guard.
-        let store = self
-            .approval_store
-            .as_ref()
-            .ok_or(CredentialsError::ApprovalStoreUnavailable)?;
-
         // Acquire the tokio mutex, clone what we need, and release immediately.
         // We never hold the mutex across I/O (persist_registry) or async sleeps.
         let entry_opt = {
@@ -1557,9 +1538,9 @@ impl CredentialsManager {
         };
 
         let Some(entry) = entry_opt else {
-            // Nonce not found — may have been cleaned up (TTL-expired) or the
+            // Nonce not found: it may have been cleaned up (TTL-expired) or the
             // entry was never persisted by the bridge. This is distinct from a
-            // user-driven cancellation — the entry simply does not exist.
+            // user-driven cancellation; the entry simply does not exist.
             warn!("registration nonce not found in store");
             self.emit_audit_best_effort(audit_writer, credential_name, "", "entry_missing");
             return Ok(Some(AddPasskeyOutcome::EntryMissing));
@@ -1609,11 +1590,11 @@ impl CredentialsManager {
                 registration_input: None,
                 ..
             } => {
-                // Still pending — release and continue polling.
+                // Still pending: release and continue polling.
                 Ok(None)
             }
             _ => {
-                // Kind mismatch — unexpected; treat as user-cancelled.
+                // Kind mismatch: unexpected; treat as user-cancelled.
                 warn!("approval store entry has unexpected kind");
                 self.emit_audit_best_effort(audit_writer, credential_name, "", "user_canceled");
                 Ok(Some(AddPasskeyOutcome::UserCanceled))
@@ -1733,15 +1714,14 @@ impl CredentialsManager {
             UnconfirmedEnd::Expired => "confirmation_expired",
             UnconfirmedEnd::Canceled => "confirmation_canceled",
         };
+        let credential_id_b64url = pending.credential_id_b64url();
         let PendingPasskeyRegistration {
-            credential_name,
-            credential_id,
-            ..
+            credential_name, ..
         } = pending;
         self.emit_audit_best_effort(
             audit_writer,
             &credential_name,
-            &URL_SAFE_NO_PAD.encode(credential_id),
+            &credential_id_b64url,
             status,
         );
     }
@@ -1751,7 +1731,7 @@ impl CredentialsManager {
     /// `credential_id_b64url` must be provided so the
     /// `AuditEntry` constructor can apply first-5-last-5 redaction internally.
     /// Pass `""` for non-success outcomes where no credential ID is available;
-    /// the constructor substitutes a fixed placeholder in that case.
+    /// `emit_audit` substitutes a fixed placeholder in that case.
     ///
     /// # Errors
     ///
@@ -1770,7 +1750,7 @@ impl CredentialsManager {
 
         // Use an unambiguous sentinel for empty credential IDs (non-success paths).
         // The sentinel `"<no-credential-id>"` (18 chars) is long enough that
-        // `redact_first5_last5` applies, yielding `"<no-c...-id>"`. The `<`
+        // `redact_first5_last5` applies, yielding `"<no-c...l-id>"`. The `<`
         // and `>` markers are NOT valid base64url characters, so the output
         // is visually distinct from any real credential redaction. Audit-log
         // analysts can unambiguously distinguish "no credential available"
@@ -1886,24 +1866,24 @@ impl CredentialsManager {
     /// - [`CredentialsError::AuthEntryInvalid`]: `partial` fails
     ///   [`crate::managers::auth_entry::PartialSorobanAuthorizationEntry::validate`]
     ///   otherwise; refused at entry like the mainnet case.
-    /// - [`CredentialsError::ApprovalStoreUnavailable`] — the manager was
+    /// - [`CredentialsError::ApprovalStoreUnavailable`]: the manager was
     ///   constructed without an approval store (read-only path).
-    /// - [`CredentialsError::NotFound`] — no credential with `credential_name`.
-    /// - [`CredentialsError::MissingPublicKey`] — the credential record has an
+    /// - [`CredentialsError::NotFound`]: no credential with `credential_name`.
+    /// - [`CredentialsError::MissingPublicKey`]: the credential record has an
     ///   empty `public_key_sec1_b64` field; delete and re-register to obtain
     ///   the public key.
-    /// - [`CredentialsError::MalformedPublicKey`] — `public_key_sec1_b64` is
+    /// - [`CredentialsError::MalformedPublicKey`]: `public_key_sec1_b64` is
     ///   present but fails base64url decoding, is not 65 bytes, or is missing
     ///   the `0x04` uncompressed-point marker; delete and re-register.
-    /// - [`CredentialsError::ApprovalStore`] — store insert failed.
-    /// - [`CredentialsError::Signing`] — `sign_webauthn_assertion` returned an
+    /// - [`CredentialsError::ApprovalStore`]: store insert failed.
+    /// - [`CredentialsError::Signing`]: `sign_webauthn_assertion` returned an
     ///   error; the inner error message is redacted to prevent sensitive data leaking into logs.
     /// - [`CredentialsError::SignerSetDivergence`]: the per-signing signer-set
     ///   check fired (a rule lock not acquired, a missing baseline, an
     ///   audit-log integrity failure, an on-chain signer-set mismatch, RPC
     ///   disagreement, or the deadline elapsing); the browser window is never
     ///   opened.
-    /// - [`CredentialsError::DiversificationRequired`] — the diversification
+    /// - [`CredentialsError::DiversificationRequired`]: the diversification
     ///   enforce-default trigger fired: the rule references a single verifier
     ///   wasm hash and the policy criteria is high-value or `Undetermined`.
     ///   Pass `accept_single_verifier = true` to bypass; that path emits a
@@ -1976,17 +1956,17 @@ impl CredentialsManager {
         // Audit emission must fire on EVERY terminal path,
         // including early-exit errors that propagate before `poll_signing` is
         // called.  Pattern: delegate the signing pipeline to an inner helper that
-        // uses `?` freely and always returns `(result, credential_id_b64url,
-        // rp_id)` in a tuple regardless of success or failure.  The outer fn
-        // captures the tuple, derives the result tag, emits audit unconditionally,
-        // then propagates the inner result.
+        // always returns `(result, credential_id_b64url, rp_id,
+        // divergence_request_id)` in a tuple regardless of success or failure.
+        // The outer fn captures the tuple, derives the result tag, emits audit
+        // unconditionally, then propagates the inner result.
         //
         // On early-exit paths (before `show()` succeeds) `credential_id_b64url`
         // and `rp_id` are unavailable; the inner fn yields `""` for both, which
-        // the `AuditEntry::new_passkey_assertion` constructor accepts — the `""`
+        // the `AuditEntry::new_passkey_assertion` constructor accepts; the `""`
         // sentinel is the documented convention for non-success paths where the
         // field is unavailable.
-        let auth_digest_hex = encode_auth_digest_hex(digest.as_bytes());
+        let auth_digest_hex = hex::encode(digest.as_bytes());
         let signed_at_unix_ms = unix_now_ms();
 
         // Writer-sharing details live in the function rustdoc above; keep the
@@ -1994,10 +1974,9 @@ impl CredentialsManager {
         let audit_writer_arc: Arc<std::sync::Mutex<AuditWriter>> = signers_manager.audit_writer();
 
         // The inner fn returns a 4-tuple; the 4th element is the
-        // divergence_request_id when the failure is SignerSetDivergence, so
-        // emit_signing_audit can share that ID with the SaSignerSetDiverged
-        // audit row the signer-set comparison writes (forensic correlation
-        // invariant).
+        // divergence_request_id when the diversification gate or the rule
+        // checks refused, so emit_signing_audit can share that ID with the
+        // rows those checks write (forensic correlation invariant).
         //
         // accept_single_verifier is threaded into the inner fn so
         // the diversification check can emit SaVerifierDiversificationOverride
@@ -2009,8 +1988,6 @@ impl CredentialsManager {
                 smart_account,
                 &digest,
                 rule_ids,
-                // Clone preserves signers_manager for emit_signing_audit below
-                // Arc clone is O(1).
                 signers_manager.clone(),
                 bridge_local_addr,
                 timeout,
@@ -2039,29 +2016,14 @@ impl CredentialsManager {
             Err(CredentialsError::VerifierStatusRefused { .. }) => {
                 "failure:verifier_status_refused"
             }
-            // Verifier or policy wasm-hash drift check fired before the WebAuthn ceremony.
-            // The result tag distinguishes:
-            //   - "failure:verifier_hash_drift" — verifier drift detected
-            //     (inner SaError::VerifierHashDrift; paired SaVerifierHashDrift audit row).
-            //   - "failure:policy_hash_drift"   — policy drift detected
-            //     (inner SaError::PolicyHashDrift; paired SaPolicyHashDrift audit row).
-            //   - "failure:drift_check_unavailable" — drift check
-            //     infrastructure unavailable (all other inner SaError variants — no
-            //     drift audit row was emitted).
-            //
-            // CredentialsError::WasmHashDrift is only constructed by
-            // drift_err_route() when inner is SaError::VerifierHashDrift or
-            // SaError::PolicyHashDrift — both cases that emitted a drift audit row.
-            // Infrastructure failures are routed to DriftCheckUnavailable by drift_err_route().
-            // The `_` catch-all below is defensive for future variants; it should be
-            // unreachable given drift_err_route() routing.
+            // Verifier or policy wasm-hash drift check fired before the WebAuthn
+            // ceremony. drift_err_route() builds WasmHashDrift only around
+            // SaError::VerifierHashDrift or SaError::PolicyHashDrift, each with
+            // its paired drift audit row, and routes infrastructure failures
+            // to DriftCheckUnavailable.
             Err(CredentialsError::WasmHashDrift { source }) => match source.as_ref() {
                 crate::SaError::PolicyHashDrift { .. } => "failure:policy_hash_drift",
-                crate::SaError::VerifierHashDrift { .. } => "failure:verifier_hash_drift",
-                // Defensive: should be unreachable after drift_err_route() routing above.
-                // If somehow reached, treat as "other" to avoid emitting
-                // "failure:verifier_hash_drift" without a paired drift audit row.
-                _ => "failure:other",
+                _ => "failure:verifier_hash_drift",
             },
             Err(CredentialsError::DriftCheckUnavailable { .. }) => {
                 "failure:drift_check_unavailable"
@@ -2083,12 +2045,12 @@ impl CredentialsManager {
         // This block is reached on ALL terminal paths,
         // including `ApprovalStoreUnavailable`, `NotFound`, `MissingPublicKey`,
         // `MalformedPublicKey`, base64url-decode failures, `process_uid` failure,
-        // `new_passkey_pending` validator failure, and store-insert failure —
-        // guaranteeing every early-exit path emits an audit row before returning.
+        // `new_passkey_pending` validator failure, and store-insert failure,
+        // so every early-exit path emits an audit row before returning.
         //
-        // On the divergence-fail branch, divergence_request_id is Some and
-        // is passed as the request_id_override so this row shares the same UUID as
-        // the SaSignerSetDiverged row the signer-set comparison writes.
+        // On a refusal of the diversification gate or of the rule checks,
+        // divergence_request_id is Some and is passed as the request_id_override
+        // so this row shares the UUID of the rows those checks write.
         self.emit_signing_audit(
             &audit_writer_arc,
             &signers_manager,
@@ -2115,9 +2077,9 @@ impl CredentialsManager {
     /// carry the real values on all paths that reach or pass `show()`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "inner pipeline needs the same parameters as the outer public fn \
-                  minus audit_writer; no logical grouping eliminates any parameter \
-                  (signers_manager and accept_single_verifier mirror the outer fn)"
+        reason = "inner pipeline needs the parameters of the outer public fn, with the \
+                  auth entry resolved into smart account, digest and rule IDs; no logical \
+                  grouping eliminates any parameter"
     )]
     async fn sign_with_passkey_rule_inner(
         &self,
@@ -2179,9 +2141,6 @@ impl CredentialsManager {
         // element so the outer fn can pass it as request_id_override to
         // emit_signing_audit.  Both audit rows thus share the same ID, enabling
         // forensic correlation across the two-row emission set.
-        //
-        // Uses Uuid::new_v4() to match the request_id convention used by
-        // the rest of the module (rules.rs new_request_id, signers.rs new_request_id).
         let divergence_request_id = Uuid::new_v4().to_string();
         let smart_account_redacted = redact_first5_last5(smart_account);
 
@@ -2203,7 +2162,8 @@ impl CredentialsManager {
         // value-cap encoding (the OpenZeppelin contract does not ship a
         // per-transaction value-cap policy).
         {
-            if accept_single_verifier && sm.audit_writer().is_poisoned() {
+            let writer = sm.audit_writer();
+            if accept_single_verifier && writer.is_poisoned() {
                 warn!("audit-writer mutex poisoned; cannot record diversification override");
                 return (
                     Err(CredentialsError::AuditWriterPoisoned {
@@ -2214,10 +2174,8 @@ impl CredentialsManager {
                     Some(divergence_request_id),
                 );
             }
-            let audit_reader = stellar_agent_core::audit_log::reader::AuditReader::new(
-                Arc::clone(&sm.audit_writer()),
-                None,
-            );
+            let audit_reader =
+                stellar_agent_core::audit_log::reader::AuditReader::new(Arc::clone(&writer), None);
 
             // This timestamp is intentionally per-invocation, not per-rule,
             // so all override rows emitted by a single signing request share
@@ -2323,7 +2281,7 @@ impl CredentialsManager {
                                     sm.chain_id(),
                                     divergence_request_id.as_str(),
                                 );
-                            match sm.audit_writer().lock() {
+                            match writer.lock() {
                                 Ok(mut writer) => {
                                     if let Err(e) = writer.write_entry(entry) {
                                         warn!(
@@ -2396,6 +2354,7 @@ impl CredentialsManager {
         let budget = PreSubmitBudget::new(sm.timeout_ref());
         let checked = check_passkey_rules(
             sm,
+            smart_account,
             &sc_addr,
             &checked_rule_ids,
             &smart_account_redacted,
@@ -2412,7 +2371,7 @@ impl CredentialsManager {
             );
         }
 
-        // Require approval store — read-only managers cannot drive signing.
+        // Require approval store: read-only managers cannot drive signing.
         // Early-exit before show(); audit fields are "" on this path.
         let approval_store = match self.approval_store.as_ref() {
             Some(s) => s,
@@ -2455,7 +2414,7 @@ impl CredentialsManager {
 
         // Shared SEC1 validation via `decode_validated_sec1` (defined above the impl
         // block; covers empty / decode-fail / wrong-length / missing-0x04).
-        let pubkey_arr: [u8; 65] =
+        let pubkey_arr: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] =
             match decode_validated_sec1(credential_name, &metadata.public_key_sec1_b64) {
                 Ok(a) => a,
                 Err(e) => early_err!(e),
@@ -2476,13 +2435,11 @@ impl CredentialsManager {
             }),
         };
 
-        // Redact the caller-supplied smart_account strkey to first-5-last-5
-        // so the approval entry and audit log carry a meaningful redacted identifier
-        // rather than the indistinguishable "CAAAA...AAAAA" placeholder.  The
-        // validator in `new_passkey_pending` accepts the redaction shape; the full
-        // strkey is never persisted.
-        let smart_account_redacted = redact_first5_last5(smart_account);
-
+        // The approval entry carries the first-5-last-5 redaction of the
+        // caller-supplied smart_account strkey, a meaningful identifier the
+        // validator in `new_passkey_pending` accepts; the full strkey is never
+        // persisted.
+        //
         // Pass the credential's stored rp_id so the bridge renders the correct
         // RP-ID in the approval page JS; bridge handlers read rp_id from the entry
         // rather than using a hardcoded "localhost" placeholder.
@@ -2504,11 +2461,9 @@ impl CredentialsManager {
 
         let nonce = entry.approval_nonce.clone();
 
-        let subject = match crate::managers::rules::parse_c_strkey_to_smart_account(smart_account)
-            .and_then(|address| {
-                stellar_agent_network::AuthSubject::smart_account(&address)
-                    .map_err(|field| crate::SaError::IntentBindingMismatch { field })
-            }) {
+        let subject = match stellar_agent_network::AuthSubject::smart_account(&sc_addr)
+            .map_err(|field| crate::SaError::IntentBindingMismatch { field })
+        {
             Ok(subject) => subject,
             Err(error) => early_err!(CredentialsError::AuthEntryInvalid {
                 source: Box::new(error)
@@ -2537,27 +2492,10 @@ impl CredentialsManager {
         }
 
         // 4. Build the approval URL and deliver it to the caller.
-        //
-        // Use `localhost:<port>` rather than `bridge_local_addr` directly
-        // so the browser origin (`http://localhost:<port>`) matches the RP-ID
-        // `"localhost"` per WebAuthn Level 2 §5.1.2.  Without this rewrite a
-        // 127.0.0.1-bound bridge produces URLs with origin
-        // `http://127.0.0.1:<port>`, which Chromium (without --disable-web-security)
-        // rejects as a SecurityError because "127.0.0.1" is an IP literal, not a
-        // registrable domain suffix of the RP-ID "localhost".
-        let port = bridge_local_addr.port();
-        let url = format!("http://localhost:{port}/approve/{nonce}");
-        // Refactor-protection: the format-string literal `"localhost"` makes this
-        // assertion structurally true today. The assertion catches a future
-        // refactor that swaps the host literal (e.g. to `127.0.0.1` or to `rp_id`)
-        // for one that resolves outside the loopback allowlist.
-        debug_assert!(
-            is_loopback_http_url(&url),
-            "constructed URL not loopback-bound: {url}"
-        );
+        let url = ceremony_url(bridge_local_addr, "approve", &nonce);
 
         // Diagnostic hint if rp_id does not match "localhost" on a
-        // loopback-bound bridge — real Chromium rejects with SecurityError.
+        // loopback-bound bridge: Chromium rejects with SecurityError.
         if bridge_local_addr.ip().is_loopback() && metadata.rp_id != "localhost" {
             warn!(
                 "rp_id must be localhost for the loopback signing bridge; delete and re-register \
@@ -2575,6 +2513,7 @@ impl CredentialsManager {
         let deadline = Instant::now() + timeout;
         let poll_result = self
             .poll_signing(
+                approval_store,
                 &nonce,
                 auth_digest,
                 credential_record,
@@ -2595,11 +2534,13 @@ impl CredentialsManager {
     /// the polling loop and signing step.
     #[allow(
         clippy::too_many_arguments,
-        reason = "poll_signing mirrors sign_with_passkey_rule's parameter set \
-                  minus the callback/audit-writer; no logical grouping is possible"
+        reason = "poll_signing takes the approval store, the nonce, the digest, the \
+                  credential record, its raw id and metadata, and the deadline; no \
+                  logical grouping is possible"
     )]
     async fn poll_signing(
         &self,
+        store: &Arc<Mutex<PendingApprovalStore>>,
         nonce: &str,
         auth_digest: &SmartAccountAuthDigest,
         credential_record: PasskeyCredentialRecord,
@@ -2607,11 +2548,6 @@ impl CredentialsManager {
         metadata: &CredentialMetadata,
         deadline: Instant,
     ) -> Result<SignWithPasskeyOutcome, CredentialsError> {
-        let store = self
-            .approval_store
-            .as_ref()
-            .ok_or(CredentialsError::ApprovalStoreUnavailable)?;
-
         loop {
             if Instant::now() >= deadline {
                 return Ok(SignWithPasskeyOutcome::Timeout);
@@ -2643,12 +2579,6 @@ impl CredentialsManager {
 
     /// Inner poll tick for `poll_signing`: checks the store once and returns
     /// `Ok(Some(outcome))` if terminal, `Ok(None)` if still pending.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "check_store_for_assertion requires nonce, digest, credential record, \
-                  raw bytes, metadata, and store handle; individual parameters cannot \
-                  be combined without incurring heap allocation or lifetime complexity"
-    )]
     async fn check_store_for_assertion(
         &self,
         nonce: &str,
@@ -2672,7 +2602,7 @@ impl CredentialsManager {
         // Check if the assertion has arrived.
         match &entry.passkey_assertion {
             Some(assertion_input) => {
-                // Assertion arrived — drive the signing pipeline.
+                // Assertion arrived: drive the signing pipeline.
                 let assertion_input = assertion_input.clone();
                 let handle = PasskeySignHandle::new(credential_record, assertion_input);
                 let webauthn_assertion = handle
@@ -2692,7 +2622,7 @@ impl CredentialsManager {
                 match &entry.kind {
                     ApprovalKind::SignWithPasskey { .. } => Ok(None), // still pending
                     _ => {
-                        // Kind mismatch — unexpected; treat as user-cancelled.
+                        // Kind mismatch: unexpected; treat as user-cancelled.
                         let nonce_redacted = redact_first5_last5(nonce);
                         warn!(nonce = %nonce_redacted, "signing entry has unexpected kind");
                         Ok(Some(SignWithPasskeyOutcome::UserCanceled))
@@ -2719,9 +2649,9 @@ impl CredentialsManager {
     /// # Request-ID override
     ///
     /// When `request_id_override` is `Some(id)`, that ID is used verbatim for the
-    /// `PasskeyAssertion` row.  This is set to the `divergence_request_id` on the
-    /// `failure:signer_set_diverged` path so both the `SaSignerSetDiverged` row
-    /// (written by the signer-set comparison) and this `PasskeyAssertion`
+    /// `PasskeyAssertion` row.  This is set to the `divergence_request_id` when
+    /// the diversification gate or the rule checks refuse, so the rows those
+    /// checks write (such as `SaSignerSetDiverged`) and this `PasskeyAssertion`
     /// row carry the same UUID, enabling forensic correlation.  On all other paths
     /// `request_id_override` is `None` and a fresh UUID is minted here.
     #[allow(
@@ -2742,12 +2672,11 @@ impl CredentialsManager {
         result: &str,
         request_id_override: Option<&str>,
     ) {
-        // Lock the shared Arc<std::sync::Mutex<AuditWriter>>
-        // instead of borrowing a caller-owned &mut AuditWriter.  Both the
+        // Lock the shared Arc<std::sync::Mutex<AuditWriter>>.  Both the
         // PasskeyAssertion row (emitted here) and the SaSignerSetDiverged row
         // (written by the signer-set comparison) transit the same
-        // Arc, so they land in the same JSONL file — satisfying the cross-row
-        // request_id pairing invariant.
+        // Arc, so they land in the same JSONL file, as the cross-row
+        // request_id pairing invariant requires.
         //
         // SignersManager uses std::sync::Mutex (not tokio::sync::Mutex) so that
         // the writer can be locked in both async and sync contexts without .await.
@@ -2772,8 +2701,8 @@ impl CredentialsManager {
             }
         };
 
-        // Use the caller-supplied override on the divergence-fail path
-        // (forensic correlation), or mint a fresh UUID on all other paths.
+        // Use the caller-supplied override when there is one (forensic
+        // correlation), or mint a fresh UUID.
         let request_id = match request_id_override {
             Some(id) => id.to_owned(),
             None => Uuid::new_v4().to_string(),
@@ -2803,10 +2732,6 @@ impl CredentialsManager {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn encode_auth_digest_hex(auth_digest: &[u8; 32]) -> String {
-    hex::encode(auth_digest)
-}
-
 /// The rule checks of a passkey signature, for the distinct non-zero rules
 /// `rule_ids` in ascending order, under `budget`:
 ///
@@ -2832,6 +2757,7 @@ fn encode_auth_digest_hex(auth_digest: &[u8; 32]) -> String {
 ///   refusal of step 3 (see [`drift_err_route`]).
 async fn check_passkey_rules(
     sm: &SignersManager,
+    smart_account: &str,
     sc_addr: &stellar_xdr::ScAddress,
     rule_ids: &[u32],
     smart_account_redacted: &str,
@@ -2841,13 +2767,11 @@ async fn check_passkey_rules(
     let divergence = |sa_err: crate::SaError| CredentialsError::SignerSetDivergence {
         source: Box::new(sa_err),
     };
-    let smart_account_strkey =
-        crate::managers::rules::scaddress_to_strkey(sc_addr).map_err(divergence)?;
 
     // Step 1: the locks, one guard per rule in ascending order; each later
     // step takes its rule from the guard.
     let guards = sm
-        .acquire_rule_locks(&smart_account_strkey, rule_ids.iter().copied(), budget)
+        .acquire_rule_locks(smart_account, rule_ids.iter().copied(), budget)
         .await
         .map_err(divergence)?;
 
@@ -2989,20 +2913,23 @@ fn drift_err_route(sa_err: crate::SaError) -> CredentialsError {
                 source: Box::new(sa_err),
             }
         }
-        // Actual drift detected — paired SaVerifierHashDrift audit row was emitted.
+        // Actual drift detected: paired SaVerifierHashDrift audit row was emitted.
         crate::SaError::VerifierHashDrift { .. } => CredentialsError::WasmHashDrift {
             source: Box::new(sa_err),
         },
-        // Actual drift detected — paired SaPolicyHashDrift audit row was emitted.
+        // Actual drift detected: paired SaPolicyHashDrift audit row was emitted.
         crate::SaError::PolicyHashDrift { .. } => CredentialsError::WasmHashDrift {
             source: Box::new(sa_err),
         },
-        // Infrastructure failure — no drift audit row was emitted; use DriftCheckUnavailable.
+        // Infrastructure failure: no drift audit row was emitted; use DriftCheckUnavailable.
         _ => CredentialsError::DriftCheckUnavailable {
             source: Box::new(sa_err),
         },
     }
 }
+
+/// The longest credential name [`validate_credential_name`] accepts, in bytes.
+const MAX_CREDENTIAL_NAME_LEN: usize = 64;
 
 /// Validates a credential name.
 ///
@@ -3018,7 +2945,7 @@ pub(crate) fn validate_credential_name(name: &str) -> Result<(), CredentialsErro
             reason: "must not be empty",
         });
     }
-    if name.len() > 64 {
+    if name.len() > MAX_CREDENTIAL_NAME_LEN {
         return Err(CredentialsError::InvalidName {
             reason: "must be at most 64 characters",
         });
@@ -3244,10 +3171,10 @@ mod tests {
         }
     }
 
-    /// A `CredentialMetadata` fixture for testing (includes the new `public_key_sec1_b64`).
+    /// A `CredentialMetadata` fixture for testing (includes `public_key_sec1_b64`).
     fn make_metadata(name: &str) -> CredentialMetadata {
-        let mut pubkey = vec![0u8; 65];
-        pubkey[0] = 0x04;
+        let mut pubkey = vec![0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
+        pubkey[0] = SEC1_UNCOMPRESSED_POINT_PREFIX;
         CredentialMetadata {
             credential_name: name.to_owned(),
             credential_id_b64url: URL_SAFE_NO_PAD.encode(b"test-credential-id-16b"),
@@ -3313,7 +3240,7 @@ mod tests {
         let meta = make_metadata("approval-key");
         let credential_id = URL_SAFE_NO_PAD.decode(&meta.credential_id_b64url).unwrap();
         let expected_pubkey = URL_SAFE_NO_PAD.decode(&meta.public_key_sec1_b64).unwrap();
-        let mut expected = [0u8; 65];
+        let mut expected = [0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
         expected.copy_from_slice(&expected_pubkey);
         let mut registry = RegistryFile::default();
         registry.credentials.push(meta);
@@ -3406,7 +3333,7 @@ mod tests {
 
     #[test]
     fn validate_credential_name_rejects_over_64_chars() {
-        let long = "a".repeat(65);
+        let long = "a".repeat(MAX_CREDENTIAL_NAME_LEN + 1);
         let err = validate_credential_name(&long).unwrap_err();
         assert!(
             matches!(err, CredentialsError::InvalidName { reason, .. } if reason.contains("64"))
@@ -3649,7 +3576,7 @@ registered_at_unix_ms = 1700000000000
     #[test]
     fn credentials_manager_debug_does_not_lock_store() {
         // Debug on a manager with Some(store) must not panic and must not
-        // expose internal store internals — only "Some(<store>)" indicator.
+        // expose internal store internals, only the "Some(<store>)" indicator.
         let dir = TempDir::new().unwrap();
         let mgr_with_store = test_manager(&dir);
         let debug_with = format!("{mgr_with_store:?}");
@@ -3712,8 +3639,8 @@ registered_at_unix_ms = 1700000000000
         let sentinel = "<no-credential-id>";
         let redacted = redact_first5_last5(sentinel);
 
-        // The redacted form MUST contain the `<` marker character — not valid
-        // base64url — so analysts can distinguish it from any real credential.
+        // The redacted form MUST contain the `<` marker character (not valid
+        // base64url), so analysts can distinguish it from any real credential.
         assert!(
             redacted.contains('<') || redacted.contains('>'),
             "redacted sentinel must contain '<' or '>' (not valid base64url): {redacted}"
@@ -3740,20 +3667,8 @@ registered_at_unix_ms = 1700000000000
 
     #[test]
     fn redact_first5_last5_short_passthrough() {
-        let short = "ABCDE"; // 5 chars — too short to apply pattern
+        let short = "ABCDE"; // 5 chars, too short to apply pattern
         assert_eq!(redact_first5_last5(short), "ABCDE");
-    }
-
-    #[test]
-    fn encode_auth_digest_hex_uses_lowercase_hex() {
-        let mut digest = [0u8; 32];
-        digest[0] = 0xab;
-        digest[1] = 0xcd;
-
-        let encoded = encode_auth_digest_hex(&digest);
-
-        assert_eq!(encoded.len(), 64);
-        assert_eq!(encoded, format!("abcd{}", "00".repeat(30)));
     }
 
     #[test]
@@ -3841,7 +3756,7 @@ registered_at_unix_ms = 1700000000000
             .collect()
     }
 
-    /// All-zeros contract address (C-strkey) — canonical zero-address fixture.
+    /// All-zeros contract address (C-strkey), the canonical zero-address fixture.
     /// Passes `parse_c_strkey_to_smart_account` without triggering a network call.
     const ZERO_SA_STRKEY: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
@@ -3895,10 +3810,14 @@ registered_at_unix_ms = 1700000000000
         let (capture, _guard) =
             stellar_agent_test_support::log_capture::WarningCapture::capture(None);
 
-        manager
+        let handle = manager
             .prepare_registration("laptop", "127.0.0.1:1".parse().unwrap(), None)
             .await
             .unwrap();
+        assert_eq!(
+            handle.url,
+            format!("http://localhost:1/register/{}", handle.nonce)
+        );
 
         let events = capture.seen();
         assert!(
@@ -3929,6 +3848,7 @@ registered_at_unix_ms = 1700000000000
         let (_arc_writer, sm) = test_signers_manager_with_writer(&dir);
         let (capture, _guard) =
             stellar_agent_test_support::log_capture::WarningCapture::capture(None);
+        let mut url = String::new();
 
         let result = mgr
             .sign_with_passkey_rule(
@@ -3938,7 +3858,7 @@ registered_at_unix_ms = 1700000000000
                 sm,
                 "127.0.0.1:1".parse().unwrap(),
                 Duration::from_millis(10),
-                |_| {},
+                |seen| url = seen.to_owned(),
                 false,
             )
             .await;
@@ -3947,6 +3867,18 @@ registered_at_unix_ms = 1700000000000
             matches!(result, Ok(SignWithPasskeyOutcome::Timeout)),
             "the ceremony has no browser: {result:?}"
         );
+        let nonce = url
+            .strip_prefix("http://localhost:1/approve/")
+            .unwrap_or_else(|| panic!("{url}"));
+        let store = mgr.approval_store.as_ref().unwrap().lock().await;
+        let Some(ApprovalKind::SignWithPasskey {
+            smart_account_redacted,
+            ..
+        }) = store.get(nonce).map(|entry| &entry.kind)
+        else {
+            panic!("the approval URL names the signing entry")
+        };
+        assert_eq!(smart_account_redacted, &redact_first5_last5(ZERO_SA_STRKEY));
         let events = capture.seen();
         assert!(
             events.iter().any(|event| {
@@ -3959,11 +3891,6 @@ registered_at_unix_ms = 1700000000000
         assert!(!format!("{events:?}").contains("credmarker7"), "{events:?}");
     }
 
-    /// Runs `sign_with_passkey_rule` for a registered credential with a valid
-    /// public key, an approval store and the bootstrap rule, so a valid entry
-    /// reaches the ceremony and times out. Returns the result, the number of
-    /// `on_url` calls (the ceremony starts exactly when it is called) and the
-    /// number of audit lines written.
     fn passkey_gate(
         partial: &crate::managers::auth_entry::PartialSorobanAuthorizationEntry,
         metadata: &CredentialMetadata,
@@ -3992,6 +3919,11 @@ registered_at_unix_ms = 1700000000000
         )
     }
 
+    /// Runs `sign_with_passkey_rule` for a registered credential with a valid
+    /// public key, an approval store and the bootstrap rule, so a valid entry
+    /// reaches the ceremony and times out. Returns the result, the number of
+    /// `on_url` calls (the ceremony starts exactly when it is called) and the
+    /// number of audit lines written.
     async fn sign_entry(
         partial: &crate::managers::auth_entry::PartialSorobanAuthorizationEntry,
     ) -> (
@@ -4163,7 +4095,7 @@ registered_at_unix_ms = 1700000000000
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         let dir = TempDir::new().unwrap();
-        // Read-only manager — no approval store.
+        // Read-only manager: no approval store.
         let mgr = test_manager_readonly(&dir);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19900);
         // Supply a SignersManager that provides the shared AuditWriter.
@@ -4255,6 +4187,11 @@ registered_at_unix_ms = 1700000000000
             "credential_id_redacted must be empty on pre-show() failure"
         );
         assert_eq!(rp, "", "rp_id must be empty on pre-show() failure");
+        assert_eq!(
+            entries[0]["auth_digest_redacted"],
+            redact_first5_last5(&hex::encode(testnet_partial(&[0]).auth_digest)),
+            "the row carries the lowercase hex of the signed digest, redacted"
+        );
     }
 
     #[tokio::test]
@@ -4308,7 +4245,7 @@ registered_at_unix_ms = 1700000000000
         assert_eq!(result_tag, "failure:other");
         // After show() succeeds the credential_id IS available.
         let cid = entries[0]["credential_id_redacted"].as_str().unwrap();
-        // credential_id_b64url in make_metadata is a 22-char base64url string → redacted.
+        // credential_id_b64url in make_metadata is a 30-char base64url string → redacted.
         assert!(
             cid.contains("..."),
             "credential_id_redacted must contain '...' after show() succeeds: {cid}"
@@ -4431,14 +4368,9 @@ registered_at_unix_ms = 1700000000000
     // the full `sign_with_passkey_rule` pipeline to verify the audit row and
     // result-tag discipline.
     //
-    // All tests use rule_id=0 (bootstrap-skip) so no audit-log reader call is
-    // made — the diversification check also skips rule_id=0 — to avoid needing
-    // a real audit-log baseline.  Tests 5 and 6 use rule_id=0 to reach the
-    // credential check stage without network calls; they rely on the
-    // `ApprovalStoreUnavailable` or `NotFound` early-exit to be the terminal
-    // result — the audit-row or result-tag assertion happens on the
-    // `PasskeyAssertion` row, not on the diversification check itself (which
-    // is correctly skipped for bootstrap rules).
+    // Tests 5 and 6 use the non-zero rule_id 1, so the diversification check
+    // runs against an empty audit-log baseline; their assertions read the
+    // rows the call writes.
     //
     // For the diversification trigger specifically, the `check_diversification_required`
     // unit tests in `diversification.rs` provide the behaviour coverage.
@@ -4476,9 +4408,9 @@ registered_at_unix_ms = 1700000000000
     /// so the diversification check fires (no pinned hashes → treated as
     /// single-verifier; `ScVal::Void` criteria → Undetermined → above threshold).
     /// With `accept_single_verifier = true`, the gate is bypassed and the
-    /// `SaVerifierDiversificationOverride` row is written.  The manager has no
-    /// approval store, so `ApprovalStoreUnavailable` is the terminal result —
-    /// but the audit row is emitted BEFORE the approval-store check.
+    /// `SaVerifierDiversificationOverride` row is written.  The rule has no
+    /// baseline, so the rule checks then refuse it with
+    /// `SignerSetMissingBaseline`; the audit row is emitted BEFORE them.
     #[tokio::test]
     #[serial_test::serial]
     async fn diversification_override_emits_audit_row_when_accept_single_verifier_true() {
@@ -4488,7 +4420,7 @@ registered_at_unix_ms = 1700000000000
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         let dir = TempDir::new().unwrap();
-        // Read-only manager: ApprovalStoreUnavailable fires after the
+        // The rule checks refuse the rule for its missing baseline after the
         // diversification override path emits the audit row.
         let mgr = test_manager_readonly(&dir);
         let (_arc_writer, sm) = test_signers_manager_with_writer(&dir);
@@ -4994,8 +4926,8 @@ registered_at_unix_ms = 1700000000000
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         let dir = TempDir::new().unwrap();
         // Read-only manager: if the diversification check is bypassed (bug),
-        // ApprovalStoreUnavailable would fire — but here it should be
-        // DiversificationRequired that fires first.
+        // the rule checks refuse with SignerSetMissingBaseline; here
+        // DiversificationRequired must fire first.
         let mgr = test_manager_readonly(&dir);
         let (_arc_writer, sm) = test_signers_manager_with_writer(&dir);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19911);
@@ -5024,7 +4956,7 @@ registered_at_unix_ms = 1700000000000
              diversification gate fires; got: {result:?}"
         );
 
-        // PasskeyAssertion audit row must carry the 12th class result tag.
+        // PasskeyAssertion audit row must carry the diversification result tag.
         let entries = read_audit_entries(&dir);
         assert_eq!(
             entries.len(),
@@ -5077,7 +5009,7 @@ registered_at_unix_ms = 1700000000000
 
     #[test]
     fn audit_writer_poison_context_display_delegates_to_label() {
-        // Display must call label() — verify each variant's Display output matches
+        // Display must call label(): verify each variant's Display output matches
         // the label() output exactly (Display is the wire format for CredentialsError).
         for (variant, expected) in [
             (
@@ -5117,7 +5049,8 @@ registered_at_unix_ms = 1700000000000
         assert_eq!(cloned.profile_name, mgr.profile_name);
         assert_eq!(cloned.rp_id, mgr.rp_id);
         assert_eq!(cloned.poll_interval, mgr.poll_interval);
-        // Clone of an Arc — both must be Some (pointing to the shared store).
+        assert_eq!(mgr.poll_interval, Duration::from_millis(500));
+        // Clone of an Arc: both must be Some (pointing to the shared store).
         assert!(cloned.approval_store.is_some());
         assert!(
             Arc::ptr_eq(
@@ -5224,8 +5157,8 @@ registered_at_unix_ms = 1700000000000
 
     #[test]
     fn decode_validated_sec1_missing_0x04_marker_returns_malformed() {
-        // 65 bytes all zero — first byte is 0x00, not 0x04.
-        let no_marker = URL_SAFE_NO_PAD.encode([0u8; 65]);
+        // 65 bytes all zero: the first byte is 0x00, not 0x04.
+        let no_marker = URL_SAFE_NO_PAD.encode([0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]);
         let err = decode_validated_sec1("my-key", &no_marker).unwrap_err();
         assert!(
             matches!(
@@ -5244,8 +5177,8 @@ registered_at_unix_ms = 1700000000000
     #[test]
     fn decode_validated_sec1_valid_key_returns_bytes() {
         // A structurally valid key: 0x04 marker + 64 zero bytes.
-        let mut key = [0u8; 65];
-        key[0] = 0x04;
+        let mut key = [0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
+        key[0] = SEC1_UNCOMPRESSED_POINT_PREFIX;
         let b64 = URL_SAFE_NO_PAD.encode(key);
         let result = decode_validated_sec1("my-key", &b64).unwrap();
         assert_eq!(result[0], 0x04, "first byte of decoded key must be 0x04");
@@ -5282,7 +5215,7 @@ registered_at_unix_ms = 1700000000000
         let mgr = test_manager_readonly(&dir);
         let cred_id = b"test-cred-id-0002";
         let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id);
-        // 64 bytes (wrong length — should be 65).
+        // 64 bytes (wrong length; should be 65).
         let bad_key = URL_SAFE_NO_PAD.encode([0u8; 64]);
         let mut meta = make_metadata("bad-key-2");
         meta.credential_id_b64url = cred_id_b64;
@@ -5472,7 +5405,7 @@ registered_at_unix_ms = 1700000000000
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         // Use a SignersManager-backed writer so the PasskeyAssertion audit row is emitted.
-        // rule_ids=[] fires the InvalidRuleIds check before signers_manager is consulted.
+        // rule_ids=[] fires the InvalidRuleIds check.
         let dir = TempDir::new().unwrap();
         let mgr = test_manager(&dir);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19920);
@@ -5833,7 +5766,7 @@ registered_at_unix_ms = 1700000000000
 
         assert_eq!(entry["kind"], "passkey_registered");
         assert_eq!(entry["status"], "timeout");
-        // The sentinel is redacted: "<no-c...-id>" — contains '<' or '>' markers.
+        // The sentinel is redacted: "<no-c...l-id>" contains '<' or '>' markers.
         let cid = entry["credential_id_redacted"].as_str().unwrap();
         assert!(
             cid.contains('<') || cid.contains('>'),
@@ -5973,23 +5906,10 @@ registered_at_unix_ms = 1700000000000
 
     #[test]
     fn unix_duration_to_ms_large_value_saturates_to_u64_max() {
-        // u128 that exceeds u64::MAX — must saturate to u64::MAX.
+        // u128 that exceeds u64::MAX: must saturate to u64::MAX.
         // Duration::from_millis(u64::MAX) is valid and as_millis() → u64::MAX.
         let max_d = Ok(Duration::from_millis(u64::MAX));
         assert_eq!(unix_duration_to_ms(max_d), u64::MAX);
-    }
-
-    // ── encode_auth_digest_hex: all-zero digest ───────────────────────────────
-
-    #[test]
-    fn encode_auth_digest_hex_all_zero() {
-        let digest = [0u8; 32];
-        let encoded = encode_auth_digest_hex(&digest);
-        assert_eq!(
-            encoded,
-            "0".repeat(64),
-            "all-zero digest must encode as 64 zeros"
-        );
     }
 
     // ── CredentialMetadata PartialEq ──────────────────────────────────────────

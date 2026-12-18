@@ -3034,6 +3034,10 @@ fn generate_approval_nonce() -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
+/// The byte length of the WebAuthn user handle a passkey registration
+/// carries. WebAuthn Level 2 §5.4.3 allows a user handle of at most 64 bytes.
+pub const WEBAUTHN_USER_HANDLE_LEN: usize = 32;
+
 impl PendingApproval {
     /// Constructs a payment approval from its retained envelope and captured interval.
     /// The exact memo remains in the envelope; the legacy summary memo is absent.
@@ -3600,7 +3604,7 @@ impl PendingApproval {
         rule_ids: Vec<u32>,
         csrf_token: [u8; 32],
         rp_id: String,
-        user_handle: [u8; 32],
+        user_handle: [u8; WEBAUTHN_USER_HANDLE_LEN],
         process_uid: String,
         ttl_ms: u64,
     ) -> Result<Self, ApprovalError> {
