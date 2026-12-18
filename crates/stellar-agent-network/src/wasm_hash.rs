@@ -9,8 +9,8 @@
 //!
 //! DeFi re-exports this single-contract primitive. DeFindex, DEX and
 //! smart-account callers apply their own policies to its outcomes.
-//! The smart-account multi-key
-//! batch fetch (`fetch_contract_wasm_hashes`) has a separate implementation.
+//! [`fetch_contract_wasm_hashes`] provides the single-endpoint batched fetch
+//! over the same `ContractInstance` and CAP-85 external-reference decoding.
 //!
 //! # Per-caller policy
 //!
@@ -401,18 +401,10 @@ async fn fetch_single_wasm_hash(
         return Ok(WasmHashFetch::Absent);
     };
 
-    let LedgerEntryData::ContractData(cd) = &entry_data else {
-        return Err(SingleFetchError::Malformed(
-            MalformedEntryReason::NotContractInstance,
-        ));
-    };
-    let ScVal::ContractInstance(instance) = &cd.val else {
-        return Err(SingleFetchError::Malformed(
-            MalformedEntryReason::NotContractInstance,
-        ));
-    };
+    let executable =
+        decode_instance_executable(&entry_data).map_err(SingleFetchError::Malformed)?;
 
-    match &instance.executable {
+    match executable {
         ContractExecutable::Wasm(Hash(bytes)) => Ok(WasmHashFetch::Wasm(*bytes)),
         ContractExecutable::StellarAsset => Ok(WasmHashFetch::Sac),
         ContractExecutable::ExternalRef(external) => {
@@ -425,22 +417,8 @@ async fn fetch_single_wasm_hash(
             .await?
             {
                 None => None,
-                Some(LedgerEntryData::ContractData(tag_entry)) => match &tag_entry.val {
-                    ScVal::Bytes(bytes) => Some(
-                        <[u8; 32]>::try_from(bytes.0.as_vec().as_slice()).map_err(|_| {
-                            SingleFetchError::Malformed(MalformedEntryReason::TagValueNotHash)
-                        })?,
-                    ),
-                    _ => {
-                        return Err(SingleFetchError::Malformed(
-                            MalformedEntryReason::TagValueNotHash,
-                        ));
-                    }
-                },
-                Some(_) => {
-                    return Err(SingleFetchError::Malformed(
-                        MalformedEntryReason::TagValueNotHash,
-                    ));
+                Some(tag_entry) => {
+                    Some(decode_tag_hash(&tag_entry).map_err(SingleFetchError::Malformed)?)
                 }
             };
             Ok(WasmHashFetch::ExternalRef(ExternalRefExecutable {
@@ -450,6 +428,154 @@ async fn fetch_single_wasm_hash(
             }))
         }
     }
+}
+
+/// Fetches the effective Wasm hash of each `ContractInstance` key from one RPC
+/// endpoint, aligned positionally with `keys`.
+///
+/// Returns `Ok(vec![])` without an RPC call when `keys` is empty. Each
+/// position is:
+/// - `Some(hash)` when the key resolved to a Wasm contract instance, or to a
+///   CAP-85 external reference whose owner's persistent executable-tag entry
+///   holds a 32-byte hash.
+/// - `None` when the key is absent, is a Stellar Asset Contract, fails
+///   bounded XDR decoding, is not a `ContractInstance`, or is an external
+///   reference whose tag entry is absent, undecodable, or not a 32-byte hash.
+///
+/// External references are resolved with one follow-up `getLedgerEntries`
+/// request on the same endpoint for all distinct tag keys found.
+///
+/// # Errors
+///
+/// Returns [`NetworkError`] when either `getLedgerEntries` RPC request fails.
+pub async fn fetch_contract_wasm_hashes(
+    client: &StellarRpcClient,
+    keys: &[LedgerKey],
+) -> Result<Vec<Option<[u8; 32]>>, NetworkError> {
+    if keys.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let instances = fetch_entries_by_key(client, keys).await?;
+
+    let mut hashes: Vec<Option<[u8; 32]>> = vec![None; keys.len()];
+    let mut tag_key_index: Vec<Option<usize>> = vec![None; keys.len()];
+    let mut tag_keys: Vec<LedgerKey> = Vec::new();
+
+    for (pos, entry_data) in instances.into_iter().enumerate() {
+        let Some(entry_data) = entry_data else {
+            continue;
+        };
+        let Ok(executable) = decode_instance_executable(&entry_data) else {
+            continue;
+        };
+        match executable {
+            ContractExecutable::Wasm(Hash(bytes)) => hashes[pos] = Some(*bytes),
+            ContractExecutable::ExternalRef(external) => {
+                let tag_key = executable_tag_ledger_key(&external.executable_owner, &external.tag);
+                let index = match tag_keys.iter().position(|k| k == &tag_key) {
+                    Some(index) => index,
+                    None => {
+                        tag_keys.push(tag_key);
+                        tag_keys.len() - 1
+                    }
+                };
+                tag_key_index[pos] = Some(index);
+            }
+            ContractExecutable::StellarAsset => {}
+        }
+    }
+
+    if tag_keys.is_empty() {
+        return Ok(hashes);
+    }
+
+    let resolved: Vec<Option<[u8; 32]>> = fetch_entries_by_key(client, &tag_keys)
+        .await?
+        .into_iter()
+        .map(|entry_data| entry_data.and_then(|data| decode_tag_hash(&data).ok()))
+        .collect();
+
+    for (pos, index) in tag_key_index.into_iter().enumerate() {
+        if let Some(index) = index {
+            hashes[pos] = resolved.get(index).copied().flatten();
+        }
+    }
+
+    Ok(hashes)
+}
+
+/// Extracts the [`ContractExecutable`] from a decoded contract-instance ledger
+/// entry.
+fn decode_instance_executable(
+    entry_data: &LedgerEntryData,
+) -> Result<&ContractExecutable, MalformedEntryReason> {
+    let LedgerEntryData::ContractData(cd) = entry_data else {
+        return Err(MalformedEntryReason::NotContractInstance);
+    };
+    let ScVal::ContractInstance(instance) = &cd.val else {
+        return Err(MalformedEntryReason::NotContractInstance);
+    };
+    Ok(&instance.executable)
+}
+
+/// Extracts the 32-byte Wasm hash from a decoded CAP-85 executable-tag ledger
+/// entry.
+fn decode_tag_hash(entry_data: &LedgerEntryData) -> Result<[u8; 32], MalformedEntryReason> {
+    let LedgerEntryData::ContractData(tag_entry) = entry_data else {
+        return Err(MalformedEntryReason::TagValueNotHash);
+    };
+    match &tag_entry.val {
+        ScVal::Bytes(bytes) => <[u8; 32]>::try_from(bytes.0.as_vec().as_slice())
+            .map_err(|_| MalformedEntryReason::TagValueNotHash),
+        _ => Err(MalformedEntryReason::TagValueNotHash),
+    }
+}
+
+/// Decodes a base64-encoded `LedgerKey` under the untrusted-decode limits.
+fn decode_untrusted_ledger_key(key_b64: &str) -> Result<LedgerKey, stellar_xdr::Error> {
+    LedgerKey::from_xdr_base64(
+        key_b64,
+        stellar_agent_xdr_limits::untrusted_decode_limits(key_b64.len()),
+    )
+}
+
+/// Decodes a base64-encoded `LedgerEntryData` under the untrusted-decode
+/// limits.
+fn decode_untrusted_entry_data(xdr_b64: &str) -> Result<LedgerEntryData, stellar_xdr::Error> {
+    LedgerEntryData::from_xdr_base64(
+        xdr_b64,
+        stellar_agent_xdr_limits::untrusted_decode_limits(xdr_b64.len()),
+    )
+}
+
+/// Requests `keys` from one endpoint and returns decoded `LedgerEntryData`
+/// aligned with `keys`. Every slot whose key equals a returned entry's key is
+/// filled; malformed or unrequested entries leave their slot `None`.
+async fn fetch_entries_by_key(
+    client: &StellarRpcClient,
+    keys: &[LedgerKey],
+) -> Result<Vec<Option<LedgerEntryData>>, NetworkError> {
+    let response = client.get_ledger_entries(keys).await?;
+
+    let mut by_pos: Vec<Option<LedgerEntryData>> = vec![None; keys.len()];
+    for entry_result in response.entries.unwrap_or_default() {
+        let Ok(response_key) = decode_untrusted_ledger_key(&entry_result.key) else {
+            continue;
+        };
+        if !keys.iter().any(|k| k == &response_key) {
+            continue;
+        }
+        let Ok(entry_data) = decode_untrusted_entry_data(&entry_result.xdr) else {
+            continue;
+        };
+        for (slot, key) in by_pos.iter_mut().zip(keys) {
+            if key == &response_key {
+                *slot = Some(entry_data.clone());
+            }
+        }
+    }
+    Ok(by_pos)
 }
 
 /// Requests `key` from one endpoint and returns the decoded data of the entry
@@ -469,19 +595,13 @@ async fn fetch_entry_for_key(
     let response = client.get_ledger_entries(std::slice::from_ref(key)).await?;
 
     for entry_result in response.entries.unwrap_or_default() {
-        let entry_key = LedgerKey::from_xdr_base64(
-            &entry_result.key,
-            stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.key.len()),
-        )
-        .map_err(|_| SingleFetchError::Malformed(MalformedEntryReason::EntryKeyUndecodable))?;
+        let entry_key = decode_untrusted_ledger_key(&entry_result.key)
+            .map_err(|_| SingleFetchError::Malformed(MalformedEntryReason::EntryKeyUndecodable))?;
         if &entry_key != key {
             continue;
         }
-        let data = LedgerEntryData::from_xdr_base64(
-            &entry_result.xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.xdr.len()),
-        )
-        .map_err(|_| SingleFetchError::Malformed(undecodable))?;
+        let data = decode_untrusted_entry_data(&entry_result.xdr)
+            .map_err(|_| SingleFetchError::Malformed(undecodable))?;
         return Ok(Some(data));
     }
 
@@ -1219,6 +1339,22 @@ mod tests {
                 .expect("encode"),
             fixture_key
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_entries_by_key_fills_every_slot_for_duplicate_key() {
+        let hash = [0x42u8; 32];
+        let (_s, primary) = mock_rpc_with_result(wasm_result_json(hash)).await;
+        let key = contract_instance_ledger_key(TEST_CONTRACT).expect("valid contract");
+
+        let entries = fetch_entries_by_key(&primary, &[key.clone(), key])
+            .await
+            .expect("fetch succeeds");
+
+        assert_eq!(entries.len(), 2);
+        let first = entries[0].as_ref().expect("first slot holds the entry");
+        let second = entries[1].as_ref().expect("second slot holds the entry");
+        assert_eq!(first, second);
     }
 
     // ── Display/Debug redaction audit ─────────────────────────────────────

@@ -10,11 +10,11 @@
 //! # OZ contract entrypoints
 //!
 //! - OZ contract trait
-//!   `packages/accounts/src/smart_account/mod.rs:238-344` — entrypoint
+//!   `packages/accounts/src/smart_account/mod.rs:238-344`: entrypoint
 //!   signatures for `add_context_rule`, `update_context_rule_name`,
 //!   `update_context_rule_valid_until`, `remove_context_rule`,
 //!   `get_context_rule`, `get_context_rules_count`. All four mutating
-//!   entrypoints invoke `e.current_contract_address().require_auth()` —
+//!   entrypoints invoke `e.current_contract_address().require_auth()`, so
 //!   the auth-entry's credential address is the smart-account contract's
 //!   own ScAddress.
 //!
@@ -49,11 +49,9 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer;
-use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
+use stellar_baselib::account::Account as BaselibAccount;
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
-use stellar_rpc_client::Client;
-use stellar_xdr as xdr_curr;
 use stellar_xdr::{
     BytesM, ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits,
     Operation, OperationBody, ReadXdr, ScAddress, ScBytes, ScMap, ScMapEntry, ScString, ScSymbol,
@@ -64,8 +62,10 @@ use tracing::warn;
 
 use crate::SaError;
 use crate::managers::signers::{
-    BorrowedRuleLocks, ConfirmedThresholdChange, PinOverrides, SignersManager, V1Handling,
-    decode_context_rule_counts,
+    BorrowedRuleLocks, ConfirmedPolicyAttach, ConfirmedThresholdChange, PinOverrides,
+    PolicyAttachOutcome, ReadOnlySimulateErrors, SignersManager, V1Handling,
+    decode_context_rule_counts, encode_delegated_signer_scval, encode_external_signer_scval,
+    simulate_read_only_at_ledger_with_client,
 };
 use crate::managers::verifiers::{PinnedKind, pin_referenced_contracts, scaddress_cache_key};
 use crate::signers::THRESHOLD_POLICY_WASM_HASHES;
@@ -272,7 +272,7 @@ impl ContextRuleManagerConfig {
     ///
     /// CLI callers resolve the value from
     /// `Profile::session_rule_max_horizon_ledgers` at manager-construction
-    /// time, then pass it here — keeping the per-call public signatures
+    /// time, then pass it here, keeping the per-call public signatures
     /// free of this configuration detail.
     ///
     /// # Note
@@ -304,12 +304,12 @@ impl ContextRuleManagerConfig {
 ///    nonce + signature_expiration_ledger), (b) the resource fee +
 ///    transaction data, (c) the post-execution return value.
 /// 3. **Authorize** via
-///    [`build_authorization_entry`][crate::managers::auth_entry::build_authorization_entry]
-///    — refusal-path checks for rule-ID alignment + simulation-divergence run
+///    [`build_authorization_entry`][crate::managers::auth_entry::build_authorization_entry].
+///    Refusal-path checks for rule-ID alignment + simulation-divergence run
 ///    here, before any signing bytes are produced.
 /// 4. **Sign** via
-///    [`complete_authorization_entry`][crate::managers::auth_entry::complete_authorization_entry]
-///    — `Signer::sign_auth_digest` is
+///    [`complete_authorization_entry`][crate::managers::auth_entry::complete_authorization_entry].
+///    `Signer::sign_auth_digest` is
 ///    invoked once per call here, producing the on-chain canonical
 ///    `AuthPayload` ScVal that goes into `SorobanCredentials::Address::signature`.
 /// 5. **Inject + envelope-sign** the prepared authorization entry into the
@@ -358,7 +358,7 @@ pub struct ContextRuleManager {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HorizonCheck (private)
+// HorizonCheck
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Parameters for the session-rule horizon check inside
@@ -369,8 +369,8 @@ pub struct ContextRuleManager {
 /// [`ContextRuleManager::update_valid_until_inner`] when `valid_until.is_some()`.
 /// All other callers of `submit_signed_invoke` pass `None`.
 ///
-/// The check fires AFTER `simulate_transaction` returns `latestLedger` — zero
-/// extra RPC — but BEFORE any signing bytes are produced, so refusals map to
+/// The check fires AFTER `simulate_transaction` returns `latestLedger` (zero
+/// extra RPC) but BEFORE any signing bytes are produced, so refusals map to
 /// `SaInvocationResult::PreSubmissionRefused` via `sa_error_to_invocation_result`.
 pub(crate) struct HorizonCheck {
     /// The `valid_until` ledger sequence requested by the caller.
@@ -390,7 +390,7 @@ pub(crate) struct HorizonCheck {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExpiryCheck (private)
+// ExpiryCheck
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Parameters for the pre-submission rule expiry check inside
@@ -409,7 +409,7 @@ pub(crate) struct HorizonCheck {
 /// are produced.
 ///
 /// **Do NOT use for the revocation path** (`update_valid_until_inner` with
-/// `valid_until = current_ledger`) — the orchestrator is explicitly allowed
+/// `valid_until = current_ledger`): the orchestrator is explicitly allowed
 /// to revoke a near-expired rule.
 ///
 /// # Canonical citation
@@ -497,8 +497,7 @@ pub struct InstallRuleOutput {
 // SimulateInstallRuleOutput
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Output of [`ContextRuleManager::simulate_install_rule`] (Package D, GH
-/// issue #8).
+/// Output of [`ContextRuleManager::simulate_install_rule`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SimulateInstallRuleOutput {
@@ -659,6 +658,59 @@ impl ContextRuleManager {
         self.write_audit_entry(per_method, raw, op_label);
     }
 
+    /// Writes the `SaRawInvocation` row for a metadata update (`update_name`
+    /// or `update_valid_until`), and on success also writes the caller's typed
+    /// row.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "outcome, account address, auth rules, optional writer, correlation id, \
+                  operation label and typed-row builder"
+    )]
+    #[allow(
+        clippy::needless_option_as_deref,
+        reason = "as_deref_mut() reborrows Option<&mut AuditWriter> across both audit writes"
+    )]
+    fn write_metadata_update_audit(
+        &self,
+        outcome: &Result<(), SaError>,
+        smart_account: &ScAddress,
+        auth_rule_ids: &[ContextRuleId],
+        mut audit_writer: Option<&mut AuditWriter>,
+        request_id: &str,
+        op_label: &'static str,
+        build_typed: impl FnOnce(String) -> AuditEntry,
+    ) {
+        let smart_account_strkey =
+            scaddress_to_strkey(smart_account).unwrap_or_else(|_| "unknown".to_owned());
+        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
+        let auth_rule_ids_count = u32::try_from(auth_rule_ids.len()).unwrap_or(u32::MAX);
+
+        match outcome {
+            Ok(()) => {
+                let raw = AuditEntry::new_sa_raw_invocation(
+                    &smart_account_redacted,
+                    "sa.ok",
+                    Some(AUTH_DIGEST_PREFIX_OK.to_owned()),
+                    auth_rule_ids_count,
+                    stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
+                    &self.chain_id,
+                    request_id,
+                );
+                self.write_audit_entry(audit_writer.as_deref_mut(), raw, op_label);
+                let typed = build_typed(smart_account_redacted);
+                self.write_audit_entry(audit_writer.as_deref_mut(), typed, op_label);
+            }
+            Err(err) => self.write_failure_row(
+                audit_writer.as_deref_mut(),
+                &smart_account_redacted,
+                err,
+                auth_rule_ids_count,
+                request_id,
+                op_label,
+            ),
+        }
+    }
+
     /// Returns the configured signers manager, or the
     /// [`SaError::SignersManagerNotConfigured`] refusal of an operation that
     /// requires one, scoped to `rule_id` (`None` for an install).
@@ -723,7 +775,7 @@ impl ContextRuleManager {
         auth_rule_ids: &[ContextRuleId],
         request_id: &str,
     ) -> Result<(), SaError> {
-        let header = self.preflight_install_rule_header(smart_account, auth_rule_ids)?;
+        let header = self.preflight_mutation_header(smart_account, auth_rule_ids)?;
         self.preflight_install_rule_body(
             &header,
             smart_account,
@@ -734,14 +786,15 @@ impl ContextRuleManager {
         Ok(())
     }
 
-    /// Runs the local checks that precede audit-row context in
-    /// [`Self::install_rule`]: mainnet refusal, smart-account strkey encoding,
-    /// and `auth_rule_ids` count bounds.
-    fn preflight_install_rule_header(
+    /// Runs the local checks that precede audit-row context in rule mutations
+    /// ([`Self::install_rule`], [`Self::add_policy`], [`Self::remove_policy`]):
+    /// mainnet refusal, smart-account strkey encoding, and `auth_rule_ids`
+    /// count bounds.
+    fn preflight_mutation_header(
         &self,
         smart_account: &ScAddress,
         auth_rule_ids: &[ContextRuleId],
-    ) -> Result<InstallRuleLocalHeader, SaError> {
+    ) -> Result<MutationLocalHeader, SaError> {
         refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
 
         let smart_account_strkey = scaddress_to_strkey(smart_account)?;
@@ -756,7 +809,7 @@ impl ContextRuleManager {
                     redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
                 })?;
 
-        Ok(InstallRuleLocalHeader {
+        Ok(MutationLocalHeader {
             smart_account_strkey,
             smart_account_redacted,
             auth_rule_ids_count,
@@ -768,7 +821,7 @@ impl ContextRuleManager {
     /// header context is available, taking no rule lock.
     fn preflight_install_rule_body(
         &self,
-        header: &InstallRuleLocalHeader,
+        header: &MutationLocalHeader,
         smart_account: &ScAddress,
         rule_definition: &ContextRuleDefinition,
         auth_rule_ids: &[ContextRuleId],
@@ -813,30 +866,30 @@ impl ContextRuleManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`]
+    /// - `smart_account`: the smart-account contract's [`ScAddress`]
     ///   (already deployed; the operation invokes `add_context_rule` on
     ///   this address).
-    /// - `rule_definition` — the rule to install. The function does not
+    /// - `rule_definition`: the rule to install. The function does not
     ///   inspect signers/policies for caps; on-chain `__check_auth` rejects
     ///   `MAX_SIGNERS=15` / `MAX_POLICIES=5` violations.
-    /// - `auth_rule_ids` — the context-rule IDs under which THIS install
+    /// - `auth_rule_ids`: the context-rule IDs under which THIS install
     ///   call is authorized. The user must already have a `ContextRule` on
     ///   the smart-account whose signers + policies authorize the
     ///   `add_context_rule` invocation.
-    /// - `signer` — the user's ed25519 signer. Must be a `Delegated` signer
+    /// - `signer`: the user's ed25519 signer. Must be a `Delegated` signer
     ///   registered in one of the `auth_rule_ids` rules. The same signer
     ///   pays the source-account envelope signature.
     /// - `audit_writer`: optional audit-log handle for the install's
     ///   `SaContextRuleCreated` and `SaRawInvocation` rows. `None` writes them
     ///   through the manager's configured audit writer, if any. The override
     ///   and baseline rows go through the signers manager's writer.
-    /// - `request_id` — caller-supplied UUID for forensic correlation across
+    /// - `request_id`: caller-supplied UUID for forensic correlation across
     ///   every row the install writes.
-    /// - `accept_mutable_verifier` — when `true`, mutable verifier / policy
+    /// - `accept_mutable_verifier`: when `true`, mutable verifier / policy
     ///   contracts do NOT block install; a `SaMutableContractOverride` audit
     ///   row records each one instead.  Defaults to `false` (fail closed) in
     ///   production.  The CLI wires this via `--accept-mutable-verifier`.
-    /// - `accept_unknown_verifier` — when `true`, verifier / policy contracts
+    /// - `accept_unknown_verifier`: when `true`, verifier / policy contracts
     ///   whose wasm hash is NOT in the compile-time allowlist do NOT block
     ///   install; a `SaUnknownContractOverride` audit row records each one
     ///   instead.  Defaults to `false` (fail closed) in production.  The CLI
@@ -916,7 +969,7 @@ impl ContextRuleManager {
     ///   [`SaError::NetworkRpcDivergence`] / [`SaError::AuditLog`]: the
     ///   signer-set check of a non-zero rule in `auth_rule_ids` refused
     ///   before signing.
-    /// - [`SaError::AuthEntryConstructionFailed`] — construction-time XDR
+    /// - [`SaError::AuthEntryConstructionFailed`]: construction-time XDR
     ///   encode failures, an `External` signer with empty or oversized key
     ///   data, or RPC simulate/prepare failures.
     /// - [`SaError::DeploymentFailed`] (`phase = "build"`): the definition
@@ -924,18 +977,18 @@ impl ContextRuleManager {
     ///   the simple-threshold policy.
     /// - [`SaError::SimpleThresholdInstallRefused`]: the simple-threshold
     ///   policy's install parameter is not a threshold the wallet can record.
-    /// - [`SaError::RuleIdMismatch`] — `auth_rule_ids` count does not match
+    /// - [`SaError::RuleIdMismatch`]: `auth_rule_ids` count does not match
     ///   simulation auth-context count.
-    /// - [`SaError::SimulationDivergence`] — caller-vs-envelope mismatch.
+    /// - [`SaError::SimulationDivergence`]: caller-vs-envelope mismatch.
     /// - [`SaError::VerifierMutable`]: verifier mutable (admin/owner key or
     ///   external-reference executable), no override set.
-    /// - [`SaError::PolicyMutable`] — policy mutable, no override set.
+    /// - [`SaError::PolicyMutable`]: policy mutable, no override set.
     /// - [`SaError::ContractInstanceUnsupported`]: verifier or policy instance
     ///   has no code the wallet can pin; no override exists.
-    /// - [`SaError::VerifierWasmNotInAllowlist`] — unknown verifier hash, no override.
-    /// - [`SaError::PolicyWasmNotInAllowlist`] — unknown policy hash, no override.
-    /// - [`SaError::NetworkRpcDivergence`] — primary / secondary RPC disagree.
-    /// - [`SaError::DeploymentFailed`] — submission or on-chain rejection.
+    /// - [`SaError::VerifierWasmNotInAllowlist`]: unknown verifier hash, no override.
+    /// - [`SaError::PolicyWasmNotInAllowlist`]: unknown policy hash, no override.
+    /// - [`SaError::NetworkRpcDivergence`]: primary / secondary RPC disagree.
+    /// - [`SaError::DeploymentFailed`]: submission or on-chain rejection.
     /// - [`SaError::InstallStateMismatch`] / [`SaError::BaselineWriteFailed`]:
     ///   the install confirmed and was not baselined; see "Statuses after
     ///   confirmation".
@@ -959,7 +1012,7 @@ impl ContextRuleManager {
         accept_mutable_verifier: bool,
         accept_unknown_verifier: bool,
     ) -> Result<InstallRuleOutput, SaError> {
-        let header = self.preflight_install_rule_header(&smart_account, &auth_rule_ids)?;
+        let header = self.preflight_mutation_header(&smart_account, &auth_rule_ids)?;
         let sm = match self.preflight_install_rule_body(
             &header,
             &smart_account,
@@ -980,7 +1033,7 @@ impl ContextRuleManager {
                 return Err(e);
             }
         };
-        let InstallRuleLocalHeader {
+        let MutationLocalHeader {
             smart_account_strkey,
             smart_account_redacted,
             auth_rule_ids_count,
@@ -1142,7 +1195,7 @@ impl ContextRuleManager {
         let raw = AuditEntry::new_sa_raw_invocation(
             &smart_account_redacted,
             "sa.ok",
-            Some(auth_digest_prefix_from_outcome(&baselined)),
+            Some(AUTH_DIGEST_PREFIX_OK.to_owned()),
             auth_rule_ids_count,
             stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
             &self.chain_id,
@@ -1166,8 +1219,8 @@ impl ContextRuleManager {
     ///
     /// When `rule_definition.valid_until` is `Some`, passes a
     /// [`HorizonCheck`] to `submit_signed_invoke` so the horizon cap is
-    /// enforced using `latestLedger` from the simulate response — zero extra
-    /// RPC.
+    /// enforced using `latestLedger` from the simulate response (zero extra
+    /// RPC).
     async fn install_rule_inner(
         &self,
         smart_account: ScAddress,
@@ -1179,13 +1232,13 @@ impl ContextRuleManager {
         let invoke_args = build_add_context_rule_args(rule_definition)?;
         // Resolve the effective horizon cap from config.  `None` in config
         // means "use the default".  The check is skipped when `valid_until`
-        // is absent (permanent rule — no horizon constraint).
+        // is absent (permanent rule, no horizon constraint).
         let horizon_check = rule_definition.valid_until.map(|valid_until| HorizonCheck {
             valid_until,
             max_horizon: self
                 .session_rule_max_horizon_ledgers
                 .unwrap_or(DEFAULT_SESSION_RULE_HORIZON_LEDGERS),
-            rule_id_or_pending: None, // install path — rule not yet created
+            rule_id_or_pending: None, // install path (rule not yet created)
         });
         self.submit_signed_invoke(
             smart_account,
@@ -1219,7 +1272,7 @@ impl ContextRuleManager {
     /// no-signature recording-auth simulate primitive
     /// (`managers::signers::simulate_read_only_with_ledger`). Soroban's
     /// recording auth mode returns the auth requirements for a
-    /// `require_auth` entrypoint without needing a pre-signed auth entry —
+    /// `require_auth` entrypoint without needing a pre-signed auth entry.
     /// `simulateTransaction` never mutates ledger state regardless of what
     /// the invoked entrypoint does, so the SAME no-auth simulate primitive
     /// `get_rule` / `get_rules_count` use for genuinely read-only
@@ -1326,11 +1379,6 @@ impl ContextRuleManager {
         clippy::too_many_arguments,
         reason = "irreducible auth-+rule-+signer-+observability arg set"
     )]
-    #[allow(
-        clippy::needless_option_as_deref,
-        reason = "as_deref_mut() reborrows Option<&mut AuditWriter> across multiple audit emission call sites; \
-                  the lint sees identical types but the reborrow avoids moving the binding"
-    )]
     pub async fn update_name(
         &self,
         smart_account: ScAddress,
@@ -1338,10 +1386,9 @@ impl ContextRuleManager {
         name: String,
         auth_rule_ids: Vec<ContextRuleId>,
         signer: &(dyn Signer + Send + Sync),
-        mut audit_writer: Option<&mut AuditWriter>,
+        audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
-        let health = self.signers_manager.as_ref().map(|sm| sm.health_handle());
         let new_name_audit = name.clone();
         let outcome = self
             .update_name_inner(
@@ -1353,36 +1400,23 @@ impl ContextRuleManager {
                 &request_id,
             )
             .await;
-        emit_metadata_update_audit(
-            outcome.as_ref().err(),
+        self.write_metadata_update_audit(
+            &outcome,
             &smart_account,
             &auth_rule_ids,
-            audit_writer.as_deref_mut(),
-            self.audit_writer.as_ref(),
-            &self.chain_id,
+            audit_writer,
             &request_id,
             "update_name",
-            health.as_ref(),
+            |smart_account_redacted| {
+                AuditEntry::new_sa_context_rule_name_updated(
+                    smart_account_redacted,
+                    rule_id,
+                    &new_name_audit,
+                    self.chain_id.as_str(),
+                    request_id.as_str(),
+                )
+            },
         );
-        // Emit typed forensic row alongside the raw invocation row on success.
-        if outcome.is_ok() {
-            let smart_account_strkey =
-                scaddress_to_strkey(&smart_account).unwrap_or_else(|_| "unknown".to_owned());
-            let typed = AuditEntry::new_sa_context_rule_name_updated(
-                redact_strkey_first5_last5(&smart_account_strkey),
-                rule_id,
-                &new_name_audit,
-                self.chain_id.as_str(),
-                request_id.as_str(),
-            );
-            dispatch_audit_emission(
-                audit_writer.as_deref_mut(),
-                self.audit_writer.as_ref(),
-                typed,
-                "update_name",
-                health.as_ref(),
-            );
-        }
         outcome
     }
 
@@ -1431,7 +1465,7 @@ impl ContextRuleManager {
     /// `ContextRuleManagerConfig::session_rule_max_horizon_ledgers`
     /// (defaulting to [`DEFAULT_SESSION_RULE_HORIZON_LEDGERS`] when `None`).
     /// The check uses `latestLedger` from the existing
-    /// `simulate_transaction` response — no extra round-trip.
+    /// `simulate_transaction` response (no extra round-trip).
     ///
     /// # Errors
     ///
@@ -1442,11 +1476,6 @@ impl ContextRuleManager {
         clippy::too_many_arguments,
         reason = "irreducible auth-+rule-+signer-+observability arg set"
     )]
-    #[allow(
-        clippy::needless_option_as_deref,
-        reason = "as_deref_mut() reborrows Option<&mut AuditWriter> across multiple audit emission call sites; \
-                  the lint sees identical types but the reborrow avoids moving the binding"
-    )]
     pub async fn update_valid_until(
         &self,
         smart_account: ScAddress,
@@ -1454,10 +1483,9 @@ impl ContextRuleManager {
         valid_until_ledger: Option<u32>,
         auth_rule_ids: Vec<ContextRuleId>,
         signer: &(dyn Signer + Send + Sync),
-        mut audit_writer: Option<&mut AuditWriter>,
+        audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
-        let health = self.signers_manager.as_ref().map(|sm| sm.health_handle());
         let outcome = self
             .update_valid_until_inner(
                 smart_account.clone(),
@@ -1468,36 +1496,23 @@ impl ContextRuleManager {
                 &request_id,
             )
             .await;
-        emit_metadata_update_audit(
-            outcome.as_ref().err(),
+        self.write_metadata_update_audit(
+            &outcome,
             &smart_account,
             &auth_rule_ids,
-            audit_writer.as_deref_mut(),
-            self.audit_writer.as_ref(),
-            &self.chain_id,
+            audit_writer,
             &request_id,
             "update_valid_until",
-            health.as_ref(),
+            |smart_account_redacted| {
+                AuditEntry::new_sa_context_rule_valid_until_updated(
+                    smart_account_redacted,
+                    rule_id,
+                    valid_until_ledger,
+                    self.chain_id.as_str(),
+                    request_id.as_str(),
+                )
+            },
         );
-        // Emit typed forensic row alongside the raw invocation row on success.
-        if outcome.is_ok() {
-            let smart_account_strkey =
-                scaddress_to_strkey(&smart_account).unwrap_or_else(|_| "unknown".to_owned());
-            let typed = AuditEntry::new_sa_context_rule_valid_until_updated(
-                redact_strkey_first5_last5(&smart_account_strkey),
-                rule_id,
-                valid_until_ledger,
-                self.chain_id.as_str(),
-                request_id.as_str(),
-            );
-            dispatch_audit_emission(
-                audit_writer.as_deref_mut(),
-                self.audit_writer.as_ref(),
-                typed,
-                "update_valid_until",
-                health.as_ref(),
-            );
-        }
         outcome
     }
 
@@ -1505,7 +1520,7 @@ impl ContextRuleManager {
     ///
     /// Passes a [`HorizonCheck`] to `submit_signed_invoke` when
     /// `valid_until_ledger` is `Some`, enforcing the horizon cap using
-    /// `latestLedger` from the simulate response — zero extra RPC.
+    /// `latestLedger` from the simulate response (zero extra RPC).
     async fn update_valid_until_inner(
         &self,
         smart_account: ScAddress,
@@ -1515,18 +1530,18 @@ impl ContextRuleManager {
         signer: &(dyn Signer + Send + Sync),
         request_id: &str,
     ) -> Result<(), SaError> {
-        let valid_until_scval = encode_option_u32(valid_until_ledger)?;
+        let valid_until_scval = encode_option_u32(valid_until_ledger);
         let invoke_args = vec![ScVal::U32(rule_id), valid_until_scval];
         // Resolve the effective horizon cap from config.  The check is skipped
         // when `valid_until_ledger` is `None` (the "clear expiry / make
-        // permanent" path — clearing expiry to create a permanent rule is
+        // permanent" path; clearing expiry to create a permanent rule is
         // not subject to the lookahead cap).
         let horizon_check = valid_until_ledger.map(|valid_until| HorizonCheck {
             valid_until,
             max_horizon: self
                 .session_rule_max_horizon_ledgers
                 .unwrap_or(DEFAULT_SESSION_RULE_HORIZON_LEDGERS),
-            rule_id_or_pending: Some(rule_id), // update path — rule exists
+            rule_id_or_pending: Some(rule_id), // update path (rule exists)
         });
         self.submit_signed_invoke(
             smart_account,
@@ -1537,7 +1552,7 @@ impl ContextRuleManager {
             "update_valid_until",
             horizon_check,
             // No expiry check: `update_valid_until_inner` is the revocation
-            // path — setting `valid_until = current_ledger` on an
+            // path, so setting `valid_until = current_ledger` on an
             // already-expired rule is intentionally permitted.
             None,
             request_id,
@@ -1613,7 +1628,7 @@ impl ContextRuleManager {
                 let raw = AuditEntry::new_sa_raw_invocation(
                     &smart_account_redacted,
                     "sa.ok",
-                    Some(auth_digest_prefix_from_outcome_unit(&outcome)),
+                    Some(AUTH_DIGEST_PREFIX_OK.to_owned()),
                     auth_rule_ids_count,
                     stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
                     &self.chain_id,
@@ -1625,23 +1640,14 @@ impl ContextRuleManager {
                     "delete_rule: SaRawInvocation",
                 );
             }
-            Err(err) => {
-                let result = sa_error_to_invocation_result(err);
-                let raw = AuditEntry::new_sa_raw_invocation(
-                    &smart_account_redacted,
-                    err.wire_code(),
-                    None,
-                    auth_rule_ids_count,
-                    result,
-                    &self.chain_id,
-                    &request_id,
-                );
-                self.write_audit_entry(
-                    audit_writer.as_deref_mut(),
-                    raw,
-                    "delete_rule: SaRawInvocation (failure)",
-                );
-            }
+            Err(err) => self.write_failure_row(
+                audit_writer.as_deref_mut(),
+                &smart_account_redacted,
+                err,
+                auth_rule_ids_count,
+                &request_id,
+                "delete_rule: SaRawInvocation (failure)",
+            ),
         }
 
         outcome
@@ -1683,24 +1689,24 @@ impl ContextRuleManager {
     /// # Reference cross-check
     ///
     /// - **OZ canonical:** `packages/accounts/src/smart_account/mod.rs:440` +
-    ///   `storage.rs:1110–1143` SHA `a9c4216` —
+    ///   `storage.rs:1110-1143` (SHA `a9c4216`):
     ///   `fn add_policy(e, context_rule_id: u32, policy: Address, install_param: Val) -> u32`.
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — smart-account contract [`ScAddress`].
-    /// - `rule_id` — target context rule ID.
-    /// - `policy_address` — policy contract [`ScAddress`].
+    /// - `smart_account`: smart-account contract [`ScAddress`].
+    /// - `rule_id`: target context rule ID.
+    /// - `policy_address`: policy contract [`ScAddress`].
     /// - `install_param`: caller-supplied install parameter [`ScVal`],
     ///   passed through to the policy's `install`. For the simple-threshold
     ///   policy it must be the threshold map the wallet records; see
     ///   "Simple-threshold policy".
-    /// - `auth_rule_ids` — context-rule IDs under which this call is
+    /// - `auth_rule_ids`: context-rule IDs under which this call is
     ///   authorised.
-    /// - `signer` — signing key for both the SA auth-entry and the
+    /// - `signer`: signing key for both the SA auth-entry and the
     ///   SEP-23 source-account envelope.
-    /// - `audit_writer` — optional per-invocation [`AuditWriter`].
-    /// - `request_id` — UUID for forensic correlation across the emission set.
+    /// - `audit_writer`: optional per-invocation [`AuditWriter`].
+    /// - `request_id`: UUID for forensic correlation across the emission set.
     /// - `accept_mutable_verifier` / `accept_unknown_verifier`: the overrides
     ///   `rules create` takes, applied to the policy when it is pinned under
     ///   "Pin record".
@@ -1855,21 +1861,13 @@ impl ContextRuleManager {
         accept_mutable_verifier: bool,
         accept_unknown_verifier: bool,
     ) -> Result<u32, SaError> {
-        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
-
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
+        let MutationLocalHeader {
+            smart_account_strkey,
+            smart_account_redacted,
+            auth_rule_ids_count,
+        } = self.preflight_mutation_header(&smart_account, &auth_rule_ids)?;
         let policy_address_strkey = scaddress_to_strkey(&policy_address)?;
         let policy_address_redacted = redact_strkey_first5_last5(&policy_address_strkey);
-
-        let auth_rule_ids_count: u32 =
-            auth_rule_ids
-                .len()
-                .try_into()
-                .map_err(|_| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
-                })?;
 
         let sm =
             match self.require_signers_manager(Some(rule_id), &smart_account_redacted, &request_id)
@@ -1942,7 +1940,7 @@ impl ContextRuleManager {
                         let raw = AuditEntry::new_sa_raw_invocation(
                             &smart_account_redacted,
                             "sa.ok",
-                            Some(auth_digest_prefix_from_outcome(&confirmed.result)),
+                            Some(AUTH_DIGEST_PREFIX_OK.to_owned()),
                             auth_rule_ids_count,
                             stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
                             &self.chain_id,
@@ -2007,11 +2005,7 @@ impl ContextRuleManager {
         overrides: PinOverrides,
     ) -> Result<PolicyAddConfirmed, SaError> {
         let target = smart_account.clone();
-        let ConfirmedThresholdChange {
-            submitted,
-            parsed,
-            recorded,
-        } = sm
+        let ConfirmedPolicyAttach { submitted, outcome } = sm
             .attach_policy(
                 smart_account,
                 smart_account_strkey,
@@ -2048,26 +2042,15 @@ impl ContextRuleManager {
             .await?;
         // OZ `add_policy` returns `u32` (the assigned policy_id) per
         // `mod.rs:440` + `storage.rs:1143` SHA `a9c4216`.
-        let result = match (parsed, recorded) {
-            (Some(policy_id), Ok(())) => Ok(policy_id),
-            (_, Err(e)) => Err(e),
-            // The entry reports a return value with no policy id as a
-            // stage-observe refusal; this arm keeps the verb's result an
-            // error if it ever reports it as recorded.
-            (None, Ok(())) => Err(crate::managers::signers::observe_failed_after(
-                rule_id,
-                smart_account_redacted,
-                &submitted.tx_hash,
-                &SaError::DeploymentFailed {
-                    phase: "simulate",
-                    redacted_reason: "add_policy: the confirmed return value carries no policy id"
-                        .to_owned(),
-                },
-                request_id,
-            )),
+        let (policy_id, result) = match outcome {
+            PolicyAttachOutcome::Recorded {
+                policy_id,
+                recorded,
+            } => (Some(policy_id), recorded.map(|()| policy_id)),
+            PolicyAttachOutcome::UnparsedReturn(err) => (None, Err(err)),
         };
         Ok(PolicyAddConfirmed {
-            policy_id: parsed,
+            policy_id,
             tx_hash: submitted.tx_hash,
             result,
         })
@@ -2078,19 +2061,19 @@ impl ContextRuleManager {
     /// # Reference cross-check
     ///
     /// - **OZ canonical:** `packages/accounts/src/smart_account/mod.rs:473` +
-    ///   `storage.rs:1175–1230` SHA `a9c4216` —
+    ///   `storage.rs:1175-1230` (SHA `a9c4216`):
     ///   `fn remove_policy(e, context_rule_id: u32, policy_id: u32)`.
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — smart-account contract [`ScAddress`].
-    /// - `rule_id` — target context rule ID.
-    /// - `policy_id` — on-chain policy ID to remove (from the registry).
-    /// - `auth_rule_ids` — context-rule IDs under which this call is
+    /// - `smart_account`: smart-account contract [`ScAddress`].
+    /// - `rule_id`: target context rule ID.
+    /// - `policy_id`: on-chain policy ID to remove (from the registry).
+    /// - `auth_rule_ids`: context-rule IDs under which this call is
     ///   authorised.
-    /// - `signer` — signing key.
-    /// - `audit_writer` — optional per-invocation [`AuditWriter`].
-    /// - `request_id` — UUID for forensic correlation.
+    /// - `signer`: signing key.
+    /// - `audit_writer`: optional per-invocation [`AuditWriter`].
+    /// - `request_id`: UUID for forensic correlation.
     ///
     /// # Sequence
     ///
@@ -2227,19 +2210,11 @@ impl ContextRuleManager {
         mut audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
-        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
-
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
-        let auth_rule_ids_count: u32 =
-            auth_rule_ids
-                .len()
-                .try_into()
-                .map_err(|_| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
-                })?;
+        let MutationLocalHeader {
+            smart_account_strkey,
+            smart_account_redacted,
+            auth_rule_ids_count,
+        } = self.preflight_mutation_header(&smart_account, &auth_rule_ids)?;
 
         let sm =
             match self.require_signers_manager(Some(rule_id), &smart_account_redacted, &request_id)
@@ -2303,7 +2278,7 @@ impl ContextRuleManager {
                         let raw = AuditEntry::new_sa_raw_invocation(
                             &smart_account_redacted,
                             "sa.ok",
-                            Some(auth_digest_prefix_from_outcome_unit(&confirmed.result)),
+                            Some(AUTH_DIGEST_PREFIX_OK.to_owned()),
                             auth_rule_ids_count,
                             stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
                             &self.chain_id,
@@ -2404,7 +2379,7 @@ impl ContextRuleManager {
 
     /// Reads the on-chain `ContextRule` for the given `rule_id` via
     /// `simulate_transaction` against `get_context_rule(rule_id)`. No
-    /// signing is required — the read does not call `require_auth`.
+    /// signing is required; the read does not call `require_auth`.
     ///
     /// Returns `None` when the on-chain `get_context_rule` raises
     /// `SmartAccountError::ContextRuleNotFound` (the simulation surfaces as
@@ -2450,19 +2425,14 @@ impl ContextRuleManager {
                         redacted_reason,
                     } if *phase == "simulate"
                         && (redacted_reason.contains("ContextRuleNotFound")
-                            || redacted_reason.contains("#3000")
-                            || redacted_reason.contains("Error(Contract, #3000)"))
+                            || redacted_reason.contains("#3000"))
                 ) =>
             {
-                // OZ `SmartAccountError::ContextRuleNotFound` has discriminant
-                // 3000 (OpenZeppelin stellar-contracts v0.7.2,
-                // `packages/accounts/src/smart_account/mod.rs:540`, SHA `a9c4216`).
-                // Soroban-RPC's simulate response surfaces contract panics as
-                // `Error(Contract, #<code>)` with the numeric discriminant —
-                // the symbolic enum name is NOT serialised over the wire.
-                // We accept either form (numeric or symbolic) for forward-
-                // compatibility with future RPC versions that may include
-                // symbolic names alongside the numeric code.
+                // `failure.text_error()` carries the fixed class text from
+                // `read_only_simulation_reason`; a `ContextRuleNotFound` class
+                // (OZ discriminant 3000, `packages/accounts/src/smart_account/mod.rs:540`,
+                // SHA `a9c4216`) always reads `GET_CONTEXT_RULE_NOT_FOUND` and
+                // marks a gap.
                 Ok(None)
             }
             Err(other) => Err(other.into_shown()),
@@ -2511,14 +2481,14 @@ impl ContextRuleManager {
         }
     }
 
-    /// Pre-submission rule expiry check — refuses with [`SaError::RuleExpired`]
+    /// Pre-submission rule expiry check: refuses with [`SaError::RuleExpired`]
     /// when the rule's `valid_until` is `Some(v)` and `v < latest_ledger`.
     ///
     /// `latest_ledger` is harvested by the caller from the existing
     /// `simulate_transaction` response (every signing-path entry already runs
     /// simulate; `sim_response.latest_ledger` is always present per the
     /// Soroban-RPC contract). This method does NOT make an additional
-    /// ledger-fetch round-trip — it makes one `get_context_rule` RPC call to
+    /// ledger-fetch round-trip; it makes one `get_context_rule` RPC call to
     /// read the rule's `valid_until` field and compare against the provided
     /// ledger sequence number.
     ///
@@ -2526,12 +2496,12 @@ impl ContextRuleManager {
     /// (permanent rule) or when `valid_until >= latest_ledger`.
     ///
     /// Returns `Ok(())` when `get_rule` returns `None` (rule not found on
-    /// chain — the subsequent submission will surface the error at the
+    /// chain; the subsequent submission will surface the error at the
     /// simulate or submit phase; the expiry pre-check should not block on
     /// a not-yet-installed rule).
     ///
     /// **Do NOT call from the revocation path** (`update_valid_until_inner`
-    /// with `valid_until = current_ledger`) — the orchestrator is explicitly
+    /// with `valid_until = current_ledger`): the orchestrator is explicitly
     /// allowed to revoke a near-expired rule.
     ///
     /// # Reference cross-check
@@ -2549,7 +2519,7 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::RuleExpired`] — `valid_until < latest_ledger`; `valid_until`
+    /// - [`SaError::RuleExpired`]: `valid_until < latest_ledger`; `valid_until`
     ///   and `current` carry the unwrapped ledger values.
     /// - [`SaError::DeploymentFailed`] / [`SaError::AuthEntryConstructionFailed`]
     ///   on transport or RPC failure propagated from [`Self::get_rule`].
@@ -2567,8 +2537,8 @@ impl ContextRuleManager {
 
         let scval = match scval_opt {
             Some(v) => v,
-            // Rule not found on-chain — pass through; the subsequent simulate
-            // or submit will surface the appropriate contract error.
+            // Rule not found on-chain: pass through so the subsequent simulate
+            // or submit surfaces the appropriate contract error.
             None => return Ok(()),
         };
 
@@ -2611,9 +2581,9 @@ impl ContextRuleManager {
     ///    - Early-exit when `returned >= active_count`.
     /// 4. If `max_scan_id` is exhausted before all rules are found, return
     ///    `SaError::DeploymentFailed` with `phase = "simulate"` (`"simulate"` is
-    ///    the correct closed-set value for scan-bound exhaustion —
-    ///    `"enumerate_rules"` is NOT in the 7-value closed set at
-    ///    `error.rs:620-642`).
+    ///    the correct closed-set value for scan-bound exhaustion;
+    ///    `"enumerate_rules"` is NOT in the closed `SaError::DeploymentFailed`
+    ///    phase set in `error.rs`).
     /// 5. Audit-log cross-check: if `audit_writer` is configured, query
     ///    `AuditReader::find_installed_context_rule_ids`. IDs present in the
     ///    audit log but absent from the on-chain enumeration populate
@@ -2631,11 +2601,11 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — invalid rule
+    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`): invalid rule
     ///   data, `max_scan_id` exhausted before all active rules
     ///   were found, or the scan budget (`timeout`) elapsed, the baseline
     ///   reads included.
-    /// - [`SaError::AuditLog`] — audit-log integrity violation during the
+    /// - [`SaError::AuditLog`]: audit-log integrity violation during the
     ///   audit-log cross-check (integrity errors MUST NOT be silently mapped
     ///   to `Ok`). An integrity error during one rule's baseline read is not
     ///   an error: that rule reports [`BaselineState::Unreadable`].
@@ -2667,17 +2637,17 @@ impl ContextRuleManager {
 
         // ── Step 3: sparse-ID scan ────────────────────────────────────────────
         // `skipped` counts only ANOMALOUS skips (`Err(_)` from `get_rule`).
-        // `gaps_seen` counts LEGITIMATE sparse gaps (`Ok(None)` — deleted
+        // `gaps_seen` counts LEGITIMATE sparse gaps (`Ok(None)`, deleted
         // rules).  Operator-facing envelope shows `rules_skipped` only;
         // early-exit counts only returned rules.
         //
         // `scan_budget` bounds the WALL-CLOCK TOTAL of this loop, independent
         // of `max_scan_id`: `max_scan_id` bounds the ITERATION COUNT (up to
         // 10,000 per the profile-load clamp), but each iteration is its own
-        // RPC round-trip individually bounded at 60s by the transport — a
+        // RPC round-trip individually bounded at 60s by the transport. A
         // large `max_scan_id` against a slow endpoint would otherwise cost up
         // to `max_scan_id x 60s` with no total cap. Reuses `self.timeout` (the
-        // manager's configured RPC timeout — the flow's existing
+        // manager's configured RPC timeout, the flow's existing
         // caller-facing budget) rather than a second, independently-tuned
         // constant, so raising `timeout` in the profile raises the scan
         // budget too.
@@ -2717,8 +2687,8 @@ impl ContextRuleManager {
 
             // Defensive skip-and-count: a transient RPC blip on a single rule
             // must not abort the whole enumeration.
-            // `Ok(None)` = recognised gap (ContextRuleNotFound) — silent skip.
-            // `Err(_)` = unrecognised simulate failure — logged + counted.
+            // `Ok(None)` = recognised gap (ContextRuleNotFound), silent skip.
+            // `Err(_)` = unrecognised simulate failure, logged + counted.
             // The collective scan budget wraps the call; a budget timeout
             // stops the scan immediately (distinct from a per-rule simulate
             // failure, which only skips that one rule ID).
@@ -2770,7 +2740,7 @@ impl ContextRuleManager {
                     }
                 }
                 None => {
-                    // Recognised sparse gap (ContextRuleNotFound) — counted
+                    // Recognised sparse gap (ContextRuleNotFound), counted
                     // toward `gaps_seen`, NOT `rules_skipped`. Operator-facing
                     // skip surface is anomalous-only.
                     gaps_seen = gaps_seen.saturating_add(1);
@@ -2779,10 +2749,10 @@ impl ContextRuleManager {
         }
 
         // ── Step 4: exhaustion check ──────────────────────────────────────────
-        // `phase: "simulate"` — exhaustion is a simulate-phase failure (the
+        // `phase: "simulate"`: exhaustion is a simulate-phase failure (the
         // per-rule simulate loop did not collect all active rules before the
-        // scan bound). "enumerate_rules" is not in the closed 7-value
-        // `SaError::DeploymentFailed` phase set (error.rs:620-642). The same
+        // scan bound). "enumerate_rules" is not in the closed
+        // `SaError::DeploymentFailed` phase set in `error.rs`. The same
         // phase covers both exhaustion causes (scan-bound reached, or the
         // collective wall-clock budget elapsed); the message text
         // distinguishes them for operator diagnosis.
@@ -2887,18 +2857,18 @@ impl ContextRuleManager {
     ///
     /// # Status encoding
     ///
-    /// - `"match"` — no drift detected.
-    /// - `"drift"` — `SaError::VerifierHashDrift` / `PolicyHashDrift`
+    /// - `"match"`: no drift detected.
+    /// - `"drift"`: `SaError::VerifierHashDrift` / `PolicyHashDrift`
     ///   returned; a paired `SaVerifierHashDrift` / `SaPolicyHashDrift` audit
     ///   row was emitted. For the policy half also: the rule has no policy on
     ///   chain while its pin record holds policy pins
     ///   (`SaError::PinnedPolicyAbsent`, no audit row); the observed policy
     ///   list is then empty.
-    /// - `"unavailable"` — any other `SaError` (infrastructure failure; no
+    /// - `"unavailable"`: any other `SaError` (infrastructure failure; no
     ///   drift audit row emitted).
     /// - `"no_pin"`: no pin row exists for this rule (the rule was
     ///   installed through a non-wallet path).
-    /// - `"no_contracts"` — the on-chain rule has no verifier / policy
+    /// - `"no_contracts"`: the on-chain rule has no verifier / policy
     ///   contracts (Delegated-only rule) and, for the policy half, the pin
     ///   record holds no policy pin.
     ///
@@ -2921,9 +2891,9 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] — on-chain fetch of rule addresses
+    /// - [`SaError::DeploymentFailed`]: on-chain fetch of rule addresses
     ///   failed (rule may not exist).
-    /// - [`SaError::AuditLog`] — audit-log integrity error reading pinned
+    /// - [`SaError::AuditLog`]: audit-log integrity error reading pinned
     ///   hashes.
     pub async fn verify_rule_wasm_pins(
         &self,
@@ -2956,7 +2926,7 @@ impl ContextRuleManager {
         ) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                // No pin record — rule installed before wasm-hash pinning was enabled, or via non-wallet path.
+                // No pin record: rule installed before wasm-hash pinning was enabled, or via non-wallet path.
                 let no_contracts = verifier_addrs.is_empty() && policy_addrs.is_empty();
                 let status = if no_contracts {
                     PinStatus::NoContracts
@@ -3064,10 +3034,10 @@ impl ContextRuleManager {
         })
     }
 
-    /// Shared signed-invoke flow used by all four mutating methods. Returns
+    /// Shared signed-invoke flow used by all six mutating methods. Returns
     /// the simulated ScVal return value of the invoked entrypoint.
     ///
-    /// `horizon_check` — if `Some`, the horizon cap is enforced AFTER the
+    /// When `horizon_check` is `Some`, the horizon cap is enforced AFTER the
     /// first `simulate_transaction` response (so `latestLedger` is known) but
     /// BEFORE any signing bytes are produced. The simulate call is already on
     /// the hot path; the check uses its `latestLedger` field with no additional
@@ -3102,8 +3072,8 @@ impl ContextRuleManager {
     /// only needs no check.
     #[allow(
         clippy::too_many_arguments,
-        reason = "horizon_check, expiry_check and rule_locks params are additive to the \
-                  pre-existing arg set; the free function carries the full body"
+        reason = "target contract, entrypoint, args, auth rules, signer, op label, horizon \
+                  and expiry checks, correlation id, held rule locks and expected return shape"
     )]
     async fn submit_signed_invoke(
         &self,
@@ -3206,77 +3176,24 @@ impl ContextRuleManager {
             .await
             .map(|(value, _)| value);
         }
-        let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: reason,
+        const RULES_READ_ONLY_ERRORS: ReadOnlySimulateErrors = ReadOnlySimulateErrors {
+            args_stage: "auth_payload",
+            results_decode_sep: " ",
+            no_result_suffix: " simulate_transaction returned no result",
         };
-
-        let function_name = ScSymbol::try_from(entrypoint)
-            .map_err(|e| auth_payload_err(format!("encode {entrypoint} symbol: {e:?}")))?;
-        let invoke_args_vecm: VecM<ScVal> = invoke_args
-            .try_into()
-            .map_err(|e| auth_payload_err(format!("encode {entrypoint} args VecM: {e:?}")))?;
-        let invoke = InvokeContractArgs {
-            contract_address: smart_account.clone(),
-            function_name,
-            args: invoke_args_vecm,
-        };
-        let host_fn = HostFunction::InvokeContract(invoke);
-        let op = Operation {
-            source_account: None,
-            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-                host_function: host_fn,
-                auth: VecM::default(),
-            }),
-        };
-
-        let (effective_source, sequence) =
-            crate::managers::signers::read_only_source(&self.rpc_client, source_account_strkey)
-                .await?;
-        let mut source_account = BaselibAccount::new(effective_source, &sequence)
-            .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
-
-        let mut tx_builder =
-            TransactionBuilder::new(&mut source_account, &self.network_passphrase, None);
-        tx_builder.fee(BASE_FEE_STROOPS);
-        tx_builder.add_operation(op);
-        let tx_for_simulate = tx_builder.build_for_simulation();
-
-        let server = Client::new(&self.primary_rpc_url)
-            .map_err(|e| auth_payload_err(format!("RPC Client construction failed: {e}")))?;
-
-        let sim_envelope = tx_for_simulate
-            .to_envelope()
-            .map_err(|e| auth_payload_err(format!("to_envelope failed: {e:?}")))?;
-        let sim_response = stellar_agent_network::retry::retry_preflight_busy(None, || {
-            server.simulate_transaction_envelope(&sim_envelope, None)
-        })
-        .await
-        .map_err(|e| auth_payload_err(format!("simulate_transaction_envelope failed: {e}")))?;
-
-        if let Some(sim_error) = &sim_response.error {
-            return Err(read_only_refusal(
-                entrypoint,
-                sim_error,
-                &sim_response.events,
-                &sim_envelope,
-            ));
-        }
-
-        let return_val = sim_response
-            .results()
-            .map_err(|e| SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!("{entrypoint} simulate results decode failed: {e}"),
-            })?
-            .into_iter()
-            .next()
-            .ok_or(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!("{entrypoint} simulate_transaction returned no result"),
-            })?
-            .xdr;
-        Ok(return_val)
+        let (outcome, _latest_ledger) = Box::pin(simulate_read_only_at_ledger_with_client(
+            &self.primary_rpc_url,
+            Some(&self.rpc_client),
+            smart_account,
+            entrypoint,
+            invoke_args,
+            source_account_strkey,
+            &self.network_passphrase,
+            None,
+            RULES_READ_ONLY_ERRORS,
+        ))
+        .await?;
+        outcome
     }
 }
 
@@ -3615,13 +3532,51 @@ impl ContextRulePolicy {
     ///
     /// # Arguments
     ///
-    /// - `policy_address` — on-chain policy contract address.
-    /// - `params` — encoded policy parameters (caller-supplied [`ScVal`]).
+    /// - `policy_address`: on-chain policy contract address.
+    /// - `params`: encoded policy parameters (caller-supplied [`ScVal`]).
     #[must_use]
     pub fn new(policy_address: ScAddress, params: ScVal) -> Self {
         Self {
             policy_address,
             params,
+        }
+    }
+}
+
+/// Tag discriminant of [`RuleContext`], mapping on-chain `ContextRuleType`
+/// variant symbols to their stable snake-case labels.
+#[derive(Clone, Copy)]
+enum ContextTypeKind {
+    Default,
+    CallContract,
+    CreateContract,
+}
+
+impl ContextTypeKind {
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "Default" => Some(Self::Default),
+            "CallContract" => Some(Self::CallContract),
+            "CreateContract" => Some(Self::CreateContract),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::CallContract => "call_contract",
+            Self::CreateContract => "create_contract",
+        }
+    }
+}
+
+impl RuleContext {
+    const fn kind(&self) -> ContextTypeKind {
+        match self {
+            Self::Default => ContextTypeKind::Default,
+            Self::CallContract { .. } => ContextTypeKind::CallContract,
+            Self::CreateContract { .. } => ContextTypeKind::CreateContract,
         }
     }
 }
@@ -3717,11 +3672,7 @@ impl ContextRuleDefinition {
     /// (closed 3-value set: `"default"`, `"call_contract"`, `"create_contract"`).
     #[must_use]
     pub fn context_type_label(&self) -> &'static str {
-        match self.context_type {
-            RuleContext::Default => "default",
-            RuleContext::CallContract { .. } => "call_contract",
-            RuleContext::CreateContract { .. } => "create_contract",
-        }
+        self.context_type.kind().label()
     }
 
     /// Number of signers attached to this rule (audit-log emission field).
@@ -3761,7 +3712,7 @@ pub const DEFAULT_MAX_SCAN_ID: u32 = 50;
 /// `simulate_transaction` calls on any `smart-account list-rules` or
 /// `migrate-verifier` invocation, a practical DoS for any process that can
 /// edit the profile file. Capping at 10,000 limits the worst-case scan to
-/// 10,000 simulate calls — roughly 10,000 × RTT overhead — which is
+/// 10,000 simulate calls (roughly 10,000 × RTT overhead), which is
 /// operationally reasonable while remaining a meaningful bound.
 ///
 /// Canonical site: this constant. Mirrored (as a local literal with comment)
@@ -3774,7 +3725,7 @@ pub const UPPER_BOUND_MAX_SCAN_ID: u32 = 10_000;
 /// current_ledger`.
 ///
 /// Approximately 80 minutes at 5 s ledgers. This is the operator-facing default
-/// for human-driven session rules — a rule installed now with
+/// for human-driven session rules: a rule installed now with
 /// `valid_until = current_ledger + 1000` expires in roughly 80 minutes.
 ///
 /// Operators may raise this via `session_rule_max_horizon_ledgers` in their
@@ -3864,7 +3815,7 @@ pub const OZ_MAX_NAME_SIZE: usize = 20;
 ///
 /// The standard WebAuthn layout is 65-byte uncompressed P-256 public key +
 /// variable-length credential ID, so 256 bytes accommodates the key plus a
-/// 191-byte credential ID — above any credential ID seen in practice.
+/// 191-byte credential ID, above any credential ID seen in practice.
 pub const OZ_MAX_EXTERNAL_KEY_SIZE: usize = 256;
 
 /// Summary of a single installed context rule, returned by
@@ -3977,23 +3928,23 @@ pub struct ActiveContextRuleEnumeration {
     /// On-chain `get_context_rules_count` value at the start of the scan.
     ///
     /// Authoritative active-rule count per the OZ contract
-    /// (`storage.rs:212-213`, SHA `a9c4216` — decremented at delete).
+    /// (`storage.rs:212-213`, SHA `a9c4216`, decremented at delete).
     /// A successful enumeration returns this many rules. Gaps and failed
     /// probes never satisfy the active count.
     pub active_count_on_chain: u32,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
-    /// `Err(_)` during simulate — anomalous skips that the operator
+    /// `Err(_)` during simulate: anomalous skips that the operator
     /// should see (RPC blip, malformed envelope, stale node).
     ///
     /// Does NOT include legitimate sparse-gap signals (`Ok(None)` from
-    /// `get_rule`) — those are tracked in `gaps_seen` and are normal
+    /// `get_rule`); those are tracked in `gaps_seen` and are normal
     /// for any account that has had rules deleted.
     ///
     /// The operator-facing skip surface is anomalous-only. The migration
     /// plan reports the sum `rules_skipped + gaps_seen` as its skipped count.
     pub rules_skipped: usize,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
-    /// `Ok(None)` from `get_rule` — legitimate sparse-gap signals.
+    /// `Ok(None)` from `get_rule` (legitimate sparse-gap signals).
     ///
     /// Normal for any account that has had rules deleted via
     /// `delete_rule`: the OZ contract retains the monotonic `NextId`
@@ -4052,7 +4003,7 @@ pub use stellar_xdr::ScAddress as SmartAccountAddress;
 /// use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
 ///
 /// // The all-zeros contract address (C-strkey) is the canonical zero-address fixture.
-/// let valid = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+/// let valid = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 /// assert!(parse_c_strkey_to_smart_account(valid).is_ok());
 ///
 /// // An invalid strkey returns an error.
@@ -4185,12 +4136,12 @@ pub(crate) use stellar_agent_network::signing::ledger_witness::AUTH_VALIDITY_LED
 ///
 /// Two invariants are checked:
 ///
-/// 1. `latest_ledger >= 1` — a zero value is structurally impossible on a
+/// 1. `latest_ledger >= 1`: a zero value is structurally impossible on a
 ///    functioning node (ledger 0 is the genesis placeholder, never reported
 ///    by `simulateTransaction`) and signals a pathological or adversarial
 ///    RPC response.
 ///
-/// 2. `latest_ledger <= u32::MAX - AUTH_VALIDITY_LEDGERS - 1_000_000` —
+/// 2. `latest_ledger <= u32::MAX - AUTH_VALIDITY_LEDGERS - 1_000_000`:
 ///    leaves 1_000_000 ledgers of headroom above the height an expiry is
 ///    derived from. Values above this bound indicate a far-future or
 ///    fabricated ledger number.
@@ -4204,7 +4155,7 @@ pub(crate) use stellar_agent_network::signing::ledger_witness::AUTH_VALIDITY_LED
 /// # Examples
 ///
 /// ```rust,ignore
-/// // Used internally by submit_signed_invoke and submit_timelock_invoke_with_g_key_auth.
+/// // Used internally by submit_signed_invoke and submit_timelock_invoke_described.
 /// validate_latest_ledger(sim_response.latest_ledger)?;
 /// ```
 pub(crate) fn validate_latest_ledger(latest_ledger: u32) -> Result<(), SaError> {
@@ -4246,8 +4197,8 @@ fn build_add_context_rule_args(def: &ContextRuleDefinition) -> Result<Vec<ScVal>
             auth_payload_err(format!("encode rule name as StringM: {e:?}"))
         })?));
 
-    // 3. valid_until: Option<u32> → enum-tagged ScVec.
-    let valid_until_scval = encode_option_u32(def.valid_until)?;
+    // 3. valid_until: Option<u32> -> ScVal::U32(n) / ScVal::Void.
+    let valid_until_scval = encode_option_u32(def.valid_until);
 
     // 4. signers: Vec<Signer>.
     let mut signer_vec: Vec<ScVal> = Vec::with_capacity(def.signers.len());
@@ -4274,7 +4225,7 @@ fn build_add_context_rule_args(def: &ContextRuleDefinition) -> Result<Vec<ScVal>
     // keys at simulate time (the `ScMap` validation's strict `<`).
     // Duplicate addresses also trigger `DuplicatePolicy` on-chain
     // (`storage.rs:1119-1121`, SHA `a9c4216`).  Both layers enforce uniqueness;
-    // the sort here does not merge duplicates — a duplicate will produce
+    // the sort here does not merge duplicates, so a duplicate produces
     // adjacent equal keys, which the host rejects with `Error::Invalid`.
     let mut policy_entries: Vec<ScMapEntry> = Vec::with_capacity(def.policies.len());
     for p in &def.policies {
@@ -4325,8 +4276,8 @@ pub(crate) struct ExpectedInstallState {
     pub(crate) threshold: Option<ThresholdObservation>,
 }
 
-/// Header context produced by [`ContextRuleManager::preflight_install_rule_header`].
-struct InstallRuleLocalHeader {
+/// Header context produced by [`ContextRuleManager::preflight_mutation_header`].
+struct MutationLocalHeader {
     smart_account_strkey: String,
     smart_account_redacted: String,
     auth_rule_ids_count: u32,
@@ -4560,10 +4511,11 @@ pub fn context_rule_definition_from_snapshot(
     for (idx, p) in snapshot.policies.iter().enumerate() {
         let policy_address = parse_c_strkey_to_smart_account(&p.policy_address)
             .map_err(|e| err(format!("policies[{idx}].policy_address: {e}")))?;
-        // Bounded decode (depth=500, len=10 MiB) — same established default as
-        // the CLI `rules add-policy --kind raw --install-param` decode path —
-        // rather than `Limits::none()`, to bound XDR-bomb resource exhaustion
-        // on a snapshot field that ultimately originated from agent input.
+        // Bounded decode (depth = XDR_DECODE_MAX_DEPTH, len capped at
+        // MAX_SNAPSHOT_POLICY_PARAM_XDR_BYTES, matching the CLI and MCP 10 MiB
+        // policy-parameter decode cap) to bound XDR-bomb resource exhaustion on
+        // a snapshot field that originated from agent input.
+        const MAX_SNAPSHOT_POLICY_PARAM_XDR_BYTES: usize = 10 * 1024 * 1024;
         use base64::Engine as _;
         let decoded_xdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&p.params_xdr_b64)
@@ -4572,14 +4524,10 @@ pub fn context_rule_definition_from_snapshot(
                     "policies[{idx}]: params_xdr_b64 must be URL-safe base64 without padding"
                 ))
             })?;
-        let params = ScVal::from_xdr(
-            decoded_xdr,
-            Limits {
-                depth: 500,
-                len: 10 * 1024 * 1024,
-            },
-        )
-        .map_err(|_| {
+        let limits = stellar_agent_xdr_limits::untrusted_decode_limits(
+            decoded_xdr.len().min(MAX_SNAPSHOT_POLICY_PARAM_XDR_BYTES),
+        );
+        let params = ScVal::from_xdr(decoded_xdr, limits).map_err(|_| {
             err(format!(
                 "policies[{idx}]: params_xdr_b64 must decode to a single ScVal"
             ))
@@ -4614,25 +4562,16 @@ pub fn context_rule_definition_from_snapshot(
 ///
 /// **N.B.** The soroban-sdk `#[contracttype]` enum encoding
 /// (`Vec([Symbol("Some"), payload])` / `Vec([Symbol("None")])`) is the ABI for
-/// **named-variant** `#[contracttype]` enums — **not** for the standard library
+/// **named-variant** `#[contracttype]` enums, **not** for the standard library
 /// `Option<T>`. The wrong encoding causes `add_context_rule` to trap with
 /// `Error(WasmVm, InvalidAction) UnreachableCodeReached` because the host's
 /// `Option<u32>` deserializer treats any non-Void Val as `Some(_)` and then
 /// tries to parse the inner Vec as a u32.
-///
-/// # Errors
-///
-/// - This function does not currently return `Err`. The `Result` shape is
-///   preserved for forward-compat with non-infallible encodings.
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Result preserved for forward-compat with non-infallible encodings"
-)]
-fn encode_option_u32(v: Option<u32>) -> Result<ScVal, SaError> {
-    Ok(match v {
+fn encode_option_u32(v: Option<u32>) -> ScVal {
+    match v {
         Some(ledger) => ScVal::U32(ledger),
         None => ScVal::Void,
-    })
+    }
 }
 
 /// Encodes a [`RuleContext`] as the on-chain OZ `ContextRuleType` enum's
@@ -4694,7 +4633,7 @@ fn encode_context_type(ct: &RuleContext) -> Result<ScVal, SaError> {
     Ok(ScVal::Vec(Some(ScVec(v))))
 }
 
-/// Decodes the on-chain `context_type` ScVal `Vec` into a [`RuleContext`] — the
+/// Decodes the on-chain `context_type` ScVal `Vec` into a [`RuleContext`], the
 /// exact inverse of [`encode_context_type`].
 ///
 /// Accepts the three OZ `ContextRuleType` `#[contracttype]` variant shapes
@@ -4712,7 +4651,7 @@ fn encode_context_type(ct: &RuleContext) -> Result<ScVal, SaError> {
 ///
 /// # Errors
 ///
-/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — the ScVal does not
+/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`): the ScVal does not
 ///   match one of the three canonical variant shapes.
 fn rule_context_from_context_type_scval(context_type: &ScVal) -> Result<RuleContext, SaError> {
     let parse_err = |detail: String| SaError::DeploymentFailed {
@@ -4818,7 +4757,7 @@ fn rule_context_from_context_type_scval(context_type: &ScVal) -> Result<RuleCont
 ///
 /// # Errors
 ///
-/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — the ScVal is not a
+/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`): the ScVal is not a
 ///   `ScVal::Map`, the `context_type` field is missing, or the field does not
 ///   decode to one of the three canonical variant shapes.
 pub fn decode_context_type_from_scval(rule_scval: &ScVal) -> Result<RuleContext, SaError> {
@@ -4877,34 +4816,22 @@ pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError
     };
     s.check()
         .map_err(|fault| auth_payload_err(fault.to_string()))?;
-    let scvec: VecM<ScVal> = match s {
+    match s {
         ContextRuleSignerInput::Delegated { address } => {
-            let tag = ScSymbol::try_from("Delegated")
-                .map_err(|e| auth_payload_err(format!("encode Delegated symbol: {e:?}")))?;
-            vec![ScVal::Symbol(tag), ScVal::Address(address.clone())]
-                .try_into()
-                .map_err(|e| auth_payload_err(format!("encode Delegated ScVec: {e:?}")))?
+            encode_delegated_signer_scval(address.clone())
         }
         ContextRuleSignerInput::External {
             verifier,
             pubkey_data,
-        } => {
-            let tag = ScSymbol::try_from("External")
-                .map_err(|e| auth_payload_err(format!("encode External symbol: {e:?}")))?;
-            let bytes: BytesM = pubkey_data
-                .clone()
-                .try_into()
-                .map_err(|e| auth_payload_err(format!("encode External Bytes: {e:?}")))?;
-            vec![
-                ScVal::Symbol(tag),
-                ScVal::Address(verifier.clone()),
-                ScVal::Bytes(ScBytes(bytes)),
-            ]
-            .try_into()
-            .map_err(|e| auth_payload_err(format!("encode External ScVec: {e:?}")))?
-        }
-    };
-    Ok(ScVal::Vec(Some(ScVec(scvec))))
+        } => encode_external_signer_scval(
+            verifier.clone(),
+            pubkey_data,
+            "encode External symbol",
+            "encode External Bytes",
+            "encode External ScVec",
+        )
+        .map_err(auth_payload_err),
+    }
 }
 
 /// Locates the auth entry whose `credentials.address` equals the
@@ -4972,26 +4899,39 @@ pub(crate) fn fingerprint_invocation_nodes(
     out
 }
 
+/// Number of leading SHA-256 bytes formatted as lowercase hex in network and
+/// chain-ID fingerprints (`16` hex characters, matching the 8-byte truncation
+/// used by `NetworkContext` divergence fingerprints).
+const FINGERPRINT_HASH_BYTES: usize = 8;
+
+/// Computes `<prefix>:<16-hex>` from the first [`FINGERPRINT_HASH_BYTES`] bytes
+/// of `SHA-256(value)`.
+fn prefixed_sha256_fingerprint(prefix: &str, value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(FINGERPRINT_HASH_BYTES)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{prefix}:{hex}")
+}
+
 /// Short stable fingerprint of the network passphrase for the simulation /
 /// envelope NetworkContext field.
 pub(crate) fn passphrase_fingerprint(passphrase: &str) -> String {
-    let digest = Sha256::digest(passphrase.as_bytes());
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("net:{hex}")
+    prefixed_sha256_fingerprint("net", passphrase)
 }
 
 /// Short stable fingerprint of the CAIP-2 chain ID for divergence-detector
 /// NetworkContext.
 pub(crate) fn chain_id_fingerprint(chain_id: &str) -> String {
-    let digest = Sha256::digest(chain_id.as_bytes());
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("chain:{hex}")
+    prefixed_sha256_fingerprint("chain", chain_id)
 }
 
 /// Maps an OZ `SmartAccountError` discriminant to its symbolic name.
 ///
 /// Cross-reference: OpenZeppelin stellar-contracts v0.7.2,
-/// `packages/accounts/src/smart_account/mod.rs:535-572` (SHA `a9c4216`) —
+/// `packages/accounts/src/smart_account/mod.rs:535-572` (SHA `a9c4216`):
 /// `pub enum SmartAccountError` carries discriminants 3000, 3002-3016 (3001 is
 /// SKIPPED in OZ v0.7.2; not all discriminants are contiguous). Returning
 /// `None` for unknown / skipped codes preserves forward compatibility
@@ -5086,16 +5026,16 @@ fn oz_spending_limit_policy_error_name(code: u32) -> Option<&'static str> {
 }
 
 /// Augments a simulator-returned error message with the symbolic OZ
-/// `SmartAccountError` or `TimelockError` name when the message contains an
-/// `Error(Contract, #<code>)` token whose `<code>` matches a known OZ
+/// `SmartAccountError`, `SpendingLimitError`, or `TimelockError` name when the
+/// first `Error(Contract, #<code>)` token of the message carries a known OZ
 /// discriminant.
 ///
 /// Soroban-RPC's simulate response surfaces contract panics as
-/// `Error(Contract, #<code>)` text with the numeric discriminant only —
-/// the symbolic enum name is not serialised over the wire. This helper
-/// adds a `[OZ:<Name>]` suffix so operator-facing error messages and
-/// the `get_rule` / `delete_rule` typed-mapping substring matchers can
-/// rely on the symbolic name alongside the numeric code.
+/// `Error(Contract, #<code>)` text with the numeric discriminant only; the
+/// symbolic enum name is not serialised over the wire. This helper appends a
+/// single `[OZ:<Name>]` suffix when the first `Error(Contract, #` token
+/// parses to a known OZ discriminant (used by `timelock::shown_reason`
+/// for operator-facing timelock failure messages).
 ///
 /// Covers three OZ error ranges:
 /// - `SmartAccountError` 3000-3016
@@ -5108,10 +5048,7 @@ fn oz_spending_limit_policy_error_name(code: u32) -> Option<&'static str> {
 /// Returns the message unchanged when no OZ error code is detected, or
 /// when the code is outside all three discriminant ranges.
 pub(crate) fn augment_with_oz_error_name(message: &str) -> String {
-    // Find every `Error(Contract, #N)` token and append a single
-    // `[OZ:<Name>]` annotation per known code. Repeated occurrences of
-    // the same code don't get annotated repeatedly — the first match
-    // captures the substantive symbolic name for downstream matchers.
+    // Annotate once using the first `Error(Contract, #` token only.
     if let Some(start) = message.find("Error(Contract, #") {
         let after_hash = &message[start + "Error(Contract, #".len()..];
         if let Some(end) = after_hash.find(')')
@@ -5329,6 +5266,12 @@ pub(crate) struct EventReason(SimulationErrorClass);
 impl std::fmt::Debug for EventReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EventReason(..)")
+    }
+}
+
+impl std::fmt::Display for EventReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -5576,7 +5519,7 @@ pub(crate) fn simulation_refusal(
     let reason = event_reason(raw, events, &simulation_origins(envelope));
     SimulationFailure {
         error: build(text.to_string()),
-        shown: reason.map(|reason| build(refusal_class_text(&text, Some(&reason)))),
+        shown: reason.map(|reason| build(reason.to_string())),
     }
 }
 
@@ -5596,13 +5539,7 @@ pub(crate) fn read_only_refusal(
     };
     SimulationFailure {
         error: refusal(read_only_simulation_reason(entrypoint, raw)),
-        shown: reason.map(|reason| {
-            let text = SimulationErrorClass::of(raw);
-            refusal(format!(
-                "{entrypoint} simulation error: {}",
-                refusal_class_text(&text, Some(&reason))
-            ))
-        }),
+        shown: reason.map(|reason| refusal(format!("{entrypoint} simulation error: {reason}"))),
     }
 }
 
@@ -5811,18 +5748,17 @@ fn parse_context_rule_summary(scval: ScVal, rule_id: u32) -> Result<ContextRuleS
                 // [Symbol("CreateContract"), ...]
                 context_type_label = Some(match &entry.val {
                     ScVal::Vec(Some(ScVec(elems))) if !elems.is_empty() => match &elems[0] {
-                        ScVal::Symbol(s) => match s.to_utf8_string_lossy().as_ref() {
-                            "Default" => "default",
-                            "CallContract" => "call_contract",
-                            "CreateContract" => "create_contract",
-                            _ => {
-                                return Err(parse_err(
-                                    "context_type: variant must be Default, CallContract or \
+                        ScVal::Symbol(s) => {
+                            ContextTypeKind::from_tag(s.to_utf8_string_lossy().as_ref())
+                                .map(ContextTypeKind::label)
+                                .ok_or_else(|| {
+                                    parse_err(
+                                        "context_type: variant must be Default, CallContract or \
                                      CreateContract"
-                                        .to_owned(),
-                                ));
-                            }
-                        },
+                                            .to_owned(),
+                                    )
+                                })?
+                        }
                         other => {
                             return Err(parse_err(format!(
                                 "context_type vec[0]: expected Symbol, got {}",
@@ -5845,18 +5781,8 @@ fn parse_context_rule_summary(scval: ScVal, rule_id: u32) -> Result<ContextRuleS
                 // `TryFromVal<E, Val> for Option<T>` conversion:
                 //   None  → Val::VOID  → ScVal::Void
                 //   Some(t) → t.try_into_val(env) → for u32: ScVal::U32(n)
-                // The encoder at `encode_option_u32` already uses this shape
-                // (rules.rs:2398-2401). This decoder must match.
-                valid_until = Some(match &entry.val {
-                    ScVal::U32(n) => Some(*n),
-                    ScVal::Void => None,
-                    other => {
-                        return Err(parse_err(format!(
-                            "valid_until: expected ScVal::U32 (Some) or ScVal::Void (None); got {}",
-                            scval_variant_name(other)
-                        )));
-                    }
-                });
+                // Mirrors `encode_option_u32`.
+                valid_until = Some(decode_valid_until_scval(&entry.val).map_err(parse_err)?);
             }
             // The shared decoder above reads id and the four list fields.
             _ => {}
@@ -5900,13 +5826,25 @@ pub fn decode_policy_count_from_scval(scval: &ScVal) -> Result<u32, SaError> {
     decode_context_rule_counts(scval).map(|(_, policy_count)| policy_count)
 }
 
+/// Decodes a `valid_until` `ScVal` (`ScVal::U32(n)` for `Some(n)`,
+/// `ScVal::Void` for `None`) per the soroban-env-common `Option<u32>` host ABI.
+fn decode_valid_until_scval(val: &ScVal) -> Result<Option<u32>, String> {
+    match val {
+        ScVal::U32(n) => Ok(Some(*n)),
+        ScVal::Void => Ok(None),
+        other => Err(format!(
+            "valid_until: expected ScVal::U32 (Some) or ScVal::Void (None); got {}",
+            scval_variant_name(other)
+        )),
+    }
+}
+
 /// Extracts the `valid_until` field from a `ContextRule` `ScVal::Map` returned
 /// by `get_context_rule`.
 ///
 /// Returns `Ok(Some(n))` when the field is `ScVal::U32(n)`, `Ok(None)` when
 /// the field is `ScVal::Void` (permanent rule), and `Ok(None)` when the field
-/// is absent (legacy rule installed before `valid_until` was added — treated as
-/// permanent).
+/// is absent (treated as permanent).
 ///
 /// # Byte-layout citation
 ///
@@ -5919,15 +5857,14 @@ pub fn decode_policy_count_from_scval(scval: &ScVal) -> Result<u32, SaError> {
 ///
 /// # Errors
 ///
-/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — the input is not
+/// - [`SaError::DeploymentFailed`] (`phase = "simulate"`): the input is not
 ///   a `ScVal::Map`, or the `valid_until` field is present but neither
 ///   `ScVal::U32` nor `ScVal::Void`.
 ///
-/// **Pure parser — no I/O, no privileged state, no key material.**
+/// Pure parser with no I/O, no privileged state, and no key material.
 /// Returns `Ok(Some(N))` when the rule's `valid_until = Some(N)`,
-/// `Ok(None)` when `valid_until = None` (permanent rule), `Err(_)` on
-/// malformed ScVal shape. The `pub` visibility is justified by the
-/// pure-parser semantics which deter misuse.
+/// `Ok(None)` when `valid_until = None` (permanent rule), or `Err(_)` on a
+/// malformed ScVal shape.
 pub fn extract_valid_until_from_rule_scval(scval: &ScVal) -> Result<Option<u32>, SaError> {
     let parse_err = |detail: String| SaError::DeploymentFailed {
         phase: "simulate",
@@ -5950,33 +5887,20 @@ pub fn extract_valid_until_from_rule_scval(scval: &ScVal) -> Result<Option<u32>,
             _ => continue,
         };
         if key_sym.as_str() == "valid_until" {
-            // `Option<u32>` wire shape per the soroban-env-common
-            // `TryFromVal<E, Val> for Option<T>` conversion:
-            //   None  → ScVal::Void
-            //   Some(n) → ScVal::U32(n)
-            return match &entry.val {
-                ScVal::U32(n) => Ok(Some(*n)),
-                ScVal::Void => Ok(None),
-                other => Err(parse_err(format!(
-                    "valid_until: expected ScVal::U32 (Some) or ScVal::Void (None); got {}",
-                    scval_variant_name(other)
-                ))),
-            };
+            return decode_valid_until_scval(&entry.val).map_err(parse_err);
         }
     }
 
-    // Field absent — treat as permanent (pre-valid_until legacy rule or
-    // a rule without an expiry field from an older contract version).
+    // Absent field reads as permanent.
     Ok(None)
 }
 
-/// Standalone pre-submission rule expiry check — usable from any manager
+/// Standalone pre-submission rule expiry check, usable from any manager
 /// that has access to an RPC URL and network passphrase but not a full
 /// [`ContextRuleManager`] instance.
 ///
 /// Called from [`crate::submit::submit_signed_invoke`] for every caller
-/// that passes an `ExpiryCheck`: the signer verbs through
-/// `SignersManager::submit_single_op`, the admin verbs through
+/// that passes an `ExpiryCheck`: the signer and admin verbs through
 /// `SignersManager::submit_signed_invoke`, and the policy verbs through
 /// `ContextRuleManager::submit_signed_invoke`.
 ///
@@ -5985,7 +5909,7 @@ pub fn extract_valid_until_from_rule_scval(scval: &ScVal) -> Result<Option<u32>,
 ///
 /// # Errors
 ///
-/// - [`SaError::RuleExpired`] — `valid_until < latest_ledger`.
+/// - [`SaError::RuleExpired`]: `valid_until < latest_ledger`.
 /// - [`SaError::DeploymentFailed`] / [`SaError::AuthEntryConstructionFailed`]
 ///   on transport or RPC failure.
 ///
@@ -6007,14 +5931,14 @@ pub(crate) async fn check_rule_not_expired_standalone(
     // read-only infrastructure.  The `chain_id` field is not used by
     // `get_rule` (it is only used for auth-entry signing divergence checks),
     // so a placeholder is safe here.  `signers_manager` and `audit_writer`
-    // are not needed for a read-only call. `ContextRuleManager::new`
-    // constructs its own internal `StellarRpcClient` from the rpc_url —
+    // are not needed for a read-only call, and `ContextRuleManager::new`
+    // constructs its own internal `StellarRpcClient` from `rpc_url`.
     let manager = ContextRuleManager::new(ContextRuleManagerConfig::new(
         rpc_url.to_owned(),
         network_passphrase.to_owned(),
         timeout,
-        // chain_id placeholder — safe: only consumed by the divergence-check
-        // path which `get_rule` does NOT exercise.
+        // chain_id placeholder (safe: only consumed by the divergence-check
+        // path which `get_rule` does NOT exercise).
         "standalone-expiry-check".to_owned(),
     ))
     .map_err(|e| SaError::AuthEntryConstructionFailed {
@@ -6029,23 +5953,9 @@ pub(crate) async fn check_rule_not_expired_standalone(
         .await
 }
 
-/// Extracts the first-8 hex chars of the auth_digest from a successful
-/// outcome for the `SaRawInvocation.auth_digest_prefix` audit field.
-///
-/// The wallet-side digest is computed inside `complete_authorization_entry`
-/// and not currently propagated to the manager's caller. Emits a placeholder
-/// `"sa_ok___"` marker in the audit row's auth_digest_prefix slot.
-fn auth_digest_prefix_from_outcome<T>(_outcome: &Result<T, SaError>) -> String {
-    "sa_ok___".to_owned()
-}
-
-/// `()`-returning sibling of [`auth_digest_prefix_from_outcome`] for the
-/// metadata-update + delete paths whose outcome carries no rule_id payload.
-/// Same placeholder discipline as the install-path sibling: emits
-/// `"sa_ok___"` until the real digest is threaded through the return path.
-fn auth_digest_prefix_from_outcome_unit<T>(_outcome: &Result<T, SaError>) -> String {
-    "sa_ok___".to_owned()
-}
+/// Fixed placeholder written to `SaRawInvocation.auth_digest_prefix` for
+/// successful rule-manager mutations.
+const AUTH_DIGEST_PREFIX_OK: &str = "sa_ok___";
 
 /// Writes `entry` to `per_method` if present, else to `fallback` if present.
 ///
@@ -6095,67 +6005,6 @@ fn dispatch_audit_emission(
             }
         }
     }
-}
-
-/// Audit emission for the metadata-update entrypoints (`update_name`,
-/// `update_valid_until`). These operations produce only `SaRawInvocation`
-/// rows; the caller passes `outcome_err` so a single helper handles both
-/// success (`None`) and failure (`Some(&err)`) paths uniformly.
-///
-/// Emits a metadata-update audit row via `per_method` if `Some`, else via
-/// `fallback` if `Some`, else no-op. All write failures are warn-logged but
-/// never propagated.
-///
-/// Lock scope on `fallback` is strictly synchronous; never held across
-/// `.await`. Mirrors the pattern in `SignersManager` at
-/// `crates/stellar-agent-smart-account/src/managers/signers.rs`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "irreducible audit-context parameter set; mirrors the existing allow on install_rule / delete_rule"
-)]
-fn emit_metadata_update_audit(
-    outcome_err: Option<&SaError>,
-    smart_account: &ScAddress,
-    auth_rule_ids: &[ContextRuleId],
-    audit_writer: Option<&mut AuditWriter>,
-    fallback: Option<&Arc<Mutex<AuditWriter>>>,
-    chain_id: &str,
-    request_id: &str,
-    op_label: &'static str,
-    health: Option<&AuditWriterHealthHandle>,
-) {
-    let smart_account_strkey = match scaddress_to_strkey(smart_account) {
-        Ok(s) => s,
-        Err(_) => "unknown".to_owned(),
-    };
-    let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-    let auth_rule_ids_count = u32::try_from(auth_rule_ids.len()).unwrap_or(u32::MAX);
-
-    let entry = match outcome_err {
-        None => AuditEntry::new_sa_raw_invocation(
-            &smart_account_redacted,
-            "sa.ok",
-            Some(auth_digest_prefix_from_outcome_unit(&Ok(()))),
-            auth_rule_ids_count,
-            stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
-            chain_id,
-            request_id,
-        ),
-        Some(err) => {
-            let result = sa_error_to_invocation_result(err);
-            AuditEntry::new_sa_raw_invocation(
-                &smart_account_redacted,
-                err.wire_code(),
-                None,
-                auth_rule_ids_count,
-                result,
-                chain_id,
-                request_id,
-            )
-        }
-    };
-
-    dispatch_audit_emission(audit_writer, fallback, entry, op_label, health);
 }
 
 /// A policy add whose transaction confirmed. The entry wrote its threshold
@@ -6333,7 +6182,7 @@ pub(crate) fn sa_error_to_invocation_result(
         // post-submit event-confirmation-missing case.
         //
         // The OZ stellar-contracts v0.7.2 contract has no off-chain
-        // InvocationResult taxonomy — on-chain TimelockError codes are
+        // InvocationResult taxonomy; on-chain TimelockError codes are
         // classified wallet-side. No off-chain SDK exposes a timelock-handler
         // surface, so this taxonomy is wallet-specific with no reference analogue.
         SaError::TimelockScheduleFailed { failure_reason, .. } => {
@@ -6419,23 +6268,18 @@ pub(crate) fn scaddress_to_strkey(addr: &ScAddress) -> Result<String, SaError> {
 
 /// Converts a `stellar_xdr::ScAddress` to its canonical strkey, returning
 /// `"[unknown-address-type]"` for address variants that have no strkey representation
-/// (`MuxedAccount`, `ClaimableBalance`, `LiquidityPool`).
-///
-/// Used by [`crate::managers::verifiers::inspect_storage_for_admin_key`] when
-/// rendering the `holder_redacted` field of [`crate::managers::verifiers::MutabilityStatus::Mutable`].
-/// These unusual variants should never appear as admin-key holders in well-formed
-/// OZ contracts, but the sentinel avoids a panic in adversarial inputs.
+/// (`MuxedAccount`, `ClaimableBalance`, `LiquidityPool`), so diagnostic and
+/// audit formatting never panics on unsupported address variants.
 ///
 /// Delegates to [`stellar_agent_core::sc_address::scaddress_to_strkey`].
-pub(crate) fn xdr_scaddress_to_strkey_or_sentinel(addr: &xdr_curr::ScAddress) -> String {
+pub(crate) fn xdr_scaddress_to_strkey_or_sentinel(addr: &ScAddress) -> String {
     stellar_agent_core::sc_address::scaddress_to_strkey(addr)
         .unwrap_or_else(|_| "[unknown-address-type]".to_owned())
 }
 
 /// One kind's half of the verify-pins report.
 struct KindPinReport {
-    /// Last-wins status over the kind's addresses: each address sets
-    /// `Match`, `Drift` or `Unavailable` in turn.
+    /// Starts at `Match`; only a `Drift` or `Unavailable` outcome updates it.
     status: PinStatus,
     /// Full observed hash of each address that matched or drifted; `None`
     /// for absent Wasm code.
@@ -6601,9 +6445,9 @@ fn non_wasm_executable_summary(
 /// import this from `managers::rules`.
 ///
 /// Infallible: merely wraps an `ScAddress` into the `LedgerKey` discriminant.
-pub(crate) fn contract_instance_key(contract_addr: &ScAddress) -> xdr_curr::LedgerKey {
-    use stellar_xdr::{ContractDataDurability, LedgerKeyContractData};
-    xdr_curr::LedgerKey::ContractData(LedgerKeyContractData {
+pub(crate) fn contract_instance_key(contract_addr: &ScAddress) -> stellar_xdr::LedgerKey {
+    use stellar_xdr::{ContractDataDurability, LedgerKey, LedgerKeyContractData};
+    LedgerKey::ContractData(LedgerKeyContractData {
         contract: contract_addr.clone(),
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
@@ -6975,6 +6819,40 @@ mod tests {
         }
 
         let policy = stellar_strkey::Contract([0x32; 32]).to_string();
+        let depth_bomb_b64 = {
+            use base64::Engine as _;
+            let mut raw = Vec::with_capacity(125 * 12 + 4);
+            for _ in 0..125 {
+                raw.extend_from_slice(&[0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1]);
+            }
+            raw.extend_from_slice(&[0, 0, 0, 1]);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        };
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let over_10_mib_b64 = {
+            use base64::Engine as _;
+            let raw = ScVal::Bytes(ScBytes(vec![0u8; TEN_MIB].try_into().unwrap()))
+                .to_xdr(Limits::none())
+                .unwrap();
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        };
+        let at_10_mib_b64 = {
+            use base64::Engine as _;
+            let raw = ScVal::Bytes(ScBytes(vec![0u8; TEN_MIB - 8].try_into().unwrap()))
+                .to_xdr(Limits::none())
+                .unwrap();
+            assert_eq!(raw.len(), TEN_MIB);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        };
+        let mut at_cap_snapshot = snapshot_with_delegates(&[SIMULATE_SENTINEL_G]);
+        at_cap_snapshot.policies = vec![RuleProposalPolicy::new(
+            policy.as_str().to_owned(),
+            at_10_mib_b64,
+        )];
+        assert!(
+            context_rule_definition_from_snapshot(&at_cap_snapshot).is_ok(),
+            "a 10 MiB ScVal XDR payload must decode at the exact cap"
+        );
         for (params_xdr_b64, expected) in [
             (
                 "~",
@@ -6984,13 +6862,23 @@ mod tests {
                 "AAAA",
                 "policies[0]: params_xdr_b64 must decode to a single ScVal",
             ),
+            (
+                depth_bomb_b64.as_str(),
+                "policies[0]: params_xdr_b64 must decode to a single ScVal",
+            ),
+            (
+                over_10_mib_b64.as_str(),
+                "policies[0]: params_xdr_b64 must decode to a single ScVal",
+            ),
         ] {
             let mut snapshot = snapshot_with_delegates(&[SIMULATE_SENTINEL_G]);
             snapshot.policies = vec![RuleProposalPolicy::new(
                 policy.as_str().to_owned(),
                 params_xdr_b64.to_owned(),
             )];
-            let error = context_rule_definition_from_snapshot(&snapshot).unwrap_err();
+            let Err(error) = context_rule_definition_from_snapshot(&snapshot) else {
+                panic!("case must be refused");
+            };
             assert_eq!(reason_of(error), expected);
         }
     }
@@ -7977,13 +7865,13 @@ mod tests {
     }
 
     /// Pins the standard soroban-sdk `Option<u32>::Some(n)` Val ABI:
-    /// raw `ScVal::U32(n)` (no wrapping enum tag — the `Vec([Symbol(_)])`
+    /// raw `ScVal::U32(n)` (no wrapping enum tag; the `Vec([Symbol(_)])`
     /// shape is for `#[contracttype]` enums, NOT for the std library
     /// `Option<T>`). Cross-reference: the soroban-env-common
     /// `TryFromVal<E, Val> for Option<T>` conversion.
     #[test]
     fn encode_option_u32_some_round_trip() {
-        let scval = encode_option_u32(Some(123_456)).unwrap();
+        let scval = encode_option_u32(Some(123_456));
         match scval {
             ScVal::U32(n) => assert_eq!(n, 123_456),
             other => panic!("expected ScVal::U32; got {other:?}"),
@@ -7995,7 +7883,7 @@ mod tests {
     /// depends on this exact wire shape.
     #[test]
     fn encode_option_u32_none_round_trip() {
-        let scval = encode_option_u32(None).unwrap();
+        let scval = encode_option_u32(None);
         match scval {
             ScVal::Void => {}
             other => panic!("expected ScVal::Void; got {other:?}"),
@@ -8006,7 +7894,7 @@ mod tests {
     /// stellar-contracts v0.7.2, `packages/accounts/src/smart_account/mod.rs:535-572`
     /// (SHA `a9c4216`). Drift on a reference SHA bump surfaces here as a test
     /// failure rather than a silent annotation gap. Note: OZ's enum is
-    /// non-contiguous — discriminant 3001 is SKIPPED.
+    /// non-contiguous; discriminant 3001 is SKIPPED.
     #[test]
     fn oz_smart_account_error_name_matches_oz_wire_discriminants() {
         assert_eq!(
@@ -8234,7 +8122,7 @@ mod tests {
     //
     // These tests are placed in this internal `#[cfg(test)]` block rather than
     // in `tests/smart_account/oz_panic_discriminant_mapping_mock.rs` because
-    // `augment_with_oz_error_name` is `pub(crate)` — integration tests in
+    // `augment_with_oz_error_name` is `pub(crate)`; integration tests in
     // `tests/` are separate compilation units and cannot access `pub(crate)`
     // items. The `tests/smart_account/oz_panic_discriminant_mapping_mock.rs` file exists as
     // a stub pointing here.
@@ -8262,7 +8150,7 @@ mod tests {
     }
 
     /// Bare `#3010` (RPC-pessimistic form, no `Error(Contract, ...)` prefix)
-    /// is NOT enriched — the function returns the message unchanged.
+    /// is NOT enriched; the function returns the message unchanged.
     ///
     /// This is the documented limitation: if a future RPC version changes the
     /// format, `augment_with_oz_error_name` must be extended.
@@ -8342,7 +8230,7 @@ mod tests {
     }
 
     /// `augment_with_oz_error_name` annotates `Error(Contract, #4004)` with
-    /// `[OZ:Unauthorized]` (most common timelock failure — proposer or canceller
+    /// `[OZ:Unauthorized]` (most common timelock failure: proposer or canceller
     /// without the corresponding role; OZ `mod.rs:325-339` SHA `a9c4216`).
     #[test]
     fn augment_with_oz_error_name_annotates_timelock_unauthorized() {
@@ -8514,7 +8402,7 @@ mod tests {
         assert!(matches!(err, SaError::DeploymentFailed { phase, .. } if phase == "submit"));
     }
 
-    /// Constructs a `SimulateTransactionResponse` via JSON deserialisation —
+    /// Constructs a `SimulateTransactionResponse` via JSON deserialisation;
     /// `stellar_rpc_client::SimulateTransactionResponse` does not expose a
     /// public field-literal constructor from a downstream crate.
     fn sim_from_json(v: serde_json::Value) -> stellar_rpc_client::SimulateTransactionResponse {
@@ -8866,8 +8754,7 @@ mod tests {
 
     #[test]
     fn auth_digest_prefix_helpers_return_marker() {
-        assert_eq!(auth_digest_prefix_from_outcome(&Ok(0)), "sa_ok___");
-        assert_eq!(auth_digest_prefix_from_outcome_unit(&Ok(())), "sa_ok___");
+        assert_eq!(AUTH_DIGEST_PREFIX_OK, "sa_ok___");
     }
 
     // ── ContextRuleManagerConfig builder methods ──────────────────────────────
@@ -8980,7 +8867,7 @@ mod tests {
     /// wire shape: `ScVal::Vec([Symbol("CallContract"), Address(contract)])`.
     ///
     /// Canonical source: OpenZeppelin stellar-contracts v0.7.2,
-    /// `packages/accounts/src/smart_account/storage.rs:147` (SHA `a9c4216`) —
+    /// `packages/accounts/src/smart_account/storage.rs:147` (SHA `a9c4216`):
     /// `CallContract(Address)`; a soroban `Address` maps to `ScVal::Address`.
     #[test]
     fn encode_context_type_call_contract_round_trip() {
@@ -9035,7 +8922,7 @@ mod tests {
     /// `ScVal::Vec([Symbol("CreateContract"), Bytes(wasm_hash)])`.
     ///
     /// Canonical source: OpenZeppelin stellar-contracts v0.7.2,
-    /// `packages/accounts/src/smart_account/storage.rs:149` (SHA `a9c4216`) —
+    /// `packages/accounts/src/smart_account/storage.rs:149` (SHA `a9c4216`):
     /// `CreateContract(BytesN<32>)`; a soroban `BytesN<32>` maps to
     /// `ScVal::Bytes` (32-byte length host-enforced on conversion).
     #[test]
@@ -9389,7 +9276,7 @@ mod tests {
         ))));
         let strkey = scaddress_to_strkey(&addr).unwrap();
         // All-zeros ed25519 key canonical G-strkey.
-        // Source: stellar-strkey 0.0.18 docs — `PublicKey([0u8; 32]).to_string()`
+        // Source: stellar-strkey 0.0.18 docs (`PublicKey([0u8; 32]).to_string()`).
         assert_eq!(
             strkey, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             "ScAddress::Account([0;32]) must map to the canonical zero-key G-strkey"
@@ -9407,7 +9294,7 @@ mod tests {
         let addr = ScAddress::Contract(ContractId(stellar_xdr::Hash([0u8; 32])));
         let strkey = scaddress_to_strkey(&addr).unwrap();
         // All-zeros 32-byte contract hash canonical C-strkey.
-        // Source: stellar-strkey 0.0.18 docs — `Contract([0u8; 32])` parses to this.
+        // Source: stellar-strkey 0.0.18 docs (`Contract([0u8; 32])` parses to this).
         assert_eq!(
             strkey, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "ScAddress::Contract([0;32]) must map to the canonical zero-contract C-strkey"
@@ -9420,11 +9307,11 @@ mod tests {
     /// G-strkey (same as `scaddress_to_strkey` for the account variant).
     #[test]
     fn xdr_scaddress_to_strkey_or_sentinel_account_yields_g_strkey() {
-        let addr = xdr_curr::ScAddress::Account(xdr_curr::AccountId(
-            xdr_curr::PublicKey::PublicKeyTypeEd25519(xdr_curr::Uint256([0u8; 32])),
+        let addr = ScAddress::Account(stellar_xdr::AccountId(
+            stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256([0u8; 32])),
         ));
         let s = xdr_scaddress_to_strkey_or_sentinel(&addr);
-        // Canonical zero-key G-strkey: stellar-strkey 0.0.18 docs — `PublicKey([0u8; 32]).to_string()`
+        // Canonical zero-key G-strkey (stellar-strkey 0.0.18 docs: `PublicKey([0u8; 32]).to_string()`).
         assert_eq!(
             s, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             "Account [0;32] must yield canonical zero-key G-strkey"
@@ -9435,9 +9322,9 @@ mod tests {
     /// C-strkey.
     #[test]
     fn xdr_scaddress_to_strkey_or_sentinel_contract_yields_c_strkey() {
-        let addr = xdr_curr::ScAddress::Contract(xdr_curr::ContractId(xdr_curr::Hash([0u8; 32])));
+        let addr = ScAddress::Contract(ContractId(Hash([0u8; 32])));
         let s = xdr_scaddress_to_strkey_or_sentinel(&addr);
-        // Canonical zero-contract C-strkey: stellar-strkey 0.0.18 docs — `Contract([0u8; 32])`.
+        // Canonical zero-contract C-strkey (stellar-strkey 0.0.18 docs: `Contract([0u8; 32])`).
         assert_eq!(
             s, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "Contract [0;32] must yield canonical zero-contract C-strkey"
@@ -9483,7 +9370,7 @@ mod tests {
     ///
     /// The fingerprint is the first 8 bytes of SHA-256(passphrase) rendered
     /// as lowercase hex. For "Test SDF Network ; September 2015" the expected
-    /// value is derived from the SHA-256 preimage — verified here to catch
+    /// value is derived from the SHA-256 preimage, verified here to catch
     /// any accidental change to the hash function or prefix format.
     ///
     /// Cross-reference: `rules.rs:passphrase_fingerprint` is consumed by
@@ -9613,7 +9500,7 @@ mod tests {
     /// entry is credentialed against the target address.
     ///
     /// The `DeploymentFailed { phase: "simulate" }` shape matches
-    /// `locate_smart_account_auth_entry`'s error path at `rules.rs:3232`.
+    /// `locate_smart_account_auth_entry`'s error path.
     #[test]
     fn locate_auth_entry_returns_error_when_no_match() {
         let target = ScAddress::Contract(ContractId(stellar_xdr::Hash([0xCC_u8; 32])));
@@ -9644,7 +9531,7 @@ mod tests {
     /// `fingerprint_invocation` produces a stable `"invoke:<16-hex>"` string.
     ///
     /// The fingerprint is the first 16 hex chars of SHA-256(root_invocation
-    /// XDR). Verifies format stability and determinism — same entry must always
+    /// XDR). Verifies format stability and determinism: same entry must always
     /// produce the same fingerprint.
     ///
     /// Cross-reference: `rules.rs:fingerprint_invocation` is consumed at the
@@ -9812,7 +9699,7 @@ mod tests {
     /// supplied in a non-sorted order, the encoder must sort them before
     /// constructing the `ScMap`.
     ///
-    /// Canonical source: OZ `mod.rs:238-248` SHA `a9c4216` — the fifth arg to
+    /// Canonical source: OZ `mod.rs:238-248` (SHA `a9c4216`): the fifth arg to
     /// `add_context_rule` is `Map<Address, Val>` (policies map).
     ///
     /// We verify that the encoded policies ScVal is a `ScVal::Map(Some(...))`.
@@ -9906,7 +9793,7 @@ mod tests {
     ///
     /// There is no refusal path: `encode_context_type` handles all three
     /// `RuleContext` variants off-chain. Arg position per OZ `mod.rs:238-248`
-    /// SHA `a9c4216` — the first `add_context_rule` arg is the context type.
+    /// (SHA `a9c4216`): the first `add_context_rule` arg is the context type.
     #[test]
     fn build_add_context_rule_args_encodes_call_contract_context_type() {
         let target = parse_c_strkey_to_smart_account(
@@ -9944,8 +9831,7 @@ mod tests {
     /// `parse_context_rule_id_from_return` returns `DeploymentFailed { phase:
     /// "submit" }` when the `id` field is present but is not `ScVal::U32`.
     ///
-    /// This covers the uncovered `return Err(...)` at line 3464 (the `id` field
-    /// has an unexpected type).
+    /// Covers the error path when the `id` field has an unexpected type.
     #[test]
     fn parse_context_rule_id_id_field_wrong_type_returns_error() {
         let entries: VecM<ScMapEntry> = vec![ScMapEntry {
@@ -10379,7 +10265,7 @@ mod tests {
             },
             ScMapEntry {
                 key: ScVal::Symbol(ScSymbol::try_from("signers").unwrap()),
-                val: ScVal::U32(5), // wrong type — must be Vec
+                val: ScVal::U32(5), // wrong type; must be Vec
             },
             ScMapEntry {
                 key: ScVal::Symbol(ScSymbol::try_from("valid_until").unwrap()),
@@ -10443,7 +10329,7 @@ mod tests {
         let map = ScVal::Map(Some(ScMap(
             vec![ScMapEntry {
                 key: ScVal::Symbol(stellar_xdr::ScSymbol("signer_ids".try_into().unwrap())),
-                val: ScVal::U32(99), // wrong type — must be Vec
+                val: ScVal::U32(99), // wrong type; must be Vec
             }]
             .try_into()
             .unwrap(),
@@ -10514,7 +10400,7 @@ mod tests {
     /// `augment_with_oz_error_name` returns the message unchanged when there is
     /// no `Error(Contract, #N)` token at all.
     ///
-    /// This covers line 3363 of `rules.rs` (the `message.to_owned()` fallback).
+    /// Covers the `message.to_owned()` fallback in `augment_with_oz_error_name`.
     #[test]
     fn augment_with_oz_error_name_no_error_token_passes_through() {
         let msg = "simulate_transaction returned no error";
@@ -10526,20 +10412,23 @@ mod tests {
     }
 
     /// `augment_with_oz_error_name` handles a malformed token where the code
-    /// cannot be parsed as a `u32` (e.g. non-numeric) — returns the message
+    /// cannot be parsed as a `u32` (e.g. non-numeric), returning the message
     /// unchanged.
     ///
     /// The function only annotates when the numeric parse succeeds; a
     /// non-numeric code is treated as no match.
     #[test]
     fn augment_with_oz_error_name_non_numeric_code_passes_through() {
-        let msg = "Error(Contract, #invalid_code) something";
-        let result = augment_with_oz_error_name(msg);
-        // No `[OZ:...]` annotation must appear.
-        assert!(
-            !result.contains("[OZ:"),
-            "non-numeric code must not be annotated; got: {result}"
-        );
+        for msg in [
+            "Error(Contract, #invalid_code) something",
+            "Error(Contract, #x) Error(Contract, #3000)",
+        ] {
+            let result = augment_with_oz_error_name(msg);
+            assert_eq!(
+                result, msg,
+                "non-numeric first token must pass through unchanged; got: {result}"
+            );
+        }
     }
 
     // ── ContextRuleManager::audit_writer() accessor ───────────────────────────
@@ -10903,7 +10792,7 @@ mod tests {
         );
     }
 
-    /// `add_policy` against an expired rule — same shape as the preceding test.
+    /// `add_policy` against an expired rule (same shape as the preceding test).
     /// Verifies the `add_policy_inner` signing-path entry is covered.
     #[test]
     fn t5_add_policy_against_expired_rule_returns_rule_expired() {
@@ -10954,7 +10843,7 @@ mod tests {
     }
 
     /// `update_valid_until` (revocation path) with `valid_until = current_ledger`
-    /// against a near-expired rule — the expiry check is NOT wired into
+    /// against a near-expired rule. The expiry check is NOT wired into
     /// `update_valid_until_inner`, so this path PASSES.
     ///
     /// OZ `storage.rs:286-287` SHA `a9c4216` rejects `valid_until <
@@ -10980,7 +10869,7 @@ mod tests {
             "valid_until must extract to Some(200)"
         );
 
-        // Simulate the expiry logic — v == latest_ledger, NOT strictly less.
+        // Simulate the expiry logic: v == latest_ledger, NOT strictly less.
         let should_expire = extracted.is_some_and(|v| v < latest_ledger);
         assert!(
             !should_expire,
@@ -11002,7 +10891,7 @@ mod tests {
     }
 
     /// `extract_valid_until_from_rule_scval` returns `Ok(None)` when the field
-    /// is absent entirely (backward-compat for legacy rules or minimal ScVal maps).
+    /// is absent (treated as permanent).
     #[test]
     fn extract_valid_until_none_for_absent_field() {
         // A ScVal::Map with no valid_until key.
@@ -11017,7 +10906,7 @@ mod tests {
         let extracted = extract_valid_until_from_rule_scval(&scval).unwrap();
         assert_eq!(
             extracted, None,
-            "absent valid_until field must extract to None (legacy-compat)"
+            "absent valid_until field must extract to None"
         );
     }
 
@@ -11039,7 +10928,7 @@ mod tests {
         let scval = ScVal::Map(Some(ScMap(
             vec![ScMapEntry {
                 key: ScVal::Symbol(ScSymbol::try_from("valid_until").unwrap()),
-                val: ScVal::Bool(true), // malformed — not U32 or Void
+                val: ScVal::Bool(true), // malformed (not U32 or Void)
             }]
             .try_into()
             .unwrap(),
@@ -11096,8 +10985,8 @@ mod tests {
     /// `parse_c_strkey_to_smart_account` returns `AuthEntryConstructionFailed`
     /// for an invalid C-strkey.
     ///
-    /// Exercises the error path at `rules.rs:2893-2897`: `from_string` rejects
-    /// non-C-strkey inputs and maps to
+    /// Exercises `parse_c_strkey_to_smart_account`'s error path: `from_string`
+    /// rejects non-C-strkey inputs and maps to
     /// `SaError::AuthEntryConstructionFailed { stage: "auth_payload" }`.
     #[test]
     fn parse_c_strkey_to_smart_account_rejects_invalid_strkey() {
@@ -11114,7 +11003,7 @@ mod tests {
         );
     }
 
-    /// `parse_c_strkey_to_smart_account` rejects a G-strkey (wrong type — not a
+    /// `parse_c_strkey_to_smart_account` rejects a G-strkey (wrong type, not a
     /// contract address).
     ///
     /// stellar-strkey rejects `G...` keys when parsing a `Contract`; exercises
@@ -11169,7 +11058,7 @@ mod tests {
     /// `parse_g_strkey_to_signer_address` returns `AuthEntryConstructionFailed`
     /// for an invalid G-strkey.
     ///
-    /// Exercises the error path at `rules.rs:2927-2931`.
+    /// Exercises `parse_g_strkey_to_signer_address`'s error path.
     #[test]
     fn parse_g_strkey_to_signer_address_rejects_invalid_strkey() {
         let err = parse_g_strkey_to_signer_address("not-a-valid-G-strkey").unwrap_err();
@@ -11185,7 +11074,7 @@ mod tests {
         );
     }
 
-    /// `parse_g_strkey_to_signer_address` rejects a C-strkey (wrong type — not
+    /// `parse_g_strkey_to_signer_address` rejects a C-strkey (wrong type, not
     /// an account key).
     #[test]
     fn parse_g_strkey_to_signer_address_rejects_c_strkey() {
@@ -11208,7 +11097,7 @@ mod tests {
     /// `parse_g_strkey_to_signer_address` on the canonical zero-key G-strkey
     /// encodes `[0u8; 32]` in the returned `ScAddress::Account`.
     ///
-    /// Canonical source: stellar-strkey 0.0.18 docs —
+    /// Canonical source: stellar-strkey 0.0.18 docs:
     /// `PublicKey([0u8; 32]).to_string()` yields
     /// `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`.
     #[test]
@@ -11267,7 +11156,7 @@ mod tests {
     #[test]
     fn xdr_scaddress_to_strkey_or_sentinel_muxed_account_returns_sentinel() {
         use stellar_xdr::{MuxedEd25519Account, Uint256};
-        let addr = xdr_curr::ScAddress::MuxedAccount(MuxedEd25519Account {
+        let addr = ScAddress::MuxedAccount(MuxedEd25519Account {
             id: 1,
             ed25519: Uint256([0xAB_u8; 32]),
         });
@@ -11283,15 +11172,15 @@ mod tests {
     /// `parse_context_rule_summary` skips non-Symbol map keys and successfully
     /// parses a rule that contains a non-Symbol key alongside valid Symbol keys.
     ///
-    /// The `_ => continue` at line 3527 is exercised when a ScMapEntry key is
-    /// not a `ScVal::Symbol`. Such entries must be skipped silently.
+    /// Exercises `_ => continue` in `parse_context_rule_summary` when a
+    /// `ScMapEntry` key is not a `ScVal::Symbol`. Such entries are skipped silently.
     #[test]
     fn parse_context_rule_summary_skips_non_symbol_key_entries() {
         // Build a rule ScVal with a U32 key before the valid Symbol keys.
         // The Soroban map sort order places U32 before Symbol, so this is a
         // valid strictly-ascending ScMap.
         let entries: VecM<ScMapEntry> = vec![
-            // Non-symbol key — must be skipped.
+            // Non-symbol key; must be skipped.
             ScMapEntry {
                 key: ScVal::U32(0),
                 val: ScVal::Bool(false),
@@ -11494,13 +11383,13 @@ mod tests {
     /// `extract_valid_until_from_rule_scval` skips non-Symbol keys and still
     /// extracts `valid_until` when a Symbol key follows a non-Symbol key.
     ///
-    /// Exercises line 3819: `_ => continue` in the key-match arm.
+    /// Exercises `_ => continue` in `extract_valid_until_from_rule_scval`.
     #[test]
     fn extract_valid_until_skips_non_symbol_key() {
         let scval = ScVal::Map(Some(ScMap(
             vec![
                 ScMapEntry {
-                    key: ScVal::U32(0), // non-symbol key — must be skipped
+                    key: ScVal::U32(0), // non-symbol key; must be skipped
                     val: ScVal::Bool(false),
                 },
                 ScMapEntry {
@@ -11526,8 +11415,8 @@ mod tests {
     /// exercised by the existing `oz_smart_account_error_name_matches_oz_wire_discriminants`
     /// test.
     ///
-    /// The existing test at line 4573 covers 3000, 3002-3011. This test pins the
-    /// remaining codes 3012-3016 independently.
+    /// `oz_smart_account_error_name_matches_oz_wire_discriminants` also covers
+    /// the full range; this test pins 3012-3016 independently.
     ///
     /// Canonical source: `packages/accounts/src/smart_account/mod.rs:535-572`
     /// SHA `a9c4216` (OZ v0.7.2).
@@ -11550,7 +11439,7 @@ mod tests {
     }
 
     /// `augment_with_oz_error_name` correctly annotates discriminants in the
-    /// 3012-3016 range — verifies the full pipeline (parse + lookup + format).
+    /// 3012-3016 range, verifying the full pipeline (parse + lookup + format).
     #[test]
     fn augment_with_oz_error_name_annotates_name_too_long() {
         let msg = "simulate returned Error(Contract, #3015) for rule name";
@@ -11565,7 +11454,8 @@ mod tests {
 
     /// `ContextRuleManagerConfig::with_secondary_rpc_url` stores the URL.
     ///
-    /// Exercises line 183: the builder sets `secondary_rpc_url = Some(url)`.
+    /// Verifies `ContextRuleManagerConfig::with_secondary_rpc_url` sets
+    /// `secondary_rpc_url = Some(url)`.
     #[test]
     fn config_with_secondary_rpc_url_stores_value() {
         let cfg = ContextRuleManagerConfig::new(
@@ -11586,7 +11476,8 @@ mod tests {
     /// `ContextRuleManagerConfig::with_session_rule_max_horizon_ledgers` stores
     /// the override value.
     ///
-    /// Exercises line 229: `session_rule_max_horizon_ledgers = Some(ledgers)`.
+    /// Verifies `ContextRuleManagerConfig::with_session_rule_max_horizon_ledgers`
+    /// sets `session_rule_max_horizon_ledgers = Some(ledgers)`.
     #[test]
     fn config_with_session_rule_max_horizon_ledgers_stores_value() {
         let cfg = ContextRuleManagerConfig::new(
@@ -11669,7 +11560,7 @@ mod tests {
                 let _guard = fallback_clone.lock().expect("lock before panic");
                 panic!("intentional poison for test");
             })
-            .join(); // join returns Err — that is the expected poisoning result
+            .join(); // join returns Err, which is the expected poisoning result
         }
         assert!(
             fallback.lock().is_err(),
@@ -11692,7 +11583,7 @@ mod tests {
             "test-req-id",
         );
 
-        // Call dispatch_audit_emission — must not panic.
+        // Call dispatch_audit_emission; must not panic.
         dispatch_audit_emission(
             None,            // no per-method writer
             Some(&fallback), // poisoned fallback
@@ -12472,8 +12363,8 @@ mod tests {
         assert!(fx.server.received_requests().await.unwrap().is_empty());
     }
 
-    /// H3 (`R:4008-4011`): `build_invoke_host_function` refuses an entrypoint
-    /// name longer than `ScSymbol`'s 32-byte bound.
+    /// H3: `build_invoke_host_function` refuses an entrypoint name longer than
+    /// `ScSymbol`'s 32-byte bound.
     #[test]
     fn build_invoke_host_function_refuses_oversized_symbol() {
         let oversized = "a".repeat(33);
@@ -14315,6 +14206,55 @@ pub(crate) mod event_reason_tests {
                 if busy == 1 { 2 } else { 4 }
             );
         }
+
+        let empty_server = read_only_server(
+            &source,
+            serde_json::json!({
+                "latestLedger": 100,
+                "minResourceFee": "100",
+                "results": []
+            }),
+        )
+        .await;
+        let err = manager_at(empty_server.uri())
+            .get_rules_count(address(SMART_ACCOUNT), &source)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SaError::DeploymentFailed {
+                    phase: "simulate",
+                    ref redacted_reason,
+                } if redacted_reason == "get_context_rules_count simulate_transaction returned no result"
+            ),
+            "{err:?}"
+        );
+
+        let bad_xdr_server = read_only_server(
+            &source,
+            serde_json::json!({
+                "latestLedger": 100,
+                "minResourceFee": "100",
+                "results": [{"auth": [], "xdr": "!!!"}]
+            }),
+        )
+        .await;
+        let err = manager_at(bad_xdr_server.uri())
+            .get_rules_count(address(SMART_ACCOUNT), &source)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SaError::DeploymentFailed {
+                    phase: "simulate",
+                    ref redacted_reason,
+                } if redacted_reason
+                    .starts_with("get_context_rules_count simulate results decode failed: ")
+            ),
+            "{err:?}"
+        );
     }
 
     /// A mock endpoint answers every simulation with `simulate`.

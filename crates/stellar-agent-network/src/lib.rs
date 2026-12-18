@@ -165,4 +165,5 @@ pub use transaction_record::TransactionRecord;
 pub use wasm_hash::{
     ExternalRefExecutable, FetchContractWasmHashError, MalformedEntryReason,
     WasmHashDivergenceError, WasmHashFetch, executable_tag_ledger_key, fetch_contract_wasm_hash,
+    fetch_contract_wasm_hashes,
 };
