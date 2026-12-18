@@ -293,8 +293,9 @@ fn encode_simple_threshold_params(threshold: u32) -> ScVal {
 
 /// Deploys the vendored OZ threshold-policy WASM to testnet.
 ///
-/// Uses the two-tx split pattern from `deploy_webauthn_verifier_body` at
-/// `deployment/deploy_webauthn_verifier.rs:395-530`:
+/// Uses the two-tx split pattern from `pipeline::run_singleton_deploy_body` in
+/// `deployment/pipeline.rs` (reached from `deploy_webauthn_verifier` via
+/// `pipeline::run_singleton_deploy`):
 /// upload-if-absent + `CreateContractV2`.
 ///
 /// Returns the deployed threshold-policy C-strkey.
@@ -304,7 +305,8 @@ fn encode_simple_threshold_params(threshold: u32) -> ScVal {
 /// - `CreateContractV2` with `ContractIdPreimageFromAddress`.
 /// - Deterministic salt: `SHA256("oz-threshold-policy-v0.7.2-" || network_passphrase)` —
 ///   pins the salt to the WASM version and network, matching the same convention used in
-///   `deploy_webauthn_verifier_body`.
+///   `deploy_webauthn_verifier` (via `pipeline::run_singleton_deploy` and
+///   `pipeline::run_singleton_deploy_body`).
 /// - No `__constructor` args for the threshold-policy contract: only `enforce`,
 ///   `install`, `uninstall`, `get_threshold`, `set_threshold` are exported.
 async fn deploy_threshold_policy_wasm(

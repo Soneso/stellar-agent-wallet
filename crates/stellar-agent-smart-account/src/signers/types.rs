@@ -82,9 +82,9 @@ impl FrozenChainStateTuple {
     ///
     /// - `observed_chain_state`: the on-chain signer-set state observed at
     ///   check time, in the baseline's snapshot version.
-    /// - `simulation_ledger` — `(latest_ledger_seq, observed_at_unix_ms)`.
-    /// - `expected_audit_row_hash` — SHA-256 of the baseline audit-log row body.
-    /// - `rule_id` — the context-rule identifier.
+    /// - `simulation_ledger`: `(latest_ledger_seq, observed_at_unix_ms)`.
+    /// - `expected_audit_row_hash`: SHA-256 of the baseline audit-log row body.
+    /// - `rule_id`: the context-rule identifier.
     pub(crate) fn new(
         observed_chain_state: SignerSetView,
         simulation_ledger: (u32, i64),
@@ -195,10 +195,10 @@ pub enum ThresholdAffectingOp {
     /// Add a signer to the context rule.
     ///
     /// `signer_type` is a discriminant string (`"ed25519"`, `"external"`,
-    /// `"delegated_contract"`) identifying the kind of the signer being
-    /// added, decoded from the signer itself; a passkey signer is
-    /// `"external"`.  `signer_id` is
-    /// present when the add operation targets a known-ID signer (currently
+    /// `"delegated_contract"`, or `"unknown"`) identifying the kind of the
+    /// signer being added: decoded from the signer itself (a passkey signer is
+    /// `"external"`), or `"unknown"` where no decoded type exists. `signer_id`
+    /// is present when the add operation targets a known-ID signer (currently
     /// `None` for new-signer adds; the on-chain ID is assigned by the contract
     /// and only known post-submit).
     ///
@@ -226,8 +226,6 @@ pub enum ThresholdAffectingOp {
         new: u32,
     },
 }
-
-// ── (AtomicBundleAlternative removed — CAP-46 makes atomic bundles infeasible) ──
 
 // ── PolicyIdentifiedKind ──────────────────────────────────────────────────────
 
@@ -311,7 +309,7 @@ mod tests {
             hash,
             7u32,
         );
-        // Call the accessor twice — only valid if it borrows (not moves).
+        // Call the accessor twice; only valid if it borrows (not moves).
         let r1: &[u8; 32] = frozen.expected_audit_row_hash();
         let r2: &[u8; 32] = frozen.expected_audit_row_hash();
         assert_eq!(r1, r2);

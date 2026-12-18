@@ -73,8 +73,6 @@ mod reason {
     #[cfg(test)]
     pub(super) const SECONDARY_WRONG_NETWORK: &str =
         "the secondary RPC endpoint serves another network";
-    pub(super) const STALE: &str = "the ledger observations are stale";
-    pub(super) const DEADLINE_ELAPSED: &str = "the pre-submit deadline elapsed";
     #[cfg(test)]
     pub(super) const SKEW: &str = "the endpoints' latest ledgers differ by more than the tolerance";
     pub(super) const SIMULATED_HEIGHT: &str =
@@ -185,13 +183,9 @@ impl WitnessedLedgerBound {
         budget: PreSubmitBudget,
         now: Instant,
     ) -> Result<(), SaError> {
-        if now >= budget.deadline {
-            return Err(unavailable(reason::DEADLINE_ELAPSED));
-        }
-        if self.is_stale(now) {
-            return Err(unavailable(reason::STALE));
-        }
-        Ok(())
+        self.capability
+            .ensure_fresh_within(budget.deadline, now)
+            .map_err(map_witness_error)
     }
 }
 
@@ -480,7 +474,7 @@ mod tests {
             error.wire_code(),
             "smart_account.ledger_witness_unavailable"
         );
-        assert_eq!(reason_of(&error), reason::DEADLINE_ELAPSED);
+        assert_eq!(reason_of(&error), "the pre-submit deadline elapsed");
     }
 
     #[tokio::test]
@@ -495,7 +489,7 @@ mod tests {
             error.wire_code(),
             "smart_account.ledger_witness_unavailable"
         );
-        assert_eq!(reason_of(&error), reason::STALE);
+        assert_eq!(reason_of(&error), "the ledger observations are stale");
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@
 //!
 //! # RP-ID-hash check (step 3)
 //!
-//! The on-chain OZ verifier **omits** RP-ID-hash validation — per the on-chain
+//! The on-chain OZ verifier **omits** RP-ID-hash validation. Per the on-chain
 //! docstring in OpenZeppelin stellar-contracts v0.7.2,
 //! `packages/accounts/src/verifiers/webauthn.rs:9-15` (SHA `a9c4216`):
 //! > "RP ID hash validation: Verification of `rpIdHash` in authenticatorData
@@ -58,18 +58,9 @@
 //!
 //! - OZ `stellar-contracts` v0.7.2 SHA `a9c4216`:
 //!   `packages/accounts/src/verifiers/webauthn.rs`
-//!   (the canonical on-chain authority — the wallet's pre-verifier mirrors
-//!   the on-chain `webauthn::verify` 7-step pipeline byte-for-byte).
-//!
-//! The canonical off-chain signing flow does NOT pre-verify the assertion
-//! off-chain — it trusts the OS authenticator output and submits to chain,
-//! relying on the on-chain verifier to reject malformed assertions.
-//!
-//! The wallet's off-chain pre-verifier is **intentional divergence** from
-//! that off-chain posture: defence-in-depth (catches credential / RP-ID
-//! confusion before chain-submission) plus UX (avoids fee-burn on a
-//! malformed assertion). The on-chain OZ verifier remains the canonical
-//! authority for every step's correctness; the pre-verifier mirrors it.
+//!   (the canonical on-chain authority; the wallet's pre-verifier matches
+//!   the on-chain `webauthn::verify` checks for steps 1, 2, and 4 to 7, with
+//!   step 3 enforced wallet-side only).
 
 use stellar_agent_core::approval::webauthn::{WebAuthnAssertionError, pre_verify_assertion_with};
 use webauthn_rs_core::proto::{COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
@@ -91,11 +82,11 @@ use crate::error::WebAuthnInvalidReason;
 ///    on-chain OZ `webauthn.rs:151-163`).
 /// 3. `authenticator_data[0..32] == rp_id_hash` (wallet-only defence-in-depth;
 ///    on-chain OZ `webauthn.rs:9-15` explicitly omits this check).
-/// 4. `(authenticator_data[32] & 0x01) != 0` — UP bit (W3C step 16;
+/// 4. `(authenticator_data[32] & 0x01) != 0`: UP bit (W3C step 16;
 ///    on-chain `webauthn.rs:184-189`).
-/// 5. `(authenticator_data[32] & 0x04) != 0` — UV bit **unconditionally**
+/// 5. `(authenticator_data[32] & 0x04) != 0`: UV bit **unconditionally**
 ///    (W3C step 17; on-chain `webauthn.rs:217-221`, `:346`).
-/// 6. `!((flags & 0x08) == 0 && (flags & 0x10) != 0)` — BE/BS validity
+/// 6. `!((flags & 0x08) == 0 && (flags & 0x10) != 0)`: BE/BS validity
 ///    (on-chain `webauthn.rs:222-261`, `:347`).
 /// 7. secp256r1 signature over `sha256(authenticator_data || sha256(client_data_json))`
 ///    (W3C steps 19+20; on-chain `webauthn.rs:350-356`).
@@ -325,8 +316,8 @@ mod tests {
     // fixture's secret seed: `sign_fixture` (below) calls
     // `p256::ecdsa::SigningKey::sign_prehash` over the message digest
     // `sha256(authenticator_data || sha256(client_data_json))`. The OZ
-    // on-chain test (test.rs:23-42) does the same with its own `sign()` helper
-    // — same (seed, message digest) input ⇒ same signature bytes.
+    // on-chain test (test.rs:23-42) does the same with its own `sign()` helper:
+    // same (seed, message digest) input yields the same signature bytes.
     // This module requires a real cryptographic signature and reconstructs it
     // via the same software keypair the OZ fixture uses.
     //
@@ -721,8 +712,8 @@ mod tests {
     #[test]
     fn pre_verify_rejects_wrong_type() {
         let challenge_b64 = URL_SAFE_NO_PAD.encode(CHALLENGE);
-        // `webauthn.create` is the registration ceremony's type — wrong for an
-        // authentication assertion.
+        // `webauthn.create` is the registration ceremony's type, which is wrong
+        // for an authentication assertion.
         let client_data = make_client_data_json(&challenge_b64, "webauthn.create");
         let auth_data = make_auth_data(AUTH_DATA_FLAGS);
         let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
@@ -762,7 +753,7 @@ mod tests {
     /// nested-string collisions that hand-rolled scanners mishandle.
     #[test]
     fn pre_verify_rejects_malformed_client_data_json() {
-        // clientDataJSON missing the `challenge` field — the serde derive
+        // clientDataJSON missing the `challenge` field; the serde derive
         // requires it, so deserialisation fails with `MalformedClientDataJson`.
         let client_data = br#"{"type": "webauthn.get", "origin": "https://example.com"}"#.to_vec();
         let auth_data = make_auth_data(AUTH_DATA_FLAGS);

@@ -25,11 +25,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 // `SaError::SignerSetDiverged` carries two `SignerSetView` values, the optional
-// transaction hash and forensic `String` fields, which exceeds the 128-byte
-// default threshold. The variant is intentionally rich: operators need the full
-// signer-set state to diagnose divergence without a separate audit-log query.
-// The error is always converted to `Box<dyn Error>` or serialised before
-// crossing ABI boundaries.
+// transaction hash, and forensic `String` fields, which exceeds the 128-byte
+// default threshold. The variant is intentionally rich so callers and operators
+// can inspect the full signer-set state without a separate audit-log query, and
+// `SaError` is returned on the error path only.
 #![allow(
     clippy::result_large_err,
     reason = "SaError::SignerSetDiverged carries full SignerSetView diagnostic state by design"
@@ -81,25 +80,19 @@ pub use verifier_allowlist::{VERIFIER_ALLOWLIST, VerifierAllowlistEntry, Verifie
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // Full-fidelity OZ `Signer` ScVal decoder, always compiled at `pub` in
-// `managers/signers.rs`; the crate-root re-export is gated here so
-// integration tests compiled with `features = ["test-helpers"]` import it
-// from the crate root. The decoder returns `SignerDecodeError` for a signer
-// the wallet cannot represent, and every read of a rule's signer set refuses
-// the observation on that error: an observed signer set always holds every
-// signer of the rule.
-//
-// Gate visibility at the re-export, not the definition — `#[doc(hidden)] pub fn`
-// leaks the symbol into public rustdoc.
+// `managers/signers.rs`; the crate-root re-export is gated on
+// `any(test, feature = "test-helpers")` so release builds keep it off the crate
+// root while integration tests with `test-helpers` can import it directly. The
+// decoder returns `SignerDecodeError` for a signer the wallet cannot represent,
+// and every read of a rule's signer set refuses the observation on that error:
+// an observed signer set always holds every signer of the rule.
 #[cfg(any(test, feature = "test-helpers"))]
 pub use managers::signers::{DecodedOnChainSigner, SignerDecodeError, decode_signer_scval_full};
 
 // `derive_schedule_salt` in `timelock.rs` is split into a private `_impl`
 // (always compiled, used by the production call site) and a feature-gated
 // `pub fn` wrapper (only compiled under `test-helpers` or `cfg(test)`).
-// Adversarial fixture tests that need to call it directly reach the public
-// wrapper via this re-export.
-//
-// Test-only public helpers MUST be feature-gated; `#[doc(hidden)] pub fn`
-// leaks the symbol into public rustdoc.
+// Feature-gating this re-export keeps the test helper out of release builds'
+// public API while letting adversarial fixture tests call it directly.
 #[cfg(any(test, feature = "test-helpers"))]
 pub use timelock::derive_schedule_salt;

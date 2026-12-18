@@ -559,18 +559,29 @@ impl LedgerWitnessCapability {
                 .is_none_or(|age| age > MAX_OBSERVATION_AGE)
         })
     }
-    /// Requires fresh observations within the acquisition deadline.
+    /// Requires fresh observations within `deadline` at `now`.
     ///
     /// # Errors
-    /// Refuses stale observations or an elapsed deadline.
-    fn ensure_fresh(&self, now: Instant) -> Result<(), LedgerWitnessError> {
-        if now >= self.deadline {
+    /// Refuses an elapsed `deadline` or stale observations at `now`.
+    pub fn ensure_fresh_within(
+        &self,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(), LedgerWitnessError> {
+        if now >= deadline {
             return Err(unavailable(reason::DEADLINE_ELAPSED));
         }
         if self.is_stale(now) {
             return Err(unavailable(reason::STALE));
         }
         Ok(())
+    }
+    /// Requires fresh observations within the acquisition deadline.
+    ///
+    /// # Errors
+    /// Refuses stale observations or an elapsed deadline.
+    fn ensure_fresh(&self, now: Instant) -> Result<(), LedgerWitnessError> {
+        self.ensure_fresh_within(self.deadline, now)
     }
     /// Checks exact stored endpoint provenance and local clock ordering.
     #[must_use]

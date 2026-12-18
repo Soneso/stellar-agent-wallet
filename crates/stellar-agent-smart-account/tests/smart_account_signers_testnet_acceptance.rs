@@ -370,9 +370,10 @@ async fn deploy_fresh_smart_account(signer_g: &str) -> String {
 
 /// Deploys the vendored OZ threshold-policy WASM to testnet.
 ///
-/// Mirrors the two-tx split pattern from `deploy_webauthn_verifier_body` at
-/// `crates/stellar-agent-smart-account/src/deployment/deploy_webauthn_verifier.rs:395-530`
-/// (the upload-if-absent + `CreateContractV2` pattern).
+/// Mirrors the two-tx split pattern from `pipeline::run_singleton_deploy_body` in
+/// `crates/stellar-agent-smart-account/src/deployment/pipeline.rs` (reached from
+/// `deploy_webauthn_verifier` via `pipeline::run_singleton_deploy`, the
+/// upload-if-absent + `CreateContractV2` pattern).
 ///
 /// Returns the deployed threshold-policy C-strkey.
 ///
@@ -382,7 +383,7 @@ async fn deploy_fresh_smart_account(signer_g: &str) -> String {
 ///   stellar-xdr `curr/src/generated.rs` (`Stellar-transaction.x` IDL).
 /// - Deterministic salt: `SHA256("oz-threshold-policy-v0.7.2-" || network_passphrase)` —
 ///   pins the salt to the WASM version and network, matching the same convention used in
-///   `deploy_webauthn_verifier_body` (VERIFIER_SALT_DOMAIN_PREFIX).
+///   `deploy_webauthn_verifier` (VERIFIER_SALT_DOMAIN_PREFIX).
 /// - No `__constructor` args for the threshold-policy contract: it exports
 ///   only `enforce`, `install`, `uninstall`, `get_threshold`, `set_threshold`.
 async fn deploy_threshold_policy_wasm(

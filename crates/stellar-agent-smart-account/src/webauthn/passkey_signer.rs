@@ -1,4 +1,4 @@
-//! `PasskeySignHandle` — the `Signer` impl that produces WebAuthn assertions
+//! `PasskeySignHandle`: the `Signer` impl that produces WebAuthn assertions
 //! from pre-obtained assertion bytes.
 //!
 //! This is the fourth `Signer` implementation (alongside `SoftwareSigningKey`,
@@ -16,8 +16,7 @@
 //! `PasskeySignHandle` holds an `assertion: AssertionInput`: the WebAuthn
 //! ceremony bytes are bound at construction time, having been produced by the
 //! browser-handoff path (`stellar-agent-webauthn-bridge`) and stored in the
-//! approval spine via `ApprovalKind::SignWithPasskey`. The trait method
-//! signature on `Signer::sign_webauthn_assertion` is unchanged.
+//! approval spine via `ApprovalKind::SignWithPasskey`.
 //!
 //! # Step ordering rationale
 //!
@@ -52,7 +51,7 @@ use crate::webauthn::pre_verifier::pre_verify_assertion;
 use crate::webauthn::sig_normalize::normalize_der_to_compact_low_s;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AssertionInput — re-exported from stellar-agent-core
+// AssertionInput (re-exported from stellar-agent-core)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Bytes produced by a successful WebAuthn ceremony, consumed by
@@ -266,20 +265,6 @@ fn map_sa_error(err: SaError) -> WalletError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WalletStateError variants used by PasskeySignHandle (conversion stubs)
-// ─────────────────────────────────────────────────────────────────────────────
-
-// `WalletStateError::PasskeyCredentialNotFound`,
-// `WalletStateError::PlatformAuthenticatorUnavailable`, and
-// `WalletStateError::PlatformAuthenticatorError` are defined in
-// `stellar_agent_core::error::WalletStateError` and remain there because
-// downstream consumers may reference them at the `WalletStateError` level.
-// The signing pipeline does not construct these variants; they are reserved for
-// callers that detect authenticator-side conditions independently. Removing
-// public enum variants is a semver-breaking change that requires a separate
-// decision.
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Signer impl
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -390,9 +375,9 @@ impl Signer for PasskeySignHandle {
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] `AuthError::SignerKindMismatch` — `credential_id`
+    /// - [`WalletError::Auth`] `AuthError::SignerKindMismatch`: `credential_id`
     ///   does not match the bound credential or assertion.
-    /// - [`WalletError::SmartAccount`] `"sa.webauthn_assertion_invalid:*"` — off-chain
+    /// - [`WalletError::SmartAccount`] `"sa.webauthn_assertion_invalid:*"`: off-chain
     ///   pre-verifier rejected the assertion.
     ///
     /// # Security

@@ -161,26 +161,29 @@ fn after_transaction_suffix(tx_hash: &Option<String>) -> String {
 /// Byte cap of [`SaError::PinCheckUnavailable`]'s `reason`.
 pub const PIN_CHECK_REASON_MAX_BYTES: usize = 256;
 
+const TRUNCATION_ELLIPSIS: &str = "...";
+
+const _: () = {
+    assert!(PIN_CHECK_REASON_MAX_BYTES >= TRUNCATION_ELLIPSIS.len());
+    assert!(BASELINE_WRITE_REASON_MAX_BYTES >= TRUNCATION_ELLIPSIS.len());
+};
+
 /// Returns `msg` unchanged when it fits in `max_bytes` bytes, otherwise its
 /// longest prefix ending on a character boundary followed by `"..."`, the
-/// whole at most `max_bytes` bytes. A cap too small to hold the ellipsis
-/// yields an empty string.
+/// whole at most `max_bytes` bytes.
 ///
 /// Bounds an error text that embeds an inner error's Display, which can
 /// carry RPC-supplied bytes of any length.
 pub(crate) fn truncate_to_byte_cap(msg: &str, max_bytes: usize) -> String {
-    const ELLIPSIS: &str = "...";
+    debug_assert!(max_bytes >= TRUNCATION_ELLIPSIS.len());
     if msg.len() <= max_bytes {
         return msg.to_owned();
     }
-    if max_bytes < ELLIPSIS.len() {
-        return String::new();
-    }
-    let mut end = max_bytes - ELLIPSIS.len();
+    let mut end = max_bytes - TRUNCATION_ELLIPSIS.len();
     while end > 0 && !msg.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{ELLIPSIS}", &msg[..end])
+    format!("{}{TRUNCATION_ELLIPSIS}", &msg[..end])
 }
 
 /// Stage of [`SaError::BaselineWriteFailed`] for a post-confirmation
@@ -261,12 +264,12 @@ pub enum PostSubmitVerificationKind {
 /// here, a new arm in `wire_code()`, coordinated updates to CLI mappers,
 /// MCP envelopes, and the audit-log `EventKind::SaRawInvocation` schema.
 ///
-/// # Serialisation
+/// # Serialization
 ///
 /// `SaError` derives `serde::Serialize` using an adjacently-tagged
 /// representation:
-/// - tag field: `"wire_code"` — contains the stable `&'static str` wire code.
-/// - content field: `"context"` — contains the variant's fields.
+/// - tag field: `"wire_code"`, which contains the stable `&'static str` wire code.
+/// - content field: `"context"`, which contains the variant's fields.
 ///
 /// This produces envelopes of the shape
 /// `{ "wire_code": "sa.rule_id_mismatch", "context": { ... } }`,
@@ -278,25 +281,13 @@ pub enum PostSubmitVerificationKind {
 /// use stellar_agent_smart_account::SaError;
 ///
 /// let err = SaError::RuleIdMismatch { expected_len: 3, observed_len: 2 };
-/// let json = serde_json::to_string(&err).expect("SaError must serialise");
+/// let json = serde_json::to_string(&err).expect("SaError must serialize");
 /// assert!(json.contains("\"wire_code\""));
 /// assert!(json.contains("sa.rule_id_mismatch"));
 /// ```
 #[derive(Debug, Error, serde::Serialize)]
 #[serde(tag = "wire_code", content = "context")]
 #[non_exhaustive]
-// `SignerSetDiverged` carries two `SignerSetView` values (each holding a
-// `Vec` of signers) plus the optional transaction hash and forensic `String`
-// fields, which exceeds the 128-byte default threshold. Boxing the views would
-// degrade call-site ergonomics for a type that is always heap-allocated as a
-// `Box<dyn Error>` at log time anyway. The `SaError` enum is explicitly large
-// by design: it carries the full signer-set diagnostic state so operators can
-// reconstruct divergence context without querying the audit log separately.
-#[allow(
-    clippy::result_large_err,
-    reason = "SignerSetDiverged carries two SignerSetView values + forensic strings by design; \
-              variant size is intentional diagnostic richness"
-)]
 pub enum SaError {
     /// The pinned total-budget epoch cannot be authenticated.
     #[error("Total-budget policy state is unavailable: {detail}")]
@@ -335,7 +326,7 @@ pub enum SaError {
     ///
     /// Fired when the requested `requested_op` would leave the rule with fewer
     /// available signers than the current `current_threshold`, making future
-    /// authorisation impossible.  The `safe_ordering_hint` field carries a
+    /// authorization impossible.  The `safe_ordering_hint` field carries a
     /// human-readable description of the safe two-command sequence the operator
     /// should run instead (e.g. lower threshold first, then remove signer).
     ///
@@ -456,15 +447,6 @@ pub enum SaError {
     /// `(rule_id, smart_account_redacted)` contains more than one entry in the
     /// `pinned_verifier_wasm_hashes` or `pinned_policy_wasm_hashes` list.  Multi-hash rules can arise if a future install path creates
     /// multiple distinct verifier or policy addresses in a single rule.
-    ///
-    /// # Why a typed variant instead of `DeploymentFailed { phase: "pin_check" }`
-    ///
-    /// `SaError::DeploymentFailed.phase` has a compile-time closed 7-value set
-    /// (`build`, `simulate`, `upload`, `deploy`, `constructor`, `submit`,
-    /// `post_deploy_verification`) enforced by `phase_string_constant_set_is_closed`.
-    /// This failure occurs at **signing time**, not deployment time, so
-    /// `DeploymentFailed` is the wrong semantic.  A typed variant gives structured
-    /// forensic fields and keeps the `DeploymentFailed.phase` invariant intact.
     ///
     /// # Forensic spine
     ///
@@ -1005,21 +987,21 @@ pub enum SaError {
     /// pre-submission (build / simulate), at wasm-upload, at contract-creation,
     /// at constructor execution, at submission, or at post-deploy verification.
     ///
-    /// # Phase set (closed — 7 values)
+    /// # Phase set (closed, 7 values)
     ///
-    /// - `"build"` — pre-simulate construction failures (RPC server / substrate
+    /// - `"build"`: pre-simulate construction failures (RPC server / substrate
     ///   client / baselib `Account::new`).
-    /// - `"simulate"` — `simulate_transaction_envelope` or transaction-assembly
+    /// - `"simulate"`: `simulate_transaction_envelope` or transaction-assembly
     ///   failures, including the malformed-simulation-response panic-insulation pre-check.
-    /// - `"upload"` — conditional `UploadContractWasm` pre-flight or assembly failures.
-    /// - `"deploy"` — on-chain `CreateContractV2` result-code failures, surfaced
+    /// - `"upload"`: conditional `UploadContractWasm` pre-flight or assembly failures.
+    /// - `"deploy"`: on-chain `CreateContractV2` result-code failures, surfaced
     ///   via `getTransaction` poll.
-    /// - `"constructor"` — constructor-arg `ScVal` encoding or on-chain
+    /// - `"constructor"`: constructor-arg `ScVal` encoding or on-chain
     ///   `__constructor` execution failures.
-    /// - `"submit"` — `send_transaction` / submission-layer failures, including the
+    /// - `"submit"`: `send_transaction` / submission-layer failures, including the
     ///   `TxBadSeq` sequence-race case (Debug-formatted `TransactionResultCode`
     ///   variant in `SubmissionError::TxMalformed::detail`).
-    /// - `"post_deploy_verification"` — `verify_post_deploy_wasm_hash` helper
+    /// - `"post_deploy_verification"`: `verify_post_deploy_wasm_hash` helper
     ///   outcomes (nine call sites: `get_ledger_entries`-rpc-failure,
     ///   panic-insulation, no-entry, non-`ContractData`, non-`ContractInstance`,
     ///   `StellarAsset`-not-Wasm, non-parseable-expected-hex, hash-mismatch,
@@ -1039,7 +1021,7 @@ pub enum SaError {
     DeploymentFailed {
         /// Deployment phase in which the failure occurred.
         ///
-        /// Closed compile-time 7-value set — see variant-level rustdoc for the
+        /// Closed compile-time 7-value set; see variant-level rustdoc for the
         /// full enumeration. The field uses `&'static str` for zero-allocation
         /// construction on the error path (audit-log consumer allocates an owned
         /// `String` at write time).
@@ -1171,7 +1153,7 @@ pub enum SaError {
     /// Fires when the runtime SHA-256 re-check of `WEBAUTHN_VERIFIER_WASM`
     /// (performed at the start of `deploy_webauthn_verifier` before any submission)
     /// disagrees with `WEBAUTHN_VERIFIER_WASM_SHA256`.  It is the second line of
-    /// defence after the `cargo test` compile-time gate
+    /// defense after the `cargo test` compile-time gate
     /// (`tests::webauthn_verifier_wasm_sha256_matches_provenance` in `webauthn_verifier.rs`).
     ///
     /// # Security
@@ -1213,7 +1195,7 @@ pub enum SaError {
 
     /// The runtime SHA gate for the Ed25519-verifier WASM (performed at the start
     /// of `deploy_ed25519_verifier` before any submission) disagrees with
-    /// `ED25519_VERIFIER_WASM_SHA256`.  Second line of defence after the
+    /// `ED25519_VERIFIER_WASM_SHA256`.  Second line of defense after the
     /// `cargo test` compile-time gate
     /// (`tests::ed25519_verifier_wasm_sha256_matches_provenance` in
     /// `ed25519_verifier.rs`).
@@ -1259,7 +1241,7 @@ pub enum SaError {
 
     /// The runtime SHA gate for the spending-limit-policy WASM (performed at the
     /// start of `deploy_spending_limit_policy` before any submission) disagrees
-    /// with `SPENDING_LIMIT_POLICY_WASM_SHA256`.  Second line of defence after
+    /// with `SPENDING_LIMIT_POLICY_WASM_SHA256`.  Second line of defense after
     /// the `cargo test` compile-time gate
     /// (`tests::spending_limit_policy_wasm_sha256_matches_provenance` in
     /// `spending_limit_policy.rs`).
@@ -1323,17 +1305,17 @@ pub enum SaError {
     ///
     /// Fired by two independent call sites:
     ///
-    /// - `SignersManager::identify_spending_limit_policy` — the rule's
+    /// - `SignersManager::identify_spending_limit_policy`: the rule's
     ///   `policies` list is empty, or none of the attached policies' wasm-hash
     ///   matches `SPENDING_LIMIT_POLICY_WASM_SHA256` (client-side, before any
     ///   read of the policy's storage).
-    /// - `SignersManager::get_spending_limit_data` — the identified policy
+    /// - `SignersManager::get_spending_limit_data`: the identified policy
     ///   contract's on-chain view call panics `SpendingLimitError::SmartAccountNotInstalled`
     ///   (code 3220, `packages/accounts/src/policies/spending_limit.rs:124-127`,
     ///   SHA `a9c4216`), meaning `install` was never called for this
     ///   `(smart_account, rule_id)` pair on the per-network singleton policy
     ///   contract (defense in depth: the identification step can succeed on a
-    ///   raw-attached policy address whose storage was never initialised).
+    ///   raw-attached policy address whose storage was never initialized).
     ///
     /// Both call sites surface the same wire code: from the operator's
     /// perspective, "no spending-limit policy usable for this rule" is a
@@ -1360,7 +1342,7 @@ pub enum SaError {
     ///
     /// Fired by `SignersManager::identify_spending_limit_policy` when the
     /// rule's `policies` list contains two or more addresses whose observed
-    /// wasm-hash matches the single-entry allowlist — ambiguous, fail-closed.
+    /// wasm-hash matches the single-entry allowlist (ambiguous, fail-closed).
     /// Unlike the zero-match case (`SaError::SpendingLimitNotInstalled`), a
     /// multi-match means a policy IS installed but the wallet cannot safely
     /// pick which attached address to operate on; the operator must remove
@@ -1513,11 +1495,11 @@ pub enum SaError {
     ///
     /// Fired by two independent call sites:
     ///
-    /// - `SignersManager::identify_weighted_threshold_policy` — the rule's
+    /// - `SignersManager::identify_weighted_threshold_policy`: the rule's
     ///   `policies` list is empty, or none of the attached policies' wasm-hash
     ///   matches `WEIGHTED_THRESHOLD_POLICY_WASM_HASHES` (client-side, before
     ///   any read of the policy's storage).
-    /// - `SignersManager::get_weighted_threshold_data` — the identified
+    /// - `SignersManager::get_weighted_threshold_data`: the identified
     ///   policy contract's on-chain view call panics
     ///   `WeightedThresholdError::SmartAccountNotInstalled` (code 3210,
     ///   `packages/accounts/src/policies/weighted_threshold.rs:180-196`, SHA
@@ -1548,7 +1530,7 @@ pub enum SaError {
     ///
     /// Fired by `SignersManager::identify_weighted_threshold_policy` when the
     /// rule's `policies` list contains two or more addresses whose observed
-    /// wasm-hash matches the single-entry allowlist — ambiguous, fail-closed.
+    /// wasm-hash matches the single-entry allowlist (ambiguous, fail-closed).
     /// Mirrors [`SaError::SpendingLimitPolicyIdentificationFailed`].
     ///
     /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5 C-strkey)
@@ -1573,7 +1555,7 @@ pub enum SaError {
     /// A batch signer-add was refused client-side before any simulate/submit.
     ///
     /// Fired by `SignersManager::batch_add_signers` when the batch is empty
-    /// (nothing to add) — a public-API guard, not merely a CLI-layer
+    /// (nothing to add). This is a public-API guard, not merely a CLI-layer
     /// convenience: the manager function itself refuses, regardless of caller.
     #[error("batch signer add refused: {reason}")]
     #[serde(rename = "sa.batch_signer_add_refused")]
@@ -1594,7 +1576,7 @@ pub enum SaError {
     NetworksTomlIo {
         /// The `io::Error` from the failed filesystem operation.
         ///
-        /// Serialised as a human-readable string because `io::Error` does not
+        /// Serialized as a human-readable string because `io::Error` does not
         /// implement `serde::Serialize`.
         #[source]
         #[serde(serialize_with = "serialize_display")]
@@ -1605,11 +1587,7 @@ pub enum SaError {
     /// (directory creation or [`AuditWriterRegistry`] failure).
     ///
     /// Distinct from [`SaError::NetworksTomlIo`]: the failing path here is the
-    /// audit log (`audit/<profile>.jsonl`), never `networks.toml`.  Routing an
-    /// audit-writer failure through `NetworksTomlIo` misattributes the failing
-    /// subsystem in the operator-facing message (a Windows audit-log
-    /// collision would otherwise surface as `"networks.toml I/O error at
-    /// .../audit/<profile>.jsonl: ..."`).
+    /// audit log (`audit/<profile>.jsonl`), never `networks.toml`.
     ///
     /// `path` is the audit-log path that failed; `detail` is the underlying
     /// `io::Error` or `WriterError` rendered as a string (neither carries
@@ -1645,24 +1623,24 @@ pub enum SaError {
     ///
     /// Reason taxonomy (sub-codes routed through `wire_code()`):
     ///
-    /// - `wrong_type` — `clientDataJSON.type != "webauthn.get"` per W3C step 11
+    /// - `wrong_type`: `clientDataJSON.type != "webauthn.get"` per W3C step 11
     ///   (on-chain `webauthn.rs:121-126`).
-    /// - `challenge_mismatch` — `clientDataJSON.challenge != base64url(auth_digest[0..32])`
+    /// - `challenge_mismatch`: `clientDataJSON.challenge != base64url(auth_digest[0..32])`
     ///   per W3C step 12 (on-chain `webauthn.rs:151-163`).
-    /// - `wrong_rp_id` — wallet-only defence-in-depth RP-ID-hash check;
+    /// - `wrong_rp_id`: wallet-only defense-in-depth RP-ID-hash check;
     ///   the on-chain OZ verifier omits this check (docstring at
     ///   `webauthn.rs:9-15`).
-    /// - `auth_data_too_short` — authenticator_data is shorter than the
+    /// - `auth_data_too_short`: authenticator_data is shorter than the
     ///   37-byte minimum needed to read RP-ID hash, flags, and counter.
-    /// - `up_unset` — UP bit (`authenticator_data[32] & 0x01`) not set per
+    /// - `up_unset`: UP bit (`authenticator_data[32] & 0x01`) not set per
     ///   W3C step 16 (on-chain `webauthn.rs:184-189`).
-    /// - `uv_unset` — UV bit (`authenticator_data[32] & 0x04`) not set per
+    /// - `uv_unset`: UV bit (`authenticator_data[32] & 0x04`) not set per
     ///   W3C step 17 **unconditionally** (on-chain `webauthn.rs:217-221`, `:346`).
-    /// - `be_bs_invalid` — backed-up-but-not-eligible flag combination per
+    /// - `be_bs_invalid`: backed-up-but-not-eligible flag combination per
     ///   OZ `webauthn.rs:222-261`, `:347` (BE=0 && BS=1 is invalid).
-    /// - `signature_invalid` — secp256r1 verification failed per W3C steps
+    /// - `signature_invalid`: secp256r1 verification failed per W3C steps
     ///   19+20 (on-chain `webauthn.rs:350-356`).
-    /// - `malformed_client_data_json` — client_data_json is not parseable as
+    /// - `malformed_client_data_json`: client_data_json is not parseable as
     ///   UTF-8 JSON with the required `type` and `challenge` fields.
     ///
     /// # Wire code
@@ -1688,18 +1666,18 @@ pub enum SaError {
     ///
     /// # Stage set (closed; `ALL_AUTH_ENTRY_STAGES`)
     ///
-    /// - `"context_rule_ids"` — `encode_context_rule_ids(rule_ids).to_xdr(env)`
+    /// - `"context_rule_ids"`: `encode_context_rule_ids(rule_ids).to_xdr(env)`
     ///   failure (the `EncodeContextRuleIdsError` arm). Surfaces from the
     ///   rule-IDs ScVal-vector encoding step in
     ///   `managers/auth_entry.rs::build_authorization_entry`.
-    /// - `"auth_contexts_args"` — `Vec<ScVal>::try_into::<VecM<ScVal>>()`
+    /// - `"auth_contexts_args"`: `Vec<ScVal>::try_into::<VecM<ScVal>>()`
     ///   conversion overflow when the args vector exceeds `VecM`'s `u32`
     ///   capacity. Surfaces from
     ///   `managers/auth_entry.rs::root_contract_invocation`.
-    /// - `"signature_payload"` — `HashIdPreimage::SorobanAuthorization(...).to_xdr(Limits::none())`
+    /// - `"signature_payload"`: `HashIdPreimage::SorobanAuthorization(...).to_xdr(Limits::none())`
     ///   encode failure. Surfaces from
     ///   `managers/auth_entry.rs::compute_signature_payload`.
-    /// - `"auth_payload"` — AuthPayload assembly failure: signer `public_key()`
+    /// - `"auth_payload"`: AuthPayload assembly failure: signer `public_key()`
     ///   fetch, `sign_auth_digest` invocation, or one of the bounded
     ///   ScVal/ScMap/VecM/BytesM conversions used to build the on-chain canonical
     ///   AuthPayload shape. Surfaces from
@@ -1708,14 +1686,14 @@ pub enum SaError {
     ///   `webauthn/sig_data.rs::encode_webauthn_sig_data_scval`
     ///   (bounded ScSymbol/BytesM/VecM conversions for the `WebAuthnSigData`
     ///   ScVal::Map).
-    /// - `"strkey_parse"` — signer public-key strkey parse failure during
+    /// - `"strkey_parse"`: signer public-key strkey parse failure during
     ///   auth-entry construction. Surfaces from
     ///   `managers/signers.rs`.
     /// - `"quorum_external_contract_guard"`: the quorum path signs the
     ///   wallet's own entrypoints only; refused when the host function targets
     ///   another contract or the simulated tree carries sub-invocations.
     ///   Surfaces from `submit.rs`.
-    /// - `"quorum_signatures"` — quorum-signature collection failure (too few
+    /// - `"quorum_signatures"`: quorum-signature collection failure (too few
     ///   registered signers could sign). Surfaces from `submit.rs`.
     /// - `"pin_check_required"`: a submission authorized by a rule other than
     ///   rule 0 carries no pinned-hash drift check. Surfaces from `submit.rs`
@@ -1750,7 +1728,7 @@ pub enum SaError {
     /// `stage` is drawn from a compile-time closed set enforced by
     /// `ALL_AUTH_ENTRY_STAGES` + the `auth_entry_stage_string_constant_set_is_closed`
     /// test in `error.rs::tests`. `redacted_reason` is pre-redacted at the call
-    /// site — call sites pass operator-safe encoder error summaries, never raw
+    /// site; call sites pass operator-safe encoder error summaries, never raw
     /// simulation bytes, secret material, or unredacted strkeys.
     #[error("auth-entry construction failed at stage {stage}: {redacted_reason}")]
     #[serde(rename = "sa.auth_entry_construction_failed")]
@@ -2098,7 +2076,7 @@ pub enum SaError {
 
     /// Audit-log integrity check failed; propagated from the reader path.
     ///
-    /// Wraps `stellar_agent_core::audit_log::AuditLogIntegrityError` — any
+    /// Wraps `stellar_agent_core::audit_log::AuditLogIntegrityError`: any
     /// integrity violation discovered while reading the audit log to derive the
     /// expected signer-set baseline aborts the divergence check before the
     /// on-chain comparison fires.
@@ -2108,15 +2086,15 @@ pub enum SaError {
     /// preserving operator-facing indistinguishability for non-integrity wire paths.
     ///
     /// `From<AuditLogIntegrityError>` routes directly into this variant.
-    /// `From<SignerSetCanonicalBodyError>` routes into this variant via the
-    /// inner `VerifyError::SignerSetCanonicalBody` arm (wire code
-    /// `audit.signer_set_canonical_body`), not `ParseError { line: 0 }`.
+    /// `From<SignerSetCanonicalBodyError>` routes into this variant via
+    /// `AuditLogIntegrityError::SignerSetCanonicalBody` (wire code
+    /// `audit.signer_set_canonical_body`).
     #[error("audit-log integrity check failed: {0}")]
     #[serde(rename = "sa.audit_log")]
     AuditLog(
         /// The underlying audit-log integrity error.
         ///
-        /// Serialised via `serialize_display` because `VerifyError` does not
+        /// Serialized via `serialize_display` because `VerifyError` does not
         /// implement `serde::Serialize` (it carries `io::Error` variants).
         #[source]
         #[serde(serialize_with = "serialize_display")]
@@ -2205,7 +2183,7 @@ pub enum SaError {
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at the
     /// call site. `revoked_reason` is the string from
     /// `VerifierAuditStatus::Revoked { reason }`: owned because envelope
-    /// serialisation is producer-side. The refused hash is named in no field:
+    /// serialization is producer-side. The refused hash is named in no field:
     /// the operator identifies the verifier by the rule and the allowlist.
     #[error(
         "verifier wasm hash flagged as revoked{}: reason='{revoked_reason}'",
@@ -2224,7 +2202,7 @@ pub enum SaError {
         smart_account_redacted: RedactedStrkey,
         /// Reason string from `VerifierAuditStatus::Revoked { reason }`.
         ///
-        /// Owned (not `&'static str`) because envelope serialisation is
+        /// Owned (not `&'static str`) because envelope serialization is
         /// producer-side; the allowlist `reason` field is `&'static str` but
         /// the error variant must own the data for `serde::Serialize`.
         revoked_reason: String,
@@ -2269,14 +2247,14 @@ pub enum SaError {
     /// Production code constructs `phase` exclusively from the `MIGRATION_PHASES`
     /// constant set defined below.
     ///
-    /// # Phase set (closed — 5 values)
+    /// # Phase set (closed, 5 values)
     ///
     /// See `MIGRATION_PHASES` and the closed-set test
     /// `migration_phase_constant_set_is_closed` for the canonical enumeration.
     ///
-    /// - `"preflight_destination_unknown"` — destination hash not in
+    /// - `"preflight_destination_unknown"`: destination hash not in
     ///   `VERIFIER_ALLOWLIST`.
-    /// - `"preflight_destination_mutable"` — destination contract is
+    /// - `"preflight_destination_mutable"`: destination contract is
     ///   upgradeable (mutability detected via `detect_contract_mutability`).
     /// - `"plan_build"`: rule-discovery or audit-log read failed during
     ///   `MigrationPlanner::build`, or a pair's plan does not match the rule
@@ -2323,10 +2301,10 @@ pub enum SaError {
 
     /// `VERIFIER_ALLOWLIST` is empty at startup-advisory init.
     ///
-    /// Defence-in-depth guard. The closed-set test
+    /// Defense-in-depth guard. The closed-set test
     /// `verifier_allowlist_has_at_least_one_audited_entry` asserts the invariant
     /// at compile-time (test time), but the startup-advisory check verifies at
-    /// runtime so any pre-release artefact-substitution attack that delivers an
+    /// runtime so any pre-release artifact-substitution attack that delivers an
     /// empty allowlist binary fails closed rather than silently disabling the
     /// advisory.
     #[error("verifier allowlist is empty at startup-advisory init (invariant violation)")]
@@ -2336,7 +2314,7 @@ pub enum SaError {
         request_id: String,
     },
 
-    // ── submit.rs free-function extraction ────────────────────────────────────
+    // ── Submit checks ─────────────────────────────────────────────────────────
     /// A required option-typed check was `None` at submit time (fail-CLOSED
     /// enforcement).
     ///
@@ -2346,7 +2324,7 @@ pub enum SaError {
     /// who forget to wire a check for a host function that demands it receive a
     /// typed refusal before any signing or submission takes place.
     ///
-    /// Enforces fail-CLOSED behaviour: a caller who forgets to wire
+    /// Enforces fail-CLOSED behavior: a caller who forgets to wire
     /// `multicall_check` for a multicall host-function gets a typed refusal.
     #[error(
         "required submit check '{required_check}' is None for host_function_kind '{host_function_kind}'"
@@ -2378,14 +2356,14 @@ pub enum SaError {
     ///
     /// # Phase values (closed 7-set)
     ///
-    /// - `"build"` — bundle shape validation (Step 1).
+    /// - `"build"`: bundle shape validation (Step 1).
     /// - `"policy_gate"`: chain agreement check at entry, before Step 1, or
     ///   policy engine `evaluate_bundle` denial (Step 2).
-    /// - `"rpc_divergence"` — cross-RPC trust-anchor 4-way equality failure (Step 4).
-    /// - `"simulate"` — Soroban RPC simulate error (Step 2 of submit sub-flow).
-    /// - `"sign"` — auth-entry signing failure (Step 3 of submit sub-flow).
-    /// - `"submit"` — on-chain submission failure (Step 4 of submit sub-flow).
-    /// - `"post_submit_verification"` — return-value / inner-count mismatch after
+    /// - `"rpc_divergence"`: cross-RPC trust-anchor 4-way equality failure (Step 4).
+    /// - `"simulate"`: Soroban RPC simulate error (Step 2 of submit sub-flow).
+    /// - `"sign"`: auth-entry signing failure (Step 3 of submit sub-flow).
+    /// - `"submit"`: on-chain submission failure (Step 4 of submit sub-flow).
+    /// - `"post_submit_verification"`: return-value / inner-count mismatch after
     ///   successful submission (Step 8).
     ///
     /// # Strkey redaction
@@ -2419,7 +2397,7 @@ pub enum SaError {
     ///
     /// # Fields
     ///
-    /// - `expected` — the binary const from `MULTICALL_WASM_SHA256` (hex, 64 chars).
+    /// - `expected`: the binary const from `MULTICALL_WASM_SHA256` (hex, 64 chars).
     #[error(
         "wasm_sha256 must match MULTICALL_WASM_SHA256; verify the router deployment and correct \
          the registry hash."
@@ -2515,13 +2493,11 @@ pub enum SaError {
     /// Distinct from [`SaError::DeploymentFailed`] (which covers the upload /
     /// deploy / constructor lifecycle) and from the three
     /// `Timelock*Failed` variants (which cover write-path submission failures).
-    /// `list_pending` is a read-only audit-log + RPC query; using
-    /// `DeploymentFailed { phase: "simulate" }` for this path would be a semantic
-    /// misclassification that violates the closed-set invariant on `phase`.
+    /// `list_pending` is a read-only audit-log and RPC query.
     ///
     /// The fail-CLOSED contract: if the primary RPC cannot confirm the current
     /// ledger, all pending operations would have stale `Waiting` state instead
-    /// of potentially `Ready` — silently degrading operator visibility.
+    /// of potentially `Ready`, silently degrading operator visibility.
     /// Returning this error forces the operator to address RPC reachability before
     /// acting on the list.
     ///
@@ -2543,19 +2519,9 @@ pub enum SaError {
     /// `verify_auth_entries_unchanged` detects that the auth-entry subtree of
     /// `final_signed_xdr` does not equal the fingerprint captured at end-of-signing.
     ///
-    /// # Why a typed variant instead of `DeploymentFailed { phase: "submit" }`
-    ///
-    /// `SaError::DeploymentFailed.phase` has a compile-time closed 7-value set
-    /// (`build`, `simulate`, `upload`, `deploy`, `constructor`, `submit`,
-    /// `post_deploy_verification`) per `phase_string_constant_set_is_closed`.
-    /// A simulation-audit mismatch is NOT a "deployment phase" failure — it is
-    /// a signed-auth-entry integrity failure — so `DeploymentFailed` is the wrong
-    /// semantic.  A typed variant mirrors the
-    /// `MultiplePinnedHashesUnsupported` precedent.
-    ///
     /// # Secret-material policy
     ///
-    /// `reason` is an [`AuthMismatchReason`] closed-set enum — structurally
+    /// `reason` is an [`AuthMismatchReason`] closed-set enum, structurally
     /// incapable of carrying auth-entry bytes or signatures.  The only
     /// information surfaced is the diagnostic class of the mismatch.
     ///
@@ -2567,7 +2533,7 @@ pub enum SaError {
     AuthMismatch {
         /// The closed-set reason for the mismatch.
         ///
-        /// Carries no secret material — see [`AuthMismatchReason`] type docs.
+        /// Carries no secret material (see [`AuthMismatchReason`] type docs).
         reason: AuthMismatchReason,
     },
 }
@@ -2592,19 +2558,10 @@ impl From<stellar_agent_core::audit_log::AuditLogIntegrityError> for SaError {
 /// are routed through the `AuditLog` envelope so the wire chain stays
 /// consistent with the audit-log integrity error taxonomy.
 ///
-/// Routes via the dedicated `VerifyError::SignerSetCanonicalBody` variant
-/// (wire code `audit.signer_set_canonical_body`), which is distinct from
-/// `ParseError` (wire code `audit.parse_error`). This distinction matters for
-/// forensic correlation: `ParseError` signals JSON decode failure at a known
-/// log line; `SignerSetCanonicalBody` signals malformed canonical-body
-/// computation with no associated log-line number.
+/// Maps to `AuditLogIntegrityError::SignerSetCanonicalBody` (wire code
+/// `audit.signer_set_canonical_body`).
 impl From<stellar_agent_core::audit_log::signer_set::SignerSetCanonicalBodyError> for SaError {
     fn from(err: stellar_agent_core::audit_log::signer_set::SignerSetCanonicalBodyError) -> Self {
-        // Route through the dedicated SignerSetCanonicalBody variant, not
-        // ParseError { line: 0 }. The former carries the error by value and
-        // produces wire code `audit.signer_set_canonical_body`; the latter's
-        // line-0 sentinel made the two integrity classes indistinguishable in
-        // wire logs (canonical-body computation failure vs JSON decode failure).
         Self::AuditLog(
             stellar_agent_core::audit_log::AuditLogIntegrityError::SignerSetCanonicalBody(err),
         )
@@ -2632,14 +2589,14 @@ pub(crate) const MIGRATION_PHASES: &[&str] = &[
 /// Canonical inventory of every `SaError::AuthEntryConstructionFailed::stage`
 /// literal emitted across the crate's production source files.
 ///
-/// Maintained alongside the substance code as new emit sites land.
+/// Maintained alongside production emit sites.
 /// The `auth_entry_stage_string_constant_set_is_closed` test in
 /// `error.rs::tests` scans all `src/**/*.rs` files at test time and asserts
 /// that every `stage: "<literal>"` occurrence outside `#[cfg(test)]` blocks
 /// is present in this set. Any undocumented stage value causes that test to
 /// fail with the stray literal named in the assertion message.
 ///
-/// `pub(crate)` + `#[cfg(test)]` — the only consumer is the in-crate
+/// `pub(crate)` + `#[cfg(test)]`: the only consumer is the in-crate
 /// `#[cfg(test)]` module in `error.rs`.
 #[cfg(test)]
 pub(crate) const ALL_AUTH_ENTRY_STAGES: &[&str] = &[
@@ -2745,7 +2702,7 @@ pub enum WebAuthnInvalidReason {
     /// `clientDataJSON.challenge != base64url(auth_digest[0..32])`
     /// (W3C step 12; on-chain `webauthn.rs:151-163`).
     ChallengeMismatch,
-    /// `authenticator_data[0..32] != rp_id_hash` — wallet-only defence-in-depth;
+    /// `authenticator_data[0..32] != rp_id_hash` (wallet-only defense-in-depth);
     /// the on-chain OZ verifier omits this check (docstring at `webauthn.rs:9-15`).
     WrongRpId,
     /// `authenticator_data` is shorter than the 37-byte W3C minimum needed
@@ -2832,7 +2789,7 @@ pub enum TimelockScheduleFailureReason {
     /// Fired when the event-emission integrity check detects no confirmation event.
     /// Currently best-effort: tx-meta event extraction is limited by RPC support.
     EventConfirmationMissing,
-    /// An unrecognised error was returned by the OZ contract or RPC.
+    /// An unrecognized error was returned by the OZ contract or RPC.
     Other,
     /// The shared `AuditWriter` mutex was poisoned during `SaTimelockScheduled` emission.
     ///
@@ -2883,7 +2840,7 @@ pub enum TimelockCancelFailureReason {
     ///
     /// Fired when the event-emission integrity check detects no confirmation event.
     EventConfirmationMissing,
-    /// An unrecognised error was returned by the OZ contract or RPC.
+    /// An unrecognized error was returned by the OZ contract or RPC.
     Other,
     /// The shared `AuditWriter` mutex was poisoned during `SaTimelockCancelled` emission.
     ///
@@ -2949,7 +2906,7 @@ pub enum TimelockExecuteFailureReason {
     ///
     /// Fired when the event-emission integrity check detects no confirmation event.
     EventConfirmationMissing,
-    /// An unrecognised error was returned by the OZ contract or RPC.
+    /// An unrecognized error was returned by the OZ contract or RPC.
     Other,
     /// The shared `AuditWriter` mutex was poisoned during `SaTimelockExecuted` emission.
     ///
@@ -2991,9 +2948,9 @@ impl std::fmt::Display for TimelockExecuteFailureReason {
     }
 }
 
-/// Serialises a `Display`-implementing value as a string for `serde`.
+/// Serializes a `Display`-implementing value as a string for `serde`.
 ///
-/// Used for error fields whose types (e.g. `io::Error`, `toml::de::Error`) do
+/// Used for error fields whose types (e.g. `io::Error`, `AuditLogIntegrityError`) do
 /// not implement `serde::Serialize`.  The resulting JSON context carries a
 /// human-readable message string in place of a structured representation.
 fn serialize_display<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
@@ -3016,7 +2973,7 @@ impl SaError {
     /// `EventKind::SaRawInvocation { wire_code: String, ... }` allocates the
     /// owned `String` at write time, not at error-construction time. The
     /// asymmetric type (borrowed at the source, owned at the sink) is
-    /// intentional: serde-deserialise of the audit log requires owned data
+    /// intentional: serde-deserialize of the audit log requires owned data
     /// (lifetime-parametric variants are infectious through every `match`
     /// arm); the source-side `&'static str` keeps the `SaError` construction
     /// allocation-free.
@@ -3150,7 +3107,7 @@ impl SaError {
             Self::VerifierAllowlistEmpty { .. } => "sa.verifier_allowlist_empty",
             // Session-rule horizon enforcement.
             Self::HorizonExceeded { .. } => "sa.horizon_exceeded",
-            // Submit.rs free-function extraction.
+            // Submit checks.
             Self::SubmitCheckMissing { .. } => "sa.submit_check_missing",
             // Multicall host-side surface.
             Self::MulticallFailed { .. } => "sa.multicall_failed",
@@ -3829,7 +3786,7 @@ mod tests {
         }
     }
 
-    /// A witness refusal serialises under its code with its fixed reason.
+    /// A witness refusal serializes under its code with its fixed reason.
     #[test]
     fn a_witness_refusal_serialises_under_its_wire_code() {
         for (error, code) in [
@@ -3848,7 +3805,7 @@ mod tests {
         }
     }
 
-    /// The unit variant serialises as its tag alone, with the canonical code
+    /// The unit variant serializes as its tag alone, with the canonical code
     /// and no `context` field.
     #[test]
     fn mainnet_write_forbidden_serialises_as_canonical_tag() {
@@ -4582,7 +4539,7 @@ mod tests {
 
         for (expected_code, err, context_fields) in cases {
             let json = serde_json::to_string(err).unwrap_or_else(|e| {
-                panic!("SaError::{expected_code} must serialise without error: {e}")
+                panic!("SaError::{expected_code} must serialize without error: {e}")
             });
             let value: Value = serde_json::from_str(&json).unwrap_or_else(|e| {
                 panic!("SaError::{expected_code} must round-trip to JSON: {e}")
@@ -4611,7 +4568,7 @@ mod tests {
     }
 
     /// `detail` and the optional `rule_id` are omitted
-    /// from the context when `None` and serialised when `Some`; a present
+    /// from the context when `None` and serialized when `Some`; a present
     /// detail is appended to the Display in parentheses and a present rule id
     /// as ` for rule <id>`.
     #[test]
@@ -4759,12 +4716,6 @@ mod tests {
             let cut = truncate_to_byte_cap(&wide, cap);
             assert!(cut.len() <= cap, "cap {cap}: {} bytes", cut.len());
             assert!(cut.ends_with("..."), "cap {cap}");
-        }
-
-        // A cap that cannot hold the ellipsis yields an empty string.
-        for cap in [0, 1, 2] {
-            assert_eq!(truncate_to_byte_cap(&long, cap), "", "cap {cap}");
-            assert_eq!(truncate_to_byte_cap(&wide, cap), "", "cap {cap}");
         }
     }
 
@@ -5475,14 +5426,15 @@ mod tests {
     /// canonical 7-value closed set, and that the canonical set has exactly 7 entries.
     ///
     /// Imports `deployment::ALL_EMITTED_PHASES` (the compile-time inventory
-    /// maintained alongside the substance code) and asserts each entry is a known
+    /// maintained alongside production deployment code) and asserts each entry is a known
     /// phase. A typo'd `phase: "deplooy"` registered in `ALL_EMITTED_PHASES` will
     /// fail here; a new emit site added without registration in
     /// `ALL_EMITTED_PHASES` surfaces at code review against the diff.
     ///
-    /// `pub(crate)` on `ALL_EMITTED_PHASES` is correct — it is consumed only by
-    /// this in-crate `#[cfg(test)]` module, not by external integration tests, so
-    /// no `#[cfg(any(test, feature = "test-helpers"))]` gate is required.
+    /// `pub(crate)` on `ALL_EMITTED_PHASES` is sufficient because it is consumed
+    /// only by this in-crate `#[cfg(test)]` module and `deployment::deploy::tests`,
+    /// not by external integration tests, so no
+    /// `#[cfg(any(test, feature = "test-helpers"))]` gate is required.
     #[test]
     fn phase_string_constant_set_is_closed() {
         /// Canonical 7-value closed set for `SaError::DeploymentFailed::phase`.
@@ -5510,11 +5462,10 @@ mod tests {
         // Also assert the canonical set itself has the documented size.
         assert_eq!(KNOWN_PHASES.len(), 7, "canonical phase set is 7 values");
 
-        // Assert ALL_EMITTED_PHASES covers the full canonical set at substance
-        // completion (fewer would mean the substance code omits a phase path).
+        // Assert ALL_EMITTED_PHASES covers the full canonical set.
         assert!(
             ALL_EMITTED_PHASES.len() >= 7,
-            "deployment module should emit all 7 canonical phases at substance completion"
+            "deployment module should emit all 7 canonical phases"
         );
     }
 
@@ -5642,13 +5593,13 @@ mod tests {
                 let trimmed = raw_line.trim();
 
                 // Count net brace delta on this line (ignoring string literals
-                // for our conservative heuristic — false positives are safe).
+                // for our conservative heuristic, where false positives are safe).
                 let opens = trimmed.chars().filter(|&c| c == '{').count() as i64;
                 let closes = trimmed.chars().filter(|&c| c == '}').count() as i64;
                 let net = opens - closes;
 
                 // Detect test-context entry points:
-                // 1. `mod tests {` (or `mod test {`) on the same line — common pattern.
+                // 1. `mod tests {` (or `mod test {`) on the same line (common pattern).
                 // 2. `#[cfg(test` annotation line.
                 let is_mod_tests_open = (trimmed.contains("mod tests")
                     || trimmed.contains("mod test"))
@@ -5665,7 +5616,7 @@ mod tests {
 
                 if is_cfg_test_attr {
                     pending_cfg_test = true;
-                    // Do not count braces yet — the annotation itself has none.
+                    // Do not count braces yet; the annotation itself has none.
                     continue;
                 }
 
@@ -5695,7 +5646,7 @@ mod tests {
                     continue;
                 }
 
-                // Outside any test block. Skip comment lines — they are never
+                // Outside any test block. Skip comment lines; they are never
                 // production emit sites.
                 if trimmed.starts_with("//") {
                     continue;
@@ -6309,13 +6260,8 @@ mod tests {
     }
 
     /// Verifies that `From<SignerSetCanonicalBodyError>` routes through the
-    /// `AuditLog` envelope with wire code `sa.audit_log` AND that the inner
-    /// variant is `SignerSetCanonicalBody` (not `ParseError { line: 0 }`).
-    ///
-    /// The inner-variant distinction matters for forensic correlation:
-    /// `ParseError` identifies JSON decode failure at a specific log line;
-    /// `SignerSetCanonicalBody` identifies malformed canonical-body computation
-    /// that has no associated log-line number.
+    /// `AuditLog` envelope with wire code `sa.audit_log` and inner variant
+    /// `AuditLogIntegrityError::SignerSetCanonicalBody`.
     #[test]
     fn from_signer_set_canonical_body_error_routes_to_audit_log() {
         use stellar_agent_core::audit_log::verify::VerifyError;
@@ -6326,7 +6272,6 @@ mod tests {
             };
         let err: SaError = inner.into();
         assert_eq!(err.wire_code(), "sa.audit_log");
-        // Inner must be SignerSetCanonicalBody, not ParseError { line: 0 }.
         assert!(
             matches!(
                 err,

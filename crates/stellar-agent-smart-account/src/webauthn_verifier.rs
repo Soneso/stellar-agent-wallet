@@ -3,8 +3,8 @@
 //! Built from OZ `stellar-contracts` at SHA `a9c4216` (tag `v0.7.2`) via
 //! `stellar contract build --package multisig-webauthn-verifier-example`
 //! (stellar-cli 25.2.0).  The resulting cdylib is the `release` profile output
-//! (`target/wasm32v1-none/release/multisig_webauthn_verifier_example.wasm`)
-//! — the deployable production contract, not a `contractimport!` artefact.
+//! (`target/wasm32v1-none/release/multisig_webauthn_verifier_example.wasm`),
+//! which is the deployable production contract, not a `contractimport!` artefact.
 //! New verifier deployments use these v0.7.2 bytes; the ABI is unchanged from
 //! v0.7.1, and verifier contracts already deployed on-chain from the v0.7.1 bytes
 //! remain recognised via `VERIFIER_ALLOWLIST`.
@@ -16,7 +16,7 @@
 //! at SHA `a9c4216`) with three exported functions:
 //!
 //! - `verify(signature_payload: Bytes, key_data: Bytes, sig_data: Bytes)
-//!     -> bool` — the WebAuthn-2 P-256 assertion verification entry point.
+//!     -> bool`: the WebAuthn-2 P-256 assertion verification entry point.
 //!   `key_data` is the concatenation of a 65-byte uncompressed-SEC1 P-256
 //!   pubkey (`0x04 ‖ X ‖ Y`) and the variable-length credential_id (the
 //!   suffix is unused inside `verify` and is stripped by `canonicalize_key`).
@@ -29,17 +29,17 @@
 //!   `UP` (and `UV` if required) flag bits in `authenticator_data`, and
 //!   verifies the ECDSA-P-256 signature over
 //!   `authenticator_data ‖ sha256(client_data_json)`.
-//! - `canonicalize_key(key_data: Bytes) -> Bytes` — returns the 65-byte
+//! - `canonicalize_key(key_data: Bytes) -> Bytes`: returns the 65-byte
 //!   uncompressed-SEC1 P-256 pubkey prefix of `key_data`, stripping the
 //!   credential_id suffix which is not part of the cryptographic identity.
-//! - `batch_canonicalize_key(keys_data: Vec<Bytes>) -> Vec<Bytes>` — batch
+//! - `batch_canonicalize_key(keys_data: Vec<Bytes>) -> Vec<Bytes>`: batch
 //!   variant of `canonicalize_key`.
 //!
 //! The wallet uses the `verify` entry point indirectly: a passkey-backed
 //! `Signer::External` in an installed context rule names the verifier address;
 //! the smart-account's `__check_auth` invokes `verify(...)` against the
 //! submitted assertion bytes.  The wallet does NOT call `verify` directly from
-//! off-chain Rust — off-chain pre-verification uses `webauthn-rs`
+//! off-chain Rust; off-chain pre-verification uses `webauthn-rs`
 //! (see `webauthn/pre_verifier.rs`).
 //!
 //! # Deployment model
@@ -64,15 +64,15 @@
 //! # Reference cross-check
 //!
 //! - OZ `examples/multisig-smart-account/webauthn-verifier/src/contract.rs:51-90`
-//!   (SHA `a9c4216`) — the contract whose WASM this constant embeds; defines
+//!   (SHA `a9c4216`): the contract whose WASM this constant embeds; defines
 //!   the `Verifier` trait impl with `verify` / `canonicalize_key` /
 //!   `batch_canonicalize_key`.
-//! - OZ `packages/accounts/src/verifiers/webauthn.rs:151-163` (SHA `a9c4216`) —
-//!   `validate_challenge`: the canonical binding from
+//! - OZ `packages/accounts/src/verifiers/webauthn.rs:151-163` (SHA `a9c4216`):
+//!   `validate_challenge`, the canonical binding from
 //!   `client_data_json.challenge` (base64url-encoded) back to the 32-byte
 //!   `signature_payload`.  Step 12 of the WebAuthn-2 verification procedure.
-//! - OZ `packages/accounts/src/verifiers/webauthn.rs:302-355` (SHA `a9c4216`) —
-//!   `verify`: the full verification body that the contract's `verify`
+//! - OZ `packages/accounts/src/verifiers/webauthn.rs:302-355` (SHA `a9c4216`):
+//!   `verify`, the full verification body that the contract's `verify`
 //!   delegates to; covers `validate_expected_type`, `validate_challenge`,
 //!   flag-bit checks, the `authenticator_data ‖ sha256(client_data_json)`
 //!   message-digest construction, and the ECDSA-P-256 signature check.

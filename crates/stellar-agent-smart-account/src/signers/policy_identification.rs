@@ -1,8 +1,8 @@
 //! Threshold-policy wasm-hash allowlist and vendored WASM bytes.
 //!
-//! Provides [`THRESHOLD_POLICY_WASM_HASHES`] — the compile-time allowlist of
-//! audited threshold-policy wasm SHA-256 hashes — and `THRESHOLD_POLICY_WASM`
-//! — the vendored WASM bytes embedded at compile time.
+//! Provides [`THRESHOLD_POLICY_WASM_HASHES`] (the compile-time allowlist of
+//! audited threshold-policy wasm SHA-256 hashes) and `THRESHOLD_POLICY_WASM`
+//! (the vendored WASM bytes embedded at compile time).
 //!
 //! The allowlist contains two entries: index 0 is the OZ
 //! `multisig-threshold-policy-example` v0.7.2 canonical hash (the hash the deploy
@@ -47,7 +47,7 @@
 ///
 /// # Allowlist (two entries)
 ///
-/// - Index 0: OZ `multisig-threshold-policy-example` v0.7.2 — the canonical
+/// - Index 0: OZ `multisig-threshold-policy-example` v0.7.2, the canonical
 ///   deploy hash (`sha2::Sha256::digest(THRESHOLD_POLICY_WASM)`).
 ///   Built from OpenZeppelin `stellar-contracts` at SHA
 ///   `a9c42169000638da937577f592ebf61a7a3c94ca` (tag `v0.7.2`) via
@@ -55,9 +55,9 @@
 ///   (stellar-cli 25.2.0, rustc 1.96.0 stable, wasm32v1-none target).
 ///   PROVENANCE.md: `vendor/oz-threshold-policy/v0.7.2/PROVENANCE.md`.
 ///   Build script: `vendor/oz-threshold-policy/v0.7.2/build.sh`.
-/// - Index 1: OZ `multisig-threshold-policy-example` v0.7.1 — legacy, still
+/// - Index 1: OZ `multisig-threshold-policy-example` v0.7.1 (legacy, still
 ///   recognised for policy contracts already deployed on-chain, no longer
-///   deployed for new ones (the ABI is identical to v0.7.2).
+///   deployed for new ones; the ABI is identical to v0.7.2).
 ///   Built from OpenZeppelin `stellar-contracts` at SHA
 ///   `3f81125bed3114cc93f5fca6d13240082050269a` (tag `v0.7.1`) via
 ///   `stellar contract build --package multisig-threshold-policy-example`
@@ -116,11 +116,11 @@ pub const THRESHOLD_POLICY_WASM_HASHES: &[[u8; 32]] = &[
 /// (stellar-cli 25.2.0, rustc 1.96.0 stable, wasm32v1-none target).
 ///
 /// Supply-chain integrity: `sha2::Sha256::digest(THRESHOLD_POLICY_WASM)`
-/// must equal `THRESHOLD_POLICY_WASM_HASHES[0]` — verified by
+/// must equal `THRESHOLD_POLICY_WASM_HASHES[0]`, verified by
 /// `tests::vendored_wasm_hash_matches_allowlist_entry`.
 ///
 // Path is relative to THIS FILE (`src/signers/policy_identification.rs`),
-// per Rust `include_bytes!` semantics — NOT the crate root or workspace root.
+// per Rust `include_bytes!` semantics, not the crate root or workspace root.
 // Resolves to `<crate-root>/vendor/oz-threshold-policy/
 // v0.7.2/multisig_threshold_policy_example.wasm`.
 //

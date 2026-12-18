@@ -3,7 +3,7 @@
 //!
 //! The vendored WASM and wasm-hash allowlist for this policy already live at
 //! [`crate::signers::policy_identification`] (`THRESHOLD_POLICY_WASM`,
-//! `THRESHOLD_POLICY_WASM_HASHES`) — that module is the identification and
+//! `THRESHOLD_POLICY_WASM_HASHES`), which is the identification and
 //! deploy-time-artefact home. This module holds only the typed install-param
 //! builder and its inverse, kept separate so `smart-account rules add-policy
 //! --kind simple-threshold` does not need to depend on the identification
@@ -16,7 +16,7 @@
 //! `#[contracttype]` struct with a SINGLE field
 //! (`packages/accounts/src/policies/simple_threshold.rs:96-101`, SHA
 //! `a9c4216`). A `#[contracttype]` struct encodes to `ScVal::Map` with one
-//! `ScMapEntry` per field, keyed by `ScVal::Symbol(field_name)` — this is a
+//! `ScMapEntry` per field, keyed by `ScVal::Symbol(field_name)`. This is a
 //! ONE-ENTRY map `{ Symbol("threshold"): U32(threshold) }`, never a bare
 //! `ScVal::U32`. This trap is documented at
 //! `crate::managers::mod` module rustdoc.
@@ -28,7 +28,7 @@ use crate::SaError;
 /// Builds the OZ `SimpleThresholdAccountParams` install-parameter ScVal for
 /// `add_policy`.
 ///
-/// Produces the one-entry map `{ Symbol("threshold"): U32(threshold) }` — see
+/// Produces the one-entry map `{ Symbol("threshold"): U32(threshold) }`; see
 /// module rustdoc for why this is a map and not a bare `ScVal::U32`.
 ///
 /// # Errors
@@ -36,8 +36,8 @@ use crate::SaError;
 /// Returns [`SaError::SimpleThresholdInstallRefused`] when `threshold == 0`
 /// (OZ `install` panics `InvalidThreshold`,
 /// `simple_threshold.rs:151-159`, SHA `a9c4216`) or if the fixed Symbol /
-/// one-entry map cannot be XDR-encoded — unreachable for this bounded input,
-/// but surfaced rather than panicking.
+/// one-entry map cannot be XDR-encoded (unreachable for this bounded input,
+/// surfaced rather than panicking).
 pub fn build_simple_threshold_install_param(threshold: u32) -> Result<ScVal, SaError> {
     let refuse = |reason: String| SaError::SimpleThresholdInstallRefused { reason };
 
@@ -130,8 +130,8 @@ mod tests {
 
     use super::*;
 
-    /// The install-param ScMap is a ONE-ENTRY map keyed by `Symbol("threshold")`
-    /// — never a bare `ScVal::U32`.
+    /// The install-param ScMap is a ONE-ENTRY map keyed by `Symbol("threshold")`,
+    /// never a bare `ScVal::U32`.
     #[test]
     fn install_param_is_one_entry_map_not_bare_u32() {
         let scval = build_simple_threshold_install_param(3).expect("build install param");

@@ -3,8 +3,8 @@
 //! Built from OZ `stellar-contracts` at SHA `a9c4216` (tag `v0.7.2`) via
 //! `stellar contract build --package multisig-spending-limit-policy-example`
 //! (stellar-cli 25.2.0). The resulting cdylib is the `release` profile output
-//! (`target/wasm32v1-none/release/multisig_spending_limit_policy_example.wasm`)
-//! — the deployable production contract, not a `contractimport!` artefact.
+//! (`target/wasm32v1-none/release/multisig_spending_limit_policy_example.wasm`),
+//! which is the deployable production contract, not a `contractimport!` artifact.
 //!
 //! # What this WASM does
 //!
@@ -22,12 +22,12 @@
 //!   `SpendingLimitExceeded` (3221) if the cumulative total plus the new amount
 //!   exceeds the stored limit; otherwise it records the transfer
 //!   (`packages/accounts/src/policies/spending_limit.rs:222-292`, SHA `a9c4216`).
-//! - `install(...)` requires `context_rule.context_type` to be `CallContract(_)`
-//!   — otherwise panics `OnlyCallContractAllowed` (3227,
+//! - `install(...)` requires `context_rule.context_type` to be `CallContract(_)`;
+//!   otherwise it panics `OnlyCallContractAllowed` (3227,
 //!   `spending_limit.rs:376-377`). It stores
 //!   `{ spending_limit: i128, period_ledgers: u32 }` for the
 //!   `(smart_account, context_rule.id)` pair.
-//! - `uninstall`, `get_spending_limit_data`, `set_spending_limit` — as per the
+//! - `uninstall`, `get_spending_limit_data`, `set_spending_limit`: as per the
 //!   `spending_limit` module.
 //!
 //! `SpendingLimitAccountParams` is a `#[contracttype]` struct whose ScMap
@@ -55,7 +55,7 @@
 //! the deploy refuses bytes that do not hash to the constant.
 
 /// SHA-256 of the vendored `multisig_spending_limit_policy_example.wasm`
-/// artefact.
+/// artifact.
 ///
 /// Pinned here, in its row of `WASM_PINS` in `build.rs`, and in
 /// `vendor/oz-spending-limit-policy/v0.7.2/PROVENANCE.md`. `build.rs` fails
@@ -107,8 +107,8 @@ use crate::managers::rules::RuleContext;
 /// # Errors
 ///
 /// Returns [`SaError::SpendingLimitInstallRefused`] if the (fixed, short) Symbol
-/// or the two-entry ScMap cannot be XDR-encoded — unreachable for these bounded
-/// inputs, but surfaced rather than panicking.
+/// or the two-entry ScMap cannot be XDR-encoded (unreachable for these bounded
+/// inputs, surfaced rather than panicking).
 pub fn build_spending_limit_install_param(
     spending_limit: i128,
     period_ledgers: u32,
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// `ensure_valid_spending_limit_params` refuses `limit <= 0`, refuses
-    /// `period == 0`, refuses both simultaneously, and accepts a valid pair —
+    /// `period == 0`, refuses both simultaneously, and accepts a valid pair,
     /// mirroring the OZ `InvalidLimitOrPeriod` constraint
     /// (`spending_limit.rs:380-381`, SHA `a9c4216`).
     #[test]

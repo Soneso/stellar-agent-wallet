@@ -78,7 +78,7 @@ pub fn encode_webauthn_sig_data_scval(a: &WebAuthnAssertion) -> Result<ScVal, Sa
         redacted_reason: reason,
     };
 
-    // `authenticator_data` field — key alphabetically first.
+    // `authenticator_data` field (key alphabetically first).
     let auth_data_sym = ScSymbol::try_from("authenticator_data")
         .map_err(|e| auth_payload_err(format!("encode authenticator_data symbol: {e:?}")))?;
     let auth_data_bytesm: BytesM = a
@@ -88,7 +88,7 @@ pub fn encode_webauthn_sig_data_scval(a: &WebAuthnAssertion) -> Result<ScVal, Sa
         .map_err(|e| auth_payload_err(format!("encode authenticator_data BytesM: {e:?}")))?;
     let auth_data_val = ScVal::Bytes(ScBytes(auth_data_bytesm));
 
-    // `client_data` field — key alphabetically second.
+    // `client_data` field (key alphabetically second).
     let client_data_sym = ScSymbol::try_from("client_data")
         .map_err(|e| auth_payload_err(format!("encode client_data symbol: {e:?}")))?;
     let client_data_bytesm: BytesM = a
@@ -98,7 +98,7 @@ pub fn encode_webauthn_sig_data_scval(a: &WebAuthnAssertion) -> Result<ScVal, Sa
         .map_err(|e| auth_payload_err(format!("encode client_data BytesM: {e:?}")))?;
     let client_data_val = ScVal::Bytes(ScBytes(client_data_bytesm));
 
-    // `signature` field — key alphabetically third (BytesN<64> on-chain, BytesM
+    // `signature` field (key alphabetically third; BytesN<64> on-chain, BytesM
     // wallet-side; 64-byte payload length is invariant).
     //
     // On-chain type is `BytesN<64>` per the OpenZeppelin smart-account contract;
@@ -110,7 +110,7 @@ pub fn encode_webauthn_sig_data_scval(a: &WebAuthnAssertion) -> Result<ScVal, Sa
     // `BytesM` is a length-bounded `Vec<u8>`. XDR-encoding of a `BytesM` is
     // `len(u32) + bytes + padding-to-4`, identical regardless of the Rust
     // wrapper type. The wallet's `BytesM` at fixed 64 bytes is therefore
-    // byte-equivalent to the on-chain `BytesN<64>` payload — empirically
+    // byte-equivalent to the on-chain `BytesN<64>` payload, empirically
     // pinned by the byte-parity gate
     // `webauthn_sigdata_inner_encoding_parity_with_onchain_canonical` at
     // `tests/smart_account/wallet_install_arg_parity.rs`.
