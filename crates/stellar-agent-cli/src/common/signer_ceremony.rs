@@ -80,6 +80,8 @@ use zeroize::Zeroizing;
 pub(crate) struct SignerCeremonyOutcome {
     /// The derived signing key.
     pub(crate) signer: SoftwareSigningKey,
+    /// The ed25519 public key derived from the same seed.
+    pub(crate) public_key: stellar_strkey::ed25519::PublicKey,
     /// `Some` when `Wallet::unlock` degraded under `MlockRequired::Warn`.
     pub(crate) mlock_degradation: Option<MlockDegradation>,
 }
@@ -190,9 +192,15 @@ pub(crate) async fn resolve_software_signer_from_snapshot(
         })?;
     let mlock_degradation = wallet.mlock_degradation().cloned();
 
+    let public_key = stellar_strkey::ed25519::PublicKey(
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes(),
+    );
     let signer = signer_from_wallet(wallet)?;
     Ok(SignerCeremonyOutcome {
         signer,
+        public_key,
         mlock_degradation,
     })
 }
@@ -419,6 +427,7 @@ pub(crate) async fn resolve_deployer_keypair(
         let SignerCeremonyOutcome {
             signer,
             mlock_degradation,
+            ..
         } = software_signer_after_preflight(&identity, var_name, wallet_label).await?;
         (Box::new(signer), Some(var_name), mlock_degradation)
     };

@@ -579,7 +579,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             render_json(&envelope);
             return 1;
         }
-        let writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
+        let writer = match stellar_agent_network::audit_acquisition::for_origin(
             &profile,
             &resolved.name,
             origin,
@@ -628,7 +628,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             render_json(&envelope);
             return 1;
         }
-        let writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
+        let writer = match stellar_agent_network::audit_acquisition::for_origin(
             &profile,
             &resolved.name,
             origin,
@@ -842,7 +842,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // written for a persisted profile. A synthesized profile attempts a keyed
     // open and can continue without a writer when the key or writer is
     // unavailable; a changed audit binding refuses before mutation.
-    let audit_writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
+    let audit_writer = match stellar_agent_network::audit_acquisition::for_origin(
         &profile,
         &resolved.name,
         origin,
@@ -1170,7 +1170,7 @@ fn record_and_mark_clear_with(
                         Some(receipt.envelope_hash.clone()),
                         &request_id,
                     );
-                    crate::commands::value_audit::append_value_audit_row_strict(
+                    stellar_agent_network::audit_acquisition::append_strict(
                         guard,
                         profile_name,
                         entry,
@@ -1328,18 +1328,15 @@ fn resolve_ambiguous_exposure(
         render_json(&envelope);
         return 1;
     }
-    let writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        profile_name,
-        origin,
-    ) {
-        Ok(Some(writer)) => writer,
-        Ok(None) => return ambiguous_origin_refusal(),
-        Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
+    let writer =
+        match stellar_agent_network::audit_acquisition::for_origin(profile, profile_name, origin) {
+            Ok(Some(writer)) => writer,
+            Ok(None) => return ambiguous_origin_refusal(),
+            Err(e) => {
+                render_json(&Envelope::<()>::err(&e));
+                return 1;
+            }
+        };
     resolve_ambiguous_with_writer(
         args,
         profile_name,
@@ -1553,9 +1550,9 @@ fn apply_operation_clear(
     ctx: OperationClearContext<'_>,
 ) -> Result<(), Envelope<()>> {
     let audit = audit_writer.ok_or_else(|| {
-        Envelope::<()>::err(&crate::commands::value_audit::audit_writer_open_failed(
-            profile_name,
-        ))
+        Envelope::<()>::err(
+            &stellar_agent_network::audit_acquisition::writer_open_failed(profile_name),
+        )
     })?;
     let mut guard = lock_audit_writer(profile_name, audit)?;
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -1628,9 +1625,9 @@ fn lock_audit_writer<'a>(
     audit_writer: &'a std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
 ) -> Result<std::sync::MutexGuard<'a, stellar_agent_core::audit_log::AuditWriter>, Envelope<()>> {
     audit_writer.lock().map_err(|_| {
-        Envelope::<()>::err(&crate::commands::value_audit::audit_writer_open_failed(
-            profile_name,
-        ))
+        Envelope::<()>::err(
+            &stellar_agent_network::audit_acquisition::writer_open_failed(profile_name),
+        )
     })
 }
 
@@ -2351,11 +2348,10 @@ mod tests {
             let coord = &profile.audit_log_hash_chain_key_id;
             rotate_keyring_secret_32(&coord.service, &coord.account).expect("seed audit key");
 
-            let writer = crate::commands::value_audit::require_value_audit_writer_for_origin(
-                &profile, name, origin,
-            )
-            .expect("the writer")
-            .expect("a keyed writer");
+            let writer =
+                stellar_agent_network::audit_acquisition::for_origin(&profile, name, origin)
+                    .expect("the writer")
+                    .expect("a keyed writer");
             let (receipts, receipt) = submitted_receipt_in(
                 &dir.path().join(format!("{name}-receipts")),
                 name,
@@ -4206,7 +4202,7 @@ mod tests {
 
         // Replace the active log file with an identical copy at a new inode:
         // verified-history lookup reads the valid bytes and returns Ok(false),
-        // then append_value_audit_row_strict refuses because the path moved.
+        // then stellar_agent_network::audit_acquisition::append_strict refuses because the path moved.
         let copy_path = dir.path().join("audit").join("log.jsonl.replacement");
         std::fs::copy(&profile.audit_log_path, &copy_path).expect("copy audit log");
         std::fs::rename(&copy_path, &profile.audit_log_path).expect("swap audit log inode");
@@ -4483,7 +4479,7 @@ mod tests {
         };
         let append_row = |envelope_hash: &str, unbounded: bool| {
             let mut guard = writer.lock().expect("lock");
-            crate::commands::value_audit::append_value_audit_row_strict(
+            stellar_agent_network::audit_acquisition::append_strict(
                 &mut guard,
                 name,
                 AuditEntry::new_submission_receipt_cleared(
@@ -6567,7 +6563,7 @@ mod tests {
             // Record a genuine clear row.
             {
                 let mut guard = writer.lock().expect("lock");
-                crate::commands::value_audit::append_value_audit_row_strict(
+                stellar_agent_network::audit_acquisition::append_strict(
                     &mut guard,
                     name,
                     AuditEntry::new_submission_receipt_cleared(
@@ -7468,7 +7464,7 @@ mod tests {
                 ["getNetwork", "getTransaction"],
                 "one identity read and the pre-check's question"
             );
-            let writer = crate::commands::value_audit::require_value_audit_writer_for_origin(
+            let writer = stellar_agent_network::audit_acquisition::for_origin(
                 &fixture.profile(),
                 fixture.name,
                 crate::common::profile_access::ProfileOrigin::Persisted,
@@ -8232,7 +8228,7 @@ mod tests {
                         )
                         .expect("move to sent_outcome_unknown");
                 }
-                crate::commands::value_audit::append_value_audit_row_strict(
+                stellar_agent_network::audit_acquisition::append_strict(
                     &mut guard,
                     fixture.name,
                     AuditEntry::new_value_action_pending(
@@ -8788,7 +8784,7 @@ mod tests {
                     )
                     .expect("writer");
                     let mut guard = writer.lock().expect("lock");
-                    crate::commands::value_audit::append_value_audit_row_strict(
+                    stellar_agent_network::audit_acquisition::append_strict(
                         &mut guard,
                         fixture.name,
                         AuditEntry::new_submission_receipt_cleared(
@@ -9200,7 +9196,7 @@ mod tests {
                 )
                 .expect("writer");
                 let mut guard = writer.lock().expect("lock");
-                crate::commands::value_audit::append_value_audit_row_strict(
+                stellar_agent_network::audit_acquisition::append_strict(
                     &mut guard,
                     refused.name,
                     AuditEntry::new_submission_receipt_cleared(
@@ -9293,7 +9289,7 @@ mod tests {
                 )
                 .expect("writer");
                 let mut guard = writer.lock().expect("lock");
-                crate::commands::value_audit::append_value_audit_row_strict(
+                stellar_agent_network::audit_acquisition::append_strict(
                     &mut guard,
                     fixture.name,
                     AuditEntry::new_submission_receipt_cleared(
@@ -9378,7 +9374,7 @@ mod tests {
                 )
                 .expect("writer");
                 let mut guard = writer.lock().expect("lock");
-                crate::commands::value_audit::append_value_audit_row_strict(
+                stellar_agent_network::audit_acquisition::append_strict(
                     &mut guard,
                     fixture.name,
                     AuditEntry::new_submission_receipt_cleared(

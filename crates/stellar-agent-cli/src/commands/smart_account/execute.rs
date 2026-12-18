@@ -500,6 +500,7 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
     let SignerCeremonyOutcome {
         signer: rule_signer,
         mlock_degradation: rule_signer_mlock_degradation,
+        ..
     } = outcome;
     // The first four key bytes are the first eight hex characters.
     let rule_pubkey_first8 = hex::encode(&rule_pubkey.0[..4]);

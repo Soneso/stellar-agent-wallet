@@ -44,6 +44,14 @@ pub(crate) const ORACLE_HOST: &str = "oracle.example.invalid";
 /// The source account of every seeded submission.
 pub(crate) const SOURCE: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 
+/// Authorization lifetime used by the status and selection test fixtures, in
+/// milliseconds (1 minute).
+pub(crate) const FIXTURE_AUTHORIZATION_TTL_MS: u64 = 60_000;
+
+/// Governing policy-authority horizon used by the status and selection test
+/// fixtures, in milliseconds (10 minutes).
+pub(crate) const FIXTURE_GOVERNING_HORIZON_MS: u64 = 600_000;
+
 /// The sequence every seeded submission consumes.
 pub(crate) const SEQUENCE: i64 = 7;
 
@@ -365,12 +373,12 @@ impl TestnetFixture {
                 policy_sequence: 1,
                 rule_index: 0,
                 evaluated_at_ms: now_ms,
-                governing_until_ms: now_ms + 600_000,
+                governing_until_ms: now_ms + FIXTURE_GOVERNING_HORIZON_MS,
                 scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
-            authorization_ttl_ms: 60_000,
+            authorization_ttl_ms: FIXTURE_AUTHORIZATION_TTL_MS,
             bindings: stellar_agent_network::mainnet::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],

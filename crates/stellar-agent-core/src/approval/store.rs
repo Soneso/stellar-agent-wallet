@@ -4980,7 +4980,7 @@ impl PendingApprovalStore {
             use std::os::unix::fs::DirBuilderExt as _;
             fs::DirBuilder::new()
                 .recursive(true)
-                .mode(0o700)
+                .mode(crate::constants::PRIVATE_DIR_MODE)
                 .create(&parent)
                 .map_err(ApprovalError::from_io)?;
         }
@@ -6429,7 +6429,9 @@ impl PendingApprovalStore {
         {
             use std::os::unix::fs::PermissionsExt as _;
             tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))
+                .set_permissions(fs::Permissions::from_mode(
+                    crate::constants::PRIVATE_FILE_MODE,
+                ))
                 .map_err(ApprovalError::from_io)?;
         }
 
@@ -6665,7 +6667,7 @@ fn open_or_create_0600(path: &Path) -> io::Result<File> {
             .create(true)
             .write(true)
             .truncate(false)
-            .mode(0o600)
+            .mode(crate::constants::PRIVATE_FILE_MODE)
             .open(path)
     }
     #[cfg(not(unix))]

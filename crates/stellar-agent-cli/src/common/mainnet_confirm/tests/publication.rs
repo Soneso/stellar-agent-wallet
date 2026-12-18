@@ -47,7 +47,7 @@ mod tests {
             unreachable!()
         };
         let consumer = match verb {
-            0 => MainnetConsumer::CliPay,
+            0 => ClassicCliConsumer::Pay,
             1 => {
                 tx.tx.operations = vec![Operation {
                     source_account: None,
@@ -58,7 +58,7 @@ mod tests {
                 }]
                 .try_into()
                 .unwrap();
-                MainnetConsumer::CliCreateAccount
+                ClassicCliConsumer::CreateAccount
             }
             2 => {
                 tx.tx.operations = vec![Operation {
@@ -69,12 +69,12 @@ mod tests {
                 }]
                 .try_into()
                 .unwrap();
-                MainnetConsumer::CliClaim
+                ClassicCliConsumer::Claim
             }
             _ => {
                 return MainnetWriteSummary::from_envelope(
                     &trustline_envelope(envelope, *b"USD\0", b""),
-                    MainnetConsumer::CliTrustline,
+                    ClassicCliConsumer::Trustline,
                     500,
                 )
                 .unwrap();
@@ -119,11 +119,11 @@ mod tests {
                 }
                 let result = confirm_mainnet_write(
                     &summary,
-                    ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
+                    300_000,
                     &context,
                     &fixture.current_policy(),
                     &fixture.store_path(),
-                    Some(&handle),
+                    &handle,
                     PolicyDecision::RequireApproval,
                     &governing(&context, &fixture.current_policy(), 300_000),
                 )
@@ -247,11 +247,11 @@ mod tests {
             let unreadable = UnreadableSiblingProfile::plant();
             let result = confirm_mainnet_write(
                 &summary,
-                ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
+                300_000,
                 &context,
                 &fixture.current_policy(),
                 &fixture.store_path(),
-                Some(&handle),
+                &handle,
                 PolicyDecision::RequireApproval,
                 &governing(&context, &fixture.current_policy(), 300_000),
             )
@@ -276,11 +276,11 @@ mod tests {
             drop(_enabled);
             confirm_mainnet_write(
                 &summary,
-                ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
+                300_000,
                 &context,
                 &fixture.current_policy(),
                 &fixture.store_path(),
-                Some(&handle),
+                &handle,
                 PolicyDecision::RequireApproval,
                 &governing(&context, &fixture.current_policy(), 300_000),
             )
@@ -310,11 +310,11 @@ mod tests {
             let production = prepared_operation(&context, "production", &summary.envelope);
             confirm_mainnet_write(
                 &summary,
-                ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
+                300_000,
                 &context,
                 &fixture.current_policy(),
                 &fixture.store_path(),
-                Some(&production),
+                &production,
                 PolicyDecision::RequireApproval,
                 &governing(&context, &fixture.current_policy(), 300_000),
             )

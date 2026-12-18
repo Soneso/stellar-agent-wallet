@@ -801,12 +801,10 @@ pub(crate) fn evaluate_mainnet_policy(
     policy_args: &serde_json::Value,
     account_view: Option<&dyn AccountReservesView>,
     identity_view: Option<&dyn AccountIdentityView>,
-) -> Result<
-    MainnetEvaluation,
-    stellar_agent_network::mainnet::authority::AuthorityRefusal<WalletError>,
-> {
-    use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
-    let tool_descriptor = value_descriptor(tool_name, value_kind, chain_id);
+) -> Result<MainnetEvaluation, crate::common::mainnet_confirm::CliAuthorityRefusal> {
+    use crate::common::mainnet_confirm::CliAuthorityRefusal;
+    use stellar_agent_network::mainnet::authority::MainnetAuthority;
+    let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let decision = policy_now_ms()
         .map_err(MainnetRefusal::Clock)
         .and_then(|now_ms| {
@@ -829,7 +827,7 @@ pub(crate) fn evaluate_mainnet_policy(
             )
         })
         .and_then(|decision| refuse_uncovered_floor(policy, decision, account_view))
-        .map_err(AuthorityRefusal::Refusal)?;
+        .map_err(CliAuthorityRefusal::Refusal)?;
     let verdict = match decision.decision() {
         Decision::Allow => MainnetVerdict::Allow,
         Decision::RequireApproval(_) => MainnetVerdict::RequireApproval {
@@ -841,7 +839,7 @@ pub(crate) fn evaluate_mainnet_policy(
                 reason = "the factory rejects every decision except Allow and RequireApproval, which are matched above"
             )]
             let error = MainnetAuthority::from_decision(&decision, None).unwrap_err();
-            return Err(AuthorityRefusal::Internal(error));
+            return Err(CliAuthorityRefusal::Internal(error));
         }
     };
     Ok(MainnetEvaluation { verdict, decision })
@@ -883,7 +881,7 @@ async fn read_floor_source(
     engine: &PolicyEngineV1,
     request: FloorRequest<'_>,
 ) -> Result<Option<FloorSource>, WalletError> {
-    let tool = value_descriptor(
+    let tool = tool_descriptor(
         request.tool_name,
         ToolValueKind::MovesValue,
         request.chain_id,
@@ -993,8 +991,8 @@ fn unexpected_decision() -> Envelope<()> {
     )
 }
 
-/// The descriptor of a value-moving tool the CLI gates on `chain_id`.
-fn value_descriptor(
+/// The descriptor of a CLI tool gated or accounted on `chain_id`.
+pub(super) fn tool_descriptor(
     tool_name: &'static str,
     value_kind: ToolValueKind,
     chain_id: &str,
@@ -1246,7 +1244,7 @@ pub(crate) fn evaluate_value_moving_policy(
     account_view: Option<&dyn AccountReservesView>,
     identity_view: Option<&dyn AccountIdentityView>,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
-    let tool_descriptor = value_descriptor(tool_name, value_kind, chain_id);
+    let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let now_ms = evaluation_instant()?;
 
     evaluation_to_result(
@@ -1298,15 +1296,7 @@ pub(crate) fn evaluate_value_moving_policy_with_value(
     value_class: stellar_agent_core::policy::v1::ValueClass,
     verb: &str,
 ) -> Result<(), Envelope<()>> {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind: ToolValueKind::MovesValue,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
+    let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::MovesValue, chain_id);
 
     // Dispatch through the value-surfacing method so no production dispatch path
     // calls the decision-only `evaluate_with_value` view. The caller supplies the
@@ -1367,15 +1357,7 @@ pub(crate) fn evaluate_opaque_signing_policy(
     reason: stellar_agent_core::policy::v1::OpaqueReason,
     verb: &str,
 ) -> Result<(), Envelope<()>> {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind: ToolValueKind::OpaqueSign,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
+    let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::OpaqueSign, chain_id);
 
     // No structured args are available because the envelope did not decode
     // into a recognised shape, so there is nothing to carry beyond the opaque
@@ -1461,15 +1443,7 @@ mod tests {
     ) {
         let engine = build_v1_policy_engine(verb, &profile.policy.engine, profile, profile_name)
             .expect("policy engine must rebuild for the record step");
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        };
-        let mut descriptor = ToolDescriptor::from_registration(&reg);
-        descriptor.chain_id = chain_id.to_owned();
+        let descriptor = tool_descriptor(tool_name, ToolValueKind::MovesValue, chain_id);
         let entries = engine
             .record_confirmed(&descriptor, profile, &ValueClass::Value(effects.clone()))
             .expect("the engine must account for the action");
@@ -4005,7 +3979,7 @@ decision = "allow"
         let verified = refusal_guard_policy(dir.path(), &profile);
         let render = |result: Result<
             MainnetEvaluation,
-            stellar_agent_network::mainnet::authority::AuthorityRefusal<WalletError>,
+            crate::common::mainnet_confirm::CliAuthorityRefusal,
         >| {
             let Err(refusal) = result else {
                 panic!("the evaluation must refuse");
@@ -4478,11 +4452,15 @@ decision = "allow"
         // pass changes it, reaches the reloaded engine only.
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         fixture.seed_hold_since(&"a1".repeat(32), &"b2".repeat(32), now_ms);
+        let window_secs =
+            stellar_agent_core::policy::v1::criteria::per_period_cap::Window::parse("1d")
+                .unwrap()
+                .as_secs();
         let key = stellar_agent_core::policy::v1::criteria::state_store::StateKey::new(
             fixture.name,
             1,
             "native",
-            86_400,
+            window_secs,
         );
         let used = |policy: &MainnetPolicy| {
             policy

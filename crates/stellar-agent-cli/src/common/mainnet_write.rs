@@ -45,7 +45,7 @@ use stellar_agent_network::mainnet::resolve::{
     InvalidationStage, TxSignRequest, invalidate_unconsumed, resolve_canonical_tx_sign,
     resolve_tx_sign,
 };
-use stellar_agent_network::mainnet::{AuthorizationId, MainnetAuthorizationError, MainnetConsumer};
+use stellar_agent_network::mainnet::{AuthorizationId, MainnetAuthorizationError};
 use stellar_agent_network::operation_entry::{
     CanonicalRebuild, CanonicalRebuildRequest, begin_canonical_attempt, begin_classic_attempt,
     next_attempt_link, preparation_intent, rebuild_canonical,
@@ -60,11 +60,11 @@ use stellar_agent_network::{
 };
 
 use crate::commands::approve::approval_store_dir;
-use crate::commands::policy_engine::{MainnetEvaluation, MainnetPolicy, MainnetVerdict};
+use crate::commands::policy_engine::{MainnetEvaluation, MainnetPolicy};
 use crate::commands::submission_record::{error_envelope, prepare_mainnet_recorder};
 use crate::commands::value_audit::drain_consent_rows_before_signing;
 use crate::common::mainnet_confirm::{
-    ConfirmDecision, MainnetWriteSummary, cli_mainnet_authority, render_authority_refusal,
+    ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority, render_authority_refusal,
 };
 use crate::common::signer_ceremony::{MainnetSignerChoice, mainnet_signer};
 
@@ -209,7 +209,7 @@ pub(crate) struct MainnetWriteRequest<'a> {
     /// The policy tool of the consumer.
     pub(crate) tool: &'static str,
     /// The verb consuming the authorization.
-    pub(crate) consumer: MainnetConsumer,
+    pub(crate) consumer: ClassicCliConsumer,
     /// The unsigned envelope, base64.
     pub(crate) unsigned_xdr: &'a str,
     /// The context's primary client, which served every read.
@@ -242,7 +242,7 @@ pub(crate) struct MainnetWriteRequest<'a> {
     /// The operation record the run signs under, opened before the
     /// confirmation; its next attempt opens with the mint and commits
     /// `Sending` before the signature.
-    pub(crate) operation: Option<&'a OperationHandle>,
+    pub(crate) operation: &'a OperationHandle,
     /// The inputs that rebuild a canonical record's envelope after the
     /// confirmation. Without them the run signs `unsigned_xdr`, which the
     /// resolver refuses for a canonical record.
@@ -418,14 +418,6 @@ fn render_mainnet_refusal(
     envelope
 }
 
-/// The confirmation's decision for `verdict`.
-fn confirm_decision(verdict: MainnetVerdict) -> ConfirmDecision {
-    match verdict {
-        MainnetVerdict::Allow => ConfirmDecision::Allow,
-        MainnetVerdict::RequireApproval { ttl_ms } => ConfirmDecision::RequireApproval { ttl_ms },
-    }
-}
-
 /// Sets `flag`, the verb's own source flag, on an enrolled-identity refusal.
 fn name_source_flag(mut err: WalletError, flag: &'static str) -> WalletError {
     if let WalletError::Auth(AuthError::EnrolledIdentityUnusable { source_flag, .. }) = &mut err {
@@ -564,7 +556,6 @@ async fn authorize_and_submit_inner(
     let mut witness: Option<ApprovalWitness> = None;
     let authority = cli_mainnet_authority(
         &evaluation.decision,
-        confirm_decision(evaluation.verdict),
         &summary,
         context,
         &policy.verified,
@@ -579,11 +570,11 @@ async fn authorize_and_submit_inner(
     // A canonical record signs an envelope rebuilt after the confirmation,
     // so a slow consent leaves no stale sequence, fee, deadline or oracle
     // observation; the confirmation covered the stored intent.
-    let canonical = match (operation, rebuild) {
-        (Some(handle), Some(inputs)) => preparation_intent(handle, profile, &policy.verified)
+    let canonical = match rebuild {
+        Some(inputs) => preparation_intent(operation, profile, &policy.verified)
             .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?
-            .map(|_intent| (handle, inputs)),
-        _ => None,
+            .map(|_intent| (operation, inputs)),
+        None => None,
     };
     let (rebuilt, post_consent_report) = match &canonical {
         Some((handle, inputs)) => {
@@ -665,10 +656,11 @@ async fn authorize_and_submit_inner(
     )
     .map_err(|e| refused(PipelineStep::RecorderPreparation, &e, "", verb, None))?;
 
+    let mainnet_consumer = consumer.mainnet_consumer();
     let window_store = PersistedWindowStore::for_profile(name);
     let request = TxSignRequest {
         context,
-        consumer,
+        consumer: mainnet_consumer,
         unsigned_envelope_xdr: unsigned_xdr,
         client,
         probe_deadline,
@@ -679,7 +671,7 @@ async fn authorize_and_submit_inner(
         authority: &authority,
         audit: readiness,
         store: &window_store,
-        operation: operation.map(next_attempt_link),
+        operation: Some(next_attempt_link(operation)),
         restriction: None,
         sac_payment_context: None,
     };
@@ -719,20 +711,16 @@ async fn authorize_and_submit_inner(
                 context,
                 id: auth.id(),
             };
-            let attempt = operation
-                .map(|handle| {
-                    begin_classic_attempt(
-                        &window_store,
-                        profile,
-                        prepared.audit_writer(),
-                        prepared.request_id(),
-                        handle,
-                        unsigned_xdr,
-                    )
-                    .map_err(|e| refused(PipelineStep::Attempt, &e, "", verb, Some(&minted)))
-                })
-                .transpose()?;
-            (auth, attempt)
+            let attempt = begin_classic_attempt(
+                &window_store,
+                profile,
+                prepared.audit_writer(),
+                prepared.request_id(),
+                operation,
+                unsigned_xdr,
+            )
+            .map_err(|e| refused(PipelineStep::Attempt, &e, "", verb, Some(&minted)))?;
+            (auth, Some(attempt))
         }
     };
     let minted = Minted {
@@ -773,7 +761,7 @@ async fn authorize_and_submit_inner(
         unsigned_xdr,
         signer.signer(),
         context.network_passphrase(),
-        consumer,
+        mainnet_consumer,
         &auth,
     )
     .await
@@ -801,7 +789,7 @@ async fn authorize_and_submit_inner(
         context.network_passphrase(),
         Some(signer_kind),
         &recorder,
-        consumer,
+        mainnet_consumer,
         MainnetSubmitGrant::Tx(auth),
     )
     .await
@@ -1179,20 +1167,27 @@ mod tests {
             );
             let evaluation = MainnetEvaluation {
                 verdict: if approval {
-                    MainnetVerdict::RequireApproval { ttl_ms: 300_000 }
+                    crate::commands::policy_engine::MainnetVerdict::RequireApproval {
+                        ttl_ms: 300_000,
+                    }
                 } else {
-                    MainnetVerdict::Allow
+                    crate::commands::policy_engine::MainnetVerdict::Allow
                 },
                 decision,
             };
             let before = signer_resolutions_on_this_thread();
             let client = context.primary_client().unwrap();
+            let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+                &context,
+                &format!("{name}-op"),
+                envelope.envelope_xdr(),
+            );
             let result = authorize_and_submit(MainnetWriteRequest {
                 context: &context,
                 profiles_dir: &profiles,
                 verb: "trustline",
                 tool: "stellar_trustline",
-                consumer: MainnetConsumer::CliTrustline,
+                consumer: ClassicCliConsumer::Trustline,
                 unsigned_xdr: &encoded,
                 client: &client,
                 probe_deadline: std::time::Duration::from_secs(2),
@@ -1209,7 +1204,7 @@ mod tests {
                     close_time_unix: 1_900_000_000,
                     close_lag_seconds: 0,
                 },
-                operation: None,
+                operation: &handle,
                 rebuild: None,
             })
             .await;
@@ -1279,7 +1274,7 @@ mod tests {
             .unsigned()
             .build();
         let evaluation = MainnetEvaluation {
-            verdict: MainnetVerdict::Allow,
+            verdict: crate::commands::policy_engine::MainnetVerdict::Allow,
             decision: MainnetDecision::for_test(
                 Decision::Allow,
                 None,
@@ -1295,13 +1290,18 @@ mod tests {
         };
         let before = signer_resolutions_on_this_thread();
         let client = context.primary_client().unwrap();
+        let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+            &context,
+            "oracle-moved-op",
+            envelope.envelope_xdr(),
+        );
         let (capture, _guard) = WarningCapture::capture(Some("stellar_agent"));
         let result = authorize_and_submit(MainnetWriteRequest {
             context: &context,
             profiles_dir: &profiles,
             verb: "pay",
             tool: "stellar_pay",
-            consumer: MainnetConsumer::CliPay,
+            consumer: ClassicCliConsumer::Pay,
             unsigned_xdr: envelope.envelope_xdr(),
             client: &client,
             probe_deadline: std::time::Duration::from_secs(2),
@@ -1318,7 +1318,7 @@ mod tests {
                 close_time_unix: 1_900_000_000,
                 close_lag_seconds: 0,
             },
-            operation: None,
+            operation: &handle,
             rebuild: None,
         })
         .await;

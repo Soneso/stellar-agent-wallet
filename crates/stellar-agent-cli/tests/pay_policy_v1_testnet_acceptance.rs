@@ -122,6 +122,18 @@ const OWNER_KEY_SERVICE_PREFIX: &str = "stellar-agent-owner-";
 /// The `per_tx_cap` rule's cap: 100 XLM, in stroops.
 const CAP_STROOPS: i64 = 1_000_000_000;
 
+/// The `per_period_cap` rule's cap: 1,000 XLM (or 1,000 USD), in stroops.
+const PERIOD_CAP_STROOPS: i64 = 10_000_000_000;
+
+/// The `per_period_cap` rule's window specification (one day).
+const PERIOD_WINDOW: &str = "1d";
+
+/// The under-cap payment amount submitted by each acceptance case: 10 XLM (or 10 USD), in stroops.
+const UNDER_CAP_PAYMENT_STROOPS: i64 = 100_000_000;
+
+/// Submission timeout for the Testnet setup transaction that creates and funds the issued asset.
+const SETUP_SUBMIT_TIMEOUT_SECS: u64 = 120;
+
 /// Name of the env var the spawned `stellar-agent pay` process reads the
 /// source account's S-strkey secret from. Set only on the child process.
 const PAY_SECRET_ENV_VAR: &str = "PAY_POLICY_V1_ACCEPTANCE_SECRET";
@@ -276,7 +288,7 @@ fn write_signed_policy_toml(
          scope = \"profile:{profile}\"\n\n\
          [[rules]]\n\
          match = {{ tool = \"stellar_pay\", chain = \"*\" }}\n\
-         criteria = [{{ kind = \"per_tx_cap\", asset = \"{asset}\", max_stroops = {CAP_STROOPS} }}, {{ kind = \"per_period_cap\", asset = \"{asset}\", window = \"1d\", max_stroops = 10000000000 }}]\n\
+         criteria = [{{ kind = \"per_tx_cap\", asset = \"{asset}\", max_stroops = {CAP_STROOPS} }}, {{ kind = \"per_period_cap\", asset = \"{asset}\", window = \"{PERIOD_WINDOW}\", max_stroops = {PERIOD_CAP_STROOPS} }}]\n\
          decision = \"allow\"\n"
     );
 
@@ -666,7 +678,7 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
         stellar_agent_network::submit_transaction_and_wait(
             &client,
             &setup,
-            Duration::from_secs(120),
+            Duration::from_secs(SETUP_SUBMIT_TIMEOUT_SECS),
             stellar_agent_test_support::signed_envelope::TESTNET_PASSPHRASE,
             None,
             None,
@@ -800,7 +812,7 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
                     } else {
                         asset.to_owned()
                     },
-                    amount_stroops: 100_000_000
+                    amount_stroops: UNDER_CAP_PAYMENT_STROOPS
                 }
             );
             assert_eq!(
@@ -826,22 +838,32 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
             stellar_agent_network::policy_state::PersistedWindowStore::for_profile(&profile_name)
                 .load_into(&profile_name, &profile, &memory)
                 .unwrap();
+            let period_window_secs =
+                stellar_agent_core::policy::v1::criteria::per_period_cap::Window::parse(
+                    PERIOD_WINDOW,
+                )
+                .unwrap()
+                .as_secs();
             let observed = memory
                 .query_window(
                     &stellar_agent_core::policy::v1::criteria::state_store::StateKey::new(
                         &profile_name,
                         1,
                         asset,
-                        86_400,
+                        period_window_secs,
                     ),
                     stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 )
                 .unwrap();
             assert_eq!(
                 observed,
-                (i128::from(asset_cases) * 100_000_000, asset_cases),
+                (
+                    i128::from(asset_cases) * i128::from(UNDER_CAP_PAYMENT_STROOPS),
+                    asset_cases
+                ),
                 "one durable debit"
             );
+            let under_cap_amount_str = UNDER_CAP_PAYMENT_STROOPS.to_string();
             let audit = std::fs::read_to_string(&profile.audit_log_path).unwrap();
             let row = audit
                 .lines()
@@ -857,7 +879,7 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
                 stellar_agent_core::observability::redact_strkey_first5_last5(&destination)
             );
             assert_eq!(row["legs"][0]["asset"], asset);
-            assert_eq!(row["legs"][0]["amount"], "100000000");
+            assert_eq!(row["legs"][0]["amount"], under_cap_amount_str);
             assert!(!row.to_string().contains(&destination));
             let receipt = stellar_agent_core::profile::receipt::ReceiptStore::open(&profile_name)
                 .unwrap()
@@ -878,7 +900,7 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
                 "execution": if local { "local-fixture" } else { "live-testnet" },
                 "test": "pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap", "route": "cli",
                 "case": format!("{}/{}", if asset == "native" { "native" } else { "issued" }, id.map_or("G", |id| if id == 0 { "M0" } else { "Mmax" })),
-                "envelope_hash": stellar_agent_network::submit::envelope_hash_hex(sent), "destination": destination, "asset": asset, "amount_stroops": "100000000",
+                "envelope_hash": stellar_agent_network::submit::envelope_hash_hex(sent), "destination": destination, "asset": asset, "amount_stroops": under_cap_amount_str,
                 "transaction_hash": hash, "ledger": raw.ledger().unwrap(), "send_count": send_count,
                 "send_count_basis": "recorded RPC attempts",
                 "debit_count": observed.1 - (asset_cases - 1), "audit_destination_sha256": destination_hash,
@@ -921,7 +943,12 @@ async fn local_payment_rpc(source: &str, destination: &str, issuer: &str) -> wir
                 for (index, account) in accounts.iter().enumerate() {
                     let key = account_ledger_key_xdr(account);
                     if body["params"]["keys"].as_array().unwrap().contains(&key.clone().into()) {
-                        let balance = 100_000_000_000 + if index == 1 { state.0 * 100_000_000 } else { 0 };
+                        let balance = 100_000_000_000
+                            + if index == 1 {
+                                state.0 * UNDER_CAP_PAYMENT_STROOPS
+                            } else {
+                                0
+                            };
                         entries.push(serde_json::json!({"key": key, "xdr": account_entry_xdr_with_seq(account, balance, 0, 100 + state.0), "lastModifiedLedgerSeq": 1000}));
                     }
                     let key = trustline_ledger_key_xdr(account, "USD", &accounts[2]);

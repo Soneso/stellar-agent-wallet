@@ -1,0 +1,2 @@
+- `stellar_agent_mpp::error::MppError` has four constructors for the MPP refusals that the CLI and the MCP server return: `state_unavailable`, `network_forbidden`, `approval_invalid` and `signing_failed`. Each one carries the error code and the message text of its refusal.
+- `stellar_agent_core::constants` exports `PRIVATE_DIR_MODE` (`0o700`) and `PRIVATE_FILE_MODE` (`0o600`), the Unix modes of the wallet's private directories and files, such as the approval store.

@@ -56,13 +56,10 @@ use super::policy_authoring::{
     acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
 };
 use super::sign_policy::{SequenceRefusal, assign_signing_sequence, atomic_write_string};
-use crate::{
-    commands::value_audit::emit_value_audit_row_strict,
-    common::{
-        profile_access::load_profile_reconciled,
-        render,
-        spending_preview::{SpendingPreview, with_shown_preview},
-    },
+use crate::common::{
+    profile_access::load_profile_reconciled,
+    render,
+    spending_preview::{SpendingPreview, with_shown_preview},
 };
 use clap::Args;
 use serde::Serialize;
@@ -108,6 +105,7 @@ use stellar_agent_core::{
         signer_identity::enrolled_signer_pin,
     },
 };
+use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::{
     keyring::{EnrolledRole, enrolled_signer},
     policy_state::{PersistedWindowStore, TotalUsage, TotalUsageError, WindowStoreError},
@@ -373,7 +371,7 @@ fn run_with_keyring(
             &policy_path,
             &PersistedWindowStore::for_profile(name),
             |entry| {
-                emit_value_audit_row_strict(&profile, name, BindingCheck::Enforce, entry)
+                audit_acquisition::write_strict(&profile, name, BindingCheck::Enforce, entry)
                     .map_err(|e| (e.code(), e.to_string()))
             },
             atomic_write_string,

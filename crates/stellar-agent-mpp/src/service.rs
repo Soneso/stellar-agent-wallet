@@ -153,9 +153,11 @@ pub fn persist_prepared_authorization(
             && existing.approval_nonce().is_none()
         {
             if existing.status() != AuthorizationStatus::Ready {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
-            let store = approval_store.take().ok_or_else(state_error)?;
+            let store = approval_store
+                .take()
+                .ok_or_else(MppError::state_unavailable)?;
             let existing_prepared = existing.prepared_charge()?;
             let pending = new_pending_approval(
                 &existing,
@@ -169,7 +171,7 @@ pub fn persist_prepared_authorization(
             let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
             store
                 .insert(pending, now_ms)
-                .map_err(|_error| state_error())?;
+                .map_err(|_error| MppError::state_unavailable())?;
             let pending_record = state_store.mark_approval_pending(
                 existing.authorization_id(),
                 approval_nonce,
@@ -183,7 +185,9 @@ pub fn persist_prepared_authorization(
     match disposition {
         ApprovalDisposition::Allow => record.allow_commit(now_unix)?,
         ApprovalDisposition::RequireApproval => {
-            let store = approval_store.take().ok_or_else(state_error)?;
+            let store = approval_store
+                .take()
+                .ok_or_else(MppError::state_unavailable)?;
             let pending = new_pending_approval(
                 &record,
                 prepared,
@@ -196,7 +200,7 @@ pub fn persist_prepared_authorization(
             let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
             store
                 .insert(pending, now_ms)
-                .map_err(|_error| state_error())?;
+                .map_err(|_error| MppError::state_unavailable())?;
             record.require_approval(approval_nonce, now_unix)?;
         }
     }
@@ -225,12 +229,13 @@ fn new_pending_approval(
     use stellar_agent_core::approval::mpp::{MppAuthorizationContext, verify_mpp_entry_terms};
     use stellar_agent_core::profile::caip2::Caip2;
 
-    let chain_id = Caip2::from_passphrase(network_passphrase).ok_or_else(state_error)?;
+    let chain_id =
+        Caip2::from_passphrase(network_passphrase).ok_or_else(MppError::state_unavailable)?;
     let (transport, authority, target) = context_terms(prepared.selected().context());
     let challenge_expiry = u64::try_from(prepared.selected().effective_expires_at())
-        .map_err(|_error| state_error())?;
+        .map_err(|_error| MppError::state_unavailable())?;
     let now_ms = u64::try_from(now_unix)
-        .map_err(|_error| state_error())?
+        .map_err(|_error| MppError::state_unavailable())?
         .saturating_mul(1_000);
     let mut entry = PendingApproval::new_mpp_charge_pending_at(
         *record.fingerprint(),
@@ -250,7 +255,7 @@ fn new_pending_approval(
         stellar_agent_core::approval::store::MPP_APPROVAL_MAX_TTL_MS,
         now_ms,
     )
-    .map_err(|_error| state_error())?;
+    .map_err(|_error| MppError::state_unavailable())?;
     if let ApprovalKind::MppChargeSimulated {
         authorization_context,
         ..
@@ -262,7 +267,7 @@ fn new_pending_approval(
             challenge_digest: *prepared.selected().challenge_digest(),
         });
     }
-    verify_mpp_entry_terms(&entry.kind).map_err(|_error| state_error())?;
+    verify_mpp_entry_terms(&entry.kind).map_err(|_error| MppError::state_unavailable())?;
     Ok(entry)
 }
 
@@ -370,9 +375,9 @@ pub fn accounting_error(
         if let Ok(mut slot) = refusal.lock() {
             *slot = Some(typed);
         }
-        BeforeSignError::PolicyRefused(state_error())
+        BeforeSignError::PolicyRefused(MppError::state_unavailable())
     } else {
-        BeforeSignError::Accounting(state_error())
+        BeforeSignError::Accounting(MppError::state_unavailable())
     }
 }
 
@@ -415,9 +420,11 @@ where
 {
     let mut record = state_store.load(authorization_id)?;
     if record.status() == AuthorizationStatus::ApprovalPending {
-        let nonce = record.approval_nonce().ok_or_else(approval_error)?;
-        let approvals = approval_store.ok_or_else(approval_error)?;
-        let key = approval_key.ok_or_else(approval_error)?;
+        let nonce = record
+            .approval_nonce()
+            .ok_or_else(MppError::approval_invalid)?;
+        let approvals = approval_store.ok_or_else(MppError::approval_invalid)?;
+        let key = approval_key.ok_or_else(MppError::approval_invalid)?;
         let prepared = record.prepared_charge()?;
         require_displayed_context(approvals, nonce, &prepared)?;
         let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
@@ -429,7 +436,7 @@ where
             prepared.artifact_hash(),
             now_ms,
         ) {
-            return Err(approval_error());
+            return Err(MppError::approval_invalid());
         }
         record = state_store.mark_ready(authorization_id, now_unix)?;
     }
@@ -528,7 +535,7 @@ where
                 true,
                 &mut on_withheld,
             );
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
     };
     let digest: [u8; 32] = Sha256::digest(&credential_bytes).into();
@@ -624,9 +631,11 @@ pub fn verify_pending_approval(
     if record.status() != AuthorizationStatus::ApprovalPending {
         return Err(replay_error());
     }
-    let nonce = record.approval_nonce().ok_or_else(approval_error)?;
-    let approvals = approval_store.ok_or_else(approval_error)?;
-    let key = approval_key.ok_or_else(approval_error)?;
+    let nonce = record
+        .approval_nonce()
+        .ok_or_else(MppError::approval_invalid)?;
+    let approvals = approval_store.ok_or_else(MppError::approval_invalid)?;
+    let key = approval_key.ok_or_else(MppError::approval_invalid)?;
     let prepared = record.prepared_charge()?;
     require_displayed_context(approvals, nonce, &prepared)?;
     let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
@@ -638,7 +647,7 @@ pub fn verify_pending_approval(
         prepared.artifact_hash(),
         now_ms,
     ) {
-        return Err(approval_error());
+        return Err(MppError::approval_invalid());
     }
     state_store.mark_ready(authorization_id, now_unix)
 }
@@ -681,20 +690,6 @@ fn context_terms(context: &RequestContext) -> (String, String, String) {
             mcp.target().to_owned(),
         ),
     }
-}
-
-fn state_error() -> MppError {
-    MppError::new(
-        crate::MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
-    )
-}
-
-fn approval_error() -> MppError {
-    MppError::new(
-        crate::MppErrorCode::ApprovalInvalid,
-        "MPP approval is missing, invalid, or expired",
-    )
 }
 
 fn entry_inconsistent_error() -> MppError {
@@ -1326,7 +1321,7 @@ mod tests {
             &signer,
             &rpc,
             |_record, _prepared, _effects| Ok(()),
-            |_authorized| Err(state_error()),
+            |_authorized| Err(MppError::state_unavailable()),
             |event| {
                 events.push((
                     event.failure_stage,
@@ -1397,7 +1392,9 @@ mod tests {
             TESTNET_PASSPHRASE,
             &signer,
             &rpc,
-            |_record, _prepared, _effects| Err(BeforeSignError::Accounting(state_error())),
+            |_record, _prepared, _effects| {
+                Err(BeforeSignError::Accounting(MppError::state_unavailable()))
+            },
             |_authorized| Ok(()),
             |withheld| {
                 event = Some((
@@ -1502,7 +1499,9 @@ mod tests {
             TESTNET_PASSPHRASE,
             &signer,
             &rpc,
-            |_record, _prepared, _effects| Err(BeforeSignError::PolicyRefused(approval_error())),
+            |_record, _prepared, _effects| {
+                Err(BeforeSignError::PolicyRefused(MppError::approval_invalid()))
+            },
             |_authorized| {
                 delivered = true;
                 Ok(())
@@ -1587,7 +1586,7 @@ mod tests {
                 lock.try_lock()
                     .expect("hold lock during refusal persistence");
                 held_lock = Some(lock);
-                Err(BeforeSignError::PolicyRefused(approval_error()))
+                Err(BeforeSignError::PolicyRefused(MppError::approval_invalid()))
             },
             |_authorized| {
                 delivered = true;

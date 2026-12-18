@@ -10,6 +10,8 @@
 
 mod acceptance;
 
+#[cfg(unix)]
+use acceptance::browser::{MODE_BITS_MASK, PERMISSION_BITS_MASK};
 use acceptance::{
     approval_fixture,
     browser::{
@@ -47,6 +49,8 @@ use stellar_agent_approval_remote::{
     test_helpers::{ControlledPages, PeerTrust, PinnedLeaf},
 };
 use stellar_agent_approval_ui::DecisionContext;
+#[cfg(unix)]
+use stellar_agent_core::constants::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
 use stellar_agent_core::{
     approval::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
@@ -1565,8 +1569,9 @@ fn browser_tls_files_are_private_fresh_and_removed() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("attempt");
     let files = TlsFiles::create(&path, &tls).unwrap();
+    assert_eq!(PERMISSION_BITS_MASK, 0o777);
     assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&path).unwrap().permissions().mode() & PERMISSION_BITS_MASK,
         0o700
     );
     for name in ["chain.pem", "key.pem", "ca.pem"] {
@@ -1575,7 +1580,7 @@ fn browser_tls_files_are_private_fresh_and_removed() {
                 .unwrap()
                 .permissions()
                 .mode()
-                & 0o777,
+                & PERMISSION_BITS_MASK,
             0o600
         );
         assert!(TlsFiles::write_new(&path.join(name), b"replacement").is_err());
@@ -1973,15 +1978,22 @@ async fn browser_inputs_bind_the_provisioned_attempt() {
             TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_file", "permissions_invalid")
         );
-        std::fs::set_permissions(files.key_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            files.key_path(),
+            std::fs::Permissions::from_mode(PRIVATE_FILE_MODE),
+        )
+        .unwrap();
         std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert_eq!(
             TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_directory", "permissions_invalid")
         );
-        std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(
+            files.directory(),
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(files.directory(), &alias).unwrap();
         assert_eq!(
@@ -2956,6 +2968,7 @@ fn browser_owner_rejection_map_names_existing_tests() {
 #[serial_test::serial]
 async fn browser_rejections_leave_no_new_authority() {
     check_browser_owner_rejection_map_names_existing_tests();
+    assert_eq!(browser::MAX_DIAGNOSTIC_CODE_BYTES, 96);
     // Pin every fixed refusal code and first-false field order across reports.
     macro_rules! check_report {
         ($report:ident, $name:literal, $( $field:ident => $code:literal ),+ $(,)?) => {{
@@ -2965,7 +2978,7 @@ async fn browser_rejections_leave_no_new_authority() {
                 $( ($code, |report| report.$field = false), )+
             ];
             for (index, &(code, set_false)) in cases.iter().enumerate() {
-                assert!(code.len() <= 96);
+                assert!(code.len() <= browser::MAX_DIAGNOSTIC_CODE_BYTES);
                 assert!(code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
                 let mut bad = good.clone();
                 set_false(&mut bad);
@@ -3820,7 +3833,11 @@ fn browser_nss_import_imports_every_certificate_in_combined_ca_pem() {
             log_path.display()
         );
         std::fs::write(&stub_path, script).unwrap();
-        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            &stub_path,
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         browser::initialize_nss_home(&stub_path, &stub_nss, &tmp_dir, Some(&ca_path)).unwrap();
         let log = std::fs::read_to_string(&log_path).unwrap();
         let add_single_count = log.lines().filter(|line| *line == "add:1").count();
@@ -3927,7 +3944,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_chromium,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     struct ProbeEnv(String);
     impl Environment for ProbeEnv {
         fn get(&self, name: &str) -> Result<String, std::env::VarError> {
@@ -3975,7 +3996,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_certutil, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_certutil,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let leaf = signed_origin_test_leaf("env-check.example.invalid");
     let ca_path = root.path().join("ca.pem");
     std::fs::write(&ca_path, leaf.issuer_pem.as_bytes()).unwrap();
@@ -4004,7 +4029,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", readiness_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_readiness, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_readiness,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let context = ChildContext {
         binary: &fake_readiness,
         home: home.path(),
@@ -4032,7 +4061,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
     let store = Arc::new(OfflineStore {
         inner: keyring_core::mock::Store::new().unwrap(),
         delete_events: Arc::new(Mutex::new(Vec::new())),
@@ -4079,7 +4108,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_browser_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_browser_bin,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let profile_dir = root.path().join("browser-profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
     let browser_attempt = browser::OwnedAttemptRoot::browser().unwrap();
@@ -4124,7 +4157,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_prov, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_prov,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let _bus = ScopedEnvVar::new(
         "DBUS_SESSION_BUS_ADDRESS",
         Some(std::ffi::OsStr::new("unix:path=/offline/bus")),
@@ -4164,7 +4201,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", kill_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_kill, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_kill,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut kill_path = std::ffi::OsString::from(kill_bin_dir.as_os_str());
     kill_path.push(":");
@@ -4188,7 +4229,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", session_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_session_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_session_script,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let mut session_cmd = browser::browser_session_command(
         &fake_session_script,
         &fake_readiness,
@@ -4498,7 +4543,8 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
     assert_eq!(directory.parent(), Some(Path::new("/tmp")));
     assert!(!directory.starts_with(&root));
     let meta = std::fs::symlink_metadata(&directory).unwrap();
-    assert_eq!(meta.mode() & 0o7777, 0o700);
+    assert_eq!(MODE_BITS_MASK, 0o7777);
+    assert_eq!(meta.mode() & MODE_BITS_MASK, 0o700);
     let uid = stellar_agent_core::approval::process_uid_for_attestation().unwrap();
     assert_eq!(meta.uid().to_string(), uid);
     let validate = |directory: &Path| {
@@ -4514,13 +4560,21 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
     for mode in [0o755, 0o600, 0o1700] {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
         let result = validate(&directory);
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            &directory,
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         assert_eq!(
             result.unwrap_err(),
             browser::refused("chromium_tmp", "invalid")
         );
     }
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let id = uuid::Uuid::new_v4().simple().to_string();
     for name in [
         format!("bad-{}", &id[..12]),
@@ -4565,7 +4619,11 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
         browser::refused("chromium_tmp", "unavailable")
     );
     std::fs::write(&directory, b"not a directory").unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     assert_eq!(
         validate(&directory).unwrap_err(),
         browser::refused("chromium_tmp", "invalid")
@@ -5071,7 +5129,7 @@ async fn browser_wait_reports_the_call_site_code() {
     for step in browser::BrowserWaitStep::ALL {
         let code = step.code();
         assert!(seen.insert(code), "wait codes must be distinct: {code}");
-        assert!(!code.is_empty() && code.len() <= 96);
+        assert!(!code.is_empty() && code.len() <= browser::MAX_DIAGNOSTIC_CODE_BYTES);
         assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
         for value in [
             Ok(serde_json::json!("private page contents")),
@@ -5131,7 +5189,11 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &executable,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let result = browser::launch_chromium(
         &executable,
         attempt.paths().home(),
@@ -5184,7 +5246,11 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         handoff = handoff.display()
     );
     std::fs::write(&executable, source).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &executable,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     // The fixture records TMPDIR and its arguments before it publishes the staged handoff, as
     // Chromium writes DevToolsActivePort after start-up, so this launch cannot reap it first.
     // The 100 ms launches below can reap it before its first line: macOS can delay the first
@@ -5378,7 +5444,8 @@ fn browser_cleanup_failure_retains_sibling_directories_and_root() {
                 std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o755)).unwrap();
                 let result = attempt.remove_now();
                 let retained = short.exists() && paths.root().exists();
-                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+                    .unwrap();
                 assert_eq!(result.unwrap_err().category, "chromium_tmp_remove_failed");
                 assert!(retained && paths.cleanup_failed());
             }
@@ -5390,8 +5457,11 @@ fn browser_cleanup_failure_retains_sibling_directories_and_root() {
                     std::os::unix::fs::symlink(&saved, &short).unwrap();
                 } else {
                     std::fs::create_dir(&short).unwrap();
-                    std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700))
-                        .unwrap();
+                    std::fs::set_permissions(
+                        &short,
+                        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+                    )
+                    .unwrap();
                 }
                 let result = if failure == "drop" {
                     drop(attempt);

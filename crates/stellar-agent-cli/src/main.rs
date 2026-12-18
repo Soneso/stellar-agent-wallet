@@ -662,7 +662,7 @@ fn run_profile_startup_advisory(
         Ok(profile) => scan(
             &profile.audit_log_path,
             Box::new(|| {
-                commands::value_audit::open_best_effort_audit_writer(
+                stellar_agent_network::audit_acquisition::open_unregistered(
                     &profile,
                     &resolved.name,
                     common::profile_access::ProfileOrigin::Persisted,

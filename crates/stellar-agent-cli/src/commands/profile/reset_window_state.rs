@@ -110,6 +110,7 @@ use stellar_agent_core::profile::owner_key::encode_owner_public_key;
 use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::profile::{ResolvedProfileName, loader};
+use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use stellar_agent_network::policy_state::{
     OwnerResetSignature, PersistedWindowStore, ResetConsent, ResetError, ResetRecord,
@@ -121,10 +122,6 @@ use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::render;
-
-use crate::commands::value_audit::{
-    acquire_keyed_audit_writer, append_value_audit_row_strict, audit_writer_open_failed,
-};
 
 use super::audit_emit::emit_keyring_key_written_with_writer;
 
@@ -264,7 +261,7 @@ fn reset_with_owner(
     key: Option<&ed25519_dalek::SigningKey>,
 ) -> i32 {
     let name = args.profile_name();
-    let writer = match acquire_keyed_audit_writer(profile, name, BindingCheck::Enforce) {
+    let writer = match audit_acquisition::acquire_keyed(profile, name, BindingCheck::Enforce) {
         Ok(writer) => writer,
         Err(error) => {
             render::render_json(&Envelope::err(&error.into_wallet_error(name)));
@@ -274,7 +271,7 @@ fn reset_with_owner(
     let mut writer = match writer.lock() {
         Ok(writer) => writer,
         Err(_) => {
-            render::render_json(&Envelope::err(&audit_writer_open_failed(name)));
+            render::render_json(&Envelope::err(&audit_acquisition::writer_open_failed(name)));
             return 1;
         }
     };
@@ -538,7 +535,7 @@ fn record_window_reset(
         accrual.clone(),
         owner_authorization,
     );
-    append_value_audit_row_strict(writer, name, entry)?;
+    audit_acquisition::append_strict(writer, name, entry)?;
     writer
         .require_anchor_current()
         .map_err(|e| anchor_refusal(name, &e))
@@ -883,7 +880,7 @@ mod tests {
             .unwrap()
             .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x2c; 32]))
             .unwrap();
-        let handle = acquire_keyed_audit_writer(&profile, name, BindingCheck::Enforce)
+        let handle = audit_acquisition::acquire_keyed(&profile, name, BindingCheck::Enforce)
             .unwrap_or_else(|_| panic!("the profile's audit writer opens"));
         *handle_slot.lock().unwrap() = Some(handle);
         let args = ResetWindowStateArgs {

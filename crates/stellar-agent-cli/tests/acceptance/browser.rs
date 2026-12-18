@@ -58,6 +58,14 @@ pub(crate) const ENROLL_SESSION_PROOF_KEY: &str =
     "stellar-agent-mainnet-approval-enroll-session-proof";
 // Certificates and a private key fit comfortably below this worker file bound.
 const MAX_BUNDLE_BYTES: usize = 262_144;
+// Maximum byte length of a sanitized acceptance diagnostic code field.
+pub(crate) const MAX_DIAGNOSTIC_CODE_BYTES: usize = 96;
+/// Mask isolating Unix user/group/other permission bits (`rwxrwxrwx`),
+/// excluding file type and special mode bits.
+pub(crate) const PERMISSION_BITS_MASK: u32 = 0o777;
+/// Mask isolating Unix permission bits including setuid, setgid, and sticky
+/// bits, excluding file type bits.
+pub(crate) const MODE_BITS_MASK: u32 = 0o7777;
 
 pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
     Refusal::new("browser", field, category)
@@ -4189,7 +4197,7 @@ where
                         .into_iter()
                         .all(|value| {
                             !value.is_empty()
-                                && value.len() <= 96
+                                && value.len() <= MAX_DIAGNOSTIC_CODE_BYTES
                                 && value
                                     .bytes()
                                     .all(|byte| byte.is_ascii_lowercase() || byte == b'_')

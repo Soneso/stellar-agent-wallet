@@ -88,11 +88,11 @@ use stellar_agent_core::profile::halt::{
     self, HaltError, HaltMarker, HaltState, validate_halt_reason,
 };
 use stellar_agent_core::profile::schema::{Profile, canonical_data_root};
+use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
-use crate::commands::value_audit::{append_value_audit_row_strict, audit_writer_open_failed};
 use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{render_json, sanitize_for_table};
@@ -447,8 +447,10 @@ fn append_operator_row(
 ) -> Result<AuditRowOutcome, WalletError> {
     match sink {
         OperatorRowSink::Writer(writer) => {
-            let mut guard = writer.lock().map_err(|_| audit_writer_open_failed(name))?;
-            append_value_audit_row_strict(&mut guard, name, entry)?;
+            let mut guard = writer
+                .lock()
+                .map_err(|_| audit_acquisition::writer_open_failed(name))?;
+            audit_acquisition::append_strict(&mut guard, name, entry)?;
             Ok(AuditRowOutcome::Written)
         }
         OperatorRowSink::Outbox(outbox) => {

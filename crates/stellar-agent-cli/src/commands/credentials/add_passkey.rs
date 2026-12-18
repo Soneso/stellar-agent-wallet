@@ -72,6 +72,7 @@ use stellar_agent_core::approval::retry::{
 };
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::Envelope;
+use stellar_agent_network::audit_acquisition;
 use stellar_agent_smart_account::managers::credentials::{
     AddPasskeyOutcome, CredentialsError, CredentialsManager, PendingPasskeyRegistration,
     UnconfirmedEnd,
@@ -80,7 +81,7 @@ use stellar_agent_webauthn_bridge::{BridgeHandle, BridgeStartError, start_bridge
 use tokio::sync::Mutex;
 
 use super::{CredentialSummary, credentials_error_code, emit_error, read_stdin_yes_no};
-use crate::commands::value_audit::{audit_writer_open_failed, require_value_audit_writer};
+use crate::commands::value_audit::require_value_audit_writer;
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{escape_for_terminal, render_json};
@@ -206,7 +207,9 @@ pub async fn run(args: &AddPasskeyArgs) -> i32 {
     // The guard is held across the whole ceremony, because the poll and the
     // confirmation write their rows through it.
     let Ok(mut audit_guard) = audit_writer.lock() else {
-        render_json(&Envelope::<()>::err(&audit_writer_open_failed(&profile)));
+        render_json(&Envelope::<()>::err(
+            &audit_acquisition::writer_open_failed(&profile),
+        ));
         return 1;
     };
 

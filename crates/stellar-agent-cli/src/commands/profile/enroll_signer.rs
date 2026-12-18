@@ -121,7 +121,6 @@ use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_ident
 use stellar_agent_core::profile::signer_identity::{
     SignerIdentityRecord, SignerIdentityRecordError,
 };
-use stellar_agent_network::Signer as _;
 use stellar_agent_network::keyring::{
     KeyringOperation, init_platform_keyring_store, read_keyring_string, signer_from_keyring,
     write_keyring_string,
@@ -481,12 +480,7 @@ where
             )
             .await
             {
-                Ok(outcome) => match outcome.signer.public_key().await {
-                    Ok(pk) => pk,
-                    Err(e) => {
-                        return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-                    }
-                },
+                Ok(outcome) => outcome.public_key,
                 Err(e) => {
                     return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
                 }

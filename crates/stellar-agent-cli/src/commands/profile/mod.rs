@@ -279,7 +279,7 @@ pub async fn run(args: &ProfileArgs) -> i32 {
         ProfileSubcommand::EnrollRpcCredential(a) => enroll_rpc_credential::run(a),
         ProfileSubcommand::SignPolicy(a) => sign_policy::run(a).await,
         ProfileSubcommand::RotateNonceKey(a) => rotate_nonce_key::run(a),
-        ProfileSubcommand::RotateAttestationKey(a) => rotate_attestation_key::run(a).await,
+        ProfileSubcommand::RotateAttestationKey(a) => rotate_attestation_key::run(a),
         ProfileSubcommand::RotateAuditKey(a) => rotate_audit_key::run(a),
         ProfileSubcommand::RotateCounterpartyKey(a) => rotate_counterparty_key::run(a),
         ProfileSubcommand::RotatePolicyStateKey(a) => rotate_policy_state_key::run(a),

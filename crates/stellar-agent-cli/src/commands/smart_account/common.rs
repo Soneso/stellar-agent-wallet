@@ -481,6 +481,7 @@ pub(crate) async fn resolve_signer_for_role(
         let SignerCeremonyOutcome {
             signer,
             mlock_degradation,
+            ..
         } = software_signer_after_preflight(&identity, var, wallet_label).await?;
         (Box::new(signer), mlock_degradation)
     };
@@ -853,11 +854,7 @@ pub(crate) fn open_audit_writer(
             crate::commands::value_audit::require_value_audit_writer(profile, profile_name)?
         }
         ProfileOrigin::Synthesized => {
-            crate::commands::value_audit::acquire_best_effort_audit_writer(
-                profile,
-                profile_name,
-                origin,
-            )?
+            stellar_agent_network::audit_acquisition::best_effort(profile, profile_name, origin)?
         }
     };
     Ok((writer, log_path))
@@ -906,7 +903,7 @@ pub(crate) fn map_access_error(
 /// but manager construction still requires a writer object.
 ///
 /// The acquisition is keyed-first through the same discipline
-/// ([`crate::commands::value_audit::acquire_best_effort_audit_writer`]); a
+/// ([`stellar_agent_network::audit_acquisition::best_effort`]); a
 /// profile whose chain key is unminted degrades to an unkeyed writer with a
 /// warning instead of refusing, so an operator can always inspect their own
 /// state. A changed audit binding refuses with `audit.log_binding_changed`,
@@ -931,11 +928,8 @@ pub(crate) fn open_audit_writer_read_only(
             "keyring store unavailable; the audit writer opens best effort"
         );
     }
-    let writer = crate::commands::value_audit::acquire_best_effort_audit_writer(
-        profile,
-        profile_name,
-        origin,
-    )?;
+    let writer =
+        stellar_agent_network::audit_acquisition::best_effort(profile, profile_name, origin)?;
     Ok((writer, log_path))
 }
 

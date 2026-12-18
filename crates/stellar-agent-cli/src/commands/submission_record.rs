@@ -17,8 +17,8 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 use stellar_agent_core::mainnet::decision::MainnetProvenance;
+use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
-use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::cross_check::CrossCheckWitness;
@@ -159,12 +159,20 @@ pub(crate) fn build_recorder(
     };
     let sizing = match (record.effects, record.unvalued) {
         (Some(effects), _) => Some(engine()?.record_confirmed_checked(
-            &descriptor_for(record.tool, record.chain_id, ToolValueKind::MovesValue),
+            &crate::commands::policy_engine::tool_descriptor(
+                record.tool,
+                ToolValueKind::MovesValue,
+                record.chain_id,
+            ),
             record.profile,
             &ValueClass::Value(effects.clone()),
         )),
         (None, Some(reason)) => Some(engine()?.size_unvalued_call(
-            &descriptor_for(record.tool, record.chain_id, ToolValueKind::OpaqueSign),
+            &crate::commands::policy_engine::tool_descriptor(
+                record.tool,
+                ToolValueKind::OpaqueSign,
+                record.chain_id,
+            ),
             record.profile,
             reason,
             record.now_ms,
@@ -223,7 +231,11 @@ pub(crate) fn no_value_admission(
     .map_err(|_| unavailable())?;
     let sizing = engine
         .size_no_value(
-            &descriptor_for(tool, chain_id, ToolValueKind::ReadOnly),
+            &crate::commands::policy_engine::tool_descriptor(
+                tool,
+                ToolValueKind::ReadOnly,
+                chain_id,
+            ),
             profile,
             now_ms,
         )
@@ -364,20 +376,6 @@ impl<'a> PreparedMainnetRecorder<'a> {
     }
 }
 
-/// Reconstructs the [`ToolDescriptor`] the gate evaluated against.
-fn descriptor_for(tool: &'static str, chain_id: &str, value_kind: ToolValueKind) -> ToolDescriptor {
-    let reg = McpToolRegistration {
-        name: tool,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind,
-    };
-    let mut descriptor = ToolDescriptor::from_registration(&reg);
-    descriptor.chain_id = chain_id.to_owned();
-    descriptor
-}
-
 /// Builds the profile's settlement oracle for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
 ///
 /// See [`settlement_oracle_in`].
@@ -481,7 +479,7 @@ pub(crate) async fn reconcile_open_reservations(
 /// # Errors
 ///
 /// The acquisition refusal of
-/// [`crate::commands::value_audit::require_value_audit_writer_for_origin`],
+/// [`stellar_agent_network::audit_acquisition::for_origin`],
 /// and `submission.record_unavailable` for a synthesized profile whose writer
 /// cannot be acquired. The obligations then stay owed.
 pub(crate) fn accounting_audit_writer(
@@ -489,12 +487,8 @@ pub(crate) fn accounting_audit_writer(
     profile_name: &str,
     origin: ProfileOrigin,
 ) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
-    crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        profile_name,
-        origin,
-    )?
-    .ok_or_else(|| record_unavailable("no audit writer is available for accounting delivery"))
+    stellar_agent_network::audit_acquisition::for_origin(profile, profile_name, origin)?
+        .ok_or_else(|| record_unavailable("no audit writer is available for accounting delivery"))
 }
 
 /// Renders a submit-path error, attaching the structured detail the three
@@ -1576,7 +1570,7 @@ mod tests {
     #[serial_test::serial]
     async fn mainnet_recorder_tombstones_only_under_approval() {
         use crate::common::mainnet_confirm::{
-            ConfirmDecision, MainnetWriteSummary, cli_mainnet_authority,
+            ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
         };
         use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
         use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
@@ -1608,7 +1602,7 @@ mod tests {
             .build();
         let summary = MainnetWriteSummary::from_envelope(
             envelope.envelope_xdr(),
-            stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            ClassicCliConsumer::Pay,
             500,
         )
         .unwrap();
@@ -1643,12 +1637,11 @@ mod tests {
             );
             let authority = cli_mainnet_authority(
                 &decision,
-                ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
                 &summary,
                 &context,
                 &policy,
                 &fixture.store_path(),
-                Some(&operation),
+                &operation,
                 stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
                 &mut slot,
             )
@@ -1789,7 +1782,7 @@ mod tests {
         stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
     ) {
         use crate::common::mainnet_confirm::{
-            ConfirmDecision, MainnetWriteSummary, cli_mainnet_authority,
+            ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
         };
         use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
         use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
@@ -1820,7 +1813,7 @@ mod tests {
             .build();
         let summary = MainnetWriteSummary::from_envelope(
             envelope.envelope_xdr(),
-            stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            ClassicCliConsumer::Pay,
             500,
         )
         .unwrap();
@@ -1837,14 +1830,18 @@ mod tests {
             AuthorityScope::Classic,
         );
         let mut slot = None;
+        let operation = crate::common::mainnet_confirm::tests::prepared_operation(
+            &context,
+            "recorder-legs",
+            envelope.envelope_xdr(),
+        );
         let authority = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            None,
+            &operation,
             stellar_agent_core::audit_log::PolicyDecision::Allow,
             &mut slot,
         )
@@ -2502,13 +2499,11 @@ pub(crate) mod intent_gate_fixture {
                 name,
             )
             .unwrap();
-            let descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
-                name: "fixture",
-                destructive_hint: true,
-                read_only_hint: false,
-                chain_id_required: true,
-                value_kind: ToolValueKind::ReadOnly,
-            });
+            let descriptor = crate::commands::policy_engine::tool_descriptor(
+                "fixture",
+                ToolValueKind::ReadOnly,
+                "",
+            );
             let sizing = engine.size_no_value(&descriptor, profile, 1000).unwrap();
             assert_eq!(sizing.entries().len(), 1);
             let key = sizing.entries()[0].key().clone();

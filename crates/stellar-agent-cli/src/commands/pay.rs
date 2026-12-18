@@ -98,7 +98,7 @@
 //! Every stage that touches a signing key (`--sign-only`, the full pipeline)
 //! or submits a transaction (`--submit-only`, the full pipeline) resolves the
 //! audit writer via
-//! [`crate::commands::value_audit::require_value_audit_writer_for_origin`]
+//! [`stellar_agent_network::audit_acquisition::for_origin`]
 //! BEFORE that signing/submission. For a persisted `<name>.toml` profile this
 //! fails closed with `audit.chain_key_unavailable` if the profile's audit
 //! chain-root HMAC key is not acquirable; an init-minted profile has no
@@ -142,7 +142,6 @@ use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::PolicyEngine;
 use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView};
 use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, StellarAmount};
-use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use stellar_xdr::Memo;
 
@@ -772,11 +771,9 @@ where
     // stays fail-open. `--sign-only` never submits, so the returned writer
     // (if any) is not threaded further here; its only purpose on this stage
     // is the refusal.
-    if let Err(e) = crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        &resolved.name,
-        origin,
-    ) {
+    if let Err(e) =
+        stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
+    {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -906,17 +903,15 @@ where
     // profile stays fail-open, yielding `None` when no writer could be
     // acquired. Where `Some`, the submission recorder reuses the writer (not
     // re-acquired) for the pending row it writes before the send.
-    let audit_writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        &resolved.name,
-        origin,
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
+    let audit_writer =
+        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
+        {
+            Ok(w) => w,
+            Err(e) => {
+                print_error(&Envelope::<()>::err(&e), args.output);
+                return 1;
+            }
+        };
 
     let recorder = match crate::commands::submission_record::build_recorder(
         crate::commands::submission_record::SubmitRecord {
@@ -997,7 +992,7 @@ where
 /// file and no keyring ceremony the operator opted into) logs a
 /// `tracing::warn!` and continues: the origin-aware audit pre-flight run next
 /// already tolerates the SAME acquisition failure for a synthesized profile
-/// (see [`crate::commands::value_audit::require_value_audit_writer_for_origin`]),
+/// (see [`stellar_agent_network::audit_acquisition::for_origin`]),
 /// so a host with no platform keyring store (e.g. a container without a
 /// Secret Service) never blocks the documented no-setup quickstart.
 fn init_keyring_for_origin<InitKeyring>(
@@ -1519,17 +1514,15 @@ where
     // fail-open, yielding `None` when no writer could be acquired. Where
     // `Some`, the submission recorder reuses the writer (not re-acquired) for
     // the pending row it writes before the send.
-    let audit_writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
-        profile,
-        &resolved.name,
-        origin,
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
+    let audit_writer =
+        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
+        {
+            Ok(w) => w,
+            Err(e) => {
+                print_error(&Envelope::<()>::err(&e), args.output);
+                return 1;
+            }
+        };
 
     let unsigned_xdr = built.envelope_xdr;
     let fee_selection = built.fee_selection;
@@ -2111,10 +2104,8 @@ async fn sign_envelope(
             }
             (false, Some(var_name)) => {
                 let identity = runtime_env_signer_preflight(profile)?;
-                let SignerCeremonyOutcome {
-                    signer,
-                    mlock_degradation: _,
-                } = software_signer_after_preflight(&identity, var_name, "pay-commit").await?;
+                let SignerCeremonyOutcome { signer, .. } =
+                    software_signer_after_preflight(&identity, var_name, "pay-commit").await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != source {
                     return Err(AuthError::SignerKeyMismatch {
@@ -2591,7 +2582,7 @@ where
         return fail(&Envelope::<()>::err(&e));
     }
     let effective_cap = effective_classic_fee_cap(profile, body.classic_max_fee_per_op_stroops);
-    if let Err(e) = crate::commands::value_audit::require_value_audit_writer_for_origin(
+    if let Err(e) = stellar_agent_network::audit_acquisition::for_origin(
         profile,
         name,
         ProfileOrigin::Persisted,
@@ -2641,7 +2632,7 @@ where
         profiles_dir: &profiles_dir,
         verb: "pay",
         tool: "stellar_pay",
-        consumer: MainnetConsumer::CliPay,
+        consumer: crate::common::mainnet_confirm::ClassicCliConsumer::Pay,
         unsigned_xdr: signing.stored(),
         client: &client,
         probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
@@ -2654,7 +2645,7 @@ where
         effective_cap,
         witness: cross_check.witness(),
         ledger: operational,
-        operation: Some(signing.handle()),
+        operation: signing.handle(),
         rebuild: signing.rebuild(
             built.fee_choice,
             (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
@@ -9100,7 +9091,7 @@ pub(crate) mod tests {
             // writer; dropping that entry leaves the log to the handle below,
             // as a writer of another process would hold it.
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = crate::commands::value_audit::open_best_effort_audit_writer(
+            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
                 &profile,
                 fixture.name,
                 crate::common::profile_access::ProfileOrigin::Persisted,
@@ -10179,7 +10170,10 @@ pub(crate) mod tests {
             let open = open.borrow();
             assert_eq!(open.len(), 1);
             assert_eq!(open[0].len(), 1, "{:?}", open[0]);
-            assert_eq!(open[0][0].consumer, MainnetConsumer::CliPay);
+            assert_eq!(
+                open[0][0].consumer,
+                stellar_agent_network::mainnet::MainnetConsumer::CliPay
+            );
             assert_eq!(
                 *calls.lock().unwrap(),
                 ["construct", "public_key", "sign_tx_payload"]

@@ -25,14 +25,16 @@ use stellar_agent_core::{
         load_attestation_key, open_with_retry,
         presence_policy::PolicyAdmission,
         process_uid_for_attestation,
-        store::MAINNET_POLICY_AUTHORITY_TTL_SECONDS,
         subject::approval_subject_classic,
         witness::{
-            ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval_admitted,
-            verify_durable_approval, verify_durable_intent_approval,
+            ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_durable_approval,
+            verify_durable_intent_approval,
         },
     },
-    envelope_decode::decode_authoritative_args,
+    envelope_decode::{
+        ClassicMemo, ClassicOperation, ClassicSummary, ClassicTransactionKind, classic_summary,
+        decode_authoritative_args,
+    },
     error::{
         ApprovalFailure, InternalError, ProtocolError, SubmissionError, ValidationError,
         WalletError,
@@ -47,7 +49,7 @@ use stellar_agent_core::{
     },
     profile::{owner_key::OwnerKeyContext, receipt::ReceiptStore},
 };
-use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
+use stellar_agent_network::mainnet::authority::{AuthorityError, MainnetAuthority};
 use stellar_agent_network::operation_entry::{
     ApprovalAttempt, ApprovalWinnerError, ConsentAdmission, approval_requires_prepared,
     commit_consent, consent_completion, operation_refusal, pending_approval_facts,
@@ -61,23 +63,77 @@ use stellar_agent_network::policy_state::{
     PendingApprovalFacts, PersistedWindowStore,
 };
 use stellar_agent_network::{
-    MainnetWriteContext,
-    mainnet::{MainnetConsumer, resolve::classic_consumer_tools},
-    operational::OperationalReport,
+    MainnetWriteContext, mainnet::MainnetConsumer, operational::OperationalReport,
 };
-use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
 
-pub(crate) enum ConfirmDecision {
-    Allow,
-    RequireApproval { ttl_ms: u64 },
+/// The four classic CLI consumers admitted to mainnet confirmation and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassicCliConsumer {
+    /// Classic `pay`.
+    Pay,
+    /// Sponsored `accounts create`.
+    CreateAccount,
+    /// Classic `trustline`.
+    Trustline,
+    /// Classic `claim`.
+    Claim,
 }
-impl ConfirmDecision {
-    fn ttl_ms(self) -> u64 {
+
+impl ClassicCliConsumer {
+    /// Maps this CLI consumer to the shared network-layer consumer enum.
+    pub(crate) const fn mainnet_consumer(self) -> MainnetConsumer {
         match self {
-            Self::Allow => MAINNET_POLICY_AUTHORITY_TTL_SECONDS * 1000,
-            Self::RequireApproval { ttl_ms } => ttl_ms,
+            Self::Pay => MainnetConsumer::CliPay,
+            Self::CreateAccount => MainnetConsumer::CliCreateAccount,
+            Self::Trustline => MainnetConsumer::CliTrustline,
+            Self::Claim => MainnetConsumer::CliClaim,
         }
     }
+
+    const fn decoder_tool(self) -> &'static str {
+        match self {
+            Self::Pay => "stellar_pay_commit",
+            Self::CreateAccount => "stellar_create_account_commit",
+            Self::Trustline => "stellar_trustline_commit",
+            Self::Claim => "stellar_claim_commit",
+        }
+    }
+
+    const fn policy_tool(self) -> &'static str {
+        match self {
+            Self::Pay => "stellar_pay",
+            Self::CreateAccount => "stellar_create_account",
+            Self::Trustline => "stellar_trustline",
+            Self::Claim => "stellar_claim",
+        }
+    }
+
+    const fn approved_kind(self) -> ApprovedKind {
+        match self {
+            Self::Pay | Self::CreateAccount => ApprovedKind::Payment,
+            Self::Trustline => ApprovedKind::Trustline,
+            Self::Claim => ApprovedKind::Claim,
+        }
+    }
+
+    const fn classic_kind(self) -> ClassicTransactionKind {
+        match self {
+            Self::Pay | Self::CreateAccount => ClassicTransactionKind::Payment,
+            Self::Trustline => ClassicTransactionKind::Trustline,
+            Self::Claim => ClassicTransactionKind::Claim,
+        }
+    }
+}
+
+/// Refusal produced by the CLI mainnet policy evaluator or authority wrapper.
+#[derive(Debug)]
+pub(crate) enum CliAuthorityRefusal {
+    /// Gate or ceremony refusal carrying a typed wallet error.
+    Gate(WalletError),
+    /// Mainnet policy refusal (denial, engine error, or clock error).
+    Refusal(MainnetRefusal),
+    /// Unexpected internal authority error.
+    Internal(AuthorityError),
 }
 
 /// The last line of the rendered summary: what records consent to it.
@@ -88,13 +144,10 @@ pub(crate) const SIGNED_CONSENT_LINE: &str =
 
 pub(crate) struct MainnetWriteSummary {
     envelope: String,
-    consumer: MainnetConsumer,
     policy_tool: &'static str,
     kind: ApprovedKind,
-    args: serde_json::Value,
     value: ValueClass,
-    sequence: i64,
-    fee: u32,
+    classic: ClassicSummary,
     fee_cap: u32,
     memo: String,
     /// The endpoint's latest ledger as the operational check observed it.
@@ -135,60 +188,22 @@ impl MainnetWriteSummary {
     /// before confirmation, and the classic decoder refuses its envelope.
     pub(crate) fn from_envelope(
         envelope_xdr: &str,
-        consumer: MainnetConsumer,
+        consumer: ClassicCliConsumer,
         fee_cap: u32,
     ) -> Result<Self, WalletError> {
-        let tools = match consumer {
-            MainnetConsumer::CliPay
-            | MainnetConsumer::CliCreateAccount
-            | MainnetConsumer::CliTrustline
-            | MainnetConsumer::CliClaim => classic_consumer_tools(consumer),
-            _ => None,
-        }
-        .ok_or_else(|| wrong_kind("mainnet confirmation requires a classic CLI consumer"))?;
-        let args =
-            decode_authoritative_args(envelope_xdr, tools.decoder_tool).map_err(envelope_error)?;
-        let TransactionEnvelope::Tx(tx) = TransactionEnvelope::from_xdr_base64(
-            envelope_xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-        )
-        .map_err(envelope_error)?
-        else {
-            return Err(envelope_error(
-                "mainnet confirmation requires a version 1 transaction envelope",
-            ));
-        };
-        let policy_tool = tools.policy_tool;
+        let args = decode_authoritative_args(envelope_xdr, consumer.decoder_tool())
+            .map_err(envelope_error)?;
+        let classic =
+            classic_summary(envelope_xdr, consumer.classic_kind()).map_err(envelope_error)?;
+        let policy_tool = consumer.policy_tool();
         let value = derive_value_class(policy_tool, &args);
-        let classic_kind = match tools.approved_kind {
-            ApprovedKind::Payment => {
-                stellar_agent_core::envelope_decode::ClassicTransactionKind::Payment
-            }
-            ApprovedKind::Trustline => {
-                stellar_agent_core::envelope_decode::ClassicTransactionKind::Trustline
-            }
-            ApprovedKind::Claim => {
-                stellar_agent_core::envelope_decode::ClassicTransactionKind::Claim
-            }
-            _ => {
-                return Err(wrong_kind(
-                    "mainnet confirmation requires a classic CLI consumer",
-                ));
-            }
-        };
-        let memo = stellar_agent_core::envelope_decode::classic_summary(envelope_xdr, classic_kind)
-            .map_err(envelope_error)?
-            .memo
-            .display();
+        let memo = classic.memo.display();
         Ok(Self {
             envelope: envelope_xdr.to_owned(),
-            consumer,
             policy_tool,
-            kind: tools.approved_kind,
-            args,
+            kind: consumer.approved_kind(),
             value,
-            sequence: tx.tx.seq_num.0,
-            fee: tx.tx.fee,
+            classic,
             fee_cap,
             memo,
             ledger: None,
@@ -214,7 +229,7 @@ impl MainnetWriteSummary {
             esc(context.profile_name()),
             esc(context.chain().caip2_str()),
             esc(context.authority()),
-            esc(self.args["source"].as_str().unwrap_or(""))
+            esc(&self.classic.source)
         )?;
         if let ValueClass::Value(effects) = &self.value {
             let unknown = if self.kind == ApprovedKind::Claim {
@@ -236,18 +251,17 @@ impl MainnetWriteSummary {
                 )?;
             }
         }
-        if self.kind == ApprovedKind::Claim {
-            writeln!(
-                output,
-                "Balance ID: {}",
-                esc(&self.string("balance_id_strkey"))
-            )?;
+        if let ClassicOperation::ClaimClaimableBalance {
+            balance_id_strkey, ..
+        } = &self.classic.operation
+        {
+            writeln!(output, "Balance ID: {}", esc(balance_id_strkey))?;
         }
         writeln!(output, "Memo: {}", esc(&self.memo))?;
         writeln!(
             output,
             "Fee: {} stroops\nFee cap: {} stroops per operation",
-            self.fee, self.fee_cap
+            self.classic.fee_stroops, self.fee_cap
         )?;
         if let Some(ledger) = &self.ledger {
             writeln!(
@@ -258,62 +272,94 @@ impl MainnetWriteSummary {
         }
         writeln!(output, "{CONSENT_LINE}")
     }
-    fn string(&self, key: &str) -> String {
-        self.args[key].as_str().unwrap_or("").to_owned()
-    }
-    fn amount(&self, key: &str) -> Result<i64, WalletError> {
-        self.string(key).parse().map_err(envelope_error)
-    }
+
     fn pending(&self, uid: String, ttl: u64) -> Result<PendingApproval, WalletError> {
         let text = self.envelope.clone();
         let bytes = self.envelope.as_bytes();
-        match self.consumer {
-            MainnetConsumer::CliPay | MainnetConsumer::CliCreateAccount => {
-                PendingApproval::new_payment_pending(
-                    text,
-                    bytes,
-                    self.string("destination"),
-                    self.amount(if self.consumer == MainnetConsumer::CliPay {
-                        "amount_stroops"
-                    } else {
-                        "starting_balance_stroops"
-                    })?,
-                    if self.consumer == MainnetConsumer::CliPay {
-                        self.string("asset")
-                    } else {
-                        "XLM".into()
-                    },
-                    self.args["memo"].as_str().map(str::to_owned),
-                    self.fee,
-                    self.sequence,
-                    uid,
-                    ttl,
-                )
-            }
-            MainnetConsumer::CliTrustline => PendingApproval::new_trustline_pending(
+        let summary_memo = match &self.classic.memo {
+            ClassicMemo::Text(text) => Some(text.clone()),
+            _ => None,
+        };
+        match &self.classic.operation {
+            ClassicOperation::Payment {
+                destination,
+                asset,
+                amount_stroops,
+            } => PendingApproval::new_payment_pending(
                 text,
                 bytes,
-                self.string("source"),
-                self.string("asset_code"),
-                self.string("asset_issuer"),
-                Some(self.amount("limit_stroops")?),
-                self.fee,
-                self.sequence,
+                destination.clone(),
+                *amount_stroops,
+                asset.clone(),
+                summary_memo,
+                self.classic.fee_stroops,
+                self.classic.seq_num,
                 uid,
                 ttl,
             ),
-            MainnetConsumer::CliClaim => PendingApproval::new_claim_pending_unvalued(
+            ClassicOperation::PathPayment {
+                destination,
+                send_asset,
+                send_amount_stroops,
+                ..
+            } => PendingApproval::new_payment_pending(
                 text,
                 bytes,
-                self.string("balance_id_hex72"),
-                self.string("balance_id_strkey"),
-                self.string("source"),
-                self.fee,
-                self.sequence,
+                destination.clone(),
+                *send_amount_stroops,
+                send_asset.clone(),
+                summary_memo,
+                self.classic.fee_stroops,
+                self.classic.seq_num,
                 uid,
                 ttl,
             ),
-            _ => return Err(wrong_kind("unsupported confirmation consumer")),
+            ClassicOperation::CreateAccount {
+                destination,
+                starting_balance_stroops,
+            } => PendingApproval::new_payment_pending(
+                text,
+                bytes,
+                destination.clone(),
+                *starting_balance_stroops,
+                "XLM".into(),
+                summary_memo,
+                self.classic.fee_stroops,
+                self.classic.seq_num,
+                uid,
+                ttl,
+            ),
+            ClassicOperation::ChangeTrust {
+                asset_code,
+                asset_issuer,
+                limit_stroops,
+            } => PendingApproval::new_trustline_pending(
+                text,
+                bytes,
+                self.classic.source.clone(),
+                asset_code.clone(),
+                asset_issuer.clone(),
+                Some(limit_stroops.unwrap_or(i64::MAX)),
+                self.classic.fee_stroops,
+                self.classic.seq_num,
+                uid,
+                ttl,
+            ),
+            ClassicOperation::ClaimClaimableBalance {
+                balance_id_hex72,
+                balance_id_strkey,
+            } => PendingApproval::new_claim_pending_unvalued(
+                text,
+                bytes,
+                balance_id_hex72.clone(),
+                balance_id_strkey.clone(),
+                self.classic.source.clone(),
+                self.classic.fee_stroops,
+                self.classic.seq_num,
+                uid,
+                ttl,
+            ),
+            _ => return Err(wrong_kind("unsupported confirmation operation")),
         }
         .map_err(store_error)
     }
@@ -329,24 +375,23 @@ impl MainnetWriteSummary {
 #[allow(
     clippy::result_large_err,
     clippy::too_many_arguments,
-    reason = "the shared authority refusal preserves typed gate errors; the ceremony takes each input explicitly"
+    reason = "CliAuthorityRefusal preserves typed gate errors; the ceremony takes each input explicitly"
 )]
 pub(crate) async fn cli_mainnet_authority<'w>(
     decision: &MainnetDecision,
-    confirmation: ConfirmDecision,
     summary: &MainnetWriteSummary,
     context: &MainnetWriteContext,
     policy: &VerifiedPolicy,
     store_path: &Path,
-    operation: Option<&OperationHandle>,
+    operation: &OperationHandle,
     prepared: PolicyDecision,
     witness: &'w mut Option<ApprovalWitness>,
-) -> Result<MainnetAuthority<'w>, AuthorityRefusal<WalletError>> {
+) -> Result<MainnetAuthority<'w>, CliAuthorityRefusal> {
     match decision.decision() {
         Decision::RequireApproval(_) => {
             let w = confirm_mainnet_write(
                 summary,
-                confirmation,
+                decision.governing_ttl_ms(),
                 context,
                 policy,
                 store_path,
@@ -355,45 +400,37 @@ pub(crate) async fn cli_mainnet_authority<'w>(
                 decision,
             )
             .await
-            .map_err(AuthorityRefusal::Gate)?;
+            .map_err(CliAuthorityRefusal::Gate)?;
             let slot = witness.insert(w);
             MainnetAuthority::from_decision(decision, Some(&*slot))
-                .map_err(AuthorityRefusal::Internal)
+                .map_err(CliAuthorityRefusal::Internal)
         }
-        _ => MainnetAuthority::from_decision(decision, None).map_err(AuthorityRefusal::Internal),
+        _ => MainnetAuthority::from_decision(decision, None).map_err(CliAuthorityRefusal::Internal),
     }
 }
 
 /// Converts a typed authority refusal at the CLI boundary.
-pub(crate) fn render_authority_refusal(
-    verb: &str,
-    refusal: AuthorityRefusal<WalletError>,
-) -> Envelope<()> {
+pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal) -> Envelope<()> {
     match refusal {
-        AuthorityRefusal::Gate(e) => Envelope::<()>::err(&e),
-        AuthorityRefusal::Refusal(MainnetRefusal::Denied { reason, .. }) => {
+        CliAuthorityRefusal::Gate(e) => Envelope::<()>::err(&e),
+        CliAuthorityRefusal::Refusal(MainnetRefusal::Denied { reason, .. }) => {
             Envelope::<()>::err_raw(
                 reason.wire_code(),
                 format!("{verb} operation denied by operator policy"),
             )
         }
-        AuthorityRefusal::Refusal(MainnetRefusal::Engine(
+        CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
             e @ (PolicyError::AccountingOverflow | PolicyError::AccountingInvalid),
         )) => Envelope::<()>::err_raw(e.wire_code(), format!("{e}")),
-        AuthorityRefusal::Refusal(MainnetRefusal::Engine(e)) => {
+        CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(e)) => {
             Envelope::<()>::err_raw("policy.engine_required", format!("{e}"))
         }
-        AuthorityRefusal::Refusal(MainnetRefusal::Clock(e)) => {
+        CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(e)) => {
             crate::commands::policy_engine::clock_refusal(&e)
         }
-        AuthorityRefusal::Internal(e) => {
+        CliAuthorityRefusal::Internal(e) => {
             Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
                 detail: e.to_string(),
-            }))
-        }
-        AuthorityRefusal::ApprovalRequired { .. } => {
-            Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
-                detail: "the CLI authority wrapper requires a completed approval".to_owned(),
             }))
         }
     }
@@ -406,7 +443,7 @@ pub(crate) fn render_authority_refusal(
 /// the store at `store_path` and the store is released before the presence
 /// wait, so other handles can use it meanwhile.
 ///
-/// Under `operation`, the durable approval record of the operation governs.
+/// The durable approval record of `operation` governs.
 /// A record that links an unattested entry runs the ceremony on that entry,
 /// and one that links an attested entry completes its consent without a
 /// ceremony. Without a record, only authenticated disposable orphans are removed,
@@ -423,59 +460,46 @@ pub(crate) fn render_authority_refusal(
 /// proof verification load the policy under the held admission, which drops
 /// with the inbox and writer before the publication commit.
 ///
-/// Without `operation`, a refusal after the entry was parked removes it while
-/// it is still the unattested record parked here.
-///
 /// # Errors
 ///
-/// `internal.unexpected_state` for an approval rule without `operation`, or
-/// an operation outside `Prepared` without a record;
-/// `approval.attestation_invalid` in either start for a linked entry whose
-/// signed facts differ from the record; for an integrated kind,
+/// `internal.unexpected_state` for an operation outside `Prepared` without a
+/// record; `approval.attestation_invalid` in either start for a linked entry
+/// whose signed facts differ from the record; for an integrated kind,
 /// `audit.outbox_evidence_unusable` for an unready scope, uninitialized
-/// evidence or an unresolved migration pin, and `approval.evidence_capacity` for a full scope;
-/// `approval.presence_unavailable` when the summary cannot be shown; the
-/// summary's, the attestation key's and the consent sink's refusals before
-/// anything is parked; the store refusals of the record's read, open and
-/// consent; the presence refusals of [`acquire_mainnet_presence`]; and the
-/// attester's, the store's and the witness's refusals; under `operation`
-/// also the refusals of [`verify_committed`].
+/// evidence or an unresolved migration pin, and `approval.evidence_capacity`
+/// for a full scope; `approval.presence_unavailable` when the summary cannot be
+/// shown; the summary's, the attestation key's and the consent sink's refusals
+/// before anything is parked; the store refusals of the record's read, open and
+/// consent; the presence refusals of [`acquire_mainnet_presence`]; the
+/// attester's, the store's and the witness's refusals; and the refusals of
+/// [`verify_committed`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the ceremony takes each input explicitly"
 )]
 pub(crate) async fn confirm_mainnet_write(
     summary: &MainnetWriteSummary,
-    decision: ConfirmDecision,
+    ttl_ms: u64,
     context: &MainnetWriteContext,
     policy: &VerifiedPolicy,
     store_path: &Path,
-    operation: Option<&OperationHandle>,
+    operation: &OperationHandle,
     prepared: PolicyDecision,
     governing: &MainnetDecision,
 ) -> Result<ApprovalWitness, WalletError> {
-    if matches!(decision, ConfirmDecision::RequireApproval { .. }) && operation.is_none() {
-        return Err(WalletError::Internal(InternalError::UnexpectedState {
-            detail: "a mainnet approval requires its operation record".to_owned(),
-        }));
-    }
     let profile = context.profile();
     let name = context.profile_name();
     let authority = MainnetApprovalAuthority::for_profile(name)?;
-    let intent = operation
-        .map(|handle| {
-            stellar_agent_network::operation_entry::preparation_intent(handle, profile, policy)
-        })
-        .transpose()?
-        .flatten();
-    let check = operation.map(|handle| CommitCheck {
-        operation: handle,
+    let intent =
+        stellar_agent_network::operation_entry::preparation_intent(operation, profile, policy)?;
+    let check = CommitCheck {
+        operation,
         expected: ApprovalExpectation {
             kind: summary.kind,
             subject: approval_subject_classic(&summary.envelope),
         },
         intent: intent.as_ref().map(|intent| (intent, governing)),
-    });
+    };
     let mut rendered = Vec::new();
     if let Some(intent) = intent.as_ref() {
         super::intent_summary::write(intent, &mut rendered)
@@ -495,7 +519,6 @@ pub(crate) async fn confirm_mainnet_write(
         show_summary(&rendered)?;
     }
     let uid = process_uid_for_attestation().map_err(store_error)?;
-    let ttl_ms = decision.ttl_ms();
     let mut entry = summary.pending(uid, ttl_ms)?;
     stellar_agent_network::operation_entry::stage_pending(&mut entry, intent.as_ref(), ttl_ms)?;
     if intent.is_some()
@@ -514,51 +537,38 @@ pub(crate) async fn confirm_mainnet_write(
     )?;
     drop(acquire_operator_row_sink(profile, name)?);
     let mut reservation = None;
-    let entry = match &check {
-        None => {
-            open_store(store_path)?
-                .insert(entry.clone(), entry.created_at_unix_ms)
-                .map_err(store_error)?;
-            entry
-        }
-        Some(check) => {
-            let handle = check.operation;
-            let facts = pending_approval_facts(
-                &entry,
-                handle,
-                summary.kind,
-                approval_subject_classic(&summary.envelope),
-                entry
-                    .expires_at_unix_ms
-                    .checked_sub(entry.created_at_unix_ms)
-                    .ok_or_else(|| {
-                        wrong_kind("the signed approval interval ends before it starts")
-                    })?,
+    let facts = pending_approval_facts(
+        &entry,
+        operation,
+        summary.kind,
+        approval_subject_classic(&summary.envelope),
+        entry
+            .expires_at_unix_ms
+            .checked_sub(entry.created_at_unix_ms)
+            .ok_or_else(|| wrong_kind("the signed approval interval ends before it starts"))?,
+    );
+    let start = if integrated {
+        let (start, admitted) =
+            start_integrated(context, store_path, operation, entry, &facts, prepared)?;
+        reservation = Some(admitted);
+        start
+    } else {
+        start_durable(context, store_path, operation, entry, &facts, prepared)?
+    };
+    let entry = match start {
+        DurableStart::Ceremony(entry) => *entry,
+        DurableStart::Recover(nonce) => {
+            let admission = authority.admit()?;
+            return commit_durable(
+                open_store(store_path)?,
+                context,
+                policy,
+                &nonce,
+                ConsentRow::Recovered,
+                admission,
+                integrated,
+                &check,
             );
-            let start = if integrated {
-                let (start, admitted) =
-                    start_integrated(context, store_path, handle, entry, &facts, prepared)?;
-                reservation = Some(admitted);
-                start
-            } else {
-                start_durable(context, store_path, handle, entry, &facts, prepared)?
-            };
-            match start {
-                DurableStart::Ceremony(entry) => *entry,
-                DurableStart::Recover(nonce) => {
-                    let admission = authority.admit()?;
-                    return commit_durable(
-                        open_store(store_path)?,
-                        context,
-                        policy,
-                        &nonce,
-                        ConsentRow::Recovered,
-                        admission,
-                        integrated,
-                        check,
-                    );
-                }
-            }
         }
     };
     if integrated {
@@ -566,30 +576,23 @@ pub(crate) async fn confirm_mainnet_write(
     }
     let approval_context = ApprovalContext::from_profile(name, profile);
     // Boxed so callers' futures do not carry the presence ceremony's state.
-    let result = match Box::pin(acquire_mainnet_presence(
+    let presence = Box::pin(acquire_mainnet_presence(
         &entry,
         &approval_context,
         &authority,
         store_path,
     ))
-    .await
-    {
-        Ok(presence) => persist_confirmation(
-            summary,
-            context,
-            policy,
-            store_path,
-            &entry,
-            presence,
-            check.as_ref(),
-            reservation,
-        ),
-        Err(error) => Err(error),
-    };
-    if result.is_err() && operation.is_none() {
-        discard_parked(store_path, &entry);
-    }
-    result
+    .await?;
+    persist_confirmation(
+        summary,
+        context,
+        policy,
+        store_path,
+        &entry,
+        presence,
+        &check,
+        reservation,
+    )
 }
 
 /// How a ceremony under an operation proceeds after reading its record.
@@ -1116,30 +1119,12 @@ fn open_store(store_path: &Path) -> Result<PendingApprovalStore, WalletError> {
         .map_err(|error| crate::commands::approve::approval_store_open_error(&error))
 }
 
-/// Removes the entry this confirmation parked while the store still holds it
-/// unattested with the parked lifetime; a record another handle attested or
-/// replaced stays.
-fn discard_parked(store_path: &Path, entry: &PendingApproval) {
-    let Ok(mut store) = open_store(store_path) else {
-        return;
-    };
-    let parked = store.get(&entry.approval_nonce).is_some_and(|stored| {
-        stored.attestation_blob_b64.is_none()
-            && stored.created_at_unix_ms == entry.created_at_unix_ms
-            && stored.expires_at_unix_ms == entry.expires_at_unix_ms
-    });
-    if parked && let Err(error) = store.remove(&entry.approval_nonce) {
-        tracing::debug!(code = %record_error(&error).code(), "parked mainnet entry not removed");
-    }
-}
-
-/// Attests `entry` under `presence` and returns its witness. A confirmation
-/// with a `durable` check then commits the consent to the operation's record,
-/// retaining the queued row's reference, and returns the witness only after
-/// that commit and the check.
+/// Attests `entry` under `presence`, commits the consent to the operation's
+/// durable record, and returns the witness only after that commit and the
+/// durable check succeed.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the ceremony's inputs and its durable choice are each explicit"
+    reason = "the ceremony's inputs and its durable check are each explicit"
 )]
 fn persist_confirmation(
     summary: &MainnetWriteSummary,
@@ -1148,7 +1133,7 @@ fn persist_confirmation(
     store_path: &Path,
     entry: &PendingApproval,
     presence: VerifiedMainnetPresence,
-    durable: Option<&CommitCheck<'_>>,
+    check: &CommitCheck<'_>,
     reservation: Option<EvidenceReservation>,
 ) -> Result<ApprovalWitness, WalletError> {
     let profile = context.profile();
@@ -1185,7 +1170,7 @@ fn persist_confirmation(
             attest(&mut pending, ConsentAudit::Writer(&mut guard), presence)?;
             ConsentRow::Written
         }
-        OperatorRowSink::Outbox(outbox) if durable.is_some() => {
+        OperatorRowSink::Outbox(outbox) => {
             let outbox = match reservation {
                 Some(reservation) => outbox.with_evidence_reservation(reservation),
                 None => outbox,
@@ -1198,38 +1183,16 @@ fn persist_confirmation(
                     })
                 })?
         }
-        OperatorRowSink::Outbox(outbox) => {
-            attest(&mut pending, ConsentAudit::Outbox(&outbox), presence)?;
-            ConsentRow::Written
-        }
     };
-    if let Some(check) = durable {
-        return commit_durable(
-            pending,
-            context,
-            policy,
-            &entry.approval_nonce,
-            row,
-            admission,
-            published,
-            check,
-        );
-    }
-    let attestation = persisted_attestation(&pending, &entry.approval_nonce)?;
-    let now = clock_now()?;
-    verify_approval_admitted(
-        &pending,
-        profile,
-        name,
-        &entry.approval_nonce,
-        &attestation,
-        &ApprovalExpectation {
-            kind: summary.kind,
-            subject: approval_subject_classic(&summary.envelope),
-        },
+    commit_durable(
+        pending,
+        context,
         policy,
-        now,
-        &admission,
+        &entry.approval_nonce,
+        row,
+        admission,
+        published,
+        check,
     )
 }
 
@@ -1275,18 +1238,26 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
     #[test]
-    fn confirm_ttl_follows_decision() {
-        assert_eq!(ConfirmDecision::Allow.ttl_ms(), 600_000);
-        assert_eq!(
-            ConfirmDecision::RequireApproval { ttl_ms: 17_000 }.ttl_ms(),
-            17_000
-        );
+    fn classic_cli_consumers_match_network_tool_mapping() {
+        use stellar_agent_network::mainnet::resolve::classic_consumer_tools;
+        for consumer in [
+            ClassicCliConsumer::Pay,
+            ClassicCliConsumer::CreateAccount,
+            ClassicCliConsumer::Trustline,
+            ClassicCliConsumer::Claim,
+        ] {
+            let tools = classic_consumer_tools(consumer.mainnet_consumer()).unwrap();
+            assert_eq!(consumer.decoder_tool(), tools.decoder_tool);
+            assert_eq!(consumer.policy_tool(), tools.policy_tool);
+            assert_eq!(consumer.approved_kind(), tools.approved_kind);
+        }
     }
+
     #[test]
     #[serial_test::serial]
     fn summary_renders_envelope_legs() {
         use stellar_agent_test_support::SignedTestEnvelope;
-        use stellar_xdr::{Hash, Limits, Memo, WriteXdr as _};
+        use stellar_xdr::{Hash, Limits, Memo, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
         #[cfg(feature = "mainnet-write")]
         let (_dir, context, _) = confirmation_fixture("confirm-memos");
         let built = SignedTestEnvelope::builder([8; 32])
@@ -1323,7 +1294,7 @@ pub(crate) mod tests {
                 &TransactionEnvelope::Tx(tx)
                     .to_xdr_base64(Limits::none())
                     .unwrap(),
-                MainnetConsumer::CliPay,
+                ClassicCliConsumer::Pay,
                 500,
             )
             .unwrap();
@@ -1351,6 +1322,28 @@ pub(crate) mod tests {
                 pending.expires_at_unix_ms - pending.created_at_unix_ms,
                 600_000
             );
+            let ApprovalKind::PaymentSimulated {
+                summary_to,
+                summary_amount_stroops,
+                summary_asset,
+                summary_memo,
+                summary_simulated_fee_stroops,
+                summary_simulated_seq_num,
+                ..
+            } = &pending.kind
+            else {
+                panic!("payment pending entry")
+            };
+            assert_eq!(summary_to, built.destination());
+            assert_eq!(summary_asset, "XLM");
+            assert_eq!(*summary_amount_stroops, 17);
+            assert_eq!(*summary_simulated_fee_stroops, summary.classic.fee_stroops);
+            assert_eq!(*summary_simulated_seq_num, summary.classic.seq_num);
+            let expected_memo = match &summary.classic.memo {
+                ClassicMemo::Text(text) => Some(text.as_str()),
+                _ => None,
+            };
+            assert_eq!(summary_memo.as_deref(), expected_memo);
         }
     }
 
@@ -1372,6 +1365,13 @@ pub(crate) mod tests {
             MuxedAccount::Ed25519(key) => AccountId(PublicKey::PublicKeyTypeEd25519(key.clone())),
             _ => unreachable!(),
         };
+        let expected_destination = match &payment.destination {
+            MuxedAccount::Ed25519(key) => stellar_strkey::ed25519::PublicKey(key.0).to_string(),
+            _ => unreachable!(),
+        };
+        let expected_issuer = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let expected_balance_hex = format!("00000000{}", "04".repeat(32));
+        let expected_balance_strkey = stellar_strkey::ClaimableBalance::V0([4; 32]).to_string();
         let issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([7; 32])));
         let credit = AlphaNum4 {
             asset_code: AssetCode4(*b"USD\0"),
@@ -1379,7 +1379,7 @@ pub(crate) mod tests {
         };
         let cases = [
             (
-                MainnetConsumer::CliPay,
+                ClassicCliConsumer::Pay,
                 OperationBody::PathPaymentStrictReceive(PathPaymentStrictReceiveOp {
                     send_asset: Asset::Native,
                     send_max: 23,
@@ -1396,7 +1396,7 @@ pub(crate) mod tests {
                 ],
             ),
             (
-                MainnetConsumer::CliCreateAccount,
+                ClassicCliConsumer::CreateAccount,
                 OperationBody::CreateAccount(CreateAccountOp {
                     destination,
                     starting_balance: 29,
@@ -1404,15 +1404,15 @@ pub(crate) mod tests {
                 vec!["Action: AccountCreation", "Amount: 29", "Asset: native"],
             ),
             (
-                MainnetConsumer::CliTrustline,
+                ClassicCliConsumer::Trustline,
                 OperationBody::ChangeTrust(ChangeTrustOp {
-                    line: ChangeTrustAsset::CreditAlphanum4(credit),
+                    line: ChangeTrustAsset::CreditAlphanum4(credit.clone()),
                     limit: 31,
                 }),
                 vec!["Action: Trustline", "Asset: USD:"],
             ),
             (
-                MainnetConsumer::CliClaim,
+                ClassicCliConsumer::Claim,
                 OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
                     balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([4; 32])),
                 }),
@@ -1441,22 +1441,116 @@ pub(crate) mod tests {
             for expected in expected {
                 assert!(output.contains(expected), "{output}");
             }
-            for decision in [
-                ConfirmDecision::Allow,
-                ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
-            ] {
-                let ttl = decision.ttl_ms();
+            for ttl in [600_000, 300_000] {
                 let entry = summary.pending("1000".into(), ttl).unwrap();
                 assert_eq!(entry.expires_at_unix_ms - entry.created_at_unix_ms, ttl);
+                match (&consumer, &entry.kind) {
+                    (
+                        ClassicCliConsumer::Pay,
+                        ApprovalKind::PaymentSimulated {
+                            summary_to,
+                            summary_amount_stroops,
+                            summary_asset,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(summary_to.as_str(), expected_destination.as_str());
+                        assert_eq!(summary_asset, "XLM");
+                        assert_eq!(*summary_amount_stroops, 23);
+                    }
+                    (
+                        ClassicCliConsumer::CreateAccount,
+                        ApprovalKind::PaymentSimulated {
+                            summary_to,
+                            summary_amount_stroops,
+                            summary_asset,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(summary_to.as_str(), expected_destination.as_str());
+                        assert_eq!(summary_asset, "XLM");
+                        assert_eq!(*summary_amount_stroops, 29);
+                    }
+                    (
+                        ClassicCliConsumer::Trustline,
+                        ApprovalKind::TrustlineSimulated {
+                            summary_holder,
+                            summary_asset_code,
+                            summary_asset_issuer,
+                            summary_limit_stroops,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(summary_holder, &summary.classic.source);
+                        assert_eq!(summary_asset_code, "USD");
+                        assert_eq!(summary_asset_issuer.as_str(), expected_issuer.as_str());
+                        assert_eq!(*summary_limit_stroops, Some(31));
+                    }
+                    (
+                        ClassicCliConsumer::Claim,
+                        ApprovalKind::ClaimSimulated {
+                            summary_balance_id_hex72,
+                            summary_balance_id_strkey,
+                            summary_asset,
+                            summary_amount_stroops,
+                            summary_source,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(summary_balance_id_hex72, &expected_balance_hex);
+                        assert_eq!(
+                            summary_balance_id_strkey.as_str(),
+                            expected_balance_strkey.as_str()
+                        );
+                        assert_eq!(summary_asset, &None);
+                        assert_eq!(summary_amount_stroops, &None);
+                        assert_eq!(summary_source, &summary.classic.source);
+                    }
+                    (_, other) => panic!("unexpected pending kind for {consumer:?}: {other:?}"),
+                }
             }
             assert!(output.contains(context.profile_name()));
             assert!(output.contains(context.authority()));
             assert!(output.contains("stellar:mainnet"));
-            assert!(output.contains(&summary.string("source")));
+            assert!(output.contains(&summary.classic.source));
             assert!(output.contains("Fee: 100 stroops"));
             assert!(output.ends_with(&format!("{CONSENT_LINE}\n")), "{output}");
             assert!(!output.contains("Type the profile name"), "{output}");
         }
+        // Unlimited ChangeTrust (limit == i64::MAX) keeps Some(i64::MAX) in pending.
+        let mut unlimited_tx = original;
+        unlimited_tx.tx.operations = vec![Operation {
+            source_account: None,
+            body: OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USD\0"),
+                    issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([7; 32]))),
+                }),
+                limit: i64::MAX,
+            }),
+        }]
+        .try_into()
+        .unwrap();
+        let unlimited_encoded = TransactionEnvelope::Tx(unlimited_tx)
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+        let unlimited_summary = MainnetWriteSummary::from_envelope(
+            &unlimited_encoded,
+            ClassicCliConsumer::Trustline,
+            500,
+        )
+        .unwrap();
+        let ApprovalKind::TrustlineSimulated {
+            summary_limit_stroops,
+            ..
+        } = unlimited_summary
+            .pending("1000".into(), 300_000)
+            .unwrap()
+            .kind
+        else {
+            panic!("trustline pending entry")
+        };
+        assert_eq!(summary_limit_stroops, Some(i64::MAX));
     }
 
     /// The ledger the operational check observed renders as one line after
@@ -1473,7 +1567,7 @@ pub(crate) mod tests {
             String::from_utf8(output).unwrap()
         };
         let plain =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         assert!(!render(&plain).contains("Ledger "), "{}", render(&plain));
 
         let summary = plain.with_ledger(OperationalReport {
@@ -1528,7 +1622,7 @@ pub(crate) mod tests {
         let (_dir, _context, envelope) = confirmation_fixture("confirm-asset");
         let encoded = trustline_envelope(&envelope, [b'U', 0x1b, b'[', 0x07], b"order");
         let Err(error) =
-            MainnetWriteSummary::from_envelope(&encoded, MainnetConsumer::CliTrustline, 500)
+            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
         else {
             panic!("an asset code with control bytes must be refused");
         };
@@ -1549,7 +1643,7 @@ pub(crate) mod tests {
         let (_dir, context, envelope) = confirmation_fixture("confirm-memo-escape");
         let encoded = trustline_envelope(&envelope, *b"USD\0", b"U\x1b[2K\x07");
         let summary =
-            MainnetWriteSummary::from_envelope(&encoded, MainnetConsumer::CliTrustline, 500)
+            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
                 .unwrap();
         let mut output = Vec::new();
         summary.render(&context, &mut output).unwrap();
@@ -1620,13 +1714,14 @@ pub(crate) mod tests {
         context: &MainnetWriteContext,
         summary: &MainnetWriteSummary,
     ) -> Result<ApprovalWitness, WalletError> {
+        let handle = prepared_operation(context, "confirm-op", &summary.envelope);
         confirm_mainnet_write(
             summary,
-            ConfirmDecision::Allow,
+            600_000,
             context,
             &fixture.current_policy(),
             &fixture.store_path(),
-            None,
+            &handle,
             PolicyDecision::Allow,
             &governing(context, &fixture.current_policy(), 600_000),
         )
@@ -1711,7 +1806,7 @@ pub(crate) mod tests {
         clear_shown_summaries();
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = MainnetDecision::for_test(
             Decision::Allow,
@@ -1726,14 +1821,14 @@ pub(crate) mod tests {
             AuthorityScope::Classic,
         );
         let mut witness = None;
+        let allowed = prepared_operation(&context, "authority-allow", &envelope);
         let authority = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::Allow,
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            None,
+            &allowed,
             PolicyDecision::Allow,
             &mut witness,
         )
@@ -1774,12 +1869,11 @@ pub(crate) mod tests {
         let approved = prepared_operation(&context, "authority-approval", &envelope);
         let authority = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&approved),
+            &approved,
             PolicyDecision::RequireApproval,
             &mut witness,
         )
@@ -1808,12 +1902,11 @@ pub(crate) mod tests {
         let refused = prepared_operation(&context, "authority-refused", &envelope);
         let refusal = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&refused),
+            &refused,
             PolicyDecision::RequireApproval,
             &mut slot,
         )
@@ -1821,7 +1914,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(matches!(
             refusal,
-            AuthorityRefusal::Gate(WalletError::Approval(
+            CliAuthorityRefusal::Gate(WalletError::Approval(
                 ApprovalFailure::PresenceBrowserRequired
             ))
         ));
@@ -1838,14 +1931,14 @@ pub(crate) mod tests {
         use stellar_agent_network::mainnet::authority::AuthorityError;
         let cases = [
             (
-                AuthorityRefusal::Gate(WalletError::Approval(
+                CliAuthorityRefusal::Gate(WalletError::Approval(
                     ApprovalFailure::PresenceBrowserRequired,
                 )),
                 "approval.presence_browser_required",
                 "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.",
             ),
             (
-                AuthorityRefusal::Refusal(MainnetRefusal::Denied {
+                CliAuthorityRefusal::Refusal(MainnetRefusal::Denied {
                     rule_index: Some(2),
                     reason: DenyReason::ExplicitRuleDeny,
                 }),
@@ -1853,24 +1946,28 @@ pub(crate) mod tests {
                 "pay operation denied by operator policy",
             ),
             (
-                AuthorityRefusal::Refusal(MainnetRefusal::Engine(PolicyError::Internal {
+                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(PolicyError::Internal {
                     detail: "fixture".to_owned(),
                 })),
                 "policy.engine_required",
                 "policy internal error: fixture",
             ),
             (
-                AuthorityRefusal::Refusal(MainnetRefusal::Engine(PolicyError::AccountingOverflow)),
+                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
+                    PolicyError::AccountingOverflow,
+                )),
                 "policy.accounting_overflow",
                 "the policy accounting sum overflows",
             ),
             (
-                AuthorityRefusal::Refusal(MainnetRefusal::Engine(PolicyError::AccountingInvalid)),
+                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
+                    PolicyError::AccountingInvalid,
+                )),
                 "policy.accounting_invalid",
                 "a policy accounting amount or fee is invalid",
             ),
             (
-                AuthorityRefusal::Refusal(MainnetRefusal::Clock(
+                CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(
                     WalletLifecycleError::ClockError {
                         detail: "policy clock unavailable (test injection)".to_owned(),
                         source: None,
@@ -1880,21 +1977,11 @@ pub(crate) mod tests {
                 "system clock error: wallet clock error: policy clock unavailable (test injection)",
             ),
             (
-                AuthorityRefusal::Internal(AuthorityError::Internal {
+                CliAuthorityRefusal::Internal(AuthorityError::Internal {
                     detail: "fixture".to_owned(),
                 }),
                 "internal.unexpected_state",
                 "unexpected internal state: mainnet authority internal error: fixture",
-            ),
-            (
-                AuthorityRefusal::ApprovalRequired {
-                    expectation: ApprovalExpectation {
-                        kind: ApprovedKind::Payment,
-                        subject: [3; 32],
-                    },
-                },
-                "internal.unexpected_state",
-                "unexpected internal state: the CLI authority wrapper requires a completed approval",
             ),
         ];
         for (refusal, code, message) in cases {
@@ -1925,7 +2012,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("confirm-accepts");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.subject(), approval_subject_classic(&envelope));
         assert_eq!(witness.expires_at_ms() - witness.created_at_ms(), 600_000);
@@ -1952,7 +2039,7 @@ pub(crate) mod tests {
     async fn confirm_accepts_claim_with_unknown_value() {
         use stellar_xdr::{
             ClaimClaimableBalanceOp, ClaimableBalanceId, Hash, Limits, Operation, OperationBody,
-            WriteXdr as _,
+            ReadXdr as _, TransactionEnvelope, WriteXdr as _,
         };
         let (fixture, context, envelope) = confirmation_fixture("confirm-claim");
         let _presence = driver::install(driver::fixture_credential());
@@ -1974,7 +2061,7 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliClaim, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Claim, 500).unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.kind(), ApprovedKind::Claim);
         let pending = pending_store(&fixture);
@@ -1993,9 +2080,9 @@ pub(crate) mod tests {
         assert_eq!(summary_asset, &None);
         assert_eq!(summary_amount_stroops, &None);
         assert_eq!(balance_id_hex72, &format!("00000000{}", "03".repeat(32)));
-        assert_eq!(source, &summary.string("source"));
-        assert_eq!(*simulated_fee_stroops, summary.fee);
-        assert_eq!(*simulated_seq_num, summary.sequence);
+        assert_eq!(source, &summary.classic.source);
+        assert_eq!(*simulated_fee_stroops, summary.classic.fee_stroops);
+        assert_eq!(*simulated_seq_num, summary.classic.seq_num);
         let shown = shown_summaries();
         assert_eq!(shown.len(), 1);
         assert_eq!(
@@ -2013,19 +2100,6 @@ pub(crate) mod tests {
     #[serial_test::serial]
     async fn failed_consent_leaves_no_attestation() {
         let (fixture, context, envelope) = confirmation_fixture("confirm-failure");
-        let _presence = driver::install(driver::fixture_credential());
-        let _server =
-            stellar_agent_core::audit_log::writer::AuditWriterRegistry::get_or_open_keyed(
-                "confirm-server",
-                &context.profile().audit_log_path,
-                stellar_agent_network::keyring::keyed_audit_access(
-                    context.profile(),
-                    context.profile_name(),
-                    stellar_agent_core::audit_log::BindingCheck::Enforce,
-                )
-                .unwrap(),
-            )
-            .unwrap();
         let outbox = stellar_agent_core::audit_log::AuditOutbox::for_log(
             &context.profile().audit_log_path,
             stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
@@ -2033,16 +2107,50 @@ pub(crate) mod tests {
                 &context.profile().audit_log_path,
             ),
         );
-        stellar_agent_core::audit_log::outbox::test_seam::arm_partial_write(outbox.path(), 5);
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = std::rc::Rc::clone(&held);
+        let profile = context.profile().clone();
+        let name = context.profile_name().to_owned();
+        let outbox_path = outbox.path().to_path_buf();
+        let mut answer = driver::fixture_credential();
+        let _presence = driver::install(Box::new(move |ceremony| {
+            use stellar_agent_core::audit_log::writer::AuditWriterRegistry;
+            AuditWriterRegistry::remove_for_test(&name);
+            *slot.borrow_mut() = Some(
+                AuditWriterRegistry::get_or_open_keyed(
+                    "confirm-server",
+                    &profile.audit_log_path,
+                    stellar_agent_network::keyring::keyed_audit_access(
+                        &profile,
+                        &name,
+                        stellar_agent_core::audit_log::BindingCheck::Enforce,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+            stellar_agent_core::audit_log::outbox::test_seam::arm_partial_write(&outbox_path, 5);
+            answer(ceremony)
+        }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let result = confirm(&fixture, &context, &summary).await;
         stellar_agent_core::audit_log::outbox::test_seam::disarm(outbox.path());
+        drop(held.borrow_mut().take());
+        stellar_agent_core::audit_log::writer::AuditWriterRegistry::remove_for_test(
+            "confirm-server",
+        );
         assert_eq!(result.unwrap_err().code(), "audit.chain_key_unavailable");
         assert_eq!(driver::ceremonies().len(), 1);
         let text = std::fs::read_to_string(fixture.store_path()).unwrap();
         assert!(!text.contains("attestation_blob_b64"));
-        assert_eq!(pending_store(&fixture).len(), 0, "the parked entry is gone");
+        let entries = inbox(&fixture);
+        assert_eq!(
+            entries.len(),
+            1,
+            "the linked pending entry stays unattested"
+        );
+        assert!(entries[0].attestation_blob_b64.is_none());
     }
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
@@ -2138,7 +2246,7 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&encoded, MainnetConsumer::CliClaim, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Claim, 500).unwrap();
         let profile = context.profile().clone();
         let name = context.profile_name().to_owned();
         let name = name.as_str();
@@ -2189,12 +2297,11 @@ pub(crate) mod tests {
         let operation = prepared_operation(&context, "claim-authority", &encoded);
         let authority = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&operation),
+            &operation,
             PolicyDecision::RequireApproval,
             &mut slot,
         )
@@ -2373,20 +2480,22 @@ pub(crate) mod tests {
     }
 
     /// Drives the confirmation with `presence` as the browser side and
-    /// returns the refusal code after asserting that nothing was recorded
-    /// and the parked entry is gone.
+    /// returns the refusal code after asserting that no attestation or
+    /// consent row was recorded and the linked entry remains unattested.
     #[cfg(feature = "mainnet-write")]
     async fn refused_confirmation(name: &str, presence: driver::Driver) -> String {
         let (fixture, context, envelope) = confirmation_fixture(name);
         let _presence = driver::install(presence);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let code = confirm(&fixture, &context, &summary)
             .await
             .unwrap_err()
             .code()
             .to_owned();
-        assert_eq!(pending_store(&fixture).len(), 0);
+        let entries = inbox(&fixture);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].attestation_blob_b64.is_none());
         assert_eq!(consent_rows(&context), 0);
         let stored = std::fs::read_to_string(fixture.store_path()).unwrap_or_default();
         assert!(!stored.contains("attestation_blob_b64"), "{stored}");
@@ -2484,7 +2593,7 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         confirm(&fixture, &context, &summary).await.unwrap();
         assert!(seen.get(), "the ceremony ran with the store released");
         assert_eq!(consent_rows(&context), 1);
@@ -2513,14 +2622,15 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+        let handle = prepared_operation(&context, "confirm-policy-changed", &envelope);
         let error = confirm_mainnet_write(
             &summary,
-            ConfirmDecision::Allow,
+            600_000,
             &context,
             &policy,
             &fixture.store_path(),
-            None,
+            &handle,
             PolicyDecision::Allow,
             &governing(&context, &policy, 600_000),
         )
@@ -2528,7 +2638,9 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(error.code(), "approval.presence_policy_unavailable");
         assert_eq!(consent_rows(&context), 0);
-        assert_eq!(pending_store(&fixture).len(), 0);
+        let entries = inbox(&fixture);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].attestation_blob_b64.is_none());
     }
 
     #[cfg(feature = "mainnet-write")]
@@ -2543,7 +2655,7 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         confirm(&fixture, &context, &summary).await.unwrap_err();
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
         assert_eq!(pending_store(&fixture).len(), 0);
@@ -2562,7 +2674,7 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let error = confirm(&fixture, &context, &summary).await.unwrap_err();
         assert_eq!(error.code(), "audit.chain_key_unavailable");
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
@@ -2576,7 +2688,8 @@ pub(crate) mod tests {
     fn summary_refusals_carry_their_codes() {
         use stellar_agent_test_support::SignedTestEnvelope;
         use stellar_xdr::{
-            Limits, TransactionV0, TransactionV0Envelope, TransactionV0Ext, Uint256, WriteXdr as _,
+            Limits, ReadXdr as _, TransactionEnvelope, TransactionV0, TransactionV0Envelope,
+            TransactionV0Ext, Uint256, WriteXdr as _,
         };
         let built = SignedTestEnvelope::builder([8; 32])
             .unsigned()
@@ -2589,19 +2702,8 @@ pub(crate) mod tests {
                 .code()
                 .to_owned()
         };
-        for consumer in [
-            MainnetConsumer::McpPay,
-            MainnetConsumer::McpClaim,
-            MainnetConsumer::X402Create,
-        ] {
-            assert_eq!(
-                code(built.envelope_xdr(), consumer),
-                "approval.wrong_kind",
-                "{consumer:?}"
-            );
-        }
         assert_eq!(
-            code("AAAA", MainnetConsumer::CliPay),
+            code("AAAA", ClassicCliConsumer::Pay),
             "protocol.xdr_codec_failed"
         );
         let TransactionEnvelope::Tx(tx) =
@@ -2627,14 +2729,7 @@ pub(crate) mod tests {
         .to_xdr_base64(Limits::none())
         .unwrap();
         assert_eq!(
-            code(&v0, MainnetConsumer::CliPay),
-            "protocol.xdr_codec_failed"
-        );
-        let summary =
-            MainnetWriteSummary::from_envelope(built.envelope_xdr(), MainnetConsumer::CliPay, 500)
-                .unwrap();
-        assert_eq!(
-            summary.amount("memo").unwrap_err().code(),
+            code(&v0, ClassicCliConsumer::Pay),
             "protocol.xdr_codec_failed"
         );
     }
@@ -2652,7 +2747,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         let summary =
-            MainnetWriteSummary::from_envelope(built.envelope_xdr(), MainnetConsumer::CliPay, 500)
+            MainnetWriteSummary::from_envelope(built.envelope_xdr(), ClassicCliConsumer::Pay, 500)
                 .unwrap();
         let entry = summary.pending("1000".into(), 600_000).unwrap();
         let five = URL_SAFE_NO_PAD.encode([5; 32]);
@@ -2684,14 +2779,14 @@ pub(crate) mod tests {
         ttl_ms: u64,
     ) -> Result<ApprovalWitness, WalletError> {
         let summary =
-            MainnetWriteSummary::from_envelope(envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(envelope, ClassicCliConsumer::Pay, 500).unwrap();
         confirm_mainnet_write(
             &summary,
-            ConfirmDecision::RequireApproval { ttl_ms },
+            ttl_ms,
             context,
             &fixture.current_policy(),
             &fixture.store_path(),
-            Some(handle),
+            handle,
             PolicyDecision::RequireApproval,
             &governing(context, &fixture.current_policy(), ttl_ms),
         )
@@ -2756,18 +2851,21 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("canonical-orphans");
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
+        let ClassicOperation::Payment { destination, .. } = &summary.classic.operation else {
+            unreachable!()
+        };
         let intent = classic_intent(
             IntentBaseFacts::new(
                 context.profile(),
-                summary.args["source"].as_str().unwrap(),
+                &summary.classic.source,
                 &policy,
                 stellar_agent_network::fees::ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
             IntentPayload::Pay {
-                destination: summary.args["destination"].as_str().unwrap().into(),
+                destination: destination.clone(),
                 asset: IntentAsset::Native,
                 amount_stroops: 17,
             },
@@ -2879,12 +2977,21 @@ pub(crate) mod tests {
         pending_store(&fixture)
             .remove(&entry.approval_nonce)
             .unwrap();
+        let mut missing_candidate = summary.pending("2000".into(), 300_000).unwrap();
+        stage_pending(&mut missing_candidate, Some(&intent), 300_000).unwrap();
+        let missing_facts = pending_approval_facts(
+            &missing_candidate,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        );
         let Err(gone) = start_durable(
             &context,
             &fixture.store_path(),
             &handle,
-            entry,
-            &facts,
+            missing_candidate,
+            &missing_facts,
             PolicyDecision::RequireApproval,
         ) else {
             panic!("a retry whose linked entry is gone refuses")
@@ -3073,39 +3180,6 @@ pub(crate) mod tests {
         assert_eq!(consent_rows(&context), 0, "the row waits in the outbox");
     }
 
-    /// An approval rule without an operation refuses before anything is
-    /// shown or parked.
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn mainnet_producer_without_a_handle_refuses() {
-        let (fixture, context, envelope) = confirmation_fixture("durable-no-handle");
-        clear_shown_summaries();
-        let _presence = driver::install(driver::fixture_credential());
-        let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
-        let error = confirm_mainnet_write(
-            &summary,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
-            &context,
-            &fixture.current_policy(),
-            &fixture.store_path(),
-            None,
-            PolicyDecision::RequireApproval,
-            &governing(&context, &fixture.current_policy(), 300_000),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code(), "internal.unexpected_state");
-        assert_eq!(
-            error.to_string(),
-            "unexpected internal state: a mainnet approval requires its operation record"
-        );
-        assert!(shown_summaries().is_empty());
-        assert!(driver::ceremonies().is_empty());
-        assert!(inbox(&fixture).is_empty());
-    }
-
     /// A refused open removes its disposable entry when no record names it. An error
     /// after the generation commit keeps entry and record, and the rerun
     /// completes on the same nonce.
@@ -3161,7 +3235,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-codes");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = MainnetDecision::for_test(
             Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
@@ -3180,12 +3254,11 @@ pub(crate) mod tests {
         let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
         let refusal = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::RequireApproval { ttl_ms: 300_000 },
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&handle),
+            &handle,
             PolicyDecision::RequireApproval,
             &mut slot,
         )
@@ -3435,7 +3508,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         for parked in [envelope.as_str(), other.envelope_xdr()] {
-            let entry = MainnetWriteSummary::from_envelope(parked, MainnetConsumer::CliPay, 500)
+            let entry = MainnetWriteSummary::from_envelope(parked, ClassicCliConsumer::Pay, 500)
                 .unwrap()
                 .pending("1000".into(), 300_000)
                 .unwrap();
@@ -3470,7 +3543,7 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("durable-resumed");
         let _presence = driver::install(driver::fixture_credential());
-        let orphan = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500)
+        let orphan = MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500)
             .unwrap()
             .pending("1000".into(), 300_000)
             .unwrap();
@@ -3520,7 +3593,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-allow");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = MainnetDecision::for_test(
             Decision::Allow,
@@ -3538,12 +3611,11 @@ pub(crate) mod tests {
         let mut slot = None;
         let authority = cli_mainnet_authority(
             &decision,
-            ConfirmDecision::Allow,
             &summary,
             &context,
             &policy,
             &fixture.store_path(),
-            Some(&handle),
+            &handle,
             PolicyDecision::Allow,
             &mut slot,
         )

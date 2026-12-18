@@ -671,7 +671,7 @@ async fn crash_boundaries_preserve_records_and_burn_generations() {
             .insert_prepared(record, now)
             .expect("acknowledged record");
         let bytes = fs::read(&store.path).expect("snapshot");
-        arm(hook, || Err(state_error()));
+        arm(hook, || Err(MppError::state_unavailable()));
         assert!(store.prune(now).is_err(), "crash boundary refuses");
         assert_eq!(counters(&store), (Some(1), Some(2)));
         if !publishes {

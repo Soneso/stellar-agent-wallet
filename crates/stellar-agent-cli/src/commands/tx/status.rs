@@ -1179,12 +1179,14 @@ mod tests {
                     policy_sequence: 1,
                     rule_index: 0,
                     evaluated_at_ms: now_ms,
-                    governing_until_ms: now_ms + 600_000,
+                    governing_until_ms: now_ms
+                        + crate::common::selection_fixture::FIXTURE_GOVERNING_HORIZON_MS,
                     scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
-                authorization_ttl_ms: 60_000,
+                authorization_ttl_ms:
+                    crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
                 bindings: stellar_agent_network::mainnet::digest::BindingFacts {
                     endpoint: None,
                     signer: [2; 32],
@@ -2850,7 +2852,7 @@ mod tests {
             let digest = paid.arm_agreeing_success();
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(paid.fixture.name);
-            let holder = crate::commands::value_audit::open_best_effort_audit_writer(
+            let holder = stellar_agent_network::audit_acquisition::open_unregistered(
                 &paid.fixture.profile(),
                 paid.fixture.name,
                 crate::common::profile_access::ProfileOrigin::Persisted,
@@ -3080,6 +3082,9 @@ mod tests {
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
                     + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
                 let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                /// Governing policy-authority horizon for the claimed-authorization
+                /// recovery fixture, in milliseconds (5 minutes).
+                const CLAIMED_GOVERNING_HORIZON_MS: u64 = 300_000;
                 let max_time = base_ms / 1_000 + 60;
                 let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
@@ -3113,7 +3118,7 @@ mod tests {
                     policy_sequence: pin.sequence(),
                     rule_index: 0,
                     evaluated_at_ms: base_ms,
-                    governing_until_ms: base_ms + 300_000,
+                    governing_until_ms: base_ms + CLAIMED_GOVERNING_HORIZON_MS,
                     scope: AuthorityScope::Classic,
                 });
                 let req = MintRequest {
@@ -3135,7 +3140,8 @@ mod tests {
                     authority: authority.clone(),
                     chain_deadline_ms: None,
                     restriction_end_ms: None,
-                    authorization_ttl_ms: 60_000,
+                    authorization_ttl_ms:
+                        crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
                     bindings: BindingFacts {
                         endpoint: None,
                         signer: [2; 32],
