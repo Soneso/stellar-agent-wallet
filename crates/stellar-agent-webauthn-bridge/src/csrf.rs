@@ -165,9 +165,9 @@ impl std::fmt::Debug for CsrfToken {
 #[non_exhaustive]
 pub enum CsrfTokenParseError {
     /// The input string is not exactly 64 hex characters.
-    #[error("csrf token must be exactly 64 hex characters, got {actual} characters")]
+    #[error("csrf token must be exactly 64 hex characters, got {actual} bytes")]
     WrongLength {
-        /// Actual character count received.
+        /// Actual input length in bytes.
         actual: usize,
     },
 
@@ -268,6 +268,20 @@ mod tests {
         assert!(
             matches!(err, CsrfTokenParseError::WrongLength { actual: 65 }),
             "expected WrongLength(65), got: {err}"
+        );
+    }
+
+    #[test]
+    fn from_hex_length_error_counts_bytes() {
+        let input = format!("é{}", "a".repeat(61));
+        let err = CsrfToken::from_hex(&input).unwrap_err();
+        assert!(
+            matches!(err, CsrfTokenParseError::WrongLength { actual: 63 }),
+            "expected WrongLength(63), got: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "csrf token must be exactly 64 hex characters, got 63 bytes"
         );
     }
 

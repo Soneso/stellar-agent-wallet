@@ -754,7 +754,7 @@ fn resolve_salt(args: &DeployCArgs) -> Result<[u8; 32], WalletError> {
             WalletError::Validation(ValidationError::ConfigInvalid {
                 component: "--salt-hex",
                 reason: format!(
-                    "must be exactly 64 lowercase hex characters (32 bytes); got {} chars",
+                    "must be exactly 64 lowercase hex characters (32 bytes); got {} input bytes",
                     hex.len()
                 ),
             })
@@ -1053,6 +1053,20 @@ mod tests {
         args.salt_hex = Some("zz".repeat(32));
         let error = resolve_salt(&args).unwrap_err();
         assert_eq!(error.code(), "validation.config_invalid");
+    }
+
+    /// A multibyte `--salt-hex` reports its input length in bytes, not
+    /// characters.
+    #[test]
+    #[serial]
+    fn salt_hex_length_error_counts_bytes() {
+        let (mut args, _env_guard) = deploy_args(None, true);
+        args.salt_hex = Some(format!("é{}", "a".repeat(61)));
+        let error = resolve_salt(&args).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "configuration invalid for '--salt-hex': must be exactly 64 lowercase hex characters (32 bytes); got 63 input bytes"
+        );
     }
 
     /// `--signer-external` without `--signer-key-data` is a clap grammar

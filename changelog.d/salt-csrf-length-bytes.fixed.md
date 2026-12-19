@@ -1,0 +1,1 @@
+- Report the salt and CSRF token length errors in input bytes, so multibyte input no longer reports a character count.
