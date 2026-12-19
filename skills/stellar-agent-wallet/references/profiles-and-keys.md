@@ -664,7 +664,7 @@ it. A testnet environment signer keeps it for its command.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `mlock_required` | bool or `"warn"` | no | platform-dependent | `mlock(2)` failure posture. `true` (default on Linux/macOS): fail closed if the seed cannot be pinned in RAM. `"warn"` (default on Windows): proceed with unprotected memory and emit a warning. `false`: do not attempt memory locking. The posture is set in this file and is not overlayable. |
+| `mlock_required` | bool, or the string `"true"`, `"false"`, or `"warn"` | no | platform-dependent | `mlock(2)` failure posture. `true` (default on Linux/macOS): fail closed if the seed cannot be pinned in RAM. `"warn"` (default on Windows): proceed with unprotected memory and emit a warning. `false`: do not attempt memory locking. The posture is set in this file and is not overlayable. |
 | `unlock_ttl_seconds` | integer | no | `30` | Unlock-window TTL in seconds. Hard cap `600` (10 minutes); zero or a value above the cap is refused when the window is constructed. Operators may shorten the window. |
 
 ### `[policy]` block

@@ -1,14 +1,15 @@
 //! `MlockRequired` configuration enum for the short-in-memory-unlock window.
 //!
 //! Provides [`MlockRequired`]: the typed form of the TOML profile field
-//! `wallet.mlock_required = true | false | "warn"`.  Platform defaults differ:
+//! `wallet.mlock_required = true | false | "true" | "false" | "warn"`.  Platform defaults differ:
 //! Linux and macOS default to `True` (fail-closed); Windows defaults to `Warn`
 //! (degraded-but-operable) because `VirtualLock` semantics on Windows impose
 //! tighter per-process quotas that operators are less likely to have tuned.
 //!
 //! # TOML serialization shape
 //!
-//! The TOML field accepts three postures:
+//! The TOML field accepts three postures, written as a boolean or as one of
+//! the strings `"true"`, `"false"`, and `"warn"`:
 //!
 //! ```toml
 //! wallet.mlock_required = true      # → MlockRequired::True
@@ -46,6 +47,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 /// mlock_required = "warn"     # degraded-but-operable (default on Windows)
 /// mlock_required = false      # no lock attempted (operator opt-out)
 /// ```
+///
+/// The strings `"true"` and `"false"` act as `true` and `false`.
 ///
 /// # Examples
 ///
@@ -116,8 +119,9 @@ impl Default for MlockRequired {
 // ── Custom deserialiser ───────────────────────────────────────────────────────
 //
 // TOML / JSON can represent this field as a native boolean (true / false) OR
-// as the string "warn".  serde's standard enum deserialiser does not handle
-// that mixed shape, so we implement a custom visitor.
+// as one of the strings "true", "false", or "warn".  serde's standard enum
+// deserialiser does not handle that mixed shape, so we implement a custom
+// visitor.
 //
 // The Serialize implementation below emits native booleans for True and False,
 // and the string "warn" for Warn.
@@ -152,7 +156,9 @@ impl de::Visitor<'_> for MlockRequiredVisitor {
     type Value = MlockRequired;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("boolean `true`/`false` or the string \"warn\"")
+        formatter.write_str(
+            "a boolean (true or false) or one of the strings \"true\", \"false\", or \"warn\"",
+        )
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
@@ -240,8 +246,10 @@ mod tests {
     #[test]
     fn serde_invalid_number_rejected() {
         // Integers are not a valid representation.
-        let err = serde_json::from_str::<MlockRequired>("1");
-        assert!(err.is_err(), "integer 1 must be rejected");
+        let expected =
+            "a boolean (true or false) or one of the strings \"true\", \"false\", or \"warn\"";
+        let err = serde_json::from_str::<MlockRequired>("1").unwrap_err();
+        assert!(err.to_string().contains(expected), "got: {err}");
     }
 
     #[test]
