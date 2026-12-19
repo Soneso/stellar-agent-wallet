@@ -26,11 +26,11 @@ use stellar_agent_network::keyring::{
 
 /// Arguments for `audit bind-carriers`.
 #[derive(Debug, Args)]
-pub struct BindCarriersArgs {
+pub(super) struct BindCarriersArgs {
     /// Profile whose audit lock files are recorded. Stop every wallet process
     /// first.
     #[arg(long)]
-    pub profile: String,
+    pub(super) profile: String,
 }
 
 /// The JSON result: the profile and the binding report.
@@ -42,7 +42,7 @@ struct BindingResult {
 }
 
 /// Binds the carriers and renders the result. Returns 1 on refusal.
-pub async fn run(args: &BindCarriersArgs) -> i32 {
+pub(super) async fn run(args: &BindCarriersArgs) -> i32 {
     let result = (|| -> Result<BindingResult, WalletError> {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile))
             .map_err(|error| error.to_wallet_error())?;

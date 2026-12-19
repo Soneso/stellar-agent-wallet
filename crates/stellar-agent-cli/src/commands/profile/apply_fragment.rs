@@ -23,10 +23,10 @@ const IO_FAILED: (&str, &str) = (
 
 /// Arguments for `profile apply-fragment`.
 #[derive(Debug, Args)]
-pub struct ApplyFragmentArgs {
+pub(crate) struct ApplyFragmentArgs {
     /// The persisted profile to update.
     #[arg(long, value_name = "NAME")]
-    pub profile: String,
+    pub(super) profile: String,
 }
 
 fn credential_roles_line(profile: &Profile) -> String {
@@ -90,7 +90,7 @@ fn io_failed() -> i32 {
 }
 
 /// Loads the current profile, applies standard input, and reports the credential roles.
-pub fn run(args: &ApplyFragmentArgs) -> i32 {
+pub(super) fn run(args: &ApplyFragmentArgs) -> i32 {
     if let Err(error) = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile)) {
         render_json(&profile_access_envelope(&error));
         return 1;

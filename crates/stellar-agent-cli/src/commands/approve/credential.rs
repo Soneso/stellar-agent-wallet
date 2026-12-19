@@ -120,16 +120,16 @@ const ORIGIN_MISSING: (&str, &str) = (
 /// Arguments for `stellar-agent approve credential`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct CredentialArgs {
+pub(super) struct CredentialArgs {
     /// Nested subcommand (`enroll`).
     #[command(subcommand)]
-    pub subcommand: CredentialSubcommand,
+    subcommand: CredentialSubcommand,
 }
 
 /// Subcommands of `stellar-agent approve credential`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum CredentialSubcommand {
+enum CredentialSubcommand {
     /// Enroll a WebAuthn approval credential for the owner-signed protected
     /// policy.
     ///
@@ -144,13 +144,13 @@ pub enum CredentialSubcommand {
 /// Arguments for `stellar-agent approve credential enroll`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct EnrollApprovalCredentialArgs {
+struct EnrollApprovalCredentialArgs {
     /// Print the local ceremony URL for the operator to open.
     #[arg(long)]
-    pub open_by_operator: bool,
+    open_by_operator: bool,
     /// The persisted protected profile the credential is for.
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: String,
+    profile: String,
 
     /// Enroll at the signed approval origin of this unsigned policy body,
     /// installed or not, through the profile's `[remote_approval]` TLS
@@ -161,12 +161,12 @@ pub struct EnrollApprovalCredentialArgs {
         value_name = "PATH",
         conflicts_with = "open_by_operator"
     )]
-    pub origin_from: Option<PathBuf>,
+    origin_from: Option<PathBuf>,
 
     /// Optional pre-fill for the page's label field. The label stays on the
     /// page and is absent from the printed policy entry.
     #[arg(long = "label", value_name = "LABEL")]
-    pub label: Option<String>,
+    label: Option<String>,
 
     /// Ceremony timeout in seconds, covering the browser registration and
     /// the terminal confirmation (1 to 600).
@@ -176,12 +176,12 @@ pub struct EnrollApprovalCredentialArgs {
         default_value_t = DEFAULT_ENROLLMENT_TIMEOUT_SECONDS,
         value_parser = clap::value_parser!(u64).range(1..=600)
     )]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 impl CredentialArgs {
     /// The profile name the selected subcommand names.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             CredentialSubcommand::Enroll(args) => Some(&args.profile),
         }
@@ -191,7 +191,7 @@ impl CredentialArgs {
 /// Runs `stellar-agent approve credential`.
 ///
 /// Returns `0` when a credential is exported, `1` on any refusal.
-pub async fn dispatch(args: CredentialArgs) -> i32 {
+pub(super) async fn dispatch(args: CredentialArgs) -> i32 {
     match args.subcommand {
         CredentialSubcommand::Enroll(args) => {
             run_enroll(

@@ -64,7 +64,7 @@ pub(super) fn approval_now_unix_ms() -> Result<u64, WalletError> {
 
 /// Reports include a profile name only when it appears in the saved-profile
 /// directory. If that directory cannot be read, the name is omitted.
-pub(crate) fn saved_profile_name(name: String) -> Option<String> {
+pub(super) fn saved_profile_name(name: String) -> Option<String> {
     list_profiles()
         .is_ok_and(|saved| saved.contains(&name))
         .then_some(name)

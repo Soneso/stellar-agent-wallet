@@ -21,10 +21,10 @@
 //!
 //! # Dispatch
 //!
-//! [`ApproveArgs`] is a `clap` [`Args`] struct with:
+//! `ApproveArgs` is a `clap` [`Args`] struct with:
 //!
-//! - A flattened [`run::RunArgs`] for the bare `approve --id <nonce> --profile <name>` form.
-//! - An optional nested [`ApproveSubcommand`] for subcommands (`gc`, `list`,
+//! - A flattened `run::RunArgs` for the bare `approve --id <nonce> --profile <name>` form.
+//! - An optional nested `ApproveSubcommand` for subcommands (`gc`, `list`,
 //!   `serve`).
 //!
 //! When `subcommand` is `None`, the `run` path is taken and `--id` is required.
@@ -51,13 +51,13 @@ mod common;
 pub(crate) use common::{approval_store_dir, approval_store_open_error};
 mod consent_record;
 pub mod credential;
-pub mod gc;
-pub mod list;
-pub mod operator;
+mod gc;
+mod list;
+mod operator;
 pub mod revoke;
 pub mod run;
 pub mod serve;
-pub mod status;
+mod status;
 
 use clap::{Args, Subcommand};
 
@@ -73,25 +73,25 @@ use clap::{Args, Subcommand};
 /// ignored when a subcommand is present.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ApproveArgs {
+pub(crate) struct ApproveArgs {
     /// Optional nested subcommand (`gc`, `list`, or `serve`).
     ///
     /// When `None`, the `approve --id <nonce> --profile <name>` run path is taken and
     /// `--id` from the flattened [`run::RunArgs`] is required.
     #[command(subcommand)]
-    pub subcommand: Option<ApproveSubcommand>,
+    subcommand: Option<ApproveSubcommand>,
 
     /// Flattened run arguments (`--id`, `--profile`, `--yes`).
     ///
     /// Active when `subcommand` is `None`.
     #[command(flatten)]
-    pub run: run::RunArgs,
+    run: run::RunArgs,
 }
 
 /// Subcommands of `stellar-agent approve`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum ApproveSubcommand {
+enum ApproveSubcommand {
     /// Revoke an existing durable approval selected by its inbox nonce.
     Revoke(revoke::RevokeArgs),
     /// Garbage-collect expired pending approvals.
@@ -140,7 +140,7 @@ pub enum ApproveSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn dispatch(args: ApproveArgs) -> i32 {
+pub(crate) async fn dispatch(args: ApproveArgs) -> i32 {
     match args.subcommand {
         Some(ApproveSubcommand::Revoke(args)) => revoke::run(&args),
         Some(ApproveSubcommand::Gc(gc_args)) => gc::run(gc_args).await,

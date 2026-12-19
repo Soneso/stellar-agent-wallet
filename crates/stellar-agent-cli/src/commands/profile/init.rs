@@ -218,7 +218,7 @@ use crate::common::{render, resolve_profile_name, validate_path_component_ascii_
 
 /// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum PresetAssetArg {
+enum PresetAssetArg {
     /// USDC of the actual network's repository-pinned issuer.
     #[value(name = "USDC")]
     Usdc,
@@ -239,7 +239,7 @@ impl PresetAssetArg {
 
 /// A yes or no choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum YesNo {
+enum YesNo {
     /// Yes.
     Yes,
     /// No.
@@ -254,17 +254,17 @@ pub(crate) struct InitArgs {
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Target network for the new profile.
     #[arg(long, default_value_t = TargetNetwork::Testnet, value_name = "NETWORK")]
-    pub(crate) network: TargetNetwork,
+    network: TargetNetwork,
 
     /// Protection level of the new profile: `standard` or `mainnet-equivalent`.
     ///
     /// A mainnet profile is always `mainnet-equivalent`. Testnet defaults to `standard`.
     #[arg(long, value_name = "LEVEL")]
-    pub(crate) protections: Option<ProtectionSetting>,
+    protections: Option<ProtectionSetting>,
 
     /// Soroban RPC endpoint for the new profile.
     ///
@@ -273,11 +273,11 @@ pub(crate) struct InitArgs {
     /// Protected profiles require an `https://` URL. Every chain accepts only
     /// `http` and `https` URLs. URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub(crate) rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Policy engine for the new profile.
     #[arg(long, default_value_t = PolicyEngineKind::V1, value_name = "ENGINE")]
-    pub(crate) engine: PolicyEngineKind,
+    engine: PolicyEngineKind,
 
     /// Spending preset of the generated protected policy draft.
     ///
@@ -285,25 +285,25 @@ pub(crate) struct InitArgs {
     /// unattended for a week. Applies to protected profiles with `--engine v1`
     /// only, as do the six flags after it.
     #[arg(long, value_name = "NAME")]
-    pub(crate) preset: Option<String>,
+    preset: Option<String>,
 
     /// Payment asset of the preset. Defaults to USDC.
     #[arg(long, value_enum, value_name = "USDC|XLM")]
-    pub(crate) asset: Option<PresetAssetArg>,
+    asset: Option<PresetAssetArg>,
 
     /// Tolerated loss over the preset's unattended days, in XLM.
     ///
     /// No default: XLM requires it and asks for it at a terminal. A USDC
     /// preset fixes it and refuses the flag.
     #[arg(long, value_name = "AMOUNT")]
-    pub(crate) tolerated_loss: Option<String>,
+    tolerated_loss: Option<String>,
 
     /// Typical payment, in XLM.
     ///
     /// No default: XLM requires it and asks for it at a terminal. A USDC
     /// preset fixes it and refuses the flag.
     #[arg(long, value_name = "AMOUNT")]
-    pub(crate) typical_payment: Option<String>,
+    typical_payment: Option<String>,
 
     /// Whether the payment tools pay unlisted recipients from one shared
     /// budget; api presets only.
@@ -312,7 +312,7 @@ pub(crate) struct InitArgs {
     /// one. Other presets default to no. A payment beyond either budget bound
     /// requests a per-payment approval.
     #[arg(long, value_enum, value_name = "yes|no")]
-    pub(crate) unlisted_budget: Option<YesNo>,
+    unlisted_budget: Option<YesNo>,
 
     /// Whether the payment rules carry a total budget until the next policy
     /// signature.
@@ -320,13 +320,13 @@ pub(crate) struct InitArgs {
     /// Defaults to yes. Without the flag, a terminal asks, with yes as the
     /// default answer.
     #[arg(long, value_enum, value_name = "yes|no")]
-    pub(crate) total_budget: Option<YesNo>,
+    total_budget: Option<YesNo>,
 
     /// Format of the spending preview on stderr: `json` or `table`.
     ///
     /// Defaults to `json`. The envelope on stdout stays JSON.
     #[arg(long, value_name = "FORMAT")]
-    pub(crate) output: Option<OutputFormat>,
+    output: Option<OutputFormat>,
 }
 
 /// Success payload for the `profile init` envelope.
@@ -363,7 +363,7 @@ struct InitData {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &InitArgs) -> i32 {
+pub(super) async fn run(args: &InitArgs) -> i32 {
     let profile_dir = match loader::default_profile_dir() {
         Ok(dir) => dir,
         Err(e) => {

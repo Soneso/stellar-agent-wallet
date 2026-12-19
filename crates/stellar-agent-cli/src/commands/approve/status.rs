@@ -19,17 +19,17 @@ use crate::common::{
 
 /// Arguments for `approve status`.
 #[derive(Debug, Args)]
-pub struct StatusArgs {
+pub(super) struct StatusArgs {
     /// The public approval nonce returned during preparation.
     #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true)]
-    pub approval_id: String,
+    pub(super) approval_id: String,
     /// The profile that owns the approval.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 /// Prints the shared JSON status view. Returns one on a typed refusal.
-pub async fn run(args: StatusArgs) -> i32 {
+pub(super) async fn run(args: StatusArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,

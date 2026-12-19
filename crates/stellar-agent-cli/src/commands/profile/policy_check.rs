@@ -28,29 +28,30 @@ const INVALID_BODY: &str = "The policy body fails unsigned validation.";
 
 /// Arguments for `profile policy-check`.
 #[derive(Debug, Args)]
-pub struct PolicyCheckArgs {
+pub(crate) struct PolicyCheckArgs {
     /// The persisted profile whose name and network govern validation.
     #[arg(long, value_name = "NAME")]
-    pub profile: String,
+    pub(super) profile: String,
     /// Exit 3 when the valid body declares an approval origin.
     #[arg(long)]
-    pub origin: bool,
+    origin: bool,
 }
 
 /// The unsigned body's local approval classification.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Classification {
+enum Classification {
     LocalOnly,
     SignedOrigin,
     Invalid(&'static str),
 }
 
 /// The validated bootstrap table, parsed document, and paired origin and certificate pin.
-pub(crate) struct BootstrapPolicy {
+pub(in crate::commands) struct BootstrapPolicy {
     pub document: toml_edit::DocumentMut,
-    pub table: Option<&'static str>,
-    pub origin: Option<stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin>,
-    pub pin: Option<[u8; 32]>,
+    pub(in crate::commands) table: Option<&'static str>,
+    pub(in crate::commands) origin:
+        Option<stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin>,
+    pub(in crate::commands) pin: Option<[u8; 32]>,
 }
 
 /// Validates the body and its bootstrap origin/pin pair without reading authority.
@@ -58,7 +59,7 @@ pub(crate) struct BootstrapPolicy {
 /// An unsigned version 2 body may omit `sequence` (validated with one without
 /// writing it), and a `[protections]` or `[mainnet]` table on a standard testnet
 /// profile is refused with `policy.mainnet_table_on_testnet`.
-pub(crate) fn validate_bootstrap_policy(
+pub(in crate::commands) fn validate_bootstrap_policy(
     body: &str,
     name: &str,
     profile: &Profile,
@@ -103,7 +104,7 @@ pub(crate) fn validate_bootstrap_policy(
 }
 
 /// Classifies bootstrap inputs without establishing signed authority.
-pub(crate) fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
+fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
     match validate_bootstrap_policy(body, name, profile) {
         Ok(BootstrapPolicy {
             origin: Some(_), ..
@@ -150,7 +151,7 @@ fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
 }
 
 /// Reads and validates standard input, returning 0, 3, 65, or 1 for access errors.
-pub fn run(args: &PolicyCheckArgs) -> i32 {
+pub(super) fn run(args: &PolicyCheckArgs) -> i32 {
     let profile = match load_profile_reconciled(&resolve_profile_name(Some(&args.profile))) {
         Ok(profile) => profile,
         Err(error) => {
@@ -170,7 +171,7 @@ pub fn run(args: &PolicyCheckArgs) -> i32 {
 }
 
 /// Operator URL handoff for local consent and first credential enrollment.
-pub(crate) fn guard_consent_operator_open(
+pub(in crate::commands) fn guard_consent_operator_open(
     name: &str,
     profile: &Profile,
 ) -> Result<(), Envelope<()>> {

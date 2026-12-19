@@ -110,7 +110,7 @@ use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
             .multiple(false)
     ),
 )]
-pub struct DeployCArgs {
+pub(super) struct DeployCArgs {
     /// Initial signer G-strkey to install via `__constructor`.
     ///
     /// This G-strkey becomes the `Signer::Delegated(Address)` argument in the
@@ -118,7 +118,7 @@ pub struct DeployCArgs {
     /// is accepted. Mutually exclusive with `--signer-webauthn`,
     /// `--signer-ed25519`, and `--signer-external`.
     #[arg(long, value_name = "G_STRKEY", group = "genesis_signer_source")]
-    pub initial_signer: Option<String>,
+    initial_signer: Option<String>,
 
     /// Credential name from the local passkeys registry to install as the
     /// GENESIS signer.
@@ -131,7 +131,7 @@ pub struct DeployCArgs {
     /// guard (see below) unless the fallback is otherwise satisfied — a
     /// passkey-only genesis has no CLI secret-env signing path.
     #[arg(long, value_name = "CREDENTIAL_NAME", group = "genesis_signer_source")]
-    pub signer_webauthn: Option<String>,
+    signer_webauthn: Option<String>,
 
     /// 64-hex-character raw Ed25519 public key of a first-class external
     /// signer to install as the GENESIS signer.
@@ -142,13 +142,13 @@ pub struct DeployCArgs {
     /// verifier for the target network. Mutually exclusive with
     /// `--initial-signer`, `--signer-webauthn`, and `--signer-external`.
     #[arg(long, value_name = "HEX_PUBKEY_64", group = "genesis_signer_source")]
-    pub signer_ed25519: Option<String>,
+    signer_ed25519: Option<String>,
 
     /// Ed25519 verifier contract C-strkey override for `--signer-ed25519`.
     ///
     /// Only meaningful with `--signer-ed25519`.
     #[arg(long, value_name = "C_STRKEY", requires = "signer_ed25519")]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// C-strkey of the deployed verifier contract for a raw External genesis
     /// signer (escape hatch).
@@ -161,13 +161,13 @@ pub struct DeployCArgs {
         requires = "signer_key_data",
         group = "genesis_signer_source"
     )]
-    pub signer_external: Option<String>,
+    signer_external: Option<String>,
 
     /// Hex-encoded raw key-data for the raw External genesis signer.
     ///
     /// Required when `--signer-external` is supplied.
     #[arg(long, value_name = "HEX", requires = "signer_external")]
-    pub signer_key_data: Option<String>,
+    signer_key_data: Option<String>,
 
     /// Acknowledge that the genesis signer has no delegated (ed25519)
     /// fallback and the passkey/external authenticator is the sole signing
@@ -178,7 +178,7 @@ pub struct DeployCArgs {
     /// `smart-account rules create`'s external-only refusal). If omitted, the
     /// command is refused before any RPC or signing call.
     #[arg(long)]
-    pub accept_no_delegated_fallback: bool,
+    accept_no_delegated_fallback: bool,
 
     /// Name of the environment variable holding the deployer S-strkey.
     ///
@@ -186,30 +186,30 @@ pub struct DeployCArgs {
     /// The deployer G-strkey is derived from the S-strkey; the deployer account
     /// must be pre-funded.
     #[arg(long, value_name = "VAR", group = "deployer_group")]
-    pub deployer_secret_env: Option<String>,
+    deployer_secret_env: Option<String>,
 
     /// Use the connected Ledger hardware wallet as the deployer.
     ///
     /// Mutually exclusive with `--deployer-secret-env`.
     /// The Ledger device must have the Stellar app open.
     #[arg(long, group = "deployer_group")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// BIP-44 account index for Ledger derivation path (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 
     /// 32-byte salt in 64-char lowercase hex. Mutually exclusive with `--salt-random`.
     ///
     /// Used to re-deploy at a known C-strkey (migration / recovery flows). Must be
     /// exactly 64 hex characters (32 bytes).
     #[arg(long, value_name = "HEX64", group = "salt_group")]
-    pub salt_hex: Option<String>,
+    salt_hex: Option<String>,
 
     /// Profile supplying the network, endpoints, and wallet controls.
     /// The audit writer opens only when this flag is supplied.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Generate a fresh random 32-byte salt (default when `--salt-hex` is absent).
     ///
@@ -221,14 +221,14 @@ pub struct DeployCArgs {
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Base fee per operation in stroops, or `auto` / `auto:pNN` for `getFeeStats`
     /// automatic selection.
@@ -244,15 +244,15 @@ pub struct DeployCArgs {
     /// Soroban resource fee on top; the effective on-chain fee is always at least
     /// the simulated resource fee regardless of this value.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
-    pub fee: Option<String>,
+    fee: Option<String>,
 
     /// Submission timeout in seconds. Default: 60.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 
     /// Compute the derived C-strkey without any network access.
     ///
@@ -263,7 +263,7 @@ pub struct DeployCArgs {
     /// Primary interop-verification tool: the same deployer + salt re-derives
     /// the same C-strkey.
     #[arg(long)]
-    pub dry_run: bool,
+    dry_run: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -280,7 +280,7 @@ pub struct DeployCArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &DeployCArgs) -> i32 {
+pub(super) async fn run(args: &DeployCArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 

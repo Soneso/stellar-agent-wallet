@@ -63,28 +63,20 @@ use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name
 use crate::common::render::{escape_for_terminal, render_json};
 
 /// Arguments for `stellar-agent approve list`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve list
-/// stellar-agent approve list --profile myprofile --output table
-/// stellar-agent approve list --include-expired
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ListArgs {
+pub(super) struct ListArgs {
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 
     /// Include already-expired entries in `pending` and `resolved` instead of omitting them.
     #[arg(long = "include-expired")]
-    pub include_expired: bool,
+    include_expired: bool,
 }
 
 /// Success payload for the `approve list` JSON envelope.
@@ -123,7 +115,7 @@ fn is_tombstone(view: &PendingApprovalView) -> bool {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: ListArgs) -> i32 {
+pub(super) async fn run(args: ListArgs) -> i32 {
     // An invalid profile name is reported as JSON in every output format.
     let profile_name = match store_profile_name(args.profile.as_deref()) {
         Ok(name) => name,

@@ -562,7 +562,7 @@ pub(super) struct PreparedPolicy {
     /// The parsed document corresponding to `raw`.
     pub(super) document: toml_edit::DocumentMut,
     /// The owner the installation's pin names, when a pin exists.
-    pub(super) pinned_owner: Option<[u8; 32]>,
+    pinned_owner: Option<[u8; 32]>,
     pub(super) sequence: Option<i64>,
     pub(super) previous_sequence: Option<i64>,
     pub(super) warnings: Vec<String>,
@@ -1013,7 +1013,7 @@ pub(super) async fn sign_with_seed_text(
 /// truncate or corrupt the operator's body. `rename(2)` is atomic on a single
 /// host, mirroring the profile writer's approach
 /// (`stellar_agent_core::profile::migrate`).
-pub(crate) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+pub(super) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));

@@ -205,7 +205,7 @@ pub(crate) struct ReanchorData {
 /// # Panics
 ///
 /// Never panics.
-pub fn run(args: &ReanchorArgs) -> i32 {
+pub(super) fn run(args: &ReanchorArgs) -> i32 {
     run_with_dependencies(
         args,
         |name| {

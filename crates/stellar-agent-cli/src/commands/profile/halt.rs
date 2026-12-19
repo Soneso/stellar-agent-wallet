@@ -107,22 +107,22 @@ pub(crate) struct HaltArgs {
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    name: Option<String>,
 
     /// Profile to halt, flag form; an alternative to the positional `NAME`.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    profile: Option<String>,
 
     /// Why the profile is halted, recorded in the marker and the audit row.
     ///
     /// At most 128 characters, no control characters. Every refusal while
     /// the profile is halted repeats it. Examined after the profile loads.
     #[arg(long)]
-    pub(crate) reason: Option<String>,
+    reason: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub(crate) output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl HaltArgs {
@@ -142,15 +142,15 @@ pub(crate) struct ResumeArgs {
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    name: Option<String>,
 
     /// Profile to resume, flag form; an alternative to the positional `NAME`.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    profile: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub(crate) output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl ResumeArgs {
@@ -209,14 +209,14 @@ struct HaltCommandData {
 pub(super) struct HaltStateView {
     /// Whether agent actions on the profile refuse: a marker exists, valid or
     /// not.
-    pub(super) halted: bool,
+    halted: bool,
     /// The marker's timestamp, when a valid marker exists.
-    pub(super) halted_at: Option<String>,
+    halted_at: Option<String>,
     /// The marker's reason, when a valid marker carries one.
-    pub(super) halt_reason: Option<String>,
+    halt_reason: Option<String>,
     /// Why the marker cannot be read, when it exists and is not valid.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) halt_marker_error: Option<String>,
+    halt_marker_error: Option<String>,
 }
 
 impl From<&HaltState> for HaltStateView {
@@ -240,7 +240,7 @@ impl From<&HaltState> for HaltStateView {
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn run_halt(args: &HaltArgs) -> i32 {
+pub(super) fn run_halt(args: &HaltArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {
@@ -321,7 +321,7 @@ pub(crate) fn run_halt(args: &HaltArgs) -> i32 {
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn run_resume(args: &ResumeArgs) -> i32 {
+pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {

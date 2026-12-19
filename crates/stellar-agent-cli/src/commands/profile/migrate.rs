@@ -59,13 +59,13 @@ use crate::common::render;
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
-pub struct MigrateArgs {
+pub(crate) struct MigrateArgs {
     /// Profile name to migrate, positional form.
     ///
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub name: Option<String>,
+    name: Option<String>,
 
     /// Profile name to migrate, flag form; an alternative to the positional
     /// `NAME`.
@@ -73,7 +73,7 @@ pub struct MigrateArgs {
     /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 }
 
 impl MigrateArgs {
@@ -87,7 +87,7 @@ impl MigrateArgs {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum MigrateResult {
+enum MigrateResult {
     /// The profile was already at the current version; no file was written.
     NoOp {
         /// The current (already-latest) version.
@@ -111,7 +111,7 @@ pub enum MigrateResult {
 /// # Panics
 ///
 /// Never panics.
-pub fn run(args: &MigrateArgs) -> i32 {
+pub(super) fn run(args: &MigrateArgs) -> i32 {
     let profile_dir = match default_profile_dir() {
         Ok(d) => d,
         Err(err) => {

@@ -40,7 +40,7 @@ use crate::common::profile_access::{
 /// The profile field an owner refusal of `profile rotate-counterparty-key` and
 /// `counterparty rotate-hmac-key` names; both write the key at that field's
 /// coordinate.
-pub(crate) const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key_id";
+const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key_id";
 
 /// Refuses a blank or whitespace-only `--reason` with `validation.reason_empty`.
 pub(super) fn validate_nonblank_reason(reason: &str) -> Result<(), Envelope<()>> {

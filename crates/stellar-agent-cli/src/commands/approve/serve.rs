@@ -71,7 +71,7 @@ use stellar_agent_loopback_http::brand::PageIdentity;
 
 /// Whether the server attempts a best-effort OS toast when the queue grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum NotifyMode {
+enum NotifyMode {
     /// Attempt an OS toast (rate-limited) on a count increase.
     On,
     /// Never attempt an OS toast.
@@ -79,47 +79,39 @@ pub enum NotifyMode {
 }
 
 /// Arguments for `stellar-agent approve serve`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve serve
-/// stellar-agent approve serve --profile myprofile --port 7823 --bell
-/// stellar-agent approve serve --no-open --notify off
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ServeArgs {
+pub(super) struct ServeArgs {
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// TCP port to bind on `127.0.0.1` (default: `0`, an OS-assigned port).
     /// A protected profile binds it on `127.0.0.1` and `[::1]`, so it must be
     /// free on both.
     #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
-    pub port: u16,
+    port: u16,
 
     /// Do not open the bootstrap URL in a browser; only print it.
     /// A protected local server refuses this flag; use `--open-by-operator` there.
     #[arg(long = "no-open")]
-    pub no_open: bool,
+    no_open: bool,
 
     /// Print the local protected ceremony URL for the operator to open.
     #[arg(long, conflicts_with_all = ["remote", "no_open"])]
-    pub open_by_operator: bool,
+    open_by_operator: bool,
 
     /// OS toast notifications on queue growth: `on` (default) or `off`.
     #[arg(long = "notify", value_enum, default_value_t = NotifyMode::On)]
-    pub notify: NotifyMode,
+    notify: NotifyMode,
 
     /// Emit a terminal bell with each queue-growth notice.
     #[arg(long = "bell")]
-    pub bell: bool,
+    bell: bool,
 
     /// Load the inbox with expired entries shown by default.
     #[arg(long = "include-expired")]
-    pub include_expired: bool,
+    include_expired: bool,
 
     /// Bind the network-exposed, TLS-protected remote-approval surface
     /// instead of the loopback approval-inbox server.
@@ -132,7 +124,7 @@ pub struct ServeArgs {
     /// are ignored in this mode (the remote surface has its own bind address
     /// from the profile config and no browser auto-launch).
     #[arg(long = "remote")]
-    pub remote: bool,
+    remote: bool,
 
     /// Explicit consent to expose the approve/reject surface beyond
     /// loopback. Required (together with the profile's `[remote_approval]`
@@ -140,7 +132,7 @@ pub struct ServeArgs {
     /// consent-flag pattern used for other risky-write exceptions elsewhere
     /// in this CLI.
     #[arg(long = "confirm-remote-exposure")]
-    pub confirm_remote_exposure: bool,
+    confirm_remote_exposure: bool,
 }
 
 /// Runs `stellar-agent approve serve`.
@@ -151,7 +143,7 @@ pub struct ServeArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: ServeArgs) -> i32 {
+pub(super) async fn run(args: ServeArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 

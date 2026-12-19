@@ -107,27 +107,20 @@ use crate::common::profile_access::{load_profile_reconciled, profile_access_enve
 use crate::common::{render, resolve_profile_name};
 
 /// Arguments for `stellar-agent approve --id <nonce> --profile <name>`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve --id ABCxyzNonce --profile <name>
-/// stellar-agent approve --id ABCxyzNonce --profile myprofile --yes
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct RunArgs {
+pub(crate) struct RunArgs {
     /// Print the local protected presence URL for the operator to open.
     /// A standard profile or signed-origin selection refuses this flag.
     #[arg(long, conflicts_with = "yes")]
-    pub open_by_operator: bool,
+    pub(crate) open_by_operator: bool,
     /// Approval nonce as printed in the MCP simulate response.
     #[arg(long = "id", value_name = "NONCE", allow_hyphen_values = true)]
-    pub id: Option<String>,
+    pub(crate) id: Option<String>,
 
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Non-interactive approval on standard testnet (for scripting and tests).
     ///
@@ -145,7 +138,7 @@ pub struct RunArgs {
     /// in a controlled, trusted environment. It is refused on a protected
     /// profile.
     #[arg(long = "yes")]
-    pub yes: bool,
+    pub(crate) yes: bool,
 }
 
 /// Success payload for the `approve --id <nonce> --profile <name>` JSON envelope.
@@ -235,7 +228,7 @@ fn missing_id_refusal() -> WalletError {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: RunArgs) -> i32 {
+pub(crate) async fn run(args: RunArgs) -> i32 {
     let nonce = match &args.id {
         Some(n) if !n.is_empty() => n.clone(),
         _ => {

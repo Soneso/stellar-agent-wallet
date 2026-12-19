@@ -4,33 +4,33 @@
 //!
 //! - [`create`]: create a new Stellar account on-chain via sponsored
 //!   `CreateAccount` op or via Friendbot (testnet only).
-//! - [`deploy_c`]: deploy a new OpenZeppelin smart-account (C-account)
+//! - `deploy_c`: deploy a new OpenZeppelin smart-account (C-account)
 //!   contract instance via Soroban `CreateContractV2`.
 //!
 //! # Dispatch
 //!
-//! [`AccountsArgs`] is a `clap` [`Args`] struct with a nested [`AccountsSubcommand`]
+//! `AccountsArgs` is a `clap` [`Args`] struct with a nested `AccountsSubcommand`
 //! enum. The top-level [`crate::async_main`] function routes `Commands::Accounts(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! to `run`, which delegates to the appropriate subcommand handler.
 
 pub mod create;
-pub mod deploy_c;
+mod deploy_c;
 
 use clap::{Args, Subcommand};
 
 /// Arguments for the `accounts` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct AccountsArgs {
+pub(crate) struct AccountsArgs {
     /// The accounts subcommand to run.
     #[command(subcommand)]
-    pub subcommand: AccountsSubcommand,
+    subcommand: AccountsSubcommand,
 }
 
 /// Subcommands of `stellar-agent accounts`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum AccountsSubcommand {
+enum AccountsSubcommand {
     /// Create a new Stellar account on-chain.
     ///
     /// Supports two mutually-exclusive modes:
@@ -69,7 +69,7 @@ pub enum AccountsSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &AccountsArgs) -> i32 {
+pub(crate) async fn run(args: &AccountsArgs) -> i32 {
     match &args.subcommand {
         AccountsSubcommand::Create(create_args) => create::run(create_args).await,
         AccountsSubcommand::DeployC(args) => deploy_c::run(args).await,
