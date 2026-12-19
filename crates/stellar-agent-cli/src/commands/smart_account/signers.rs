@@ -5,15 +5,15 @@
 //!
 //! # Subcommands
 //!
-//! - [`ListArgs`], `smart-account signers list`: reads the on-chain signer set;
+//! - `smart-account signers list`: reads the on-chain signer set;
 //!   writes a `SaSignerSetBaselinedV2` audit row if no prior baseline exists,
 //!   and otherwise reports how the chain compares with it.
-//! - [`RefreshArgs`], `smart-account signers refresh`: compares the chain with
+//! - `smart-account signers refresh`: compares the chain with
 //!   the baseline and writes a new `SaSignerSetBaselinedV2` row (programmatic
 //!   re-anchor after intentional out-of-band mutation, and the one-time upgrade
 //!   of a version 1 baseline); a changed or incomparable set needs
 //!   `--accept-divergence`.
-//! - [`AddArgs`], `smart-account signers add`: adds one signer via OZ
+//! - `smart-account signers add`: adds one signer via OZ
 //!   `add_signer` and emits `SaSignerAddedV2`. Four signer-source flags are exclusive:
 //!   - `--signer-delegated <G-strkey>`: ed25519 delegated signer.
 //!   - `--signer-external <verifier-C-strkey> --signer-key-data <hex>`:
@@ -22,15 +22,15 @@
 //!     the credential store and `VerifierRegistry`.
 //!   - `--signer-ed25519 <64-hex-pubkey>`: External Ed25519 signer using the
 //!     registered verifier, or an explicit `--verifier`.
-//! - [`RemoveArgs`], `smart-account signers remove`: removes a signer by id
+//! - `smart-account signers remove`: removes a signer by id
 //!   and emits `SaSignerRemovedV2`. An unreachable threshold refuses with `safe_ordering_hint`.
-//! - [`SetThresholdArgs`], `smart-account signers set-threshold`: changes the
+//! - `smart-account signers set-threshold`: changes the
 //!   simple-threshold value and emits `SaThresholdChangedV2`.
-//! - [`BatchAddArgs`], `smart-account signers batch-add`: adds multiple signers
+//! - `smart-account signers batch-add`: adds multiple signers
 //!   and emits one `SaSignerAddedV2` row per signer.
-//! - [`SetWeightedThresholdArgs`], `smart-account signers set-weighted-threshold`:
+//! - `smart-account signers set-weighted-threshold`:
 //!   changes a weighted-threshold value.
-//! - [`SetSignerWeightArgs`], `smart-account signers set-signer-weight`:
+//! - `smart-account signers set-signer-weight`:
 //!   changes one signer's weight.
 //!
 //! # Signer-source modes (mirror of `smart-account rules`)
@@ -152,16 +152,16 @@ fn enforce_add_signer_cap(attempted: u32) -> Result<(), ValidationError> {
 /// Arguments for the `smart-account signers` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct SignersArgs {
+pub(crate) struct SignersArgs {
     /// The signers subcommand to run.
     #[command(subcommand)]
-    pub subcommand: SignersSubcommand,
+    subcommand: SignersSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account signers`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum SignersSubcommand {
+enum SignersSubcommand {
     /// List the on-chain signer set for a context rule.
     ///
     /// Reads the signer set through both RPC endpoints, which must agree.
@@ -263,7 +263,7 @@ pub enum SignersSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &SignersArgs) -> i32 {
+pub(super) async fn run(args: &SignersArgs) -> i32 {
     match &args.subcommand {
         SignersSubcommand::List(a) => list_run(a).await,
         SignersSubcommand::Refresh(a) => refresh_run(a).await,
@@ -290,48 +290,48 @@ pub async fn run(args: &SignersArgs) -> i32 {
 #[command(
     override_usage = "stellar-agent smart-account signers list [OPTIONS] --account <C_STRKEY> --rule-id <U32>"
 )]
-pub struct ListArgs {
+struct ListArgs {
     /// Smart-account contract C-strkey to query.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to query.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// An existing account to use as the source of the read simulations
     /// (`get_context_rule`, and `get_threshold` on a rule with a
     /// simple-threshold policy). When absent, the simulations use a sentinel
     /// source and no account is fetched. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers list`.
@@ -341,28 +341,28 @@ pub struct ListArgs {
 /// the first baseline, otherwise `matched`, `diverged` or `not_comparable` (a
 /// version 1 baseline the chain state has no version 1 form for).
 #[derive(Debug, Serialize)]
-pub struct ListResult {
+struct ListResult {
     /// Smart-account C-strkey (caller-supplied; not fetched from chain).
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Number of signers in the rule.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Threshold of the rule's simple-threshold policy; `null` when the rule
     /// has none.
-    pub threshold: Option<u32>,
+    threshold: Option<u32>,
     /// Snapshot version of the observed set.
-    pub snapshot_version: u8,
+    snapshot_version: u8,
     /// Signer IDs (parallel to `signer_kinds` and `signer_summaries`).
-    pub signer_ids: Vec<u32>,
+    signer_ids: Vec<u32>,
     /// Signer-kind labels (parallel to `signer_ids`): `delegated_ed25519`,
     /// `external` (a passkey signer included) or `delegated_contract`.
-    pub signer_kinds: Vec<String>,
+    signer_kinds: Vec<String>,
     /// Signer identity summaries of first-8 hex projections (parallel to
     /// `signer_ids`).
-    pub signer_summaries: Vec<String>,
+    signer_summaries: Vec<String>,
     /// How the observation compared with the prior state row.
-    pub baseline: PreviousBaseline,
+    baseline: PreviousBaseline,
 }
 
 /// The signer count and simple threshold of a signer-set view.
@@ -508,21 +508,21 @@ async fn list_run(args: &ListArgs) -> i32 {
 /// signer and accepts a mainnet profile.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct RefreshArgs {
+struct RefreshArgs {
     /// Smart-account contract C-strkey to baseline.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to baseline.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Record the chain state even when it differs from the rule's audit-log
     /// baseline, or when a version 1 baseline cannot be compared with it.
     /// Without this flag such a refresh writes the divergence row (for a
     /// differing set) and refuses with `sa.signer_set_diverged`.
     #[arg(long)]
-    pub accept_divergence: bool,
+    accept_divergence: bool,
 
     /// Opt-in to pinning a live verifier that is mutable: it has an admin /
     /// owner storage key, or its executable is an owner-managed external
@@ -537,7 +537,7 @@ pub struct RefreshArgs {
     /// carrying the rule id. The flag does not admit an unpinnable instance
     /// (`sa.contract_instance_unsupported`).
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to pinning a live verifier whose wasm hash is outside the
     /// verifier allowlist.
@@ -547,63 +547,63 @@ pub struct RefreshArgs {
     /// this flag is set, in which case the refresh pins it and the audit log
     /// emits `SaUnknownContractOverride` carrying the rule id.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// An existing account to use as the source of the read simulations
     /// (`get_context_rule`, and `get_threshold` on a rule with a
     /// simple-threshold policy). When absent, the simulations use a sentinel
     /// source and no account is fetched. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers refresh`.
 #[derive(Debug, Serialize)]
-pub struct RefreshResult {
+struct RefreshResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Number of signers in the rule at refresh time.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Threshold of the rule's simple-threshold policy at refresh time;
     /// `null` when the rule has none.
-    pub threshold: Option<u32>,
+    threshold: Option<u32>,
     /// Snapshot version of the recorded baseline.
-    pub snapshot_version: u8,
+    snapshot_version: u8,
     /// How the chain compared with the baseline the refresh replaced:
     /// `none`, `matched`, `diverged` or `not_comparable`.
-    pub previous_baseline: PreviousBaseline,
+    previous_baseline: PreviousBaseline,
     /// Whether the refresh pinned the live verifier of a pin record that
     /// pinned no verifier while the rule held `External` signers.
-    pub verifier_pinned: bool,
+    verifier_pinned: bool,
 }
 
 /// Builds the `signers refresh` envelope from the recorded view, its
@@ -770,14 +770,14 @@ async fn refresh_run(args: &RefreshArgs) -> i32 {
         .required(true)
         .multiple(false))
 )]
-pub struct AddArgs {
+struct AddArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to add the signer to.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// G-strkey of the delegated ed25519 signer to add.
     ///
@@ -789,7 +789,7 @@ pub struct AddArgs {
         value_name = "G_STRKEY",
         group = "new_signer_source"
     )]
-    pub signer_delegated: Option<String>,
+    signer_delegated: Option<String>,
 
     /// C-strkey of the deployed verifier contract for an external signer.
     ///
@@ -802,7 +802,7 @@ pub struct AddArgs {
         requires = "signer_key_data",
         group = "new_signer_source"
     )]
-    pub signer_external: Option<String>,
+    signer_external: Option<String>,
 
     /// Hex-encoded raw key-data for an external signer.
     ///
@@ -812,7 +812,7 @@ pub struct AddArgs {
         value_name = "HEX",
         requires = "signer_external"
     )]
-    pub signer_key_data: Option<String>,
+    signer_key_data: Option<String>,
 
     /// Credential name from the local passkeys registry to add as a WebAuthn
     /// signer.
@@ -827,7 +827,7 @@ pub struct AddArgs {
         value_name = "CREDENTIAL_NAME",
         group = "new_signer_source"
     )]
-    pub signer_webauthn: Option<String>,
+    signer_webauthn: Option<String>,
 
     /// 64-hex-character raw Ed25519 public key of a first-class external signer.
     ///
@@ -845,7 +845,7 @@ pub struct AddArgs {
         value_name = "HEX_PUBKEY_64",
         group = "new_signer_source"
     )]
-    pub signer_ed25519: Option<String>,
+    signer_ed25519: Option<String>,
 
     /// Ed25519 verifier contract C-strkey override for `--signer-ed25519`.
     ///
@@ -856,7 +856,7 @@ pub struct AddArgs {
         value_name = "C_STRKEY",
         requires = "signer_ed25519"
     )]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Opt-in to pinning a new verifier that is mutable: it has an admin /
     /// owner storage key, or its executable is an owner-managed external
@@ -871,7 +871,7 @@ pub struct AddArgs {
     /// the rule id. The flag does not admit an unpinnable instance
     /// (`sa.contract_instance_unsupported`).
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to pinning a new verifier whose wasm hash is outside the
     /// verifier allowlist.
@@ -881,58 +881,58 @@ pub struct AddArgs {
     /// this flag is set, in which case the add proceeds and the audit log
     /// emits `SaUnknownContractOverride` carrying the rule id.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Profile name for audit-log path resolution and credential store lookup
     /// (used by `--signer-webauthn`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers add`.
 #[derive(Debug, Serialize)]
-pub struct AddResult {
+struct AddResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain ID assigned to the new signer.
-    pub new_signer_id: u32,
+    new_signer_id: u32,
     /// Human-readable signer-source type label.
     ///
     /// One of `"delegated"`, `"external"`, `"webauthn"`, or `"ed25519"`.
-    pub signer_source: String,
+    signer_source: String,
     /// Display string for the added signer (G-strkey for delegated; verifier
     /// C-strkey for external/webauthn; redacted to first-5-last-5 for
     /// external/webauthn in log output, but full value returned to the caller
     /// for confirmation).
-    pub new_signer: String,
+    new_signer: String,
 }
 
 async fn add_run(args: &AddArgs) -> i32 {
@@ -1067,59 +1067,59 @@ async fn add_run(args: &AddArgs) -> i32 {
 /// to obtain the current signer IDs.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct RemoveArgs {
+struct RemoveArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID from which to remove the signer.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// On-chain signer ID to remove (from `smart-account signers list`).
     #[arg(long = "signer-id", value_name = "U32", required = true)]
-    pub signer_id: u32,
+    signer_id: u32,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers remove`.
 #[derive(Debug, Serialize)]
-pub struct RemoveResult {
+struct RemoveResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The signer ID that was removed.
-    pub removed_signer_id: u32,
+    removed_signer_id: u32,
 }
 
 async fn remove_run(args: &RemoveArgs) -> i32 {
@@ -1172,18 +1172,18 @@ async fn remove_run(args: &RemoveArgs) -> i32 {
 /// `sa.threshold_policy_identification_failed`).
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetThresholdArgs {
+struct SetThresholdArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID whose threshold to change.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New threshold value (`1 <= new_threshold <= signer_count`).
     #[arg(long = "new-threshold", value_name = "U32", required = true)]
-    pub new_threshold: u32,
+    new_threshold: u32,
 
     /// Profile name for audit-log path resolution.
     ///
@@ -1191,45 +1191,45 @@ pub struct SetThresholdArgs {
     /// `auth_rule_ids = vec![rule_id]`; there is no supported override path at
     /// this CLI surface.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers set-threshold` and
 /// `smart-account signers set-weighted-threshold`.
 #[derive(Debug, Serialize)]
-pub struct SetThresholdResult {
+struct SetThresholdResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The new threshold value that was applied.
-    pub new_threshold: u32,
+    new_threshold: u32,
 }
 
 impl_read_args_view!(ListArgs);
@@ -1283,18 +1283,18 @@ async fn set_threshold_run(args: &SetThresholdArgs) -> i32 {
 /// Arguments for `smart-account signers set-weighted-threshold`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetWeightedThresholdArgs {
+struct SetWeightedThresholdArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID whose weighted-threshold policy to change.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New threshold value.
     #[arg(long = "new-threshold", value_name = "U32", required = true)]
-    pub new_threshold: u32,
+    new_threshold: u32,
 
     /// Auth rule-id whose signers authorise this update. Default: `--rule-id`
     /// (a weighted policy commonly sits on a Default-scoped rule that
@@ -1303,37 +1303,37 @@ pub struct SetWeightedThresholdArgs {
     /// validate the `execute` auth context (mirrors the `set-spending-limit`
     /// lesson: a scoped target rule can never authorize its own retune).
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 impl_common_args_view!(SetWeightedThresholdArgs);
@@ -1399,18 +1399,18 @@ async fn set_weighted_threshold_run(args: &SetWeightedThresholdArgs) -> i32 {
         .required(true)
         .multiple(false))
 )]
-pub struct SetSignerWeightArgs {
+struct SetSignerWeightArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID whose weighted-threshold policy to change.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New weight value for the target signer.
     #[arg(long = "new-weight", value_name = "U32", required = true)]
-    pub new_weight: u32,
+    new_weight: u32,
 
     /// G-strkey of the TARGET delegated signer.
     #[arg(
@@ -1418,7 +1418,7 @@ pub struct SetSignerWeightArgs {
         value_name = "G_STRKEY",
         group = "target_signer_source"
     )]
-    pub signer_delegated: Option<String>,
+    signer_delegated: Option<String>,
 
     /// C-strkey of the TARGET signer's verifier contract (raw escape hatch).
     #[arg(
@@ -1427,7 +1427,7 @@ pub struct SetSignerWeightArgs {
         requires = "signer_key_data",
         group = "target_signer_source"
     )]
-    pub signer_external: Option<String>,
+    signer_external: Option<String>,
 
     /// Hex-encoded raw key-data for the TARGET external signer.
     #[arg(
@@ -1435,7 +1435,7 @@ pub struct SetSignerWeightArgs {
         value_name = "HEX",
         requires = "signer_external"
     )]
-    pub signer_key_data: Option<String>,
+    signer_key_data: Option<String>,
 
     /// Credential name of the TARGET WebAuthn signer.
     #[arg(
@@ -1443,7 +1443,7 @@ pub struct SetSignerWeightArgs {
         value_name = "CREDENTIAL_NAME",
         group = "target_signer_source"
     )]
-    pub signer_webauthn: Option<String>,
+    signer_webauthn: Option<String>,
 
     /// 64-hex-character raw Ed25519 public key of the TARGET first-class
     /// external signer.
@@ -1452,7 +1452,7 @@ pub struct SetSignerWeightArgs {
         value_name = "HEX_PUBKEY_64",
         group = "target_signer_source"
     )]
-    pub signer_ed25519: Option<String>,
+    signer_ed25519: Option<String>,
 
     /// Ed25519 verifier contract C-strkey override for `--signer-ed25519`.
     #[arg(
@@ -1460,53 +1460,53 @@ pub struct SetSignerWeightArgs {
         value_name = "C_STRKEY",
         requires = "signer_ed25519"
     )]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Auth rule-id whose signers authorise this update. Default: `--rule-id`.
     /// See `set-weighted-threshold` for the scoped-rule override rationale.
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 
     /// Profile name for audit-log path resolution and credential store lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers set-signer-weight`.
 #[derive(Debug, Serialize)]
-pub struct SetSignerWeightResult {
+struct SetSignerWeightResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The new weight value that was applied.
-    pub new_weight: u32,
+    new_weight: u32,
 }
 
 impl_common_args_view!(SetSignerWeightArgs);
@@ -1583,87 +1583,87 @@ async fn set_signer_weight_run(args: &SetSignerWeightArgs) -> i32 {
 /// single-select semantics — this is an additive verb for the batch case.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct BatchAddArgs {
+struct BatchAddArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to add signers to.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// One delegated (ed25519) signer G-strkey per occurrence. Repeatable.
     #[arg(long = "signer-delegated", value_name = "G_STRKEY",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_delegated: Vec<String>,
+    signer_delegated: Vec<String>,
 
     /// One WebAuthn passkey credential name per occurrence. Repeatable.
     #[arg(long = "signer-webauthn", value_name = "CREDENTIAL_NAME",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_webauthn: Vec<String>,
+    signer_webauthn: Vec<String>,
 
     /// One first-class Ed25519 external signer (64-hex pubkey) per
     /// occurrence. Repeatable. Uses `--verifier` (if given) or the
     /// network's registered Ed25519 verifier for ALL entries in this flag.
     #[arg(long = "signer-ed25519", value_name = "HEX_PUBKEY_64",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_ed25519: Vec<String>,
+    signer_ed25519: Vec<String>,
 
     /// Ed25519 verifier contract C-strkey override for `--signer-ed25519`
     /// entries.
     #[arg(long = "verifier", value_name = "C_STRKEY")]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Same as `--accept-mutable-verifier` on `smart-account signers add`,
     /// for every new verifier the batch pins.
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Same as `--accept-unknown-verifier` on `smart-account signers add`,
     /// for every new verifier the batch pins.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Profile name for audit-log path resolution and credential store lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 }
 
 /// Result envelope for `smart-account signers batch-add`.
 #[derive(Debug, Serialize)]
-pub struct BatchAddResult {
+struct BatchAddResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain IDs assigned to the new signers, in the order supplied.
-    pub new_signer_ids: Vec<u32>,
+    new_signer_ids: Vec<u32>,
 }
 
 impl_common_args_view!(BatchAddArgs);
@@ -2171,7 +2171,7 @@ impl SignersArgs {
     /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             SignersSubcommand::List(a) => a.profile.as_deref(),
             SignersSubcommand::Refresh(a) => a.profile.as_deref(),

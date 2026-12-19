@@ -322,7 +322,7 @@ pub struct MigrateVerifierResult {
     pub request_id: String,
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
-    /// Mirrors the `chain_id` field on `VerifyPinsResult`.
+    /// Matches the `chain_id` in the `smart-account rules verify-pins` response.
     pub chain_id: String,
     /// Operator advisories.
     ///
