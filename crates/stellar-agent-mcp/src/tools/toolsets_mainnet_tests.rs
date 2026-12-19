@@ -6623,6 +6623,9 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
             now + 10_000,
         ));
+        let policy = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+            now + 10_000,
+        );
         let advance = Arc::downgrade(&clock);
         let hook_store = run.f.server.window_store.clone();
         let hook_profile = run.f.server.security_profile().clone();
@@ -6642,6 +6645,9 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             }
         });
         let refused = run.commit_route(commit.clone(), first_toolset).await;
+        // The RPC hook moves the network clock on another thread; the policy
+        // override must move on this test thread before its next evaluation.
+        policy.set(now + 3_600_000);
         run.oracle_control.clear();
         assert_eq!(
             refused["error"]["code"], "network.mainnet_authorization_refused",
@@ -6654,6 +6660,11 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             "not_sent"
         );
         clock.set(
+            now + 3_600_000
+                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+                + 60_000,
+        );
+        policy.set(
             now + 3_600_000
                 + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
                 + 60_000,
@@ -6677,7 +6688,7 @@ async fn public_toolset_tombstone_replay_is_status_only() {
                 before
             );
         }
-        drop(clock);
+        drop((clock, policy));
         let mut independent = Tool::Pay.prepare_args(&run.f);
         independent["memo_id"] = 7.into();
         let prepared = run.invoke("stellar_pay", independent.clone()).await;
@@ -6721,16 +6732,17 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
-        let clock = stellar_agent_network::clock::set_now_ms_for_test(
-            now_unix_ms().unwrap()
-                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
-                + 60_000,
-        );
+        let now = now_unix_ms().unwrap()
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000;
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let policy =
+            stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
         assert!(
             !status.view(&id).unwrap().unwrap().compacted,
             "a post-claim NotSent keeps unresolved pair material and must not compact"
         );
-        drop(clock);
+        drop((clock, policy));
         let mut blocked = Tool::Pay.prepare_args(&run.f);
         blocked["memo_id"] = 9.into();
         let prep_blocked = run.invoke("stellar_pay", blocked.clone()).await;
@@ -7358,6 +7370,8 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
     run.grant(DESTINATIONS[0].0);
     let base_ms = now_unix_ms().unwrap();
     let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+    let policy =
+        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(base_ms);
     run.control
         .clock_secs
         .store(base_ms / 1_000, Ordering::SeqCst);
@@ -7371,6 +7385,7 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
     assert_eq!(a_prep["ok"], true, "{a_prep}");
 
     clock.set(base_ms + 5_000);
+    policy.set(base_ms + 5_000);
     run.control
         .clock_secs
         .store((base_ms + 5_000) / 1_000, Ordering::SeqCst);
@@ -7439,7 +7454,7 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
         .unwrap()
         .unwrap();
     assert_eq!(b_view.attempts, 0);
-    drop(clock);
+    drop((clock, policy));
 }
 
 /// Synchronized concurrent toolset payment commit vs direct payment commit at
@@ -7570,6 +7585,8 @@ async fn toolset_primary_success_sequence_counterexample() {
     run.grant(DESTINATIONS[0].0);
     let base_ms = now_unix_ms().unwrap() + 5_000;
     let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+    let policy =
+        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(base_ms);
     run.control
         .clock_secs
         .store(base_ms / 1_000, Ordering::SeqCst);
@@ -7633,6 +7650,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     // 4. Real agreeing inclusion via stellar_transaction_status at due time projects A & frees pair.
     let due_secs = a_max_time + 6;
     clock.set(due_secs * 1_000);
+    policy.set(due_secs * 1_000);
     run.control.clock_secs.store(due_secs, Ordering::SeqCst);
     run.oracle_control
         .clock_secs
@@ -7686,6 +7704,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     *run.oracle_control.transaction_override.lock().unwrap() = None;
     let now_ms = now_unix_ms().unwrap() + 5_000;
     clock.set(now_ms);
+    policy.set(now_ms);
     run.control
         .clock_secs
         .store(now_ms / 1_000, Ordering::SeqCst);
@@ -7702,5 +7721,5 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(b3_ok["ok"], true, "{b3_ok}");
     assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 2);
     assert_eq!(run.control.sent().len(), 2);
-    drop(clock);
+    drop((clock, policy));
 }
