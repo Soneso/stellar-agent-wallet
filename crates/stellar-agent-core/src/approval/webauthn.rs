@@ -170,39 +170,6 @@ pub fn pre_verify_assertion(
     signature_compact: &[u8; 64],
     rp_id_hash: &[u8; 32],
 ) -> Result<(), WebAuthnAssertionError> {
-    pre_verify_assertion_with(
-        challenge,
-        pubkey_uncompressed,
-        authenticator_data,
-        client_data_json,
-        signature_compact,
-        rp_id_hash,
-        verify_es256,
-    )
-}
-
-/// [`pre_verify_assertion`] with the ES256 check of step 7 supplied by the
-/// caller.
-///
-/// `verify_signature` receives the public key, the signed data
-/// `authenticator_data || SHA-256(client_data_json)` (unhashed; the verifier
-/// applies SHA-256), and the compact signature, and returns whether the
-/// signature verifies. Steps 1 to 6 run here before it is called.
-///
-/// # Errors
-///
-/// The [`WebAuthnAssertionError`] of the first step that fails, and
-/// [`WebAuthnAssertionError::SignatureInvalid`] when `verify_signature`
-/// returns `false`.
-fn pre_verify_assertion_with(
-    challenge: &[u8; 32],
-    pubkey_uncompressed: &[u8; 65],
-    authenticator_data: &[u8],
-    client_data_json: &[u8],
-    signature_compact: &[u8; 64],
-    rp_id_hash: &[u8; 32],
-    verify_signature: impl FnOnce(&[u8; 65], &[u8], &[u8; 64]) -> bool,
-) -> Result<(), WebAuthnAssertionError> {
     let client_data: ClientDataFields = serde_json::from_slice(client_data_json)
         .map_err(|_| WebAuthnAssertionError::MalformedClientDataJson)?;
     if client_data.type_field != "webauthn.get" {
@@ -230,7 +197,7 @@ fn pre_verify_assertion_with(
     let mut signed = Vec::with_capacity(authenticator_data.len() + 32);
     signed.extend_from_slice(authenticator_data);
     signed.extend_from_slice(&Sha256::digest(client_data_json));
-    if verify_signature(pubkey_uncompressed, &signed, signature_compact) {
+    if verify_es256(pubkey_uncompressed, &signed, signature_compact) {
         Ok(())
     } else {
         Err(WebAuthnAssertionError::SignatureInvalid)
@@ -571,8 +538,9 @@ mod tests {
         );
     }
 
-    /// A signature over other authenticator data fails, and a public key that
-    /// is not a curve point fails the same step.
+    /// A signature over other authenticator data or other `clientDataJSON`
+    /// bytes fails, and a public key that is not a curve point fails the same
+    /// step.
     #[test]
     fn pre_verify_binds_the_signed_bytes_and_the_key() {
         let client_data = valid_client_data("webauthn.get");
@@ -589,7 +557,23 @@ mod tests {
             ),
             Err(WebAuthnAssertionError::SignatureInvalid)
         );
-        let (_, sig) = sign_fixture(&auth_data, &client_data);
+        let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
+        let other_origin = String::from_utf8(client_data.clone())
+            .unwrap()
+            .replace("https://example.com", "https://other.example")
+            .into_bytes();
+        assert_ne!(other_origin, client_data);
+        assert_eq!(
+            pre_verify_assertion(
+                &CHALLENGE,
+                &pubkey,
+                &auth_data,
+                &other_origin,
+                &sig,
+                &RP_ID_HASH
+            ),
+            Err(WebAuthnAssertionError::SignatureInvalid)
+        );
         let mut off_curve = [0u8; 65];
         off_curve[0] = 4;
         off_curve[64] = 1;
@@ -624,32 +608,6 @@ mod tests {
             verify_with(&CHALLENGE, &auth_data, &client_data, &RP_ID_HASH, None),
             Err(WebAuthnAssertionError::MalformedClientDataJson)
         );
-    }
-
-    /// The caller-supplied ES256 check receives the key, the unhashed signed
-    /// data and the signature, and its answer decides step 7.
-    #[test]
-    fn supplied_signature_check_receives_the_signed_data() {
-        let client_data = valid_client_data("webauthn.get");
-        let auth_data = make_auth_data(AUTH_DATA_FLAGS);
-        let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
-        let mut expected = auth_data.clone();
-        expected.extend_from_slice(&Sha256::digest(&client_data));
-        let result = pre_verify_assertion_with(
-            &CHALLENGE,
-            &pubkey,
-            &auth_data,
-            &client_data,
-            &sig,
-            &RP_ID_HASH,
-            |key, signed, signature| {
-                assert_eq!(key, &pubkey);
-                assert_eq!(signed, expected.as_slice());
-                assert_eq!(signature, &sig);
-                false
-            },
-        );
-        assert_eq!(result, Err(WebAuthnAssertionError::SignatureInvalid));
     }
 
     #[test]

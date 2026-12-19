@@ -146,8 +146,8 @@ pub trait Signer: Send + Sync {
     /// The call sites are the smart-account entry assemblers in
     /// `stellar_agent_smart_account::managers::auth_entry`:
     /// `complete_authorization_entry`,
-    /// `complete_authorization_entry_multi_signer`, and the mixed-signer
-    /// collector `collect_mixed_signer_entries`.
+    /// `complete_authorization_entry_multi_signer`, and the external-Ed25519
+    /// collector `collect_external_ed25519_entries`.
     ///
     /// # Errors
     ///

@@ -157,28 +157,35 @@ fn count_emit_sites(workspace: &Path, file_path: &str) -> usize {
     let lines: Vec<_> = contents.lines().collect();
     lines[..test_module_cut(&lines)]
         .iter()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            // Skip rustdoc + line comments + block-comment continuations.
-            if trimmed.starts_with("//") || trimmed.starts_with("*") {
-                return false;
-            }
-            // Constructor-shape match: variant + opening brace, AND the
-            // closing brace is on a DIFFERENT line. Real emit sites are
-            // multi-line struct expressions; destructuring patterns
-            // (`Err(SaError::NetworkRpcDivergence { rule_id: 1, .. })`) and
-            // the doc-link form (`[SaError::NetworkRpcDivergence]`) close
-            // on the same line and are filtered out.
-            line.contains("SaError::NetworkRpcDivergence {")
-                && !line.contains("})")
-                && !line.contains(", ..")
-        })
+        .filter(|line| is_emit_site(line))
         .count()
+}
+
+/// Whether `line` constructs `SaError::NetworkRpcDivergence` outside a comment.
+fn is_emit_site(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    // Skip rustdoc + line comments + block-comment continuations.
+    if trimmed.starts_with("//") || trimmed.starts_with("*") {
+        return false;
+    }
+    // Constructor-shape match: variant + opening brace, AND the
+    // closing brace is on a DIFFERENT line. Real emit sites are
+    // multi-line struct expressions; destructuring patterns
+    // (`Err(SaError::NetworkRpcDivergence { rule_id: 1, .. })`) and
+    // the doc-link form (`[SaError::NetworkRpcDivergence]`) close
+    // on the same line and are filtered out.
+    line.contains("SaError::NetworkRpcDivergence {")
+        && !line.contains("})")
+        && !line.contains(", ..")
 }
 
 /// The helper that builds every `SaError::NetworkRpcDivergence` of
 /// `timelock.rs`; each timelock consumer calls it.
 const TIMELOCK_DIVERGENCE_HELPER: &str = "timelock_rpc_divergence";
+
+/// The helper that builds the `SaError::NetworkRpcDivergence` of both policy
+/// identification consumers of `signers.rs`; each of them calls it once.
+const POLICY_HASH_AGREEMENT_HELPER: &str = "agreed_policy_hashes";
 
 /// Counts the production lines of `file_path` that call `helper`, outside
 /// comments and the helper's own definition.
@@ -187,18 +194,128 @@ fn count_helper_calls(workspace: &Path, file_path: &str, helper: &str) -> usize 
     let contents =
         fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {full:?} failed: {e}"));
     let lines: Vec<_> = contents.lines().collect();
-    let call = format!("{helper}(");
-    let definition = format!("fn {helper}(");
     lines[..test_module_cut(&lines)]
         .iter()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.starts_with("//")
-                && !trimmed.starts_with("*")
-                && line.contains(&call)
-                && !line.contains(&definition)
-        })
+        .filter(|line| is_helper_call(line, helper))
         .count()
+}
+
+/// Whether `line` calls `helper` outside a comment and the helper's definition.
+fn is_helper_call(line: &str, helper: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.starts_with("//")
+        && !trimmed.starts_with("*")
+        && line.contains(&format!("{helper}("))
+        && !line.contains(&format!("fn {helper}("))
+}
+
+/// Counts the emit sites and the calls of `helper` inside the production
+/// function `fn_name` of `file_path`, from its signature to the closing brace
+/// at the signature's indentation.
+fn count_in_function(
+    workspace: &Path,
+    file_path: &str,
+    fn_name: &str,
+    helper: &str,
+) -> Result<(usize, usize), String> {
+    let full = workspace.join(file_path);
+    let contents =
+        fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {full:?} failed: {e}"));
+    let lines: Vec<_> = contents.lines().collect();
+    let production = &lines[..test_module_cut(&lines)];
+    let signature = format!("fn {fn_name}(");
+    let start = production
+        .iter()
+        .position(|line| !line.trim_start().starts_with("//") && line.contains(&signature))
+        .ok_or_else(|| format!("`{fn_name}` is not a production function of `{file_path}`"))?;
+    let indent =
+        &production[start][..production[start].len() - production[start].trim_start().len()];
+    let closing = format!("{indent}}}");
+    let end = production[start..]
+        .iter()
+        .position(|line| *line == closing)
+        .map_or(production.len(), |offset| start + offset + 1);
+    let body = &production[start..end];
+    Ok((
+        body.iter().filter(|line| is_emit_site(line)).count(),
+        body.iter()
+            .filter(|line| is_helper_call(line, helper))
+            .count(),
+    ))
+}
+
+/// The `signers.rs` consumer count: its direct constructions of
+/// `SaError::NetworkRpcDivergence`, with the one inside
+/// [`POLICY_HASH_AGREEMENT_HELPER`] replaced by the helper's call sites.
+///
+/// Refuses a helper without exactly one construction and a policy
+/// identification consumer that does not call the helper exactly once.
+fn signers_consumer_count(workspace: &Path, file_path: &str) -> Result<usize, String> {
+    let helper = POLICY_HASH_AGREEMENT_HELPER;
+    let (helper_emits, _) = count_in_function(workspace, file_path, helper, helper)?;
+    if helper_emits != 1 {
+        return Err(format!(
+            "`{helper}` must build the divergence once, found {helper_emits}"
+        ));
+    }
+    for consumer in [
+        "identify_spending_limit_policy",
+        "identify_weighted_threshold_policy",
+    ] {
+        let counts = count_in_function(workspace, file_path, consumer, helper)?;
+        if counts != (0, 1) {
+            return Err(format!(
+                "`{consumer}` must call `{helper}` once and build no divergence itself, \
+                 found (emits, calls) {counts:?}"
+            ));
+        }
+    }
+    Ok(count_emit_sites(workspace, file_path) - helper_emits
+        + count_helper_calls(workspace, file_path, helper))
+}
+
+#[test]
+fn policy_hash_agreement_delegations_are_counted() {
+    let workspace = tempfile::tempdir().expect("fixture directory");
+    let helper = "fn agreed_policy_hashes() {\n\
+                  \x20   return Err(SaError::NetworkRpcDivergence {\n\
+                  \x20       rule_id: 1,\n\
+                  \x20   });\n\
+                  }\n";
+    let consumer = |name: &str, delegates: bool| {
+        let call = if delegates {
+            "    let hashes = self.agreed_policy_hashes();\n"
+        } else {
+            ""
+        };
+        format!("fn {name}() {{\n{call}}}\n")
+    };
+    let spending = consumer("identify_spending_limit_policy", true);
+    let weighted = consumer("identify_weighted_threshold_policy", true);
+    let path = workspace.path().join("fixture.rs");
+
+    fs::write(&path, format!("{helper}{spending}{weighted}")).expect("fixture source");
+    assert_eq!(
+        signers_consumer_count(workspace.path(), "fixture.rs"),
+        Ok(2)
+    );
+
+    // A policy consumer that stops delegating is refused.
+    let removed = consumer("identify_weighted_threshold_policy", false);
+    fs::write(&path, format!("{helper}{spending}{removed}")).expect("fixture source");
+    let refusal = signers_consumer_count(workspace.path(), "fixture.rs").unwrap_err();
+    assert!(
+        refusal.contains("`identify_weighted_threshold_policy` must call"),
+        "{refusal}"
+    );
+
+    // An unlisted function that delegates raises the count above the list.
+    let unlisted = consumer("unlisted_policy_consumer", true);
+    fs::write(&path, format!("{helper}{spending}{weighted}{unlisted}")).expect("fixture source");
+    assert_eq!(
+        signers_consumer_count(workspace.path(), "fixture.rs"),
+        Ok(3)
+    );
 }
 
 /// The last in-file test module bounds production text, matching
@@ -341,6 +458,8 @@ fn cross_rpc_consumer_between_test_modules_is_scanned() {
 /// (`query_operation_state_cross_rpc`, `cross_confirm_event`, `simulate_hash_operation`)
 /// = 8 total. A `timelock.rs` emit site is a call of
 /// [`TIMELOCK_DIVERGENCE_HELPER`], the file's one construction of the variant.
+/// The two policy identification sites of `signers.rs` are calls of
+/// [`POLICY_HASH_AGREEMENT_HELPER`] (see [`signers_consumer_count`]).
 /// The `CROSS_RPC_CONSUMER_SITES` list above MUST account for all 8.
 ///
 /// A new cross-RPC consumer MUST add an entry here, OR this test fails.
@@ -348,10 +467,11 @@ fn cross_rpc_consumer_between_test_modules_is_scanned() {
 fn cross_rpc_consumer_audit_list_matches_source_grep() {
     let workspace = workspace_root();
 
-    let signers_emit_count = count_emit_sites(
+    let signers_emit_count = signers_consumer_count(
         &workspace,
         "crates/stellar-agent-smart-account/src/managers/signers.rs",
-    );
+    )
+    .unwrap_or_else(|refusal| panic!("signers.rs policy hash agreement: {refusal}"));
     let verifiers_emit_count = count_emit_sites(
         &workspace,
         "crates/stellar-agent-smart-account/src/managers/verifiers.rs",

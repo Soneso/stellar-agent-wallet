@@ -120,9 +120,8 @@ use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilde
 use stellar_rpc_client::Client;
 use stellar_xdr::LedgerKey;
 use stellar_xdr::{
-    ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
-    Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec,
-    Uint256, VecM,
+    ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Operation,
+    OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec, Uint256, VecM,
 };
 use tracing::{debug, info, warn};
 
@@ -728,22 +727,12 @@ impl SignersManager {
     }
 
     /// Returns a reference to the primary RPC client.
-    ///
-    /// Used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
     pub(super) fn primary_rpc_client(&self) -> &StellarRpcClient {
         &self.primary_rpc_client
     }
 
     /// Returns a reference to the secondary RPC client.
-    ///
-    /// Used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
     pub(super) fn secondary_rpc_client(&self) -> &StellarRpcClient {
         &self.secondary_rpc_client
@@ -768,10 +757,7 @@ impl SignersManager {
 
     /// Returns a clone of the shared `Arc<Mutex<AuditWriter>>`.
     ///
-    /// Used by `CredentialsManager::sign_with_passkey_rule`
-    /// to obtain the shared audit writer so that both the `PasskeyAssertion`
-    /// outer row and the inner `SaSignerSetDiverged` row land through the same
-    /// writer instance without opening a second handle on the exclusively
+    /// The shared writer keeps audit rows on the same handle to the exclusively
     /// locked audit-log path.
     #[must_use]
     pub(super) fn audit_writer(&self) -> Arc<Mutex<AuditWriter>> {
@@ -807,13 +793,7 @@ impl SignersManager {
 
     /// Returns a cheap-clone handle to the shared health state.
     ///
-    /// Handles are distributed to free-standing helpers in `rules.rs` and
-    /// `verifiers.rs` that do not have access to the full `SignersManager`
-    /// but need to mark the session degraded on mutex-poison events.
-    ///
     /// Cloning is `O(1)` (only the `Arc` reference count is incremented).
-    ///
-    /// Only `managers::*` helpers consume this.
     #[must_use]
     pub(super) fn health_handle(&self) -> AuditWriterHealthHandle {
         self.health.handle()
@@ -3845,14 +3825,7 @@ impl SignersManager {
             }
         })?;
         let context_rule_scval = context_rule.as_scval();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
-        let new_limit_parts = Int128Parts {
-            hi: (new_limit >> 64) as i64,
-            lo: new_limit as u64,
-        };
+        let new_limit_parts = crate::managers::spending_limit_data::i128_to_parts(new_limit);
         // `target_args` = [spending_limit: i128, context_rule: ContextRule,
         // smart_account: Address], per the example contract signature
         // `set_spending_limit(e, spending_limit, context_rule, smart_account)`
@@ -4000,54 +3973,14 @@ impl SignersManager {
             });
         }
 
-        // Build LedgerKey::ContractData(ContractInstance) keys for each policy address.
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        // Two-RPC parallel wasm-hash fetch.
-        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
-            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
-            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
-        );
-
-        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-
-        // Two-RPC agreement check.
-        if primary_hashes != secondary_hashes {
-            let primary_digest: [u8; 32] = Sha256::digest(
-                primary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
+        let primary_hashes = self
+            .agreed_policy_hashes(
+                &context_rule.policies,
+                rule_id,
+                &smart_account_redacted,
+                &request_id,
             )
-            .into();
-            let secondary_digest: [u8; 32] = Sha256::digest(
-                secondary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            return Err(SaError::NetworkRpcDivergence {
-                rule_id: Some(rule_id),
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                primary_view_digest_first8: hash_first8_hex(&primary_digest),
-                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
-                request_id,
-            });
-        }
+            .await?;
 
         // Single-entry allowlist match: exactly-one-match required, fail-closed.
         let mut matched_policy_addr: Option<ScAddress> = None;
@@ -4086,6 +4019,67 @@ impl SignersManager {
                 })
             }
         }
+    }
+
+    /// Fetches the wasm-hash of each policy in `policies` from both RPCs in
+    /// parallel and returns the primary view, one entry per policy, when both
+    /// views agree.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::DeploymentFailed`]: the primary, then the secondary,
+    ///   `getLedgerEntries` request fails.
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
+    ///   disagree on wasm-hash.
+    async fn agreed_policy_hashes(
+        &self,
+        policies: &[ScAddress],
+        rule_id: u32,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<Vec<Option<[u8; 32]>>, SaError> {
+        let policy_keys: Vec<LedgerKey> = policies.iter().map(contract_instance_key).collect();
+
+        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
+            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
+            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
+        );
+
+        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
+        })?;
+        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
+        })?;
+
+        if primary_hashes != secondary_hashes {
+            let primary_digest: [u8; 32] = Sha256::digest(
+                primary_hashes
+                    .iter()
+                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
+                    .collect::<Vec<u8>>(),
+            )
+            .into();
+            let secondary_digest: [u8; 32] = Sha256::digest(
+                secondary_hashes
+                    .iter()
+                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
+                    .collect::<Vec<u8>>(),
+            )
+            .into();
+            return Err(SaError::NetworkRpcDivergence {
+                rule_id: Some(rule_id),
+                smart_account_redacted: RedactedStrkey::from_already_redacted(
+                    smart_account_redacted,
+                ),
+                primary_view_digest_first8: hash_first8_hex(&primary_digest),
+                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
+                request_id: request_id.to_owned(),
+            });
+        }
+        Ok(primary_hashes)
     }
 
     // ── get_spending_limit_data ────────────────────────────────────────────────
@@ -4240,51 +4234,14 @@ impl SignersManager {
             });
         }
 
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
-            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
-            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
-        );
-
-        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-
-        if primary_hashes != secondary_hashes {
-            let primary_digest: [u8; 32] = Sha256::digest(
-                primary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
+        let primary_hashes = self
+            .agreed_policy_hashes(
+                &context_rule.policies,
+                rule_id,
+                &smart_account_redacted,
+                &request_id,
             )
-            .into();
-            let secondary_digest: [u8; 32] = Sha256::digest(
-                secondary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            return Err(SaError::NetworkRpcDivergence {
-                rule_id: Some(rule_id),
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                primary_view_digest_first8: hash_first8_hex(&primary_digest),
-                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
-                request_id,
-            });
-        }
+            .await?;
 
         let mut matched_policy_addr: Option<ScAddress> = None;
         let mut match_count = 0usize;
@@ -8765,10 +8722,6 @@ pub fn build_external_signer_scval(
 /// Thin wrapper over [`simulate_read_only_with_ledger`] that discards the
 /// simulation's `latestLedger`; see that function's rustdoc for the full
 /// argument and behavior contract.
-///
-/// Used by `managers::migration::MigrationPlanner` for
-/// `get_context_rules_count` and `get_context_rule` read-only calls.
-/// Not part of the public `SignersManager` API surface.
 pub(super) async fn simulate_read_only(
     rpc_url: &str,
     smart_account: ScAddress,
@@ -8802,9 +8755,6 @@ pub(super) async fn simulate_read_only(
 /// ledger for any budget or expiry computation derived from the return
 /// value. [`simulate_read_only`] is a thin wrapper that discards it for
 /// callers that only need the decoded `ScVal`.
-///
-/// Used by `SignersManager::get_spending_limit_data`, which
-/// needs the as-of ledger for `compute_spending_window`.
 pub(super) async fn simulate_read_only_with_ledger(
     rpc_url: &str,
     smart_account: ScAddress,

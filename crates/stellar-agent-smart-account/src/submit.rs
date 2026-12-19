@@ -61,7 +61,7 @@ use crate::error::{SimulationDivergenceSubCode, pin_check_reason};
 use crate::managers::auth_entry::{
     AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
     bound_pre_submit_stage, build_and_sign_delegated_g_key_entry,
-    build_authorization_entry_with_sub_invocations, collect_mixed_signer_entries_within_budget,
+    build_authorization_entry_with_sub_invocations, collect_external_ed25519_entries_within_budget,
     complete_authorization_entry_within_budget, resimulate_with_signed_auth,
 };
 use crate::managers::authorization::{
@@ -165,8 +165,8 @@ pub struct MulticallCheck {
 /// `None`. An External-Ed25519 signer authenticates entirely inside the
 /// `VerifierClient::verify` WASM-to-WASM call (`storage.rs:341-350`, SHA
 /// `a9c4216`) and therefore needs no G-key sub-entry: [`submit_signed_invoke`]
-/// routes to the crate-internal `collect_mixed_signer_entries` mixed-signer
-/// collector with a single `MixedSignerKind::ExternalEd25519` descriptor
+/// routes to the crate-internal `collect_external_ed25519_entries`
+/// collector with a single `ExternalEd25519Signer` descriptor
 /// instead of calling `complete_authorization_entry` +
 /// `build_and_sign_delegated_g_key_entry`.
 ///
@@ -618,12 +618,16 @@ pub struct SubmitInvokeResult {
 // SubmitInvokeArgs
 // ─────────────────────────────────────────────────────────────────────────────
 
+const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
+
 /// Arguments for [`submit_signed_invoke`].
 ///
 /// Carries all inputs required by the seven-stage signed-invoke flow. The
 /// `required_checks` field enforces that callers declare any check the
 /// host-function shape demands; the free function refuses with
 /// [`SaError::SubmitCheckMissing`] if a declared check is `None`.
+/// Construct via the generated `SubmitInvokeArgs::builder()` associated
+/// function.
 ///
 /// The private `horizon_check`, `expiry_check`, `rule_locks`, and
 /// `expected_return` fields have `pub(crate)` builder setters for internal
@@ -660,13 +664,6 @@ pub struct SubmitInvokeResult {
 ///   declares the router's transfer of the input token, the DeFindex deposit
 ///   one transfer per vault asset to the vault, and the multicall submit its
 ///   bundle entries as calls.
-const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
-
-/// Arguments for [`submit_signed_invoke`].
-///
-/// Carries all inputs required by the seven-stage signed-invoke flow.
-/// Construct via the generated `SubmitInvokeArgs::builder()` associated
-/// function.
 #[derive(bon::Builder)]
 #[non_exhaustive]
 pub struct SubmitInvokeArgs<'a> {
@@ -843,7 +840,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// G-key path).
     ///
     /// When `Some`, `submit_signed_invoke`'s single-signer branch routes to
-    /// the crate-internal `collect_mixed_signer_entries` mixed-signer
+    /// the crate-internal `collect_external_ed25519_entries`
     /// collector with a single `ExternalEd25519` descriptor instead of
     /// calling `complete_authorization_entry` +
     /// `build_and_sign_delegated_g_key_entry`; see [`Ed25519RuleSigner`] for
@@ -1635,13 +1632,11 @@ pub async fn submit_signed_invoke(
                 signer,
                 verifier,
             } => {
-                let mixed_signers = [crate::managers::auth_entry::MixedSigner {
+                let mixed_signers = [crate::managers::auth_entry::ExternalEd25519Signer {
                     signer,
-                    kind: crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 {
-                        verifier: verifier.clone(),
-                    },
+                    verifier: verifier.clone(),
                 }];
-                collect_mixed_signer_entries_within_budget(
+                collect_external_ed25519_entries_within_budget(
                     &gate,
                     checked,
                     partial,
@@ -3575,14 +3570,14 @@ mod tests {
 
     // ── Ed25519RuleSigner: single-signer routing composition ────────────────
 
-    /// The External-Ed25519 single-signer arm added to `submit_signed_invoke`
-    /// (Step 5) reuses `collect_mixed_signer_entries` with a single
-    /// `ExternalEd25519` descriptor. This test exercises the exact composition
-    /// the arm performs — build a partial via `build_authorization_entry`
-    /// (pure computation, no network I/O), patch `partial.smart_account` to
-    /// the wallet address (the same credential patch the arm applies for
-    /// external-contract calls), then sign via the mixed-signer collector —
-    /// and asserts:
+    /// The External-Ed25519 single-signer arm of `submit_signed_invoke` signs
+    /// through `collect_external_ed25519_entries` with a single
+    /// `ExternalEd25519` descriptor. This test runs the same composition as
+    /// the arm: it builds a partial via `build_authorization_entry` (pure
+    /// computation, no network I/O), patches `partial.smart_account` to the
+    /// wallet address (the same credential patch the arm applies for
+    /// external-contract calls), and signs via the external-Ed25519
+    /// collector. It asserts:
     ///  - exactly one `SorobanAuthorizationEntry` is produced (no G-key
     ///    sub-entry, per the OZ `authenticate(External)` on-chain branch,
     ///    `storage.rs:341-350`, SHA `a9c4216`);
@@ -3599,7 +3594,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use crate::managers::auth_entry::{
-            MixedSigner, MixedSignerKind, build_authorization_entry, collect_mixed_signer_entries,
+            ExternalEd25519Signer, build_authorization_entry, collect_external_ed25519_entries,
         };
         use crate::signing::divergence::AuthContextFingerprint;
         use stellar_agent_network::SoftwareSigningKey;
@@ -3662,15 +3657,13 @@ mod tests {
         partial.smart_account = wallet_address.clone();
 
         let rule_signer_key = SoftwareSigningKey::new_from_bytes([0x60u8; 32]);
-        let mixed_signers = [MixedSigner {
+        let mixed_signers = [ExternalEd25519Signer {
             signer: &rule_signer_key,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: verifier.clone(),
-            },
+            verifier: verifier.clone(),
         }];
 
-        let entries = collect_mixed_signer_entries(
-            &crate::signing::intent_test_helpers::mixed_gate(&partial, &mixed_signers).await,
+        let entries = collect_external_ed25519_entries(
+            &crate::signing::intent_test_helpers::external_gate(&partial, &mixed_signers).await,
             crate::submit::checked_rules_for_test(&partial),
             partial,
             &mixed_signers,

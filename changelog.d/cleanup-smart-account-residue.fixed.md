@@ -1,0 +1,1 @@
+- The rustdoc of `stellar_agent_smart_account::submit::SubmitInvokeArgs` includes its argument requirements and caller conventions.

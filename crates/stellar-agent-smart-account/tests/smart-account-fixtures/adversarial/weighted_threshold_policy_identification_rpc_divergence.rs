@@ -13,6 +13,8 @@
 
 use std::sync::Arc;
 
+use sha2::{Digest as _, Sha256};
+use stellar_agent_core::hex::wasm_hash_first8_hex;
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_smart_account::error::SaError;
 use uuid::Uuid;
@@ -77,12 +79,13 @@ async fn policy_hash_rpc_disagreement_returns_rpc_divergence() {
         audit_log_path,
     );
 
+    let request_id = Uuid::new_v4().to_string();
     let result = manager
         .identify_weighted_threshold_policy(
             zero_sc_address(),
             1,
             Some(SOURCE_G),
-            Uuid::new_v4().to_string(),
+            request_id.clone(),
         )
         .await;
 
@@ -96,11 +99,30 @@ async fn policy_hash_rpc_disagreement_returns_rpc_divergence() {
         ),
         "policy hash disagreement must return NetworkRpcDivergence; got: {result:?}"
     );
+    let error = result.unwrap_err();
     assert_eq!(
-        result.unwrap_err().wire_code(),
+        error.wire_code(),
         "network.rpc_divergence",
         "wire_code must be 'network.rpc_divergence'"
     );
+    let SaError::NetworkRpcDivergence {
+        smart_account_redacted,
+        primary_view_digest_first8,
+        secondary_view_digest_first8,
+        request_id: reported_request_id,
+        ..
+    } = error
+    else {
+        unreachable!("matched above")
+    };
+    let view_digest = |hash: [u8; 32]| wasm_hash_first8_hex(&Sha256::digest(hash).into());
+    assert_eq!(smart_account_redacted, "CAAAA...ABSC4");
+    assert_eq!(
+        primary_view_digest_first8,
+        view_digest(KNOWN_WEIGHTED_THRESHOLD_WASM_HASH)
+    );
+    assert_eq!(secondary_view_digest_first8, view_digest(UNKNOWN_WASM_HASH));
+    assert_eq!(reported_request_id, request_id);
 }
 
 /// Type-level: `NetworkRpcDivergence` from weighted-threshold-policy

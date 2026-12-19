@@ -525,7 +525,7 @@ fn compute_signature_payload(
 /// # Call sites
 ///
 /// Signs through the path of [`complete_authorization_entry_multi_signer`]
-/// with one signer. That path and the crate-internal mixed-signer collector
+/// with one signer. That path and the crate-internal external-Ed25519 collector
 /// are the two call sites of [`Signer::sign_auth_digest`] in the workspace;
 /// each validates its partial before any signer key access. Smart-account
 /// code paths must not invoke the `sign_tx_payload` primitive.
@@ -899,7 +899,7 @@ pub(super) async fn complete_authorization_entry_multi_signer_within_budget(
     // Collect Delegated AuthPayload descriptors for all qualifying signers.
     // This is the homogeneous Delegated quorum path; the External-Ed25519 arm
     // is driven through `sign_with_ed25519_rule` /
-    // `collect_mixed_signer_entries_within_budget`.
+    // `collect_external_ed25519_entries_within_budget`.
     let mut descriptors: Vec<AuthPayloadSigner> = Vec::with_capacity(signers.len());
     for signer in signers {
         let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, signer.public_key())
@@ -952,32 +952,23 @@ pub(super) async fn complete_authorization_entry_multi_signer_within_budget(
 // External-Ed25519 signing
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// How one signer authenticates against the smart-account rule.
+/// A signer authenticated as OZ `Signer::External(Address, Bytes)` by an
+/// Ed25519 verifier contract.
 ///
 /// Byte-layout source: OZ `packages/accounts/src/smart_account/storage.rs:96-102`
 /// (SHA `a9c4216`), `pub enum Signer { Delegated(Address), External(Address, Bytes) }`.
-#[derive(Clone, Debug)]
-pub(crate) enum MixedSignerKind {
-    /// OZ `Signer::External(Address, Bytes)` verified by an Ed25519 verifier
-    /// contract at `verifier`: authenticated entirely inside the WASM-to-WASM
-    /// `VerifierClient::verify` call (`storage.rs:341-350`, SHA `a9c4216`).
-    /// There is NO nested host-level auth call, so an External signer needs NO
-    /// secondary G-key sub-entry.
-    ExternalEd25519 {
-        /// The Ed25519 verifier contract address named by the External signer.
-        verifier: ScAddress,
-    },
-}
-
-/// A signer paired with the way it authenticates against the rule.
+/// The signer is authenticated entirely inside the WASM-to-WASM
+/// `VerifierClient::verify` call (`storage.rs:341-350`, SHA `a9c4216`).
+/// There is NO nested host-level auth call, so an External signer needs NO
+/// secondary G-key sub-entry.
 ///
-/// Used by [`collect_mixed_signer_entries`] to build a signer set that all
+/// Used by [`collect_external_ed25519_entries`] to build a signer set that all
 /// sign the same `auth_digest`.
-pub(crate) struct MixedSigner<'a> {
+pub(crate) struct ExternalEd25519Signer<'a> {
     /// The signing capability (raw ed25519 key held by software or keyring).
     pub(crate) signer: &'a (dyn Signer + Send + Sync),
-    /// How this signer authenticates (drives the AuthPayload key shape).
-    pub(crate) kind: MixedSignerKind,
+    /// The Ed25519 verifier contract address named by the External signer.
+    pub(crate) verifier: ScAddress,
 }
 
 /// Completes a [`PartialSorobanAuthorizationEntry`] for a set of
@@ -1023,14 +1014,14 @@ pub(crate) struct MixedSigner<'a> {
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn collect_mixed_signer_entries(
+pub(crate) async fn collect_external_ed25519_entries(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
-    signers: &[MixedSigner<'_>],
+    signers: &[ExternalEd25519Signer<'_>],
     network_passphrase: &str,
 ) -> Result<Vec<SorobanAuthorizationEntry>, SaError> {
-    collect_mixed_signer_entries_within_budget(
+    collect_external_ed25519_entries_within_budget(
         gate,
         checked_rules,
         partial,
@@ -1041,23 +1032,23 @@ pub(crate) async fn collect_mixed_signer_entries(
     .await
 }
 
-/// [`collect_mixed_signer_entries`] with each signer call bounded by `budget`
+/// [`collect_external_ed25519_entries`] with each signer call bounded by `budget`
 /// when there is one (see [`sign_within_budget`]): the auth-digest
 /// signatures at [`SIGN_AUTH_DIGEST_STAGE`]. A signature cut at the deadline
 /// is followed by no other.
 ///
 /// # Errors
 ///
-/// The errors of [`collect_mixed_signer_entries`], and the deadline refusal
+/// The errors of [`collect_external_ed25519_entries`], and the deadline refusal
 /// of [`sign_within_budget`].
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn collect_mixed_signer_entries_within_budget(
+pub(crate) async fn collect_external_ed25519_entries_within_budget(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
-    signers: &[MixedSigner<'_>],
+    signers: &[ExternalEd25519Signer<'_>],
     network_passphrase: &str,
     budget: Option<PreSubmitBudget>,
 ) -> Result<Vec<SorobanAuthorizationEntry>, SaError> {
@@ -1072,7 +1063,6 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
     // signer's raw ed25519 key.
     let mut descriptors: Vec<AuthPayloadSigner> = Vec::with_capacity(signers.len());
     for entry in signers {
-        let MixedSignerKind::ExternalEd25519 { verifier } = &entry.kind;
         let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, entry.signer.public_key())
             .await?
             .map_err(|e| SaError::AuthEntryConstructionFailed {
@@ -1080,11 +1070,10 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
                 redacted_reason: format!("signer public_key fetch failed: {e}"),
             })?;
         let descriptor = SignerDescriptor::External {
-            verifier: stellar_agent_core::sc_address::scaddress_to_strkey(verifier).map_err(
-                |_| SaError::IntentBindingMismatch {
+            verifier: stellar_agent_core::sc_address::scaddress_to_strkey(&entry.verifier)
+                .map_err(|_| SaError::IntentBindingMismatch {
                     field: "auth_subjects",
-                },
-            )?,
+                })?,
             key_data_sha256: Sha256::digest(pubkey.0).into(),
         };
         gate.authorize(SigningRequest {
@@ -1105,7 +1094,7 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
         })?;
 
         descriptors.push(AuthPayloadSigner::ExternalEd25519 {
-            verifier: verifier.clone(),
+            verifier: entry.verifier.clone(),
             pubkey: pubkey.0,
             signature: signature_bytes,
         });
@@ -1141,7 +1130,7 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 /// runs the rule-ID / simulation-divergence checks that defend every signing
 /// path in this crate), then signs the `auth_digest` with the supplied ed25519
 /// capability and assembles the AuthPayload with the OZ `External` signers-map
-/// entry via the crate-internal mixed-signer collector. Because the signer is
+/// entry via the crate-internal external-Ed25519 collector. Because the signer is
 /// External, the returned set contains exactly the smart-account entry and NO
 /// G-key sub-entry (`storage.rs:341-350`, SHA `a9c4216`).
 ///
@@ -1152,7 +1141,7 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 ///
 /// # Mainnet
 ///
-/// The mixed-signer collector is this function's mainnet and network-binding
+/// The external-Ed25519 collector is this function's mainnet and network-binding
 /// boundary: it refuses a mainnet passphrase, a mainnet
 /// `simulation.network_id` and a passphrase naming another network than the
 /// simulation before any signer key access. Building the partial touches no
@@ -1205,12 +1194,10 @@ pub async fn sign_with_ed25519_rule(
     )
     .await?;
 
-    let signers = [MixedSigner {
-        signer,
-        kind: MixedSignerKind::ExternalEd25519 { verifier },
-    }];
+    let signers = [ExternalEd25519Signer { signer, verifier }];
 
-    collect_mixed_signer_entries(gate, checked_rules, partial, &signers, network_passphrase).await
+    collect_external_ed25519_entries(gate, checked_rules, partial, &signers, network_passphrase)
+        .await
 }
 
 /// Builds the invocation shared by planning and delegated signing.
@@ -2857,12 +2844,12 @@ mod tests {
         );
     }
 
-    /// `collect_mixed_signer_entries` emits no G-key sub-entry for External
+    /// `collect_external_ed25519_entries` emits no G-key sub-entry for External
     /// signers: an External set yields exactly one entry (the smart-account
     /// entry).
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_gkey_only_for_delegated() {
+    async fn collect_external_ed25519_entries_returns_only_the_smart_account_entry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2891,14 +2878,12 @@ mod tests {
         {
             let partial = make_partial().await.unwrap();
             let auth_digest = partial.auth_digest;
-            let signers = [MixedSigner {
+            let signers = [ExternalEd25519Signer {
                 signer: &ext,
-                kind: MixedSignerKind::ExternalEd25519 {
-                    verifier: verifier.clone(),
-                },
+                verifier: verifier.clone(),
             }];
-            let entries = collect_mixed_signer_entries(
-                &admission_fixture::mixed_gate(&partial, &signers).await,
+            let entries = collect_external_ed25519_entries(
+                &admission_fixture::external_gate(&partial, &signers).await,
                 crate::submit::checked_rules_for_test(&partial),
                 partial,
                 &signers,
@@ -3184,12 +3169,10 @@ mod tests {
         partial
     }
 
-    fn external_signer(signer: &CountingSigner) -> [MixedSigner<'_>; 1] {
-        [MixedSigner {
+    fn external_signer(signer: &CountingSigner) -> [ExternalEd25519Signer<'_>; 1] {
+        [ExternalEd25519Signer {
             signer,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: contract_address(0xC1),
-            },
+            verifier: contract_address(0xC1),
         }]
     }
 
@@ -3582,14 +3565,15 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_signs_a_testnet_partial_with_the_testnet_passphrase() {
+    async fn collect_external_ed25519_entries_signs_a_testnet_partial_with_the_testnet_passphrase()
+    {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let entries = collect_mixed_signer_entries(
+        let entries = collect_external_ed25519_entries(
             &admission_fixture::partial_gate(
                 &partial_on(TESTNET_PASSPHRASE),
                 vec![admission_fixture::external(
@@ -3614,14 +3598,15 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_the_mainnet_passphrase_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_the_mainnet_passphrase_before_any_key_access()
+    {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(TESTNET_PASSPHRASE)),
             partial_on(TESTNET_PASSPHRASE),
@@ -3637,14 +3622,14 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_mainnet_partial_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_a_mainnet_partial_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(MAINNET_PASSPHRASE)),
             partial_on(MAINNET_PASSPHRASE),
@@ -3660,14 +3645,14 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_tampered_digest_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_a_tampered_digest_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&tampered_testnet_partial()),
             tampered_testnet_partial(),
@@ -3691,7 +3676,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_passphrase_of_another_network_before_any_key_access()
+    async fn collect_external_ed25519_entries_refuses_a_passphrase_of_another_network_before_any_key_access()
      {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -3699,7 +3684,7 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(TESTNET_PASSPHRASE)),
             partial_on(TESTNET_PASSPHRASE),
@@ -3882,7 +3867,7 @@ mod tests {
                 vec![admission_fixture::external(&contract_address(0xc1), key)],
                 false,
             );
-            let error = collect_mixed_signer_entries(
+            let error = collect_external_ed25519_entries(
                 &gate,
                 crate::submit::checked_rules_for_test(&changed),
                 changed.clone(),
@@ -3906,7 +3891,7 @@ mod tests {
             vec![admission_fixture::external(&contract_address(0xc2), key)],
             false,
         );
-        let result = collect_mixed_signer_entries(
+        let result = collect_external_ed25519_entries(
             &gate,
             crate::submit::checked_rules_for_test(&partial),
             partial.clone(),
@@ -3930,13 +3915,11 @@ mod tests {
             vec![admission_fixture::external(&contract_address(0xc1), key)],
             false,
         );
-        let pool_verifier = [MixedSigner {
+        let pool_verifier = [ExternalEd25519Signer {
             signer: &signer,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: ScAddress::LiquidityPool(stellar_xdr::PoolId(Hash([0x5a; 32]))),
-            },
+            verifier: ScAddress::LiquidityPool(stellar_xdr::PoolId(Hash([0x5a; 32]))),
         }];
-        let result = collect_mixed_signer_entries(
+        let result = collect_external_ed25519_entries(
             &gate,
             crate::submit::checked_rules_for_test(&partial),
             partial.clone(),
