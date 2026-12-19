@@ -212,7 +212,7 @@ impl MainnetWriteSummary {
 
     /// The summary with the ledger the endpoint's operational check
     /// observed, which the rendered summary names after the fee lines.
-    pub(crate) fn with_ledger(mut self, report: OperationalReport) -> Self {
+    pub(super) fn with_ledger(mut self, report: OperationalReport) -> Self {
         self.ledger = Some(report);
         self
     }

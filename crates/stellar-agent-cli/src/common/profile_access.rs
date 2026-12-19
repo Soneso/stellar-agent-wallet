@@ -78,7 +78,7 @@ pub(crate) fn ensure_cli_write_admitted(profile: &Profile, name: &str) -> Result
 /// `err_raw` verbs can report it without constructing a throwaway error value
 /// just to read its code. `the_mismatch_code_matches_the_typed_variant` pins
 /// the two together.
-pub(crate) const PROFILE_NAME_MISMATCH_CODE: &str = "profile.name_mismatch";
+const PROFILE_NAME_MISMATCH_CODE: &str = "profile.name_mismatch";
 
 /// The state layout a [`ProfileNameMismatch`] refusal is rendered under on this
 /// surface.
@@ -93,8 +93,7 @@ pub(crate) const PROFILE_NAME_MISMATCH_CODE: &str = "profile.name_mismatch";
 /// The audit log is deliberately not claimed either way: `audit_log_path` is a
 /// serialized profile field, so a copied file carries the SOURCE profile's path
 /// and the rows follow the file rather than the requested name.
-pub(crate) const CLI_STATE_LAYOUT: ProfileStateLayout =
-    ProfileStateLayout::PolicyDerivedStateRequested;
+const CLI_STATE_LAYOUT: ProfileStateLayout = ProfileStateLayout::PolicyDerivedStateRequested;
 
 /// Why a profile could not be made available to a command.
 ///

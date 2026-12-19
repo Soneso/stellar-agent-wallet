@@ -51,7 +51,7 @@ pub(crate) fn profile_network_context(
 /// Profile creation uses the value to select the new file's chain.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetNetwork {
+pub(crate) enum TargetNetwork {
     /// Stellar testnet.
     Testnet,
     /// Stellar mainnet.
@@ -70,7 +70,7 @@ impl From<TargetNetwork> for Caip2 {
 impl TargetNetwork {
     /// Returns the CAIP-2 chain identifier for this CLI selector.
     #[must_use]
-    pub fn caip2(self) -> Caip2 {
+    pub(crate) fn caip2(self) -> Caip2 {
         self.into()
     }
 }
@@ -105,9 +105,9 @@ impl fmt::Display for TargetNetwork {
 /// The endpoint flags a verb accepts; every field is optional.
 #[derive(Clone, Copy)]
 pub(crate) struct EndpointFlags<'a> {
-    pub network: Option<TargetNetwork>,
-    pub rpc_url: Option<&'a str>,
-    pub secondary_rpc_url: Option<&'a str>,
+    pub(crate) network: Option<TargetNetwork>,
+    pub(crate) rpc_url: Option<&'a str>,
+    pub(crate) secondary_rpc_url: Option<&'a str>,
 }
 
 /// The network context of a command, from the loaded profile and the flags.

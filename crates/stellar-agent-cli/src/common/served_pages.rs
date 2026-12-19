@@ -20,7 +20,7 @@ use stellar_agent_loopback_http::brand::PageIdentity;
 /// third-party deployment must not serve the project's name and mark as if
 /// they were its own.
 #[must_use]
-pub fn page_identity_for(profile: &Profile) -> PageIdentity {
+pub(crate) fn page_identity_for(profile: &Profile) -> PageIdentity {
     profile
         .served_pages
         .as_ref()

@@ -28,7 +28,7 @@ use stellar_agent_core::policy::v1::presets::{PresetPlan, SpendingSummary};
 use super::render;
 
 /// The refusal code of a preview that could not be written.
-pub(crate) const SPENDING_PREVIEW_UNWRITABLE: &str = "profile.spending_preview_unwritable";
+const SPENDING_PREVIEW_UNWRITABLE: &str = "profile.spending_preview_unwritable";
 
 /// The top-level keys of [`SpendingSummary`], in declaration order.
 const SUMMARY_KEYS: [&str; 16] = [

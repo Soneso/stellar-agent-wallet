@@ -4708,7 +4708,6 @@ dependencies = [
  "stellar-agent-webauthn-bridge",
  "stellar-agent-windows-identity",
  "stellar-agent-xdr-limits",
- "stellar-baselib",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "syn 2.0.118",

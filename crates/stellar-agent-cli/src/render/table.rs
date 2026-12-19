@@ -27,19 +27,8 @@ const FEE_STAT_COL: usize = 8;
 ///
 /// Column order: `Asset`, `Balance`, `Limit`, `BuyingLiabilities`,
 /// `SellingLiabilities`. The `Asset` column stretches to the longest entry.
-///
-/// # Examples
-///
-/// ```text
-/// // Given an AccountView with a single native balance of 1000 XLM:
-/// let table = render_balances_table(&view);
-/// // table contains a header row followed by one data row:
-/// // Asset                 Balance           Limit             BuyingLiabilities  SellingLiabilities
-/// // --------------------  ----------------  ----------------  ----------------   ----------------
-/// // native                1000.0000000      -                 0.0000000          0.0000000
-/// ```
 #[must_use]
-pub fn render_balances_table(view: &AccountView) -> String {
+pub(crate) fn render_balances_table(view: &AccountView) -> String {
     let asset_col_width = view
         .balances
         .iter()
@@ -89,7 +78,7 @@ pub fn render_balances_table(view: &AccountView) -> String {
 
 /// Renders [`FeeStatsView`] as a compact percentile table.
 #[must_use]
-pub fn render_fee_stats_table(view: &FeeStatsView) -> String {
+pub(crate) fn render_fee_stats_table(view: &FeeStatsView) -> String {
     let lines = [
         format!("Latest ledger: {}", view.latest_ledger),
         String::new(),
@@ -103,7 +92,10 @@ pub fn render_fee_stats_table(view: &FeeStatsView) -> String {
 
 /// Renders the selected classic fee metadata for CLI table output.
 #[must_use]
-pub fn render_selected_fee_line(per_op_stroops: Option<u32>, percentile: Option<&str>) -> String {
+pub(crate) fn render_selected_fee_line(
+    per_op_stroops: Option<u32>,
+    percentile: Option<&str>,
+) -> String {
     match (per_op_stroops, percentile) {
         (Some(stroops), Some(label)) => format!("Selected fee: {stroops} stroops/op ({label})"),
         _ => "Selected fee: unavailable".to_owned(),
