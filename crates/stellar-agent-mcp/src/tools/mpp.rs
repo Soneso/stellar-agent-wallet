@@ -40,47 +40,47 @@ use crate::{
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppPrepareArgs {
+struct MppPrepareArgs {
     /// Active profile name; must match the server profile.
-    pub profile: String,
+    profile: String,
     /// Tagged HTTP or native MCP challenge and exact request context.
-    pub challenge: ChallengeInput,
+    challenge: ChallengeInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppCommitArgs {
+struct MppCommitArgs {
     /// Opaque identifier returned by prepare.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Base64url process-bound commit nonce returned by prepare.
-    pub nonce: String,
+    nonce: String,
     /// Nonce expiry returned by prepare, in Unix milliseconds.
-    pub expires_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReceiptArgs {
+struct MppReceiptArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Tagged HTTP or MCP receipt value.
-    pub receipt: ReceiptInput,
+    receipt: ReceiptInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReconcileArgs {
+struct MppReconcileArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Strict lowercase 64-hex transaction hash.
-    pub transaction_hash: String,
+    transaction_hash: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppStatusArgs {
+struct MppStatusArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
 }
 
 #[mcp_tool_router]

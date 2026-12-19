@@ -1473,7 +1473,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic(",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
@@ -1685,7 +1685,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic(",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
