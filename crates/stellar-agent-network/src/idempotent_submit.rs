@@ -646,6 +646,13 @@ fn receipt_to_result(
             url: "(cached)".to_owned(),
             reason: "cached reorged receipt: transaction was rewound".to_owned(),
         })),
+        // The cleared receipt stays the idempotency anchor: an operator cleared
+        // it, so the same envelope is refused rather than sent again.
+        ReceiptStatus::ClearedByOperator => Err(WalletError::Submission(
+            SubmissionError::TxAlreadySubmitted {
+                hash: receipt.tx_hash,
+            },
+        )),
         ReceiptStatus::Pending => {
             // A Pending receipt cannot supply a terminal submission result.
             Err(WalletError::Internal(

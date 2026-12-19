@@ -4,8 +4,9 @@
 //! Covers:
 //! - Mainnet passphrase guard fires before any RPC call
 //! - Invalid base64 and invalid XDR rejection
-//! - Cached `Failed`, `Ambiguous`, and `Reorged` terminal receipts returned
-//!   without RPC calls (`receipt_to_result` Failed/Ambiguous/Reorged arms)
+//! - Cached `Failed`, `Ambiguous`, `Reorged`, and `ClearedByOperator` terminal
+//!   receipts returned without RPC calls (`receipt_to_result`
+//!   Failed/Ambiguous/Reorged/ClearedByOperator arms)
 //! - `reconcile_receipt` with a missing entry (returns Pending)
 //! - `reconcile_receipt` on non-Success receipts (no-op: Ambiguous, Failed, Reorged)
 //! - `reconcile_receipt` with `prior_ledger > latest_ledger` (impossible) → Ambiguous
@@ -25,7 +26,7 @@
 use std::time::Duration;
 
 use serde_json::json;
-use stellar_agent_core::error::{ErrorCategory, ProtocolError, WalletError};
+use stellar_agent_core::error::{ErrorCategory, ProtocolError, SubmissionError, WalletError};
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
@@ -389,6 +390,76 @@ async fn cached_reorged_receipt_returned_without_rpc_call() {
         server.received_requests().await.unwrap().len(),
         0,
         "no RPC call must occur for a cached terminal Reorged receipt"
+    );
+}
+
+/// A cached `ClearedByOperator` receipt refuses every resubmission of its
+/// envelope with `TxAlreadySubmitted` carrying the stored transaction hash,
+/// makes no RPC call, and stays unchanged in the store.
+///
+/// Exercises the `ReceiptStatus::ClearedByOperator` arm of `receipt_to_result`.
+#[tokio::test]
+async fn cached_cleared_receipt_returned_without_rpc_call() {
+    let envelope = build_signed_envelope();
+    let signed_xdr = envelope.envelope_xdr();
+    let envelope_hash = envelope_hash_for(signed_xdr);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir, "cached-cleared-test");
+
+    store
+        .try_begin(
+            &envelope_hash,
+            FAKE_TX_HASH,
+            "",
+            0,
+            9_999_999,
+            RECORDED_AT_LEDGER,
+        )
+        .unwrap();
+    store.clear_by_operator(&envelope_hash).unwrap();
+
+    let cleared = store.get(&envelope_hash).unwrap().unwrap();
+    assert_eq!(cleared.status, ReceiptStatus::ClearedByOperator);
+
+    let server = MockServer::start().await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+
+    for attempt in 1..=2 {
+        let err = submit_transaction_idempotent(
+            &client,
+            signed_xdr,
+            Duration::from_secs(5),
+            TESTNET_PASSPHRASE,
+            &store,
+            RECORDED_AT_LEDGER,
+        )
+        .await
+        .expect_err("cached ClearedByOperator receipt must produce Err");
+        assert!(
+            matches!(
+                &err,
+                WalletError::Submission(SubmissionError::TxAlreadySubmitted { hash })
+                    if hash == FAKE_TX_HASH
+            ),
+            "attempt {attempt}: must be TxAlreadySubmitted with the stored hash; got: {err:?}"
+        );
+        assert_eq!(
+            err.code(),
+            "submission.tx_already_submitted",
+            "attempt {attempt}"
+        );
+    }
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        0,
+        "no RPC call must occur for a cached ClearedByOperator receipt"
+    );
+    assert_eq!(
+        store.get(&envelope_hash).unwrap().unwrap(),
+        cleared,
+        "the cleared receipt must stay unchanged"
     );
 }
 

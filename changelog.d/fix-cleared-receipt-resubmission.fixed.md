@@ -1,0 +1,1 @@
+- Refuse resubmission of an operator-cleared receipt in the idempotent submission library API: it returns `submission.tx_already_submitted` with the stored transaction hash, instead of `internal.unexpected_state`, and leaves the receipt unchanged. Thanks to @ifaizk5.
