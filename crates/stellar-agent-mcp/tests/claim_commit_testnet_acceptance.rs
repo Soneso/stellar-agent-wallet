@@ -5,9 +5,8 @@
 //! 1. Fund a fresh creator and a fresh claimant via Friendbot and wait until
 //!    both are RPC-queryable.
 //! 2. The creator submits a `CreateClaimableBalance` transaction (native XLM,
-//!    unconditional predicate, single claimant) built directly with
-//!    `stellar-baselib` (production code has no balance-creation path by
-//!    design; only a claim-side spine).
+//!    unconditional predicate, single claimant) built by
+//!    `stellar_agent_test_support::testnet_helpers::create_claimable_balance`.
 //! 3. Derive the created balance's canonical 72-hex id per CAP-23 from the
 //!    creator's account id, the transaction's sequence number, and the
 //!    operation index — no RPC result-XDR fetch is needed or available (the

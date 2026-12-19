@@ -343,7 +343,6 @@ impl WalletServer {
     /// # Feature gate
     ///
     /// Available in unit tests.
-    #[doc(hidden)]
     async fn call_stellar_sep53_sign_message(
         &self,
         args: Sep53SignMessageArgs,

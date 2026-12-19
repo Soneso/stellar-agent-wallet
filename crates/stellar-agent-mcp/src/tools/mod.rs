@@ -123,4 +123,4 @@ pub(crate) mod identity_fixture;
 mod message_signing_tests;
 
 /// Read-only retained intent view.
-pub(super) mod signed_intents;
+mod signed_intents;

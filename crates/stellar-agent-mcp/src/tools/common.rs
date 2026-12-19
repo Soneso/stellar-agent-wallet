@@ -61,7 +61,7 @@ use crate::server::WalletServer;
 /// `approval_attestation` signs.
 #[must_use]
 #[derive(Debug)]
-pub(crate) enum DispatchOutcome {
+pub(super) enum DispatchOutcome {
     /// Policy engine returned `Decision::Allow`; proceed with the tool logic.
     ///
     /// Carries the value descriptor the gate sized on the allow path
@@ -178,7 +178,7 @@ impl DispatchOutcome {
 
 /// State, cache and policy time retained by every side of a paired gate.
 #[derive(Debug)]
-pub(crate) struct GateSnapshot {
+pub(super) struct GateSnapshot {
     policy: PolicyEvaluationSnapshot,
     cache: Option<stellar_agent_network::CounterpartyCacheSnapshot>,
 }
@@ -196,19 +196,19 @@ impl GateSnapshot {
 /// provenance-bearing decision of a mainnet evaluation; `decision` is `None`
 /// off mainnet and on a server without a verified mainnet policy.
 #[derive(Debug)]
-pub(crate) struct AllowOutcome {
+pub(super) struct AllowOutcome {
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
-    pub governing_ttl_ms: u64,
-    pub now_ms: Option<u64>,
-    pub decision: Option<MainnetDecision>,
-    pub snapshot: Option<Arc<GateSnapshot>>,
+    pub(super) governing_ttl_ms: u64,
+    pub(super) now_ms: Option<u64>,
+    pub(super) decision: Option<MainnetDecision>,
+    pub(super) snapshot: Option<Arc<GateSnapshot>>,
 }
 
 /// An approval request together with the effects its policy criteria sized,
 /// the instant the evaluation read and, for a mainnet evaluation, the
 /// provenance-bearing decision.
 #[derive(Debug)]
-pub(crate) struct ApprovalOutcome {
+pub(super) struct ApprovalOutcome {
     pub(super) request: ApprovalRequest,
     pub(super) governing_ttl_ms: u64,
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
@@ -4404,7 +4404,7 @@ impl GatedApprovalKind {
 /// The approval proof a mainnet call presents: its approval nonce and its
 /// attestation, each when present.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SuppliedProof {
+pub(super) struct SuppliedProof {
     pub(super) nonce: Option<String>,
     pub(super) attestation: Option<String>,
 }

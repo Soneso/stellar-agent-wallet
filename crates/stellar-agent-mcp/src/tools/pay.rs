@@ -634,7 +634,7 @@ pub(crate) struct PreparedPaymentNonce {
 /// The preparation evaluates the outer rule strictly in its routed frame and
 /// keeps this outcome as a constraint. It conveys no signing authority;
 /// commit resolves its own grant.
-pub(crate) struct ToolsetPreparationContext {
+pub(super) struct ToolsetPreparationContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) outer: Option<DispatchOutcome>,
@@ -648,7 +648,7 @@ pub(crate) struct ToolsetPreparationContext {
 /// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
 /// its own strict outer evaluation. The public dispatcher builds one only
 /// from a verified `Resolved` outcome.
-pub(crate) struct ToolsetPaymentContext {
+pub(super) struct ToolsetPaymentContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) grant: Box<stellar_agent_toolsets_runtime::VerifiedToolsetGrant>,

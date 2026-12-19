@@ -628,7 +628,7 @@ impl WalletServer {
     /// routed stage then evaluates the same outer rule strictly over the
     /// authoritative payment facts and the same raw names, and keeps this
     /// outcome as a constraint.
-    pub(crate) async fn toolset_outer_gate(
+    pub(super) async fn toolset_outer_gate(
         &self,
         toolset: &str,
         action: &str,
@@ -2766,7 +2766,7 @@ impl WalletServer {
     /// A `FirstInvokeApprovalRequired` outcome refuses with
     /// `toolset.first_invoke_approval_required`; an outer gate refusal
     /// answers with its own error.
-    pub(crate) async fn toolset_payment_context(
+    pub(super) async fn toolset_payment_context(
         &self,
         invoke: &StellarToolsetInvokeArgs,
         resolved: GatedResolveOutcome,
@@ -2801,7 +2801,7 @@ impl WalletServer {
     }
 
     /// Commits a payment through the shared handler with the toolset context
-    /// [`Self::toolset_payment_context`] builds for `invoke` and `resolved`.
+    /// `Self::toolset_payment_context` builds for `invoke` and `resolved`.
     ///
     /// Integration-test entry point for independently checked grant snapshots.
     ///

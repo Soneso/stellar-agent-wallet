@@ -1624,7 +1624,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
-        "pub async fn stellar_mpp_charge_commit(",
+        "async fn stellar_mpp_charge_commit(",
         "verify_pending_approval(",
         "require_value_audit_writer(",
         "lazy_signer_from_keyring(",
