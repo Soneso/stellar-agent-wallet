@@ -97,12 +97,12 @@ use crate::common::resolve_profile_name;
                   max-scan-id defaults to the profile value if set, else 50. \
                   Values above 10000 are rejected at parse time."
 )]
-pub struct ListRulesArgs {
+pub(super) struct ListRulesArgs {
     /// Smart-account contract C-strkey to query.
     ///
     /// Must be a valid Stellar contract address (`C...` strkey).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Soroban simulation source account G-strkey.
     ///
@@ -115,32 +115,32 @@ pub struct ListRulesArgs {
     /// Standard testnet defaults to the interop deployer when omitted.
     /// Supply an exact, funded G-strkey. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    pub(super) network: Option<TargetNetwork>,
 
     /// Profile name for config/audit-log lookup.
     ///
     /// Defaults to the value of `STELLAR_AGENT_PROFILE` env var, or `"default"`.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Optional override for the rule-ID scan upper bound.
     ///
@@ -156,20 +156,20 @@ pub struct ListRulesArgs {
         value_name = "N",
         value_parser = parse_max_scan_id
     )]
-    pub max_scan_id: Option<u32>,
+    max_scan_id: Option<u32>,
 
     /// Simulation timeout in seconds.
     ///
     /// Covers the full enumeration (not per-rule).  Increase for accounts with
     /// many rules on a slow RPC.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     ///
     /// `--output table` is accepted and renders the same JSON envelope.
     #[arg(long, default_value = "json", value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Clap value-parser for `--max-scan-id`.
@@ -318,7 +318,7 @@ pub struct ListRulesResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListRulesArgs) -> i32 {
+pub(super) async fn run(args: &ListRulesArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,

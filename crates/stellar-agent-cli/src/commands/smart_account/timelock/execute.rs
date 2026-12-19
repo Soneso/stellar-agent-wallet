@@ -69,73 +69,73 @@ use crate::common::render::render_json;
                   operation_id from these fields. Pre-flight dual-RPC state \
                   check prevents submission against a not-yet-ready operation."
 )]
-pub struct ExecuteArgs {
+pub(super) struct ExecuteArgs {
     /// Timelock contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub timelock: String,
+    timelock: String,
 
     /// Target contract C-strkey (must match the value used in `schedule`).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub target: String,
+    target: String,
 
     /// Function name (must match the value used in `schedule`).
     #[arg(long, value_name = "NAME", required = true)]
-    pub function: String,
+    function: String,
 
     /// 64-char lowercase hex operation identifier.
     ///
     /// Returned by `timelock schedule` as `operation_id_full_hex`.
     #[arg(long, value_name = "HEX", required = true)]
-    pub operation_id: String,
+    operation_id: String,
 
     /// 64-char lowercase hex salt used when the operation was scheduled.
     ///
     /// Required by OZ `Timelock::execute` to reconstruct the operation_id
     /// for on-chain validation.
     #[arg(long, value_name = "HEX", required = true)]
-    pub salt: String,
+    salt: String,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Profile name for audit-log lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer source flags (executor key).
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 }
 
 /// JSON envelope for a successful `execute` invocation.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct ExecuteResult {
+struct ExecuteResult {
     /// Redacted operation identifier (first-8-last-8 hex).
-    pub operation_id_redacted: String,
+    operation_id_redacted: String,
     /// Redacted transaction hash (first-8-last-8 hex).
-    pub tx_hash_redacted: String,
+    tx_hash_redacted: String,
     /// Redacted timelock contract address.
-    pub timelock_contract_redacted: String,
+    timelock_contract_redacted: String,
     /// Per-request correlation identifier.
-    pub request_id: String,
+    request_id: String,
 }
 
 /// Runs `smart-account timelock execute`.
@@ -149,7 +149,7 @@ pub struct ExecuteResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ExecuteArgs) -> i32 {
+pub(super) async fn run(args: &ExecuteArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     // The operation id, then the salt, decode before any network or key
     // access.

@@ -63,18 +63,18 @@ use crate::common::signer_ceremony::{
         .args(["signer_secret_env", "sign_with_ledger"])
         .required(false)
 ))]
-pub struct SignerSourceFlags {
+pub(super) struct SignerSourceFlags {
     /// Signer S-strkey environment variable.
     #[arg(long, value_name = "VAR", group = "signer_source")]
-    pub signer_secret_env: Option<String>,
+    pub(super) signer_secret_env: Option<String>,
 
     /// Use a Ledger hardware-wallet signer.
     #[arg(long, group = "signer_source")]
-    pub sign_with_ledger: bool,
+    pub(super) sign_with_ledger: bool,
 
     /// BIP-44 account index for Ledger derivation (default 0).
     #[arg(long, default_value = "0", value_name = "INDEX")]
-    pub account_index: Option<u32>,
+    pub(super) account_index: Option<u32>,
 }
 
 impl SignerSourceFlags {
@@ -85,7 +85,7 @@ impl SignerSourceFlags {
 
 /// View over the smart-account handler arguments every verb takes, signing
 /// or not.
-pub(crate) trait ReadArgsView {
+pub(super) trait ReadArgsView {
     /// Smart-account contract C-strkey.
     fn account(&self) -> &str;
     /// Optional profile override.
@@ -110,7 +110,7 @@ pub(crate) trait ReadArgsView {
 
 /// View over the arguments of a signing smart-account verb: the shared
 /// arguments plus the signer-source flags.
-pub(crate) trait CommonArgsView: ReadArgsView {
+pub(super) trait CommonArgsView: ReadArgsView {
     /// Shared signer-source flags.
     fn signer_source(&self) -> &SignerSourceFlags;
 }
@@ -176,7 +176,7 @@ pub(crate) use impl_read_args_view;
 ///
 /// Returns `validation.address_invalid` naming the flag when `source` is not
 /// an ed25519 account strkey.
-pub(crate) fn validate_source_account(source: &str) -> Result<(), WalletError> {
+pub(super) fn validate_source_account(source: &str) -> Result<(), WalletError> {
     stellar_strkey::ed25519::PublicKey::from_string(source)
         .map(|_| ())
         .map_err(|e| {
@@ -193,11 +193,11 @@ pub(crate) fn validate_source_account(source: &str) -> Result<(), WalletError> {
 /// network. Its baseline, divergence, override, pin, and drift rows still go
 /// to the audit log, which [`open_audit_writer`] opens under the same rule as
 /// a signing verb's.
-pub(crate) struct ReadHandlerContext {
+pub(super) struct ReadHandlerContext {
     /// Parsed smart-account address.
-    pub(crate) smart_account: SmartAccountAddress,
+    pub(super) smart_account: SmartAccountAddress,
     /// Network identity resolved by the command.
-    pub(crate) context: NetworkContext,
+    pub(super) context: NetworkContext,
     /// Resolved profile name.
     profile_name: String,
     /// The loaded profile governing this command.
@@ -224,7 +224,7 @@ impl ReadHandlerContext {
     /// Returns `validation.address_invalid` for a malformed source, and a
     /// wallet error when the audit writer refuses to open or the smart
     /// account does not parse.
-    pub(crate) fn new(
+    pub(super) fn new(
         args: &impl ReadArgsView,
         source_account: Option<&str>,
         resolved: ResolvedProfileName,
@@ -254,7 +254,7 @@ impl ReadHandlerContext {
     /// # Errors
     ///
     /// Returns a wallet validation error if `SignersManager` construction fails.
-    pub(crate) fn signers_manager(&self) -> Result<SignersManager, WalletError> {
+    pub(super) fn signers_manager(&self) -> Result<SignersManager, WalletError> {
         construct_signers_manager_from_fields(
             &self.profile_name,
             &self.context,
@@ -271,7 +271,7 @@ impl ReadHandlerContext {
     /// # Errors
     ///
     /// Returns a wallet error if manager construction fails.
-    pub(crate) fn context_rule_manager(&self) -> Result<ContextRuleManager, WalletError> {
+    pub(super) fn context_rule_manager(&self) -> Result<ContextRuleManager, WalletError> {
         construct_context_rule_manager_from_fields(
             &self.profile_name,
             &self.profile,
@@ -300,7 +300,7 @@ impl ReadHandlerContext {
               (see stellar-agent-smart-account's crate-level allow); this fn simply \
               propagates it"
 )]
-pub(crate) fn signing_secondary_rpc_url(context: &NetworkContext) -> Result<&str, SaError> {
+pub(super) fn signing_secondary_rpc_url(context: &NetworkContext) -> Result<&str, SaError> {
     checked_secondary_rpc_url(
         &context.rpc_url,
         context.secondary_rpc_url.as_deref(),
@@ -309,25 +309,25 @@ pub(crate) fn signing_secondary_rpc_url(context: &NetworkContext) -> Result<&str
 }
 
 /// Common wallet handler context shared by rules and signers handlers.
-pub struct CommonHandlerContext {
+pub(super) struct CommonHandlerContext {
     /// Count admission passed to each signing manager.
-    pub intent_admission: Arc<stellar_agent_network::NoValueAdmission>,
+    intent_admission: Arc<stellar_agent_network::NoValueAdmission>,
     /// Resolved signing implementation.
-    pub signer: Box<dyn Signer + Send + Sync>,
+    pub(super) signer: Box<dyn Signer + Send + Sync>,
     /// Parsed smart-account address.
-    pub smart_account: SmartAccountAddress,
+    pub(super) smart_account: SmartAccountAddress,
     /// Resolved profile name.
-    pub profile_name: String,
+    profile_name: String,
     /// The loaded profile governing this command.
-    pub profile: Profile,
+    profile: Profile,
     /// Shared audit writer handle.
     pub audit_writer: Arc<Mutex<AuditWriter>>,
     /// Audit log path backing `audit_writer`.
-    pub audit_log_path: PathBuf,
+    audit_log_path: PathBuf,
     /// Network identity resolved by the command.
-    pub context: NetworkContext,
+    pub(super) context: NetworkContext,
     /// Submission timeout.
-    pub timeout: Duration,
+    timeout: Duration,
 }
 
 impl CommonHandlerContext {
@@ -335,7 +335,7 @@ impl CommonHandlerContext {
     ///
     /// # Errors
     /// Refuses unavailable admission, audit state, endpoints, or signer setup.
-    pub async fn new_admitted(
+    pub(super) async fn new_admitted(
         args: &impl CommonArgsView,
         resolved: ResolvedProfileName,
         profile: Profile,
@@ -354,7 +354,7 @@ impl CommonHandlerContext {
     /// Returns a wallet error when audit-log opening fails, the endpoints
     /// cannot witness a ledger, or signer resolution, smart-account parsing or
     /// path setup fails. A mainnet context keeps the refusal its verb raises.
-    pub async fn new(
+    async fn new(
         args: &impl CommonArgsView,
         resolved: ResolvedProfileName,
         profile: Profile,
@@ -405,7 +405,7 @@ impl CommonHandlerContext {
     /// # Errors
     ///
     /// Returns a wallet validation error if `SignersManager` construction fails.
-    pub fn signers_manager(&self) -> Result<SignersManager, WalletError> {
+    pub(super) fn signers_manager(&self) -> Result<SignersManager, WalletError> {
         construct_signers_manager_from_fields(
             &self.profile_name,
             &self.context,
@@ -423,7 +423,7 @@ impl CommonHandlerContext {
     ///
     /// # Errors
     /// Returns a wallet error if manager construction fails.
-    pub fn context_rule_manager(&self) -> Result<ContextRuleManager, WalletError> {
+    pub(super) fn context_rule_manager(&self) -> Result<ContextRuleManager, WalletError> {
         construct_context_rule_manager_from_fields(
             &self.profile_name,
             &self.profile,
@@ -437,7 +437,7 @@ impl CommonHandlerContext {
 }
 
 /// Resolves a signer using the loaded profile's wallet controls and identity.
-pub(crate) async fn resolve_signer(
+pub(super) async fn resolve_signer(
     signer_source: &SignerSourceFlags,
     profile: &Profile,
     profile_name: &str,
@@ -454,7 +454,7 @@ pub(crate) async fn resolve_signer(
 }
 
 /// Resolves the enrolled agent for its authorization role, including fee payment.
-pub(crate) async fn resolve_signer_for_role(
+pub(super) async fn resolve_signer_for_role(
     signer_source: &SignerSourceFlags,
     profile: &Profile,
     profile_name: &str,
@@ -506,7 +506,7 @@ pub(crate) async fn resolve_signer_for_role(
 /// Returns [`WalletError::Validation`] wrapping
 /// [`ValidationError::ConfigInvalid`] with `component = "SignersManager"`
 /// when [`SignersManager::new`] fails (e.g. invalid RPC URL format).
-pub(crate) fn construct_signers_manager_from_fields(
+pub(super) fn construct_signers_manager_from_fields(
     profile_name: &str,
     context: &NetworkContext,
     timeout: Duration,
@@ -610,7 +610,7 @@ fn construct_context_rule_manager_from_fields(
 ///
 /// Returns the refusal of [`verifier_registry_refusal`] when the registry file
 /// cannot be read or parsed.
-pub(crate) fn open_verifier_registry() -> Result<VerifierRegistry, WalletError> {
+pub(in crate::commands) fn open_verifier_registry() -> Result<VerifierRegistry, WalletError> {
     verifier_registry_refusal(VerifierRegistry::open())
 }
 
@@ -632,12 +632,12 @@ fn verifier_registry_refusal(
 
 /// Refusal of a verifier registry entry whose address fails the C-strkey
 /// parse. The address stays out because the refusal is for it.
-pub(crate) const VERIFIER_REGISTRY_ADDRESS_INVALID: &str = "verifier registry address must be a \
+pub(in crate::commands) const VERIFIER_REGISTRY_ADDRESS_INVALID: &str = "verifier registry address must be a \
      valid Stellar C-strkey; repair the verifier entry in networks.toml";
 
 /// Refusal of an Ed25519 verifier override or registry entry that fails the
 /// C-strkey parse. The address stays out because the refusal is for it.
-pub(crate) const ED25519_VERIFIER_ADDRESS_INVALID: &str = "--signer-ed25519 verifier must be a \
+pub(in crate::commands) const ED25519_VERIFIER_ADDRESS_INVALID: &str = "--signer-ed25519 verifier must be a \
      valid Stellar C-strkey; supply --verifier or configure the verifier entry in networks.toml";
 
 /// Builds the `WalletError::SmartAccount` envelope an `emit_sa_error` call
@@ -690,7 +690,7 @@ pub(super) fn smart_account_error(err: &SaError) -> WalletError {
 /// none of whose `SaError` variants carry a `path: PathBuf` in their
 /// `Display`. Call sites that do need path redaction use
 /// [`emit_sa_error`]/[`build_sa_error_envelope`] instead.
-pub(crate) fn wrap_sa_error(err: &SaError) -> WalletError {
+pub(super) fn wrap_sa_error(err: &SaError) -> WalletError {
     sa_policy_denial(err).unwrap_or_else(|| smart_account_error(err))
 }
 
@@ -702,7 +702,7 @@ pub(crate) fn wrap_sa_error(err: &SaError) -> WalletError {
 /// the message field is performed via [`build_sa_error_envelope`].
 ///
 /// Returns exit code `1`.
-pub(crate) fn emit_sa_error(e: &SaError) -> i32 {
+pub(super) fn emit_sa_error(e: &SaError) -> i32 {
     // A submission whose outcome is unknown keeps its own code and carries the
     // transaction to reconcile, so the operator reads the same vocabulary a
     // classic verb gives them.
@@ -716,10 +716,7 @@ pub(crate) fn emit_sa_error(e: &SaError) -> i32 {
 }
 
 /// Builds a typed wallet I/O error for operator-facing filesystem failures.
-pub(crate) fn wallet_io_error(
-    source: IoSource,
-    message: impl Into<Cow<'static, str>>,
-) -> WalletError {
+fn wallet_io_error(source: IoSource, message: impl Into<Cow<'static, str>>) -> WalletError {
     let message = message.into();
     WalletError::Io {
         source_kind: source,
@@ -728,7 +725,7 @@ pub(crate) fn wallet_io_error(
 }
 
 /// Renders a typed filesystem I/O error and returns CLI failure status.
-pub(crate) fn emit_io_error(source: IoSource, message: impl Into<Cow<'static, str>>) -> i32 {
+fn emit_io_error(source: IoSource, message: impl Into<Cow<'static, str>>) -> i32 {
     let wallet_err = wallet_io_error(source, message);
     render_json(&Envelope::<()>::err(&wallet_err));
     1
@@ -736,7 +733,7 @@ pub(crate) fn emit_io_error(source: IoSource, message: impl Into<Cow<'static, st
 
 /// Emits registry load/save I/O failures as `io.*` while preserving parse and
 /// semantic registry errors as `sa.*`.
-pub(crate) fn emit_multicall_registry_error(e: &SaError, source: IoSource) -> i32 {
+pub(super) fn emit_multicall_registry_error(e: &SaError, source: IoSource) -> i32 {
     match e {
         SaError::NetworksTomlIo { .. } => emit_io_error(source, e.to_string()),
         _ => emit_sa_error(e),
@@ -799,7 +796,7 @@ pub(super) fn write_entry(
 /// acquisition reads the audit binding and the audit key.
 ///
 /// A store already registered is kept.
-pub(crate) fn ensure_keyring_store() -> Result<(), WalletError> {
+pub(in crate::commands) fn ensure_keyring_store() -> Result<(), WalletError> {
     ensure_keyring_store_with(register_keyring_store)
 }
 
@@ -833,7 +830,7 @@ fn register_keyring_store() -> Result<(), WalletError> {
 ///
 /// The writer's open creates the parent directory, so a binding refusal
 /// creates nothing at the path the profile names.
-pub(crate) fn open_audit_writer(
+pub(in crate::commands) fn open_audit_writer(
     profile: &Profile,
     origin: ProfileOrigin,
     profile_name: &str,
@@ -872,7 +869,7 @@ pub(crate) fn open_audit_writer(
 /// does not fit the chain keep their own wire codes.
 /// Invalid provider attestations keep `validation.provider_attestation_invalid`.
 /// Other load failures map to an audit-writer I/O error.
-pub(crate) fn map_access_error(
+pub(super) fn map_access_error(
     err: &crate::common::profile_access::ProfileAccessError,
 ) -> WalletError {
     use stellar_agent_core::profile::loader::ProfileLoadError;
@@ -914,7 +911,7 @@ pub(crate) fn map_access_error(
 ///
 /// Returns [`WalletError`] for a binding refusal, or when even the unkeyed
 /// open fails (I/O).
-pub(crate) fn open_audit_writer_read_only(
+pub(super) fn open_audit_writer_read_only(
     profile: &Profile,
     origin: ProfileOrigin,
     profile_name: &str,
@@ -934,7 +931,7 @@ pub(crate) fn open_audit_writer_read_only(
 }
 
 /// Checks the audit binding and witness configuration before sizing a signing command.
-pub(crate) fn submission_admission(
+pub(super) fn submission_admission(
     profile: &Profile,
     origin: ProfileOrigin,
     profile_name: &str,

@@ -54,56 +54,56 @@ use crate::common::render::render_json;
                   CANCELLER_ROLE on the timelock contract. \
                   Emits SaTimelockCancelled audit row on success."
 )]
-pub struct CancelArgs {
+pub(super) struct CancelArgs {
     /// Timelock contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub timelock: String,
+    timelock: String,
 
     /// 64-char lowercase hex operation identifier.
     ///
     /// Returned by `timelock schedule` as `operation_id_full_hex`.
     #[arg(long, value_name = "HEX", required = true)]
-    pub operation_id: String,
+    operation_id: String,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Profile name for audit-log lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer source flags (canceller key).
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 }
 
 /// JSON envelope for a successful `cancel` invocation.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct CancelResult {
+struct CancelResult {
     /// Redacted operation identifier (first-8-last-8 hex).
-    pub operation_id_redacted: String,
+    operation_id_redacted: String,
     /// Redacted timelock contract address.
-    pub timelock_contract_redacted: String,
+    timelock_contract_redacted: String,
     /// Per-request correlation identifier.
-    pub request_id: String,
+    request_id: String,
 }
 
 /// Runs `smart-account timelock cancel`.
@@ -117,7 +117,7 @@ pub struct CancelResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &CancelArgs) -> i32 {
+pub(super) async fn run(args: &CancelArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     // The operation id decodes before any network or key access.
     let (

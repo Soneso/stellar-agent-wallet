@@ -911,7 +911,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
     stellar_agent_test_support::source_order::assert_calls_in_order(
         file,
         &source,
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &[
             "ensure_not_halted(",
             "network_context_for_command(",

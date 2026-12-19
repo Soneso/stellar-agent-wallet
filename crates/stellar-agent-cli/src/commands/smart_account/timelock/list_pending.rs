@@ -68,67 +68,67 @@ use crate::common::resolve_profile_name;
     after_help = "Lists pending timelock operations via audit-log cross-confirmation \
                   and dual-RPC state validation. No signing required (read-only)."
 )]
-pub struct ListPendingArgs {
+pub(super) struct ListPendingArgs {
     /// Timelock contract C-strkey to query.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub timelock: String,
+    timelock: String,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Profile name for audit-log lookup.
     ///
     /// Defaults to `STELLAR_AGENT_PROFILE` env var, or `"default"`.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 /// One pending operation in the `list-pending` JSON envelope.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct PendingOperationEntry {
+struct PendingOperationEntry {
     /// Redacted operation identifier (first-8-last-8 hex).
-    pub operation_id: String,
+    operation_id: String,
     /// State: `"waiting"` or `"ready"`.
-    pub state: String,
+    state: String,
     /// Ledger at which the operation becomes or became ready.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ready_ledger: Option<u32>,
+    ready_ledger: Option<u32>,
     /// Current ledger at the time of query.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_ledger: Option<u32>,
+    current_ledger: Option<u32>,
     /// Request ID of the originating `schedule_upgrade` call.
-    pub scheduled_at_request_id: String,
+    scheduled_at_request_id: String,
 }
 
 /// Top-level JSON envelope for `smart-account timelock list-pending`.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct ListPendingResult {
+struct ListPendingResult {
     /// Pending operations in audit-log order.
-    pub operations: Vec<PendingOperationEntry>,
+    operations: Vec<PendingOperationEntry>,
     /// Number of pending operations.
-    pub pending_count: usize,
+    pending_count: usize,
     /// Redacted timelock contract address (first-5-last-5 C-strkey).
-    pub timelock_contract_redacted: String,
+    timelock_contract_redacted: String,
 }
 
 fn pending_op_to_entry(op: PendingTimelockOperation) -> PendingOperationEntry {
@@ -178,7 +178,7 @@ fn pending_op_to_entry(op: PendingTimelockOperation) -> PendingOperationEntry {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListPendingArgs) -> i32 {
+pub(super) async fn run(args: &ListPendingArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load).await
 }
 

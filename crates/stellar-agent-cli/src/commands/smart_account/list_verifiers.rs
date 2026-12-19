@@ -69,13 +69,13 @@ use crate::common::render::{exit_on_output_failure, render_json};
                   Pass --output table for human-readable columns. \
                   The allowlist is compiled in (no network call)."
 )]
-pub struct ListVerifiersArgs {
+pub(super) struct ListVerifiersArgs {
     /// Output format: `json` (default) or `table`.
     ///
     /// `table` mode renders human-friendly columns. Default `json` for
     /// deterministic, scriptable output.
     #[arg(long, default_value = "json", value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 // ── JSON envelope types ────────────────────────────────────────────────────────
@@ -93,41 +93,41 @@ pub struct ListVerifiersArgs {
 /// - `"unaudited"`: no extra fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct ListVerifiersEntry {
+struct ListVerifiersEntry {
     /// First 8 bytes of the wasm hash as 16 lower-case hex characters, the
     /// form the pin records carry.
-    pub wasm_hash_first8: String,
+    wasm_hash_first8: String,
 
     /// Full 64-char lower-case hex of the wasm hash.
-    pub wasm_hash_full: String,
+    wasm_hash_full: String,
 
     /// Closed-set audit status discriminator (`"audited"` / `"provisional"` /
     /// `"unaudited"` / `"revoked"` / `"retired"`).
-    pub audit_status: String,
+    audit_status: String,
 
     /// Auditor name. Present only when `audit_status == "audited"`.
     ///
     /// Omitted (serialised as absent, not `null`) for all other statuses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auditor: Option<String>,
+    auditor: Option<String>,
 
     /// ISO-8601 UTC audit date. Present only when `audit_status == "audited"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub audited_at: Option<String>,
+    audited_at: Option<String>,
 
     /// Name of the party that performed the internal artefact review. Present
     /// only when `audit_status == "provisional"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attested_by: Option<String>,
+    attested_by: Option<String>,
 
     /// ISO-8601 UTC date of the internal artefact review. Present only when
     /// `audit_status == "provisional"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attested_at: Option<String>,
+    attested_at: Option<String>,
 
     /// ISO-8601 UTC revocation date. Present for `"revoked"` and `"retired"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<String>,
+    revoked_at: Option<String>,
 
     /// Short revocation reason. Present only for `"revoked"`.
     ///
@@ -135,28 +135,28 @@ pub struct ListVerifiersEntry {
     /// drops out of the JSON envelope once the 24-month retention window
     /// elapses and the entry rotates to `Retired`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    reason: Option<String>,
 
     /// ISO-8601 UTC retirement date. Present only for `"retired"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<String>,
+    retired_at: Option<String>,
 }
 
 /// Top-level JSON envelope for `smart-account list-verifiers`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct ListVerifiersResult {
+struct ListVerifiersResult {
     /// All entries in [`VERIFIER_ALLOWLIST`] in index order.
-    pub entries: Vec<ListVerifiersEntry>,
+    entries: Vec<ListVerifiersEntry>,
 
     /// Total number of entries.
-    pub entry_count: usize,
+    entry_count: usize,
 }
 
 impl ListVerifiersResult {
     /// Builds a [`ListVerifiersResult`] from the compile-time [`VERIFIER_ALLOWLIST`].
     #[must_use]
-    pub fn from_allowlist() -> Self {
+    fn from_allowlist() -> Self {
         Self::from_entries(VERIFIER_ALLOWLIST)
     }
 
@@ -272,7 +272,7 @@ impl ListVerifiersResult {
     /// # Panics
     ///
     /// Never panics.
-    pub fn render_table(&self) {
+    fn render_table(&self) {
         let mut stdout = io::stdout().lock();
         if let Err(e) = self.write_table(&mut stdout).and_then(|()| stdout.flush()) {
             exit_on_output_failure(&e);
@@ -334,7 +334,7 @@ impl ListVerifiersResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListVerifiersArgs) -> i32 {
+pub(super) async fn run(args: &ListVerifiersArgs) -> i32 {
     let result = ListVerifiersResult::from_allowlist();
 
     match args.output {

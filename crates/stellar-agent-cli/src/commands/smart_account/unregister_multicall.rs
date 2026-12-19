@@ -78,11 +78,11 @@ use crate::common::resolve_profile_name;
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(name = "unregister-multicall")]
-pub struct UnregisterMulticallArgs {
+pub(super) struct UnregisterMulticallArgs {
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Corruption-recovery mode: bypasses strkey/hex validation.
     ///
@@ -99,7 +99,7 @@ pub struct UnregisterMulticallArgs {
     /// 3. Only proceed when prior values agree with your out-of-band record.
     /// 4. After force-unregister, re-register and verify against the same record.
     #[arg(long)]
-    pub force: bool,
+    force: bool,
 
     /// Suppress interactive `[y/N]` confirmation for `--force` on non-TTY.
     ///
@@ -110,11 +110,11 @@ pub struct UnregisterMulticallArgs {
     /// You MUST have completed the 4-step pre-`--force` operator discipline
     /// before passing this flag.
     #[arg(long)]
-    pub yes_i_have_verified_the_prior_values: bool,
+    yes_i_have_verified_the_prior_values: bool,
 
     /// Profile name (used for audit-log path; default `"default"`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -139,7 +139,7 @@ pub struct UnregisterMulticallArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &UnregisterMulticallArgs) -> i32 {
+pub(super) async fn run(args: &UnregisterMulticallArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,

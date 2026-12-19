@@ -20,10 +20,10 @@
 //!
 //! OZ `stellar-governance v0.7.2` `Timelock` trait.
 
-pub mod cancel;
-pub mod execute;
-pub mod list_pending;
-pub mod schedule;
+mod cancel;
+mod execute;
+mod list_pending;
+mod schedule;
 
 use std::sync::{Arc, Mutex};
 
@@ -107,16 +107,16 @@ async fn signing_entry<T>(
 /// Arguments for the `smart-account timelock` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct TimelockArgs {
+pub(super) struct TimelockArgs {
     /// The `timelock` subcommand to run.
     #[command(subcommand)]
-    pub subcommand: TimelockSubcommand,
+    subcommand: TimelockSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account timelock`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum TimelockSubcommand {
+enum TimelockSubcommand {
     /// Schedule a timelock operation on the OZ timelock contract.
     ///
     /// Builds and submits a `Timelock::schedule` transaction. The signer must
@@ -179,7 +179,7 @@ pub enum TimelockSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &TimelockArgs) -> i32 {
+pub(super) async fn run(args: &TimelockArgs) -> i32 {
     match &args.subcommand {
         TimelockSubcommand::Schedule(a) => schedule::run(a).await,
         TimelockSubcommand::Cancel(a) => cancel::run(a).await,
@@ -197,7 +197,7 @@ impl TimelockArgs {
     /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             TimelockSubcommand::Schedule(a) => a.profile.as_deref(),
             TimelockSubcommand::Cancel(a) => a.profile.as_deref(),

@@ -62,80 +62,80 @@ use crate::common::render::render_json;
                   JSON output as `salt`. Record it — it is required by the matching \
                   `execute` and `cancel` calls and cannot be recomputed later."
 )]
-pub struct ScheduleArgs {
+pub(super) struct ScheduleArgs {
     /// Timelock contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub timelock: String,
+    timelock: String,
 
     /// Target contract C-strkey for the scheduled operation.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub target: String,
+    target: String,
 
     /// Function name on the target contract to call on execute.
     #[arg(long, value_name = "NAME", required = true)]
-    pub function: String,
+    function: String,
 
     /// Minimum delay in ledgers before the operation can be executed.
     ///
     /// OZ timelock minimum delay is configured at contract deployment time.
     /// This value must be >= the contract's `min_delay`.
     #[arg(long, value_name = "N", required = true)]
-    pub delay_ledgers: u32,
+    delay_ledgers: u32,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Profile name for audit-log lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer source flags (proposer key).
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 }
 
 /// JSON envelope for a successful `schedule` invocation.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct ScheduleResult {
+struct ScheduleResult {
     /// Redacted operation identifier (first-8-last-8 hex).
-    pub operation_id: String,
+    operation_id: String,
     /// Full 64-char lowercase hex operation identifier.
     ///
     /// Required for the corresponding `cancel` or `execute` calls.
-    pub operation_id_full_hex: String,
+    operation_id_full_hex: String,
     /// 64-char lowercase hex salt required by the matching `execute` or `cancel`.
     ///
     /// The salt is derived non-deterministically at schedule time and is not
     /// stored on-chain; record it now, as it cannot be recomputed later.
-    pub salt: String,
+    salt: String,
     /// Minimum ledger delay before the operation can be executed.
-    pub delay_ledgers: u32,
+    delay_ledgers: u32,
     /// Redacted timelock contract address.
-    pub timelock_contract_redacted: String,
+    timelock_contract_redacted: String,
     /// Redacted target contract address.
-    pub target_redacted: String,
+    target_redacted: String,
     /// Function name on the target contract.
-    pub function: String,
+    function: String,
     /// Per-request correlation identifier.
-    pub request_id: String,
+    request_id: String,
 }
 
 /// Runs `smart-account timelock schedule`.
@@ -149,7 +149,7 @@ pub struct ScheduleResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ScheduleArgs) -> i32 {
+pub(super) async fn run(args: &ScheduleArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     let (
         SigningEntry {
