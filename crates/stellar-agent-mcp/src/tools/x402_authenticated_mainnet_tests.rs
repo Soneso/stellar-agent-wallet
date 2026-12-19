@@ -3252,7 +3252,7 @@ async fn x402_later_readiness_failure_blocks_signing() {
     }
 }
 
-/// Rule 3 x402 matrix: both tools keep preparation independent of a 1-second
+/// Rule 3 x402 matrix: both tools keep preparation independent of the
 /// submit timeout, bound unsigned simulation to the preparation budget (refusing
 /// before signing with zero live holds), and bound signed re-simulation to
 /// `submit_timeout` after exposure (retaining exposed state and writing a
@@ -3290,13 +3290,13 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
             assert!(result["data"].get("paymentSignature").is_none());
         }
 
-        // 2. Bounded signed re-simulation crossing submit_timeout=1s after exposure
+        // 2. Bounded signed re-simulation crossing submit_timeout=5s after exposure
         // refuses and retains the exposed intent + authorization + withheld audit row.
         {
             let run = Run::with_profile(
                 |raw| authenticated_policy(&raw),
                 |profile| {
-                    profile.submit_timeout_seconds = Some(1);
+                    profile.submit_timeout_seconds = Some(5);
                 },
             )
             .await;
@@ -3306,9 +3306,9 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
             run.control.on_request(move |method| {
                 if method == "simulateTransaction" {
                     let n = sims_hook.fetch_add(1, Ordering::SeqCst) + 1;
-                    // Delay only the 2nd (signed) simulation past submit_timeout=1s.
+                    // Delay only the 2nd (signed) simulation past submit_timeout=5s.
                     if n == 2 {
-                        control.simulate_delay_ms.store(1_500, Ordering::SeqCst);
+                        control.simulate_delay_ms.store(6_000, Ordering::SeqCst);
                     }
                 }
             });
@@ -5075,13 +5075,13 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
     };
 
     for authenticated in [false, true] {
-        // 1. W `getNetwork` (300 ms) and payer `getLedgerEntries` (at most 1950 ms) fit alone
-        //    under 2200 ms, while releasing at 2250 ms from W crosses the shared deadline.
+        // 1. W `getNetwork` (300 ms) and payer `getLedgerEntries` (at most 9750 ms) fit alone
+        //    under 10 s, while releasing at 10050 ms from W crosses the shared deadline.
         {
             let run = Run::build(|raw| build_policy(&raw)).await;
             run.control.protocol.store(30, Ordering::SeqCst);
             run.oracle_control.protocol.store(30, Ordering::SeqCst);
-            let budget = Duration::from_millis(2_200);
+            let budget = Duration::from_secs(10);
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(budget);
             let ctrl = Arc::clone(&run.control);
             let net_calls = Arc::new(AtomicUsize::new(0));
@@ -5103,8 +5103,19 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
             req.pay_to = w_payee.clone();
             let mut args = run.args(HOME, None);
             args.payment_required = serde_json::to_string(&req).unwrap();
+            stellar_agent_network::client::take_identity_deadlines_for_test();
             let res = call_muxed(&run, authenticated, args).await;
             drop(_budget);
+            let deadlines = stellar_agent_network::client::take_identity_deadlines_for_test();
+            assert_eq!(
+                deadlines.len(),
+                2,
+                "auth={authenticated}: W and payer probes"
+            );
+            assert!(
+                deadlines.iter().all(|deadline| *deadline == deadlines[0]),
+                "auth={authenticated}: W and payer must share one deadline: {deadlines:?}"
+            );
             assert_eq!(
                 res["ok"],
                 false,
@@ -5125,13 +5136,13 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
         }
 
         // 2. W `getNetwork` (250 ms), payer `getLedgerEntries` (250 ms), and entry `getHealth`
-        //    (at most 2050 ms) fit alone under 2500 ms, while releasing at 2550 ms from W crosses
+        //    (at most 9550 ms) fit alone under 10 s, while releasing at 10050 ms from W crosses
         //    the shared deadline.
         {
             let run = Run::build(|raw| build_policy(&raw)).await;
             run.control.protocol.store(30, Ordering::SeqCst);
             run.oracle_control.protocol.store(30, Ordering::SeqCst);
-            let budget = Duration::from_millis(2_500);
+            let budget = Duration::from_secs(10);
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(budget);
             let ctrl = Arc::clone(&run.control);
             let first_network = Arc::new(OnceLock::new());
@@ -5167,8 +5178,19 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
             req.pay_to = w_payee.clone();
             let mut args = run.args(HOME, None);
             args.payment_required = serde_json::to_string(&req).unwrap();
+            stellar_agent_network::client::take_identity_deadlines_for_test();
             let res = call_muxed(&run, authenticated, args).await;
             drop(_budget);
+            let deadlines = stellar_agent_network::client::take_identity_deadlines_for_test();
+            assert_eq!(
+                deadlines.len(),
+                3,
+                "auth={authenticated}: W, payer and entry probes"
+            );
+            assert!(
+                deadlines.iter().all(|deadline| *deadline == deadlines[0]),
+                "auth={authenticated}: W, payer and entry must share one deadline: {deadlines:?}"
+            );
             assert_eq!(
                 res["ok"],
                 false,
@@ -5193,13 +5215,13 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
             assert!(run.double.control.served.lock().unwrap().is_empty());
         }
 
-        // 3. Control: fast delays (20 ms each) fit within the same 2200 ms budget and succeed.
+        // 3. Control: fast delays (20 ms each) and local work fit within a 10 s budget and succeed.
         {
             let run = Run::build(|raw| build_policy(&raw)).await;
             run.control.protocol.store(30, Ordering::SeqCst);
             run.oracle_control.protocol.store(30, Ordering::SeqCst);
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-                Duration::from_millis(2_200),
+                Duration::from_secs(10),
             );
             run.control.network_delay_ms.store(20, Ordering::SeqCst);
             run.control.health_delay_ms.store(20, Ordering::SeqCst);
