@@ -1,0 +1,1 @@
+- Refuse resubmission of an envelope whose receipt an operator cleared with `submission.tx_already_submitted` in the idempotent submission library API, which returned `internal.unexpected_state`; the receipt stays. Thanks to @ifaizk5.
