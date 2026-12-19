@@ -373,6 +373,7 @@ fn reanchor_binding_change(
 }
 
 /// Rechecks the acknowledgements and performs the repair under the writer lock.
+/// `recorded` is a binding that `refuses()`.
 fn reanchor_binding_change_locked(
     args: &ReanchorArgs,
     binding_store: &KeyringAuditBindingStore,
@@ -390,9 +391,10 @@ fn reanchor_binding_change_locked(
     }
     let quarantine = unauthenticated_tail_acknowledged(args, writer)?;
 
-    let previous_binding_anchor = match recorded {
-        RecordedBinding::Changed(old) => previous_binding_anchor(old)?,
-        RecordedBinding::Absent | RecordedBinding::Equal | RecordedBinding::Unparseable => None,
+    let previous_binding_anchor = if let RecordedBinding::Changed(old) = recorded {
+        previous_binding_anchor(old)?
+    } else {
+        None
     };
 
     let mut acknowledgements = Vec::with_capacity(3);

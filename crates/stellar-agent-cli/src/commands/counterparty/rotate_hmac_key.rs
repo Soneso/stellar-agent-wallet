@@ -1,4 +1,4 @@
-//! `stellar-agent counterparty rotate-hmac-key [--profile <name>]` — rotate the
+//! `stellar-agent counterparty rotate-hmac-key [--profile <name>]`: rotate the
 //! per-profile counterparty cache HMAC key.
 //!
 //! After rotation, existing cache files will fail HMAC verification and should

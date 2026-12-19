@@ -236,13 +236,6 @@ pub(crate) fn with_preview_detail(
 ///
 /// Filters out any character that is not `is_ascii_graphic()` or a plain space,
 /// preventing terminal-escape injection in `--output table` output.
-///
-/// # Examples
-///
-/// ```text
-/// // sanitize_for_table("hello\x1b[1mworld\x07") strips ESC and BEL,
-/// // leaving "hello[1mworld" (only non-graphic ASCII is stripped).
-/// ```
 #[must_use]
 pub(crate) fn sanitize_for_table(s: &str) -> String {
     s.chars()

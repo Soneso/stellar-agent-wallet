@@ -294,7 +294,7 @@ where
 /// Arguments for the `smart-account rules` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct RulesArgs {
+pub(super) struct RulesArgs {
     /// The rules subcommand to run.
     #[command(subcommand)]
     subcommand: RulesSubcommand,

@@ -2524,6 +2524,8 @@ mod tests {
         const FEE_CHARGED: i64 = 100;
         /// How many seconds before maxTime the including ledger closes.
         const INCLUSION_LEAD_SECS: u64 = 5;
+        /// Seconds from the wallet clock to the fixture transaction's maxTime.
+        const FIXTURE_TX_LIFETIME_SECS: u64 = 60;
 
         /// The wallet clock in seconds, fixed or not, as the close time of
         /// each endpoint's latest ledger.
@@ -3085,7 +3087,7 @@ mod tests {
                 /// Governing policy-authority horizon for the claimed-authorization
                 /// recovery fixture, in milliseconds (5 minutes).
                 const CLAIMED_GOVERNING_HORIZON_MS: u64 = 300_000;
-                let max_time = base_ms / 1_000 + 60;
+                let max_time = base_ms / 1_000 + FIXTURE_TX_LIFETIME_SECS;
                 let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
                 let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
@@ -3381,7 +3383,7 @@ mod tests {
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
                     + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
                 let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
-                let max_time = base_ms / 1_000 + 60;
+                let max_time = base_ms / 1_000 + FIXTURE_TX_LIFETIME_SECS;
                 let (source, _, _, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
                 let tx_hex = stellar_agent_core::hex::encode(&tx_hash);

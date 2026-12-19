@@ -152,7 +152,7 @@ fn enforce_add_signer_cap(attempted: u32) -> Result<(), ValidationError> {
 /// Arguments for the `smart-account signers` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct SignersArgs {
+pub(super) struct SignersArgs {
     /// The signers subcommand to run.
     #[command(subcommand)]
     subcommand: SignersSubcommand,

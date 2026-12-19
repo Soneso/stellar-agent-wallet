@@ -316,9 +316,12 @@ fn is_field_declaration(trimmed: &str, name: &str) -> bool {
     // would otherwise hide the field-terminating comma.
     let code = trimmed.split("//").next().unwrap_or(trimmed).trim_end();
     let rest = code
-        .strip_prefix("pub(crate) ")
-        .or_else(|| code.strip_prefix("pub "))
-        .or_else(|| code.strip_prefix("pub(super) "))
+        .strip_prefix("pub ")
+        .or_else(|| {
+            code.strip_prefix("pub(")?
+                .split_once(") ")
+                .map(|(_, rest)| rest)
+        })
         .unwrap_or(code);
     let Some(after_name) = rest.strip_prefix(name).and_then(|r| r.strip_prefix(':')) else {
         return false;
@@ -326,6 +329,35 @@ fn is_field_declaration(trimmed: &str, name: &str) -> bool {
     // A declaration names a type and ends the field; requiring the trailing
     // comma keeps the shape unambiguous.
     code.ends_with(',') && !after_name.trim().is_empty()
+}
+
+#[test]
+fn field_declarations_match_under_every_visibility() {
+    assert!(is_field_declaration("profile: Option<String>,", "profile"));
+    assert!(is_field_declaration(
+        "pub profile: Option<String>,",
+        "profile"
+    ));
+    assert!(is_field_declaration(
+        "pub(crate) profile: Option<String>,",
+        "profile"
+    ));
+    assert!(is_field_declaration(
+        "pub(super) profile: Option<String>,",
+        "profile"
+    ));
+    assert!(is_field_declaration(
+        "pub(in crate::commands) profile: Option<String>,",
+        "profile"
+    ));
+    assert!(!is_field_declaration(
+        "pub(in crate::commands) profile_name: Option<String>,",
+        "profile"
+    ));
+    assert!(!is_field_declaration(
+        "pub(in crate::commands) profile: Option<String>",
+        "profile"
+    ));
 }
 
 /// Net `[` minus `]` on a line, so a multi-line attribute is tracked to its end.

@@ -284,7 +284,7 @@ impl AuthorizationRecord {
             || self.updated_at < self.created_at
             || self.expires_at < self.created_at
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if let Some(nonce) = self.approval_nonce.as_deref()
             && (nonce.len() != 22
@@ -292,13 +292,13 @@ impl AuthorizationRecord {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if self.status == AuthorizationStatus::ApprovalPending && self.approval_nonce.is_none() {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if self.status == AuthorizationStatus::Prepared && self.approval_nonce.is_some() {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if self.policy_accounted
             && matches!(
@@ -309,7 +309,7 @@ impl AuthorizationRecord {
                     | AuthorizationStatus::Ready
             )
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if self.credential_digest.is_some()
             && matches!(
@@ -321,7 +321,7 @@ impl AuthorizationRecord {
                     | AuthorizationStatus::Authorizing
             )
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if matches!(
             self.status,
@@ -332,7 +332,7 @@ impl AuthorizationRecord {
                 | AuthorizationStatus::Settled
         ) && self.credential_digest.is_none()
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         if self.host_observation.is_some()
             && (!matches!(
@@ -343,21 +343,23 @@ impl AuthorizationRecord {
                     | AuthorizationStatus::ExpiredUnresolved
             ) || self.credential_digest.is_none())
         {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         match (&self.ledger_outcome, self.status) {
             (LedgerOutcome::Settled { ledger, .. }, AuthorizationStatus::Settled)
             | (LedgerOutcome::Failed { ledger, .. }, AuthorizationStatus::Failed)
                 if *ledger > 0 => {}
-            (LedgerOutcome::Unknown, AuthorizationStatus::Settled) => return Err(state_error()),
+            (LedgerOutcome::Unknown, AuthorizationStatus::Settled) => {
+                return Err(MppError::state_unavailable());
+            }
             (LedgerOutcome::Settled { .. }, _) | (LedgerOutcome::Failed { .. }, _) => {
-                return Err(state_error());
+                return Err(MppError::state_unavailable());
             }
             (LedgerOutcome::Unknown, _) => {}
         }
         let prepared = self.prepared_charge()?;
         if prepared.selected().effective_expires_at() != self.expires_at {
-            return Err(state_error());
+            return Err(MppError::state_unavailable());
         }
         Ok(())
     }
@@ -468,13 +470,6 @@ pub fn authorization_fingerprint(
                 challenge_digest: *selected.challenge_digest(),
             },
         ),
-    )
-}
-
-const fn state_error() -> MppError {
-    MppError::new(
-        MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
     )
 }
 
