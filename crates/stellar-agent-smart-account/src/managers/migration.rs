@@ -409,7 +409,7 @@ pub struct PendingAddStep {
 
 impl PendingAddStep {
     /// The pending add of a pair whose removal `remove_tx_hash` was sent.
-    pub(crate) fn new(
+    pub(super) fn new(
         rule_id: u32,
         signer_id: u32,
         to_verifier_addr: ScAddress,
@@ -430,7 +430,7 @@ impl PendingAddStep {
 
     /// This pending add with the hash of an add sent with an unknown
     /// outcome, `None` when the add was not sent.
-    pub(crate) fn with_add_tx_hash(mut self, add_tx_hash: Option<String>) -> Self {
+    pub(super) fn with_add_tx_hash(mut self, add_tx_hash: Option<String>) -> Self {
         self.add_tx_hash = add_tx_hash;
         self
     }
@@ -1648,7 +1648,7 @@ fn build_invoke_host_function(
 /// failure of it is reported with its pending add. The warning fires at
 /// `> 2` transactions where a partial commit on one pair leaves another
 /// pair unstarted.
-pub(crate) fn build_warnings(total_transaction_count: usize) -> Vec<String> {
+fn build_warnings(total_transaction_count: usize) -> Vec<String> {
     if total_transaction_count > 2 {
         vec![format!(
             "This migration produces {total_transaction_count} separate Soroban \

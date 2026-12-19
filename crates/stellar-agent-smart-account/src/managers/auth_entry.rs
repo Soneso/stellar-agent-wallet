@@ -211,7 +211,7 @@ impl PartialSorobanAuthorizationEntry {
     /// The errors of [`Self::validate`], and
     /// [`SaError::AuthEntryConstructionFailed`] at stage `"context_rule_ids"`
     /// or `"signature_payload"` when the typed digest cannot be built.
-    pub(crate) fn signing_digest(&self) -> Result<SmartAccountAuthDigest, SaError> {
+    pub(super) fn signing_digest(&self) -> Result<SmartAccountAuthDigest, SaError> {
         self.validate()?;
         let preimage = soroban_authorization_preimage(
             self.network_id,
@@ -612,7 +612,7 @@ pub(crate) async fn complete_authorization_entry_within_budget(
 /// Byte-layout source: OZ `packages/accounts/src/smart_account/storage.rs:96-102`
 /// (SHA `a9c4216`), `pub enum Signer { Delegated(Address), External(Address, Bytes) }`.
 #[derive(Clone, Debug)]
-pub(crate) enum AuthPayloadSigner {
+enum AuthPayloadSigner {
     /// OZ `Signer::Delegated(Address)`. Map key
     /// `Vec([Symbol("Delegated"), Address(g_key)])`; the signature is the raw
     /// ed25519 signature over `auth_digest`, stored for audit-trail
@@ -873,7 +873,7 @@ pub(super) const MULTI_SIGNER_KEY_READ_FAILED: &str = "signer public_key fetch f
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
+pub(super) async fn complete_authorization_entry_multi_signer_within_budget(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
@@ -975,9 +975,9 @@ pub(crate) enum MixedSignerKind {
 /// sign the same `auth_digest`.
 pub(crate) struct MixedSigner<'a> {
     /// The signing capability (raw ed25519 key held by software or keyring).
-    pub signer: &'a (dyn Signer + Send + Sync),
+    pub(crate) signer: &'a (dyn Signer + Send + Sync),
     /// How this signer authenticates (drives the AuthPayload key shape).
-    pub kind: MixedSignerKind,
+    pub(crate) kind: MixedSignerKind,
 }
 
 /// Completes a [`PartialSorobanAuthorizationEntry`] for a set of
@@ -1503,11 +1503,11 @@ pub(crate) fn bound_pre_submit_stage<T>(
 
 /// The stage of an authorization signature over a smart account's auth
 /// digest, and of the key read that precedes it.
-pub(crate) const SIGN_AUTH_DIGEST_STAGE: &str = "sign_auth_digest";
+pub(super) const SIGN_AUTH_DIGEST_STAGE: &str = "sign_auth_digest";
 
 /// The stage of a delegated G-key entry's signature, and of the key read
 /// that precedes it.
-pub(crate) const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
+const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
 
 /// Runs one signer call under `budget` when there is one, as pre-submit
 /// stage `stage` reported at `"auth_payload"`; `None` runs it unbounded.
@@ -1523,7 +1523,7 @@ pub(crate) const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
 /// [`SaError::AuthEntryConstructionFailed`] with stage `"auth_payload"` and
 /// `stage` named in the reason when the deadline has passed before the call
 /// returns.
-pub(crate) async fn sign_within_budget<T>(
+pub(super) async fn sign_within_budget<T>(
     budget: Option<PreSubmitBudget>,
     stage: &'static str,
     call: impl std::future::Future<Output = T>,

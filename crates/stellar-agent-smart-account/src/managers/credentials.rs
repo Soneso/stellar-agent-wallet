@@ -2930,7 +2930,7 @@ const MAX_CREDENTIAL_NAME_LEN: usize = 64;
 /// - Only printable ASCII (0x20–0x7E), no control characters.
 /// - No `/`, `\`, or `:` (to prevent path-component injection in registry
 ///   TOML key names and keyring entry names).
-pub(crate) fn validate_credential_name(name: &str) -> Result<(), CredentialsError> {
+fn validate_credential_name(name: &str) -> Result<(), CredentialsError> {
     if name.is_empty() {
         return Err(CredentialsError::InvalidName {
             reason: "must not be empty",

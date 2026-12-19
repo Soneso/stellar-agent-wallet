@@ -1,8 +1,8 @@
 //! Verifier diversification enforce-default trigger helper.
 //!
-//! Implements the `check_diversification_required` gate that runs inside
-//! `sign_with_passkey_rule_inner` before signer-set divergence and wasm-hash
-//! drift checks, so the cheapest local refusal fires first.
+//! Checks verifier diversification during passkey signing before signer-set
+//! divergence and wasm-hash drift checks, so the cheapest local refusal
+//! fires first.
 //!
 //! # Trigger logic
 //!
@@ -117,7 +117,7 @@ impl DiversificationCheck {
 /// `accept_single_verifier` opt-in; it promises no signing outcome.
 ///
 /// [`ExecutableRefPin`]: stellar_agent_core::audit_log::schema::ExecutableRefPin
-pub(crate) fn check_diversification_required(
+pub(super) fn check_diversification_required(
     rule_id: u32,
     smart_account_redacted: &str,
     pinned_hashes: &PinnedHashesRecord,
