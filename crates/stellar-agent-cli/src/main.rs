@@ -24,7 +24,7 @@ use acceptance_child_fixture::route as acceptance_storage;
 mod acceptance_storage;
 mod advisory;
 mod commands;
-pub mod common;
+mod common;
 mod process_hardening;
 mod render;
 mod role;

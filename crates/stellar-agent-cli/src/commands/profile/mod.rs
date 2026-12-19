@@ -29,31 +29,31 @@
 //! enum.  The top-level [`crate::main`] function routes `Commands::Profile(args)`
 //! to [`run`], which delegates to the appropriate subcommand handler.
 
-pub mod add_counterparty;
-pub mod apply_fragment;
-pub mod audit_emit;
-pub mod bind_signer;
-pub mod enable_mainnet;
-pub mod enroll_owner_key;
-pub mod enroll_rpc_credential;
-pub mod enroll_signer;
-pub mod halt;
-pub mod init;
-pub mod key_ops;
-pub mod list;
-pub mod migrate;
-pub(super) mod owner_seed;
+mod add_counterparty;
+mod apply_fragment;
+pub(super) mod audit_emit;
+pub(crate) mod bind_signer;
+pub(crate) mod enable_mainnet;
+pub(crate) mod enroll_owner_key;
+mod enroll_rpc_credential;
+pub(crate) mod enroll_signer;
+mod halt;
+mod init;
+pub(super) mod key_ops;
+mod list;
+mod migrate;
+mod owner_seed;
 mod policy_authoring;
-pub mod policy_check;
-pub mod reset_mpp_state;
-pub mod reset_window_state;
-pub mod rotate_attestation_key;
-pub mod rotate_audit_key;
-pub mod rotate_counterparty_key;
-pub mod rotate_nonce_key;
-pub mod rotate_policy_state_key;
-pub mod show;
-pub mod sign_policy;
+pub(crate) mod policy_check;
+mod reset_mpp_state;
+mod reset_window_state;
+pub(crate) mod rotate_attestation_key;
+pub(crate) mod rotate_audit_key;
+mod rotate_counterparty_key;
+pub(crate) mod rotate_nonce_key;
+mod rotate_policy_state_key;
+mod show;
+pub(crate) mod sign_policy;
 
 use clap::{Args, Subcommand};
 
@@ -84,16 +84,16 @@ pub(super) fn profile_target<'a>(name: Option<&'a str>, profile: Option<&'a str>
 /// Arguments for the `profile` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ProfileArgs {
+pub(crate) struct ProfileArgs {
     /// The profile subcommand to run.
     #[command(subcommand)]
-    pub subcommand: ProfileSubcommand,
+    pub(crate) subcommand: ProfileSubcommand,
 }
 
 /// Subcommands of `stellar-agent profile`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum ProfileSubcommand {
+pub(crate) enum ProfileSubcommand {
     /// Validate a policy body from standard input without checking its signature.
     PolicyCheck(policy_check::PolicyCheckArgs),
     /// Author the policy of a profile.
@@ -238,16 +238,16 @@ pub enum ProfileSubcommand {
 /// Arguments for the `profile policy` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct PolicyArgs {
+pub(crate) struct PolicyArgs {
     /// The policy subcommand to run.
     #[command(subcommand)]
-    pub subcommand: PolicySubcommand,
+    subcommand: PolicySubcommand,
 }
 
 /// Subcommands of `stellar-agent profile policy`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum PolicySubcommand {
+enum PolicySubcommand {
     /// Add one payment recipient to the profile's policy.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
 }
@@ -261,7 +261,7 @@ pub enum PolicySubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ProfileArgs) -> i32 {
+pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
         ProfileSubcommand::Policy(policy) => match &policy.subcommand {

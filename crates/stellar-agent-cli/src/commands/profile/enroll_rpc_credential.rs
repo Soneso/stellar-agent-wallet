@@ -84,11 +84,11 @@ use super::audit_emit::emit_keyring_key_written;
 /// limit plus a `\r\n` line end and one trailing byte. `read_value` reads into
 /// a buffer of `MAX_INPUT_BYTES + 1` bytes so any longer input is detected as
 /// overlong without decoding it.
-pub(crate) const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
+const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
 
 /// The RPC role whose provider record and credential the command sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum RoleArg {
+enum RoleArg {
     /// The endpoint of `rpc_url`.
     Primary,
     /// The endpoint of `secondary_rpc_url`.
@@ -117,31 +117,31 @@ pub(crate) struct EnrollRpcCredentialArgs {
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// The RPC role: `primary`, `secondary`, or `oracle`.
     #[arg(long, value_enum)]
-    pub(crate) role: RoleArg,
+    role: RoleArg,
 
     /// Send the credential as the value of this request header.
     #[arg(long, value_name = "NAME")]
-    pub(crate) header: Option<String>,
+    header: Option<String>,
 
     /// Send the credential as this query parameter.
     #[arg(long, value_name = "NAME")]
-    pub(crate) query: Option<String>,
+    query: Option<String>,
 
     /// Send the credential as the last segment of the URL path.
     #[arg(long, default_value_t = false)]
-    pub(crate) path: bool,
+    path: bool,
 
     /// Read the credential from standard input instead of a hidden prompt.
     #[arg(long, default_value_t = false)]
-    pub(crate) stdin: bool,
+    stdin: bool,
 
     /// Replace a credential already stored at the entry.
     #[arg(long, default_value_t = false)]
-    pub(crate) force: bool,
+    force: bool,
 }
 
 impl EnrollRpcCredentialArgs {
@@ -180,7 +180,7 @@ struct EnrollRpcCredentialData {
 }
 
 /// Where the credential value comes from.
-pub(crate) enum ValueSource<'a> {
+enum ValueSource<'a> {
     /// `--stdin`: the given reader.
     Stdin(&'a mut dyn Read),
     /// The hidden terminal prompt.
@@ -195,7 +195,7 @@ pub(crate) enum ValueSource<'a> {
 /// Runs `stellar-agent profile enroll-rpc-credential`.
 ///
 /// Returns `0` on success, `1` on any refusal.
-pub(crate) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
+pub(super) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
     let stdin = std::io::stdin();
     let is_terminal = stdin.is_terminal();
     let mut locked = stdin.lock();
@@ -231,7 +231,7 @@ fn read_hidden_line() -> std::io::Result<String> {
 
 /// The command with profile access, the write check, the record patch, the
 /// keyring registration, the value source, and the output injected.
-pub(crate) fn run_with_dependencies<LoadProfile, CheckWrite, PatchRecord, InitKeyring>(
+fn run_with_dependencies<LoadProfile, CheckWrite, PatchRecord, InitKeyring>(
     args: &EnrollRpcCredentialArgs,
     load_profile: LoadProfile,
     check_write: CheckWrite,

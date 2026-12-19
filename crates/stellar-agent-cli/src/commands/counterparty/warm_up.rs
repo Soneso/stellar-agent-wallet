@@ -31,13 +31,13 @@ use crate::common::{render, resolve_profile_name};
 /// Arguments for `stellar-agent counterparty warm-up`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct WarmUpArgs {
+pub(super) struct WarmUpArgs {
     /// Profile name whose counterparty allowlist should be refreshed.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,7 +143,7 @@ fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<Stri
 ///
 /// Returns `0` when all discovered domains refresh successfully, `1` when
 /// profile loading, policy parsing, resolver construction, or any refresh fails.
-pub async fn run(args: &WarmUpArgs) -> i32 {
+pub(super) async fn run(args: &WarmUpArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();

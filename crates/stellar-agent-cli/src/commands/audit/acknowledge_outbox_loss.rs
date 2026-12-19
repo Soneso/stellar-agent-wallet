@@ -28,13 +28,13 @@ use crate::common::render;
 
 /// Arguments for acknowledging an outbox loss.
 #[derive(Debug, Args)]
-pub struct AcknowledgeOutboxLossArgs {
+pub(super) struct AcknowledgeOutboxLossArgs {
     /// Profile whose queued operator rows are lost or changed.
     #[arg(long)]
-    pub profile: String,
+    pub(super) profile: String,
     /// Operator's explanation, recorded in the audit log.
     #[arg(long, value_parser = nonempty_reason)]
-    pub reason: String,
+    reason: String,
 }
 
 fn nonempty_reason(value: &str) -> Result<String, String> {
@@ -52,7 +52,7 @@ struct AcknowledgementResult {
 }
 
 /// Runs the acknowledgement and renders its result. Returns 1 on refusal.
-pub async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
+pub(super) async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
     let result = (|| {
         let profile = super::load_profile!(
             &args.profile,

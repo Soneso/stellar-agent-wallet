@@ -99,16 +99,16 @@ pub(super) const DEFAULT_ENROLLMENT_TIMEOUT_SECONDS: u64 = 300;
 /// Arguments for `stellar-agent approve operator`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct OperatorArgs {
+pub(super) struct OperatorArgs {
     /// Nested subcommand (`enroll` or `remove`).
     #[command(subcommand)]
-    pub subcommand: OperatorSubcommand,
+    subcommand: OperatorSubcommand,
 }
 
 /// Subcommands of `stellar-agent approve operator`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum OperatorSubcommand {
+enum OperatorSubcommand {
     /// Enroll an operator-approval passkey credential.
     ///
     /// Validates and writes the credential to the profile's dedicated
@@ -128,10 +128,10 @@ pub enum OperatorSubcommand {
 /// Arguments for `stellar-agent approve operator remove`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct RemoveArgs {
+struct RemoveArgs {
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Base64url WebAuthn credential id of the enrollment to remove.
     #[arg(
@@ -139,7 +139,7 @@ pub struct RemoveArgs {
         value_name = "B64URL",
         allow_hyphen_values = true
     )]
-    pub credential_id_b64url: String,
+    credential_id_b64url: String,
 }
 
 /// Arguments for `stellar-agent approve operator enroll`.
@@ -157,10 +157,10 @@ pub struct RemoveArgs {
         .required(true)
         .multiple(false)
 ))]
-pub struct EnrollArgs {
+struct EnrollArgs {
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Start the interactive loopback enrollment ceremony: a one-shot local
     /// server serves a registration page, your authenticator creates the
@@ -171,13 +171,13 @@ pub struct EnrollArgs {
     /// SSH-tunnelled remote-approval listener. Mutually exclusive with the
     /// argument-import flags below.
     #[arg(long = "interactive")]
-    pub interactive: bool,
+    interactive: bool,
 
     /// Do not open the enrollment URL in a browser; only print it.
     /// Interactive mode only — ignored (harmlessly) in argument-import mode,
     /// which never opens a browser.
     #[arg(long = "no-open")]
-    pub no_open: bool,
+    no_open: bool,
 
     /// Interactive-ceremony timeout in seconds, covering both the browser
     /// registration and the terminal confirmation. Interactive mode only.
@@ -186,7 +186,7 @@ pub struct EnrollArgs {
         value_name = "SECS",
         default_value_t = DEFAULT_ENROLLMENT_TIMEOUT_SECONDS
     )]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Base64url WebAuthn credential id (16-64 raw bytes), from the
     /// registration ceremony's `PublicKeyCredential.id`.
@@ -202,7 +202,7 @@ pub struct EnrollArgs {
         allow_hyphen_values = true,
         requires_all = ["public_key_sec1_b64", "rp_id", "label"]
     )]
-    pub credential_id_b64url: Option<String>,
+    credential_id_b64url: Option<String>,
 
     /// Base64url-encoded 65-byte uncompressed SEC1 P-256 public key
     /// (`0x04 || X || Y`) extracted from the registration ceremony's
@@ -212,7 +212,7 @@ pub struct EnrollArgs {
         value_name = "B64URL",
         conflicts_with = "interactive"
     )]
-    pub public_key_sec1_b64: Option<String>,
+    public_key_sec1_b64: Option<String>,
 
     /// WebAuthn Relying Party ID this credential was registered against.
     /// Import mode only.
@@ -221,7 +221,7 @@ pub struct EnrollArgs {
         value_name = "HOSTNAME",
         conflicts_with = "interactive"
     )]
-    pub rp_id: Option<String>,
+    rp_id: Option<String>,
 
     /// Operator-chosen human-readable label (e.g. `"laptop"`, `"phone"`).
     ///
@@ -229,7 +229,7 @@ pub struct EnrollArgs {
     /// mode: optional pre-fill for the enrollment page's label field — if
     /// omitted, type it into the page.
     #[arg(long = "label", value_name = "LABEL")]
-    pub label: Option<String>,
+    label: Option<String>,
 
     /// Best-effort WebAuthn signature counter to seed at enrollment, read
     /// from the registration ceremony (the remote `/enroll` page displays
@@ -242,7 +242,7 @@ pub struct EnrollArgs {
         value_name = "U32",
         requires = "credential_id_b64url"
     )]
-    pub sign_count: Option<u32>,
+    sign_count: Option<u32>,
 }
 
 /// Runs `stellar-agent approve operator`.
@@ -252,7 +252,7 @@ pub struct EnrollArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn dispatch(args: OperatorArgs) -> i32 {
+pub(super) async fn dispatch(args: OperatorArgs) -> i32 {
     match args.subcommand {
         OperatorSubcommand::Enroll(enroll_args) => run_enroll(enroll_args).await,
         OperatorSubcommand::Remove(remove_args) => run_remove(&remove_args),
@@ -829,7 +829,7 @@ pub(super) fn print_confirmation_prompt(label: &str) {
 /// [`escape_for_terminal`]: a control or format character appears as a
 /// visible escape and cannot move the cursor, erase the prompt or reach the
 /// terminal's clipboard. The expected code is never part of the prompt.
-pub(super) fn confirmation_prompt(label: &str) -> String {
+fn confirmation_prompt(label: &str) -> String {
     format!(
         "stellar-agent: a passkey labelled \"{}\" was registered.\n  \
          Type the confirmation code the enrollment page shows, then press Enter: ",
@@ -922,7 +922,7 @@ impl OperatorArgs {
     /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             OperatorSubcommand::Enroll(a) => a.profile.as_deref(),
             OperatorSubcommand::Remove(a) => a.profile.as_deref(),

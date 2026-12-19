@@ -40,7 +40,7 @@ use stellar_agent_core::envelope::Envelope;
 pub(crate) struct HardeningError {
     /// The `errno` the syscall reported, or `0` when the platform reported
     /// none.
-    pub(crate) errno: i32,
+    errno: i32,
 }
 
 /// Marks the process non-dumpable on Linux.

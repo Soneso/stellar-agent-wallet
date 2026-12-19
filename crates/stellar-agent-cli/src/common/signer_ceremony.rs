@@ -314,7 +314,7 @@ fn protected_signer_preflight(
 ///
 /// `validation.mainnet_secret_env_refused` when `requirements.is_protected()`,
 /// `sign_with_ledger` is `false`, and `secret_env` is `Some`.
-pub(crate) fn check_runtime_signer_source(
+fn check_runtime_signer_source(
     requirements: ProtectionRequirements,
     sign_with_ledger: bool,
     secret_env: Option<&str>,
@@ -528,7 +528,7 @@ impl MainnetSignerChoice {
 
     /// The signer kind the submission records.
     #[must_use]
-    pub(crate) fn submission_kind(&self) -> stellar_agent_network::SubmissionSignerKind {
+    pub(super) fn submission_kind(&self) -> stellar_agent_network::SubmissionSignerKind {
         match self {
             Self::Ledger { .. } => stellar_agent_network::SubmissionSignerKind::Hardware,
             Self::Keyring => stellar_agent_network::SubmissionSignerKind::Keyring,
@@ -541,7 +541,7 @@ impl MainnetSignerChoice {
 /// `handle_failure` is set for the keyring choice only: it records whether
 /// the lazy keyring handle returned an error from a signing call, the one
 /// refusal of the authorized attach that means the signer was unavailable.
-pub(crate) struct MainnetSigner {
+pub(super) struct MainnetSigner {
     signer: Box<dyn Signer + Send + Sync>,
     handle_failure: Option<Arc<AtomicBool>>,
 }
@@ -549,13 +549,13 @@ pub(crate) struct MainnetSigner {
 impl MainnetSigner {
     /// The signer the authorized attach signs with.
     #[must_use]
-    pub(crate) fn signer(&self) -> &(dyn Signer + Send + Sync) {
+    pub(super) fn signer(&self) -> &(dyn Signer + Send + Sync) {
         self.signer.as_ref()
     }
 
     /// Whether the keyring handle returned an error; `false` for the Ledger.
     #[must_use]
-    pub(crate) fn handle_failed(&self) -> bool {
+    pub(super) fn handle_failed(&self) -> bool {
         self.handle_failure
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
@@ -576,7 +576,7 @@ impl MainnetSigner {
 /// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
 /// Also returns device errors and `auth.signer_key_mismatch` for the Ledger,
 /// and the refusal of [`lazy_signer_from_keyring`] for the keyring.
-pub(crate) async fn mainnet_signer(
+pub(super) async fn mainnet_signer(
     profile_name: &str,
     choice: &MainnetSignerChoice,
     enrolled: &EnrolledSigner,
@@ -654,7 +654,7 @@ async fn ledger_signer(
 ///
 /// The handle loads the seed inside its first signing call, so an error it
 /// returns there means the seed was unavailable.
-pub(crate) struct KeyringHandleSigner {
+struct KeyringHandleSigner {
     handle: KeyringSignHandle,
     failed: Arc<AtomicBool>,
 }

@@ -26,40 +26,40 @@ use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool list`.
 #[derive(Debug, Args)]
-pub struct PoolListArgs {
+pub(super) struct PoolListArgs {
     /// Profile name.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    pub(super) output: OutputFormat,
 }
 
 /// Per-channel entry in the `pool list` output.
 #[derive(Debug, Serialize)]
-pub struct PoolChannelEntry {
+struct PoolChannelEntry {
     /// BIP-44 derivation index (`m/44'/148'/index'`).
-    pub index: u32,
+    index: u32,
     /// `G...` Stellar strkey (public; no secret).
-    pub public_key: String,
+    public_key: String,
     /// Current on-chain sequence number, or `null` if the RPC fetch failed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence_number: Option<i64>,
+    sequence_number: Option<i64>,
 }
 
 /// Result of `pool list`.
 #[derive(Debug, Serialize)]
-pub struct PoolListResult {
+struct PoolListResult {
     /// Total pool size.
-    pub pool_size: usize,
+    pool_size: usize,
     /// Per-channel entries with live sequence numbers fetched from the network.
-    pub channels: Vec<PoolChannelEntry>,
+    channels: Vec<PoolChannelEntry>,
     /// Interpretation note describing the stateless CLI snapshot.
-    pub note: &'static str,
+    note: &'static str,
 }
 
 fn render_table(result: &PoolListResult) -> String {
@@ -98,7 +98,7 @@ fn render_table(result: &PoolListResult) -> String {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &PoolListArgs) -> i32 {
+pub(super) async fn run(args: &PoolListArgs) -> i32 {
     run_to(args, &mut std::io::stdout()).await
 }
 

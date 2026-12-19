@@ -216,38 +216,38 @@ const ENVELOPE_XDR_PREVIEW_CHARS: usize = 32;
 /// Structured payload returned in the JSON envelope on a successful claim.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct ClaimResult {
+struct ClaimResult {
     /// Base64-encoded (signed or unsigned) `TransactionEnvelope` XDR.
-    pub envelope_xdr: String,
+    envelope_xdr: String,
 
     /// Transaction hash (64-character hex), present after submission.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
+    tx_hash: Option<String>,
 
     /// Ledger sequence number, present after confirmation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<u32>,
+    ledger: Option<u32>,
 
     /// The stage that produced this result.
-    pub stage: String,
+    stage: String,
 
     /// Canonical 72-hex balance id being claimed.
     ///
     /// Present for the build and full-pipeline stages; absent for the
     /// sign-only and submit-only stages, which operate on an opaque envelope.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub balance_id_hex72: Option<String>,
+    balance_id_hex72: Option<String>,
 
     /// Outcome of the cross-check witness a signing or submitting stage
     /// obtained before it signed or sent.
     ///
     /// Absent for `--build-only`, which neither signs nor sends.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheckView>,
+    cross_check: Option<CrossCheckView>,
 
     /// The business id the run named. Absent when the run named none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub business_id: Option<String>,
+    business_id: Option<String>,
 }
 
 /// The unsigned envelope plus the metadata produced by the build stage.
@@ -362,7 +362,7 @@ impl ClaimOutcome {
     group(ArgGroup::new("stage").args(["build_only", "sign_only", "submit_only"]).required(false)),
     group(ArgGroup::new("signer_group").args(["secret_env", "sign_with_ledger"]).required(false)),
 )]
-pub struct ClaimArgs {
+pub(crate) struct ClaimArgs {
     /// Profile name to evaluate operator policy against.
     ///
     /// Resolution order: this flag, then `STELLAR_AGENT_PROFILE`, then the
@@ -372,7 +372,7 @@ pub struct ClaimArgs {
     /// profile with no file is refused. See
     /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Claimable-balance id: a `B...` strkey, canonical 72-hex id, or bare
     /// 64-hex hash.
@@ -381,7 +381,7 @@ pub struct ClaimArgs {
 
     /// Claiming (source) account G-strkey. Also the transaction source.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source: String,
+    source: String,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
@@ -395,28 +395,28 @@ pub struct ClaimArgs {
 
     /// Sign using the connected Ledger hardware wallet.
     #[arg(long, group = "signer_group")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// Ledger BIP-44 account index (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 
     /// Build only: emit unsigned envelope XDR and exit.
     #[arg(long, group = "stage")]
-    pub build_only: bool,
+    build_only: bool,
 
     /// Sign only: sign the given base64 XDR envelope and emit signed XDR.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
-    pub sign_only: Option<String>,
+    sign_only: Option<String>,
 
     /// Submit only: submit the given signed base64 XDR envelope.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
-    pub submit_only: Option<String>,
+    submit_only: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
@@ -427,14 +427,14 @@ pub struct ClaimArgs {
     /// The endpoint checks and the reads before the send run under a fixed
     /// 30-second budget instead.
     #[arg(long, value_name = "SECONDS")]
-    pub timeout_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on mainnet, where a retry with the
     /// same id prints the stored operation instead of doing new work; on
@@ -457,7 +457,7 @@ pub struct ClaimArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ClaimArgs) -> i32 {
+pub(crate) async fn run(args: &ClaimArgs) -> i32 {
     run_with_dependencies(
         args,
         injected_profile_load,

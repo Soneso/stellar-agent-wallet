@@ -71,40 +71,40 @@ use crate::common::network::{EndpointUrlFlag, TargetNetwork};
             .required(true)
     ),
 )]
-pub struct DeployEd25519VerifierArgs {
+pub(super) struct DeployEd25519VerifierArgs {
     /// Profile name; falls back to the environment, then the default profile.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
     /// Name of the environment variable holding the deployer S-strkey.
     ///
     /// Mutually exclusive with `--sign-with-ledger`.
     /// The deployer G-strkey is derived from the S-strkey; the deployer account
     /// must be pre-funded.
     #[arg(long, value_name = "VAR", group = "deployer_group")]
-    pub deployer_secret_env: Option<String>,
+    deployer_secret_env: Option<String>,
 
     /// Use the connected Ledger hardware wallet as the deployer.
     ///
     /// Mutually exclusive with `--deployer-secret-env`.
     /// The Ledger device must have the Stellar app open.
     #[arg(long, group = "deployer_group")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// BIP-44 account index for Ledger derivation path (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Base fee per operation in stroops, or `auto` / `auto:pNN` for `getFeeStats`
     /// automatic selection.
@@ -116,15 +116,15 @@ pub struct DeployEd25519VerifierArgs {
     /// - absent — use the profile default (100 stroops; Soroban resource fees
     ///   are set by simulation and are additional to this base).
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
-    pub fee: Option<String>,
+    fee: Option<String>,
 
     /// Submission timeout in seconds. Default: 60.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 
     /// Compute the derived verifier C-strkey without any network access.
     ///
@@ -132,7 +132,7 @@ pub struct DeployEd25519VerifierArgs {
     /// and `status: "dry_run"`. `tx_hash` and `ledger` are absent. No signing,
     /// no RPC traffic.
     #[arg(long)]
-    pub dry_run: bool,
+    dry_run: bool,
 }
 
 /// Runs the `smart-account deploy-ed25519-verifier` subcommand.
@@ -149,7 +149,7 @@ pub struct DeployEd25519VerifierArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &DeployEd25519VerifierArgs) -> i32 {
+pub(super) async fn run(args: &DeployEd25519VerifierArgs) -> i32 {
     let Preflight {
         deployer,
         context,

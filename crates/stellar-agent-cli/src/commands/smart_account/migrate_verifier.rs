@@ -132,58 +132,58 @@ total_transaction_count > 2. A failure between a pair's two transactions leaves 
 pending add: the result names the signers add command that completes it, and a re-run \
 of migrate-verifier migrates the remaining signers."
 )]
-pub struct MigrateVerifierArgs {
+pub(super) struct MigrateVerifierArgs {
     /// Smart-account contract C-strkey to migrate.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// 64-char hex SHA-256 of the source verifier WASM to migrate away from.
     ///
     /// Only `External` signers whose verifier contract's on-chain WASM hash
     /// matches this value are included in the plan.
     #[arg(long, value_name = "HASH_HEX", required = true)]
-    pub from: String,
+    from: String,
 
     /// Destination verifier contract C-strkey to migrate to.
     ///
     /// The planner queries the WASM hash from chain and validates it against
     /// [`stellar_agent_smart_account::VERIFIER_ALLOWLIST`].
     #[arg(long = "to", value_name = "C_STRKEY", required = true)]
-    pub to_verifier: String,
+    to_verifier: String,
 
     /// Optional profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer-source flags (mutually exclusive).
     ///
     /// Required for on-chain submit. Dry-run mode is read-only and does not
     /// require a signer-source flag.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Construct the migration plan without submitting any transactions.
     ///
@@ -192,7 +192,7 @@ pub struct MigrateVerifierArgs {
     /// signing or submitting any transactions.  Mainnet is allowed in dry-run
     /// mode (read-only RPC calls only).
     #[arg(long)]
-    pub dry_run: bool,
+    dry_run: bool,
 }
 
 impl_common_args_view!(MigrateVerifierArgs);
@@ -203,71 +203,71 @@ impl_common_args_view!(MigrateVerifierArgs);
 
 /// Per-step summary in the dry-run or submit result envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateStepResult {
+struct MigrateStepResult {
     /// On-chain signer ID.
-    pub signer_id: u32,
+    signer_id: u32,
     /// The full wasm hash of the old verifier.
-    pub current_hash: WasmHashPin,
+    current_hash: WasmHashPin,
     /// The key data the step's add restores on the destination verifier, as
     /// lower-case hex, taken from the plan step. With
     /// `--signer-external <to_verifier_address>` it rebuilds the step's
     /// `signers add` from the plan alone.
-    pub key_data_hex: String,
+    key_data_hex: String,
     /// Confirmed 64-character `remove_signer` tx hash.
     ///
     /// `null` in dry-run mode; populated on submit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub remove_tx_hash: Option<String>,
+    remove_tx_hash: Option<String>,
     /// Confirmed 64-character `add_signer` tx hash.
     ///
     /// `null` in dry-run mode; populated on submit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_tx_hash: Option<String>,
+    add_tx_hash: Option<String>,
     /// The id the chain assigned to the restored signer; set for a
     /// completed pair.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub new_signer_id: Option<u32>,
+    new_signer_id: Option<u32>,
 }
 
 /// The add that completes a pair whose removal was sent, in the result
 /// envelope of a migration that stopped after the send.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigratePendingAdd {
+struct MigratePendingAdd {
     /// The rule the pair migrates.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The id of the removed signer.
-    pub signer_id: u32,
+    signer_id: u32,
     /// The destination verifier C-strkey the add names.
-    pub to_verifier_address: String,
+    to_verifier_address: String,
     /// The removed signer's key data, as lower-case hex.
-    pub key_data_hex: String,
+    key_data_hex: String,
     /// The removal's 64-character transaction hash.
-    pub remove_tx_hash: String,
+    remove_tx_hash: String,
     /// Whether the removal confirmed; `false` only when its outcome is
     /// unknown.
-    pub remove_confirmed: bool,
+    remove_confirmed: bool,
     /// The add's 64-character transaction hash, set only when the add was
     /// sent and its outcome is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_tx_hash: Option<String>,
+    add_tx_hash: Option<String>,
     /// The `signers add` command that completes the pair, with the
     /// signer-source, `--profile`, `--network` and `--timeout-seconds` flags
     /// of the invocation. The endpoint flags are not echoed, since a URL can
     /// carry a credential; the operator adds those of the invocation.
-    pub recovery_command: String,
+    recovery_command: String,
 }
 
 /// Per-rule summary in the result envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateRuleResult {
+struct MigrateRuleResult {
     /// Context-rule identifier.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The full wasm hash of the current verifier for this rule.
-    pub current_hash: WasmHashPin,
+    current_hash: WasmHashPin,
     /// Number of on-chain transactions required for this rule (`2 * signer_steps`).
-    pub transaction_count: usize,
+    transaction_count: usize,
     /// Per-signer steps within this rule.
-    pub signer_steps: Vec<MigrateStepResult>,
+    signer_steps: Vec<MigrateStepResult>,
 }
 
 /// Result envelope for `smart-account migrate-verifier`.
@@ -279,61 +279,61 @@ pub struct MigrateRuleResult {
 /// reflects the number of successfully completed signer-step pairs before the
 /// failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateVerifierResult {
+struct MigrateVerifierResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// The full source verifier WASM hash.
-    pub from_hash: WasmHashPin,
+    from_hash: WasmHashPin,
     /// The full destination verifier WASM hash (queried from chain).
-    pub to_hash: WasmHashPin,
+    to_hash: WasmHashPin,
     /// Destination verifier C-strkey (caller-supplied `--to`).
-    pub to_verifier_address: String,
+    to_verifier_address: String,
     /// Destination verifier audit status label.
     ///
     /// Format: `"audited:<YYYY-MM-DD>"`, `"provisional:<YYYY-MM-DD>"`, `"unaudited"`.
     /// Pre-flight refuses `revoked` and `retired`.
-    pub destination_audit_status: String,
+    destination_audit_status: String,
     /// Total number of on-chain transactions required (or that would be required
     /// in dry-run mode).
-    pub total_transaction_count: usize,
+    total_transaction_count: usize,
     /// Per-rule migration entries.
-    pub affected_rules: Vec<MigrateRuleResult>,
+    affected_rules: Vec<MigrateRuleResult>,
     /// Number of signer-step pairs successfully submitted.
     ///
     /// `0` in dry-run mode.
-    pub submitted_steps_count: usize,
+    submitted_steps_count: usize,
     /// Zero-based index of the first step that failed.
     ///
     /// `null` on complete success or in dry-run mode.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failed_step_index: Option<usize>,
+    failed_step_index: Option<usize>,
     /// The confirmed remove tx hash of the failed pair, when its removal
     /// confirmed and its add did not. A removal whose outcome is unknown
     /// carries its hash in `pending_add` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failed_step_remove_tx_hash: Option<String>,
+    failed_step_remove_tx_hash: Option<String>,
     /// The add that completes the failed pair, when its removal was sent and
     /// its add did not confirm.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_add: Option<MigratePendingAdd>,
+    pending_add: Option<MigratePendingAdd>,
     /// Whether this is a dry-run (no transactions submitted).
-    pub dry_run: bool,
+    dry_run: bool,
     /// Per-request correlation UUID.
-    pub request_id: String,
+    request_id: String,
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
-    /// Mirrors the `chain_id` field on `VerifyPinsResult`.
-    pub chain_id: String,
+    /// Matches the `chain_id` in the `smart-account rules verify-pins` response.
+    chain_id: String,
     /// Operator advisories.
     ///
     /// Non-empty when `total_transaction_count > 2`.  Contains the
     /// inter-transaction failure-mode advisory.
-    pub warnings: Vec<String>,
+    warnings: Vec<String>,
     /// Number of rule IDs the enumeration skipped during the `plan_build`
     /// phase: IDs whose `get_rule` simulation failed, plus deleted or
     /// unallocated IDs below the scan bound. A rule the wallet cannot read in
     /// full refuses the plan and is never counted here.
-    pub rules_skipped_count: usize,
+    rules_skipped_count: usize,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,7 +385,7 @@ fn dry_run_signers_manager(
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &MigrateVerifierArgs) -> i32 {
+pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {

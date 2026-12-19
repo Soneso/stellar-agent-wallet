@@ -70,7 +70,7 @@ pub(crate) struct RotateCounterpartyKeyArgs {
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    name: Option<String>,
 
     /// Profile name whose counterparty cache-integrity key should be rotated,
     /// flag form; an alternative to the positional `NAME`.
@@ -78,7 +78,7 @@ pub(crate) struct RotateCounterpartyKeyArgs {
     /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    profile: Option<String>,
 }
 
 impl RotateCounterpartyKeyArgs {
@@ -109,7 +109,7 @@ struct RotateCounterpartyKeyData {
 /// # Panics
 ///
 /// Never panics.
-pub fn run(args: &RotateCounterpartyKeyArgs) -> i32 {
+pub(super) fn run(args: &RotateCounterpartyKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 

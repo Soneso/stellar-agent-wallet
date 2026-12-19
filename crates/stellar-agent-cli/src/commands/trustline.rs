@@ -184,24 +184,15 @@ use stellar_agent_network::policy_state::{FloorSource, OperationKind, OperationT
 /// - Bare code `"USDC"` — resolved via the pin table.
 /// - `"CODE:ISSUER"` — explicit code+issuer pair.
 /// - `"C…"` (56-char C-strkey SAC address) — deferred (returns a typed error).
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent trustline \
-///   --from  GABC...ACCT \
-///   --asset USDC \
-///   --profile default
-/// ```
 #[derive(Debug, Args)]
-pub struct TrustlineArgs {
+pub(crate) struct TrustlineArgs {
     /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// G-strkey of the account that will hold the trustline.
     #[arg(long)]
-    pub from: String,
+    pub(crate) from: String,
 
     /// Asset descriptor.
     ///
@@ -210,32 +201,32 @@ pub struct TrustlineArgs {
     /// - `"USDC:G…ISSUER"` — explicit code+issuer.
     /// - `"C…"` (56-char) — SAC address (deferred; returns a typed error).
     #[arg(long)]
-    pub asset: String,
+    pub(crate) asset: String,
 
     /// Optional explicit trustline limit in stroops.
     ///
     /// `0` removes the trustline.  Absent → Stellar default (`i64::MAX`, unlimited).
     #[arg(long)]
-    pub limit_stroops: Option<i64>,
+    pub(crate) limit_stroops: Option<i64>,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
     ///
     /// Absent → profile's `classic_fee_per_op_stroops` value.
     #[arg(long = "fee")]
-    pub classic_base: Option<String>,
+    pub(crate) classic_base: Option<String>,
 
     /// Timeout in seconds for the send and the confirmation poll.
     /// Default: the profile's `submit_timeout_seconds`, then 60.
     /// The endpoint checks and the reads before the send run under a fixed
     /// 30-second budget instead.
     #[arg(long, value_name = "SECONDS")]
-    pub timeout_seconds: Option<u64>,
+    pub(crate) timeout_seconds: Option<u64>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on mainnet, where a retry with the
     /// same id prints the stored operation instead of doing new work; on
     /// another network it is validated and echoed.
     #[arg(long = "business-id", value_name = "ID")]
-    pub business_id: Option<String>,
+    pub(crate) business_id: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -250,7 +241,7 @@ pub struct TrustlineArgs {
 ///
 /// Returns `1` on any gate failure, denomination error, issuer read error,
 /// fee cap or witness refusal, build error, sign error, or submit error.
-pub async fn run(args: &TrustlineArgs) -> i32 {
+pub(crate) async fn run(args: &TrustlineArgs) -> i32 {
     run_with_dependencies(
         args,
         injected_profile_load,

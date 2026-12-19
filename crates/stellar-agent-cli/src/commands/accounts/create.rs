@@ -211,7 +211,7 @@ const DEFAULT_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CreateMode {
+enum CreateMode {
     /// Account created via a sponsored `CreateAccount` operation.
     Sponsored,
     /// Account funded via the Stellar Friendbot HTTP endpoint.
@@ -234,9 +234,9 @@ pub enum CreateMode {
 /// JSON envelope.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CreateAccountResult {
+struct CreateAccountResult {
     /// The new account's G-strkey.
-    pub account_id: String,
+    account_id: String,
 
     /// The generated S-strkey for the new account.
     ///
@@ -261,23 +261,23 @@ pub struct CreateAccountResult {
     /// For example, `umask 077 && stellar-agent accounts create --generate ... >
     /// secret.json` places the output in a file the caller's umask restricts.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret_key: Option<String>,
+    secret_key: Option<String>,
 
     /// Which mode produced this result.
-    pub mode: CreateMode,
+    mode: CreateMode,
 
     /// Transaction hash (64-character hex), present after sponsored
     /// submission or from the Friendbot response.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
+    tx_hash: Option<String>,
 
     /// Confirmed ledger sequence number (sponsored mode only).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<u32>,
+    ledger: Option<u32>,
 
     /// The Friendbot endpoint URL that was called (friendbot mode only).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub friendbot_url_used: Option<String>,
+    friendbot_url_used: Option<String>,
 
     /// Selected per-operation fee in stroops for sponsored mode.
     ///
@@ -289,19 +289,19 @@ pub struct CreateAccountResult {
         skip_serializing_if = "Option::is_none",
         with = "stellar_agent_core::wire_stroops::u32_opt"
     )]
-    pub selected_fee_per_op_stroops: Option<u32>,
+    selected_fee_per_op_stroops: Option<u32>,
 
     /// Fee selection source for sponsored mode.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_fee_percentile: Option<String>,
+    selected_fee_percentile: Option<String>,
 
     /// Transaction-specific cross-check outcome for sponsored creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheckView>,
+    cross_check: Option<CrossCheckView>,
 
     /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub business_id: Option<String>,
+    business_id: Option<String>,
 }
 
 /// A failed sponsored create. `signed_xdr` is `Some` only once the envelope
@@ -364,11 +364,11 @@ pub struct CreateArgs {
     /// named profile with no file is refused. See
     /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// New account G-strkey. Mutually exclusive with `--generate`.
     #[arg(value_name = "NEW_G_STRKEY", group = "account_group")]
-    pub new_account: Option<String>,
+    new_account: Option<String>,
 
     /// Generate a fresh ed25519 keypair in-process.
     ///
@@ -376,7 +376,7 @@ pub struct CreateArgs {
     /// Mutually exclusive with the positional `<new-G-strkey>` argument.
     /// Refused on mainnet.
     #[arg(long, group = "account_group")]
-    pub generate: bool,
+    generate: bool,
 
     /// Starting balance for the new account (e.g. `"5 XLM"`).
     ///
@@ -390,7 +390,7 @@ pub struct CreateArgs {
     /// Required for sponsored mode. Mutually exclusive with
     /// `--fund-with-friendbot`.
     #[arg(long, value_name = "G_STRKEY", group = "mode_group")]
-    pub sponsor: Option<String>,
+    sponsor: Option<String>,
 
     /// Name of the environment variable holding the sponsor's S-strkey.
     ///
@@ -401,23 +401,23 @@ pub struct CreateArgs {
 
     /// Sign using the connected Ledger hardware wallet.
     #[arg(long, group = "signer_group")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// Ledger BIP-44 account index (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 
     /// Fund using the Stellar Friendbot HTTP endpoint.
     ///
     /// Testnet only. Structurally refused on mainnet.
     /// Mutually exclusive with `--sponsor`.
     #[arg(long, group = "mode_group")]
-    pub fund_with_friendbot: bool,
+    fund_with_friendbot: bool,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Friendbot endpoint URL. Checked against the Friendbot host allow-list.
     #[arg(
@@ -425,7 +425,7 @@ pub struct CreateArgs {
         default_value = DEFAULT_FRIENDBOT_URL,
         value_name = "URL"
     )]
-    pub friendbot_url: String,
+    friendbot_url: String,
 
     /// Classic fee per operation for sponsored mode: `<stroops>`, `auto`, or `auto:pNN`.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
@@ -440,14 +440,14 @@ pub struct CreateArgs {
     /// The endpoint checks and the reads before the send run under a fixed
     /// 30-second budget instead.
     #[arg(long, value_name = "SECONDS")]
-    pub timeout_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on mainnet, where a retry with the
     /// same id prints the stored operation instead of doing new work; on
@@ -592,11 +592,11 @@ where
 /// its content, so the derive is not used.
 struct NewAccount {
     /// G-strkey of the new account.
-    pub g_strkey: String,
+    g_strkey: String,
     /// S-strkey, present only when generated in-process.
     ///
     /// Captured by the caller; never logged.
-    pub secret: Option<Zeroizing<String>>,
+    secret: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for NewAccount {

@@ -3,12 +3,6 @@
 //! Prints a JSON envelope with the list of credential metadata records for
 //! the resolved profile. `credential_id` values are redacted to
 //! first-5-last-5 base64url before display.
-//!
-//! # Output envelope
-//!
-//! ```json
-//! {"ok":true,"data":{"credentials":[{"credential_id":"<redacted>","credential_name":"<name>","rp_id":"<rp-id>","registered_at_unix_ms":0}]},"request_id":"..."}
-//! ```
 
 use clap::Args;
 use serde::Serialize;
@@ -35,17 +29,17 @@ struct ListData {
 /// Arguments for `credentials list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ListArgs {
+pub(super) struct ListArgs {
     /// Profile name override. Defaults to `STELLAR_AGENT_PROFILE` env var,
     /// then `"default"`.
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// RP-ID for the passkeys registry (defaults to `"localhost"`).
     ///
     /// Must be a valid DNS domain string per WebAuthn Level 2 §5.1.2.
     #[arg(long = "rp-id", value_name = "DOMAIN", default_value = "localhost")]
-    pub rp_id: String,
+    rp_id: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -55,7 +49,7 @@ pub struct ListArgs {
 /// Runs `credentials list`.
 ///
 /// Returns `0` on success, `1` on any error.
-pub fn run(args: &ListArgs) -> i32 {
+pub(super) fn run(args: &ListArgs) -> i32 {
     let mgr = match open_readonly_manager(args.profile.as_deref(), &args.rp_id) {
         Ok(m) => m,
         Err(code) => return code,

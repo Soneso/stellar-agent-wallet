@@ -27,16 +27,16 @@ use crate::common::resolve_profile_name;
 
 /// Arguments for `approve revoke`.
 #[derive(Debug, Args)]
-pub struct RevokeArgs {
+pub(crate) struct RevokeArgs {
     /// The existing approval's inbox nonce; a nonce may begin with `-`.
     #[arg(long, value_name = "NONCE", allow_hyphen_values = true)]
-    pub id: String,
+    pub(crate) id: String,
     /// The profile name, resolved through the standard profile selection.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
     /// Output format: `json` or one field per line with `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    pub(crate) output: OutputFormat,
 }
 
 fn project(view: &ApprovalView) -> RevocationView {
@@ -327,7 +327,7 @@ fn print_result(result: Result<RevocationView, RevocationFailure>, output: Outpu
 /// Revokes an existing durable approval in the selected profile.
 ///
 /// Returns zero for a view, including no-ops, and one for a refusal.
-pub fn run(args: &RevokeArgs) -> i32 {
+pub(crate) fn run(args: &RevokeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,

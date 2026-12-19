@@ -142,14 +142,14 @@ const DEFAULT_FEE_STROOPS: u32 = 100;
             .required(true)
     )
 )]
-pub struct MulticallArgs {
+pub(super) struct MulticallArgs {
     /// C-strkey of the smart-account contract executing the multicall.
     #[arg(long, value_name = "C_STRKEY")]
-    pub smart_account: String,
+    smart_account: String,
 
     /// Context-rule ID under which the bundle is authorised.
     #[arg(long, value_name = "U32")]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Invocation descriptor: `<target_c_strkey>:<fn_name>:<json_args_array>`.
     ///
@@ -170,30 +170,30 @@ pub struct MulticallArgs {
         num_args = 1..,
         required = true,
     )]
-    pub invocation: Vec<String>,
+    invocation: Vec<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Submission timeout in seconds (default 60).
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Per-op base fee in stroops. `auto[:pNN]` is rejected during CLI parsing.
     #[arg(
@@ -201,24 +201,24 @@ pub struct MulticallArgs {
         value_name = "STROOPS",
         value_parser = parse_multicall_fee_choice,
     )]
-    pub fee: Option<u32>,
+    fee: Option<u32>,
 
     /// Profile name (default `"default"`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     // ── Signer-source flags (exactly one required) ──────────────────────────
     /// S-strkey environment variable holding the signing key.
     #[arg(long, value_name = "VAR", group = "signer_source")]
-    pub signer_secret_env: Option<String>,
+    signer_secret_env: Option<String>,
 
     /// Use a Ledger hardware-wallet signer.
     #[arg(long, group = "signer_source")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// BIP-44 account index for Ledger derivation (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,30 +229,30 @@ pub struct MulticallArgs {
 ///
 /// Serialized to stdout as deterministic JSON output.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct MulticallOutput {
+struct MulticallOutput {
     /// Transaction hash of the confirmed bundle (first-8-last-8 redacted).
-    pub bundle_tx_hash: String,
+    bundle_tx_hash: String,
     /// Ledger sequence at which the bundle was confirmed.
-    pub ledger: u32,
+    ledger: u32,
     /// Number of inner invocations in the confirmed bundle.
-    pub inner_count: u32,
+    inner_count: u32,
     /// Per-inner result summaries.
-    pub inner_results: Vec<InnerResultOutput>,
+    inner_results: Vec<InnerResultOutput>,
     /// `true` when the bundle landed on-chain but audit emission failed post-submit.
-    pub audit_degraded: bool,
+    audit_degraded: bool,
 }
 
 /// Per-inner result summary in the multicall output envelope.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct InnerResultOutput {
+struct InnerResultOutput {
     /// Zero-based index of this inner within the bundle.
-    pub inner_index: u32,
+    inner_index: u32,
     /// Target contract C-strkey (redacted first-5-last-5).
-    pub target_contract: String,
+    target_contract: String,
     /// Soroban function name that was called.
-    pub fn_name: String,
+    fn_name: String,
     /// Base64-encoded `ScVal` return value, or empty string for `Void`.
-    pub return_scval_b64: String,
+    return_scval_b64: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -276,7 +276,7 @@ pub struct InnerResultOutput {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &MulticallArgs) -> i32 {
+pub(super) async fn run(args: &MulticallArgs) -> i32 {
     // Validate bundle cardinality before anything else. The flag requires at
     // least one invocation.
     if args.invocation.len() > MULTICALL_BUNDLE_CAP as usize {

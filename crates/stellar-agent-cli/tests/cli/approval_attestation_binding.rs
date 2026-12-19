@@ -348,7 +348,7 @@ fn the_mainnet_approve_rule_runs_before_the_store_opens() {
     assert_called_between(
         "commands/approve/run.rs",
         include_str!("../../src/commands/approve/run.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         "load_profile_reconciled(",
         "mainnet_approve_rule(",
         "open_with_retry(",

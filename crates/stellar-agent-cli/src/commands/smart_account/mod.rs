@@ -57,40 +57,40 @@
 //! [`MigrationPlan`]: stellar_agent_smart_account::managers::migration::MigrationPlan
 //! [`VERIFIER_ALLOWLIST`]: stellar_agent_smart_account::verifier_allowlist::VERIFIER_ALLOWLIST
 
-pub mod common;
+pub(super) mod common;
 mod deploy;
-pub mod deploy_ed25519_verifier;
-pub mod deploy_policy;
-pub mod deploy_spending_limit_policy;
-pub mod deploy_webauthn_verifier;
-pub mod execute;
+mod deploy_ed25519_verifier;
+mod deploy_policy;
+mod deploy_spending_limit_policy;
+mod deploy_webauthn_verifier;
+mod execute;
 /// Read-only intent accounting view.
-pub mod list_intents;
-pub mod list_rules;
-pub mod list_verifiers;
-pub mod migrate_verifier;
-pub mod multicall;
-pub mod register_multicall;
-pub mod rules;
-pub mod signers;
-pub mod timelock;
-pub mod unregister_multicall;
+mod list_intents;
+mod list_rules;
+mod list_verifiers;
+mod migrate_verifier;
+mod multicall;
+mod register_multicall;
+mod rules;
+mod signers;
+mod timelock;
+mod unregister_multicall;
 
 use clap::{Args, Subcommand};
 
 /// Arguments for the `smart-account` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct SmartAccountArgs {
+pub(crate) struct SmartAccountArgs {
     /// The smart-account subcommand to run.
     #[command(subcommand)]
-    pub subcommand: SmartAccountSubcommand,
+    subcommand: SmartAccountSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum SmartAccountSubcommand {
+enum SmartAccountSubcommand {
     /// Submit a batched invocation bundle through a deployed multicall router contract.
     ///
     /// Each `--invocation` argument takes the form `<target>:<fn>:<json-args>` where:
@@ -365,7 +365,7 @@ pub enum SmartAccountSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &SmartAccountArgs) -> i32 {
+pub(crate) async fn run(args: &SmartAccountArgs) -> i32 {
     match &args.subcommand {
         SmartAccountSubcommand::Multicall(multicall_args) => multicall::run(multicall_args).await,
         SmartAccountSubcommand::Rules(rules_args) => rules::run(rules_args).await,

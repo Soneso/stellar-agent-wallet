@@ -86,7 +86,7 @@ use zeroize::Zeroizing;
 
 /// Arguments for the `audit verify` subcommand.
 #[derive(Debug, Args)]
-pub struct VerifyArgs {
+pub(super) struct VerifyArgs {
     /// Path to the audit log file to verify.
     ///
     /// Typically `~/.local/share/stellar-agent/audit/<profile>.jsonl` on
@@ -94,14 +94,14 @@ pub struct VerifyArgs {
     /// on macOS, or `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` on
     /// Windows.
     #[arg(value_name = "LOG_PATH")]
-    pub log_path: PathBuf,
+    log_path: PathBuf,
 
     /// Profile whose audit-log HMAC key should verify chain-root sidecars.
     ///
     /// When omitted, only the hash chain is verified and `hmac_verified` is
     /// reported as `false`.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Output format: `json` (the default).
     #[arg(
@@ -109,7 +109,7 @@ pub struct VerifyArgs {
         default_value_t = OutputFormat::DEFAULT,
         value_name = "FORMAT"
     )]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// The JSON payload returned by `audit verify` on success.
@@ -137,38 +137,38 @@ pub struct VerifyArgs {
 /// CLI or by an MCP tool that has access to the live health handle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuditVerifyResult {
+struct AuditVerifyResult {
     /// Number of entries verified across all files.
-    pub entries_verified: usize,
+    entries_verified: usize,
     /// Number of log files walked (active + rotated).
-    pub files_walked: usize,
+    files_walked: usize,
     /// Whether the HMAC chain-root signatures were verified.
     ///
     /// `true` when `--profile <name>` supplies the audit key and every walked
     /// file's chain-root sidecar verifies over that file's first entry. It
     /// covers no later entry: [`Self::entry_tags_verified`] reports the check
     /// that covers them.
-    pub hmac_verified: bool,
+    hmac_verified: bool,
     /// Whether the walk checked entry tags under the profile's audit key and
     /// found them in force: from the boundary row on, every entry carries a
     /// valid tag. `false` without `--profile`, and on a log whose tags are not
     /// in force.
-    pub entry_tags_verified: bool,
+    entry_tags_verified: bool,
     /// The newest `audit_entry_tags_started` or `audit_entry_tags_rekeyed`
     /// row with a valid tag in the walked chain, as its file basename,
     /// one-based line, and kind. `null` when the walk checked no tags or a
     /// prune removed that row.
-    pub entry_tags_boundary: Option<EntryTagsBoundary>,
+    entry_tags_boundary: Option<EntryTagsBoundary>,
     /// Per-file verification results in verifier walk order.
-    pub per_file: Vec<FileVerifyResult>,
+    per_file: Vec<FileVerifyResult>,
     /// Informational verifier warnings that do not make verification fail.
-    pub warnings: Vec<VerifyWarning>,
+    warnings: Vec<VerifyWarning>,
     /// Whether the audit-writer mutex was poisoned during the current server
     /// session.  Always `false` in the CLI context, because health is a session
     /// property of the MCP server.  See module rustdoc for details.
-    pub audit_writer_degraded: bool,
+    audit_writer_degraded: bool,
     /// Whether the keyring-held tip anchor was checked, and if not, why.
-    pub anchor: AuditAnchorStatus,
+    anchor: AuditAnchorStatus,
     /// Number of operator rows queued in the audit outbox beside the log and
     /// not yet drained into it: the newline-terminated lines of
     /// `<log>.outbox`, counted after the commitment check and apart from it.
@@ -184,22 +184,22 @@ pub struct AuditVerifyResult {
     /// be read has no count: the field is omitted, an `outbox_unreadable`
     /// warning names the condition, and the chain verdict is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub outbox_pending: Option<usize>,
+    outbox_pending: Option<usize>,
 }
 
 /// Whether `audit verify` compared the log against its keyring-held tip anchor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuditAnchorStatus {
+struct AuditAnchorStatus {
     /// `"verified"` when the anchor was loaded and the walk found the
     /// anchored entry intact; `"not_checked"` otherwise.
     ///
     /// `verified` means the anchored entry is intact at the anchored offset
     /// and the active file ends at or past it. Entries past the anchor are
     /// authenticated only when `entry_tags_verified` is `true`.
-    pub status: String,
+    status: String,
     /// Why the anchor was not checked.  `None` when it was.
-    pub reason: Option<String>,
+    reason: Option<String>,
 }
 
 impl AuditAnchorStatus {
@@ -230,7 +230,7 @@ impl AuditAnchorStatus {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &VerifyArgs) -> i32 {
+pub(super) async fn run(args: &VerifyArgs) -> i32 {
     // On Unix, verify that the supplied path's parent directory is owned by
     // the invoking user.  A directory owned by another user could be used to
     // substitute log files or sidecars.

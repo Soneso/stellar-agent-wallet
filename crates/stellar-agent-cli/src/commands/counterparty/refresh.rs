@@ -5,34 +5,6 @@
 //! calls `CounterpartyResolver::refresh`, and emits a structured JSON
 //! envelope.
 //!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "home_domain": "circle.com",
-//!     "fetched_at": "2026-04-30T12:34:56Z",
-//!     "expires_at": "2026-04-30T13:34:56Z",
-//!     "cached": true
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! On error (e.g. network failure):
-//!
-//! ```json
-//! {
-//!   "ok": false,
-//!   "error": { "code": "counterparty.fetch_failed", "message": "..." },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
 //! # Errors
 //!
 //! Returns exit code `1` when the profile cannot be loaded, the cache
@@ -55,7 +27,7 @@ use crate::common::{render, resolve_profile_name};
 /// Arguments for `stellar-agent counterparty refresh`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct RefreshArgs {
+pub(super) struct RefreshArgs {
     /// The home domain to refresh (e.g. `circle.com`).
     ///
     /// Must be lowercase LDH ASCII (letters, digits, hyphens, and dots), 1 to
@@ -63,14 +35,14 @@ pub(crate) struct RefreshArgs {
     /// no label starts or ends with a hyphen. Homoglyph or IDN domains are
     /// rejected to prevent counterparty-binding spoofing.
     #[arg(value_name = "HOME_DOMAIN")]
-    pub(crate) home_domain: String,
+    pub(super) home_domain: String,
 
     /// Profile name whose counterparty cache should be updated.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 /// Success payload for the `counterparty refresh` envelope.
@@ -95,7 +67,7 @@ struct RefreshData {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RefreshArgs) -> i32 {
+pub(super) async fn run(args: &RefreshArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();

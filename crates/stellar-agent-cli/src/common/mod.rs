@@ -55,11 +55,11 @@ pub(crate) mod mainnet_presence;
 pub(crate) mod mainnet_write;
 #[cfg(all(test, feature = "mainnet-write"))]
 pub(crate) mod mainnet_write_fixture;
-pub mod network;
+pub(super) mod network;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod operation_replay_tests;
 pub(crate) mod private_open;
-pub mod profile_access;
+pub(super) mod profile_access;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod proof_row_status_tests;
 #[cfg(test)]
@@ -68,11 +68,11 @@ pub(crate) mod refusal_fixture;
 pub(crate) mod refusal_log_fixture;
 #[cfg(test)]
 pub(crate) mod remote_consent_fixture;
-pub mod render;
+pub(super) mod render;
 #[cfg(test)]
 pub(crate) mod selection_fixture;
-pub mod served_pages;
-pub mod signer_ceremony;
+pub(super) mod served_pages;
+pub(super) mod signer_ceremony;
 pub(crate) mod spending_preview;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -91,7 +91,7 @@ pub(crate) mod unenforced_fixture;
 /// (`approve serve`, `approve operator enroll --interactive`) so the
 /// headless-detection rule cannot drift between them.
 #[must_use]
-pub fn display_available() -> bool {
+pub(super) fn display_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()

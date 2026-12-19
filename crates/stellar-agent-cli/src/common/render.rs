@@ -34,7 +34,7 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 /// # Panics
 ///
 /// Never panics.
-pub fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
+pub(crate) fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
     #[cfg(all(test, feature = "mainnet-write"))]
     BEFORE_RENDER.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -130,7 +130,7 @@ pub(crate) fn render_json_to<T: serde::Serialize>(
 /// cursor, recolors, reorders or hides text, while every consumer that parses
 /// the JSON reads the original value.
 #[must_use]
-pub(crate) fn escape_json_format_characters(json: &str) -> String {
+pub(super) fn escape_json_format_characters(json: &str) -> String {
     use std::fmt::Write as _;
     let mut escaped = String::with_capacity(json.len());
     for c in json.chars() {
@@ -236,15 +236,8 @@ pub(crate) fn with_preview_detail(
 ///
 /// Filters out any character that is not `is_ascii_graphic()` or a plain space,
 /// preventing terminal-escape injection in `--output table` output.
-///
-/// # Examples
-///
-/// ```text
-/// // sanitize_for_table("hello\x1b[1mworld\x07") strips ESC and BEL,
-/// // leaving "hello[1mworld" (only non-graphic ASCII is stripped).
-/// ```
 #[must_use]
-pub fn sanitize_for_table(s: &str) -> String {
+pub(crate) fn sanitize_for_table(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .collect()
@@ -312,14 +305,8 @@ pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
 /// so the operator sees that a value held such a character. The rule is
 /// [`stellar_agent_core::observability::redact::escape_untrusted_text`], the
 /// one the approval inbox pages apply before HTML escaping.
-///
-/// # Examples
-///
-/// ```text
-/// // escape_for_terminal("a\x1b[1Ab") renders "a\\u{1b}[1Ab".
-/// ```
 #[must_use]
-pub fn escape_for_terminal(s: &str) -> String {
+pub(crate) fn escape_for_terminal(s: &str) -> String {
     stellar_agent_core::observability::redact::escape_untrusted_text(s)
 }
 

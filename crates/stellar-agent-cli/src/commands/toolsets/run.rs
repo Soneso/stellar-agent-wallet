@@ -29,23 +29,23 @@ use crate::common::render::render_json;
 
 /// Arguments for `toolsets run`.
 #[derive(Debug, Args)]
-pub struct ToolsetRunArgs {
+pub(super) struct ToolsetRunArgs {
     /// Package name of the installed toolset to invoke.
     ///
     /// Example: `balance-reporter`
     #[arg(value_name = "TOOLSET-NAME")]
-    pub name: String,
+    name: String,
 
     /// Action to invoke — must be an exact registry tool name that the toolset's
     /// declared capabilities grant.
     ///
     /// Example: `stellar_balances`
     #[arg(value_name = "ACTION")]
-    pub action: String,
+    action: String,
 
     /// Override the toolsets root directory (default: OS-conventional toolsets dir).
     #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<std::path::PathBuf>,
+    toolsets_dir: Option<std::path::PathBuf>,
 }
 
 /// JSON success payload for `toolsets run`'s enforcement-check pass, carried
@@ -83,7 +83,7 @@ struct RunResult {
 ///   codes shared with the MCP `stellar_toolset_invoke` tool,
 ///   `toolsets.dir_resolve_failed`, or a keyring error code when the pin key
 ///   cannot be read.
-pub async fn run(args: &ToolsetRunArgs) -> i32 {
+pub(super) async fn run(args: &ToolsetRunArgs) -> i32 {
     let toolsets_root = match resolve_toolsets_root(args.toolsets_dir.as_deref()) {
         Ok(root) => root,
         Err(e) => {

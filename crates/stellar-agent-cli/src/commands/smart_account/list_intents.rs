@@ -11,17 +11,17 @@ use stellar_agent_network::policy_state::PersistedWindowStore;
 /// Arguments for the retained intent view.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ListIntentsArgs {
+pub(super) struct ListIntentsArgs {
     /// The profile whose authenticated intent records are listed.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
     /// Output format.
     #[arg(long, value_enum, default_value = "json")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Lists authenticated intents without changing their records.
-pub async fn run(args: &ListIntentsArgs) -> i32 {
+pub(super) async fn run(args: &ListIntentsArgs) -> i32 {
     if matches!(args.output, OutputFormat::Table) {
         tracing::warn!(
             "--output table is accepted for forward compatibility but only the \

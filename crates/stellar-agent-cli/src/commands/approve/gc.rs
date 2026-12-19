@@ -45,20 +45,12 @@ use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name
 use crate::common::{render, resolve_profile_name};
 
 /// Arguments for `stellar-agent approve gc`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve gc
-/// stellar-agent approve gc --profile myprofile
-/// stellar-agent approve gc --profile myprofile --include-consumed
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct GcArgs {
+pub(super) struct GcArgs {
     /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Also collect consumed payloads with durable evidence before their TTL elapses.
     #[arg(long = "include-consumed")]
@@ -86,7 +78,7 @@ struct GcData {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: GcArgs) -> i32 {
+pub(super) async fn run(args: GcArgs) -> i32 {
     let opened = store_profile_name(args.profile.as_deref()).and_then(|profile_name| {
         let store = open_profile_store(&profile_name)?;
         Ok((profile_name, store, approval_now_unix_ms()?))

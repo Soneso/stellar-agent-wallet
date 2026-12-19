@@ -67,15 +67,15 @@ const HASH_PREFIX_HEX_LEN: usize = 8;
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(name = "register-multicall")]
-pub struct RegisterMulticallArgs {
+pub(super) struct RegisterMulticallArgs {
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Deployed multicall router contract C-strkey (56-char, starts with `C`).
     #[arg(long, value_name = "C_STRKEY")]
-    pub address: String,
+    address: String,
 
     /// SHA-256 of the vendored multicall WASM as 64-char lowercase hex.
     ///
@@ -83,11 +83,11 @@ pub struct RegisterMulticallArgs {
     /// this wallet binary. Any other value is refused at the CLI layer as a
     /// typo-defence and filesystem-attacker config-plant defence.
     #[arg(long, value_name = "HEX", value_parser = parse_wasm_sha256)]
-    pub wasm_sha256: String,
+    wasm_sha256: String,
 
     /// Profile name (used for audit-log path; default `"default"`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -110,7 +110,7 @@ pub struct RegisterMulticallArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RegisterMulticallArgs) -> i32 {
+pub(super) async fn run(args: &RegisterMulticallArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,

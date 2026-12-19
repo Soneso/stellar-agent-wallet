@@ -82,7 +82,7 @@ struct RotateNonceKeyData {
 /// # Panics
 ///
 /// Never panics.
-pub fn run(args: &RotateNonceKeyArgs) -> i32 {
+pub(crate) fn run(args: &RotateNonceKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 

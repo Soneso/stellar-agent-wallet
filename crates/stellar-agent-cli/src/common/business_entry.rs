@@ -308,7 +308,7 @@ fn operation_step<T>(
 ///
 /// The caller holds no inbox store across the step, so the window commit
 /// never waits on the inbox while it holds the window lock.
-pub(crate) fn approval_step<T>(
+pub(super) fn approval_step<T>(
     context: &MainnetWriteContext,
     step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
 ) -> Result<T, WalletError> {
@@ -442,7 +442,7 @@ pub(crate) fn bind_envelope(
 /// operation, the verb's unknown-outcome code while the outcome is open,
 /// and `1` otherwise.
 #[must_use]
-pub(crate) fn replay_exit_code(view: &OperationView) -> i32 {
+pub(super) fn replay_exit_code(view: &OperationView) -> i32 {
     match view.state {
         OperationState::Succeeded => 0,
         OperationState::Sending | OperationState::SentOutcomeUnknown => UNKNOWN_OUTCOME_EXIT,
@@ -452,7 +452,7 @@ pub(crate) fn replay_exit_code(view: &OperationView) -> i32 {
 
 /// The one-line form of a replayed operation.
 #[must_use]
-pub(crate) fn replay_line(view: &OperationView) -> String {
+fn replay_line(view: &OperationView) -> String {
     let mut line = format!(
         "Operation replayed: business_id {}  state {}",
         view.business_id.as_ref().map_or("none", |id| id.as_str()),

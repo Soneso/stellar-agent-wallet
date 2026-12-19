@@ -21,14 +21,14 @@ use crate::common::render::render_json;
 
 /// Arguments for `toolsets uninstall`.
 #[derive(Debug, Args)]
-pub struct ToolsetUninstallArgs {
+pub(super) struct ToolsetUninstallArgs {
     /// Package name to uninstall (`[a-z0-9-]`).
     #[arg(value_name = "PACKAGE")]
-    pub package: String,
+    package: String,
 
     /// Override the toolsets root directory (default: OS-conventional toolsets dir).
     #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<PathBuf>,
+    toolsets_dir: Option<PathBuf>,
 }
 
 /// JSON success payload for `toolsets uninstall`, carried under the envelope
@@ -44,7 +44,7 @@ struct UninstallSuccess {
 ///
 /// - `0` on success (`{ ok: true, data: { package }, request_id }`).
 /// - `1` on any error (`{ ok: false, error: { code, message }, request_id }`).
-pub async fn run(args: &ToolsetUninstallArgs) -> i32 {
+pub(super) async fn run(args: &ToolsetUninstallArgs) -> i32 {
     match run_inner(args) {
         Ok(result) => {
             render_json(&Envelope::ok(result));

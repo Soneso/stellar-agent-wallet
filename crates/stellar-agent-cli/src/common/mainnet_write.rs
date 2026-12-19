@@ -252,17 +252,17 @@ pub(crate) struct MainnetWriteRequest<'a> {
 /// The verb's inputs to [`rebuild_canonical`] besides the stored intent.
 pub(crate) struct RebuildInputs<'a> {
     /// The caller's fee choice.
-    pub(crate) fee_choice: ClassicFeeChoice,
+    pub(super) fee_choice: ClassicFeeChoice,
     /// The fee per operation a profile-default choice gives.
-    pub(crate) default_fee_per_op_stroops: u32,
+    pub(super) default_fee_per_op_stroops: u32,
     /// Where `default_fee_per_op_stroops` comes from, which the rebuild's
     /// fee-cap refusal names.
-    pub(crate) default_fee_source: FeeSource,
+    pub(super) default_fee_source: FeeSource,
     /// The oracle observations of the operation; the rebuild's fresh source
     /// read replaces their source observation.
-    pub(crate) witness_inputs: ClassicInputs,
+    pub(super) witness_inputs: ClassicInputs,
     /// The cross-check thresholds.
-    pub(crate) thresholds: &'a ThresholdSet<'a>,
+    pub(super) thresholds: &'a ThresholdSet<'a>,
 }
 
 /// A mainnet submission whose primary endpoint reported success.
@@ -274,7 +274,7 @@ pub(crate) struct MainnetSubmitted {
     /// What the network answered.
     pub(crate) result: SubmissionResult,
     /// The rebuild the signed envelope came from, for a canonical record.
-    pub(crate) rebuilt: Option<CanonicalRebuild>,
+    rebuilt: Option<CanonicalRebuild>,
 }
 
 impl MainnetSubmitted {

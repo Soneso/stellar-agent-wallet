@@ -32,7 +32,7 @@ use crate::common::render;
 /// Arguments for `stellar-agent profile list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ListArgs;
+pub(crate) struct ListArgs;
 
 /// Runs `stellar-agent profile list`.
 ///
@@ -41,7 +41,7 @@ pub struct ListArgs;
 /// # Panics
 ///
 /// Never panics.
-pub fn run(_args: &ListArgs) -> i32 {
+pub(super) fn run(_args: &ListArgs) -> i32 {
     match loader::list_profiles() {
         Ok(names) => {
             render::render_json(&Envelope::ok(names));

@@ -19,7 +19,7 @@ use stellar_agent_network::{CounterpartyError, CounterpartyKindParseError};
 /// # Panics
 ///
 /// Only if `Uuid::new_v4` fails to obtain OS entropy (extremely rare).
-pub(crate) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> {
+pub(super) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> {
     let code = match err {
         CounterpartyError::WriterLocked => "counterparty.writer_locked",
         CounterpartyError::CacheInvalid { .. } => "counterparty.cache_invalid",

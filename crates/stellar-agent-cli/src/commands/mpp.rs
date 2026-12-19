@@ -55,7 +55,7 @@ const MAX_REFERENCE_BYTES: usize = 128;
 
 /// MPP command group.
 #[derive(Debug, Args)]
-pub struct MppArgs {
+pub(crate) struct MppArgs {
     /// MPP operation family.
     #[command(subcommand)]
     command: MppCommand,
@@ -226,7 +226,7 @@ struct MppPruneArgs {
 }
 
 /// Dispatches the MPP command group.
-pub async fn run(args: MppArgs) -> i32 {
+pub(crate) async fn run(args: MppArgs) -> i32 {
     match args.command {
         MppCommand::Charge(group) => match group.command {
             MppChargeCommand::Authorize(args) => authorize(args).await,
@@ -1030,7 +1030,7 @@ fn render_wallet_error(error: &WalletError) -> i32 {
 
 /// The current Unix time in seconds, or `i64::MAX` when the clock is
 /// unreadable.
-pub(crate) fn now_unix() -> i64 {
+pub(super) fn now_unix() -> i64 {
     // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
     stellar_agent_core::timefmt::now_unix_ms()
         .map(|ms| (ms / 1_000).cast_signed())

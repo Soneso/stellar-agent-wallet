@@ -185,7 +185,7 @@ pub(super) fn emit_keyring_key_written_with_writer(
 ///   exactly 32 bytes.
 /// - [`WalletError::Validation`] with `validation.key_matches_owner_public_key`
 ///   when the key is or may be the owner public key.
-pub(crate) fn load_audit_hmac_key(
+pub(in crate::commands) fn load_audit_hmac_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Zeroizing<[u8; 32]>, WalletError> {

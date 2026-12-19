@@ -28,46 +28,46 @@ use crate::common::render::render_json;
 
 /// Arguments for `toolsets install`.
 #[derive(Debug, Args)]
-pub struct ToolsetInstallArgs {
+pub(super) struct ToolsetInstallArgs {
     /// Package specification in `<name>@<version>` format.
     ///
     /// Example: `my-toolset@1.0.0`
     #[arg(value_name = "PKG@VERSION")]
-    pub pkg_at_version: String,
+    pkg_at_version: String,
 
     /// Path to the `.tar.gz` package file to install.
     #[arg(long, value_name = "PATH")]
-    pub file: PathBuf,
+    file: PathBuf,
 
     /// Expected SHA-256 hex digest of the package file (64 lowercase hex chars).
     #[arg(long, value_name = "HEX")]
-    pub shasum: String,
+    shasum: String,
 
     /// Publisher ed25519 signature over the canonical preimage (128 lowercase hex chars = 64 bytes).
     #[arg(long, value_name = "HEX")]
-    pub signature: String,
+    signature: String,
 
     /// Publisher ed25519 public key as a Stellar G-strkey.
     #[arg(long, value_name = "G-STRKEY")]
-    pub publisher: String,
+    publisher: String,
 
     /// Path to the trust-set file (default: `<toolsets_dir>/trust.txt`).
     #[arg(long, value_name = "PATH")]
-    pub trust_set: Option<PathBuf>,
+    trust_set: Option<PathBuf>,
 
     /// Override the toolsets root directory (default: OS-conventional toolsets dir).
     #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<PathBuf>,
+    toolsets_dir: Option<PathBuf>,
 
     /// Reinstall even if already installed.
     #[arg(long)]
-    pub force: bool,
+    force: bool,
 
     /// Allow installing an older version over a newer one.
     ///
     /// Only effective with `--force`.
     #[arg(long)]
-    pub allow_downgrade: bool,
+    allow_downgrade: bool,
 
     /// Path to a JSON file containing a `ToolsetAttestation` (as produced by the
     /// auditor tool).
@@ -80,7 +80,7 @@ pub struct ToolsetInstallArgs {
     /// Required for toolsets that declare a key-touching capability (e.g. `sign-payment`),
     /// unless `--override-attestation` is set.
     #[arg(long, value_name = "PATH")]
-    pub attestation_file: Option<PathBuf>,
+    attestation_file: Option<PathBuf>,
 
     /// Path to the auditor trust-set file (default: `<toolsets_dir>/auditor-trust.txt`).
     ///
@@ -88,7 +88,7 @@ pub struct ToolsetInstallArgs {
     /// An absent or empty auditor trust set causes the attestation gate to fail
     /// closed for key-touching toolsets.
     #[arg(long, value_name = "PATH")]
-    pub auditor_trust_set: Option<PathBuf>,
+    auditor_trust_set: Option<PathBuf>,
 
     /// Bypass the attestation gate for key-touching toolsets.
     ///
@@ -101,7 +101,7 @@ pub struct ToolsetInstallArgs {
     /// `sign-rule-create`) inert in the pin. The first-invoke and per-action
     /// approval gates still fire at runtime.
     #[arg(long)]
-    pub override_attestation: bool,
+    override_attestation: bool,
 }
 
 /// JSON success payload for `toolsets install`, carried under the envelope
@@ -137,7 +137,7 @@ struct InstallResult {
 ///   attestation-gate, or install-library failure); the distinguishing detail
 ///   is in `message`.  A keyring failure (store initialization, or reading or
 ///   minting the toolset pin key) carries its own keyring error code.
-pub async fn run(args: &ToolsetInstallArgs) -> i32 {
+pub(super) async fn run(args: &ToolsetInstallArgs) -> i32 {
     if let Err(e) = init_platform_keyring_store() {
         render_json(&Envelope::err(&e));
         return 1;

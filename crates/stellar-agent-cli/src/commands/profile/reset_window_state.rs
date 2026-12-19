@@ -136,7 +136,7 @@ pub(crate) struct ResetWindowStateArgs {
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    name: Option<String>,
 
     /// Profile name whose policy-window-state store should be reset, flag form;
     /// an alternative to the positional `NAME`.
@@ -144,17 +144,17 @@ pub(crate) struct ResetWindowStateArgs {
     /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    profile: Option<String>,
 
     /// Operator-supplied reason for the reset, recorded in the audit row
     /// (e.g. `"clear verified window history"`).
     #[arg(long)]
-    pub(crate) reason: String,
+    reason: String,
 
     /// Environment variable containing the selected policy owner's S-strkey.
     /// Supply the variable name, never the secret itself.
     #[arg(long, value_name = "VAR")]
-    pub(crate) owner_secret_env: Option<String>,
+    owner_secret_env: Option<String>,
 }
 
 impl ResetWindowStateArgs {
@@ -184,7 +184,7 @@ struct ResetWindowStateData {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ResetWindowStateArgs) -> i32 {
+pub(super) async fn run(args: &ResetWindowStateArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 

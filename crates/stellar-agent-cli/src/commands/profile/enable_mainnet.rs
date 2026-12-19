@@ -120,10 +120,10 @@ const INSTALLATION_NONCE_BYTES: usize = 32;
 
 /// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
-pub struct EnableMainnetArgs {
+pub(crate) struct EnableMainnetArgs {
     /// Explicit name of the nondefault protected profile.
     #[arg(long)]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
     /// Check all bindings and restrictions without changing persisted state.
     #[arg(long, conflicts_with = "rotate")]
     check: bool,

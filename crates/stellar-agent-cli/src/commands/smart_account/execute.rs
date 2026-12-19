@@ -144,18 +144,18 @@ use crate::common::signer_ceremony::{
 /// Arguments for `smart-account execute`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct ExecuteArgs {
+pub(super) struct ExecuteArgs {
     /// Smart-account C-strkey whose rule authorises the call (`auth_address`).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// External target contract C-strkey (`target_contract`).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub contract: String,
+    contract: String,
 
     /// Contract function to invoke.
     #[arg(long, value_name = "NAME", required = true)]
-    pub function: String,
+    function: String,
 
     /// Standard-base64 XDR `ScVal` argument. Repeatable; order preserved.
     ///
@@ -165,7 +165,7 @@ pub struct ExecuteArgs {
     /// submission, so the value validated is exactly the value sent.
     #[arg(long = "arg", value_name = "SCVAL_BASE64",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub arg: Vec<String>,
+    arg: Vec<String>,
 
     /// Context rule id(s) whose signers authorise this call.
     ///
@@ -176,7 +176,7 @@ pub struct ExecuteArgs {
     /// caller's mistake before submission. Repeatable.
     #[arg(long = "auth-rule-id", value_name = "U32", required = true,
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Name of the environment variable holding the rule signer's Ed25519
     /// seed (S-strkey).
@@ -187,7 +187,7 @@ pub struct ExecuteArgs {
     /// funded-source check other secret-env signers get is skipped (a rule
     /// key has no on-chain account).
     #[arg(long, value_name = "VAR", required = true)]
-    pub rule_signer_ed25519_secret_env: String,
+    rule_signer_ed25519_secret_env: String,
 
     /// Fail closed BEFORE signing if the seed-derived public key differs
     /// from this 64-hex-character value.
@@ -195,7 +195,7 @@ pub struct ExecuteArgs {
     /// Surfaces a misconfigured `--rule-signer-ed25519-secret-env` client-side
     /// instead of as an on-chain `NotAllowed`.
     #[arg(long, value_name = "64_HEX", value_parser = RuleSignerHexFlag)]
-    pub expect_rule_signer: Option<String>,
+    expect_rule_signer: Option<String>,
 
     /// Ed25519-verifier contract C-strkey override.
     ///
@@ -203,23 +203,23 @@ pub struct ExecuteArgs {
     /// Ed25519 verifier for the target network (deploy one via
     /// `smart-account deploy-ed25519-verifier`).
     #[arg(long, value_name = "C_STRKEY")]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Fee-payer signer-source mode and Ledger derivation index.
     ///
     /// The funded source account that pays the transaction fee and signs
     /// the envelope — distinct from the rule signer.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
@@ -227,7 +227,7 @@ pub struct ExecuteArgs {
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
@@ -235,15 +235,15 @@ pub struct ExecuteArgs {
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -252,23 +252,23 @@ pub struct ExecuteArgs {
 
 /// Result envelope for `smart-account execute`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecuteResult {
+struct ExecuteResult {
     /// Always `"submitted"` on success.
-    pub status: String,
+    status: String,
     /// External target contract C-strkey.
-    pub contract: String,
+    contract: String,
     /// Contract function invoked.
-    pub function: String,
+    function: String,
     /// Number of `ScVal` arguments passed.
-    pub arg_count: u32,
+    arg_count: u32,
     /// Context rule IDs that authorised the call.
-    pub auth_rule_ids: Vec<u32>,
+    auth_rule_ids: Vec<u32>,
     /// First 8 hex characters of the rule signer's raw Ed25519 public key.
-    pub rule_signer_pubkey_first8: String,
+    rule_signer_pubkey_first8: String,
     /// Ed25519-verifier contract C-strkey used to authenticate the signer.
-    pub verifier_address: String,
+    verifier_address: String,
     /// Confirmed Stellar transaction hash (64-char hex).
-    pub tx_hash: String,
+    tx_hash: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -411,7 +411,7 @@ fn validate_execute_inputs(
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ExecuteArgs) -> i32 {
+pub(super) async fn run(args: &ExecuteArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {

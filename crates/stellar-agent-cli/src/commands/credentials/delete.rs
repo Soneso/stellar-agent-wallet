@@ -3,18 +3,6 @@
 //! Removes the named credential from the per-profile passkeys registry after
 //! an optional confirmation prompt. Use `--yes` to skip the prompt in
 //! non-interactive contexts.
-//!
-//! # Output envelope (success)
-//!
-//! ```json
-//! {"ok":true,"data":{"credential_name":"<name>"},"request_id":"..."}
-//! ```
-//!
-//! # Output envelope (not found)
-//!
-//! ```json
-//! {"ok":false,"error":{"code":"credentials.not_found","message":"the requested credential was not found"},"request_id":"..."}
-//! ```
 
 use clap::Args;
 use serde::Serialize;
@@ -41,25 +29,25 @@ struct DeleteSuccess {
 /// Arguments for `credentials delete`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct DeleteArgs {
+pub(super) struct DeleteArgs {
     /// The credential name to delete.
     #[arg(value_name = "NAME")]
-    pub name: String,
+    name: String,
 
     /// Profile name override. Defaults to `STELLAR_AGENT_PROFILE` env var,
     /// then `"default"`.
     #[arg(long = "profile", value_name = "PROFILE")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// RP-ID for the passkeys registry (defaults to `"localhost"`).
     ///
     /// Must be a valid DNS domain string per WebAuthn Level 2 §5.1.2.
     #[arg(long = "rp-id", value_name = "DOMAIN", default_value = "localhost")]
-    pub rp_id: String,
+    rp_id: String,
 
     /// Skip the confirmation prompt.
     #[arg(long = "yes", short = 'y')]
-    pub yes: bool,
+    yes: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -69,7 +57,7 @@ pub struct DeleteArgs {
 /// Runs `credentials delete`.
 ///
 /// Returns `0` on success, `1` on any error or user cancellation.
-pub fn run(args: &DeleteArgs) -> i32 {
+pub(super) fn run(args: &DeleteArgs) -> i32 {
     let mgr = match open_readonly_manager(args.profile.as_deref(), &args.rp_id) {
         Ok(m) => m,
         Err(code) => return code,

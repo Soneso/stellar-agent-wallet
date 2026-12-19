@@ -25,12 +25,12 @@
 //! Provides the CLI surface for counterparty resolution and HOME_DOMAIN
 //! binding cache management, backing the counterparty allowlist policy.
 
-pub(crate) mod envelope;
-pub mod evict;
-pub mod list;
-pub mod refresh;
-pub mod rotate_hmac_key;
-pub mod warm_up;
+mod envelope;
+mod evict;
+mod list;
+mod refresh;
+mod rotate_hmac_key;
+mod warm_up;
 
 use std::path::Path;
 
@@ -43,16 +43,16 @@ use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 /// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct CounterpartyArgs {
+pub(crate) struct CounterpartyArgs {
     /// The counterparty subcommand to run.
     #[command(subcommand)]
-    pub subcommand: CounterpartySubcommand,
+    subcommand: CounterpartySubcommand,
 }
 
 /// Subcommands of `stellar-agent counterparty`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum CounterpartySubcommand {
+enum CounterpartySubcommand {
     /// List live cached `stellar.toml` bindings for a profile.
     ///
     /// Reads the per-profile cache directory, verifies each entry's HMAC,
@@ -110,7 +110,7 @@ pub enum CounterpartySubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &CounterpartyArgs) -> i32 {
+pub(crate) async fn run(args: &CounterpartyArgs) -> i32 {
     match &args.subcommand {
         CounterpartySubcommand::List(a) => list::run(a).await,
         CounterpartySubcommand::Refresh(a) => refresh::run(a).await,

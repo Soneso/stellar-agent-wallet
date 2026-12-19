@@ -50,13 +50,13 @@ use crate::common::render;
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
-pub struct ShowArgs {
+pub(crate) struct ShowArgs {
     /// Profile name to display, positional form.
     ///
     /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(value_name = "NAME")]
-    pub name: Option<String>,
+    name: Option<String>,
 
     /// Profile name to display, flag form; an alternative to the positional
     /// `NAME`.
@@ -64,7 +64,7 @@ pub struct ShowArgs {
     /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
     /// required; supplying both, or neither, is a usage error.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 }
 
 impl ShowArgs {
@@ -91,7 +91,7 @@ struct ShowData {
 /// # Panics
 ///
 /// Never panics.
-pub fn run(args: &ShowArgs) -> i32 {
+pub(super) fn run(args: &ShowArgs) -> i32 {
     // RECONCILIATION-EXEMPT, and the only exemption in this crate.
     //
     // Every other production load routes through `common::profile_access`,

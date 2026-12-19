@@ -104,10 +104,10 @@ type Signed = (String, [u8; 32], [u8; 64], [u8; 32]);
 
 /// Arguments for `stellar-agent profile policy add-counterparty`.
 #[derive(Debug, Args)]
-pub(crate) struct AddCounterpartyArgs {
+pub(super) struct AddCounterpartyArgs {
     /// Profile whose policy gains the recipient.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: String,
+    pub(super) profile: String,
 
     /// The G, M, C, or W address to add.
     #[arg(long, value_name = "ADDRESS")]
@@ -194,7 +194,7 @@ struct Start {
 ///
 /// Returns `0` on success and on a listed recipient, `1` on a refusal. A
 /// stdout failure after the replace exits `1` through the shared renderer.
-pub(crate) async fn run(args: &AddCounterpartyArgs) -> i32 {
+pub(super) async fn run(args: &AddCounterpartyArgs) -> i32 {
     let mut stderr = io::stderr();
     run_with(
         args,

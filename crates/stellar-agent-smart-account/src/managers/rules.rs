@@ -517,9 +517,8 @@ pub struct SimulateInstallRuleOutput {
 ///
 /// Carries per-address pin status and the full pinned and observed hashes
 /// for the `smart-account rules verify-pins` JSON envelope, so two hashes
-/// that share a prefix stay distinguishable. See also the CLI envelope type
-/// `stellar_agent_cli::commands::smart_account::rules::VerifyPinsResult`, which adds
-/// chain metadata and CLI-facing field names.
+/// that share a prefix stay distinguishable. The CLI envelope adds chain
+/// metadata and CLI-facing field names.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct VerifyPinsResult {

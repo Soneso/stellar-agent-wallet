@@ -70,18 +70,18 @@ use stellar_agent_smart_account::verifier_allowlist::{
 /// Result of the startup advisory scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct AdvisoryResult {
+pub(super) struct AdvisoryResult {
     /// IDs of rules that referenced a `Revoked` or `Retired` verifier hash and
     /// have no `SaContextRuleDeleted` row in the audit log.
     ///
     /// Empty when no such rule exists, or when the audit log is absent or
     /// unreadable.
-    pub triggered_rule_ids: Vec<u32>,
+    triggered_rule_ids: Vec<u32>,
     /// IDs of rules whose pin record holds eight-byte hash prefixes, which
     /// signing refuses with `sa.wasm_pin_incomplete`, and that have no
     /// `SaContextRuleDeleted` row in the audit log. No allowlist status is
     /// looked up for them.
-    pub incomplete_pin_rule_ids: Vec<u32>,
+    incomplete_pin_rule_ids: Vec<u32>,
 }
 
 // ── run_startup_advisory ───────────────────────────────────────────────────────
@@ -108,7 +108,7 @@ pub struct AdvisoryResult {
 /// invariant by walking the transitive call closure and checking for forbidden
 /// networking, subprocess, or DNS imports.
 #[must_use]
-pub fn run_startup_advisory(
+pub(super) fn run_startup_advisory(
     audit_log_path: &Path,
     open_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, String>,
 ) -> AdvisoryResult {
@@ -346,7 +346,7 @@ fn write_advisory_row(
 ///   allowlist, not a disclosed vulnerability).
 /// - `None`: hash not in allowlist (unknown hashes are not flagged; the
 ///   install-time gate already rejected them without `--accept-unknown-verifier`).
-pub(crate) fn find_advisory_kind_in(
+fn find_advisory_kind_in(
     hash: &WasmHashPin,
     allowlist: &[VerifierAllowlistEntry],
 ) -> Option<VerifierAdvisoryKind> {

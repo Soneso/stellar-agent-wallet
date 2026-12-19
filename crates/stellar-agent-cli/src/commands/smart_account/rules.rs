@@ -181,76 +181,76 @@ fn enforce_policy_cap(policy_count: u32) -> Result<(), ValidationError> {
 ///
 /// The rules verbs render JSON for both `--output` formats.
 #[derive(Debug, Args)]
-pub struct CommonRulesWriteArgs {
+struct CommonRulesWriteArgs {
     /// Smart-account C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Arguments shared by the read subcommand (`get`).
 #[derive(Debug, Args)]
-pub struct CommonRulesReadArgs {
+struct CommonRulesReadArgs {
     /// Profile name; falls back to the environment, then the default profile.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
     /// Smart-account C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Builds a [`CommonHandlerContext`] and [`ContextRuleManager`] from args that
@@ -294,16 +294,16 @@ where
 /// Arguments for the `smart-account rules` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct RulesArgs {
+pub(super) struct RulesArgs {
     /// The rules subcommand to run.
     #[command(subcommand)]
-    pub subcommand: RulesSubcommand,
+    subcommand: RulesSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account rules`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum RulesSubcommand {
+enum RulesSubcommand {
     /// Install a new context rule (OZ `add_context_rule`).
     ///
     /// Builds an InvokeHostFunction op, simulates, signs the auth-entry
@@ -420,7 +420,7 @@ pub enum RulesSubcommand {
 /// parent `RulesSubcommand` context.
 ///
 /// The JSON envelope shape is identical to `smart-account list-rules`.
-pub type ListArgs = sa_list_rules::ListRulesArgs;
+type ListArgs = sa_list_rules::ListRulesArgs;
 
 /// Runs the `smart-account rules` subcommand group.
 ///
@@ -431,7 +431,7 @@ pub type ListArgs = sa_list_rules::ListRulesArgs;
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RulesArgs) -> i32 {
+pub(super) async fn run(args: &RulesArgs) -> i32 {
     match &args.subcommand {
         RulesSubcommand::Create(a) => create_run(a).await,
         RulesSubcommand::Get(a) => get_run(a).await,
@@ -492,15 +492,15 @@ async fn list_rules_run(args: &ListArgs) -> i32 {
 /// The flag makes the operator explicitly acknowledge this risk.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct CreateArgs {
+struct CreateArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Operator-facing rule name. Plain UTF-8; OZ length cap enforced
     /// on-chain.
     #[arg(long, value_name = "STRING", required = true)]
-    pub name: String,
+    name: String,
 
     /// One or more delegated signers (one strkey per `--signer-delegated`;
     /// flag is repeatable): a G-strkey for an ed25519 account, or a C-strkey
@@ -511,7 +511,7 @@ pub struct CreateArgs {
     /// signer of a passkey or Ed25519 rule.
     #[arg(long = "signer-delegated", value_name = "STRKEY",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_delegated: Vec<String>,
+    signer_delegated: Vec<String>,
 
     /// One or more passkey credential names (as stored in the passkeys registry
     /// via `credentials add-passkey`). Repeatable for multi-sig rules.
@@ -531,7 +531,7 @@ pub struct CreateArgs {
     /// `--accept-no-delegated-fallback` to acknowledge the passkey-only risk.
     #[arg(long = "signer-webauthn", value_name = "CREDENTIAL_NAME",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_webauthn: Vec<String>,
+    signer_webauthn: Vec<String>,
 
     /// One or more 64-hex-character raw Ed25519 public keys (one per
     /// `--signer-ed25519`; flag is repeatable). Each decodes to exactly 32
@@ -544,7 +544,7 @@ pub struct CreateArgs {
     /// deploy-ed25519-verifier`).
     #[arg(long = "signer-ed25519", value_name = "HEX_PUBKEY_64",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_ed25519: Vec<String>,
+    signer_ed25519: Vec<String>,
 
     /// Ed25519-verifier contract C-strkey override for `--signer-ed25519`.
     ///
@@ -554,7 +554,7 @@ pub struct CreateArgs {
         value_name = "C_STRKEY",
         requires = "signer_ed25519"
     )]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Acknowledge that this rule has no delegated (ed25519 G-key) fallback
     /// signer and an External-shaped signer (passkey or first-class Ed25519)
@@ -566,7 +566,7 @@ pub struct CreateArgs {
     /// (External-only refusal). If omitted, the command is refused with
     /// `validation.passkey_only_rule_no_delegated_fallback`.
     #[arg(long)]
-    pub accept_no_delegated_fallback: bool,
+    accept_no_delegated_fallback: bool,
 
     /// Opt-in to installing a rule whose verifier or policy contract is
     /// mutable: it has an admin / owner storage key, or its executable is an
@@ -610,7 +610,7 @@ pub struct CreateArgs {
     /// install writes none.
     /// The JSON envelope reflects `mutable_override: true`.
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to installing a rule whose verifier wasm-hash is not in the
     /// verifier allowlist (`VERIFIER_ALLOWLIST`) or among the policy Wasms the
@@ -628,19 +628,19 @@ pub struct CreateArgs {
     /// `SaContextRuleCreatedV2` row; a refused install writes none.
     /// The JSON envelope reflects `unknown_override: true`.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Auth rule-id(s) whose signers authorise this install. Repeatable.
     /// Default: `0` (the constructor-installed bootstrap rule from
     /// `accounts deploy-c`).
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append, default_values_t = [0_u32])]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Optional ledger sequence at which the rule expires. Omit (or pass
     /// `none`) for a permanent rule.
     #[arg(long, value_name = "LEDGER", default_value = "none")]
-    pub valid_until: String,
+    valid_until: String,
 
     /// Context the rule authorizes. Accepted forms:
     ///
@@ -650,7 +650,7 @@ pub struct CreateArgs {
     /// - `create-contract:<64-hex-wasm-hash>` — scopes the rule to creating a
     ///   contract with one specific 32-byte wasm hash.
     #[arg(long = "context", value_name = "SPEC", default_value = "default")]
-    pub context: String,
+    context: String,
 }
 
 /// Result envelope for `smart-account rules create`.
@@ -661,50 +661,50 @@ pub struct CreateArgs {
 /// `unknown_override`, all sourced from the `PinResult` returned by
 /// `install_rule`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateResult {
+struct CreateResult {
     /// Smart-account C-strkey the rule was installed on.
-    pub smart_account: String,
+    smart_account: String,
     /// Newly minted `rule_id` (parsed from the simulated `ContextRule`
     /// return value).
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-facing rule name.
-    pub name: String,
+    name: String,
     /// Total number of signers attached (delegated + WebAuthn + Ed25519 combined).
-    pub signers_count: u32,
+    signers_count: u32,
     /// Number of delegated (ed25519 G-key) signers attached.
-    pub signer_delegated_count: u32,
+    signer_delegated_count: u32,
     /// Number of WebAuthn passkey (External) signers attached.
-    pub signer_webauthn_count: u32,
+    signer_webauthn_count: u32,
     /// Number of first-class Ed25519 (External) signers attached.
-    pub signer_ed25519_count: u32,
+    signer_ed25519_count: u32,
     /// Optional ledger expiry, `null` for permanent rules.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Each pinned verifier wasm hash in full, 64 lowercase hex characters
     /// (one per distinct External signer verifier contract).  Empty when no
     /// External signers are present.  Non-empty values confirm the
     /// wasm-hash pin was recorded.
-    pub pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
+    pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
     /// Each pinned policy wasm hash in full (one per policy attached to the
     /// rule).  Empty when no policies are present.
-    pub pinned_policy_wasm_hashes: Vec<WasmHashPin>,
+    pinned_policy_wasm_hashes: Vec<WasmHashPin>,
     /// `true` when `--accept-mutable-verifier` was set AND at least one
     /// referenced contract had a mutable admin / owner key.
-    pub mutable_override: bool,
+    mutable_override: bool,
     /// `true` when `--accept-unknown-verifier` was set AND at least one
     /// referenced contract had a wasm hash outside the allowlist.
-    pub unknown_override: bool,
+    unknown_override: bool,
     /// Executable-reference pins aligned with
     /// `pinned_verifier_wasm_hashes`: an object (redacted owner, bounded
     /// tag, tag-key digest, full resolved hash) for a verifier whose
     /// executable is an external reference, `null` otherwise. Omitted when no
     /// verifier is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Executable-reference pins aligned with
     /// `pinned_policy_wasm_hashes`, in the same form. Omitted when no
     /// policy is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
 }
 
 /// Typed failure returned by [`build_rule_definition`] so `create_run` can
@@ -914,19 +914,19 @@ async fn create_run(args: &CreateArgs) -> i32 {
 /// Arguments for `smart-account rules get`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct GetArgs {
+struct GetArgs {
     /// Network, RPC, timeout, and output shared with read subcommands.
     #[command(flatten)]
-    pub common: CommonRulesReadArgs,
+    common: CommonRulesReadArgs,
 
     /// Rule index to fetch.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Source-account strkey for the simulation envelope. Any funded
     /// account on the target network works (read-only path; no signing).
     #[arg(long, value_name = "G_STRKEY", required = true)]
-    pub source_account: String,
+    source_account: String,
 }
 
 /// Result envelope for `smart-account rules get`. `present == false` means the
@@ -936,14 +936,14 @@ pub struct GetArgs {
 /// decoding (signers, policies, valid_until, name) is surfaced by the
 /// `smart-account rules list` enumerator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetResult {
+struct GetResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Queried rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// `true` when the rule was found, `false` when on-chain
     /// `ContextRuleNotFound` was raised.
-    pub present: bool,
+    present: bool,
 }
 
 async fn get_run(args: &GetArgs) -> i32 {
@@ -1028,35 +1028,35 @@ async fn get_run(args: &GetArgs) -> i32 {
 /// Arguments for `smart-account rules set-name`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetNameArgs {
+struct SetNameArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to rename.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New rule name.
     #[arg(long, value_name = "STRING", required = true)]
-    pub name: String,
+    name: String,
 
     /// Auth rule-id whose signers authorise this update (typically the same
     /// as `--rule-id`; OZ may permit a different rule's signers to authorise
     /// when scoped under a meta-rule). Default: `--rule-id`.
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules set-name`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetNameResult {
+struct SetNameResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Updated rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// New rule name.
-    pub name: String,
+    name: String,
 }
 
 async fn set_name_run(args: &SetNameArgs) -> i32 {
@@ -1123,34 +1123,34 @@ async fn set_name_run(args: &SetNameArgs) -> i32 {
 /// Arguments for `smart-account rules set-valid-until`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetValidUntilArgs {
+struct SetValidUntilArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to update.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New expiry: a u32 ledger sequence, or `none` to clear expiry
     /// (permanent rule).
     #[arg(long, value_name = "LEDGER|none", required = true)]
-    pub valid_until: String,
+    valid_until: String,
 
     /// Auth rule-id (default: `--rule-id`).
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules set-valid-until`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetValidUntilResult {
+struct SetValidUntilResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Updated rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// New `valid_until`. `null` = permanent (`none` was passed).
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
 }
 
 async fn set_valid_until_run(args: &SetValidUntilArgs) -> i32 {
@@ -1215,27 +1215,27 @@ async fn set_valid_until_run(args: &SetValidUntilArgs) -> i32 {
 /// Arguments for `smart-account rules delete`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct DeleteArgs {
+struct DeleteArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to delete.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Auth rule-id (default: `--rule-id`).
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules delete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeleteResult {
+struct DeleteResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Deleted rule index.
-    pub rule_id: u32,
+    rule_id: u32,
 }
 
 impl_common_args_view!(CreateArgs, common);
@@ -1299,51 +1299,51 @@ async fn delete_run(args: &DeleteArgs) -> i32 {
 /// simulation; the Wasm-hash reads take no source account.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct VerifyPinsArgs {
+struct VerifyPinsArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Rule ID whose pinned wasm hashes to verify.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Optional profile override for the audit-log directory.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// An existing account to use as the source of the `get_context_rule`
     /// simulation. When absent, the simulation uses a sentinel source and no
     /// account is fetched. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Request timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_read_args_view!(VerifyPinsArgs);
@@ -1355,62 +1355,62 @@ impl_read_args_view!(VerifyPinsArgs);
 /// Mirrors `stellar_agent_smart_account::managers::rules::VerifyPinsResult`
 /// and adds CLI-specific chain metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VerifyPinsResult {
+struct VerifyPinsResult {
     /// Smart-account C-strkey checked.
-    pub smart_account: String,
+    smart_account: String,
     /// Rule ID checked.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Pin status for verifier contracts.
-    pub verifier_pin_status: PinStatus,
+    verifier_pin_status: PinStatus,
     /// Pin status for policy contracts.
-    pub policy_pin_status: PinStatus,
+    policy_pin_status: PinStatus,
     /// Pinned verifier wasm hashes in full (from audit log). Empty when the
     /// rule's pin record is incomplete.
-    pub pinned_verifier_hashes: Vec<WasmHashPin>,
+    pinned_verifier_hashes: Vec<WasmHashPin>,
     /// Pinned policy wasm hashes in full (from audit log). Empty when the
     /// rule's pin record is incomplete.
-    pub pinned_policy_hashes: Vec<WasmHashPin>,
+    pinned_policy_hashes: Vec<WasmHashPin>,
     /// Observed live verifier effective hashes in full (from chain); `null`
     /// for a verifier with no Wasm code, which has no hash.
-    pub observed_verifier_hashes: Vec<Option<WasmHashPin>>,
+    observed_verifier_hashes: Vec<Option<WasmHashPin>>,
     /// Observed live policy effective hashes in full (from chain); `null` for
     /// a policy with no Wasm code.
-    pub observed_policy_hashes: Vec<Option<WasmHashPin>>,
+    observed_policy_hashes: Vec<Option<WasmHashPin>>,
     /// Observed executable of each verifier, aligned with
     /// `observed_verifier_hashes`: the bounded summary of an external
     /// reference (owner, tag and resolved hash) or `"no code"`, and `null` for
     /// a plain Wasm executable. Omitted when no verifier was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_verifier_executable: Vec<Option<String>>,
+    observed_verifier_executable: Vec<Option<String>>,
     /// Observed executable of each policy, aligned with
     /// `observed_policy_hashes`, in the form of
     /// `observed_verifier_executable`. Omitted when no policy was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_policy_executable: Vec<Option<String>>,
+    observed_policy_executable: Vec<Option<String>>,
     /// Executable-reference pins (owner, tag, tag-key digest, full resolved
     /// hash) from the audit log, aligned with `pinned_verifier_hashes`,
     /// `null` at a position pinned by its Wasm hash. Omitted when no pinned
     /// verifier is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Executable-reference pins from the audit log, aligned with
     /// `pinned_policy_hashes`, in the form of
     /// `pinned_verifier_executable_refs`. Omitted when no pinned policy is an
     /// external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Mutable-contract override flag of the rule's pin record. `false`
     /// without a complete pin record.
-    pub mutable_override: bool,
+    mutable_override: bool,
     /// Unknown-wasm override flag of the rule's pin record. `false` without
     /// a complete pin record.
-    pub unknown_override: bool,
+    unknown_override: bool,
     /// Present when `verifier_pin_status` or `policy_pin_status` is
     /// `Unavailable`, carrying the inner `SaError` wire code.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unavailable_reason: Option<String>,
+    unavailable_reason: Option<String>,
     /// CAIP-2 chain ID of the network checked.
-    pub chain_id: String,
+    chain_id: String,
 }
 
 impl VerifyPinsResult {
@@ -1517,7 +1517,7 @@ async fn verify_pins_run(args: &VerifyPinsArgs) -> i32 {
 
 /// Selects how `smart-account rules add-policy` builds the install parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum PolicyKind {
+enum PolicyKind {
     /// Raw passthrough: the operator supplies `--policy-address` and a
     /// base64-XDR `--install-param` verbatim.
     Raw,
@@ -1570,14 +1570,14 @@ pub enum PolicyKind {
 /// any RPC or signing call.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct AddPolicyArgs {
+struct AddPolicyArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to add the policy to.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Install-parameter mode. Default: `raw`.
     #[arg(
@@ -1586,14 +1586,14 @@ pub struct AddPolicyArgs {
         default_value_t = PolicyKind::Raw,
         value_name = "raw|spending-limit|simple-threshold|weighted-threshold"
     )]
-    pub kind: PolicyKind,
+    kind: PolicyKind,
 
     /// Policy contract C-strkey (raw mode).
     ///
     /// Required with `--kind raw`. Ignored with `--kind spending-limit` (use
     /// `--policy` for the typed override).
     #[arg(long, value_name = "C_STRKEY")]
-    pub policy_address: Option<String>,
+    policy_address: Option<String>,
 
     /// Base64-encoded XDR `ScVal` install parameter (raw mode).
     ///
@@ -1602,20 +1602,20 @@ pub struct AddPolicyArgs {
     /// unvalidated (raw passthrough). Use `stellar-xdr encode` or the MCP XDR
     /// tools to produce the correct encoding for a given policy type.
     #[arg(long, value_name = "SCVAL_BASE64")]
-    pub install_param: Option<String>,
+    install_param: Option<String>,
 
     /// Spending-limit in stroops (`--kind spending-limit`).
     ///
     /// Required with `--kind spending-limit`. The `i128` amount the rolling
     /// window admits before the policy panics `SpendingLimitExceeded`.
     #[arg(long, value_name = "STROOPS")]
-    pub limit: Option<i128>,
+    limit: Option<i128>,
 
     /// Rolling-window length in ledgers (`--kind spending-limit`).
     ///
     /// Required with `--kind spending-limit`.
     #[arg(long, value_name = "LEDGERS")]
-    pub period: Option<u32>,
+    period: Option<u32>,
 
     /// Spending-limit policy contract C-strkey override (`--kind spending-limit`).
     ///
@@ -1624,7 +1624,7 @@ pub struct AddPolicyArgs {
     /// `smart-account deploy-spending-limit-policy`). Only meaningful with
     /// `--kind spending-limit`.
     #[arg(long, value_name = "C_STRKEY")]
-    pub policy: Option<String>,
+    policy: Option<String>,
 
     /// Signer threshold (`--kind simple-threshold` / `--kind weighted-threshold`).
     ///
@@ -1632,13 +1632,13 @@ pub struct AddPolicyArgs {
     /// is the minimum number of signers; for `weighted-threshold` this is the
     /// minimum total weight.
     #[arg(long, value_name = "U32")]
-    pub threshold: Option<u32>,
+    threshold: Option<u32>,
 
     /// One weighted-threshold delegated (ed25519) signer as `<G_STRKEY>=<WEIGHT>`
     /// (`--kind weighted-threshold`). Repeatable.
     #[arg(long = "weighted-signer-delegated", value_name = "G_STRKEY=WEIGHT",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub weighted_signer_delegated: Vec<String>,
+    weighted_signer_delegated: Vec<String>,
 
     /// One weighted-threshold WebAuthn (passkey) signer as
     /// `<CREDENTIAL_NAME>=<WEIGHT>` (`--kind weighted-threshold`). Repeatable.
@@ -1648,7 +1648,7 @@ pub struct AddPolicyArgs {
     /// --signer-webauthn` resolves it.
     #[arg(long = "weighted-signer-webauthn", value_name = "CREDENTIAL_NAME=WEIGHT",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub weighted_signer_webauthn: Vec<String>,
+    weighted_signer_webauthn: Vec<String>,
 
     /// Opt-in to pinning a policy that is mutable: it has an admin / owner
     /// storage key, or its executable is an owner-managed external reference.
@@ -1661,7 +1661,7 @@ pub struct AddPolicyArgs {
     /// carrying the rule id. The flag does not admit an unpinnable instance
     /// (`sa.contract_instance_unsupported`).
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to pinning a policy whose wasm hash is outside the policy
     /// allowlist.
@@ -1671,63 +1671,63 @@ pub struct AddPolicyArgs {
     /// flag is set, in which case the add proceeds and the audit log emits
     /// `SaUnknownContractOverride` carrying the rule id.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Auth rule-id(s) whose signers authorise this operation. Default: the
     /// `--rule-id` value (the rule being modified is also the authorising rule).
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(AddPolicyArgs);
 
 /// Result envelope for `smart-account rules add-policy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddPolicyResult {
+struct AddPolicyResult {
     /// Smart-account C-strkey (unredacted in JSON envelope).
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID the policy was added to.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain policy ID assigned by the smart-account registry.
-    pub policy_id: u32,
+    policy_id: u32,
     /// Policy contract C-strkey (unredacted in JSON envelope).
-    pub policy_address: String,
+    policy_address: String,
 }
 
 async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
@@ -2227,72 +2227,72 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
 /// Structurally refuses mainnet before any RPC or signing call.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct RemovePolicyArgs {
+struct RemovePolicyArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to remove the policy from.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// On-chain policy ID to remove (from the rule's `policy_ids` registry).
     #[arg(long, value_name = "U32", required = true)]
-    pub policy_id: u32,
+    policy_id: u32,
 
     /// Auth rule-id(s) whose signers authorise this operation. Default: the
     /// `--rule-id` value.
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(RemovePolicyArgs);
 
 /// Result envelope for `smart-account rules remove-policy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemovePolicyResult {
+struct RemovePolicyResult {
     /// Smart-account C-strkey (unredacted in JSON envelope).
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID the policy was removed from.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain policy ID that was removed.
-    pub policy_id: u32,
+    policy_id: u32,
 }
 
 async fn remove_policy_run(args: &RemovePolicyArgs) -> i32 {
@@ -2365,19 +2365,19 @@ async fn remove_policy_run(args: &RemovePolicyArgs) -> i32 {
 /// No signing, no submission, no audit-log emission.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct GetSpendingLimitArgs {
+struct GetSpendingLimitArgs {
     /// Network, RPC, timeout, and output shared with read subcommands.
     #[command(flatten)]
-    pub common: CommonRulesReadArgs,
+    common: CommonRulesReadArgs,
 
     /// Context rule ID whose spending-limit policy to read.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Source-account strkey for the simulation envelope. Any funded
     /// account on the target network works (read-only path; no signing).
     #[arg(long, value_name = "G_STRKEY", required = true)]
-    pub source_account: String,
+    source_account: String,
 }
 
 /// Result envelope for `smart-account rules get-spending-limit`.
@@ -2391,43 +2391,43 @@ pub struct GetSpendingLimitArgs {
 /// guarantee for a future submission, which can still fail
 /// `SpendingLimitExceeded` (OZ error 3221).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetSpendingLimitResult {
+struct GetSpendingLimitResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID that was queried.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Spending-limit-policy contract C-strkey (unredacted; on-chain public
     /// identifier).
-    pub policy_address: String,
+    policy_address: String,
     /// The configured spending limit, in stroops, as a decimal string. A raw
     /// JSON number is not used here: `serde_json::from_value` backs numbers
     /// with `f64`, which cannot represent an i128 exactly above `2^53`. This
     /// is the same convention as the MCP `stellar_rules_get` budget snapshot.
-    pub spending_limit: String,
+    spending_limit: String,
     /// The rolling-window period, in ledgers.
-    pub period_ledgers: u32,
+    period_ledgers: u32,
     /// Sum of spend-history entries within the rolling window as of
     /// `as_of_ledger`, as a decimal string (see `spending_limit`). See the
     /// point-in-time caveat above.
-    pub in_window_spent: String,
+    in_window_spent: String,
     /// `max(0, spending_limit - in_window_spent)`, as a decimal string (see
     /// `spending_limit`). See the point-in-time caveat above.
-    pub remaining_budget: String,
+    remaining_budget: String,
     /// Ledger sequence the simulation observed; the "as of" ledger for
     /// `in_window_spent` / `remaining_budget`.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
     /// Ledger sequence at and before which history entries are excluded
     /// from `in_window_spent` (`as_of_ledger.saturating_sub(period_ledgers)`).
-    pub window_cutoff_ledger: u32,
+    window_cutoff_ledger: u32,
     /// Number of entries in the on-chain spend history (bounded by the OZ
     /// `MAX_HISTORY_ENTRIES = 1000` cap; not all necessarily in-window).
-    pub history_entries: u32,
+    history_entries: u32,
     /// The on-chain cached total, verbatim, for transparency, as a decimal
     /// string (see `spending_limit`). NOT used to compute `in_window_spent`:
     /// `get_spending_limit_data` performs no eviction on read, so this
     /// total can include entries that have since fallen outside the rolling
     /// window.
-    pub cached_total_spent: String,
+    cached_total_spent: String,
 }
 
 async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
@@ -2559,14 +2559,14 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
 /// Structurally refuses mainnet before any RPC or signing call.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetSpendingLimitArgs {
+struct SetSpendingLimitArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID whose spending-limit policy to retune.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Context rule ID that AUTHORIZES the retune (default: the genesis
     /// admin rule, 0). Must be admin-capable: the retune executes on the
@@ -2574,61 +2574,61 @@ pub struct SetSpendingLimitArgs {
     /// named by `--rule-id` always refuses on-chain (UnvalidatedContext) —
     /// the target rule can never authorize its own retune.
     #[arg(long = "auth-rule-id", value_name = "U32", default_value_t = 0)]
-    pub auth_rule_id: u32,
+    auth_rule_id: u32,
 
     /// New spending limit, in stroops. Must be positive.
     #[arg(long, value_name = "STROOPS", required = true)]
-    pub limit: i128,
+    limit: i128,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(SetSpendingLimitArgs);
 
 /// Result envelope for `smart-account rules set-spending-limit`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetSpendingLimitResult {
+struct SetSpendingLimitResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID whose spending-limit policy was retuned.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The new spending limit that was applied, in stroops, as a decimal
     /// string. A raw JSON number is not used here: `serde_json::from_value`
     /// backs numbers with `f64`, which cannot represent an i128 exactly
     /// above `2^53`. This is the same convention as `GetSpendingLimitResult`.
-    pub new_limit: String,
+    new_limit: String,
 }
 
 async fn set_spending_limit_run(args: &SetSpendingLimitArgs) -> i32 {
@@ -2925,7 +2925,7 @@ impl RulesArgs {
     /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             RulesSubcommand::Create(a) => a.common.profile.as_deref(),
             RulesSubcommand::Get(a) => a.common.profile.as_deref(),

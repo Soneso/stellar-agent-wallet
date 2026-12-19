@@ -17,20 +17,20 @@ use crate::common::{
 pub(crate) struct ResetMppStateArgs {
     /// Profile name; supply either NAME or --profile NAME.
     #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    name: Option<String>,
     /// Profile name; an alternative to the positional NAME.
     #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    profile: Option<String>,
     /// Operator reason recorded in the audit row.
     #[arg(long, value_name = "REASON")]
-    pub(crate) reason: String,
+    reason: String,
     /// Acknowledges closing unclaimed charges and discarding unauthenticated history.
     #[arg(
         long,
         required = true,
         help = "Keep the records of the MPP snapshot on disk when it authenticates and close charges not yet committed. A state file rolled back before the reset loses the records written after that snapshot; the result reports a carry the generation counter proves stale. When no snapshot authenticates, every replay marker is discarded, and a charge settled before the reset loses its settled status."
     )]
-    pub(crate) acknowledge: bool,
+    acknowledge: bool,
 }
 
 impl ResetMppStateArgs {
@@ -39,7 +39,7 @@ impl ResetMppStateArgs {
     }
 }
 
-pub(crate) fn run(args: &ResetMppStateArgs) -> i32 {
+pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
     if let Err(envelope) = validate_nonblank_reason(&args.reason) {
         render::render_json(&envelope);
         return 1;

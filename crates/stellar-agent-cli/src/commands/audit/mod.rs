@@ -18,10 +18,10 @@
 //! enum.  The top-level [`crate::main`] function routes `Commands::Audit(args)`
 //! to [`run`], which delegates to the appropriate subcommand handler.
 
-pub mod acknowledge_outbox_loss;
+mod acknowledge_outbox_loss;
 mod bind_carriers;
 pub mod reanchor;
-pub mod verify;
+mod verify;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::audit_log::{TipAnchorStoreError, WriterError};
@@ -97,7 +97,7 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
 /// Detail strings follow the CLI's sub-code convention: the detail begins with
 /// the code, and the `WriterError` `Display` is appended only where it does not
 /// already repeat it.
-pub(crate) fn audit_writer_error(
+pub(super) fn audit_writer_error(
     e: &WriterError,
     fallback_code: &str,
     profile_name: &str,
@@ -179,14 +179,14 @@ pub(crate) fn audit_writer_error(
 /// first. `None` means the error carries no classified keyring
 /// [`AuthError`](stellar_agent_core::error::AuthError), and the caller keeps
 /// its own code and message.
-pub(crate) fn tip_anchor_keyring_refusal(e: &TipAnchorStoreError) -> Option<WalletError> {
+pub(super) fn tip_anchor_keyring_refusal(e: &TipAnchorStoreError) -> Option<WalletError> {
     e.auth_error().cloned().map(WalletError::Auth)
 }
 
 /// Maps a tip-anchor store error read outside the writer: a keyring refusal
 /// reports its `auth.*` code, and any other store error is
 /// `internal.unexpected_state` with the `audit.tip_anchor_unavailable` detail.
-pub(crate) fn tip_anchor_unavailable(e: &TipAnchorStoreError) -> WalletError {
+fn tip_anchor_unavailable(e: &TipAnchorStoreError) -> WalletError {
     tip_anchor_keyring_refusal(e).unwrap_or_else(|| {
         WalletError::Internal(InternalError::UnexpectedState {
             detail: format!("audit.tip_anchor_unavailable: {e}"),
@@ -206,15 +206,15 @@ fn fallback_writer_error(e: &WriterError, fallback_code: &str) -> WalletError {
 
 /// Arguments for the `audit` subcommand group.
 #[derive(Debug, Args)]
-pub struct AuditArgs {
+pub(crate) struct AuditArgs {
     /// The audit subcommand to run.
     #[command(subcommand)]
-    pub subcommand: AuditSubcommand,
+    subcommand: AuditSubcommand,
 }
 
 /// Subcommands of `stellar-agent audit`.
 #[derive(Debug, Subcommand)]
-pub enum AuditSubcommand {
+enum AuditSubcommand {
     /// Verify the integrity of a hash-chained audit log file.
     ///
     /// Walks the log at `<log-path>` and verifies that every entry's
@@ -254,7 +254,7 @@ pub enum AuditSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &AuditArgs) -> i32 {
+pub(crate) async fn run(args: &AuditArgs) -> i32 {
     match &args.subcommand {
         AuditSubcommand::Verify(a) => verify::run(a).await,
         AuditSubcommand::BindCarriers(a) => bind_carriers::run(a).await,

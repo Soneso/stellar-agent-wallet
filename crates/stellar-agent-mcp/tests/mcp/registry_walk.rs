@@ -75,7 +75,7 @@ fn balance_fee_clients_follow_validation() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["resolve_rpc_url(", "read_fee_statistics("],
     );
     assert_calls_in_order(
@@ -141,7 +141,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &[
             "read_balances(",
             "ReadEndpoint::Standalone(",
@@ -183,7 +183,7 @@ fn fees_use_one_read_composition() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["resolve_rpc_url(", "read_fee_statistics("],
     );
     assert_calls_in_order(
@@ -211,7 +211,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &[
             "read_balances(",
             "print_success(",
@@ -226,7 +226,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &[
             "resolve_rpc_url(",
             "print_error(",
@@ -317,7 +317,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_not_called(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &[
             "validate_balance_read(",
             "prepare_balance_assets(",
@@ -339,7 +339,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_not_called(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["build_read_client(", "fetch_fee_stats("],
     );
     assert_not_called(
@@ -364,7 +364,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &["read_balances("],
     );
     assert_calls_in_order(
@@ -376,7 +376,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["read_fee_statistics("],
     );
     assert_calls_in_order(
