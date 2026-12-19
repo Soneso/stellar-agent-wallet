@@ -19,7 +19,7 @@ pub const SHA256_HEX_LEN: usize = 64;
 #[non_exhaustive]
 pub enum HexDecodeError {
     /// Input UTF-8 byte length was not `expected * 2` bytes.
-    #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} chars", expected * 2)]
+    #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} input bytes", expected * 2)]
     InvalidLength {
         /// Expected number of decoded output bytes.
         expected: usize,
@@ -359,13 +359,13 @@ mod tests {
 
     #[test]
     fn hex_decode_error_display_invalid_length() {
-        let err = HexDecodeError::InvalidLength {
-            expected: 32,
-            actual: 10,
-        };
-        let s = format!("{err}");
-        assert!(s.contains("10"), "actual must appear: {s}");
-        assert!(s.contains("32"), "expected bytes must appear: {s}");
+        // "é" takes two UTF-8 bytes, so 62 characters are 63 input bytes.
+        let input = format!("é{}", "0".repeat(61));
+        let err = decode_hex32(&input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "hex input has wrong length: expected 32 bytes (64 hex chars), got 63 input bytes"
+        );
     }
 
     #[test]

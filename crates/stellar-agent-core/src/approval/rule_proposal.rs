@@ -549,8 +549,8 @@ pub(super) fn validate_context_rule_proposal_snapshot(
         RuleProposalContextType::CreateContract { wasm_hash_hex } => {
             if wasm_hash_hex.len() != 64 || !wasm_hash_hex.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(format!(
-                    "context_type.wasm_hash_hex must be exactly 64 hex characters, got {} \
-                     characters",
+                    "context_type.wasm_hash_hex must be exactly 64 hex characters, \
+                     got {} input bytes",
                     wasm_hash_hex.len()
                 ));
             }
@@ -838,7 +838,7 @@ mod tests {
         }
 
         type SnapshotMutator = fn(&mut ContextRuleProposalSnapshot);
-        let cases: [(&str, SnapshotMutator, ExpectedError); 14] = [
+        let cases: [(&str, SnapshotMutator, ExpectedError); 15] = [
             (
                 "wrong_snapshot_version",
                 |s| s.snapshot_version = 3_141_592_653,
@@ -847,6 +847,19 @@ mod tests {
                 )),
             ),
             ("empty_name", |s| s.name = String::new(), ExpectedError::Any),
+            (
+                "wasm_hash_hex_multibyte_length",
+                |s| {
+                    s.context_type = RuleProposalContextType::CreateContract {
+                        wasm_hash_hex: format!("é{}", "a".repeat(61)),
+                    };
+                },
+                ExpectedError::Exact(
+                    "context_type.wasm_hash_hex must be exactly 64 hex characters, got 63 input \
+                     bytes"
+                        .to_owned(),
+                ),
+            ),
             (
                 "oversized_name",
                 |s| s.name = "a".repeat(RULE_PROPOSAL_MAX_NAME_BYTES + 1),

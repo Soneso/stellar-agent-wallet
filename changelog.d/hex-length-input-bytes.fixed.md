@@ -1,0 +1,1 @@
+- Length errors for hex input, approval nonces, Wasm hashes, and balance IDs give the length in input bytes. They previously called that byte count characters, so an input with a multibyte character reported more characters than it held. Thanks to @Moaz-Khur.
