@@ -1,0 +1,1 @@
+- List `X402Payment` among the kinds `attest_and_persist` accepts in its wrong-kind refusal. Thanks to @ifaizk5.
