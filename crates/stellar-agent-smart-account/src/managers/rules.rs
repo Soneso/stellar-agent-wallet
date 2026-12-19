@@ -6455,7 +6455,7 @@ mod tests {
     use super::*;
     use crate::managers::signers::tests::testnet_target;
     use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
-    use stellar_agent_network::signing::ledger_witness::OPERATIONAL_LEDGER_HEADROOM;
+    use stellar_agent_network::signing::test_doubles::OPERATIONAL_LEDGER_HEADROOM;
     use stellar_xdr::{AccountId, ContractId, PublicKey, Uint256};
 
     fn checked_delegate(byte: u8) -> ContextRuleSignerInput {

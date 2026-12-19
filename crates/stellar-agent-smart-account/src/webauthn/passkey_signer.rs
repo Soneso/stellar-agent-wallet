@@ -38,6 +38,8 @@
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use stellar_agent_core::approval::webauthn::normalize_der_to_compact_low_s;
 use stellar_agent_core::approval::webauthn::pre_verify_assertion;
 use stellar_agent_core::error::{AuthError, WalletError};
 use stellar_agent_network::signing::{
@@ -47,8 +49,6 @@ use stellar_agent_network::signing::{
 use stellar_strkey::ed25519::PublicKey;
 
 use crate::SaError;
-#[cfg(test)]
-use crate::webauthn::sig_normalize::normalize_der_to_compact_low_s;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AssertionInput (re-exported from stellar-agent-core)

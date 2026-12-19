@@ -28,7 +28,7 @@ pub const AUTH_VALIDITY_LEDGERS: u32 = 100;
 /// Headroom below `u32::MAX - AUTH_VALIDITY_LEDGERS` so operational ledger
 /// heights stay well clear of arithmetic overflow near the 32-bit sequence
 /// ceiling.
-pub const OPERATIONAL_LEDGER_HEADROOM: u32 = 1_000_000;
+pub(super) const OPERATIONAL_LEDGER_HEADROOM: u32 = 1_000_000;
 
 /// Whether a ledger lies within the operational signing range.
 #[must_use]

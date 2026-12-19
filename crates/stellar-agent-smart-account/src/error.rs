@@ -1645,7 +1645,7 @@ pub enum SaError {
     ///
     /// # Wire code
     ///
-    /// `sa.webauthn_assertion_invalid::<sub_code>` per `SaError::wire_code()` routing.
+    /// `sa.webauthn_assertion_invalid:<sub_code>` per `SaError::wire_code()` routing.
     #[error("WebAuthn assertion invalid: {reason:?}")]
     #[serde(rename = "sa.webauthn_assertion_invalid")]
     WebAuthnAssertionInvalid {
@@ -2119,8 +2119,8 @@ pub enum SaError {
     ///
     /// `smart_account_redacted` MUST be passed through
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at the
-    /// call site. `verifier_hash_first8` carries the first-8 hex chars of the
-    /// single verifier wasm hash for operator correlation.
+    /// call site. `verifier_hash_first8` carries the first eight bytes (16 hex
+    /// characters) of the single verifier wasm hash for operator correlation.
     /// `sign_with_passkey_rule` sets `observed_value_threshold_stroops` to
     /// `-1`, which the message renders as `undetermined`.
     ///
@@ -2150,9 +2150,10 @@ pub enum SaError {
         /// MUST be redacted at the call site via
         /// `stellar_agent_core::observability::redact_strkey_first5_last5`.
         smart_account_redacted: RedactedStrkey,
-        /// First-8-hex of the single verifier wasm hash referenced by the rule.
+        /// First eight bytes (16 lowercase hex characters) of the single
+        /// verifier wasm hash referenced by the rule.
         ///
-        /// The first-8-hex projection is sufficient for forensic operator triage
+        /// The eight-byte projection is sufficient for forensic operator triage
         /// without leaking the full 32-byte hash preimage.
         ///
         /// Empty string indicates `no baseline row found` triage path; populated

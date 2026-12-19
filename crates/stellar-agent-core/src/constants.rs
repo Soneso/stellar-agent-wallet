@@ -11,14 +11,6 @@
 /// synthetic sequence number for read-only simulations.
 pub const SIMULATE_SENTINEL_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-/// Wallet-wide high-value threshold in stroops.
-///
-/// Derived from USD 10,000 at XLM = USD 0.10 (conservative; actual XLM
-/// price is typically higher, so this threshold is lenient):
-///
-/// 100,000 XLM × 10,000,000 stroops/XLM = 1,000,000,000,000 stroops.
-pub const HIGH_VALUE_THRESHOLD_STROOPS: i64 = 1_000_000_000_000;
-
 /// Unix mode for wallet-private directories (`rwx------`).
 ///
 /// Matches the wallet filesystem permission rule for private state directories,

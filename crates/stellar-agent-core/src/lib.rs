@@ -236,7 +236,6 @@ pub use observability::{
 // callers import it via the explicit
 // `stellar_agent_core::policy::NoopPolicyEngine` path so each construction site
 // is individually auditable.
-pub use constants::HIGH_VALUE_THRESHOLD_STROOPS;
 pub use policy::{
     ApprovalRequest, BuildRegistryError, Decision, DenyReason, McpToolRegistration, PolicyEngine,
     ToolDescriptor,

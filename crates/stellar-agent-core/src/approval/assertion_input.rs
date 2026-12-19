@@ -47,7 +47,7 @@ const P256_HALF_ORDER_BE: [u8; P256_SCALAR_BYTES] = [
 /// - `signature_compact`: compact 64-byte big-endian r || s, low-S
 ///   normalised. The `pre_verify_assertion` substrate consumes this form;
 ///   callers MUST normalise DER inputs first via
-///   `signature_normalize::normalize_der_to_compact_low_s`.
+///   [`crate::approval::webauthn::normalize_der_to_compact_low_s`].
 ///
 /// # Security
 ///
@@ -89,7 +89,7 @@ pub struct AssertionInput {
     ///
     /// The `pre_verify_assertion` substrate consumes this form; callers MUST
     /// normalise DER inputs first via
-    /// `signature_normalize::normalize_der_to_compact_low_s`.
+    /// [`crate::approval::webauthn::normalize_der_to_compact_low_s`].
     ///
     /// Security: MUST NOT be interpolated into tracing events.
     pub signature_compact: Vec<u8>,

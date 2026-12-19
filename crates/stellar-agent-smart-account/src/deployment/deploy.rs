@@ -362,7 +362,7 @@ pub(super) fn map_sa_invocation_result<T>(outcome: &Result<T, SaError>) -> SaInv
 
 /// Generates a 16-character random lowercase hex request identifier (8 bytes
 /// from `OsRng`) for correlating audit-log entries of a single deployment.
-pub(crate) fn random_request_id_hex() -> String {
+pub(super) fn random_request_id_hex() -> String {
     use rand_core::RngCore as _;
     let mut bytes = [0u8; 8];
     rand_core::OsRng.fill_bytes(&mut bytes);

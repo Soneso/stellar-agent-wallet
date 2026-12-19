@@ -858,11 +858,11 @@ impl SignersManager {
 
     /// Returns the Stellar network passphrase.
     ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only` for `get_context_rules_count` /
     /// `get_context_rule` read-only simulation calls.
     #[must_use]
-    pub(crate) fn network_passphrase(&self) -> &str {
+    pub(super) fn network_passphrase(&self) -> &str {
         &self.network_passphrase
     }
 
@@ -874,10 +874,10 @@ impl SignersManager {
 
     /// Returns the configured submission timeout.
     ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only`.
     #[must_use]
-    pub(crate) fn timeout(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         self.timeout
     }
 
