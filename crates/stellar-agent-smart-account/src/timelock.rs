@@ -621,7 +621,7 @@ fn extract_oz_error_code(error: &str) -> Option<u32> {
 /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs return
 ///   different `ready_ledger` values for the same `operation_id`.
 /// - [`SaError::DeploymentFailed`]: RPC query or parse failure.
-pub(crate) async fn query_operation_state_cross_rpc(
+async fn query_operation_state_cross_rpc(
     primary: &StellarRpcClient,
     secondary: &StellarRpcClient,
     timelock_contract_strkey: &str,

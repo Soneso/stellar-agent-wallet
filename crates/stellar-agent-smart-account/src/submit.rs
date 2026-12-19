@@ -625,11 +625,9 @@ pub struct SubmitInvokeResult {
 /// host-function shape demands; the free function refuses with
 /// [`SaError::SubmitCheckMissing`] if a declared check is `None`.
 ///
-/// The `horizon_check`, `expiry_check`, and `multicall_check` fields are
-/// `pub(crate)` because they carry internal orchestration types that are not
-/// part of the public API.  External callers leave these fields at their
-/// default (`None`); the builder does not expose setters for `pub(crate)`
-/// fields to external compilation units.
+/// The private `horizon_check`, `expiry_check`, `rule_locks`, and
+/// `expected_return` fields have `pub(crate)` builder setters for internal
+/// orchestration. External callers leave them at their default (`None`).
 ///
 /// # Caller convention
 ///
@@ -793,10 +791,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair.
     /// `rules.rs` install + update callers supply this; all others pass `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`HorizonCheck`] is an
+    /// The setter is `pub(crate)` because [`HorizonCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) horizon_check: Option<HorizonCheck>,
+    horizon_check: Option<HorizonCheck>,
 
     /// Pre-submission rule expiry check.
     ///
@@ -804,10 +802,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair. Signing-path methods that consume a
     /// `rule_id` supply this; install path passes `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`ExpiryCheck`] is an
+    /// The setter is `pub(crate)` because [`ExpiryCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expiry_check: Option<ExpiryCheck>,
+    expiry_check: Option<ExpiryCheck>,
 
     /// Multicall bundle check. `None` for single-invocation callers.
     pub multicall_check: Option<MulticallCheck>,
@@ -896,10 +894,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// the locks to the caller. A context without a `pin_check` is refused at
     /// stage `"rule_locks_without_pin_check"`.
     ///
-    /// Field and setter are `pub(crate)`: a context is built only by the
+    /// The setter is `pub(crate)`: a context is built only by the
     /// signers manager, from the guards of one lock acquisition.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
+    rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
 
     /// The shape the simulated return value must have; see
     /// [`ExpectedReturn`].
@@ -909,10 +907,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// [`SaError::DeploymentFailed`] at phase `simulate`, and nothing is
     /// signed or sent. `None` checks nothing.
     ///
-    /// Field and setter are `pub(crate)`: the callers that read an id from
+    /// The setter is `pub(crate)`: the callers that read an id from
     /// the return value are the crate's own managers.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expected_return: Option<ExpectedReturn>,
+    expected_return: Option<ExpectedReturn>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

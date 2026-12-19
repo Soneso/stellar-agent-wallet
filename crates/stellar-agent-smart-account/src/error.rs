@@ -174,7 +174,7 @@ const _: () = {
 ///
 /// Bounds an error text that embeds an inner error's Display, which can
 /// carry RPC-supplied bytes of any length.
-pub(crate) fn truncate_to_byte_cap(msg: &str, max_bytes: usize) -> String {
+fn truncate_to_byte_cap(msg: &str, max_bytes: usize) -> String {
     debug_assert!(max_bytes >= TRUNCATION_ELLIPSIS.len());
     if msg.len() <= max_bytes {
         return msg.to_owned();
@@ -2607,11 +2607,8 @@ const MIGRATION_PHASES: &[&str] = &[
 /// that every `stage: "<literal>"` occurrence outside `#[cfg(test)]` blocks
 /// is present in this set. Any undocumented stage value causes that test to
 /// fail with the stray literal named in the assertion message.
-///
-/// `pub(crate)` + `#[cfg(test)]`: the only consumer is the in-crate
-/// `#[cfg(test)]` module in `error.rs`.
 #[cfg(test)]
-pub(crate) const ALL_AUTH_ENTRY_STAGES: &[&str] = &[
+const ALL_AUTH_ENTRY_STAGES: &[&str] = &[
     "context_rule_ids",
     "auth_contexts_args",
     "signature_payload",

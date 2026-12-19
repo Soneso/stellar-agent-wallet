@@ -150,9 +150,8 @@ impl DeployerKeypair {
 
     /// Returns a reference to the underlying signer.
     ///
-    /// `pub(crate)` so sibling deployment modules (`deploy_webauthn_verifier`) can
-    /// call `attach_signature` with the signer without duplicating the match.
-    pub(crate) fn signer(&self) -> &dyn Signer {
+    /// The deployment pipeline uses this signer to attach signatures.
+    pub(super) fn signer(&self) -> &dyn Signer {
         match self {
             Self::SecretEnv { signer, .. }
             | Self::Ledger { signer, .. }
@@ -161,7 +160,7 @@ impl DeployerKeypair {
     }
 
     /// Returns the deployer's G-strkey by calling `public_key()` on the signer.
-    pub(crate) async fn deployer_pubkey(&self) -> Result<String, WalletError> {
+    pub(super) async fn deployer_pubkey(&self) -> Result<String, WalletError> {
         self.signer().public_key().await.map(|pk| format!("{pk}"))
     }
 
@@ -295,9 +294,8 @@ pub struct DeploymentResult {
 /// `to_hex(bytes)` rather than the fully-qualified path. Delegates to
 /// `stellar_agent_core::hex::encode`.
 ///
-/// `pub(crate)` so sibling deployment modules (`deploy_webauthn_verifier`) can
-/// share the same hex-encode helper without duplicating it.
-pub(crate) fn to_hex(bytes: &[u8]) -> String {
+/// Shared by sibling deployment modules.
+pub(super) fn to_hex(bytes: &[u8]) -> String {
     stellar_agent_core::hex::encode(bytes)
 }
 
@@ -306,7 +304,7 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 /// stellar-rpc-client exposes `min_resource_fee` as u64 (default 0 when absent).
 /// Deployment transactions fit within u32 range; a cast failure indicates an
 /// unexpected RPC response.
-pub(crate) fn parse_min_resource_fee_deploy(
+pub(super) fn parse_min_resource_fee_deploy(
     sim: &stellar_rpc_client::SimulateTransactionResponse,
     reason_prefix: &str,
 ) -> Result<u32, SaError> {
@@ -323,15 +321,15 @@ pub(crate) fn parse_min_resource_fee_deploy(
 /// by call sites that map errors directly to `SaError::DeploymentFailed`
 /// without needing the typed error detail.
 ///
-/// `pub(crate)` so sibling deployment modules can share this helper.
-pub(crate) fn decode_hex32(hex: &str) -> Result<[u8; 32], ()> {
+/// Shared by deployment verification and pipeline tests.
+pub(super) fn decode_hex32(hex: &str) -> Result<[u8; 32], ()> {
     stellar_agent_core::hex::decode_hex32(hex).map_err(|_| ())
 }
 
 /// Returns the CAIP-2 chain identifier for a Stellar network passphrase.
 /// Known networks use their canonical identifiers; other passphrases return
 /// `"stellar:unknown"`. Audit-log entries use this chain identifier.
-pub(crate) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
+pub(super) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
     Caip2::from_passphrase(passphrase)
         .map(|chain| chain.caip2_str().to_owned())
         .unwrap_or_else(|| match passphrase {
@@ -355,7 +353,7 @@ pub(crate) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
 /// Extracted as a named helper so the mapping is unit-tested independently of the async
 /// emission path (the phase literals of [`super::failed_invocation_result`] must stay a
 /// subset of `crate::deployment::ON_CHAIN_REJECTED_PHASES`).
-pub(crate) fn map_sa_invocation_result<T>(outcome: &Result<T, SaError>) -> SaInvocationResult {
+pub(super) fn map_sa_invocation_result<T>(outcome: &Result<T, SaError>) -> SaInvocationResult {
     match outcome {
         Ok(_) => SaInvocationResult::Success,
         Err(e) => super::failed_invocation_result(e),
@@ -377,7 +375,7 @@ pub(crate) fn random_request_id_hex() -> String {
 /// hash's first eight bytes and the redacted contract address.
 ///
 /// Delegates to `stellar_agent_core::hex::redact_hex_first8_last8`.
-pub(crate) fn redact_wasm_hash(wasm_hash_hex: &str) -> String {
+pub(super) fn redact_wasm_hash(wasm_hash_hex: &str) -> String {
     stellar_agent_core::hex::redact_hex_first8_last8(wasm_hash_hex)
 }
 
@@ -445,7 +443,7 @@ fn build_signer_delegated_scval(g_strkey: &str) -> Result<ScVal, SaError> {
 /// Returns `DeploymentFailed` when the ledger-entry XDR is malformed. The XDR is
 /// decoded with `LedgerEntryData::from_xdr_base64`, which returns `Err` rather than
 /// panicking, so a malicious 200-OK carrying invalid XDR is rejected as a typed error.
-pub(crate) fn verify_post_deploy_wasm_hash(
+pub(super) fn verify_post_deploy_wasm_hash(
     entry: &LedgerEntryResult,
     expected_hash_hex: &str,
     derived_smart_account: &str,

@@ -141,7 +141,7 @@ const _: () = assert!(
 /// `multicall_failed_phases_contains_canonical_names` hold its length and
 /// members. Every production emit site uses a string from this set; no check
 /// scans the emit sites, so review keeps them inside it.
-pub(crate) const MULTICALL_FAILED_PHASES: &[&str] = &[
+const MULTICALL_FAILED_PHASES: &[&str] = &[
     "build",
     "policy_gate",
     "rpc_divergence",

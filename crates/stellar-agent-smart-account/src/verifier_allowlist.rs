@@ -346,7 +346,7 @@ pub const VERIFIER_ALLOWLIST: &[VerifierAllowlistEntry] = &[
 ];
 
 /// Refuses a disclosed verifier status independently of allowlist membership.
-pub(crate) fn verifier_status_refusal(
+fn verifier_status_refusal(
     allowlist: &[VerifierAllowlistEntry],
     hash: &[u8; 32],
     rule_id: Option<u32>,
