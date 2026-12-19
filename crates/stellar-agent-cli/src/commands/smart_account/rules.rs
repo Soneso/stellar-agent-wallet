@@ -7,16 +7,16 @@
 //!
 //! # Subcommands
 //!
-//! - `smart-account rules create` (OZ `add_context_rule`)
-//! - `smart-account rules get <id>` (OZ `get_context_rule`, read-only)
-//! - `smart-account rules set-name <id> <name>`
+//! - [`CreateArgs`]: `smart-account rules create` (OZ `add_context_rule`)
+//! - [`GetArgs`]: `smart-account rules get <id>` (OZ `get_context_rule`, read-only)
+//! - [`SetNameArgs`]: `smart-account rules set-name <id> <name>`
 //!   (OZ `update_context_rule_name`)
-//! - `smart-account rules set-valid-until <id> <ledger | none>`
+//! - [`SetValidUntilArgs`]: `smart-account rules set-valid-until <id> <ledger | none>`
 //!   (OZ `update_context_rule_valid_until`; `none` clears expiry → permanent)
-//! - `smart-account rules delete <id>` (OZ `remove_context_rule`)
-//! - `smart-account rules add-policy` (OZ `add_policy`).
-//! - `smart-account rules remove-policy` (OZ `remove_policy`).
-//! - **`smart-account rules list`** (canonical name;
+//! - [`DeleteArgs`]: `smart-account rules delete <id>` (OZ `remove_context_rule`)
+//! - [`AddPolicyArgs`]: `smart-account rules add-policy` (OZ `add_policy`).
+//! - [`RemovePolicyArgs`]: `smart-account rules remove-policy` (OZ `remove_policy`).
+//! - [`ListArgs`]: **`smart-account rules list`** (canonical name;
 //!   delegates to [`crate::commands::smart_account::list_rules::run`]).
 //!   `smart-account list-rules` is retained as an alias for backwards-compatibility
 //!   (no deprecation warning is emitted).

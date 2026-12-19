@@ -2,7 +2,7 @@
 //!
 //! Parent module for audit-log management subcommands.  Provides:
 //!
-//! - `verify`: walk a hash-chained audit log file and verify the chain
+//! - [`verify`]: walk a hash-chained audit log file and verify the chain
 //!   integrity from the oldest rotated file to the current active file.
 //! - [`reanchor`]: move the log's keyring-held tip anchor to its current tip
 //!   after an operator-acknowledged rollback or audit binding change.
@@ -14,9 +14,9 @@
 //!
 //! # Dispatch
 //!
-//! `AuditArgs` is a `clap` [`Args`] struct with a nested `AuditSubcommand`
+//! [`AuditArgs`] is a `clap` [`Args`] struct with a nested [`AuditSubcommand`]
 //! enum.  The top-level [`crate::main`] function routes `Commands::Audit(args)`
-//! to `run`, which delegates to the appropriate subcommand handler.
+//! to [`run`], which delegates to the appropriate subcommand handler.
 
 mod acknowledge_outbox_loss;
 mod bind_carriers;

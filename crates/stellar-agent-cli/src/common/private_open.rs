@@ -124,7 +124,7 @@ fn remove_if_present(result: io::Result<()>) -> io::Result<()> {
 /// a wallet loopback destination, when the private directory or file cannot
 /// be created and verified, or when `opener` fails. No error text contains
 /// `url`.
-pub(super) fn open_private(
+pub(crate) fn open_private(
     url: &str,
     opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<PrivateOpen> {

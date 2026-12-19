@@ -5,15 +5,15 @@
 //!
 //! # Subcommands
 //!
-//! - `smart-account signers list`: reads the on-chain signer set;
+//! - [`ListArgs`], `smart-account signers list`: reads the on-chain signer set;
 //!   writes a `SaSignerSetBaselinedV2` audit row if no prior baseline exists,
 //!   and otherwise reports how the chain compares with it.
-//! - `smart-account signers refresh`: compares the chain with
+//! - [`RefreshArgs`], `smart-account signers refresh`: compares the chain with
 //!   the baseline and writes a new `SaSignerSetBaselinedV2` row (programmatic
 //!   re-anchor after intentional out-of-band mutation, and the one-time upgrade
 //!   of a version 1 baseline); a changed or incomparable set needs
 //!   `--accept-divergence`.
-//! - `smart-account signers add`: adds one signer via OZ
+//! - [`AddArgs`], `smart-account signers add`: adds one signer via OZ
 //!   `add_signer` and emits `SaSignerAddedV2`. Four signer-source flags are exclusive:
 //!   - `--signer-delegated <G-strkey>`: ed25519 delegated signer.
 //!   - `--signer-external <verifier-C-strkey> --signer-key-data <hex>`:
@@ -22,15 +22,15 @@
 //!     the credential store and `VerifierRegistry`.
 //!   - `--signer-ed25519 <64-hex-pubkey>`: External Ed25519 signer using the
 //!     registered verifier, or an explicit `--verifier`.
-//! - `smart-account signers remove`: removes a signer by id
+//! - [`RemoveArgs`], `smart-account signers remove`: removes a signer by id
 //!   and emits `SaSignerRemovedV2`. An unreachable threshold refuses with `safe_ordering_hint`.
-//! - `smart-account signers set-threshold`: changes the
+//! - [`SetThresholdArgs`], `smart-account signers set-threshold`: changes the
 //!   simple-threshold value and emits `SaThresholdChangedV2`.
-//! - `smart-account signers batch-add`: adds multiple signers
+//! - [`BatchAddArgs`], `smart-account signers batch-add`: adds multiple signers
 //!   and emits one `SaSignerAddedV2` row per signer.
-//! - `smart-account signers set-weighted-threshold`:
+//! - [`SetWeightedThresholdArgs`], `smart-account signers set-weighted-threshold`:
 //!   changes a weighted-threshold value.
-//! - `smart-account signers set-signer-weight`:
+//! - [`SetSignerWeightArgs`], `smart-account signers set-signer-weight`:
 //!   changes one signer's weight.
 //!
 //! # Signer-source modes (mirror of `smart-account rules`)

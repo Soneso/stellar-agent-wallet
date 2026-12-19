@@ -2,32 +2,32 @@
 //!
 //! Parent module for all profile-management subcommands.  Provides:
 //!
-//! - `init`: create and persist a new profile TOML.
-//! - `list`: list known profile names from the OS-conventional profile directory.
-//! - `show`: print a profile's resolved configuration (excluding keyring
+//! - [`init`]: create and persist a new profile TOML.
+//! - [`list`]: list known profile names from the OS-conventional profile directory.
+//! - [`show`]: print a profile's resolved configuration (excluding keyring
 //!   secrets, which are never stored in the TOML).
-//! - `migrate`: invoke the schema migration for a named profile.
-//! - `enroll_signer`: import an operator-held ed25519 seed into the
+//! - [`migrate`]: invoke the schema migration for a named profile.
+//! - [`enroll_signer`]: import an operator-held ed25519 seed into the
 //!   profile's MCP signer keyring entry.
-//! - `enroll_owner_key`: enroll the policy-file owner ed25519 PUBLIC key.
-//! - `enroll_rpc_credential`: store an RPC provider key in the keyring and
+//! - [`enroll_owner_key`]: enroll the policy-file owner ed25519 PUBLIC key.
+//! - [`enroll_rpc_credential`]: store an RPC provider key in the keyring and
 //!   name it in the role's provider record.
-//! - `sign_policy`: sign a V1 policy file with the owner key.
-//! - `add_counterparty`: add one payment recipient to a profile's policy.
-//! - `rotate_nonce_key`: rotate the HMAC nonce key for a profile.
-//! - `rotate_attestation_key`: rotate the approval-spine attestation HMAC
+//! - [`sign_policy`]: sign a V1 policy file with the owner key.
+//! - [`add_counterparty`]: add one payment recipient to a profile's policy.
+//! - [`rotate_nonce_key`]: rotate the HMAC nonce key for a profile.
+//! - [`rotate_attestation_key`]: rotate the approval-spine attestation HMAC
 //!   key.
-//! - `rotate_audit_key`: rotate the hash-chain audit-log root-signature
+//! - [`rotate_audit_key`]: rotate the hash-chain audit-log root-signature
 //!   HMAC key.
-//! - `rotate_counterparty_key`: rotate the `stellar.toml` cache-integrity
+//! - [`rotate_counterparty_key`]: rotate the `stellar.toml` cache-integrity
 //!   HMAC key.
-//! - `halt`: `halt` and `resume`, the per-profile emergency stop.
+//! - [`halt`]: `halt` and `resume`, the per-profile emergency stop.
 //!
 //! # Dispatch
 //!
-//! `ProfileArgs` is a `clap` [`Args`] struct with a nested `ProfileSubcommand`
+//! [`ProfileArgs`] is a `clap` [`Args`] struct with a nested [`ProfileSubcommand`]
 //! enum.  The top-level [`crate::main`] function routes `Commands::Profile(args)`
-//! to `run`, which delegates to the appropriate subcommand handler.
+//! to [`run`], which delegates to the appropriate subcommand handler.
 
 mod add_counterparty;
 mod apply_fragment;

@@ -21,10 +21,10 @@
 //!
 //! # Dispatch
 //!
-//! `ApproveArgs` is a `clap` [`Args`] struct with:
+//! [`ApproveArgs`] is a `clap` [`Args`] struct with:
 //!
-//! - A flattened `run::RunArgs` for the bare `approve --id <nonce> --profile <name>` form.
-//! - An optional nested `ApproveSubcommand` for subcommands (`gc`, `list`,
+//! - A flattened [`run::RunArgs`] for the bare `approve --id <nonce> --profile <name>` form.
+//! - An optional nested [`ApproveSubcommand`] for subcommands (`gc`, `list`,
 //!   `serve`).
 //!
 //! When `subcommand` is `None`, the `run` path is taken and `--id` is required.
