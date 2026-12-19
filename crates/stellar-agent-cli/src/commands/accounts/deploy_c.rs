@@ -1065,7 +1065,8 @@ mod tests {
         let error = resolve_salt(&args).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "configuration invalid for '--salt-hex': must be exactly 64 lowercase hex characters (32 bytes); got 63 input bytes"
+            "configuration invalid for '--salt-hex': must be exactly 64 lowercase hex characters \
+             (32 bytes); got 63 input bytes"
         );
     }
 
