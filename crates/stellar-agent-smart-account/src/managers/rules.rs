@@ -4265,7 +4265,7 @@ pub fn build_add_context_rule_args_for_test(
 /// The signer-set state an install of a [`ContextRuleDefinition`]
 /// authorizes, which the confirmed rule must show before it is baselined.
 #[derive(Debug)]
-pub(crate) struct ExpectedInstallState {
+pub(super) struct ExpectedInstallState {
     /// The version-2 identities of the definition's signers, in the
     /// definition's order. The chain assigns the ids, so the comparison
     /// treats them as a multiset.
