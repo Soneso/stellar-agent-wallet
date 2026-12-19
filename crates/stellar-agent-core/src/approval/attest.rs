@@ -1244,7 +1244,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 detail: format!(
                     "attest_and_persist does not support {}, \
                      expected PaymentSimulated, ClaimSimulated, TrustlineSimulated, MppChargeSimulated, \
-                     ToolsetFirstInvokeGate, TrustlineClawbackOptIn, or RuleProposalSimulated",
+                     ToolsetFirstInvokeGate, TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment (CLI only)",
                     other.kind_name()
                 ),
             }));
@@ -2104,6 +2104,12 @@ mod tests {
         .err()
         .ok_or("passkey approval must refuse HMAC attestation")?;
         assert_eq!(err.code(), "approval.wrong_kind");
+        assert_eq!(
+            err.to_string(),
+            "attest_and_persist does not support SignWithPasskey, expected PaymentSimulated, \
+             ClaimSimulated, TrustlineSimulated, MppChargeSimulated, ToolsetFirstInvokeGate, \
+             TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment (CLI only)"
+        );
         assert!(!grant_persisted);
         assert!(consent_rows(&dir).is_empty());
         drop(store);

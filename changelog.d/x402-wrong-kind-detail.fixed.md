@@ -1,0 +1,1 @@
+- The `approval.wrong_kind` refusal of `attest_and_persist` lists `X402Payment` among the accepted kinds and marks it as CLI only. It previously left `X402Payment` out. Thanks to @ifaizk5.
