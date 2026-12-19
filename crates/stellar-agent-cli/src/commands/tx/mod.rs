@@ -11,24 +11,24 @@
 //!   the submission; a negative answer keeps its receipt and exposure. This is the way out of `submission.tx_timeout`.
 //! - [`receipt`]: close a submission record after reconciling it against the chain.
 
-pub mod receipt;
-pub mod status;
+pub(crate) mod receipt;
+pub(crate) mod status;
 
 use clap::{Args, Subcommand};
 
 /// Arguments for the `tx` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct TxArgs {
+pub(crate) struct TxArgs {
     /// The tx subcommand to run.
     #[command(subcommand)]
-    pub subcommand: TxSubcommand,
+    subcommand: TxSubcommand,
 }
 
 /// Subcommands of `stellar-agent tx`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum TxSubcommand {
+enum TxSubcommand {
     /// Reconcile one submitted transaction against the chain.
     ///
     /// Asks the endpoint what became of `<HASH>` and records a reported
@@ -58,7 +58,7 @@ pub enum TxSubcommand {
 /// Runs the `tx` subcommand group.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
-pub async fn run(args: &TxArgs) -> i32 {
+pub(crate) async fn run(args: &TxArgs) -> i32 {
     match &args.subcommand {
         TxSubcommand::Status(a) => status::run(a).await,
         TxSubcommand::Receipt(a) => receipt::run(a).await,

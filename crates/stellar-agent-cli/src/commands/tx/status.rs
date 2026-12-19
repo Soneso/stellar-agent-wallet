@@ -155,23 +155,23 @@ use crate::common::resolve_profile_name;
 /// Arguments for the `tx status` subcommand.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct StatusArgs {
+pub(crate) struct StatusArgs {
     /// Transaction hash to reconcile, 64 lowercase hex characters.
     ///
     /// This is the `details.tx_hash` a `submission.tx_timeout` response
     /// carries. Optional when `--business-id` is given.
     #[arg(value_name = "HASH")]
-    pub tx_hash: Option<String>,
+    pub(crate) tx_hash: Option<String>,
 
     /// Business id of the retained operation to report, on either network.
     /// With HASH, both must name the same operation. An unknown id refuses
     /// with `operation.unknown`.
     #[arg(long = "business-id", value_name = "ID")]
-    pub business_id: Option<String>,
+    pub(crate) business_id: Option<String>,
 
     /// Profile whose submission records and spending window are reconciled.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Output format.
     #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
@@ -182,7 +182,7 @@ pub struct StatusArgs {
     /// The run collects evidence only and never sends a transaction. It has
     /// no effect on testnet.
     #[arg(long)]
-    pub retry_recovery: bool,
+    pub(crate) retry_recovery: bool,
 }
 
 /// The wallet's record of one submission, as reported to the operator.
@@ -266,7 +266,7 @@ struct StatusData {
 /// Runs `tx status`.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
-pub async fn run(args: &StatusArgs) -> i32 {
+pub(crate) async fn run(args: &StatusArgs) -> i32 {
     if args
         .tx_hash
         .as_deref()

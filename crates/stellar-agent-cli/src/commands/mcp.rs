@@ -4,15 +4,15 @@ use clap::{Args, Subcommand};
 
 /// MCP server commands.
 #[derive(Debug, Args)]
-pub struct McpArgs {
+pub(crate) struct McpArgs {
     /// Server operation.
     #[command(subcommand)]
-    pub command: Option<McpCommand>,
+    command: Option<McpCommand>,
 }
 
 /// Operations exposed in CLI help.
 #[derive(Debug, Subcommand)]
-pub enum McpCommand {
+enum McpCommand {
     /// Serve MCP over standard input and standard output.
     Serve {
         /// Profile to serve.

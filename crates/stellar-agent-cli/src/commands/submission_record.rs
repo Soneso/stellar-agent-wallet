@@ -39,7 +39,7 @@ pub(crate) use stellar_agent_network::submission_flow::StageMarkedRecorder;
 use crate::common::profile_access::ProfileOrigin;
 
 /// Observes retained intents before the caller constructs its policy engine.
-pub(crate) async fn observe_intents(profile: &Profile, profile_name: &str) {
+pub(super) async fn observe_intents(profile: &Profile, profile_name: &str) {
     PersistedWindowStore::for_profile(profile_name)
         .observe_before_policy(profile)
         .await;
@@ -49,7 +49,7 @@ pub(crate) async fn observe_intents(profile: &Profile, profile_name: &str) {
 ///
 /// # Errors
 /// Refuses a state clear or verified refresh failure.
-pub(crate) async fn observe_and_refresh_intents(
+pub(super) async fn observe_and_refresh_intents(
     profile: &Profile,
     profile_name: &str,
     engine: &dyn stellar_agent_core::policy::PolicyEngine,
@@ -69,34 +69,34 @@ pub(crate) async fn observe_and_refresh_intents(
 
 /// The verb this binary names as the way to reconcile a submission whose
 /// outcome is not known.
-pub(crate) const RECONCILE_VERB: &str = "stellar-agent tx status";
+const RECONCILE_VERB: &str = "stellar-agent tx status";
 
 /// Everything a value verb knows about the submission it is about to make.
-pub(crate) struct SubmitRecord<'a> {
+pub(super) struct SubmitRecord<'a> {
     /// The profile the submission is made under.
-    pub profile: &'a Profile,
+    pub(super) profile: &'a Profile,
     /// The operator's resolved profile name.
-    pub profile_name: String,
+    pub(super) profile_name: String,
     /// The verb whose policy engine is rebuilt to size the action, as it
     /// appears in `policy.toml` diagnostics.
-    pub verb: &'static str,
+    pub(super) verb: &'static str,
     /// The registered tool name, as it appears in the audit log.
-    pub tool: &'static str,
+    pub(super) tool: &'static str,
     /// The policy decision that admitted this submission.
-    pub policy_decision: stellar_agent_core::audit_log::PolicyDecision,
+    pub(super) policy_decision: stellar_agent_core::audit_log::PolicyDecision,
     /// CAIP-2 chain identifier for the audit rows.
-    pub chain_id: &'a str,
+    pub(super) chain_id: &'a str,
     /// The authenticated value effects the policy gate sizes.
     /// Without effects, `unvalued` supplies checked count sizing when present.
-    pub effects: Option<&'a ValueEffects>,
+    pub(super) effects: Option<&'a ValueEffects>,
     /// The reason a contract call has no measurable value effects.
-    pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
+    pub(super) unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
     /// The audit writer the origin-aware pre-flight acquired.
     /// A synthesized profile attempts a keyed open and can return `None`
     /// when the key or writer is unavailable; a changed audit binding refuses.
-    pub audit: Option<Arc<Mutex<AuditWriter>>>,
+    pub(super) audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The caller's clock in unix milliseconds.
-    pub now_ms: u64,
+    pub(super) now_ms: u64,
 }
 
 /// The audit legs of `effects` for a submission of `tool`.
@@ -139,7 +139,7 @@ fn audit_legs(
 /// opened, the policy engine cannot be rebuilt, or it cannot account for the
 /// action. All three refuse the submission: a send the wallet cannot record is
 /// one it cannot reconcile, cap, or audit afterwards.
-pub(crate) fn build_recorder(
+pub(super) fn build_recorder(
     record: SubmitRecord<'_>,
 ) -> Result<WalletSubmissionRecorder<'_>, WalletError> {
     let receipts = open_receipts(&record.profile_name)?;
@@ -210,7 +210,7 @@ pub(crate) fn build_recorder(
 }
 
 /// Builds checked count admission from the profile's policy engine.
-pub(crate) fn no_value_admission(
+pub(super) fn no_value_admission(
     profile: &Profile,
     profile_name: &str,
     tool: &'static str,
@@ -379,7 +379,7 @@ impl<'a> PreparedMainnetRecorder<'a> {
 /// Builds the profile's settlement oracle for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
 ///
 /// See [`settlement_oracle_in`].
-pub(crate) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
+pub(super) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
     settlement_oracle_in(profile, &NetworkContext::from_profile(profile))
 }
 
@@ -391,7 +391,7 @@ pub(crate) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
 /// ordinary. An oracle client that cannot be built is logged and also yields
 /// `None`.
 /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
-pub(crate) fn settlement_oracle_in(
+pub(super) fn settlement_oracle_in(
     profile: &Profile,
     context: &NetworkContext,
 ) -> Option<StellarRpcClient> {
@@ -516,7 +516,7 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
 /// longer admit. That refusal is the same decision the gate makes, so it is
 /// reported the same way: the criterion's own wire code, and the wording
 /// `policy_engine`'s deny arm uses for `verb`.
-pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
+pub(super) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
     let WalletError::PolicyDenied { reason } = err else {
         return None;
     };
@@ -541,17 +541,17 @@ const UNRESOLVED_RECORD_UNAVAILABLE: &str = "submission.record_unavailable";
 /// which carry the wire code and the identifiers. Flattening them to a generic
 /// failure would leave the operator with a redacted message and no hash, which
 /// is the state the durable record exists to remove.
-pub(crate) struct UnresolvedSubmission<'a> {
+pub(super) struct UnresolvedSubmission<'a> {
     /// The stable `submission.*` code for the condition.
-    pub wire_code: &'static str,
+    wire_code: &'static str,
     /// The redacted operator-facing message.
-    pub message: &'a str,
+    message: &'a str,
     /// The transaction to reconcile, in full.
-    pub tx_hash: Option<&'a str>,
+    tx_hash: Option<&'a str>,
     /// The submission record's identity, when the verb holds it.
-    pub envelope_hash: Option<&'a str>,
+    envelope_hash: Option<&'a str>,
     /// The submission timeout in seconds, on the one condition that has one.
-    pub timeout_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
 }
 
 impl UnresolvedSubmission<'_> {
@@ -581,7 +581,7 @@ impl UnresolvedSubmission<'_> {
     }
 
     /// The envelope this submission is reported in.
-    pub(crate) fn envelope(&self) -> Envelope<()> {
+    pub(super) fn envelope(&self) -> Envelope<()> {
         match self.details() {
             Some(details) => Envelope::<()>::err_raw_with_details(
                 self.wire_code,
@@ -594,7 +594,7 @@ impl UnresolvedSubmission<'_> {
 }
 
 /// Reads an unresolved submission out of a smart-account error, or `None`.
-pub(crate) fn unresolved_from_sa(
+pub(super) fn unresolved_from_sa(
     error: &stellar_agent_smart_account::SaError,
 ) -> Option<UnresolvedSubmission<'_>> {
     match error {
@@ -616,7 +616,7 @@ pub(crate) fn unresolved_from_sa(
 }
 
 /// Reads an unresolved submission out of a DeFi adapter error, or `None`.
-pub(crate) fn unresolved_from_defi(
+fn unresolved_from_defi(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
 ) -> Option<UnresolvedSubmission<'_>> {
     match error {
@@ -644,7 +644,7 @@ pub(crate) fn unresolved_from_defi(
 /// keeps its own code, with no transaction to reconcile. An unresolved
 /// submission keeps its `submission.*` code and its `details`; everything else
 /// is reported under `fallback_code`.
-pub(crate) fn render_defi_submit_error(
+pub(super) fn render_defi_submit_error(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     verb: &str,
     fallback_code: &str,
@@ -697,7 +697,7 @@ fn defi_submit_error_envelope(
 /// transaction that may still apply forbids. A policy denial keeps the
 /// criterion's own code, so an agent reads a refused cap as a refused cap.
 /// Everything else keeps `fallback_code`.
-pub(crate) fn error_envelope_with_fallback(
+pub(super) fn error_envelope_with_fallback(
     err: &WalletError,
     signed_xdr: &str,
     verb: &str,

@@ -31,20 +31,6 @@
 //! When `subcommand` is `Some(...)`, the matching subcommand path is taken and
 //! `--id` is ignored.
 //!
-//! # UX forms
-//!
-//! ```text
-//! stellar-agent approve --id ABCnonce --profile <name>
-//! stellar-agent approve --id ABCnonce --profile <name> --yes
-//! stellar-agent approve gc
-//! stellar-agent approve gc --profile <name>
-//! stellar-agent approve gc --profile <name> --include-consumed
-//! stellar-agent approve list
-//! stellar-agent approve list --profile <name> --output table
-//! stellar-agent approve serve
-//! stellar-agent approve serve --profile <name> --port 7823
-//! ```
-//!
 //! This is the CLI user-tty half of the wallet-owned approval spine.
 
 mod common;

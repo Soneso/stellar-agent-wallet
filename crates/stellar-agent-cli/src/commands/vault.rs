@@ -95,15 +95,15 @@ use crate::common::resolve_profile_name;
 
 /// Top-level arguments for the `stellar-agent vault` subcommand.
 #[derive(Debug, Args)]
-pub struct VaultArgs {
+pub(crate) struct VaultArgs {
     /// Sub-action: deposit or withdraw.
     #[command(subcommand)]
-    pub action: VaultAction,
+    action: VaultAction,
 }
 
 /// Sub-actions under `stellar-agent vault`.
 #[derive(Debug, Subcommand)]
-pub enum VaultAction {
+enum VaultAction {
     /// Deposit assets into a DeFindex vault.
     Deposit(VaultDepositCliArgs),
     /// Withdraw assets from a DeFindex vault by redeeming shares.
@@ -111,106 +111,84 @@ pub enum VaultAction {
 }
 
 /// Arguments for `stellar-agent vault deposit`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent vault deposit \
-///   --vault CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN \
-///   --from  CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD \
-///   --amounts-desired 1000000000 \
-///   --amounts-min     900000000 \
-///   --profile default
-/// ```
 #[derive(Debug, Args)]
-pub struct VaultDepositCliArgs {
+struct VaultDepositCliArgs {
     /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// The DeFindex vault contract address (C-strkey).
     #[arg(long)]
-    pub vault: String,
+    vault: String,
 
     /// The wallet smart-account address submitting the deposit (C-strkey).
     #[arg(long)]
-    pub from: String,
+    from: String,
 
     /// Desired deposit amounts per asset in declaration order (i128, one per
     /// asset).  Pass multiple values: `--amounts-desired 100 200`.
     #[arg(long, num_args = 1..)]
-    pub amounts_desired: Vec<i128>,
+    amounts_desired: Vec<i128>,
 
     /// Minimum accepted amounts per asset (i128, same length as
     /// `amounts_desired`).  Absence = structural pre-sign refuse.  Zero floor =
     /// no slippage protection.
     #[arg(long, num_args = 1..)]
-    pub amounts_min: Vec<i128>,
+    amounts_min: Vec<i128>,
 
     /// Auto-invest immediately after deposit.
     #[arg(long, default_value_t = false)]
-    pub invest: bool,
+    invest: bool,
 
     /// Override the upgradable-vault refusal.
     ///
     /// When set, the operation proceeds on an `upgradable:true` vault; a
     /// distinct `vault.upgradable_override` audit event is emitted.
     #[arg(long, default_value_t = false)]
-    pub override_upgradable: bool,
+    override_upgradable: bool,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 }
 
 /// Arguments for `stellar-agent vault withdraw`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent vault withdraw \
-///   --vault  CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN \
-///   --from   CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD \
-///   --shares 5000000 \
-///   --min-amounts-out 4500000 \
-///   --profile default
-/// ```
 #[derive(Debug, Args)]
-pub struct VaultWithdrawCliArgs {
+struct VaultWithdrawCliArgs {
     /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// The DeFindex vault contract address (C-strkey).
     #[arg(long)]
-    pub vault: String,
+    vault: String,
 
     /// The wallet smart-account address submitting the withdrawal (C-strkey).
     #[arg(long)]
-    pub from: String,
+    from: String,
 
     /// Number of vault shares to redeem (i128 raw on-chain value).
     #[arg(long)]
-    pub shares: i128,
+    shares: i128,
 
     /// Minimum amounts to receive per asset (i128, one per asset).
     /// Absence = structural pre-sign refuse.
     #[arg(long, num_args = 1..)]
-    pub min_amounts_out: Vec<i128>,
+    min_amounts_out: Vec<i128>,
 
     /// Override the upgradable-vault refusal.
     #[arg(long, default_value_t = false)]
-    pub override_upgradable: bool,
+    override_upgradable: bool,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -220,7 +198,7 @@ pub struct VaultWithdrawCliArgs {
 /// Dispatches the `vault` subcommand.
 ///
 /// Returns `0` on success, `1` on error.
-pub async fn run(args: &VaultArgs) -> i32 {
+pub(crate) async fn run(args: &VaultArgs) -> i32 {
     match &args.action {
         VaultAction::Deposit(deposit_args) => run_deposit(deposit_args).await,
         VaultAction::Withdraw(withdraw_args) => run_withdraw(withdraw_args).await,

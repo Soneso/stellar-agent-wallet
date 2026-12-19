@@ -203,7 +203,7 @@ use stellar_agent_network::policy_state::{FloorSource, OperationKind, OperationT
 /// / links no AGPL code) because the path discloses and then REFUSES (no
 /// relayer actually runs at this point). The phrase "links no AGPL code" is
 /// legally load-bearing and must not be changed without a decision record.
-pub const RELAYER_AGPL_DISCLOSURE: &str = "\
+const RELAYER_AGPL_DISCLOSURE: &str = "\
 NOTICE: --use-oz-relayer is the opt-in for routing submission through a \
 self-hosted OpenZeppelin Relayer Channels Plugin. That relayer is AGPL-3.0; \
 self-hosting it WOULD subject your deployment to AGPL-3.0 source-disclosure \
@@ -218,16 +218,16 @@ dependency \u{2014} re-run without --use-oz-relayer.";
 /// Structured payload returned in the JSON envelope on a successful payment.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PayResult {
+struct PayResult {
     /// Base64-encoded `TransactionEnvelope` XDR: unsigned for `--build-only`,
     /// and signed for `--sign-only`, `--submit-only`, and the full pipeline.
-    pub envelope_xdr: String,
+    envelope_xdr: String,
 
     /// Transaction hash (64-character hex), present after submission.
     ///
     /// Absent for `--build-only` and `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
+    tx_hash: Option<String>,
 
     /// Ledger sequence number reported by the endpoint.
     ///
@@ -235,16 +235,16 @@ pub struct PayResult {
     /// remains pending without a final ledger until checked recovery.
     /// Absent for `--build-only` and `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<u32>,
+    ledger: Option<u32>,
 
     /// The stage that produced this result.
-    pub stage: String,
+    stage: String,
 
     /// The complete destinations of the envelope's payment operations:
     /// `destination` when they share one, `destinations` when they differ,
     /// and neither without a payment operation.
     #[serde(flatten)]
-    pub destinations: DestinationFields,
+    destinations: DestinationFields,
 
     /// Selected per-operation fee in stroops.
     ///
@@ -256,22 +256,22 @@ pub struct PayResult {
         skip_serializing_if = "Option::is_none",
         with = "stellar_agent_core::wire_stroops::u32_opt"
     )]
-    pub selected_fee_per_op_stroops: Option<u32>,
+    selected_fee_per_op_stroops: Option<u32>,
 
     /// Fee selection source.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_fee_percentile: Option<String>,
+    selected_fee_percentile: Option<String>,
 
     /// Outcome of the cross-check witness a signing or submitting stage
     /// obtained before it signed or sent.
     ///
     /// Absent for `--build-only`, which neither signs nor sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheckView>,
+    cross_check: Option<CrossCheckView>,
 
     /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub business_id: Option<String>,
+    business_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +327,7 @@ struct BuiltPaymentEnvelope {
     group(ArgGroup::new("memo_group").args(["memo_text", "memo_id", "memo_hash_hex", "memo_return_hex"]).required(false)),
     group(ArgGroup::new("signer_group").args(["secret_env", "sign_with_ledger"]).required(false)),
 )]
-pub struct PayArgs {
+pub(crate) struct PayArgs {
     /// Profile name to evaluate operator policy against.
     ///
     /// Resolution order: this flag, then `STELLAR_AGENT_PROFILE`, then the
@@ -337,7 +337,7 @@ pub struct PayArgs {
     /// profile with no file is refused. See
     /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Destination G account or M address. An M address keeps its mux ID in
     /// the payment. The full payment and `--build-only` refuse a canonical C
@@ -353,7 +353,7 @@ pub struct PayArgs {
     /// proven for `ASSET`, and `validation.contract_payment_invalid` when not
     /// proven.
     #[arg(value_name = "DESTINATION")]
-    pub destination: String,
+    destination: String,
 
     /// Amount to send with explicit units, e.g. `"10 XLM"` or `"10.0000000 XLM"`.
     /// The unit is `XLM` for native and the asset code of `ASSET` for an issued
@@ -365,7 +365,7 @@ pub struct PayArgs {
     /// Asset descriptor: `native`, `XLM`, or `CODE:ISSUER_GSTRKEY`.
     /// Defaults to `native`.
     #[arg(value_name = "ASSET", default_value = "native")]
-    pub asset: String,
+    asset: String,
 
     /// Memo text (UTF-8, ≤28 bytes).
     #[arg(long, value_name = "STRING", group = "memo_group")]
@@ -373,15 +373,15 @@ pub struct PayArgs {
 
     /// Memo ID (u64 decimal).
     #[arg(long, value_name = "U64", group = "memo_group")]
-    pub memo_id: Option<u64>,
+    memo_id: Option<u64>,
 
     /// Memo hash (64 hex characters → 32 bytes).
     #[arg(long = "memo-hash", value_name = "64_HEX", group = "memo_group")]
-    pub memo_hash_hex: Option<String>,
+    memo_hash_hex: Option<String>,
 
     /// Memo return hash (64 hex characters → 32 bytes).
     #[arg(long = "memo-return", value_name = "64_HEX", group = "memo_group")]
-    pub memo_return_hex: Option<String>,
+    memo_return_hex: Option<String>,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
@@ -389,7 +389,7 @@ pub struct PayArgs {
 
     /// Source account G-strkey. Required for signing.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source: Option<String>,
+    source: Option<String>,
 
     /// Name of the environment variable that holds the S-strkey secret key.
     /// The value of the variable is never logged. Refused on a mainnet
@@ -403,24 +403,24 @@ pub struct PayArgs {
 
     /// Ledger BIP-44 account index (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 
     /// Build only: emit unsigned envelope XDR and exit.
     #[arg(long, group = "stage")]
-    pub build_only: bool,
+    build_only: bool,
 
     /// Sign only: sign the given base64 XDR envelope and emit signed XDR.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
-    pub sign_only: Option<String>,
+    sign_only: Option<String>,
 
     /// Submit only: submit the given signed base64 XDR envelope.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
-    pub submit_only: Option<String>,
+    submit_only: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
@@ -431,20 +431,20 @@ pub struct PayArgs {
     /// The endpoint checks and the reads before the send run under a fixed
     /// 30-second budget instead.
     #[arg(long, value_name = "SECONDS")]
-    pub timeout_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Opt in to routing submission through a self-hosted OZ Relayer Channels
     /// Plugin (AGPL-3.0); not implemented in this build — emits an AGPL-3.0
     /// disclosure and declines the operation.
     #[arg(long, default_value_t = false)]
-    pub use_oz_relayer: bool,
+    use_oz_relayer: bool,
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on mainnet, where a retry with the
     /// same id prints the stored operation instead of doing new work; on
@@ -467,7 +467,7 @@ pub struct PayArgs {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &PayArgs) -> i32 {
+pub(crate) async fn run(args: &PayArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
@@ -2213,7 +2213,7 @@ fn parse_memo(
 ///
 /// Returns `Err(WalletError::Validation(ValidationError::RelayerNotImplemented))`
 /// when `args.use_oz_relayer` is `true`.
-pub fn check_relayer_opt_in(args: &PayArgs) -> Result<(), WalletError> {
+fn check_relayer_opt_in(args: &PayArgs) -> Result<(), WalletError> {
     if args.use_oz_relayer {
         #[allow(
             clippy::print_stderr,

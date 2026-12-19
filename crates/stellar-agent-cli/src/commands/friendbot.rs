@@ -60,7 +60,7 @@ const FUTURENET_RPC_URL: &str = "https://rpc-futurenet.stellar.org";
 /// boundary before any HTTP request is constructed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FriendbotNetwork {
+enum FriendbotNetwork {
     /// Stellar public testnet, the default.
     Testnet,
     /// Stellar Futurenet (next-protocol preview network).
@@ -97,10 +97,10 @@ impl std::fmt::Display for FriendbotNetwork {
 /// Arguments for the `friendbot` subcommand.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct FriendbotArgs {
+pub(crate) struct FriendbotArgs {
     /// The G-strkey account to fund.
     #[arg(long, value_name = "G_STRKEY")]
-    pub account: String,
+    account: String,
 
     /// Network to target.
     ///
@@ -108,7 +108,7 @@ pub struct FriendbotArgs {
     /// parser but is structurally rejected at dispatch time with error
     /// `network.friendbot_mainnet_forbidden`.
     #[arg(long, default_value_t = FriendbotNetwork::Testnet, value_name = "NETWORK")]
-    pub network: FriendbotNetwork,
+    network: FriendbotNetwork,
 
     /// Override the Friendbot endpoint URL.
     ///
@@ -121,7 +121,7 @@ pub struct FriendbotArgs {
     /// `--friendbot-url-unchecked` to bypass this check for development or
     /// test use (escape hatch — use with care).
     #[arg(long, value_name = "URL")]
-    pub friendbot_url: Option<String>,
+    friendbot_url: Option<String>,
 
     /// Bypass the Friendbot URL allow-list check (escape hatch).
     ///
@@ -132,7 +132,7 @@ pub struct FriendbotArgs {
     /// **This flag is intentionally absent from the MCP tool** — the MCP
     /// `stellar_friendbot` tool validates every URL unconditionally.
     #[arg(long, default_value_t = false)]
-    pub friendbot_url_unchecked: bool,
+    friendbot_url_unchecked: bool,
 
     /// RPC URL used to verify that Friendbot funding actually landed.
     ///
@@ -145,7 +145,7 @@ pub struct FriendbotArgs {
     /// network the funding targeted. Supply an explicit URL for a private
     /// network or a non-SDF RPC provider.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(
@@ -153,7 +153,7 @@ pub struct FriendbotArgs {
         default_value_t = OutputFormat::DEFAULT,
         value_name = "FORMAT"
     )]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Runs the `friendbot` subcommand.
@@ -170,7 +170,7 @@ pub struct FriendbotArgs {
 ///
 /// Only if UUID generation or `serde_json` serialization panics
 /// (effectively never in practice).
-pub async fn run(args: &FriendbotArgs) -> i32 {
+pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
     let (network_passphrase, default_rpc_url) = match args.network {
         FriendbotNetwork::Testnet => (TESTNET_PASSPHRASE, TESTNET_RPC_URL),
         FriendbotNetwork::Futurenet => (FUTURENET_PASSPHRASE, FUTURENET_RPC_URL),

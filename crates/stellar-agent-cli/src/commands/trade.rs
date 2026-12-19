@@ -72,63 +72,51 @@ use crate::common::resolve_profile_name;
 
 /// Successful `trade` operation result.
 #[derive(Debug, serde::Serialize)]
-pub struct TradeResult {
+struct TradeResult {
     /// Human-readable summary of the swap.
-    pub summary: String,
+    summary: String,
     /// Redacted router address (first-5-last-5).
-    pub router_address_redacted: String,
+    router_address_redacted: String,
 }
 
 /// Arguments for the `stellar-agent trade` subcommand.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent trade \
-///   --from CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD \
-///   --amount-in 10000000 \
-///   --amount-out-min 9800000 \
-///   --path CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
-///   --path CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
-///   --profile default
-/// ```
 #[derive(Debug, Args)]
-pub struct TradeArgs {
+pub(crate) struct TradeArgs {
     /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
     #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Wallet smart-account address submitting the swap (C-strkey).
     #[arg(long)]
-    pub from: String,
+    from: String,
 
     /// Exact input token amount in the asset's native base unit (7-decimal i128).
     #[arg(long)]
-    pub amount_in: i128,
+    amount_in: i128,
 
     /// Minimum output token amount (absolute floor; NOT a percent).
     #[arg(long)]
-    pub amount_out_min: i128,
+    amount_out_min: i128,
 
     /// Swap path (repeatable): first is the input token, last is the output token.
     ///
     /// Each value is a C-strkey, `native`, or `CODE:ISSUER` classic asset.
     /// Must have at least 2 elements.
     #[arg(long = "path", num_args = 1)]
-    pub path: Vec<String>,
+    path: Vec<String>,
 
     /// Swap deadline as a Unix timestamp (seconds).
     ///
     /// When absent, defaults to `now + 300s`.
     #[arg(long)]
-    pub deadline: Option<u64>,
+    deadline: Option<u64>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -138,7 +126,7 @@ pub struct TradeArgs {
 /// Dispatches the `trade` subcommand.
 ///
 /// Returns `0` on success, `1` on error.
-pub async fn run(args: &TradeArgs) -> i32 {
+pub(crate) async fn run(args: &TradeArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 

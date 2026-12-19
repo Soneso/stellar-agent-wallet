@@ -18,17 +18,17 @@ use crate::common::{render, resolve_profile_name};
 /// Arguments for `stellar-agent counterparty evict`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct EvictArgs {
+pub(super) struct EvictArgs {
     /// The home domain whose cache file should be removed.
     #[arg(value_name = "HOME_DOMAIN")]
-    pub(crate) home_domain: String,
+    home_domain: String,
 
     /// Profile name whose counterparty cache should be updated.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,7 +50,7 @@ fn evict_envelope(profile: &str, home_domain: &str, evicted: bool) -> Envelope<E
 ///
 /// Returns `0` on success, including when the target cache file was already
 /// absent; returns `1` for profile, domain, or filesystem errors.
-pub async fn run(args: &EvictArgs) -> i32 {
+pub(super) async fn run(args: &EvictArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();

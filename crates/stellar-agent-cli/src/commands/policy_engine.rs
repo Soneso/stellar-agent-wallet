@@ -78,16 +78,16 @@ use stellar_agent_network::policy_state::{
 
 /// A policy build refusal with its stable business code.
 #[derive(Debug)]
-pub(crate) struct EngineLoadError {
+pub(super) struct EngineLoadError {
     code: &'static str,
     message: String,
 }
 
 impl EngineLoadError {
-    pub(crate) fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> &'static str {
         self.code
     }
-    pub(crate) fn code_or(&self, fallback: &'static str) -> &'static str {
+    pub(super) fn code_or(&self, fallback: &'static str) -> &'static str {
         if self.code == "policy.engine_unavailable" {
             fallback
         } else {
@@ -133,7 +133,7 @@ impl std::fmt::Display for EngineLoadError {
 /// Returns `Err(human-readable message)` on any V1 build failure or unknown
 /// engine kind. The message names the verb, profile, and cause but carries no
 /// secret material or account address.
-pub(crate) fn build_v1_policy_engine(
+pub(super) fn build_v1_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -142,9 +142,9 @@ pub(crate) fn build_v1_policy_engine(
     load_policy_engine(verb, kind, profile, requested_profile_name).map(|loaded| loaded.engine)
 }
 
-pub(crate) struct LoadedPolicyEngine {
-    pub(crate) engine: Arc<dyn PolicyEngine>,
-    pub(crate) v1: Option<Arc<PolicyEngineV1>>,
+pub(super) struct LoadedPolicyEngine {
+    pub(super) engine: Arc<dyn PolicyEngine>,
+    pub(super) v1: Option<Arc<PolicyEngineV1>>,
 }
 
 /// Classifies build error codes shared across policy-engine loaders,
@@ -159,7 +159,7 @@ fn common_build_error_code(error: &PolicyEngineBuildError, fallback: &'static st
     }
 }
 
-pub(crate) fn load_policy_engine(
+pub(super) fn load_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -259,7 +259,7 @@ pub(crate) fn load_policy_engine(
 /// refuse the operation and MUST NOT fall back to a permissive engine. The
 /// message names the verb, profile, and cause but carries no secret material
 /// or account address.
-pub(crate) fn load_v1_policy_engine(
+pub(super) fn load_v1_policy_engine(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
     requested_profile_name: &str,
@@ -425,7 +425,7 @@ pub(crate) struct MainnetPolicy {
     /// The verified signed policy, which has a `[mainnet]` table.
     pub(crate) verified: VerifiedPolicy,
     /// The verified policy's `[mainnet]` table.
-    pub(crate) body: MainnetBody,
+    pub(super) body: MainnetBody,
     /// The enablement bound to the verified policy and the explicit selection.
     pub(crate) enablement: EnablementRecord,
 }
@@ -478,7 +478,7 @@ pub(crate) fn load_mainnet_policy_engine(
 /// - The build errors of [`load_mainnet_policy_engine`].
 /// - `network.mainnet_write_forbidden` when the signed policy's facts differ
 ///   from the ones `enabled` verified.
-pub(crate) fn reload_mainnet_policy_engine(
+pub(super) fn reload_mainnet_policy_engine(
     verb: &'static str,
     engine_code: &'static str,
     context: &MainnetWriteContext,
@@ -573,7 +573,7 @@ fn build_mainnet_engine(
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
 ///
 /// [`verify_enablement`]: stellar_agent_core::mainnet::enablement::verify_enablement
-pub(crate) fn settlement_enablement(
+pub(super) fn settlement_enablement(
     verb: &str,
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
     profile: &Profile,
@@ -691,7 +691,7 @@ const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 /// `minimum_reserve` adds to the debit. The decoder of a staged
 /// envelope writes the same key with the same type.
 #[must_use]
-pub(crate) fn with_total_fee(
+pub(super) fn with_total_fee(
     mut args: serde_json::Map<String, serde_json::Value>,
     fee: u32,
 ) -> serde_json::Value {
@@ -705,7 +705,7 @@ pub(crate) fn with_total_fee(
 ///
 /// `protocol.xdr_codec_failed` when `envelope_xdr` is not a version 1
 /// transaction envelope.
-pub(crate) fn envelope_total_fee(
+pub(super) fn envelope_total_fee(
     envelope_xdr: &str,
 ) -> Result<u32, stellar_agent_core::error::WalletError> {
     use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
@@ -853,7 +853,7 @@ pub(crate) fn evaluate_mainnet_policy(
 ///
 /// The readiness, account read, and native exposure refusals of
 /// [`FloorSource::read`].
-pub(crate) async fn mainnet_floor_source(
+pub(super) async fn mainnet_floor_source(
     context: &MainnetWriteContext,
     client: &stellar_agent_network::StellarRpcClient,
     policy: &VerifiedPolicy,
@@ -863,14 +863,14 @@ pub(crate) async fn mainnet_floor_source(
     mainnet_floor_source_requesting(context, client, policy, tool_name, source, &[]).await
 }
 
-pub(crate) struct FloorRequest<'a> {
-    pub(crate) client: &'a stellar_agent_network::StellarRpcClient,
-    pub(crate) profile: &'a Profile,
-    pub(crate) profile_name: &'a str,
-    pub(crate) chain_id: &'a str,
-    pub(crate) tool_name: &'static str,
-    pub(crate) source: &'a str,
-    pub(crate) trustline_assets: &'a [stellar_agent_network::Asset],
+pub(super) struct FloorRequest<'a> {
+    pub(super) client: &'a stellar_agent_network::StellarRpcClient,
+    pub(super) profile: &'a Profile,
+    pub(super) profile_name: &'a str,
+    pub(super) chain_id: &'a str,
+    pub(super) tool_name: &'static str,
+    pub(super) source: &'a str,
+    pub(super) trustline_assets: &'a [stellar_agent_network::Asset],
 }
 
 #[cfg(test)]
@@ -903,12 +903,12 @@ async fn read_floor_source(
     .map_err(WalletError::from)
 }
 
-pub(crate) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
+pub(super) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
     crate::commands::submission_record::policy_denial_envelope(err, verb)
         .unwrap_or_else(|| Envelope::<()>::err(err))
 }
 
-pub(crate) async fn classic_floor_source(
+pub(super) async fn classic_floor_source(
     engine: Option<&PolicyEngineV1>,
     client: &stellar_agent_network::StellarRpcClient,
     profile: &Profile,
@@ -932,7 +932,7 @@ pub(crate) async fn classic_floor_source(
     .await
 }
 
-pub(crate) async fn classic_floor_source_requesting(
+pub(super) async fn classic_floor_source_requesting(
     engine: Option<&PolicyEngineV1>,
     request: FloorRequest<'_>,
 ) -> Result<Option<FloorSource>, WalletError> {
@@ -948,7 +948,7 @@ pub(crate) async fn classic_floor_source_requesting(
 /// # Errors
 ///
 /// The errors of [`mainnet_floor_source`].
-pub(crate) async fn mainnet_floor_source_requesting(
+pub(super) async fn mainnet_floor_source_requesting(
     context: &MainnetWriteContext,
     client: &stellar_agent_network::StellarRpcClient,
     policy: &VerifiedPolicy,
@@ -1233,7 +1233,7 @@ fn evaluation_to_result(
               hide the per-call-site view-population contract this function's \
               rustdoc documents (which view is Some/None per verb)"
 )]
-pub(crate) fn evaluate_value_moving_policy(
+pub(super) fn evaluate_value_moving_policy(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,
@@ -1287,7 +1287,7 @@ pub(crate) fn evaluate_value_moving_policy(
 /// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
 /// an unexpected `Decision` variant, or a policy-engine evaluation error,
 /// and `wallet.clock_error` when the evaluation instant cannot be read.
-pub(crate) fn evaluate_value_moving_policy_with_value(
+pub(super) fn evaluate_value_moving_policy_with_value(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,
@@ -1349,7 +1349,7 @@ pub(crate) fn evaluate_value_moving_policy_with_value(
 /// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
 /// an unexpected `Decision` variant, or a policy-engine evaluation error,
 /// and `wallet.clock_error` when the evaluation instant cannot be read.
-pub(crate) fn evaluate_opaque_signing_policy(
+pub(super) fn evaluate_opaque_signing_policy(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,

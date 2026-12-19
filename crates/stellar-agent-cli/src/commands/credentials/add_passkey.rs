@@ -40,18 +40,6 @@
 //! `start_bridge_register_only` and `CredentialsManager::new`. All store interactions use the
 //! tokio mutex, with no re-opening and no OS-level file-lock contention.
 //!
-//! # Output envelope (registered)
-//!
-//! ```json
-//! {"ok":true,"data":{"credential_id":"<redacted>","credential_name":"<name>","rp_id":"<rp-id>","registered_at_unix_ms":0},"request_id":"..."}
-//! ```
-//!
-//! # Output envelope (timeout)
-//!
-//! ```json
-//! {"ok":false,"error":{"code":"credentials.registration_timeout","message":"..."},"request_id":"..."}
-//! ```
-//!
 //! # First-registration RP-ID binding warning
 //!
 //! If no credentials exist for the profile, a warning banner is printed
@@ -96,17 +84,17 @@ use crate::common::{interrupted, resolve_profile_name, validate_path_component_a
 /// Arguments for `credentials add-passkey`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct AddPasskeyArgs {
+pub(super) struct AddPasskeyArgs {
     /// A human-readable name for this passkey credential.
     ///
     /// Must be 1–64 printable ASCII characters, no `/`, `\`, or `:`.
     #[arg(value_name = "NAME")]
-    pub name: String,
+    name: String,
 
     /// Profile name override. Defaults to `STELLAR_AGENT_PROFILE` env var,
     /// then `"default"`.
     #[arg(long = "profile", value_name = "PROFILE")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// RP-ID for the passkey.
     ///
@@ -123,18 +111,18 @@ pub struct AddPasskeyArgs {
     /// passkeys unusable. Read `docs/remote-approval.md#making-rp_id-resolve`
     /// before proceeding.
     #[arg(long = "rp-id", value_name = "DOMAIN", default_value = "localhost")]
-    pub rp_id: String,
+    rp_id: String,
 
     /// Registration timeout in seconds (default: 300).
     #[arg(long = "timeout-seconds", value_name = "SECS", default_value_t = 300)]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Skip the first-registration RP-ID binding warning prompt.
     ///
     /// DANGER: only set this flag if you understand the RP-ID binding risks
     /// documented in `docs/remote-approval.md#making-rp_id-resolve`.
     #[arg(long = "accept-rp-id-binding-risk")]
-    pub accept_rp_id_binding_risk: bool,
+    accept_rp_id_binding_risk: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -150,7 +138,7 @@ pub struct AddPasskeyArgs {
               through it; no other task in this process locks the profile's writer meanwhile, \
               since the bridge records into the approval store and writes no audit row"
 )]
-pub async fn run(args: &AddPasskeyArgs) -> i32 {
+pub(super) async fn run(args: &AddPasskeyArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = resolved.name.clone();
 

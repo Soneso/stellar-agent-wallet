@@ -70,7 +70,7 @@ const BIP39_SEED_LEN: usize = 64;
 
 /// Arguments for sponsored pool creation and recovery.
 #[derive(Debug, Args)]
-pub struct PoolInitArgs {
+pub(super) struct PoolInitArgs {
     /// Number of channels to create (1..=19).
     #[arg(
         long,
@@ -78,48 +78,48 @@ pub struct PoolInitArgs {
         required_unless_present = "resume",
         conflicts_with = "resume"
     )]
-    pub size: Option<usize>,
+    size: Option<usize>,
     /// Profile whose funder and pool seed are used.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
     /// Replace a completed pool; its funded channels lose their signing seed.
     /// A pending initialization must be resumed before replacement.
     #[arg(long, conflicts_with = "resume")]
-    pub force: bool,
+    force: bool,
     /// Complete an interrupted initialization using its persisted seed.
     #[arg(long)]
-    pub resume: bool,
+    resume: bool,
     /// Deadline in seconds for the endpoint check and, separately, for
     /// confirming the creation transaction.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
     /// Output format.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Completed sponsored pool creation. Secret material is never returned.
 #[derive(Debug, serde::Serialize)]
-pub struct PoolInitResult {
+struct PoolInitResult {
     /// Profile containing the completed pool.
-    pub profile: String,
+    profile: String,
     /// Number of channels in the pool.
-    pub channel_count: usize,
+    channel_count: usize,
     /// Recorded transaction hash, redacted for display when available.
-    pub tx_hash_redacted: Option<String>,
+    tx_hash_redacted: Option<String>,
     /// Ledger establishing that the channels exist.
-    pub ledger: u32,
+    ledger: u32,
     /// Public channel identities and derivation indices.
-    pub channels: Vec<PoolChannelRecord>,
+    channels: Vec<PoolChannelRecord>,
     /// Redacted sponsor identity.
-    pub funder_redacted: String,
+    funder_redacted: String,
     /// Keyring service containing the pool seed.
-    pub pool_master_keyring_service: String,
+    pool_master_keyring_service: String,
     /// Keyring account containing the pool seed.
-    pub pool_master_keyring_account: String,
+    pool_master_keyring_account: String,
     /// Witness outcome when this invocation sends the initialization transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheckView>,
+    cross_check: Option<CrossCheckView>,
 }
 
 fn unavailable(detail: impl Into<String>) -> WalletError {
@@ -313,7 +313,7 @@ fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
 
 /// Runs pool initialization or recovery. Errors leave the durable checkpoint
 /// available to the completion command. Returns zero when the request succeeds.
-pub async fn run(args: &PoolInitArgs) -> i32 {
+pub(super) async fn run(args: &PoolInitArgs) -> i32 {
     run_with_dependencies(
         args,
         stellar_agent_network::keyring::init_platform_keyring_store,

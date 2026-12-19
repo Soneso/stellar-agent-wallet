@@ -5,33 +5,6 @@
 //! calls `CounterpartyResolver::list_cached`, and emits a structured JSON
 //! envelope. Expired entries are skipped.
 //!
-//! # Output (JSON envelope)
-//!
-//! On success (including empty cache):
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "entries": [
-//!       {
-//!         "home_domain": "circle.com",
-//!         "fetched_at": "2026-04-30T12:34:56Z",
-//!         "expires_at": "2026-04-30T13:34:56Z"
-//!       }
-//!     ]
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! Empty cache:
-//!
-//! ```json
-//! { "ok": true, "data": { "profile": "default", "entries": [] }, "request_id": "..." }
-//! ```
-//!
 //! # Errors
 //!
 //! Returns exit code `1` when the profile cannot be loaded, the cache
@@ -57,20 +30,20 @@ use crate::common::{render, resolve_profile_name};
 /// Arguments for `stellar-agent counterparty list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct ListArgs {
+pub(super) struct ListArgs {
     /// Emit the canonical JSON envelope.
     ///
     /// JSON is the default and only output shape for this command.  The flag is
     /// retained for explicit scripting compatibility and is therefore a no-op.
     #[arg(long)]
-    pub(crate) json: bool,
+    json: bool,
 
     /// Profile name whose counterparty cache should be listed.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 /// A single cached binding entry in the list response.
@@ -102,7 +75,7 @@ struct ListData {
 ///
 /// Returns a [`WalletError`] when the OS-conventional state directory cannot
 /// be determined.
-pub(crate) fn counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, WalletError> {
+pub(super) fn counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, WalletError> {
     stellar_agent_core::profile::schema::default_counterparty_cache_dir(profile_name).map_err(
         |_| {
             WalletError::Internal(InternalError::UnexpectedState {
@@ -119,7 +92,7 @@ pub(crate) fn counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, Wall
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListArgs) -> i32 {
+pub(super) async fn run(args: &ListArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();

@@ -8,11 +8,11 @@
 //!
 //! JSON output by default. `pool list` and `pool status` also print tables.
 
-pub mod init;
-pub mod list;
+mod init;
+mod list;
 #[cfg(test)]
 mod output_tests;
-pub mod status;
+mod status;
 
 use std::io::Write;
 
@@ -26,15 +26,15 @@ use crate::common::render::{escape_for_terminal, exit_code_after_output, write_e
 
 /// `stellar-agent pool ...` command group.
 #[derive(Debug, Args)]
-pub struct PoolArgs {
+pub(crate) struct PoolArgs {
     /// Pool subcommand.
     #[command(subcommand)]
-    pub command: PoolSubcommand,
+    command: PoolSubcommand,
 }
 
 /// Pool subcommands.
 #[derive(Debug, Subcommand)]
-pub enum PoolSubcommand {
+enum PoolSubcommand {
     /// Initialise the channel-account pool.
     ///
     /// Funds N channel accounts on-chain via a single CAP-33
@@ -67,7 +67,7 @@ pub enum PoolSubcommand {
 ///
 /// - `0` on success.
 /// - `1` on any error.
-pub async fn run(args: &PoolArgs) -> i32 {
+pub(crate) async fn run(args: &PoolArgs) -> i32 {
     match &args.command {
         PoolSubcommand::Init(init_args) => init::run(init_args).await,
         PoolSubcommand::List(list_args) => list::run(list_args).await,

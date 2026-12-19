@@ -15,10 +15,10 @@
 //!
 //! JSON output by default.
 
-pub mod install;
-pub mod list;
-pub mod run;
-pub mod uninstall;
+mod install;
+mod list;
+mod run;
+mod uninstall;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::error::WalletError;
@@ -40,15 +40,15 @@ fn read_pin_key() -> Result<Option<PinKey>, WalletError> {
 
 /// `stellar-agent toolsets ...` command group.
 #[derive(Debug, Args)]
-pub struct ToolsetsArgs {
+pub(crate) struct ToolsetsArgs {
     /// Toolset subcommand.
     #[command(subcommand)]
-    pub command: ToolsetsSubcommand,
+    command: ToolsetsSubcommand,
 }
 
 /// Toolsets subcommands.
 #[derive(Debug, Subcommand)]
-pub enum ToolsetsSubcommand {
+enum ToolsetsSubcommand {
     /// Install a toolset from a signed `.tar.gz` package.
     ///
     /// The package path, version, shasum, signature, and publisher key must all
@@ -88,7 +88,7 @@ pub enum ToolsetsSubcommand {
 ///
 /// - `0` on success.
 /// - `1` on any error.
-pub async fn run(args: &ToolsetsArgs) -> i32 {
+pub(crate) async fn run(args: &ToolsetsArgs) -> i32 {
     match &args.command {
         ToolsetsSubcommand::Install(install_args) => install::run(install_args).await,
         ToolsetsSubcommand::List(list_args) => list::run(list_args).await,

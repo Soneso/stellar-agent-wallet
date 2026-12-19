@@ -23,10 +23,10 @@
 //! lost. Prompts `[y/N]` before proceeding. If the user declines, directs
 //! them to `docs/remote-approval.md#making-rp_id-resolve`.
 
-pub mod add_passkey;
-pub mod delete;
-pub mod list;
-pub mod show;
+mod add_passkey;
+mod delete;
+mod list;
+mod show;
 
 use std::io::{self, BufRead as _, Write as _};
 
@@ -45,7 +45,7 @@ use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 /// `credentials.*` namespace, shared by every `credentials` subcommand so the
 /// same underlying failure always carries the same code regardless of which
 /// verb surfaced it.
-pub(crate) fn credentials_error_code(err: &CredentialsError) -> &'static str {
+fn credentials_error_code(err: &CredentialsError) -> &'static str {
     match err {
         CredentialsError::Io { .. } => "credentials.io_error",
         CredentialsError::RegistryParse { .. } => "credentials.registry_parse_failed",
@@ -136,16 +136,16 @@ fn read_stdin_yes_no() -> bool {
 /// Arguments for the `credentials` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct CredentialsArgs {
+pub(crate) struct CredentialsArgs {
     /// The credentials subcommand to run.
     #[command(subcommand)]
-    pub subcommand: CredentialsSubcommand,
+    subcommand: CredentialsSubcommand,
 }
 
 /// Subcommands of `stellar-agent credentials`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum CredentialsSubcommand {
+enum CredentialsSubcommand {
     /// Register a new WebAuthn passkey via browser handoff.
     ///
     /// Requires terminals on stdin and stderr and the profile's keyed audit writer.
@@ -188,7 +188,7 @@ pub enum CredentialsSubcommand {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &CredentialsArgs) -> i32 {
+pub(crate) async fn run(args: &CredentialsArgs) -> i32 {
     match &args.subcommand {
         CredentialsSubcommand::AddPasskey(a) => add_passkey::run(a).await,
         CredentialsSubcommand::List(a) => list::run(a),

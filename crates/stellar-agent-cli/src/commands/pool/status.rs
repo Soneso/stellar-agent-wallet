@@ -32,29 +32,29 @@ use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool status`.
 #[derive(Debug, Args)]
-pub struct PoolStatusArgs {
+pub(super) struct PoolStatusArgs {
     /// Profile name.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    pub(super) output: OutputFormat,
 }
 
 /// Result of `pool status`.
 #[derive(Debug, Serialize)]
-pub struct PoolStatusResult {
+struct PoolStatusResult {
     /// Whether the pool has been initialised (`pool init` completed).
-    pub initialised: bool,
+    initialised: bool,
     /// Recovery checkpoint, including the transaction hash when recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending: Option<serde_json::Value>,
+    pending: Option<serde_json::Value>,
     /// Total pool size from the persisted `PoolConfig`.
-    pub pool_size: usize,
+    pool_size: usize,
     /// Number of free channels.
     ///
     /// Reflects the persisted config of a stateless CLI process.
@@ -62,20 +62,20 @@ pub struct PoolStatusResult {
     /// `free == pool_size`.  Live utilisation during concurrent submission
     /// is reported by the concurrent-submission allocator; `free` here is not
     /// a live counter.
-    pub free: usize,
+    free: usize,
     /// Number of in-flight channels.
     ///
     /// Always `0` in a fresh CLI invocation.  This field reflects the
     /// persisted config of a stateless CLI process; do NOT interpret
     /// `in_flight: 0` as "safe to flood"; live utilisation is tracked
     /// by the concurrent-submission allocator.
-    pub in_flight: usize,
+    in_flight: usize,
     /// Interpretation note.
     ///
     /// `free` and `in_flight` reflect the persisted channel config of a
     /// stateless CLI process, not a live allocator.  Live utilisation
     /// arrives with the concurrent-submission allocator.
-    pub note: &'static str,
+    note: &'static str,
 }
 
 /// The acknowledgement command for a pending initialization whose submission
@@ -129,7 +129,7 @@ fn render_table(result: &PoolStatusResult) -> String {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &PoolStatusArgs) -> i32 {
+pub(super) async fn run(args: &PoolStatusArgs) -> i32 {
     run_to(args, &mut std::io::stdout()).await
 }
 

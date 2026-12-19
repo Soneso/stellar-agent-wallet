@@ -18,10 +18,10 @@ use crate::common::render::render_json;
 
 /// Arguments for `toolsets list`.
 #[derive(Debug, Args)]
-pub struct ToolsetListArgs {
+pub(super) struct ToolsetListArgs {
     /// Override the toolsets root directory (default: OS-conventional toolsets dir).
     #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<std::path::PathBuf>,
+    toolsets_dir: Option<std::path::PathBuf>,
 }
 
 /// JSON success payload for `toolsets list`, carried under the envelope `data` field.
@@ -39,7 +39,7 @@ struct ListSuccess {
 ///   envelope to stdout, `data.toolsets` carrying the installed-toolset entries).
 /// - `1` on any error (prints `{ ok: false, error: { code, message }, request_id }`),
 ///   including a keyring failure other than an absent pin key.
-pub async fn run(args: &ToolsetListArgs) -> i32 {
+pub(super) async fn run(args: &ToolsetListArgs) -> i32 {
     let toolsets_root = match resolve_toolsets_root(args.toolsets_dir.as_deref()) {
         Ok(root) => root,
         Err(e) => {

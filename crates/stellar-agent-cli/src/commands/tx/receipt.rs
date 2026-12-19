@@ -263,16 +263,16 @@ use crate::common::resolve_profile_name;
 /// Arguments for the `tx receipt` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ReceiptArgs {
+pub(crate) struct ReceiptArgs {
     /// The receipt subcommand to run.
     #[command(subcommand)]
-    pub subcommand: ReceiptSubcommand,
+    pub(crate) subcommand: ReceiptSubcommand,
 }
 
 /// Subcommands of `stellar-agent tx receipt`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum ReceiptSubcommand {
+pub(crate) enum ReceiptSubcommand {
     /// Close a submission record after reconciling it against the chain.
     Clear(ClearArgs),
 }
@@ -280,16 +280,16 @@ pub enum ReceiptSubcommand {
 /// Arguments for `tx receipt clear`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ClearArgs {
+pub(crate) struct ClearArgs {
     /// Envelope hash of the submission to clear, 64 lowercase hex characters.
     ///
     /// `tx status` reports this as `record.envelope_hash`.
     #[arg(value_name = "ENVELOPE_HASH")]
-    pub envelope_hash: String,
+    pub(crate) envelope_hash: String,
 
     /// Profile whose submission record and spending window are cleared.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Record the operator's decision to clear, and reconcile before
     /// clearing. Clearing establishes no chain outcome.
@@ -297,7 +297,7 @@ pub struct ClearArgs {
     /// Required. Without it the verb reports the receipt it would clear and
     /// the next step, reconciles nothing, changes nothing, and exits 1.
     #[arg(long)]
-    pub acknowledge: bool,
+    pub(crate) acknowledge: bool,
 
     /// Accept that this untimed transaction can still apply after its unlinked
     /// untimed window entries stop counting against windowed limits. Bound
@@ -310,16 +310,16 @@ pub struct ClearArgs {
     /// mainnet or protected testnet. Both acknowledgement flags are also required to finish a
     /// recorded unbounded clear.
     #[arg(long)]
-    pub acknowledge_unbounded: bool,
+    pub(crate) acknowledge_unbounded: bool,
 
     /// Output format.
     #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
-    pub output: OutputFormat,
+    pub(crate) output: OutputFormat,
 }
 
 impl ReceiptArgs {
     /// The profile name this invocation operates on.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             ReceiptSubcommand::Clear(a) => a.profile.as_deref(),
         }
@@ -387,7 +387,7 @@ impl<'a> ClearTarget<'a> {
 }
 
 /// Runs the `tx receipt` subcommand group.
-pub async fn run(args: &ReceiptArgs) -> i32 {
+pub(crate) async fn run(args: &ReceiptArgs) -> i32 {
     match &args.subcommand {
         ReceiptSubcommand::Clear(a) => run_clear(a).await,
     }

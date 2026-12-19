@@ -32,10 +32,10 @@ use crate::render::table::render_balances_table;
 
 /// Arguments for the `balances` subcommand.
 #[derive(Debug, Args)]
-pub struct BalancesArgs {
+pub(crate) struct BalancesArgs {
     /// Required G-strkey or M-strkey. Reads the G base; JSON echoes the full address.
     #[arg(long, required = true, value_name = "G_OR_M_STRKEY")]
-    pub account: String,
+    account: String,
 
     /// Output format: `json` (default) or `table`.
     #[arg(
@@ -43,7 +43,7 @@ pub struct BalancesArgs {
         default_value_t = OutputFormat::DEFAULT,
         value_name = "FORMAT"
     )]
-    pub output: OutputFormat,
+    output: OutputFormat,
 
     /// Stellar RPC endpoint URL.
     ///
@@ -55,7 +55,7 @@ pub struct BalancesArgs {
         value_name = "URL",
         value_parser = EndpointUrlFlag
     )]
-    pub rpc_url: String,
+    rpc_url: String,
 
     /// Assets to query alongside the native XLM balance.
     ///
@@ -66,7 +66,7 @@ pub struct BalancesArgs {
     ///
     /// Example: `--asset USDC:GA5Z...KZVN --asset EURC:GAQH...KSVN`
     #[arg(long = "asset", value_name = "CODE:ISSUER")]
-    pub assets: Vec<String>,
+    assets: Vec<String>,
 }
 
 /// Runs the `balances` subcommand.
@@ -79,7 +79,7 @@ pub struct BalancesArgs {
 ///
 /// Only if UUID generation or `serde_json` serialization panics
 /// (effectively never in practice).
-pub async fn run(args: &BalancesArgs) -> i32 {
+pub(crate) async fn run(args: &BalancesArgs) -> i32 {
     match read_balances(
         ReadEndpoint::Standalone(args.rpc_url.clone()),
         &args.account,

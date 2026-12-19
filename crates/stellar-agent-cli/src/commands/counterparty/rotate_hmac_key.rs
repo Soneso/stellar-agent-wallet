@@ -20,13 +20,13 @@ use crate::common::{render, resolve_profile_name};
 /// Arguments for `stellar-agent counterparty rotate-hmac-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct RotateHmacKeyArgs {
+pub(super) struct RotateHmacKeyArgs {
     /// Profile name whose counterparty cache HMAC key should be rotated.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
     /// A mainnet profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,7 +52,7 @@ fn rotate_hmac_key_envelope(profile: &str) -> Envelope<RotateHmacKeyData> {
 ///
 /// Returns `0` on success, `1` when the profile cannot be loaded, the platform
 /// keyring cannot be initialized, or the keyring write fails.
-pub async fn run(args: &RotateHmacKeyArgs) -> i32 {
+pub(super) async fn run(args: &RotateHmacKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 

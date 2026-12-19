@@ -15,22 +15,22 @@ use crate::render::table::render_fee_stats_table;
 
 /// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
-pub struct FeesStatsArgs {
+pub(super) struct FeesStatsArgs {
     /// Profile name whose RPC URL should be used.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Stellar RPC endpoint override.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Runs `stellar-agent fees stats`.
-pub async fn run(args: &FeesStatsArgs) -> i32 {
+pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
         Ok(endpoint) => endpoint,
         Err(err) => return print_error(&err, args.output),
