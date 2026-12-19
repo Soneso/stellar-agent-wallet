@@ -1,10 +1,11 @@
 //! `MlockRequired` configuration enum for the short-in-memory-unlock window.
 //!
 //! Provides [`MlockRequired`]: the typed form of the TOML profile field
-//! `wallet.mlock_required = true | false | "true" | "false" | "warn"`.  Platform defaults differ:
-//! Linux and macOS default to `True` (fail-closed); Windows defaults to `Warn`
-//! (degraded-but-operable) because `VirtualLock` semantics on Windows impose
-//! tighter per-process quotas that operators are less likely to have tuned.
+//! `wallet.mlock_required = true | false | "true" | "false" | "warn"`.
+//! Platform defaults differ: Linux and macOS default to `True` (fail-closed);
+//! Windows defaults to `Warn` (degraded-but-operable) because `VirtualLock`
+//! semantics on Windows impose tighter per-process quotas that operators are
+//! less likely to have tuned.
 //!
 //! # TOML serialization shape
 //!
