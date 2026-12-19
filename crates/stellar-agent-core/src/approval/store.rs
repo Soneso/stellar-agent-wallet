@@ -236,7 +236,7 @@ where
     if s.len() != EXPECTED_NONCE_LEN {
         return Err(serde::de::Error::custom(format!(
             "approval_nonce must be {EXPECTED_NONCE_LEN} characters (base64url no-pad 16 bytes), \
-             got {} characters",
+             got {} input bytes",
             s.len()
         )));
     }
@@ -4691,7 +4691,7 @@ fn validate_claim_simulated_invariants(
     // balance_id_hex72: exactly 72 ASCII hex characters.
     if balance_id_hex72.len() != 72 || !balance_id_hex72.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!(
-            "balance_id_hex72 must be exactly 72 hex characters, got {} characters",
+            "balance_id_hex72 must be exactly 72 hex characters, got {} input bytes",
             balance_id_hex72.len()
         ));
     }
@@ -10666,6 +10666,35 @@ amount_max_stroops = 1000000
             &validate_trustline_clawback_opt_in_invariants(network, "USDC", &issuer).unwrap_err(),
             "issuer must match ^G[A-Z2-7]{55}$; repair the pending approval record.",
             &["mark1", "mark2"],
+        );
+    }
+
+    #[test]
+    fn approval_nonce_length_error_counts_bytes() {
+        // "é" takes two UTF-8 bytes, so 20 characters are 21 input bytes.
+        let value = serde_json::Value::String(format!("é{}", "a".repeat(19)));
+        let err = deserialize_approval_nonce(value).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "approval_nonce must be 22 characters (base64url no-pad 16 bytes), got 21 input bytes"
+        );
+    }
+
+    #[test]
+    fn claim_balance_id_length_error_counts_bytes() {
+        // "é" takes two UTF-8 bytes, so 70 characters are 71 input bytes.
+        let hex72 = format!("é{}", "a".repeat(69));
+        let err = validate_claim_simulated_invariants(
+            &hex72,
+            VALID_BALANCE_ID_STRKEY,
+            Some("XLM"),
+            Some(1),
+            VALID_SUMMARY_TO,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "balance_id_hex72 must be exactly 72 hex characters, got 71 input bytes"
         );
     }
 

@@ -1,0 +1,1 @@
+- Report hex, nonce, wasm hash and balance id length errors in input bytes instead of characters, so a multibyte input no longer shows a wrong count. Thanks to @Moaz-Khur.

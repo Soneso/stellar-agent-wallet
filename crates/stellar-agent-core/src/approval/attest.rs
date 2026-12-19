@@ -263,7 +263,7 @@ pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> Wall
 pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
     if hex.len() != 64 {
         return Err(WalletError::Approval(ApprovalFailure::Sha256HexError {
-            detail: format!("expected 64 hex chars, got {}", hex.len()),
+            detail: format!("expected 64 hex chars, got {} input bytes", hex.len()),
         }));
     }
 
@@ -2066,7 +2066,11 @@ mod tests {
     fn decode_sha256_hex_wrong_length_fails() {
         let err = decode_sha256_hex("abcd").unwrap_err();
         assert_eq!(err.code(), "approval.sha256_hex_error");
-        assert!(err.to_string().contains("64"));
+        assert!(
+            err.to_string()
+                .contains("expected 64 hex chars, got 4 input bytes"),
+            "unexpected message: {err}"
+        );
     }
 
     #[test]
