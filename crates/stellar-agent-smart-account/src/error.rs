@@ -2731,7 +2731,7 @@ pub enum WebAuthnInvalidReason {
     /// secp256r1 verification failed (W3C steps 19+20; on-chain
     /// `webauthn.rs:350-356`).
     ///
-    /// This intentionally collapses malformed public-key input, adapter errors,
+    /// This intentionally collapses malformed public-key input, high-S signatures,
     /// and genuine bad signatures into the single OZ-compatible rejection class
     /// to avoid exposing verifier-internal detail to callers.
     SignatureInvalid,
@@ -2760,12 +2760,32 @@ impl std::fmt::Display for WebAuthnInvalidReason {
 /// Lifts a [`WebAuthnInvalidReason`] sub-code into a
 /// [`SaError::WebAuthnAssertionInvalid`].
 ///
-/// Lets call sites in `webauthn::pre_verifier` use `.into()` and
-/// `.ok_or(WebAuthnInvalidReason::X)?` rather than spelling the variant
-/// constructor at every site. Wire format unchanged.
+/// Preserves the reason in the smart-account error envelope.
 impl From<WebAuthnInvalidReason> for SaError {
     fn from(reason: WebAuthnInvalidReason) -> Self {
         Self::WebAuthnAssertionInvalid { reason }
+    }
+}
+
+/// Maps each core assertion failure to its smart-account error sub-code.
+impl From<stellar_agent_core::approval::webauthn::WebAuthnAssertionError> for SaError {
+    fn from(error: stellar_agent_core::approval::webauthn::WebAuthnAssertionError) -> Self {
+        use stellar_agent_core::approval::webauthn::WebAuthnAssertionError;
+
+        let reason = match error {
+            WebAuthnAssertionError::WrongType => WebAuthnInvalidReason::WrongType,
+            WebAuthnAssertionError::ChallengeMismatch => WebAuthnInvalidReason::ChallengeMismatch,
+            WebAuthnAssertionError::WrongRpId => WebAuthnInvalidReason::WrongRpId,
+            WebAuthnAssertionError::AuthDataTooShort => WebAuthnInvalidReason::AuthDataTooShort,
+            WebAuthnAssertionError::UpUnset => WebAuthnInvalidReason::UpUnset,
+            WebAuthnAssertionError::UvUnset => WebAuthnInvalidReason::UvUnset,
+            WebAuthnAssertionError::BeBsInvalid => WebAuthnInvalidReason::BeBsInvalid,
+            WebAuthnAssertionError::SignatureInvalid => WebAuthnInvalidReason::SignatureInvalid,
+            WebAuthnAssertionError::MalformedClientDataJson => {
+                WebAuthnInvalidReason::MalformedClientDataJson
+            }
+        };
+        Self::from(reason)
     }
 }
 
@@ -3152,6 +3172,64 @@ mod tests {
     use stellar_agent_core::audit_log::verify::VerifyError;
 
     use super::*;
+
+    #[test]
+    fn core_webauthn_errors_preserve_wire_code_and_message() {
+        use stellar_agent_core::approval::webauthn::WebAuthnAssertionError;
+
+        let cases = [
+            (
+                WebAuthnAssertionError::WrongType,
+                "sa.webauthn_assertion_invalid:wrong_type",
+                "WebAuthn assertion invalid: WrongType",
+            ),
+            (
+                WebAuthnAssertionError::ChallengeMismatch,
+                "sa.webauthn_assertion_invalid:challenge_mismatch",
+                "WebAuthn assertion invalid: ChallengeMismatch",
+            ),
+            (
+                WebAuthnAssertionError::WrongRpId,
+                "sa.webauthn_assertion_invalid:wrong_rp_id",
+                "WebAuthn assertion invalid: WrongRpId",
+            ),
+            (
+                WebAuthnAssertionError::AuthDataTooShort,
+                "sa.webauthn_assertion_invalid:auth_data_too_short",
+                "WebAuthn assertion invalid: AuthDataTooShort",
+            ),
+            (
+                WebAuthnAssertionError::UpUnset,
+                "sa.webauthn_assertion_invalid:up_unset",
+                "WebAuthn assertion invalid: UpUnset",
+            ),
+            (
+                WebAuthnAssertionError::UvUnset,
+                "sa.webauthn_assertion_invalid:uv_unset",
+                "WebAuthn assertion invalid: UvUnset",
+            ),
+            (
+                WebAuthnAssertionError::BeBsInvalid,
+                "sa.webauthn_assertion_invalid:be_bs_invalid",
+                "WebAuthn assertion invalid: BeBsInvalid",
+            ),
+            (
+                WebAuthnAssertionError::SignatureInvalid,
+                "sa.webauthn_assertion_invalid:signature_invalid",
+                "WebAuthn assertion invalid: SignatureInvalid",
+            ),
+            (
+                WebAuthnAssertionError::MalformedClientDataJson,
+                "sa.webauthn_assertion_invalid:malformed_client_data_json",
+                "WebAuthn assertion invalid: MalformedClientDataJson",
+            ),
+        ];
+        for (error, code, message) in cases {
+            let mapped = SaError::from(error);
+            assert_eq!(mapped.wire_code(), code);
+            assert_eq!(mapped.to_string(), message);
+        }
+    }
 
     /// Asserts that `wire_code()` returns the correct stable string for each variant.
     ///

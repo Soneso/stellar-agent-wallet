@@ -261,16 +261,6 @@ jobs:
       # and their .minisig files over HTTPS with retries and logs the prebuilt
       # MSVC archive's SHA-256 digest. The build script verifies each archive's
       # minisign signature against the key embedded in the pinned libsodium-sys-stable.
-      # The vendored OpenSSL build runs OpenSSL's perl-based Configure, which
-      # needs a Windows-native Perl with its full module set; the MSYS perl
-      # that Git for Windows puts on PATH lacks it. openssl-src honors
-      # OPENSSL_SRC_PERL, so point it at Strawberry Perl (preinstalled on the
-      # runner image; installed on the spot if a future image drops it).
-      - name: Provide a native Perl for the vendored OpenSSL build (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        shell: pwsh
-        run: ./.github/scripts/release/windows-perl.ps1
-
       - name: Prefetch libsodium dist (Windows)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash

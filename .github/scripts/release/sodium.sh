@@ -12,7 +12,7 @@
 #
 # The build jobs of release.yml and release-rehearsal.yml run this script by
 # path, once each, and check-workflow-invariants.py requires their build step
-# to follow the Perl and sodium setup steps immediately.
+# to follow the sodium setup step immediately.
 set -euo pipefail
 DIST_DIR="$RUNNER_TEMP/sodium-dist"
 mkdir -p "$DIST_DIR"

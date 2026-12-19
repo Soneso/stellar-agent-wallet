@@ -73,11 +73,11 @@
 //!
 //! # Sibling crates
 //!
-//! - `stellar-agent-core` — provides [`PendingApprovalStore`] and the
-//!   `ApprovalKind` enum consumed by the bridge POST handlers.
-//! - `stellar-agent-smart-account` — provides the off-chain WebAuthn
-//!   verification pipeline consumed after the bridge POST handler delivers
-//!   [`stellar_agent_core::approval::AssertionInput`] to the manager.
+//! - `stellar-agent-core` provides [`PendingApprovalStore`], the `ApprovalKind`
+//!   enum, and the off-chain WebAuthn verification pipeline consumed by the
+//!   bridge POST handlers and the passkey signer.
+//! - `stellar-agent-smart-account` provides `CredentialsManager` for the
+//!   bridge's credential lookup.
 //! - `stellar-agent-loopback-http` — provides the Host/Origin allowlist and
 //!   security-headers middleware re-exported below.
 //!

@@ -39,8 +39,8 @@
 //! `Signer::External` in an installed context rule names the verifier address;
 //! the smart-account's `__check_auth` invokes `verify(...)` against the
 //! submitted assertion bytes.  The wallet does NOT call `verify` directly from
-//! off-chain Rust; off-chain pre-verification uses `webauthn-rs`
-//! (see `webauthn/pre_verifier.rs`).
+//! off-chain Rust; off-chain pre-verification uses
+//! [`stellar_agent_core::approval::webauthn::pre_verify_assertion`].
 //!
 //! # Deployment model
 //!

@@ -33,16 +33,10 @@
 //!
 //! # Why low-S off-chain
 //!
-//! The on-chain OpenZeppelin verifier calls
-//! `e.crypto().secp256r1_verify(...)` which delegates to the Soroban host's
-//! `secp256r1_verify_signature` (soroban-env-host crypto module), which calls
-//! `p256::ecdsa::VerifyingKey::verify_prehash`.
-//! `verify_prehash` accepts both low-S and high-S signatures; low-S is
-//! NOT enforced on-chain at this surface. The wallet
-//! enforces low-S off-chain as malleability hardening (a high-S signature
-//! has a low-S twin that produces an identical commitment, allowing
-//! replay-flavoured attacks at upstream systems that don't track
-//! signature uniqueness).
+//! The on-chain OpenZeppelin verifier calls `e.crypto().secp256r1_verify(...)`.
+//! The Soroban host refuses a high-S secp256r1 signature at decode, before
+//! verification. The wallet's low-S normalization is required for an accepted
+//! signature.
 
 use stellar_agent_core::approval::webauthn::WebAuthnSignatureError;
 

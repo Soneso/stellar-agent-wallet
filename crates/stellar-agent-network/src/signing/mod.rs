@@ -249,10 +249,10 @@ pub trait Signer: Send + Sync {
     ///    `signature_compact`, `credential_id`) in the `PendingApproval`
     ///    record, and the signer reads it from there.
     /// 3. Consumes the compact low-S signature normalized by the bridge via
-    ///    `stellar_agent_smart_account::webauthn::sig_normalize::normalize_der_to_compact_low_s`.
+    ///    [`stellar_agent_core::approval::webauthn::normalize_der_to_compact_low_s`].
     /// 4. Off-chain pre-verifies via
-    ///    `stellar_agent_smart_account::webauthn::pre_verifier::pre_verify_assertion`
-    ///    (compact 64-byte r||s required by the COSE verifier).
+    ///    [`stellar_agent_core::approval::webauthn::pre_verify_assertion`]
+    ///    (compact 64-byte low-S r||s required by the ES256 verifier).
     /// 5. Returns the [`WebAuthnAssertion`] payload the auth-entry builder
     ///    consumes.
     ///
@@ -334,11 +334,9 @@ pub struct WebAuthnAssertion {
     /// 64-byte compact secp256r1 signature (raw r||s, low-S enforced
     /// wallet-side).
     ///
-    /// Low-S is enforced wallet-side as a malleability-hardening measure.
-    /// The on-chain OZ verifier calls `secp256r1_verify` via
-    /// `p256::ecdsa::VerifyingKey::verify_prehash`, which accepts both low-S
-    /// and high-S signatures, so the wallet-side normalization is hardening,
-    /// not an on-chain requirement.
+    /// The Soroban host refuses a high-S secp256r1 signature at decode,
+    /// before verification. The wallet's low-S normalization is required
+    /// for an accepted signature.
     pub signature_compact: [u8; 64],
     /// Raw authenticator data bytes per W3C WebAuthn-2 §6.1.
     ///

@@ -219,7 +219,7 @@ command, as bash() { return 0; } does, makes the check count a call that
 runs the function.
 
 - ``release-shared-scripts``: a build job of ``release.yml`` or
-  ``release-rehearsal.yml`` does not call the shared Perl, sodium, and build
+  ``release-rehearsal.yml`` does not call the shared sodium and build
   scripts once each, or ``build.sh`` does not run the environment guard on
   its own checkout as its first command. The normalized logical lines of
   ``build.sh`` differ from ``BUILD_BODY``, or those of the notarization
@@ -240,8 +240,8 @@ runs the function.
   than ``SIGN_LINE`` signs; or the script does not end with ``SIGN_FINAL``;
   or the normalized logical lines of ``derive-alias.sh`` differ from
   ``DERIVE_BODY``.
-- ``release-guard-order``: the build does not immediately follow the Perl
-  and sodium setup steps, so a command could follow their environment writes
+- ``release-guard-order``: the build does not immediately follow the sodium
+  setup step, so a command could follow its environment writes
   unguarded.
 - ``release-packaged-gate``: ``hashes`` does not need ``verify-packaged``,
   ``verify-packaged`` does not need ``preflight``, ``build``, and
@@ -392,8 +392,8 @@ runs the function.
   ``continue-on-error``.
 - ``windows-lane-setup``: a Windows job's runner, timeout or ``changes``
   dependency differs, its first steps differ from ``WINDOWS_SETUP`` (checkout,
-  toolchain, Python, cache with ``cache-on-failure`` and the push-only save,
-  Perl), or its cache step sets one of ``CACHE_KEY_INPUTS``.
+  toolchain, Python, cache with ``cache-on-failure`` and the push-only save),
+  or its cache step sets one of ``CACHE_KEY_INPUTS``.
 - ``windows-test-debug-zero``: a Windows job's ``env`` is not exactly
   ``WINDOWS_ENV``, or one of its steps sets ``CARGO_PROFILE_TEST_DEBUG``.
 - ``windows-command-union``: a Windows job's steps after setup differ from its
@@ -689,9 +689,8 @@ REHEARSAL_PERMISSIONS = {"contents": "read"}
 RELEASE_SCRIPTS = pathlib.PurePosixPath(".github/scripts/release")
 BUILD_SCRIPT = RELEASE_SCRIPTS / "build.sh"
 HOST_SCRIPT = RELEASE_SCRIPTS / "check-host.sh"
-# The Perl and sodium setup calls and the build call that follows them.
-BUILD_CALLS = ("./.github/scripts/release/windows-perl.ps1",
-               "bash .github/scripts/release/sodium.sh",
+# The sodium setup call and the build call that follows it.
+BUILD_CALLS = ("bash .github/scripts/release/sodium.sh",
                'bash .github/scripts/release/build.sh "$TARGET"')
 BUILD_GUARD = ('python3 "$(dirname "${BASH_SOURCE[0]}")/../check-feature-discipline.py" '
                '--env-guard "$(dirname "${BASH_SOURCE[0]}")/../../.."')
@@ -1726,16 +1725,6 @@ WINDOWS_SETUP = [
     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
      'with': {'prefix-key': 'windows-storage', 'cache-on-failure': True,
               'save-if': CACHE_SAVE_CONDITION}},
-    {'name': 'Provide a native Perl for the vendored OpenSSL build',
-     'shell': 'pwsh',
-     'run': "if (-not (Test-Path 'C:\\Strawberry\\perl\\bin\\perl.exe')) {\n"
-            '  choco install strawberryperl --no-progress -y\n'
-            '}\n'
-            "if (-not (Test-Path 'C:\\Strawberry\\perl\\bin\\perl.exe')) {\n"
-            "  Write-Error 'Strawberry Perl unavailable'\n"
-            '  exit 1\n'
-            '}\n'
-            'Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\\Strawberry\\perl\\bin\\perl.exe"\n'},
 ]
 # Cache inputs that would replace or extend the job-based cache key.
 CACHE_KEY_INPUTS = ("shared-key", "key", "add-job-id-key")
@@ -2764,8 +2753,8 @@ class Checker:
                     self.report(workflow, "release-shared-scripts", f"expected one call: {call}")
             if BUILD_CALLS[-1] in calls:
                 index = calls.index(BUILD_CALLS[-1])
-                if calls[max(0, index - 2):index] != list(BUILD_CALLS[:-1]):
-                    self.report(workflow, "release-guard-order", "build must immediately follow Perl and sodium setup")
+                if calls[max(0, index - 1):index] != list(BUILD_CALLS[:-1]):
+                    self.report(workflow, "release-guard-order", "build must immediately follow sodium setup")
                 if self.may_skip(steps[index]) or self.may_skip(job):
                     self.report(workflow, "release-check-unconditional", "build can be skipped")
         script = self.read_script(BUILD_SCRIPT, "release-shared-scripts")
@@ -3812,7 +3801,7 @@ class Checker:
                      else step for step in steps[:len(WINDOWS_SETUP)]]
             if setup != WINDOWS_SETUP:
                 self.report(owner, "windows-lane-setup",
-                            "setup must be the shared checkout, toolchain, Python, cache and Perl steps")
+                            "setup must be the shared checkout, toolchain, Python and cache steps")
             if job.get("env") != WINDOWS_ENV:
                 self.report(owner, "windows-test-debug-zero", "job env must be exactly CARGO_PROFILE_TEST_DEBUG: \"0\"")
             if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):

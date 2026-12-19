@@ -1,6 +1,6 @@
 //! Wire-to-verified-assertion glue: decodes an [`AssertionWire`], normalises
 //! its signature, and runs it through
-//! `stellar_agent_smart_account::webauthn::pre_verify_assertion`.
+//! [`stellar_agent_core::approval::webauthn::pre_verify_assertion`].
 //!
 //! # Origin binding
 //!
@@ -33,7 +33,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_smart_account::webauthn::{normalize_der_to_compact_low_s, pre_verify_assertion};
+use stellar_agent_core::approval::webauthn::{
+    normalize_der_to_compact_low_s, pre_verify_assertion,
+};
 
 use crate::wire::AssertionWire;
 

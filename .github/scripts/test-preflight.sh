@@ -2333,9 +2333,10 @@ case_invariants_helper() {
     "shellcheck-changed=shellcheck -s bash .github/scripts/release-preflight-version-check.sh"
 }
 
-# release-rehearsal.yml names the release build scripts in a subdirectory of
-# .github/scripts/, so the computed input set of the invariants gate holds
-# them, and a change to one selects the check and its self-test. A change to
+# release.yml and release-rehearsal.yml name build.sh and sodium.sh;
+# notarize-smoke.yml names copy-alias.sh, all under .github/scripts/release/.
+# The computed input set of the invariants gate holds these scripts, and a
+# change to one selects the check and its self-test. A change to
 # sodium.sh, check-host.sh or verify-signatures.sh also selects the release
 # checks, which hold their stub-tool tests.
 case_release_build_scripts() {
@@ -2343,7 +2344,7 @@ case_release_build_scripts() {
   start_case
   # shellcheck disable=SC2016 # The inner shell expands its own argument.
   "$REAL_BASH" -c '. "$1" && invariant_script_paths' paths "$SCRIPT_REL" >"$CASE_DIR.inputs"
-  for script in build.sh sodium.sh windows-perl.ps1; do
+  for script in build.sh sodium.sh copy-alias.sh; do
     if ! grep -qxF ".github/scripts/release/$script" "$CASE_DIR.inputs"; then
       cat "$CASE_DIR.inputs" >&2
       fail "the invariants inputs lack .github/scripts/release/$script"
@@ -2363,9 +2364,10 @@ case_release_build_scripts() {
       self-test:test-release-checks.sh "shellcheck-changed=shellcheck -s bash .github/scripts/release/$script"
     git checkout -q -- ".github/scripts/release/$script"
   done
-  edit .github/scripts/release/windows-perl.ps1
-  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py
-  git checkout -q -- .github/scripts/release/windows-perl.ps1
+  edit .github/scripts/release/copy-alias.sh
+  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
+    "shellcheck-changed=shellcheck -s bash .github/scripts/release/copy-alias.sh"
+  git checkout -q -- .github/scripts/release/copy-alias.sh
   edit .github/scripts/test-publish-release-evidence.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-publish-release-evidence.py

@@ -255,7 +255,7 @@ that runs the function.
 The same check holds every job of `release-rehearsal.yml` to a token that
 reads the repository contents and nothing else, with no environment, no
 secret, and no expression that reads the workflow token. Both build jobs must
-call the shared build, Perl, and libsodium scripts under `.github/scripts/release/`.
+call the shared build and libsodium scripts under `.github/scripts/release/`.
 The build immediately follows the environment setup, and its first action
 checks compiler overrides and cargo configuration files.
 The rehearsal then runs the optimized Wasm identity and deployment security

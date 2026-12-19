@@ -38,6 +38,7 @@
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
+use stellar_agent_core::approval::webauthn::pre_verify_assertion;
 use stellar_agent_core::error::{AuthError, WalletError};
 use stellar_agent_network::signing::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
@@ -46,7 +47,6 @@ use stellar_agent_network::signing::{
 use stellar_strkey::ed25519::PublicKey;
 
 use crate::SaError;
-use crate::webauthn::pre_verifier::pre_verify_assertion;
 #[cfg(test)]
 use crate::webauthn::sig_normalize::normalize_der_to_compact_low_s;
 
@@ -104,7 +104,7 @@ pub struct PasskeyCredentialRecord {
     /// - Bytes 1..33: X coordinate (big-endian).
     /// - Bytes 33..65: Y coordinate (big-endian).
     ///
-    /// Used by `pre_verify_assertion` (step 7: `COSEKey::verify_signature`)
+    /// Used by core [`pre_verify_assertion`] (step 7: ES256 verification)
     /// to validate the signature off-chain before chain-submission.
     pub public_key_uncompressed: [u8; 65],
 
@@ -355,7 +355,7 @@ impl Signer for PasskeySignHandle {
     ///    "sign_webauthn_assertion:credential_id_mismatch"`.
     /// 2. Copy the already-normalised compact 64-byte r||s signature from
     ///    `self.assertion.signature_compact`.
-    /// 3. Off-chain pre-verify via [`pre_verify_assertion`]. Catches malformed
+    /// 3. Off-chain pre-verify via core [`pre_verify_assertion`]. Catches malformed
     ///    assertions before chain-submission (negative-path gate).
     /// 4. Return `WebAuthnAssertion { signature_compact, authenticator_data,
     ///    client_data_json }`.
@@ -364,7 +364,7 @@ impl Signer for PasskeySignHandle {
     ///
     /// The bridge normalises browser DER to compact low-S form before storing
     /// `AssertionInput`, so this signer consumes the same compact 64-byte r||s
-    /// form required by `pre_verify_assertion` and the Soroban signature data.
+    /// form required by core [`pre_verify_assertion`] and the Soroban signature data.
     ///
     /// # Single-call-site invariant
     ///
@@ -437,6 +437,7 @@ impl Signer for PasskeySignHandle {
             &compact_bytes,
             &self.credential.rp_id_hash,
         )
+        .map_err(SaError::from)
         .map_err(map_sa_error)?;
 
         // Step 4: Return the WebAuthnAssertion.
@@ -511,7 +512,7 @@ mod tests {
     /// base64url of [`test_auth_digest`].
     ///
     /// The challenge field must be base64url-no-pad of the auth_digest bytes per
-    /// `pre_verifier.rs` step 2.
+    /// core [`pre_verify_assertion`] step 2.
     fn test_client_data_json() -> Vec<u8> {
         use base64::Engine as _;
         let challenge_b64 =
@@ -684,7 +685,7 @@ mod tests {
 
     /// Verify that a malformed `client_data_json` (wrong challenge bytes) causes
     /// the pre-verifier to reject the assertion, which propagates as a
-    /// `SmartAccount` wallet error with wire code `sa.webauthn_assertion_invalid`.
+    /// `SmartAccount` wallet error with the exact challenge-mismatch code and message.
     #[tokio::test]
     async fn passkey_sign_handle_pre_verify_failure_propagates() {
         let (credential, _signing_key, der_signature) = test_signing_setup();
@@ -710,11 +711,14 @@ mod tests {
             .await
             .expect_err("bad challenge must cause pre-verify failure");
 
-        // The pre-verifier returns sa.webauthn_assertion_invalid:*
-        assert!(
-            matches!(err, WalletError::SmartAccount { wire_code, .. } if wire_code.starts_with("sa.webauthn_assertion_invalid")),
-            "expected sa.webauthn_assertion_invalid:*, got: {err:?}",
+        let WalletError::SmartAccount { wire_code, message } = err else {
+            panic!("expected a smart-account error, got: {err:?}");
+        };
+        assert_eq!(
+            wire_code,
+            "sa.webauthn_assertion_invalid:challenge_mismatch"
         );
+        assert_eq!(message, "WebAuthn assertion invalid: ChallengeMismatch");
     }
 
     // ── ed25519-primitive refusals ────────────────────────────────────────────
