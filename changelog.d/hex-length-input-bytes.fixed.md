@@ -1,1 +1,1 @@
-- Report hex, nonce, wasm hash and balance id length errors in input bytes instead of characters, so a multibyte input no longer shows a wrong count. Thanks to @Moaz-Khur.
+- Length errors for hex input, approval nonces, Wasm hashes, and balance IDs give the length in input bytes. They previously called that byte count characters, so an input with a multibyte character reported more characters than it held. Thanks to @Moaz-Khur.

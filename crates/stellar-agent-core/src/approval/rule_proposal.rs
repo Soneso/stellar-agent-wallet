@@ -549,7 +549,8 @@ pub(super) fn validate_context_rule_proposal_snapshot(
         RuleProposalContextType::CreateContract { wasm_hash_hex } => {
             if wasm_hash_hex.len() != 64 || !wasm_hash_hex.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(format!(
-                    "context_type.wasm_hash_hex must be exactly 64 hex characters, got {} input bytes",
+                    "context_type.wasm_hash_hex must be exactly 64 hex characters, \
+                     got {} input bytes",
                     wasm_hash_hex.len()
                 ));
             }
