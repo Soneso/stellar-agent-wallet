@@ -73,7 +73,7 @@ When a CLI command signs with a seed read from a `--*-secret-env` variable, the 
 - Testnet environment signers keep the seed for the command, which can outlast the TTL.
 - An exported seed stays in the environment of the process and of every process the shell starts, for their whole life; copying and dropping it inside the wallet does not erase it. Runtime signing on protected profiles refuses environment seeds; mainnet signs with the enrolled seed in the keyring or with a Ledger that holds the enrolled key. On Linux the CLI marks itself non-dumpable before it starts any thread, so other processes of the same user cannot read its memory or environment or attach to it; the shell that exported the variable is not protected. On macOS and Windows the CLI sets no such flag.
 
-The `mlock_required` posture in `[wallet]` controls what happens when pinning fails. The value `true` (default on Linux/macOS) fails closed and aborts the unlock; `"warn"` (default on Windows) proceeds with unprotected memory and emits a warning; `false` proceeds silently, with the operator accepting the swap-disclosure risk. The posture is set in the profile file and is not overlayable. No path logs the seed.
+The `mlock_required` posture in `[wallet]` controls what happens when pinning fails. The value `true` (default on Linux/macOS) fails closed and aborts the unlock; `"warn"` (default on Windows) proceeds with unprotected memory and emits a warning; `false` proceeds silently, with the operator accepting the swap-disclosure risk. The strings `"true"` and `"false"` act as `true` and `false`. The posture is set in the profile file and is not overlayable. No path logs the seed.
 
 ```toml
 [wallet]
