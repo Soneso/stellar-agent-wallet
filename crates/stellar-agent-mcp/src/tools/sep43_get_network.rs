@@ -28,7 +28,7 @@ use crate::server::WalletServer;
 /// `{}` (no `chain_id`).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep43GetNetworkArgs {
+struct Sep43GetNetworkArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
     /// Optional per SEP-43 `getNetwork` chain-agnostic semantics
@@ -36,7 +36,7 @@ pub struct Sep43GetNetworkArgs {
     /// used.  When `Some`, must match the chain configured in the active
     /// profile.
     #[serde(default)]
-    pub chain_id: Option<String>,
+    chain_id: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

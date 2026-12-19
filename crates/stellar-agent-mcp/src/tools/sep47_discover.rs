@@ -165,7 +165,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_sep47_discover`].
-    pub(crate) async fn invoke_stellar_sep47_discover(
+    pub(super) async fn invoke_stellar_sep47_discover(
         &self,
         args: Sep47DiscoverArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

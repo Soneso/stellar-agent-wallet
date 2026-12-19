@@ -59,7 +59,7 @@ use stellar_agent_network::audit_acquisition;
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::require_keyed`].
-pub(crate) fn require_value_audit_writer(
+pub(super) fn require_value_audit_writer(
     profile: &Profile,
     profile_name: &str,
     binding: BindingCheck,
@@ -75,7 +75,7 @@ pub(crate) fn require_value_audit_writer(
 /// lock or append the row logs a `tracing::warn!` and returns without
 /// disturbing the caller. Callers construct `entry` from facts already in
 /// hand, for example [`AuditEntry::new_opaque_payload_signed`].
-pub(crate) fn emit_value_audit_row_with_writer(
+pub(super) fn emit_value_audit_row_with_writer(
     writer: &Arc<Mutex<AuditWriter>>,
     profile_name: &str,
     entry: AuditEntry,
@@ -107,7 +107,7 @@ pub(crate) fn emit_value_audit_row_with_writer(
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
-pub(crate) fn emit_value_audit_row_strict(
+pub(super) fn emit_value_audit_row_strict(
     profile: &Profile,
     profile_name: &str,
     binding: BindingCheck,
@@ -125,7 +125,7 @@ pub(crate) fn emit_value_audit_row_strict(
 ///
 /// Returns every [`WalletError`] reported by
 /// [`audit_acquisition::write_anchored_strict`].
-pub(crate) fn emit_anchored_value_audit_row_strict(
+pub(super) fn emit_anchored_value_audit_row_strict(
     profile: &Profile,
     profile_name: &str,
     binding: BindingCheck,

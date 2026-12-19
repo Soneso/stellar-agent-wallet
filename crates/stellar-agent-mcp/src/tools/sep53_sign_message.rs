@@ -42,9 +42,9 @@ use crate::server::WalletServer;
 /// - `chain_id` — CAIP-2 chain identifier.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep53SignMessageArgs {
+struct Sep53SignMessageArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    chain_id: String,
 
     /// Message to sign.
     ///
@@ -53,14 +53,14 @@ pub struct Sep53SignMessageArgs {
     ///
     /// When `message_encoding` is `"base64"`, this field must be a valid
     /// standard base64-encoded string; the raw bytes after decoding are signed.
-    pub message: String,
+    message: String,
 
     /// Message encoding: `"utf8"` (default) or `"base64"`.
     ///
     /// Use `"base64"` to sign arbitrary binary data that cannot be represented
     /// as a UTF-8 string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_encoding: Option<String>,
+    message_encoding: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -326,7 +326,7 @@ pub(super) fn decode_sep53_message(
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 impl WalletServer {
     /// Calls `stellar_sep53_sign_message` with the given args, bypassing the
     /// rmcp transport.
@@ -342,9 +342,8 @@ impl WalletServer {
     ///
     /// # Feature gate
     ///
-    /// Gated on the `test-helpers` feature or `#[cfg(test)]`.
-    #[doc(hidden)]
-    pub async fn call_stellar_sep53_sign_message(
+    /// Available in unit tests.
+    async fn call_stellar_sep53_sign_message(
         &self,
         args: Sep53SignMessageArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

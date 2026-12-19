@@ -28,47 +28,47 @@ use super::common::profile_bound_descriptor;
 
 /// The tool this server names as the way to reconcile a submission whose
 /// outcome is not known.
-pub(crate) const RECONCILE_TOOL: &str = "stellar_transaction_status";
+const RECONCILE_TOOL: &str = "stellar_transaction_status";
 
 /// Everything a commit path knows about the submission it is about to make.
 ///
 /// Built at the call site and turned into a recorder by
 /// [`build_recorder`]; the split keeps the argument list at the call site
 /// readable and names every value the recorder carries.
-pub(crate) struct CommitRecord<'a> {
+pub(super) struct CommitRecord<'a> {
     /// The profile the submission is made under.
-    pub profile: &'a Profile,
+    pub(super) profile: &'a Profile,
     /// The profile name, which names the receipt, window and approval files.
-    pub profile_name: String,
+    pub(super) profile_name: String,
     /// The registered tool name, as it appears in the audit log.
-    pub tool: &'static str,
+    pub(super) tool: &'static str,
     /// The policy decision that admitted this submission.
-    pub policy_decision: stellar_agent_core::audit_log::PolicyDecision,
+    pub(super) policy_decision: stellar_agent_core::audit_log::PolicyDecision,
     /// CAIP-2 chain identifier for the audit rows.
-    pub chain_id: String,
+    pub(super) chain_id: String,
     /// The value legs the policy gate sized, in their audit-row form.
-    pub legs: Vec<ValueLegRecord>,
+    pub(super) legs: Vec<ValueLegRecord>,
     /// The policy engine that sized the action.
-    pub engine: &'a dyn PolicyEngine,
+    pub(super) engine: &'a dyn PolicyEngine,
     /// The tool registry used to bind the accounting descriptor to the profile.
     /// A missing entry refuses with `submission.record_unavailable`.
-    pub registry: &'a HashMap<&'static str, ToolDescriptor>,
+    pub(super) registry: &'a HashMap<&'static str, ToolDescriptor>,
     /// The SAME value class the gate evaluated.
-    pub value_class: ValueClass,
+    pub(super) value_class: ValueClass,
     /// The audit writer acquired by the value-audit pre-flight.
-    pub audit: Arc<Mutex<AuditWriter>>,
+    pub(super) audit: Arc<Mutex<AuditWriter>>,
     /// The commit nonce prefix recorded on the audit rows.
-    pub nonce_id: Option<String>,
+    pub(super) nonce_id: Option<String>,
     /// The approval nonce this commit spends, when it presented one.
-    pub approval_nonce: Option<String>,
+    pub(super) approval_nonce: Option<String>,
     /// The directory holding the profile's pending-approval store, as this
     /// server resolves it.
-    pub approval_dir: Option<std::path::PathBuf>,
+    pub(super) approval_dir: Option<std::path::PathBuf>,
     /// The caller's clock in unix milliseconds.
-    pub now_ms: u64,
+    pub(super) now_ms: u64,
     /// The provenance of the governing mainnet decision, which the pending
     /// audit row records; `None` off mainnet.
-    pub provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
+    pub(super) provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
 }
 
 /// Builds the recorder for one submission.
@@ -84,7 +84,7 @@ pub(crate) struct CommitRecord<'a> {
 /// opened, the tool has no registry entry, or the policy engine cannot account
 /// for the action. A send the wallet cannot record is one it cannot reconcile,
 /// cap, or audit afterwards.
-pub(crate) fn build_recorder<'a>(
+pub(super) fn build_recorder<'a>(
     record: CommitRecord<'a>,
     sequence_floor: Option<&'a dyn SequenceFloorHook>,
 ) -> Result<WalletSubmissionRecorder<'a>, WalletError> {
@@ -137,7 +137,7 @@ pub(crate) fn build_recorder<'a>(
 }
 
 /// Builds checked count admission with the server's governing policy.
-pub(crate) fn no_value_admission(
+pub(super) fn no_value_admission(
     server: &crate::server::WalletServer,
     tool: &'static str,
     now_ms: u64,
@@ -196,11 +196,11 @@ fn approval_binding(record: &CommitRecord<'_>) -> Result<Option<ApprovalTombston
 }
 
 /// Fallible local inputs prepared before an authorization is minted.
-pub(crate) struct PreparedRecorder<'a> {
+struct PreparedRecorder<'a> {
     record: CommitRecord<'a>,
     approval: Option<ApprovalTombstone>,
     receipts: ReceiptStore,
-    pub window: PersistedWindowStore,
+    window: PersistedWindowStore,
     /// Whether a toolset restriction leases the grant, so the recorder
     /// defers the approval consumption until the lease drops.
     restricted: bool,
@@ -234,7 +234,7 @@ fn authority_tombstone(
     }))
 }
 
-pub(crate) fn prepare_authorized_recorder<'a>(
+fn prepare_authorized_recorder<'a>(
     record: CommitRecord<'a>,
     window: PersistedWindowStore,
     authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
@@ -318,7 +318,7 @@ impl<'a> PreparedRecorder<'a> {
     }
 }
 
-pub(crate) fn submit_failure_stage(
+fn submit_failure_stage(
     entered: bool,
 ) -> stellar_agent_network::mainnet::resolve::InvalidationStage {
     use stellar_agent_network::mainnet::resolve::InvalidationStage;
@@ -329,7 +329,7 @@ pub(crate) fn submit_failure_stage(
     }
 }
 
-pub(crate) fn sign_failure_stage(
+fn sign_failure_stage(
     error: &WalletError,
 ) -> stellar_agent_network::mainnet::resolve::InvalidationStage {
     use stellar_agent_network::mainnet::resolve::InvalidationStage;
@@ -340,7 +340,7 @@ pub(crate) fn sign_failure_stage(
     }
 }
 
-pub(crate) fn cleanup_authorization(
+pub(super) fn cleanup_authorization(
     store: &PersistedWindowStore,
     context: &stellar_agent_network::MainnetWriteContext,
     id: stellar_agent_network::mainnet::AuthorizationId,
@@ -381,7 +381,7 @@ pub(crate) fn cleanup_authorization(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
 )]
-pub(crate) async fn sign_and_submit_classic(
+pub(super) async fn sign_and_submit_classic(
     server: &crate::server::WalletServer,
     guard: Option<&crate::server::MainnetWriteGuard<'_>>,
     authority: Option<&stellar_agent_network::mainnet::authority::MainnetAuthority<'_>>,
@@ -657,7 +657,7 @@ fn end_unsent_attempt(
 ///
 /// A policy denial from the reservation write renders as the dispatch gate
 /// renders one. Every other error renders as a wallet error.
-pub(crate) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> CallToolResult {
+pub(super) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> CallToolResult {
     if let Some(result) = policy_denial_result(err) {
         return result;
     }
@@ -678,7 +678,7 @@ pub(crate) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> Ca
 /// longer admit. That refusal is the same decision the dispatch gate makes, so
 /// it is reported the same way, down to the redaction the reason passes
 /// through on its way to the wire.
-pub(crate) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> {
+pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> {
     let WalletError::PolicyDenied { reason } = err else {
         return None;
     };
@@ -697,17 +697,17 @@ const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
 /// which carry the wire code and the identifiers. Flattening them to a generic
 /// failure would leave the agent with a redacted message and no hash, which is
 /// the state the durable record exists to remove.
-pub(crate) struct UnresolvedSubmission<'a> {
+struct UnresolvedSubmission<'a> {
     /// The stable `submission.*` code for the condition.
-    pub wire_code: &'static str,
+    wire_code: &'static str,
     /// The redacted operator-facing message.
-    pub message: &'a str,
+    message: &'a str,
     /// The transaction to reconcile, in full.
-    pub tx_hash: Option<&'a str>,
+    tx_hash: Option<&'a str>,
     /// The submission record's identity, when the surface holds it.
-    pub envelope_hash: Option<&'a str>,
+    envelope_hash: Option<&'a str>,
     /// The submission timeout in seconds, on the one condition that has one.
-    pub timeout_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
 }
 
 impl UnresolvedSubmission<'_> {
@@ -738,7 +738,7 @@ impl UnresolvedSubmission<'_> {
 }
 
 /// Reads an unresolved submission out of a DeFi adapter error, or `None`.
-pub(crate) fn unresolved_from_defi(
+fn unresolved_from_defi(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
 ) -> Option<UnresolvedSubmission<'_>> {
     match error {
@@ -766,7 +766,7 @@ pub(crate) fn unresolved_from_defi(
 /// code, with no transaction to reconcile. An unresolved submission keeps its
 /// `submission.*` code and its `details`; everything else is reported under
 /// `fallback_code`.
-pub(crate) fn defi_submit_error_result(
+pub(super) fn defi_submit_error_result(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     fallback_code: &str,
 ) -> CallToolResult {
@@ -791,7 +791,7 @@ pub(crate) fn defi_submit_error_result(
 }
 
 /// Renders an unresolved submission as a tool result.
-pub(crate) fn unresolved_result(unresolved: &UnresolvedSubmission<'_>) -> CallToolResult {
+fn unresolved_result(unresolved: &UnresolvedSubmission<'_>) -> CallToolResult {
     let envelope = match unresolved.details() {
         Some(details) => Envelope::<()>::err_raw_with_details(
             unresolved.wire_code,

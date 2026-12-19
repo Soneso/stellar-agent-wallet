@@ -27,53 +27,53 @@ use crate::tools::common::{DispatchOutcome, SuppliedProof, ledger_err_result};
 
 /// A canonical operation a commit continues, with its validated stored intent.
 #[derive(Debug)]
-pub(crate) struct CanonicalTarget {
+pub(super) struct CanonicalTarget {
     /// The business id the commit named, which the result echoes.
-    pub(crate) business_id: BusinessId,
+    pub(super) business_id: BusinessId,
     /// The operation the commit begins its next attempt for.
-    pub(crate) handle: OperationHandle,
+    pub(super) handle: OperationHandle,
     /// The stored intent the envelope is rebuilt from.
-    pub(crate) intent: ClassicIntent,
+    pub(super) intent: ClassicIntent,
 }
 
 /// The facts of one tool's canonical commit.
-pub(crate) struct CanonicalCommit<'a> {
+pub(super) struct CanonicalCommit<'a> {
     /// The mainnet consumer the signing runs under.
-    pub(crate) consumer: MainnetConsumer,
+    pub(super) consumer: MainnetConsumer,
     /// The preparation tool, whose decision the commit's stricter one joins.
-    pub(crate) prepare_tool: &'static str,
+    pub(super) prepare_tool: &'static str,
     /// The commit tool.
-    pub(crate) commit_tool: &'static str,
+    pub(super) commit_tool: &'static str,
     /// The call's chain id.
-    pub(crate) chain_id: &'a str,
+    pub(super) chain_id: &'a str,
     /// The call's approval proof.
-    pub(crate) proof: SuppliedProof,
+    pub(super) proof: SuppliedProof,
     /// The oracle observations of the operation; the rebuild replaces the
     /// source observation with its own read.
-    pub(crate) witness_inputs: ClassicInputs,
+    pub(super) witness_inputs: ClassicInputs,
     /// The account the policy's identity criteria read: a payment's
     /// destination base account; `None` for the other tools and for a
     /// destination that does not exist.
-    pub(crate) identity_view: Option<&'a dyn AccountIdentityView>,
+    pub(super) identity_view: Option<&'a dyn AccountIdentityView>,
     /// Whether the commit is a payment, whose audit legs record the SHA-256
     /// of the complete destination and whose result names the destination of
     /// the sent envelope.
-    pub(crate) payment: bool,
+    pub(super) payment: bool,
     /// The original invocation proof and verified grant for a toolset payment.
-    pub(crate) toolset: Option<ToolsetCommit<'a>>,
+    pub(super) toolset: Option<ToolsetCommit<'a>>,
 }
 
 /// A toolset invocation's original proof, separate from its rebuilt candidate.
-pub(crate) struct ToolsetCommit<'a> {
-    pub(crate) context: super::pay::ToolsetPaymentContext,
-    pub(crate) envelope: &'a str,
-    pub(crate) nonce: &'a str,
-    pub(crate) expires_at_ms: u64,
+pub(super) struct ToolsetCommit<'a> {
+    pub(super) context: super::pay::ToolsetPaymentContext,
+    pub(super) envelope: &'a str,
+    pub(super) nonce: &'a str,
+    pub(super) expires_at_ms: u64,
 }
 
 /// The source observation a commit hands to the rebuild, which replaces it
 /// with the account it reads.
-pub(crate) fn placeholder_source(intent: &ClassicIntent) -> AccountObservation {
+pub(super) fn placeholder_source(intent: &ClassicIntent) -> AccountObservation {
     AccountObservation {
         account_id: intent.base().source().to_owned(),
         sequence: 0,
@@ -126,7 +126,7 @@ impl WalletServer {
     ///
     /// The call's whole answer: the client and probe refusals, and the
     /// lookup's.
-    pub(crate) async fn canonical_entry(
+    pub(super) async fn canonical_entry(
         &self,
         guard: &MainnetWriteGuard<'_>,
         business_id: BusinessId,
@@ -187,7 +187,7 @@ impl WalletServer {
     /// submission's refusals. After the preceding restriction, source and fee
     /// checks pass, a rebuilt field differing from stored intent renders
     /// `simulation.divergence`.
-    pub(crate) async fn canonical_commit(
+    pub(super) async fn canonical_commit(
         &self,
         guard: &MainnetWriteGuard<'_>,
         client: &stellar_agent_network::StellarRpcClient,

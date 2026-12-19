@@ -1352,7 +1352,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_claim`].
-    pub(crate) async fn invoke_stellar_claim(
+    pub(super) async fn invoke_stellar_claim(
         &self,
         args: StellarClaimArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

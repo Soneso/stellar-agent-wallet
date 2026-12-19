@@ -418,7 +418,7 @@ fn memo_json(memo: &Memo) -> serde_json::Value {
 /// Returns `invalid asset: <code>` for an unparseable descriptor, with the
 /// base-account reason appended for a muxed issuer, and the
 /// refusals of [`resolve_payment_amount`] for the amount.
-pub(crate) fn parse_asset_and_amount(
+pub(super) fn parse_asset_and_amount(
     asset: &str,
     amount: Option<String>,
     amount_in_stroops: Option<String>,
@@ -444,7 +444,7 @@ pub(crate) fn parse_asset_and_amount(
 /// `destination` then refuses with
 /// `validation.contract_payment_memo_unsupported` when `memo` is set, and
 /// otherwise with `validation.contract_payment_unavailable`.
-pub(crate) fn contract_payment_refusal(
+pub(super) fn contract_payment_refusal(
     chain: stellar_agent_core::profile::caip2::Caip2,
     destination: &str,
     memo: bool,
@@ -634,7 +634,7 @@ pub(crate) struct PreparedPaymentNonce {
 /// The preparation evaluates the outer rule strictly in its routed frame and
 /// keeps this outcome as a constraint. It conveys no signing authority;
 /// commit resolves its own grant.
-pub(crate) struct ToolsetPreparationContext {
+pub(super) struct ToolsetPreparationContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) outer: Option<DispatchOutcome>,
@@ -648,16 +648,14 @@ pub(crate) struct ToolsetPreparationContext {
 /// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
 /// its own strict outer evaluation. The public dispatcher builds one only
 /// from a verified `Resolved` outcome.
-pub(crate) struct ToolsetPaymentContext {
+pub(super) struct ToolsetPaymentContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) grant: Box<stellar_agent_toolsets_runtime::VerifiedToolsetGrant>,
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-pub(super) fn approval_storage_error(
-    error: impl std::error::Error + Send + Sync + 'static,
-) -> ApprovalError {
+fn approval_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> ApprovalError {
     let source = std::io::Error::other(error);
     ApprovalError::Io {
         kind: source.kind(),
@@ -680,7 +678,7 @@ impl WalletServer {
         clippy::too_many_arguments,
         reason = "the operation and signed interval bind recovery"
     )]
-    pub(crate) fn persist_pay_pending_approval(
+    pub(super) fn persist_pay_pending_approval(
         &self,
         envelope_xdr: &str,
         created_at_ms: u64,
@@ -1313,7 +1311,7 @@ impl WalletServer {
 
     /// Prepares through the ordinary payment gates, composing the verified
     /// proposal route's outer rule before exposing consent or a nonce.
-    pub(crate) async fn stellar_pay_impl(
+    pub(super) async fn stellar_pay_impl(
         &self,
         args: StellarPayArgs,
         toolset: Option<ToolsetPreparationContext>,
@@ -2075,7 +2073,7 @@ impl WalletServer {
     /// authority, the nonce, signing, and submission still run; outer
     /// composition, queueing, and the lease do not.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn stellar_pay_commit_impl(
+    pub(super) async fn stellar_pay_commit_impl(
         &self,
         args: StellarPayCommitArgs,
         mut toolset: Option<ToolsetPaymentContext>,

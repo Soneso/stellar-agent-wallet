@@ -21,7 +21,7 @@ impl WalletServer {
     /// binding refuses with `auth.enrolled_identity_unusable`, then the audit pre-flight
     /// refuses with its `audit.*` code. These checks read profile files and the
     /// identity record and audit chain key only, never the signing key.
-    pub(crate) fn message_signing_preflight(
+    pub(super) fn message_signing_preflight(
         &self,
     ) -> Result<Arc<Mutex<AuditWriter>>, CallToolResult> {
         if self.profile.is_overlaid("mcp_signer_default") {
@@ -61,7 +61,7 @@ impl WalletServer {
 ///
 /// The row carries the redacted hex SEP-53 digest of `message` and the redacted
 /// signer, never the message or the signature.
-pub(crate) fn message_signed_row(
+pub(super) fn message_signed_row(
     tool: &'static str,
     chain_id: &str,
     message: &[u8],

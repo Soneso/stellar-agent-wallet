@@ -63,14 +63,14 @@ use crate::tools::common::{
 };
 
 /// The audit legs and window admissions of an allowed transaction.
-pub(crate) struct Sep43Effects {
+pub(super) struct Sep43Effects {
     /// Audit legs of every allowed payment leg, in operation order.
-    pub legs: Vec<ValueLegRecord>,
+    pub(super) legs: Vec<ValueLegRecord>,
     admissions: Vec<(ToolDescriptor, ValueClass)>,
     /// The verified approval nonce the signature spends.
-    pub approval_nonce: Option<String>,
+    pub(super) approval_nonce: Option<String>,
     /// `RequireApproval` exactly when an approval was verified.
-    pub decision: PolicyDecision,
+    pub(super) decision: PolicyDecision,
 }
 
 /// A transaction the approval surfaces show, with the fields its pending
@@ -338,7 +338,7 @@ impl WalletServer {
     /// Business refusals for invalid envelopes, refused or unopted effects,
     /// fee caps, account reads, payment-rule decisions and approval proofs;
     /// protocol errors for registry, argument and approval-store faults.
-    pub(crate) async fn sep43_effects_gate(
+    pub(super) async fn sep43_effects_gate(
         &self,
         tool: &'static str,
         transaction_xdr: &str,
@@ -471,7 +471,7 @@ impl WalletServer {
     /// when `address` is not the profile signer's G-strkey; business
     /// refusals for unopted calls, account reads and pay-rule decisions;
     /// protocol errors for registry and argument faults.
-    pub(crate) async fn sep43_auth_entry_gate(
+    pub(super) async fn sep43_auth_entry_gate(
         &self,
         tool: &'static str,
         preimage_xdr: &str,
@@ -913,7 +913,7 @@ impl WalletServer {
     /// `policy.approval_required`, a live rejection `policy.approval_rejected`,
     /// and consumption `policy.approval_consumed`. An unavailable protected
     /// record refuses with `approval.spent_record_unavailable`.
-    pub(crate) fn sep43_spend_approval(
+    pub(super) fn sep43_spend_approval(
         &self,
         nonce: &str,
         signed_xdr: &str,
@@ -982,7 +982,7 @@ impl WalletServer {
     ///
     /// A limit denial keeps its policy code; every other store failure
     /// refuses with `policy.engine_required`. A refused batch records nothing.
-    pub(crate) fn sep43_admit(&self, effects: &Sep43Effects) -> Result<(), CallToolResult> {
+    pub(super) fn sep43_admit(&self, effects: &Sep43Effects) -> Result<(), CallToolResult> {
         record_authorized_window_states(
             self.policy_engine.as_ref(),
             &effects.admissions,

@@ -5,12 +5,12 @@
 //!
 //! # Module layout
 //!
-//! - [`server`] — `WalletServer` struct, `new()`, `ServerHandler` impl, and
-//!   back-compat re-exports for all public argument types and resource helpers.
-//! - [`transport`] — `BoundedStdioTransport`, the `build_server` / `serve`
+//! - [`server`]: `WalletServer` struct, `new()`, `ServerHandler` impl, and
+//!   re-exports of selected tool types and the usage resource generator.
+//! - [`transport`]: `BoundedStdioTransport`, the `build_server` / `serve`
 //!   startup seam, and the `run()` async entry point that composes them.
-//! - `resources` — MCP resource content generators (`usage_md_content`).
-//! - `tools` — per-family tool implementations (see `tools/mod.rs` for the
+//! - `resources`: MCP resource content generators (`usage_md_content`).
+//! - `tools`: per-family tool implementations (see `tools/mod.rs` for the
 //!   authoritative family list); e.g. `tools::balances`, `tools::pay`,
 //!   `tools::sep43_*`, `tools::x402_*`, `tools::toolsets`, and others.
 //!   `tools::common` provides shared constants, `ToolCatalogueAdapter`,
@@ -76,7 +76,7 @@ pub(crate) mod sequence_floor;
 
 /// MCP tool implementations organised by tool family.
 ///
-/// Crate-internal: every public type defined here is re-exported by
-/// [`server`] via `pub use crate::tools::<family>::...` for back-compat with
-/// existing tests that import via `stellar_agent_mcp::server::*`.
+/// [`server`] re-exports selected tool argument and rule grammar types, the
+/// trustline cap, the duplicate-registration checker, and the usage resource
+/// generator for callers and integration tests using `stellar_agent_mcp::server`.
 pub(crate) mod tools;

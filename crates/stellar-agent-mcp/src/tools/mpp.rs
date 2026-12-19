@@ -40,47 +40,47 @@ use crate::{
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppPrepareArgs {
+struct MppPrepareArgs {
     /// Active profile name; must match the server profile.
-    pub profile: String,
+    profile: String,
     /// Tagged HTTP or native MCP challenge and exact request context.
-    pub challenge: ChallengeInput,
+    challenge: ChallengeInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppCommitArgs {
+struct MppCommitArgs {
     /// Opaque identifier returned by prepare.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Base64url process-bound commit nonce returned by prepare.
-    pub nonce: String,
+    nonce: String,
     /// Nonce expiry returned by prepare, in Unix milliseconds.
-    pub expires_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReceiptArgs {
+struct MppReceiptArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Tagged HTTP or MCP receipt value.
-    pub receipt: ReceiptInput,
+    receipt: ReceiptInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReconcileArgs {
+struct MppReconcileArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
     /// Strict lowercase 64-hex transaction hash.
-    pub transaction_hash: String,
+    transaction_hash: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppStatusArgs {
+struct MppStatusArgs {
     /// Opaque authorization identifier.
-    pub authorization_id: String,
+    authorization_id: String,
 }
 
 #[mcp_tool_router]
@@ -99,7 +99,7 @@ impl WalletServer {
         description = "Validate an HTTP or MCP Payment challenge, simulate a sponsored Stellar testnet charge, evaluate policy, and durably return an authorization preview plus commit nonce. Never signs or returns a credential.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_charge_prepare(
+    async fn stellar_mpp_charge_prepare(
         &self,
         Parameters(args): Parameters<MppPrepareArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -270,7 +270,7 @@ impl WalletServer {
         description = "Commit a previously prepared sponsored MPP charge using only its authorization ID and process-bound nonce. Reloads exact terms, verifies approval, re-evaluates policy, signs, re-simulates, audits, and returns one credential.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
-    pub async fn stellar_mpp_charge_commit(
+    async fn stellar_mpp_charge_commit(
         &self,
         Parameters(args): Parameters<MppCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -536,7 +536,7 @@ impl WalletServer {
         description = "Validate and durably record a trusted-host MPP receipt. This records host observation only and does not claim ledger settlement.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_record_receipt(
+    async fn stellar_mpp_record_receipt(
         &self,
         Parameters(args): Parameters<MppReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -601,7 +601,7 @@ impl WalletServer {
         description = "Fetch a final Stellar testnet transaction, verify direct or fee-bump envelope semantics against a stored MPP authorization, and record settled or failed ledger outcome.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_reconcile_transaction(
+    async fn stellar_mpp_reconcile_transaction(
         &self,
         Parameters(args): Parameters<MppReconcileArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -664,7 +664,7 @@ impl WalletServer {
         description = "Return redacted MPP authorization, approval, policy-accounting, host-observation, and independent ledger-outcome status. Never returns challenge, receipt, XDR, reference, or credential values.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_authorization_status(
+    async fn stellar_mpp_authorization_status(
         &self,
         Parameters(args): Parameters<MppStatusArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -711,8 +711,8 @@ impl WalletServer {
 
 /// Handler-level entry points for the MPP tools, bypassing the rmcp transport.
 ///
-/// The argument types are crate-private, so an integration test outside this
-/// crate cannot name them; these take the fields instead. Gated on the
+/// The argument types are private to this module, so no caller outside it can
+/// name or pass them; these take the fields instead. Gated on the
 /// `test-helpers` feature or `#[cfg(test)]`, so no shipped binary carries them.
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {

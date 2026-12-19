@@ -268,7 +268,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as `WalletServer::stellar_balances`.
-    pub(crate) async fn invoke_stellar_balances(
+    pub(super) async fn invoke_stellar_balances(
         &self,
         args: StellarBalancesArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

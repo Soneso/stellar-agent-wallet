@@ -117,13 +117,13 @@ fn balance_fee_shared_reads_follow_dispatch() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
     for name in ["stellar_balances", "stellar_fee_stats"] {
@@ -161,7 +161,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
@@ -173,7 +173,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
 }
@@ -1383,7 +1383,7 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
     assert_calls_in_order(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) fn write_audit(",
+        "pub(super) fn write_audit(",
         &["audit_readiness(", "require_value_audit_writer("],
     );
 }
@@ -1414,7 +1414,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_resolver(",
+        "async fn route_to_gated_resolver(",
         &[
             "self.route_to_gated_commit(",
             "Some(envelope_xdr),",
@@ -1430,7 +1430,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_tool(",
+        "async fn route_to_gated_tool(",
         &[
             "\"stellar_pay_commit\" =>",
             "self.stellar_pay_commit_impl(typed, context).await",
@@ -1440,7 +1440,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "canonical_commit.rs",
         include_str!("../../src/tools/canonical_commit.rs"),
-        "pub(crate) async fn canonical_commit(",
+        "pub(super) async fn canonical_commit(",
         &[
             "build_canonical_provisional(",
             "mainnet_authority(",
@@ -1456,7 +1456,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         assert_called_between(
             "pay.rs",
             pay,
-            "pub(crate) async fn stellar_pay_commit_impl(",
+            "pub(super) async fn stellar_pay_commit_impl(",
             read,
             ".write_audit()",
             "sign_and_submit_classic(",
@@ -1465,7 +1465,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_called_between(
         "pay.rs",
         pay,
-        "pub(crate) async fn stellar_pay_commit_impl(",
+        "pub(super) async fn stellar_pay_commit_impl(",
         ".write_audit()",
         "toolset_restriction(",
         "sign_and_submit_classic(",
@@ -1473,7 +1473,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic(",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
@@ -1586,7 +1586,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     for (function, queue) in [
         ("async fn queue_toolset_payment(", "PaymentQueue::Toolset"),
         (
-            "pub(crate) async fn stellar_pay_impl(",
+            "pub(super) async fn stellar_pay_impl(",
             "PaymentQueue::Direct",
         ),
     ] {
@@ -1624,7 +1624,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
-        "pub async fn stellar_mpp_charge_commit(",
+        "async fn stellar_mpp_charge_commit(",
         "verify_pending_approval(",
         "require_value_audit_writer(",
         "lazy_signer_from_keyring(",
@@ -1641,7 +1641,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "pay.rs",
             include_str!("../../src/tools/pay.rs"),
-            "pub(crate) async fn stellar_pay_commit_impl(",
+            "pub(super) async fn stellar_pay_commit_impl(",
         ),
         (
             "claim.rs",
@@ -1685,7 +1685,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic(",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
@@ -1739,7 +1739,7 @@ fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn mainnet_authority<",
+        "pub(super) async fn mainnet_authority<",
     );
     for call in ["verify_attestation_subject_gate(", "from_decision("] {
         assert!(
@@ -1754,7 +1754,7 @@ fn classic_floor_adapters_delegate_to_one_observed_owner() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn classic_floor_source_requesting(",
+        "pub(super) async fn classic_floor_source_requesting(",
     );
     assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
     assert!(!body.contains("floor_rule_matches("));

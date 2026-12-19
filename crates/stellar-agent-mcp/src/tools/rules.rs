@@ -290,26 +290,26 @@ pub struct StellarRulesListArgs {
 
 /// A single rule's metadata, as returned by `stellar_rules_list`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct RuleListEntry {
+struct RuleListEntry {
     /// On-chain rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-visible rule name.
-    pub name: String,
+    name: String,
     /// Closed-set context-type label (`"default"`, `"call_contract"`,
     /// `"create_contract"`).
-    pub context_type_label: &'static str,
+    context_type_label: &'static str,
     /// Optional ledger sequence at which the rule expires. `None` means
     /// permanent.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Number of signers attached to the rule.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Number of policies attached to the rule.
-    pub policy_count: u32,
+    policy_count: u32,
     /// The rule's signer-set baseline in the profile's audit log: `none`
     /// (no state row; a signature under the rule refuses until one
     /// `signers list --rule-id N` records it), `v1`, `v2`, `unreadable` (an
     /// audit-log integrity error), or `unknown` (the log was not read).
-    pub baseline: String,
+    baseline: String,
 }
 
 impl From<stellar_agent_smart_account::managers::rules::ContextRuleSummary> for RuleListEntry {
@@ -328,11 +328,11 @@ impl From<stellar_agent_smart_account::managers::rules::ContextRuleSummary> for 
 
 /// Result envelope for `stellar_rules_list`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct StellarRulesListResult {
+struct StellarRulesListResult {
     /// Active rules, in ascending rule-ID order.
-    pub rules: Vec<RuleListEntry>,
+    rules: Vec<RuleListEntry>,
     /// Ledger sequence this enumeration was read as of.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
 }
 
 #[mcp_tool_router]
@@ -450,12 +450,12 @@ pub struct StellarRulesGetArgs {
 
 /// A single policy attached to a rule, with its best-effort classification.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct PolicyEntry {
+struct PolicyEntry {
     /// Policy contract C-strkey.
-    pub address: String,
+    address: String,
     /// `"threshold"`, `"spending-limit"`, or `"unknown"` (degrade-on-failure:
     /// an unidentifiable policy never fails the read).
-    pub identified_kind: String,
+    identified_kind: String,
 }
 
 /// The spending-limit budget snapshot, present only when exactly one
@@ -466,55 +466,55 @@ pub struct PolicyEntry {
 /// `in_window_spent` / `remaining_budget` are exact only as of `as_of_ledger`.
 /// The module-level rustdoc states the full caveat.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct SpendingLimitBudget {
+struct SpendingLimitBudget {
     /// The configured spending limit, in stroops, as a decimal string. A raw
     /// JSON number would lose precision above `2^53`.
-    pub spending_limit: String,
+    spending_limit: String,
     /// The rolling-window period, in ledgers.
-    pub period_ledgers: u32,
+    period_ledgers: u32,
     /// Sum of spend-history entries within the rolling window as of
     /// `as_of_ledger`, as a decimal string (see `spending_limit`).
-    pub in_window_spent: String,
+    in_window_spent: String,
     /// `max(0, spending_limit - in_window_spent)`, as a decimal string (see
     /// `spending_limit`).
-    pub remaining_budget: String,
+    remaining_budget: String,
     /// Ledger sequence the simulation observed.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
 }
 
 /// Result envelope for `stellar_rules_get`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct StellarRulesGetResult {
+struct StellarRulesGetResult {
     /// On-chain rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-visible rule name.
-    pub name: String,
+    name: String,
     /// Closed-set context-type label.
-    pub context_type_label: &'static str,
+    context_type_label: &'static str,
     /// Optional ledger sequence at which the rule expires.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Number of ledgers remaining until expiry, derived from
     /// `valid_until - as_of_ledger`. `None` when `valid_until` is `None`
     /// (permanent rule); `Some(0)` when `valid_until` is at or below
     /// `as_of_ledger`.
-    pub expires_in_ledgers: Option<u32>,
+    expires_in_ledgers: Option<u32>,
     /// Number of signers attached to the rule.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Number of policies attached to the rule.
-    pub policy_count: u32,
+    policy_count: u32,
     /// Every policy attached to the rule, with its best-effort classification.
-    pub policies: Vec<PolicyEntry>,
+    policies: Vec<PolicyEntry>,
     /// The spending-limit budget snapshot, present only when exactly one
     /// attached policy identifies as `"spending-limit"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub spending_limit: Option<SpendingLimitBudget>,
+    spending_limit: Option<SpendingLimitBudget>,
     /// Ledger sequence this read was performed as of.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
     /// The rule's signer-set baseline in the profile's audit log: `none`
     /// (no state row; a signature under the rule refuses until one
     /// `signers list --rule-id N` records it), `v1`, `v2`, `unreadable` (an
     /// audit-log integrity error), or `unknown` (the log was not read).
-    pub baseline: String,
+    baseline: String,
 }
 
 #[mcp_tool_router]
@@ -722,7 +722,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as `WalletServer::stellar_rules_list`.
-    pub(crate) async fn invoke_stellar_rules_list(
+    pub(super) async fn invoke_stellar_rules_list(
         &self,
         args: StellarRulesListArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -734,7 +734,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as `WalletServer::stellar_rules_get`.
-    pub(crate) async fn invoke_stellar_rules_get(
+    pub(super) async fn invoke_stellar_rules_get(
         &self,
         args: StellarRulesGetArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

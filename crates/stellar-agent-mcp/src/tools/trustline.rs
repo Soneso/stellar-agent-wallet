@@ -371,7 +371,7 @@ impl WalletServer {
     /// trustline-field validation failure from
     /// [`PendingApproval::new_trustline_pending`], or when staging fails.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn trustline_pending_entry(
+    fn trustline_pending_entry(
         envelope_xdr: &str,
         from_account: &str,
         summary_asset_code: &str,
@@ -536,7 +536,7 @@ impl WalletServer {
     /// Returns a string error on any I/O, store-lock, clock, or trustline-field
     /// validation failure from [`PendingApproval::new_trustline_pending`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn persist_trustline_pending_approval(
+    pub(super) fn persist_trustline_pending_approval(
         &self,
         envelope_xdr: &str,
         from_account: &str,

@@ -266,7 +266,7 @@ impl WalletServer {
         clippy::too_many_arguments,
         reason = "approval binds the simulated payment and its policy request"
     )]
-    pub(crate) fn persist_send_pending_approval(
+    pub(super) fn persist_send_pending_approval(
         &self,
         envelope_xdr: &str,
         summary_destination: &str,
@@ -307,7 +307,7 @@ impl WalletServer {
         clippy::too_many_arguments,
         reason = "approval binds the simulated payment and its policy request"
     )]
-    pub(crate) fn send_pending_entry(
+    fn send_pending_entry(
         envelope_xdr: &str,
         summary_destination: &str,
         summary_asset: &str,

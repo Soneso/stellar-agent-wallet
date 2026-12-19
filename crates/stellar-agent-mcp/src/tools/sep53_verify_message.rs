@@ -37,27 +37,27 @@ use crate::server::WalletServer;
 ///   the profile. Verification itself does not depend on the chain.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep53VerifyMessageArgs {
+struct Sep53VerifyMessageArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
     /// Required for dispatch-gate compatibility even though SEP-53 message
     /// verification is chain-agnostic.
-    pub chain_id: String,
+    chain_id: String,
 
     /// The original message in the same encoding used when signing.
-    pub message: String,
+    message: String,
 
     /// Message encoding: `"utf8"` (default) or `"base64"`.
     ///
     /// Must match the encoding used when calling `stellar_sep53_sign_message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_encoding: Option<String>,
+    message_encoding: Option<String>,
 
     /// Standard base64-encoded 64-byte ed25519 signature to verify.
-    pub signature: String,
+    signature: String,
 
     /// G-strkey of the public key to verify the signature against.
-    pub public_key: String,
+    public_key: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -205,7 +205,7 @@ impl WalletServer {
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 impl WalletServer {
     /// Calls `stellar_sep53_verify_message` with the given args, bypassing the
     /// rmcp transport.
@@ -222,9 +222,8 @@ impl WalletServer {
     ///
     /// # Feature gate
     ///
-    /// Gated on the `test-helpers` feature or `#[cfg(test)]`.
-    #[doc(hidden)]
-    pub async fn call_stellar_sep53_verify_message(
+    /// Available in unit tests.
+    async fn call_stellar_sep53_verify_message(
         &self,
         args: Sep53VerifyMessageArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

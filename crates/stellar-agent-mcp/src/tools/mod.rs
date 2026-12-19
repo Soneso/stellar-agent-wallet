@@ -36,29 +36,29 @@
 
 // Shared decimal-string parse helpers for i128 DeFi tool args (dex, vault)
 // and i64/u64 stroop wire fields (pay, trustline, create_account, toolsets).
-pub(crate) mod amount_wire;
+mod amount_wire;
 mod approval_spent;
 pub(crate) mod approval_status;
 pub(crate) mod balances;
-pub(crate) mod business_entry;
-pub(crate) mod canonical_commit;
+mod business_entry;
+mod canonical_commit;
 pub(crate) mod common;
 pub(crate) mod create_account;
 pub(crate) mod fee_stats;
 pub(crate) mod friendbot;
-pub(crate) mod message_signing;
+mod message_signing;
 pub(crate) mod mpp;
 pub(crate) mod pay;
-pub(crate) mod sep43_effects;
+mod sep43_effects;
 pub(crate) mod sep43_get_address;
 pub(crate) mod sep43_get_network;
 pub(crate) mod sep43_sign_and_submit_transaction;
 pub(crate) mod sep43_sign_auth_entry;
 pub(crate) mod sep43_sign_message;
 pub(crate) mod sep43_sign_transaction;
-pub(crate) mod submission_record;
+mod submission_record;
 pub(crate) mod transaction_status;
-pub(crate) mod value_audit;
+mod value_audit;
 // x402 Exact Stellar payment scheme MCP tools.
 pub(crate) mod x402_create_payment;
 pub(crate) mod x402_parse_receipt;
@@ -123,4 +123,4 @@ pub(crate) mod identity_fixture;
 mod message_signing_tests;
 
 /// Read-only retained intent view.
-pub mod signed_intents;
+mod signed_intents;

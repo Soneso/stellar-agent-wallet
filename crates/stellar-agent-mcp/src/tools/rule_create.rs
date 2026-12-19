@@ -1130,7 +1130,7 @@ impl WalletServer {
     /// Commits only an authenticated stored proposal, under either policy outcome.
     /// The shared workflow checks identity and orders preflight, spending and install.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn stellar_rule_create_commit_impl(
+    async fn stellar_rule_create_commit_impl(
         &self,
         args: StellarRuleCreateCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -1647,7 +1647,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_rule_create`].
-    pub(crate) async fn invoke_stellar_rule_create(
+    pub(super) async fn invoke_stellar_rule_create(
         &self,
         args: StellarRuleCreateArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -1663,7 +1663,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_rule_create_commit`].
-    pub(crate) async fn invoke_stellar_rule_create_commit_toolset_gated(
+    pub(super) async fn invoke_stellar_rule_create_commit_toolset_gated(
         &self,
         args: StellarRuleCreateCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

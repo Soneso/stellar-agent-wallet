@@ -18,7 +18,7 @@
 //! `f64` cannot represent an `i64` stroop amount exactly once it exceeds
 //! `2^53`, so a caller re-deriving these fields from a raw
 //! `serde_json::Value` MUST tolerate both the string form and a legacy
-//! number (see `stellar_agent_mcp::tools::amount_wire::value_as_stroops_i64`
+//! number (see [`crate::wire_stroops::value_as_stroops_i64`]
 //! for the tolerant reader). `total_fee_stroops` is the one exception: it is
 //! always a JSON number. That field never crosses the MCP wire on its own
 //! (it is an internal-only value consumed exclusively by the same-process
