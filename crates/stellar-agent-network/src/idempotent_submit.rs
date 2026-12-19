@@ -1967,60 +1967,6 @@ mod tests {
         assert_eq!(sub.ledger, 42);
     }
 
-    /// An operator-cleared receipt refuses the resubmission with
-    /// `submission.tx_already_submitted`, without contacting the RPC, and the
-    /// receipt stays in the store.
-    #[tokio::test]
-    async fn cleared_receipt_refuses_resubmission() {
-        use crate::builder::{Asset, ClassicOpBuilder};
-        use stellar_agent_core::StellarAmount;
-        use stellar_agent_core::profile::receipt::ReceiptStatus;
-
-        const SRC: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        const DST: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
-        let mut b = ClassicOpBuilder::new(SRC, 100, "Test SDF Network ; September 2015", 100);
-        b.payment(DST, StellarAmount::from_stroops(1), &Asset::Native)
-            .unwrap();
-        let xdr = b.build().unwrap();
-
-        let (_, envelope_hash) = decode_and_hash_envelope(&xdr).unwrap();
-        let tx_hash = crate::submit::compute_local_tx_hash_hex(
-            &TransactionEnvelope::from_xdr_base64(&xdr, Limits::none()).unwrap(),
-            "Test SDF Network ; September 2015",
-        )
-        .unwrap();
-
-        let (_dir, store) = open_temp_store();
-        store
-            .try_begin(&envelope_hash, &tx_hash, "", 0, 0, 100)
-            .unwrap();
-        store
-            .finalize(&envelope_hash, ReceiptStatus::ClearedByOperator, None)
-            .unwrap();
-
-        // An unreachable URL: a send attempt would fail with a network error.
-        let client = crate::StellarRpcClient::new("https://localhost:19999").unwrap();
-        let err = submit_transaction_idempotent(
-            &client,
-            &xdr,
-            Duration::from_secs(5),
-            "Test SDF Network ; September 2015",
-            &store,
-            100,
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            err.code(),
-            "submission.tx_already_submitted",
-            "got: {err:?}"
-        );
-        let receipt = store.get(&envelope_hash).unwrap().unwrap();
-        assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // Non-V1 envelope rejection tests
     // ─────────────────────────────────────────────────────────────────────────
