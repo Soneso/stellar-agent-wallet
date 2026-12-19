@@ -1434,7 +1434,7 @@ impl WalletServer {
         Self::new_with_selection_inner(profile, Some(policy_dir), None, &[])
     }
 
-    /// Overrides the approval-store directory used by [`verify_attestation_gate`].
+    /// Overrides the approval-store directory used by the attestation gate.
     ///
     /// In production `verify_attestation_gate` resolves the directory via
     /// `stellar_agent_core::profile::schema::default_approval_dir()`, which

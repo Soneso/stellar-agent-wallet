@@ -1383,7 +1383,7 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
     assert_calls_in_order(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) fn write_audit(",
+        "pub(super) fn write_audit(",
         &["audit_readiness(", "require_value_audit_writer("],
     );
 }
@@ -1739,7 +1739,7 @@ fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn mainnet_authority<",
+        "pub(super) async fn mainnet_authority<",
     );
     for call in ["verify_attestation_subject_gate(", "from_decision("] {
         assert!(
@@ -1754,7 +1754,7 @@ fn classic_floor_adapters_delegate_to_one_observed_owner() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn classic_floor_source_requesting(",
+        "pub(super) async fn classic_floor_source_requesting(",
     );
     assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
     assert!(!body.contains("floor_rule_matches("));
