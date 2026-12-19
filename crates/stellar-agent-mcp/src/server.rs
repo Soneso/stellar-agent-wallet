@@ -1299,10 +1299,7 @@ impl WalletServer {
     /// on the protection requirements of [`Self::security_profile`], the
     /// profile the security checks read, so a protected testnet profile keeps
     /// refusing even if the file changes or disappears on disk.
-    pub(crate) fn halt_refusal_for_tool(
-        &self,
-        tool_name: &str,
-    ) -> Option<rmcp::model::CallToolResult> {
+    fn halt_refusal_for_tool(&self, tool_name: &str) -> Option<rmcp::model::CallToolResult> {
         if !halt_check_applies(self.tool_registry.get(tool_name)) {
             return None;
         }
@@ -1844,10 +1841,10 @@ impl ServerHandler for WalletServer {
 
 /// Startup proofs borrowed for one admitted mainnet action.
 pub(crate) struct MainnetWriteGuard<'a> {
-    pub context: &'a stellar_agent_network::MainnetWriteContext,
-    pub policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
-    pub enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
-    pub profiles_dir: &'a Path,
+    pub(crate) context: &'a stellar_agent_network::MainnetWriteContext,
+    pub(crate) policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    pub(crate) enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
+    profiles_dir: &'a Path,
 }
 
 impl WalletServer {

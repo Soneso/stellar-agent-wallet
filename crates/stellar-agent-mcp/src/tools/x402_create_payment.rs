@@ -1241,7 +1241,7 @@ fn live_attested_x402_entry(
 }
 
 /// Spends one live approval before its signed authorization leaves the wallet.
-pub(super) fn spend_x402_approval(
+fn spend_x402_approval(
     server: &WalletServer,
     nonce: &str,
     governing_ttl_ms: u64,
@@ -1383,7 +1383,7 @@ fn x402_pre_sign_guard(
 }
 
 /// Revalidates the proof after payment preparation without spending it.
-pub(super) fn x402_pre_sign_check(
+fn x402_pre_sign_check(
     server: &WalletServer,
     proof: &X402ApprovalProof,
 ) -> Result<(), CallToolResult> {
@@ -1710,7 +1710,7 @@ pub(super) fn transmitted_authorization(signature_expiration_ledger: Option<u32>
 /// "payment withheld" followed by `withheld` and ends with the sentence of
 /// [`transmitted_authorization`] for `transmitted`.
 #[cfg(feature = "mainnet-write")]
-pub(super) fn terminal_approval_error(
+fn terminal_approval_error(
     error: &stellar_agent_core::WalletError,
     withheld: &str,
     transmitted: Option<u32>,

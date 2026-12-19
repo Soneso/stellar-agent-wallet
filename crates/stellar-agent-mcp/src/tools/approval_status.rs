@@ -20,9 +20,9 @@ use crate::server::WalletServer;
 /// Selects the existing public approval nonce in the active profile.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct ApprovalStatusArgs {
+struct ApprovalStatusArgs {
     /// The approval nonce returned during preparation.
-    pub approval_id: String,
+    approval_id: String,
 }
 
 #[mcp_tool_router]

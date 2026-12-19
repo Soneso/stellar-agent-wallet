@@ -45,12 +45,12 @@ use crate::server::WalletServer;
 ///   parameter presence alone).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep7ParseUriArgs {
+pub(super) struct Sep7ParseUriArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    chain_id: String,
 
     /// The `web+stellar:` URI to parse.
-    pub uri: String,
+    uri: String,
 
     /// Whether to perform live origin_domain signature verification.
     ///
@@ -59,7 +59,7 @@ pub struct Sep7ParseUriArgs {
     ///
     /// When `false`, only structural parsing is performed (no network I/O).
     #[serde(default = "default_verify_origin")]
-    pub verify_origin: bool,
+    verify_origin: bool,
 }
 
 fn default_verify_origin() -> bool {
@@ -252,7 +252,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_sep7_parse_uri`].
-    pub(crate) async fn invoke_stellar_sep7_parse_uri(
+    pub(super) async fn invoke_stellar_sep7_parse_uri(
         &self,
         args: Sep7ParseUriArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

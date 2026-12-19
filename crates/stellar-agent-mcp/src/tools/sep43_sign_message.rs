@@ -31,26 +31,26 @@ use crate::server::WalletServer;
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    chain_id: String,
 
     /// UTF-8 message string to sign.
     ///
     /// Must be non-empty. Signed with the SEP-53 prefixed digest
     /// `SHA-256("Stellar Signed Message:\n" ‖ message)`.
-    pub message: String,
+    message: String,
 
     /// Optional network passphrase; if provided, must match the active profile.
     ///
     /// Acts as a caller-intent validation gate. The passphrase is not mixed into
     /// the signed bytes; message signing is network-independent per SEP-43 v1.2.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_passphrase: Option<String>,
+    network_passphrase: Option<String>,
 
     /// Optional signer address (G-strkey).
     ///
     /// If provided, must match the active signer enrolled in the profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
+    address: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

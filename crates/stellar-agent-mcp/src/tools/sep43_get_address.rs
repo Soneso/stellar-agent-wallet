@@ -34,7 +34,7 @@ use crate::server::WalletServer;
 /// to deserialise that correctly.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep43GetAddressArgs {
+struct Sep43GetAddressArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
     /// Optional per SEP-43 `getAddress` chain-agnostic semantics
@@ -42,7 +42,7 @@ pub struct Sep43GetAddressArgs {
     /// used.  When `Some`, must match the chain configured in the active
     /// profile.
     #[serde(default)]
-    pub chain_id: Option<String>,
+    chain_id: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -4924,7 +4924,6 @@ dependencies = [
  "stellar-agent-x402",
  "stellar-agent-x402-identity",
  "stellar-agent-xdr-limits",
- "stellar-baselib",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "tempfile",

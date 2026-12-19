@@ -54,38 +54,38 @@ use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_ser
 /// is FORBIDDEN without a dedicated security re-review.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep24InteractiveUrlArgs {
+struct Sep24InteractiveUrlArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    chain_id: String,
 
     /// The anchor domain to resolve `TRANSFER_SERVER_SEP0024` from (e.g.
     /// `"testanchor.stellar.org"`).
     ///
     /// Takes precedence if `transfer_server_sep0024` is also given.
     #[serde(default)]
-    pub anchor_domain: Option<String>,
+    anchor_domain: Option<String>,
 
     /// A directly-supplied `TRANSFER_SERVER_SEP0024` URL (HTTPS required).
     ///
     /// Used when `anchor_domain` is omitted.
     #[serde(default)]
-    pub transfer_server_sep0024: Option<String>,
+    transfer_server_sep0024: Option<String>,
 
     /// The operation type: `"deposit"` or `"withdraw"`.
-    pub operation: String,
+    operation: String,
 
     /// The Stellar asset code (required).
-    pub asset_code: String,
+    asset_code: String,
 
     /// The Stellar asset issuer G-strkey (optional).
     #[serde(default)]
-    pub asset_issuer: Option<String>,
+    asset_issuer: Option<String>,
 
     /// The classic, contract, or muxed account ID (optional).
     ///
     /// Per `sep-0024.md:527`.
     #[serde(default)]
-    pub account: Option<String>,
+    account: Option<String>,
 
     /// Optional pre-fill hint for the anchor's interactive UI.
     ///
@@ -106,11 +106,11 @@ pub struct Sep24InteractiveUrlArgs {
     /// [`stellar_agent_core::amount::McpAmountArgument`] (which forces 7-decimal
     /// XLM semantics).
     #[serde(default)]
-    pub deposit_hint: Option<AnchorAmount>,
+    deposit_hint: Option<AnchorAmount>,
 
     /// The language code (optional, RFC 4646).
     #[serde(default)]
-    pub lang: Option<String>,
+    lang: Option<String>,
 
     /// Whether the client supports receiving deposit transactions as a
     /// claimable balance (optional).
@@ -119,12 +119,12 @@ pub struct Sep24InteractiveUrlArgs {
     ///
     /// Per `sep-0024.md:533`.
     #[serde(default)]
-    pub claimable_balances_ok: Option<bool>,
+    claimable_balances_ok: Option<bool>,
 
     /// SEP-10 or SEP-45 Bearer JWT obtained from the anchor's web-auth flow.
     ///
     /// Required for authenticated anchor endpoints.  Never logged.
-    pub jwt: String,
+    jwt: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

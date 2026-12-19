@@ -227,7 +227,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_sep48_preview_invocation`].
-    pub(crate) async fn invoke_stellar_sep48_preview_invocation(
+    pub(super) async fn invoke_stellar_sep48_preview_invocation(
         &self,
         args: Sep48PreviewInvocationArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

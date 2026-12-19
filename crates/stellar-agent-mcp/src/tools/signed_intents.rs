@@ -12,7 +12,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 /// Arguments for the active profile's retained intent view.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct SignedIntentsArgs {}
+struct SignedIntentsArgs {}
 
 #[mcp_tool_router]
 #[tool_router(router = signed_intents_tool_router, vis = "pub(crate)")]

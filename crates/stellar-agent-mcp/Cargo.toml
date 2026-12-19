@@ -220,11 +220,6 @@ stellar-strkey             = { workspace = true }
 stellar-xdr                = { workspace = true }
 # SHA-256 for HashIdPreimage construction in the x402 / claim testnet
 # acceptance tests.
-# Construct CreateClaimableBalance transactions directly in the claim testnet
-# acceptance test; production code has no balance-creation path (only
-# ClaimClaimableBalance, via ClassicOpBuilder), so the test builds the
-# fixture with stellar-baselib.
-stellar-baselib            = { workspace = true }
 
 # The pseudoconsole host of the Windows console-event tests: pipes,
 # `CreatePseudoConsole` and `ClosePseudoConsole`, process creation, and

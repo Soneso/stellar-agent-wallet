@@ -46,16 +46,16 @@ use crate::server::WalletServer;
 /// without a dedicated security re-review.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep6DepositInfoArgs {
+struct Sep6DepositInfoArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    chain_id: String,
 
     /// The anchor domain to resolve `TRANSFER_SERVER` from (e.g.
     /// `"testanchor.stellar.org"`).
     ///
     /// Takes precedence if `transfer_server` is also given.
     #[serde(default)]
-    pub anchor_domain: Option<String>,
+    anchor_domain: Option<String>,
 
     /// A directly-supplied `TRANSFER_SERVER` URL (HTTPS required).
     ///
@@ -65,16 +65,16 @@ pub struct Sep6DepositInfoArgs {
     ///
     /// Used when `anchor_domain` is omitted.
     #[serde(default)]
-    pub transfer_server: Option<String>,
+    transfer_server: Option<String>,
 
     /// Optional asset code filter.  If supplied, passed as `?asset_code=` to
     /// the anchor's `/info` endpoint.
     #[serde(default)]
-    pub asset_code: Option<String>,
+    asset_code: Option<String>,
 
     /// Optional language code (RFC 4646).  Defaults to `"en"` if absent.
     #[serde(default)]
-    pub lang: Option<String>,
+    lang: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -263,7 +263,7 @@ fn serialize_asset_map(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Error mapping (pub(crate) for reuse by sep24_interactive_url)
+// Error mapping shared with sep24_interactive_url
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Maps [`AnchorError`] to a wire-safe (dotted code, detail) pair.
@@ -271,7 +271,7 @@ fn serialize_asset_map(
 /// The code is in the `anchor.*` namespace, matching the dotted wire-code
 /// taxonomy every other normalised tool uses. URLs are redacted to
 /// authority-only.
-pub(crate) fn anchor_error_to_wire(
+pub(super) fn anchor_error_to_wire(
     err: &stellar_agent_anchor::AnchorError,
 ) -> (&'static str, String) {
     use stellar_agent_anchor::AnchorError;

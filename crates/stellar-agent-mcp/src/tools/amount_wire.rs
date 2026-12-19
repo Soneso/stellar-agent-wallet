@@ -45,7 +45,7 @@ use rmcp::ErrorData;
 /// form when `s` is not a valid decimal `i128`. The message never repeats
 /// `s`, because a refused argument can hold a secret pasted into the wrong
 /// field.
-pub(crate) fn parse_i128_field(field: &str, s: &str) -> Result<i128, ErrorData> {
+pub(super) fn parse_i128_field(field: &str, s: &str) -> Result<i128, ErrorData> {
     s.parse::<i128>()
         .map_err(|_| ErrorData::invalid_params(format!("{field}: not a valid decimal i128"), None))
 }
@@ -61,7 +61,7 @@ pub(crate) fn parse_i128_field(field: &str, s: &str) -> Result<i128, ErrorData> 
 ///
 /// Returns `rmcp::ErrorData::invalid_params` as described in
 /// [`parse_i128_field`], with the field name suffixed by the failing index.
-pub(crate) fn parse_i128_vec_field(field: &str, v: &[String]) -> Result<Vec<i128>, ErrorData> {
+pub(super) fn parse_i128_vec_field(field: &str, v: &[String]) -> Result<Vec<i128>, ErrorData> {
     v.iter()
         .enumerate()
         .map(|(idx, s)| parse_i128_field(&format!("{field}[{idx}]"), s))
@@ -84,7 +84,7 @@ pub(crate) fn parse_i128_vec_field(field: &str, v: &[String]) -> Result<Vec<i128
 ///
 /// Returns `rmcp::ErrorData::invalid_params` naming `field` and the expected
 /// form when `s` is not a valid decimal `i64`; the message never repeats `s`.
-pub(crate) fn parse_stroops_i64_field(field: &str, s: &str) -> Result<i64, ErrorData> {
+fn parse_stroops_i64_field(field: &str, s: &str) -> Result<i64, ErrorData> {
     s.parse::<i64>().map_err(|_| {
         ErrorData::invalid_params(format!("{field}: not a valid decimal i64 (stroops)"), None)
     })
@@ -97,7 +97,7 @@ pub(crate) fn parse_stroops_i64_field(field: &str, s: &str) -> Result<i64, Error
 ///
 /// Returns the same error as [`parse_stroops_i64_field`] when `s` is
 /// `Some` and not a valid decimal `i64`.
-pub(crate) fn parse_stroops_i64_opt_field(
+pub(super) fn parse_stroops_i64_opt_field(
     field: &str,
     s: Option<&str>,
 ) -> Result<Option<i64>, ErrorData> {
@@ -117,7 +117,7 @@ pub(crate) fn parse_stroops_i64_opt_field(
 /// Returns `rmcp::ErrorData::invalid_params` naming `field` and the expected
 /// form when `s` is not a valid non-negative decimal `u64`; the message never
 /// repeats `s`.
-pub(crate) fn parse_stroops_u64_field(field: &str, s: &str) -> Result<u64, ErrorData> {
+pub(super) fn parse_stroops_u64_field(field: &str, s: &str) -> Result<u64, ErrorData> {
     s.parse::<u64>().map_err(|_| {
         ErrorData::invalid_params(
             format!("{field}: not a valid non-negative decimal u64 (stroops)"),

@@ -95,7 +95,7 @@ impl SequenceFloorTracker {
     ///
     /// Only ever advances the floor: an out-of-order or duplicate record can
     /// never regress a higher value already recorded for the same account.
-    pub(crate) fn record_confirmed(&mut self, account_id: &str, consumed_sequence: i64) {
+    fn record_confirmed(&mut self, account_id: &str, consumed_sequence: i64) {
         if let Some(existing) = self.floors.get_mut(account_id) {
             if consumed_sequence > *existing {
                 *existing = consumed_sequence;
@@ -113,7 +113,7 @@ impl SequenceFloorTracker {
 
     /// Returns the tracked floor for `account_id`, if this process has
     /// recorded a confirmed submit for it.
-    pub(crate) fn floor(&self, account_id: &str) -> Option<i64> {
+    fn floor(&self, account_id: &str) -> Option<i64> {
         self.floors.get(account_id).copied()
     }
 

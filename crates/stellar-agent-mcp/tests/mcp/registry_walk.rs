@@ -117,7 +117,7 @@ fn balance_fee_shared_reads_follow_dispatch() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
@@ -161,7 +161,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
@@ -1456,7 +1456,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         assert_called_between(
             "pay.rs",
             pay,
-            "pub(crate) async fn stellar_pay_commit_impl(",
+            "pub(super) async fn stellar_pay_commit_impl(",
             read,
             ".write_audit()",
             "sign_and_submit_classic(",
@@ -1465,7 +1465,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_called_between(
         "pay.rs",
         pay,
-        "pub(crate) async fn stellar_pay_commit_impl(",
+        "pub(super) async fn stellar_pay_commit_impl(",
         ".write_audit()",
         "toolset_restriction(",
         "sign_and_submit_classic(",
@@ -1586,7 +1586,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     for (function, queue) in [
         ("async fn queue_toolset_payment(", "PaymentQueue::Toolset"),
         (
-            "pub(crate) async fn stellar_pay_impl(",
+            "pub(super) async fn stellar_pay_impl(",
             "PaymentQueue::Direct",
         ),
     ] {
@@ -1641,7 +1641,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "pay.rs",
             include_str!("../../src/tools/pay.rs"),
-            "pub(crate) async fn stellar_pay_commit_impl(",
+            "pub(super) async fn stellar_pay_commit_impl(",
         ),
         (
             "claim.rs",

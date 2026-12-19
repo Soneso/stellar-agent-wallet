@@ -10,7 +10,7 @@ use crate::server::WalletServer;
 /// Holds the spent-record lock before a caller opens its pending store.
 /// Callers release both locks before a future can suspend. One session loads
 /// the record once and writes all markers together before releasing authority.
-pub(crate) struct LockedApprovalSpent<'a> {
+pub(super) struct LockedApprovalSpent<'a> {
     _lock: WindowStoreLock,
     record: SpentRecord<'a>,
     spent: SpentSet,
@@ -43,7 +43,7 @@ impl SpentRecord<'_> {
 
 /// Refusal returned when the protected spent-approval record blocks an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApprovalSpentError {
+pub(super) enum ApprovalSpentError {
     /// The approval nonce already appears in the protected spent record.
     Consumed,
     /// The record cannot be used, or its lock is unavailable without a matching marker.
@@ -52,7 +52,7 @@ pub(crate) enum ApprovalSpentError {
 
 impl ApprovalSpentError {
     /// Maps a consumed record with `consumed` and formats an unavailable record.
-    pub(crate) fn into_result(self, consumed: impl FnOnce() -> CallToolResult) -> CallToolResult {
+    pub(super) fn into_result(self, consumed: impl FnOnce() -> CallToolResult) -> CallToolResult {
         match self {
             Self::Consumed => consumed(),
             Self::Unavailable(reason) => unavailable(reason),
@@ -67,7 +67,7 @@ fn unavailable(reason: &'static str) -> CallToolResult {
 
 impl LockedApprovalSpent<'_> {
     /// Refuses an expiry at or below the protected clock floor.
-    pub(crate) fn check_expiry(&self, expiry: u64) -> Result<(), CallToolResult> {
+    pub(super) fn check_expiry(&self, expiry: u64) -> Result<(), CallToolResult> {
         if self.spent.lapsed(expiry) {
             return Err(super::common::approval_required_indistinguishable(
                 &self.profile,
@@ -77,7 +77,7 @@ impl LockedApprovalSpent<'_> {
     }
 
     /// Writes the nonce marker and an optional proposal marker in one store.
-    pub(crate) fn record(
+    pub(super) fn record(
         &mut self,
         proposal: Option<[u8; 32]>,
         expiry: u64,
@@ -117,7 +117,7 @@ impl WalletServer {
     /// Checks the protected nonce before any payload read. A matching marker
     /// proves consumption even when the writer still holds the lock. Only a
     /// caller holding the lock can receive a session that permits writes.
-    pub(crate) fn lock_approval_spent(
+    pub(super) fn lock_approval_spent(
         &self,
         nonce: &str,
     ) -> Result<LockedApprovalSpent<'_>, ApprovalSpentError> {
@@ -157,7 +157,7 @@ impl WalletServer {
     /// Refuses an expiry at or below the protected clock floor, and refuses
     /// when the record cannot be read or parsed. The floor never moves back,
     /// so the read needs no lock.
-    pub(crate) fn check_approval_floor(&self, expiry: u64) -> Result<(), CallToolResult> {
+    pub(super) fn check_approval_floor(&self, expiry: u64) -> Result<(), CallToolResult> {
         let required = || {
             super::common::approval_required_indistinguishable(&self.profile_name_for_approval())
         };
