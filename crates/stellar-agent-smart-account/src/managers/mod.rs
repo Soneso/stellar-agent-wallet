@@ -17,7 +17,6 @@ pub mod authorization;
 pub mod credentials;
 pub mod diversification;
 pub mod migration;
-pub mod policies;
 pub mod read_source;
 pub mod rule_creation;
 pub mod rules;

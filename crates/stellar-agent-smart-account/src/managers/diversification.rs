@@ -6,35 +6,21 @@
 //!
 //! # Trigger logic
 //!
-//! A rule fires the diversification gate when **all** of the following hold:
+//! A rule fires the diversification gate when its pinned verifiers (read
+//! from the audit-log-derived `PinnedHashesRecord`) belong to at most **one**
+//! party: a Wasm pin is one party per distinct full hash, and the
+//! external-reference pins that share an `owner_redacted` are one party
+//! together.
 //!
-//! 1. The rule's pinned verifiers (read from the audit-log-derived
-//!    `PinnedHashesRecord`) belong to at most **one** party: a Wasm pin is one
-//!    party per distinct full hash, and the external-reference pins that share
-//!    an `owner_redacted` are one party together.
-//! 2. The rule's policy criteria evaluates to **either** `Stroops(n)` where
-//!    `n > HIGH_VALUE_THRESHOLD_STROOPS`, **or** `Undetermined`.
-//!
-//! Condition 2 is fail-CLOSED: `Undetermined` is treated as "above threshold".
-//! Callers with unknown criteria shapes opt out through the
+//! The gate reads no per-transaction value cap, because OZ
+//! `stellar-contracts` v0.7.2 (SHA `a9c4216`) ships no per-transaction
+//! value-cap policy. Every single-party rule therefore counts as high-value
+//! (fail closed), and its `Required` result carries
+//! `DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS` as the
+//! observed value threshold. Callers opt out through the
 //! `accept_single_verifier` argument of
 //! [`crate::managers::credentials::CredentialsManager::sign_with_passkey_rule`].
-//!
-//! # Implementation notes
-//!
-//! Criteria fetch passes `ScVal::Void` for all rules because OZ
-//! `stellar-contracts` v0.7.2 (SHA `a9c4216`) carries no `PerTxCapCriterion`
-//! type. `ScVal::Void` maps to `Required` through `Undetermined` (fail-CLOSED).
-//! `observed_value_threshold_stroops =
-//! DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS` is the
-//! forensic sentinel for `Undetermined`.
-//!
-//! Not yet supported: schema-anticipation for canonical OZ PerTxCap encoding.
 
-use stellar_agent_core::HIGH_VALUE_THRESHOLD_STROOPS;
-use stellar_xdr::ScVal;
-
-use crate::managers::policies::{ValueThresholdResult, extract_value_threshold};
 use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
 use stellar_agent_core::audit_log::schema::WasmHashPin;
 
@@ -49,11 +35,10 @@ use stellar_agent_core::audit_log::schema::WasmHashPin;
 /// (when `accept_single_verifier = true`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiversificationCheck {
-    /// Rule's pinned verifiers belong to at least two parties, OR the value
-    /// threshold is at or below `HIGH_VALUE_THRESHOLD_STROOPS`. Signing
+    /// Rule's pinned verifiers belong to at least two parties. Signing
     /// proceeds normally.
     NotRequired,
-    /// Single-party verifiers on a high-value or undetermined-value rule.
+    /// Rule's pinned verifiers belong to at most one party.
     /// Signing refuses unless the caller sets the `accept_single_verifier`
     /// opt-in of `sign_with_passkey_rule`.
     ///
@@ -74,20 +59,15 @@ pub(crate) enum DiversificationCheck {
         /// collapse to one party (external references under one owner), this
         /// is the first pin's; empty when no pin is recorded.
         verifier_hash_first8: String,
-        /// Observed per-tx value threshold extracted from policy criteria.
-        ///
-        /// [`DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS`]
-        /// when `extract_value_threshold` returned `Undetermined` (the
-        /// sentinel value chosen so the forensic field is non-zero and
-        /// operators can distinguish "extractor fired but returned sentinel" from
-        /// "extracted Stroops(0)", while staying within `i64` range). Callers
-        /// MUST treat the sentinel as "above threshold" (fail-CLOSED).
+        /// Observed per-tx value threshold of the rule: always
+        /// [`DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS`],
+        /// because the gate reads no value threshold from the rule.
         observed_value_threshold_stroops: i64,
     },
 }
 
 impl DiversificationCheck {
-    /// Forensic sentinel emitted when the rule value threshold cannot be extracted.
+    /// Forensic sentinel for a rule value threshold the gate does not know.
     pub(crate) const SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS: i64 = -1;
 }
 
@@ -106,20 +86,15 @@ impl DiversificationCheck {
 ///   An absent record (no pin row found) carries
 ///   `pinned_verifier_hashes = []`, which is treated as single-verifier
 ///   (fail-CLOSED: a missing baseline means we cannot confirm diversity).
-/// - `criteria`: the rule's policy criteria `ScVal`. Pass `ScVal::Void` when
-///   the criteria cannot be fetched (maps to `Undetermined` → fail-CLOSED).
 ///
 /// # Trigger conditions
 ///
 /// - If the pinned verifiers belong to at least two parties: `NotRequired`
-///   (diversity satisfied, regardless of value threshold).
-/// - If `extract_value_threshold(criteria)` returns `Stroops(n)` where
-///   `n <= HIGH_VALUE_THRESHOLD_STROOPS`: `NotRequired` (low-value rule).
-/// - Otherwise (one party AND high-value or `Undetermined`): `Required`.
-///   Includes:
-///   - `Stroops(n)` with `n > HIGH_VALUE_THRESHOLD_STROOPS` AND one party.
-///   - `Undetermined` (fail-CLOSED: unknown criteria treated as high-value).
-///   - Empty `pinned_verifier_hashes` (no baseline, zero parties).
+///   (diversity satisfied).
+/// - Otherwise (at most one party, including an empty
+///   `pinned_verifier_hashes`): `Required`, with
+///   `observed_value_threshold_stroops` set to
+///   [`DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS`].
 ///
 /// # Parties
 ///
@@ -146,29 +121,15 @@ pub(crate) fn check_diversification_required(
     rule_id: u32,
     smart_account_redacted: &str,
     pinned_hashes: &PinnedHashesRecord,
-    criteria: &ScVal,
 ) -> DiversificationCheck {
     // The gate runs before signer-set divergence and wasm-hash drift checks so
     // the cheapest local refusal fires first. If gate ordering ever becomes
     // load-bearing for forensic-row sequence, enforce it via a dedicated gate.
     let parties = verifier_party_count(pinned_hashes);
 
-    // Condition 1: pins from at least two parties → diversity satisfied.
+    // Pins from at least two parties: diversity satisfied.
     if parties >= 2 {
         return DiversificationCheck::NotRequired;
-    }
-
-    // Condition 2: evaluate value threshold (fail-CLOSED on Undetermined).
-    let threshold_result = extract_value_threshold(criteria);
-    match threshold_result {
-        ValueThresholdResult::Stroops(n) if n <= HIGH_VALUE_THRESHOLD_STROOPS => {
-            // Low-value rule: diversification not required regardless of
-            // verifier count.
-            return DiversificationCheck::NotRequired;
-        }
-        ValueThresholdResult::Stroops(_) | ValueThresholdResult::Undetermined => {
-            // High-value or Undetermined → diversification required.
-        }
     }
 
     // Build forensic fields for the Required variant.
@@ -178,21 +139,12 @@ pub(crate) fn check_diversification_required(
         .map(|hash| hash.first8_display())
         .unwrap_or_default();
 
-    // Sentinel when Undetermined: no stroop value was extracted, and `-1`
-    // differs from a valid `Stroops(0)`; operators read it as "criteria not
-    // extractable".
-    let observed_value_threshold_stroops = match threshold_result {
-        ValueThresholdResult::Stroops(n) => n,
-        ValueThresholdResult::Undetermined => {
-            DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS
-        }
-    };
-
     DiversificationCheck::Required {
         rule_id,
         smart_account_redacted: smart_account_redacted.to_owned(),
         verifier_hash_first8,
-        observed_value_threshold_stroops,
+        observed_value_threshold_stroops:
+            DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS,
     }
 }
 
@@ -228,11 +180,8 @@ mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
-        reason = "test-only: infallible constructors for fixture ScVal and PinnedHashesRecord values"
+        reason = "test-only: infallible constructors for fixture PinnedHashesRecord values"
     )]
-
-    use stellar_xdr::VecM;
-    use stellar_xdr::{Int128Parts, ScMap, ScMapEntry, ScSymbol, ScVal};
 
     use super::*;
     use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
@@ -288,42 +237,14 @@ mod tests {
         }
     }
 
-    fn high_value_criteria() -> ScVal {
-        criteria_with_value_threshold(HIGH_VALUE_THRESHOLD_STROOPS.saturating_add(1))
-    }
-
-    /// Build a `ScVal::Map` with a single schema-anticipation key `value_threshold`
-    /// and a valid `ScVal::I128` value (hi=0, lo=n as u64).
-    ///
-    /// Both schema-anticipation keys are recognised by `extract_value_threshold`;
-    /// `value_threshold` is used here per `managers/policies.rs`.
-    fn criteria_with_value_threshold(stroops: i64) -> ScVal {
-        assert!(stroops >= 0, "fixture requires non-negative stroop amount");
-        let sym = ScSymbol(b"value_threshold".as_ref().try_into().unwrap());
-        let val = ScVal::I128(Int128Parts {
-            hi: 0,
-            lo: stroops as u64,
-        });
-        let entries: VecM<ScMapEntry> = vec![ScMapEntry {
-            key: ScVal::Symbol(sym),
-            val,
-        }]
-        .try_into()
-        .unwrap();
-        ScVal::Map(Some(ScMap(entries)))
-    }
-
     // ── Test 1: ≥2 distinct verifier hashes → NotRequired ────────────────────
 
     /// A rule with 2 distinct pinned verifier hashes is not required to
-    /// diversify, regardless of the value threshold.
+    /// diversify.
     #[test]
     fn diversification_not_required_when_rule_has_two_verifiers() {
         let pinned = pinned_two("aabbccdd", "11223344");
-        // High-value criteria to confirm it is overridden by 2-hash condition.
-        let criteria =
-            criteria_with_value_threshold(HIGH_VALUE_THRESHOLD_STROOPS.saturating_add(1));
-        let result = check_diversification_required(1, "CAAAA...AAAAA", &pinned, &criteria);
+        let result = check_diversification_required(1, "CAAAA...AAAAA", &pinned);
         assert_eq!(
             result,
             DiversificationCheck::NotRequired,
@@ -331,58 +252,16 @@ mod tests {
         );
     }
 
-    // ── Test 2: single verifier, value_threshold ≤ high-value → NotRequired ───
+    // ── Test 2: single verifier → Required (fail-CLOSED) ─────────────────────
 
-    /// A rule with a single verifier is not required to diversify when the
-    /// criteria `value_threshold` is at or below `HIGH_VALUE_THRESHOLD_STROOPS`.
-    #[test]
-    fn diversification_not_required_when_value_threshold_below_high_value() {
-        let pinned = pinned_one("aabbccdd");
-        let criteria = criteria_with_value_threshold(HIGH_VALUE_THRESHOLD_STROOPS);
-        let result = check_diversification_required(2, "CAAAA...AAAAA", &pinned, &criteria);
-        assert_eq!(
-            result,
-            DiversificationCheck::NotRequired,
-            "value_threshold == HIGH_VALUE_THRESHOLD_STROOPS must return NotRequired \
-             (threshold is not exclusive; equal means low-value)"
-        );
-    }
-
-    // ── Test 3: single verifier, high-value criteria → Required ──────────────
-
-    /// A rule with a single verifier whose criteria `value_threshold` exceeds
-    /// `HIGH_VALUE_THRESHOLD_STROOPS` must return `Required`.
-    #[test]
-    fn diversification_required_when_single_verifier_high_value() {
-        let pinned = pinned_one("aabbccdd");
-        let high_value = HIGH_VALUE_THRESHOLD_STROOPS.saturating_add(1);
-        let criteria = criteria_with_value_threshold(high_value);
-        let result = check_diversification_required(3, "CAAAA...AAAAA", &pinned, &criteria);
-        assert!(
-            matches!(
-                &result,
-                DiversificationCheck::Required { rule_id: 3, observed_value_threshold_stroops, .. }
-                    if *observed_value_threshold_stroops == high_value
-            ),
-            "single verifier + high-value criteria must return Required with correct \
-             observed_value_threshold_stroops; got: {result:?}"
-        );
-    }
-
-    // ── Test 4: Undetermined criteria → Required (fail-CLOSED) ───────────────
-
-    /// Verifies fail-CLOSED `Undetermined` posture.
+    /// Verifies the fail-CLOSED posture on an unknown value threshold.
     ///
-    /// An `Undetermined` criteria result (malformed, absent, or unrecognised
-    /// criteria ScVal) is treated as above-threshold. The trigger fires on all
-    /// single-verifier rules with unrecognised criteria shapes, including every
-    /// real OZ v0.7.2 policy contract (which carries no `PerTxCapCriterion`).
+    /// The gate reads no value threshold from the rule, so it fires on every
+    /// single-verifier rule and carries the sentinel as the observed value.
     #[test]
     fn diversification_required_when_undetermined_threshold_fail_closed() {
         let pinned = pinned_one("aabbccdd");
-        // ScVal::Void → Undetermined (maps to the fail-CLOSED path).
-        let criteria = ScVal::Void;
-        let result = check_diversification_required(4, "CAAAA...AAAAA", &pinned, &criteria);
+        let result = check_diversification_required(4, "CAAAA...AAAAA", &pinned);
         assert!(
             matches!(
                 &result,
@@ -393,24 +272,22 @@ mod tests {
                     ..
                 }
             ),
-            "Undetermined criteria must return Required with \
+            "a single verifier must return Required with \
              observed_value_threshold_stroops = sentinel (fail-CLOSED); got: {result:?}"
         );
     }
 
-    // ── Test 5: no pinned hashes → Required (fail-CLOSED, no baseline) ────────
+    // ── Test 3: no pinned hashes → Required (fail-CLOSED, no baseline) ────────
 
     /// Verifies fail-CLOSED when no audit-log baseline exists for the rule.
     ///
     /// An absent `PinnedHashesRecord` (empty `pinned_verifier_hashes`) is
-    /// treated as single-verifier. Combined with Undetermined criteria (OZ
-    /// v0.7.2 default) this triggers the Required variant with an empty
-    /// `verifier_hash_first8` field.
+    /// treated as single-verifier, which triggers the Required variant with an
+    /// empty `verifier_hash_first8` field.
     #[test]
     fn diversification_required_when_no_pinned_hashes_fail_closed() {
         let pinned = pinned_none();
-        let criteria = ScVal::Void;
-        let result = check_diversification_required(5, "CAAAA...AAAAA", &pinned, &criteria);
+        let result = check_diversification_required(5, "CAAAA...AAAAA", &pinned);
         assert!(
             matches!(
                 &result,
@@ -425,7 +302,7 @@ mod tests {
         );
     }
 
-    // ── Test 6: verifier_hash_first8 field is populated correctly ─────────────
+    // ── Test 4: verifier_hash_first8 field is populated correctly ─────────────
 
     /// Verifies that the `Required` variant carries the first pinned verifier
     /// hash's first-8 hex chars.
@@ -438,8 +315,7 @@ mod tests {
     #[test]
     fn diversification_required_carries_correct_verifier_hash_first8() {
         let pinned = pinned_one("deadbeef");
-        let criteria = ScVal::Void; // Undetermined → above threshold
-        let result = check_diversification_required(6, "CAAAA...AAAAA", &pinned, &criteria);
+        let result = check_diversification_required(6, "CAAAA...AAAAA", &pinned);
         assert!(
             matches!(
                 &result,
@@ -454,8 +330,8 @@ mod tests {
     // ── Parties: external references group by owner ───────────────────────────
 
     /// Two external-reference verifiers whose tags one owner manages are one
-    /// party, so a high-value rule requires diversification, carrying the
-    /// first pin's first-8.
+    /// party, so the rule requires diversification, carrying the first pin's
+    /// first-8.
     #[test]
     fn two_references_under_one_owner_are_one_party() {
         let pinned = pinned_with_refs(vec![
@@ -468,8 +344,7 @@ mod tests {
                 Some(reference_pin("GAAAA...AAWHF", "v2", "bbbbbbbbbbbbbbbb")),
             ),
         ]);
-        let result =
-            check_diversification_required(7, "CAAAA...AAAAA", &pinned, &high_value_criteria());
+        let result = check_diversification_required(7, "CAAAA...AAAAA", &pinned);
         assert!(
             matches!(
                 &result,
@@ -490,8 +365,7 @@ mod tests {
             ),
             ("cccccccccccccccc", None),
         ]);
-        let result =
-            check_diversification_required(8, "CAAAA...AAAAA", &pinned, &high_value_criteria());
+        let result = check_diversification_required(8, "CAAAA...AAAAA", &pinned);
         assert_eq!(result, DiversificationCheck::NotRequired);
     }
 
@@ -508,8 +382,7 @@ mod tests {
                 Some(reference_pin("GBBBB...BBBBB", "v1", "aaaaaaaaaaaaaaaa")),
             ),
         ]);
-        let result =
-            check_diversification_required(9, "CAAAA...AAAAA", &pinned, &high_value_criteria());
+        let result = check_diversification_required(9, "CAAAA...AAAAA", &pinned);
         assert_eq!(result, DiversificationCheck::NotRequired);
     }
 
@@ -517,8 +390,7 @@ mod tests {
     #[test]
     fn two_wasm_pins_of_one_hash_are_one_party() {
         let pinned = pinned_two("aabbccdd", "aabbccdd");
-        let result =
-            check_diversification_required(10, "CAAAA...AAAAA", &pinned, &high_value_criteria());
+        let result = check_diversification_required(10, "CAAAA...AAAAA", &pinned);
         assert!(
             matches!(result, DiversificationCheck::Required { rule_id: 10, .. }),
             "two pins of one Wasm hash must return Required; got: {result:?}"
@@ -541,12 +413,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(verifier_party_count(&record), 2, "{hashes:02x?}");
-            let result = check_diversification_required(
-                12,
-                "CAAAA...AAAAA",
-                &record,
-                &high_value_criteria(),
-            );
+            let result = check_diversification_required(12, "CAAAA...AAAAA", &record);
             assert_eq!(result, DiversificationCheck::NotRequired, "{hashes:02x?}");
         }
     }
@@ -562,8 +429,7 @@ mod tests {
             pinned_verifier_hashes: vec![WasmHashPin::new(pinned), WasmHashPin::new(twin)],
             ..Default::default()
         };
-        let result =
-            check_diversification_required(11, "CAAAA...AAAAA", &record, &high_value_criteria());
+        let result = check_diversification_required(11, "CAAAA...AAAAA", &record);
         assert_eq!(result, DiversificationCheck::NotRequired);
     }
 }

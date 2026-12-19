@@ -335,14 +335,9 @@ pub(crate) async fn mixed_gate(
     let mut descriptors = Vec::new();
     for signer in signers {
         let key = signer.signer.public_key().await.unwrap().0;
-        descriptors.push(match &signer.kind {
-            crate::managers::auth_entry::MixedSignerKind::Delegated => {
-                SignerDescriptor::Delegated { account: key }
-            }
-            crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 { verifier } => {
-                external(verifier, key)
-            }
-        });
+        let crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 { verifier } =
+            &signer.kind;
+        descriptors.push(external(verifier, key));
     }
-    partial_gate(partial, descriptors, true)
+    partial_gate(partial, descriptors, false)
 }

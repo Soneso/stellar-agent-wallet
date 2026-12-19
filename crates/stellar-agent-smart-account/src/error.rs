@@ -2102,14 +2102,13 @@ pub enum SaError {
     ),
 
     // ── Verifier diversification ──────────────────────────────────────────────
-    /// Diversification guard refused signing because only a single verifier wasm
-    /// hash is installed on a high-value rule.
+    /// Diversification guard refused signing because the rule's pinned
+    /// verifiers belong to a single party.
     ///
-    /// Fired when `sign_with_passkey_rule` detects that the rule references a
-    /// single verifier wasm hash AND the rule's policy criteria declares a
-    /// `value_threshold` exceeding the wallet-wide high-value threshold (default:
-    /// USD-equivalent 10,000 as a compile-time stroop constant in
-    /// `managers/policies.rs`).
+    /// Fired when `sign_with_passkey_rule` detects that the rule's pinned
+    /// verifiers belong to at most one party. The guard reads no
+    /// per-transaction value cap from the rule, so it treats every such rule
+    /// as high-value.
     ///
     /// The `accept_single_verifier` opt-in of `sign_with_passkey_rule`
     /// (per-invocation) bypasses the refusal; that path emits
@@ -2122,8 +2121,8 @@ pub enum SaError {
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at the
     /// call site. `verifier_hash_first8` carries the first-8 hex chars of the
     /// single verifier wasm hash for operator correlation.
-    /// `observed_value_threshold_stroops` is the stroop amount extracted from
-    /// the active policy criteria by the value-threshold extractor.
+    /// `sign_with_passkey_rule` sets `observed_value_threshold_stroops` to
+    /// `-1`, which the message renders as `undetermined`.
     ///
     /// # Empty verifier_hash_first8
     ///
@@ -2160,10 +2159,8 @@ pub enum SaError {
         /// 16-char lower-hex first-8 indicates active drift. Both paths share
         /// the same envelope variant for operator-side forensic correlation.
         verifier_hash_first8: String,
-        /// Observed value_threshold from policy criteria (stroops).
-        ///
-        /// The check is against stroops at the SaError layer; USD conversion
-        /// happens at the policy-engine layer.
+        /// Observed per-transaction value threshold of the rule (stroops);
+        /// `-1` when the guard does not know it.
         observed_value_threshold_stroops: i64,
         /// Per-request correlation identifier (UUIDv4).
         request_id: String,
@@ -2249,7 +2246,7 @@ pub enum SaError {
     ///
     /// # Phase set (closed, 5 values)
     ///
-    /// See `MIGRATION_PHASES` and the closed-set test
+    /// See the `MIGRATION_PHASE_*` constants and the closed-set test
     /// `migration_phase_constant_set_is_closed` for the canonical enumeration.
     ///
     /// - `"preflight_destination_unknown"`: destination hash not in
@@ -2279,7 +2276,7 @@ pub enum SaError {
     VerifierMigrationFailed {
         /// Closed-set phase discriminator.
         ///
-        /// MUST be one of the 5 values in `MIGRATION_PHASES`. `&'static str`
+        /// MUST be one of the 5 `MIGRATION_PHASE_*` constants. `&'static str`
         /// for zero-allocation construction on the error path; the audit-log
         /// consumer allocates an owned `String` at write time.
         phase: &'static str,

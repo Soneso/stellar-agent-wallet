@@ -173,8 +173,9 @@ pub enum Combinator {
 /// Declares one or more signer groups, each with its own M-of-N threshold,
 /// and a cross-group combinator.  Used by
 /// [`plan_quorum_signatures`] to select signing authority and by
-/// the [`crate::managers::policies`]-side `quorum_satisfied` criterion to validate
-/// adequacy before submission.
+/// the `quorum_satisfied` policy criterion
+/// ([`stellar_agent_core::policy::v1::criteria::QuorumSatisfiedCriterion`]) to
+/// validate adequacy before submission.
 ///
 /// # Examples
 ///

@@ -1648,7 +1648,6 @@ pub async fn submit_signed_invoke(
                     checked,
                     partial,
                     &mixed_signers,
-                    signature_expiration_ledger,
                     args.network_passphrase,
                     Some(pre_submit_budget),
                 )
@@ -3677,7 +3676,6 @@ mod tests {
             crate::submit::checked_rules_for_test(&partial),
             partial,
             &mixed_signers,
-            simulation.signature_expiration_ledger,
             "Test SDF Network ; September 2015",
         )
         .await
