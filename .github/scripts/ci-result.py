@@ -12,12 +12,11 @@ EXPECTED_JOBS = {
     "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
     "platform-keyring", "deploy-scripts",
     "machete", "deny",
-    "feature-on-test-extra", "windows-gates", "windows-gates-extra",
-    "windows-gates-consolidate", "windows-gates-invariants",
+    "feature-on-test-extra", "windows-gates",
 }
 DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
 WINDOWS_GATES_JOBS = {
-    "windows-gates", "windows-gates-extra", "windows-gates-consolidate", "windows-gates-invariants",
+    "windows-gates",
 }
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
