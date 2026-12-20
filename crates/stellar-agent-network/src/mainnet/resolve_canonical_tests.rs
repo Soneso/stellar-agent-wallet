@@ -1184,11 +1184,12 @@ async fn intent_clock_reaches_real_signing() {
             let deadline_ms =
                 (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS).min((end - 1) / 1000) * 1000;
             if offset.is_none() {
+                let before_consent = fx.witness.consent_at_ms() - 1;
                 let early = fx
                     .resolve(
                         &context,
-                        &fx.f.envelope,
-                        fx.witness.consent_at_ms() - 1,
+                        &fx.envelope_at(before_consent, 1),
+                        before_consent,
                         true,
                     )
                     .await;
