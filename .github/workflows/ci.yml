@@ -1156,8 +1156,8 @@ jobs:
   # PYTHONUTF8 to catch CRLF, Windows code-page, and backslash-path regressions.
   # Mutation controls run only on Linux: proving a test rejects a broken rule
   # does not depend on the platform. The consolidation and workflow-invariants
-  # self-tests run only on Linux because their Windows run times exceed this
-  # job's ten-minute budget; their checks still run here.
+  # self-tests run only on Linux for their Windows run times, about 15 and 31
+  # minutes with mutation controls; their checks still run here.
   #
   # Preflight Python rows omitted on Windows:
   # - proof-matrix, proof-matrix:feature-on: run `cargo test --no-run` across
@@ -1196,7 +1196,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
