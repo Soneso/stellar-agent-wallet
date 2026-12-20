@@ -169,7 +169,7 @@ jobs:
         # Dependency-graph gate specific to a release cut: cargo-deny runs on
         # every push to main too, but the dependency graph (and the RustSec
         # advisory database) can shift between the last CI run and the tag.
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.19.9
       - run: cargo deny check
@@ -747,7 +747,7 @@ jobs:
       # The release action uploads with its token input, which defaults to the
       # job's GITHUB_TOKEN; the checkout keeps no credential.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: v${{ steps.version.outputs.version }}
           body_path: ${{ runner.temp }}/release-notes.txt
