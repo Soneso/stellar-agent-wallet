@@ -21,7 +21,9 @@
 //!
 //! Soroswap-only venue allowlist; Aquarius and Phoenix are deferred.
 
-use crate::pins::{SOROSWAP_ROUTER_ADDRESS_PUBNET, SOROSWAP_ROUTER_ADDRESS_TESTNET};
+use crate::pins::{
+    DexNetwork, SOROSWAP_ROUTER_ADDRESS_PUBNET, SOROSWAP_ROUTER_ADDRESS_TESTNET, parse_network,
+};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -32,11 +34,6 @@ use stellar_agent_core::observability::redact_strkey_first5_last5;
 ///
 /// All variants carry non-sensitive diagnostic information.  The `Display`
 /// impl never leaks a full `C…` address.
-///
-/// # Display invariant
-///
-/// Every variant below is reviewed: none echoes a full address in its
-/// `Display` message.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VenueError {
@@ -75,14 +72,10 @@ pub enum VenueError {
 /// Only Soroswap router addresses are listed.  Aquarius and Phoenix are
 /// deferred.
 fn allowlist_for_network(network: &str) -> Option<&'static [&'static str]> {
-    // Each slice contains exactly the pinned Soroswap router for the network.
-    // Aquarius/Phoenix remain deferred.
-    match network {
-        "stellar:testnet" | "testnet" => Some(&[SOROSWAP_ROUTER_ADDRESS_TESTNET] as &[&str]),
-        "stellar:pubnet" | "pubnet" | "mainnet" => {
-            Some(&[SOROSWAP_ROUTER_ADDRESS_PUBNET] as &[&str])
-        }
-        _ => None,
+    // Each slice contains the pinned Soroswap router for the network.
+    match parse_network(network)? {
+        DexNetwork::Testnet => Some(&[SOROSWAP_ROUTER_ADDRESS_TESTNET] as &[&str]),
+        DexNetwork::Pubnet => Some(&[SOROSWAP_ROUTER_ADDRESS_PUBNET] as &[&str]),
     }
 }
 

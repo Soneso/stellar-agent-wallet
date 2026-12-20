@@ -23,7 +23,6 @@ async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
-sha2 = { workspace = true }
 stellar-rpc-client = { workspace = true }
 stellar-strkey = { workspace = true }
 stellar-xdr = { workspace = true }

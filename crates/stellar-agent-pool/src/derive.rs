@@ -12,7 +12,7 @@
 //!    [`load_pool_master_seed_from_keyring`] (this module) OR load manually and
 //!    pass to [`derive_channel_signer`].
 //! 2. Use the returned [`SoftwareSigningKey`] for one signing operation.
-//! 3. Drop the `SoftwareSigningKey` immediately — the `SecretBox` inside
+//! 3. Drop the `SoftwareSigningKey` immediately; the `SecretBox` inside
 //!    zeroizes on drop.
 //!
 //! # Byte-layout citations
@@ -164,7 +164,6 @@ pub fn derive_channel_signer(
     // zeroize).  `seed` is moved into the wallet's internal Zeroizing storage;
     // the wallet zeroizes it on drop at the end of this function.
     let wallet = Sep5Wallet::from_bip39_seed_zeroizing(seed);
-    // seed has been consumed; the wallet holds the only live copy.
     let account = wallet
         .derive_account(index)
         .map_err(|_| PoolError::DeriveFailed)?;
@@ -175,6 +174,5 @@ pub fn derive_channel_signer(
     let mut raw = Zeroizing::new([0u8; 32]);
     raw.copy_from_slice(account.secret_seed().expose_secret());
 
-    // `new_from_zeroizing` moves `raw` into a SecretBox and zeroes the source.
     Ok(SoftwareSigningKey::new_from_zeroizing(raw))
 }

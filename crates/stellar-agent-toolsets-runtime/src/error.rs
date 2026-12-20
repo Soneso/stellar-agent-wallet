@@ -35,7 +35,7 @@ pub enum ToolsetRuntimeError {
     ///
     /// ## Security note
     ///
-    /// This variant fires before any capability check — a toolset cannot probe
+    /// This variant fires before any capability check, so a toolset cannot probe
     /// whether a signing tool "would be allowed" by its capabilities.
     #[error("toolset.unknown_action: the requested action is not in the capability-to-tool matrix")]
     UnknownToolsetAction,
@@ -57,7 +57,7 @@ pub enum ToolsetRuntimeError {
 
     /// Part (d): the resolved tool is not in the toolset's `allowed_tools` list.
     ///
-    /// The toolset's `allowed_tools` narrows the capability grant — it can only
+    /// The toolset's `allowed_tools` narrows the capability grant: it can only
     /// subtract, never add. The tool is grantable by the toolset's declared
     /// capabilities but has been excluded by the intersective narrowing.
     #[error(
@@ -141,37 +141,6 @@ pub enum ToolsetRuntimeError {
     PinUnverifiable {
         /// Sanitised toolset package name.
         name: String,
-    },
-
-    /// Gated path: the first-invoke gate requires out-of-band approval.
-    ///
-    /// The gated resolver (`resolve_toolset_sign_payment_gated`) returns
-    /// `Ok(GatedResolveOutcome::FirstInvokeApprovalRequired { .. })` when the
-    /// gate fires. Production never constructs this error variant; the MCP
-    /// match arm must fail closed.
-    ///
-    /// # Recovery
-    ///
-    /// 1. The operator reviews the wallet-rendered summary.
-    /// 2. `stellar-agent approve --id <approval_nonce> --profile <name>` is run.
-    /// 3. The toolset re-invokes the same `sign-payment` action.
-    #[error(
-        "toolset.first_invoke_approval_required: first-invoke gate requires operator approval \
-         (approval_nonce={approval_nonce}; run `stellar-agent approve --id {approval_nonce}` \
-         then re-invoke)"
-    )]
-    FirstInvokeApprovalRequired {
-        /// Nonce of the queued `ToolsetFirstInvokeGate` pending approval.
-        ///
-        /// The MCP response MUST surface this nonce so the agent can pass it
-        /// to `stellar-agent approve --id <nonce> --profile <name>`.
-        approval_nonce: String,
-
-        /// Sanitised toolset name (for the human-readable message).
-        toolset_name: String,
-
-        /// Capability token (e.g. `"sign-payment"`).
-        capability: String,
     },
 
     /// The binding and the call must name the same profile, and the binding's
@@ -271,11 +240,6 @@ mod tests {
             ToolsetRuntimeError::PinUnverifiable {
                 name: "test-toolset".to_owned(),
             },
-            ToolsetRuntimeError::FirstInvokeApprovalRequired {
-                approval_nonce: "AbCdEfGhIjKlMnOpQrStUv".to_owned(),
-                toolset_name: "test-toolset".to_owned(),
-                capability: "sign-payment".to_owned(),
-            },
             ToolsetRuntimeError::GrantStoreError {
                 detail: "test error".to_owned(),
             },
@@ -339,20 +303,6 @@ mod tests {
             e.to_string(),
             "toolset.pin_unverifiable: the install record of 'my-distinct-toolset' does not \
              verify; uninstall the toolset and install it again"
-        );
-
-        let e = ToolsetRuntimeError::FirstInvokeApprovalRequired {
-            approval_nonce: "AbCdEfGhIjKlMnOpQrStUv".to_owned(),
-            toolset_name: "s".to_owned(),
-            capability: "sign-payment".to_owned(),
-        };
-        assert!(
-            e.to_string()
-                .contains("toolset.first_invoke_approval_required")
-        );
-        assert!(
-            e.to_string().contains("AbCdEfGhIjKlMnOpQrStUv"),
-            "approval_nonce must appear in the error message for agent recovery"
         );
 
         let e = ToolsetRuntimeError::GrantStoreError {

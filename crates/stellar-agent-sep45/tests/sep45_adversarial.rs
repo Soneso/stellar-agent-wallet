@@ -533,8 +533,8 @@ fn wrong_server_signing_key_is_rejected() {
 ///
 /// # Feature gate
 ///
-/// Requires `--features test-helpers` (or `--features testnet-integration`)
-/// because `generate_ephemeral_seed` is a test-helper function.
+/// Requires `--features test-helpers` because `generate_ephemeral_seed` is a
+/// test-helper function.
 #[cfg(feature = "test-helpers")]
 #[test]
 #[serial_test::serial]

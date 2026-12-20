@@ -10,7 +10,7 @@
 //!
 //! The `swap_exact_tokens_for_tokens` function arguments are positional
 //! (NOT a `#[contracttype]` struct), so they encode as an ordered
-//! `InvokeContractArgs.args` vector — NOT a sorted `ScVal::Map`.
+//! `InvokeContractArgs.args` vector, NOT a sorted `ScVal::Map`.
 //!
 //! Arg order: `[amount_in, amount_out_min, path, to, deadline]`.
 //!
@@ -56,11 +56,6 @@ use stellar_xdr::{ScVal, ScVec, VecM};
 ///
 /// All variants carry non-sensitive diagnostic information.  The `Display`
 /// impl never leaks a full `C…` address or hash.
-///
-/// # Display invariant
-///
-/// Every variant below is reviewed: none echoes a full address or hash in
-/// its `Display` message.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DexScValError {
@@ -86,13 +81,6 @@ pub enum DexScValError {
     VecTooLong {
         /// Non-sensitive description.
         detail: &'static str,
-    },
-
-    /// XDR serialisation failed.
-    #[error("ScVal XDR encoding failed: {detail}")]
-    XdrEncode {
-        /// Non-sensitive detail.
-        detail: String,
     },
 }
 
@@ -134,7 +122,7 @@ pub fn encode_swap_args(
         stellar_c_strkey_to_sc_val(to_address).map_err(|e| DexScValError::InvalidToAddress {
             reason: e.to_string(),
         })?;
-    let deadline_scval = encode_u64(deadline);
+    let deadline_scval = ScVal::U64(deadline);
 
     Ok(vec![
         amount_in_scval,
@@ -159,7 +147,7 @@ pub fn encode_swap_args(
 /// # Errors
 ///
 /// Returns [`DexScValError`] if any path address is invalid or VecM overflow occurs.
-pub fn encode_get_amounts_out_args(
+pub(super) fn encode_get_amounts_out_args(
     amount_in: i128,
     path: &[String],
 ) -> Result<Vec<ScVal>, DexScValError> {
@@ -192,11 +180,6 @@ fn encode_path_as_stellar_scval(path: &[String]) -> Result<ScVal, DexScValError>
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes `u64` as `stellar_xdr::ScVal::U64`.
-fn encode_u64(v: u64) -> ScVal {
-    ScVal::U64(v)
-}
 
 /// Encodes a C-strkey as `stellar_xdr::ScVal::Address(Contract(...))`.
 fn stellar_c_strkey_to_sc_val(address: &str) -> Result<ScVal, DexScValError> {

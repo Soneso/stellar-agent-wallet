@@ -21,12 +21,12 @@
 //! ```text
 //! mac.update(NONCE_TAG_DOMAIN)        // 27 bytes: "stellar-agent-nonce-tag:v2\0"
 //! mac.update(salt)                    // 16 bytes: bytes[0..16] of the nonce
-//! mac.update(boot_nonce)              // 16 bytes — process-scoped; zeroed on restart
-//! mac.update(envelope_hash)           // 32 bytes — SHA-256(envelope_xdr)
+//! mac.update(boot_nonce)              // 16 bytes (process-scoped; zeroed on restart)
+//! mac.update(envelope_hash)           // 32 bytes (SHA-256(envelope_xdr))
 //! mac.update(expiry_unix_ms BE)       // 8 bytes big-endian u64
-//! mac.update(tool_name.len() as BE4)  // 4 bytes — length prefix (boundary-collision defence)
+//! mac.update(tool_name.len() as BE4)  // 4 bytes (length prefix, boundary-collision defence)
 //! mac.update(tool_name UTF-8)         // variable-length
-//! mac.update(chain_id.len() as BE4)   // 4 bytes — length prefix (boundary-collision defence)
+//! mac.update(chain_id.len() as BE4)   // 4 bytes (length prefix, boundary-collision defence)
 //! mac.update(chain_id UTF-8)          // variable-length
 //! ```
 //!
@@ -37,13 +37,6 @@
 //! concatenate to `"abcd"`.  Length-prefixing each variable-length field with
 //! its `u32` byte-count in big-endian order eliminates all such boundary
 //! collisions.  The 4 bytes per field are negligible overhead.
-//!
-//! Three alternatives were considered for fail-closed-on-restart:
-//!
-//! 1. **HashMap-only replay** — rejected: pre-restart nonces accepted on empty window.
-//! 2. **`boot_nonce` as HMAC input** (adopted) — process-restart fails closed.
-//! 3. **Persistent monotonic counter** — rejected: operator could opt out of
-//!    fail-closed-on-restart by persisting the counter.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -63,6 +56,18 @@ use crate::{ReplayWindow, error::NonceError};
 
 /// The profile field a nonce-key owner refusal names.
 pub const NONCE_KEY_FIELD: &str = "mcp_nonce_key_alias";
+
+/// Random per-nonce salt width in bytes (128-bit OsRng salt in the v2 wire format).
+const SALT_LEN: usize = 16;
+
+/// Process-scoped boot-nonce width in bytes (128-bit OsRng value in the v2 HMAC preimage).
+const BOOT_NONCE_LEN: usize = 16;
+
+/// HMAC-SHA256 key width in bytes (256-bit key per NIST SP 800-107 §5.3.4).
+const HMAC_KEY_LEN: usize = 32;
+
+/// HMAC-SHA256 output tag width in bytes (256-bit digest per FIPS 180-4 / RFC 2104).
+const TAG_LEN: usize = 32;
 
 /// HMAC-SHA256 type alias.
 type HmacSha256 = Hmac<Sha256>;
@@ -170,8 +175,7 @@ pub const NONCE_LEN: usize = 48;
 /// Equality on nonce values is a timing-attack surface unless performed with a
 /// constant-time comparison such as `subtle::ConstantTimeEq`. [`ReplayWindow`]
 /// already keys on the raw 48-byte inner array (`[u8; 48]`), so no caller needs
-/// `PartialEq` on `Nonce`. If a future consumer requires equality, implement it
-/// with `subtle::ConstantTimeEq` rather than `#[derive]`.
+/// `PartialEq` on `Nonce`.
 ///
 /// [`to_base64`]: Nonce::to_base64
 /// [`from_base64`]: Nonce::from_base64
@@ -197,10 +201,9 @@ impl Nonce {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn salt(&self) -> [u8; 16] {
-        // `inner` is [u8; 48]; copy the first 16 bytes as a stack array.
-        let mut s = [0u8; 16];
-        s.copy_from_slice(&self.inner[..16]);
+    pub fn salt(&self) -> [u8; SALT_LEN] {
+        let mut s = [0u8; SALT_LEN];
+        s.copy_from_slice(&self.inner[..SALT_LEN]);
         s
     }
 
@@ -219,10 +222,9 @@ impl Nonce {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn tag(&self) -> [u8; 32] {
-        // `inner` is [u8; 48]; copy bytes 16..48 as a stack array.
-        let mut t = [0u8; 32];
-        t.copy_from_slice(&self.inner[16..]);
+    pub fn tag(&self) -> [u8; TAG_LEN] {
+        let mut t = [0u8; TAG_LEN];
+        t.copy_from_slice(&self.inner[SALT_LEN..]);
         t
     }
 
@@ -338,17 +340,17 @@ impl std::fmt::Debug for Nonce {
 ///
 /// All `NonceMint` instances in the same process share the same `boot_nonce`.
 /// A process restart generates a new `boot_nonce`, so all pre-restart nonces
-/// fail HMAC verification — this is the fail-closed-on-restart property.
+/// fail HMAC verification (this is the fail-closed-on-restart property).
 ///
 /// `OnceLock` guarantees exactly-once initialisation across threads without
 /// locking after the first write.
-static PROCESS_BOOT_NONCE: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+static PROCESS_BOOT_NONCE: std::sync::OnceLock<[u8; BOOT_NONCE_LEN]> = std::sync::OnceLock::new();
 
 /// Returns the process-scoped `boot_nonce`, initialising it from `OsRng` on
 /// first call.
-fn process_boot_nonce() -> &'static [u8; 16] {
+fn process_boot_nonce() -> &'static [u8; BOOT_NONCE_LEN] {
     PROCESS_BOOT_NONCE.get_or_init(|| {
-        let mut boot_nonce = [0u8; 16];
+        let mut boot_nonce = [0u8; BOOT_NONCE_LEN];
         OsRng.fill_bytes(&mut boot_nonce);
         boot_nonce
     })
@@ -361,7 +363,7 @@ fn process_boot_nonce() -> &'static [u8; 16] {
 ///
 /// # Key residency
 ///
-/// The nonce key exists only within a single `load_key` call's stack frame —
+/// The nonce key exists only within a single `load_key` call's stack frame,
 /// a `Zeroizing<[u8; 32]>` that is dropped before the function returns.  The
 /// `NonceMint` itself is safe to hold in an `Arc` across async tasks.
 ///
@@ -375,7 +377,7 @@ fn process_boot_nonce() -> &'static [u8; 16] {
 ///
 /// All `NonceMint` instances within the same process share the same
 /// `boot_nonce`.  Callers MUST hold a single `Arc<NonceMint>` per profile
-/// across mint and verify calls — constructing separate `NonceMint` instances
+/// across mint and verify calls; constructing separate `NonceMint` instances
 /// in the same process is valid (they share `boot_nonce`) but wastes the
 /// keyring load on every call.
 ///
@@ -398,11 +400,6 @@ pub struct NonceMint {
     /// Validated at every `mint` and `verify` call: the caller-supplied
     /// `chain_id` must match this value (chain binding).
     chain_id: String,
-    /// Maximum nonce TTL in milliseconds.
-    ///
-    /// Validated at `mint` time: `expiry_unix_ms - now_unix_ms` must not
-    /// exceed this value, and must not be below `MIN_TTL_MS`.
-    max_ttl_ms: u64,
 }
 
 impl NonceMint {
@@ -421,8 +418,7 @@ impl NonceMint {
     ///
     /// # Errors
     ///
-    /// Never errors in the current implementation.  The return type is `Result`
-    /// for forward compatibility with future validation (e.g. reachability probe).
+    /// Never returns `Err`.
     ///
     /// # Panics
     ///
@@ -453,7 +449,6 @@ impl NonceMint {
             entry_ref: profile.mcp_nonce_key_alias.clone(),
             owner: OwnerKeyContext::for_profile(profile_name, profile),
             chain_id: profile.chain_id.to_string(),
-            max_ttl_ms: Self::MAX_TTL_MS,
         })
     }
 
@@ -472,7 +467,7 @@ impl NonceMint {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn boot_nonce(&self) -> &'static [u8; 16] {
+    pub fn boot_nonce(&self) -> &'static [u8; BOOT_NONCE_LEN] {
         process_boot_nonce()
     }
 
@@ -501,8 +496,7 @@ impl NonceMint {
     /// hundreds of milliseconds.  Callers running inside a Tokio async context
     /// MUST wrap this call in `tokio::task::spawn_blocking` to avoid blocking
     /// the async executor.  The MCP simulate handlers call `mint` directly because
-    /// the simulate tools are not on the Tokio hot path; the documented contract
-    /// (caller wraps when on a hot path) is the decided resolution — the internal
+    /// the simulate tools are not on the Tokio hot path; the internal
     /// implementation stays synchronous because keyring backends are synchronous.
     ///
     /// # Errors
@@ -552,9 +546,9 @@ impl NonceMint {
         let ttl = expiry_unix_ms
             .checked_sub(now_unix_ms)
             .ok_or(NonceError::Expired)?;
-        if ttl > self.max_ttl_ms {
+        if ttl > Self::MAX_TTL_MS {
             return Err(NonceError::TtlExceeded {
-                max_ms: self.max_ttl_ms,
+                max_ms: Self::MAX_TTL_MS,
                 requested_ms: ttl,
             });
         }
@@ -565,12 +559,12 @@ impl NonceMint {
             });
         }
 
-        // 5. Load key — zeroised on all exit paths by Zeroizing<T> Drop.
+        // 5. Load key (zeroised on all exit paths by Zeroizing<T> Drop).
         let key = self.load_key()?;
 
         // 6. `compute_tag` hashes the envelope.
-        // 7. Generate the 16-byte random salt.
-        let mut salt = [0u8; 16];
+        // 7. Generate the random salt.
+        let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
 
         // 8. Generate the tag over the salt and the request.
@@ -585,8 +579,8 @@ impl NonceMint {
         )?;
 
         let mut inner = [0u8; NONCE_LEN];
-        inner[..16].copy_from_slice(&salt);
-        inner[16..].copy_from_slice(tag.as_ref());
+        inner[..SALT_LEN].copy_from_slice(&salt);
+        inner[SALT_LEN..].copy_from_slice(tag.as_ref());
 
         tracing::debug!(
             tool = tool_name,
@@ -679,50 +673,17 @@ impl NonceMint {
             now_unix_ms,
         } = req;
 
-        // 1. Expiry check.
-        if now_unix_ms >= expiry_unix_ms {
-            return Err(NonceError::Expired);
-        }
-
-        // 2. Chain binding check — same invariant as mint.
-        if chain_id != self.chain_id {
-            return Err(NonceError::ChainMismatch {
-                expected: self.chain_id.clone(),
-            });
-        }
+        // 1-2. Expiry and chain binding checks.
+        self.check_expiry_and_chain(expiry_unix_ms, now_unix_ms, chain_id)?;
 
         // 3. Replay check (before key load; lookup is cheap).
-        //    Key is the full 48-byte nonce (salt + tag); the tag check in
-        //    step 6 authenticates every byte of it.
+        //    Key is the full 48-byte nonce (salt + tag); the tag check below
+        //    authenticates every byte of it.
         let full_nonce: [u8; NONCE_LEN] = nonce.inner;
         replay_window.check_not_replayed(&full_nonce)?;
 
-        // 4. Load key — zeroised on all exit paths.
-        let key = self.load_key()?;
-
-        // 5. Recompute the HMAC tag over the nonce's own salt and the request.
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&nonce.inner[..16]);
-        let recomputed = compute_tag(
-            &key,
-            process_boot_nonce(),
-            &salt,
-            envelope_xdr,
-            expiry_unix_ms,
-            tool_name,
-            chain_id,
-        )?;
-
-        // 6. Constant-time comparison (subtle::ConstantTimeEq).
-        let stored: [u8; 32] = {
-            let mut t = [0u8; 32];
-            t.copy_from_slice(&nonce.inner[16..]);
-            t
-        };
-        let tags_match: bool = recomputed.ct_eq(&stored).into();
-        if !tags_match {
-            return Err(NonceError::HmacMismatch);
-        }
+        // 4-6. Load key, recompute tag, and compare in constant time.
+        self.verify_hmac_tag(nonce, envelope_xdr, expiry_unix_ms, tool_name, chain_id)?;
 
         // 7. Record in replay window (only after successful HMAC check).
         replay_window.record(full_nonce, expiry_unix_ms)?;
@@ -774,10 +735,6 @@ impl NonceMint {
     /// JSON response is byte-identical for both variants (both map to the
     /// `nonce.expired` wire code and the same human-readable message).
     ///
-    /// Fixed-latency padding (e.g. a `tokio::time::sleep` for a minimum total
-    /// duration) may be added if the threat model evolves to require
-    /// transport-layer indistinguishability.
-    ///
     /// # Errors
     ///
     /// - [`NonceError::Expired`] if `now_unix_ms >= expiry_unix_ms`.
@@ -799,24 +756,55 @@ impl NonceMint {
             now_unix_ms,
         } = req;
 
-        // 1. Expiry check.
+        // 1-2. Expiry and chain binding checks.
+        self.check_expiry_and_chain(expiry_unix_ms, now_unix_ms, chain_id)?;
+
+        // 3-5. Load key, recompute tag, and compare in constant time.
+        self.verify_hmac_tag(nonce, envelope_xdr, expiry_unix_ms, tool_name, chain_id)?;
+
+        tracing::debug!(
+            tool = tool_name,
+            chain = chain_id,
+            "nonce HMAC verified (replay check deferred to caller)"
+        );
+
+        Ok(())
+    }
+
+    /// Checks expiry (`now < expiry`) and chain binding before key load.
+    fn check_expiry_and_chain(
+        &self,
+        expiry_unix_ms: u64,
+        now_unix_ms: u64,
+        chain_id: &str,
+    ) -> Result<(), NonceError> {
         if now_unix_ms >= expiry_unix_ms {
             return Err(NonceError::Expired);
         }
 
-        // 2. Chain binding check.
         if chain_id != self.chain_id {
             return Err(NonceError::ChainMismatch {
                 expected: self.chain_id.clone(),
             });
         }
+        Ok(())
+    }
 
-        // 3. Load key (this is the blocking keyring IPC call).
+    /// Loads the HMAC key, recomputes the tag over `nonce`'s salt and request
+    /// fields, and compares against the stored tag in constant time.
+    fn verify_hmac_tag(
+        &self,
+        nonce: &Nonce,
+        envelope_xdr: &[u8],
+        expiry_unix_ms: u64,
+        tool_name: &str,
+        chain_id: &str,
+    ) -> Result<(), NonceError> {
+        // Key is zeroised on all exit paths by Zeroizing<T> Drop.
         let key = self.load_key()?;
 
-        // 4. Recompute the HMAC tag over the nonce's own salt and the request.
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&nonce.inner[..16]);
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(&nonce.inner[..SALT_LEN]);
         let recomputed = compute_tag(
             &key,
             process_boot_nonce(),
@@ -827,23 +815,12 @@ impl NonceMint {
             chain_id,
         )?;
 
-        // 5. Constant-time tag comparison.
-        let stored: [u8; 32] = {
-            let mut t = [0u8; 32];
-            t.copy_from_slice(&nonce.inner[16..]);
-            t
-        };
+        let mut stored = [0u8; TAG_LEN];
+        stored.copy_from_slice(&nonce.inner[SALT_LEN..]);
         let tags_match: bool = recomputed.ct_eq(&stored).into();
         if !tags_match {
             return Err(NonceError::HmacMismatch);
         }
-
-        tracing::debug!(
-            tool = tool_name,
-            chain = chain_id,
-            "nonce HMAC verified (replay check deferred to caller)"
-        );
-
         Ok(())
     }
 
@@ -894,7 +871,7 @@ impl NonceMint {
     /// # Panics
     ///
     /// Never panics.
-    fn load_key(&self) -> Result<Zeroizing<[u8; 32]>, NonceError> {
+    fn load_key(&self) -> Result<Zeroizing<[u8; HMAC_KEY_LEN]>, NonceError> {
         // An owner-namespace coordinate refuses before any keyring read.
         owner_key::refuse_owner_key_coordinate(&self.entry_ref, NONCE_KEY_FIELD)
             .map_err(|_| NonceError::KeyMatchesOwnerPublicKey)?;
@@ -931,14 +908,14 @@ impl NonceMint {
                 }
             })?);
 
-        if decoded.len() < 32 {
+        if decoded.len() < HMAC_KEY_LEN {
             return Err(NonceError::KeyTooShort {
                 actual: decoded.len(),
             });
         }
-        // The key is exactly 32 bytes; a longer value is refused, never
+        // The key is exactly HMAC_KEY_LEN bytes; a longer value is refused, never
         // truncated.
-        if decoded.len() > 32 {
+        if decoded.len() > HMAC_KEY_LEN {
             return Err(NonceError::KeyTooLong {
                 actual: decoded.len(),
             });
@@ -956,18 +933,12 @@ impl NonceMint {
             },
         )?;
 
-        let mut key_z = Zeroizing::new([0u8; 32]);
+        let mut key_z = Zeroizing::new([0u8; HMAC_KEY_LEN]);
         key_z.copy_from_slice(&decoded);
 
-        // Panic-injection hook — only compiled when `test-hooks` feature is enabled.
-        // Placed AFTER the secret-bearing `Zeroizing<T>` wrappers (raw, decoded,
-        // key_z) are constructed and live on the stack, so that the integration
-        // test verifies Drop fires on the unwind path with actual secret-bearing
-        // wrappers in scope.
-        //
-        // SAFETY: the panic immediately precedes a successful return; the
-        // wrappers' `Drop::drop` runs as part of the unwind, zeroising heap +
-        // stack copies of the loaded key.
+        // Panic-injection hook (only compiled when `test-hooks` is enabled),
+        // placed after the `Zeroizing<T>` wrappers are live on the stack so
+        // unwinding drops and zeroises them.
         #[cfg(feature = "test-hooks")]
         #[allow(
             clippy::panic,
@@ -1027,9 +998,9 @@ const NONCE_TAG_DOMAIN: &[u8] = b"stellar-agent-nonce-tag:v2\0";
 /// boot_nonce        (16 bytes, fixed)
 /// SHA-256(envelope) (32 bytes, fixed)
 /// expiry_unix_ms    (8 bytes, big-endian u64)
-/// tool_name.len()   (4 bytes, big-endian u32) — boundary separator
+/// tool_name.len()   (4 bytes, big-endian u32, boundary separator)
 /// tool_name         (variable UTF-8)
-/// chain_id.len()    (4 bytes, big-endian u32) — boundary separator
+/// chain_id.len()    (4 bytes, big-endian u32, boundary separator)
 /// chain_id          (variable UTF-8)
 /// ```
 ///
@@ -1058,14 +1029,14 @@ const NONCE_TAG_DOMAIN: &[u8] = b"stellar-agent-nonce-tag:v2\0";
 ///
 /// Never panics.
 fn compute_tag(
-    key: &[u8; 32],
-    boot_nonce: &[u8; 16],
-    salt: &[u8; 16],
+    key: &[u8; HMAC_KEY_LEN],
+    boot_nonce: &[u8; BOOT_NONCE_LEN],
+    salt: &[u8; SALT_LEN],
     envelope_xdr: &[u8],
     expiry_unix_ms: u64,
     tool_name: &str,
     chain_id: &str,
-) -> Result<Zeroizing<[u8; 32]>, NonceError> {
+) -> Result<Zeroizing<[u8; TAG_LEN]>, NonceError> {
     // SHA-256(envelope_xdr) per the canonical HMAC input domain.
     let envelope_hash = Sha256::digest(envelope_xdr);
 
@@ -1087,7 +1058,7 @@ fn compute_tag(
 
     // Wrap in Zeroizing<T> immediately so the GenericArray window
     // between `into_bytes()` and the copy is bounded by Zeroizing::Drop.
-    let mut tag = Zeroizing::new([0u8; 32]);
+    let mut tag = Zeroizing::new([0u8; TAG_LEN]);
     tag.copy_from_slice(mac.finalize().into_bytes().as_slice());
     Ok(tag)
 }
@@ -1151,7 +1122,8 @@ mod tests {
 
     #[test]
     fn nonce_salt_and_tag_lengths() {
-        let mut inner = [0u8; 48];
+        assert_eq!(NONCE_LEN, 48);
+        let mut inner = [0u8; NONCE_LEN];
         for i in 0..16u8 {
             inner[i as usize] = i;
         }
@@ -1485,8 +1457,8 @@ mod tests {
     /// `mint` returns `InvalidEnvelope` when `envelope_xdr` is empty.
     ///
     /// Validation order in `mint`:
-    /// 1. Tool check — passes (`AnyTool` accepts everything).
-    /// 2. Envelope non-empty check — fires here, returns `InvalidEnvelope`.
+    /// 1. Tool check: passes (`AnyTool` accepts everything).
+    /// 2. Envelope non-empty check: fires here, returns `InvalidEnvelope`.
     ///
     /// Key state is never engaged, so no keyring setup is required.
     #[test]

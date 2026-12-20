@@ -4,6 +4,21 @@ use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_re
 use stellar_agent_toolsets_install::attestation::ToolsetAttestation;
 
 #[test]
+fn io_detail_is_capped_in_characters() {
+    for length in [255, 256, 257] {
+        let error = stellar_agent_toolsets_install::ToolsetInstallError::from_io(
+            std::io::Error::other("é".repeat(length)),
+        );
+        let expected = if length > 256 {
+            format!("{}…", "é".repeat(256))
+        } else {
+            "é".repeat(length)
+        };
+        assert_eq!(error.to_string(), format!("i/o error: {expected}"));
+    }
+}
+
+#[test]
 fn rejected_input_attestation_hex() {
     capture_refusal(|| {
         let attestation = ToolsetAttestation {
@@ -11,11 +26,22 @@ fn rejected_input_attestation_hex() {
             version: "1.0.0".to_owned(),
             shasum: "a".repeat(64),
             capabilities: stellar_agent_toolsets::CapabilitySet::empty(),
-            auditor_pubkey: [1; 32],
-            signature: [2; 64],
+            auditor_pubkey: [0xab; 32],
+            signature: [0xcd; 64],
         };
         let value = serde_json::to_value(&attestation).expect("serialize");
-        assert!(serde_json::from_value::<ToolsetAttestation>(value.clone()).is_ok());
+        assert_eq!(value["auditor_pubkey"], "ab".repeat(32));
+        assert_eq!(value["signature"], "cd".repeat(64));
+        for uppercase in [false, true] {
+            let mut encoded = value.clone();
+            if uppercase {
+                encoded["auditor_pubkey"] = "AB".repeat(32).into();
+                encoded["signature"] = "CD".repeat(64).into();
+            }
+            let decoded = serde_json::from_value::<ToolsetAttestation>(encoded).expect("hex");
+            assert_eq!(decoded.auditor_pubkey, attestation.auditor_pubkey);
+            assert_eq!(decoded.signature, attestation.signature);
+        }
         for (field, count, message) in [
             (
                 "auditor_pubkey",
@@ -29,6 +55,18 @@ fn rejected_input_attestation_hex() {
             let error =
                 serde_json::from_value::<ToolsetAttestation>(invalid).expect_err("invalid hex");
             assert_eq!(error.classify(), serde_json::error::Category::Data);
+            assert_refusal_text(&error, message);
+        }
+        for (field, message) in [
+            (
+                "auditor_pubkey",
+                "expected 32-byte hex string for auditor_pubkey",
+            ),
+            ("signature", "expected 64-byte hex string for signature"),
+        ] {
+            let mut short = value.clone();
+            short[field] = serde_json::Value::String("00".to_owned());
+            let error = serde_json::from_value::<ToolsetAttestation>(short).expect_err("short hex");
             assert_refusal_text(&error, message);
         }
     });

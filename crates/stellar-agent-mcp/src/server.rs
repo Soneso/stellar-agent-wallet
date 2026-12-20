@@ -768,7 +768,7 @@ pub struct WalletServer {
 
     /// Test-only override for the toolset-grant store path.
     ///
-    /// `None` in production: `resolve_toolset_sign_payment_gated` resolves
+    /// `None` in production: `resolve_toolset_gated` resolves
     /// the path via `default_toolset_grants_path`.  Set via
     /// [`WalletServer::set_grant_store_path_for_test`] so integration tests
     /// write to a per-test `tempfile::TempDir`.

@@ -111,7 +111,6 @@ url = { workspace = true }
 ed25519-dalek = { workspace = true }
 stellar-strkey = { workspace = true }
 reqwest = { workspace = true }
-uuid = { workspace = true }
 zeroize = { workspace = true }
 rmcp = { workspace = true }
 

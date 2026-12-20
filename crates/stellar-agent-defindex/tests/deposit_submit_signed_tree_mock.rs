@@ -20,7 +20,7 @@ use std::time::Duration;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_defi::pins::DefiContractPin;
-use stellar_agent_defindex::abi::VaultDepositArgs;
+use stellar_agent_defindex::abi::{VaultDepositArgs, VaultWithdrawArgs};
 use stellar_agent_defindex::adapter::DefindexVaultAdapter;
 use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
 use stellar_agent_network::StellarRpcClient;
@@ -229,7 +229,6 @@ async fn deposit(
     );
     let signer = CountingSigner::new(SEED);
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &pin,
         &rpc,
         Some(&signer),
@@ -301,4 +300,112 @@ async fn a_transfer_to_another_recipient_is_refused_before_signing() {
 
     let reason = outcome.refused_before_signing();
     assert!(reason.contains("to an undeclared recipient"), "{reason}");
+}
+
+async fn withdraw() -> Outcome {
+    static KEYRING: std::sync::Once = std::sync::Once::new();
+    KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
+    let endpoint = AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
+        .account(&account_id_for_seed(SEED))
+        .instance(vault(), vault_instance())
+        .tree(|invoke| {
+            (invoke.function_name.0.as_slice() == b"withdraw").then(|| {
+                SorobanAuthorizedInvocation {
+                    function: SorobanAuthorizedFunction::ContractFn(invoke.clone()),
+                    sub_invocations: Default::default(),
+                }
+            })
+        })
+        .start()
+        .await;
+
+    let rpc = StellarRpcClient::new(&endpoint.uri()).unwrap();
+    let secondary_rpc = StellarRpcClient::new(&second_loopback_host(&endpoint.uri())).unwrap();
+    let pin = DefiContractPin::new(
+        "defindex",
+        "vault",
+        "default",
+        "stellar:testnet",
+        strkey(&vault()),
+        DEFINDEX_VAULT_WASM_HASH,
+        "defindex",
+    );
+    let signer = CountingSigner::new(SEED);
+    let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+        &pin,
+        &rpc,
+        Some(&signer),
+        Some(TESTNET_PASSPHRASE),
+        Some("stellar:testnet"),
+        Some(&secondary_rpc),
+        Some(Duration::from_secs(5)),
+    );
+    ctx.submission_recorder =
+        Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
+    let args = VaultWithdrawArgs {
+        vault_address: strkey(&vault()),
+        withdraw_shares: DESIRED,
+        min_amounts_out: vec![DESIRED - 1_000],
+        from_address: strkey(&wallet()),
+        override_upgradable: false,
+    };
+    let adapter = DefindexVaultAdapter::new();
+    let Ok(GateOutcome::Allow(witness)) = dispatch_gate(adapter.verb(), "withdraw-signed-tree")
+    else {
+        panic!("the vault verb is registered")
+    };
+    let result = adapter
+        .submit(&args as &(dyn Any + Send + Sync), &ctx, witness)
+        .await;
+    Outcome {
+        result,
+        signs: signer.sign_calls(),
+        endpoint,
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let deposit_logs = stellar_agent_test_support::with_captured_logs(|| {
+        let outcome = rt.block_on(deposit(|| transfer(vault(), DESIRED)));
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    });
+    assert!(
+        deposit_logs.contains("action=\"deposit\""),
+        "deposit logs missing action=\"deposit\": {deposit_logs}"
+    );
+    assert!(
+        deposit_logs.contains("DeFindex vault: submitting deposit via smart-account submit path"),
+        "deposit logs missing submitting text: {deposit_logs}"
+    );
+    assert!(
+        deposit_logs.contains("DeFindex vault deposit: submit succeeded"),
+        "deposit logs missing succeeded text: {deposit_logs}"
+    );
+
+    let withdraw_logs = stellar_agent_test_support::with_captured_logs(|| {
+        let outcome = rt.block_on(withdraw());
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    });
+    assert!(
+        withdraw_logs.contains("action=\"withdraw\""),
+        "withdraw logs missing action=\"withdraw\": {withdraw_logs}"
+    );
+    assert!(
+        withdraw_logs.contains("DeFindex vault: submitting withdraw via smart-account submit path"),
+        "withdraw logs missing submitting text: {withdraw_logs}"
+    );
+    assert!(
+        withdraw_logs.contains("DeFindex vault withdraw: submit succeeded"),
+        "withdraw logs missing succeeded text: {withdraw_logs}"
+    );
 }

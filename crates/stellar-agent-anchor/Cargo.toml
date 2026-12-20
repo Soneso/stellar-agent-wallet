@@ -34,7 +34,7 @@ tracing           = { workspace = true }
 url               = { workspace = true }
 reqwest           = { workspace = true }
 stellar-agent-network = { workspace = true }
-# `http_body::read_capped`, the capped response-body reader.
+# `http_body::CappedBodyError`, the capped response-body reader's error.
 stellar-agent-core = { workspace = true }
 
 # stellar-agent-sep10 and stellar-agent-sep45 are intentionally absent.

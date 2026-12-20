@@ -6,10 +6,12 @@
 //! material, but can contain attacker-controlled strings whose Display output is
 //! sanitised to prevent terminal-spoof and log-injection).
 
+use crate::parse::{COMPAT_MAX_LEN, DESC_MAX_LEN, MAX_DEPTH, NAME_MAX_LEN};
 use crate::sanitise::sanitise_display;
 
-/// Maximum byte length echoed in rendered error variants that carry
-/// attacker-controlled content.  Strings longer than this are truncated.
+/// Maximum number of Unicode scalar values (chars) echoed in rendered error
+/// variants that carry attacker-controlled content.  Strings longer than this
+/// are truncated.
 const ECHO_CAP: usize = 256;
 
 /// The rule a capability token fails on a character outside `[a-z0-9-]`.
@@ -22,14 +24,15 @@ pub(crate) const CAPABILITY_TOKEN_CHARSET_RULE: &str =
 ///
 /// The set is closed: a match on `ToolsetFormatError` that is exhaustive today will
 /// require an update if new variants are added.  The `#[non_exhaustive]` attribute
-/// is intentionally absent — the parity test in this module locks the surface by
+/// is intentionally absent: the parity test in this module locks the surface by
 /// failing to compile when a variant is added without updating the test.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolsetFormatError {
     /// The `TOOLSET.md` file could not be read from the toolset directory.
     ///
     /// The `detail` string is the sanitised I/O error message; it never contains
-    /// attacker-controlled path contents longer than `ECHO_CAP` bytes.
+    /// attacker-controlled path contents longer than `ECHO_CAP` Unicode scalar
+    /// values (chars).
     #[error("I/O error reading TOOLSET.md: {}", sanitise_display(.detail, ECHO_CAP))]
     Io {
         /// Sanitised I/O error description.
@@ -70,11 +73,11 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md frontmatter contains YAML anchors or aliases (forbidden)")]
     YamlAnchorsForbidden,
 
-    /// The frontmatter nesting depth exceeds the limit of 8.
+    /// The frontmatter nesting depth exceeds the parser limit `MAX_DEPTH`.
     ///
     /// Deeply-nested input is refused before full materialisation to prevent
     /// stack-overflow or runaway recursion during mapping.
-    #[error("TOOLSET.md frontmatter nesting exceeds the maximum depth of 8")]
+    #[error("TOOLSET.md frontmatter nesting exceeds the maximum depth of {MAX_DEPTH}")]
     FrontmatterTooDeep,
 
     /// A mapping key appears more than once in the frontmatter (at the top level
@@ -105,15 +108,15 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md 'name' is empty")]
     NameEmpty,
 
-    /// The `name` field exceeds 64 characters.
-    #[error("TOOLSET.md 'name' exceeds 64 characters")]
+    /// The `name` field exceeds the parser limit `NAME_MAX_LEN` characters.
+    #[error("TOOLSET.md 'name' exceeds {NAME_MAX_LEN} characters")]
     NameTooLong,
 
     /// The `name` field contains a character outside `[a-z0-9-]`.
     ///
     /// The agentskills spec's "unicode lowercase alphanumeric" wording is resolved
     /// in favour of the ASCII range it explicitly enumerates (`a-z`, `0-9`).
-    /// Non-ASCII characters — including unicode homoglyphs of ASCII letters — are
+    /// Non-ASCII characters (including unicode homoglyphs of ASCII letters) are
     /// refused here rather than silently normalised.
     #[error("TOOLSET.md 'name' contains a character outside [a-z0-9-]")]
     NameInvalidChar,
@@ -142,20 +145,21 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md 'description' must not be empty")]
     DescriptionEmpty,
 
-    /// The `description` field exceeds 1024 characters.
-    #[error("TOOLSET.md 'description' exceeds 1024 characters")]
+    /// The `description` field exceeds the parser limit `DESC_MAX_LEN` characters.
+    #[error("TOOLSET.md 'description' exceeds {DESC_MAX_LEN} characters")]
     DescriptionTooLong,
 
-    /// The `compatibility` field (if present) exceeds 500 characters.
-    #[error("TOOLSET.md 'compatibility' exceeds 500 characters")]
+    /// The `compatibility` field (if present) exceeds the parser limit
+    /// `COMPAT_MAX_LEN` characters.
+    #[error("TOOLSET.md 'compatibility' exceeds {COMPAT_MAX_LEN} characters")]
     CompatibilityTooLong,
 
     /// A capability token contains a character outside `[a-z0-9-]`.
     ///
     /// The charset gate is applied BEFORE name-matching so that no casing variant
     /// of a recognised or forbidden token can reach the matching step.
-    /// `Sign-Transaction`, `SIGN-TRANSACTION`, `sign_transaction`, a tab-padded
-    /// token, or a unicode-homoglyph are each refused here.
+    /// `Sign-Transaction`, `SIGN-TRANSACTION`, `sign_transaction`, or a
+    /// unicode-homoglyph are each refused here.
     #[error("{CAPABILITY_TOKEN_CHARSET_RULE}")]
     CapabilityTokenInvalidChar,
 

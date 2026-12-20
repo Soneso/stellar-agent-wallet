@@ -41,7 +41,7 @@ use stellar_agent_test_support::xdr_fixtures::{
 use stellar_agent_toolsets_install::{ToolsetInstallError, lock_toolsets};
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, ToolsetRuntimeError, record_first_invoke_grant,
-    resolve_toolset_sign_payment_gated,
+    resolve_toolset_gated,
 };
 use tempfile::TempDir;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
@@ -434,7 +434,7 @@ fn lock_child(role: &str) {
         let pin = crate::common::toolset_pin_key();
         let binding = AttestationBinding::new(&name, "stellar:testnet");
         let GatedResolveOutcome::Resolved { grant, .. } =
-            resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+            resolve_toolset_gated(&GatedInvokeParams {
                 toolset_name: TOOLSET,
                 action: ACTION,
                 toolsets_root: &root,
@@ -727,7 +727,7 @@ impl Harness {
     fn resolve_at(&self, destination: &str, amount: i64, now_ms: u64) -> GatedResolveOutcome {
         let pin = crate::common::toolset_pin_key();
         let uid = process_uid_for_attestation().unwrap();
-        resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+        resolve_toolset_gated(&GatedInvokeParams {
             toolset_name: TOOLSET,
             action: ACTION,
             toolsets_root: self.toolsets.path(),

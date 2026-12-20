@@ -1193,7 +1193,7 @@ release-artifact feature set. The crates that submit on-chain (for example
 `stellar-agent-defindex`, `stellar-agent-dex`,
 `stellar-agent-stablecoin`) pull `stellar-agent-test-support/testnet-helpers` in
 through their own `testnet-acceptance` feature. A sibling `testnet-integration`
-feature on `stellar-agent-sep10`, `stellar-agent-sep45`,
+feature on `stellar-agent-sep10`,
 `stellar-agent-smart-account`, and `stellar-agent-smart-account-acceptance`
 gates their live suites the same way; the serialized driver and the
 `Testnet acceptance` workflow run both. The unpublished acceptance member

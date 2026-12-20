@@ -14,7 +14,7 @@
 //! to=wallet, deadline])`.  The router calls `to.require_auth()` in
 //! `soroswap-core contracts/router/src/lib.rs`.  The SAC
 //! `transfer(from=wallet, to=pair, amount_in)` is a sub-invocation
-//! COVERED by that single root entry — identical to the DeFindex auth
+//! COVERED by that single root entry, identical to the DeFindex auth
 //! model.  This guard verifies the expected 1-entry shape before signing:
 //!
 //! - 0 entries → `Err(AuthGuardError::NoWalletEntry)` (cannot sign).
@@ -24,26 +24,21 @@
 //! A multi-entry result would indicate an unexpected contract shape change that
 //! is outside the scope of `submit_signed_invoke`; the guard enforces the
 //! invariant fail-closed before any signing occurs.
-//!
-//! # Does NOT modify submit.rs / managers / auth_entry.rs
-//!
-//! This guard is entirely self-contained in `stellar-agent-dex`.  It is
-//! read-only: it builds its own simulate envelope and calls the Soroban RPC
-//! `simulateTransaction` via
-//! `stellar_rpc_client::Client::simulate_transaction_envelope` directly (rather
-//! than the shared quote scaffold) because it needs the `auth` entries from the
-//! simulate response, which that scaffold does not surface.  It does NOT touch
-//! the `stellar-agent-smart-account` submit path or any shared primitive.
 
-use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
+use stellar_agent_core::protocol_consts::{
+    DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
+};
+use stellar_agent_defi::scval::contract_strkey_to_sc_address;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount,
-    Operation, OperationBody, Preconditions, ScAddress, ScSymbol, ScVal, SequenceNumber,
-    SorobanCredentials, StringM, Transaction, TransactionEnvelope, TransactionExt,
-    TransactionV1Envelope, Uint256, VecM,
+    HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount, Operation,
+    OperationBody, Preconditions, ScAddress, ScSymbol, ScVal, SequenceNumber, SorobanCredentials,
+    StringM, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256,
+    VecM,
 };
 use tracing::{debug, warn};
+
+use crate::abi::SWAP_FN;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AuthGuardError
@@ -53,10 +48,6 @@ use tracing::{debug, warn};
 ///
 /// All variants carry non-sensitive diagnostic information.  The `Display`
 /// impl never leaks a full `C…` address.
-///
-/// # Sibling-variant Display audit
-///
-/// Every variant is reviewed: none echoes a full smart-account address.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthGuardError {
@@ -111,17 +102,17 @@ pub enum AuthGuardError {
 /// `soroswap-core contracts/router/src/lib.rs`.  The SAC
 /// `transfer(from=wallet, to=pair, amount_in)` is a sub-invocation
 /// COVERED by that single root entry.  This produces exactly 1
-/// wallet-credentialled root auth entry in simulate — same as DeFindex.
+/// wallet-credentialled root auth entry in simulate (same as DeFindex).
 ///
 /// Returns `Ok(1)` when exactly one wallet-credentialled root entry is present.
 ///
 /// # Arguments
 ///
-/// - `wallet_address` — the wallet smart-account C-strkey (`to` arg in the swap).
-/// - `router_address` — the Soroswap router C-strkey (invocation target).
-/// - `swap_args` — the encoded `ScVal` argument list (positional, already built
+/// - `wallet_address`: the wallet smart-account C-strkey (`to` arg in the swap).
+/// - `router_address`: the Soroswap router C-strkey (invocation target).
+/// - `swap_args`: the encoded `ScVal` argument list (positional, already built
 ///   by `encode_swap_args` with `to=wallet_address`).
-/// - `rpc_url` — primary Soroban RPC URL.
+/// - `rpc_url`: primary Soroban RPC URL.
 ///
 /// # Errors
 ///
@@ -137,32 +128,30 @@ pub async fn count_wallet_auth_entries(
 ) -> Result<usize, AuthGuardError> {
     // Parse wallet address to ScAddress for comparison (used to identify the
     // wallet-credentialled auth entry in the simulate response).
-    let wallet_bytes = stellar_strkey::Contract::from_string(wallet_address).map_err(|e| {
+    let wallet_sc_addr = contract_strkey_to_sc_address(wallet_address).map_err(|e| {
         AuthGuardError::InvalidWalletAddress {
             reason: format!("wallet address parse failed: {e}"),
         }
     })?;
-    let wallet_sc_addr = ScAddress::Contract(ContractId(Hash(wallet_bytes.0)));
 
-    // Parse router address — this is the INVOCATION TARGET for ROUTER-DIRECT.
-    let router_bytes = stellar_strkey::Contract::from_string(router_address).map_err(|e| {
+    // Parse router address (invocation target for ROUTER-DIRECT).
+    let router_sc_addr = contract_strkey_to_sc_address(router_address).map_err(|e| {
         AuthGuardError::InvalidWalletAddress {
             reason: format!("router address parse failed: {e}"),
         }
     })?;
-    let router_sc_addr = ScAddress::Contract(ContractId(Hash(router_bytes.0)));
 
     // Build InvokeContractArgs for ROUTER-DIRECT:
     //   router.swap_exact_tokens_for_tokens(amount_in, amount_out_min, path, to=wallet, deadline)
     //
-    // The router calls `to.require_auth()` — that is the single
+    // The router calls `to.require_auth()`; that is the single
     // wallet-credentialled root auth entry the guard expects.  The SAC
     // `transfer(from=wallet)` is a sub-invocation covered by the
     // root entry and does NOT appear as a separate root entry.
     //
     // Cited: soroswap-core contracts/router/src/lib.rs.
     let swap_fn_sym: StringM<32> =
-        "swap_exact_tokens_for_tokens"
+        SWAP_FN
             .try_into()
             .map_err(|_| AuthGuardError::SimulateFailed {
                 reason: "SWAP_FN symbol too long (unexpected)".to_owned(),
@@ -191,18 +180,16 @@ pub async fn count_wallet_auth_entries(
         }),
     };
 
-    // Dummy source account for the simulate.
-    // G-strkey GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF decodes
-    // to 32 zero bytes; confirmed via stellar-strkey's base32-checksum round-trip.
     let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![operation]
         .try_into()
         .map_err(|_| AuthGuardError::SimulateFailed {
             reason: "operations VecM conversion failed (unexpected)".to_owned(),
         })?;
 
+    // A zero source account, since simulate needs none.
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
-        fee: 100,
+        fee: DEFAULT_CLASSIC_FEE_STROOPS,
         seq_num: SequenceNumber(0),
         cond: Preconditions::None,
         memo: Memo::None,
@@ -322,7 +309,7 @@ mod tests {
 
     use super::*;
     use stellar_xdr::{
-        InvokeContractArgs, SorobanAddressCredentials, SorobanAuthorizationEntry,
+        ContractId, Hash, InvokeContractArgs, SorobanAddressCredentials, SorobanAuthorizationEntry,
         SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
     };
 
@@ -338,7 +325,7 @@ mod tests {
     }
 
     fn make_other_sc_addr() -> ScAddress {
-        // Different address — not the wallet.
+        // Different address (not the wallet).
         let bytes = stellar_strkey::Contract::from_string(
             "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
         )
@@ -502,7 +489,7 @@ mod tests {
         assert!(result.is_ok(), "one wallet entry among others must pass");
     }
 
-    /// SourceAccount credentials are never counted — only `Address`-credentialled
+    /// SourceAccount credentials are never counted; only `Address`-credentialled
     /// root entries count toward the wallet total.
     #[test]
     fn source_account_credential_not_counted() {

@@ -1,0 +1,3 @@
+- `stellar_agent_core::hex::decode_hex32_const` decodes 64 ASCII hexadecimal bytes into 32 bytes during constant evaluation. It accepts both letter cases and panics on invalid length or digits.
+
+- `stellar_agent_network::builder::Asset::to_xdr_trust_line_asset` is public and converts an asset into its XDR trust-line representation. The public `stellar_agent_network::http_body` module provides capped response reading. Its `ResponseChunks` wrapper exposes the response and implements the core `ChunkSource` trait. Its `read_capped_response` helper returns bytes up to the supplied limit and rejects an oversized chunk before copying it. A body exactly at the limit succeeds; read errors retain the underlying reqwest error.

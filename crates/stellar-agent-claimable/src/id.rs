@@ -30,8 +30,7 @@ const V0_DISCRIMINANT_HEX: &str = "00000000";
 /// A normalized claimable-balance identifier.
 ///
 /// Holds the 32-byte hash. Construct via [`BalanceId::parse`]; render via
-/// [`BalanceId::to_hex72`], [`BalanceId::to_strkey`], or
-/// [`BalanceId::to_hex64`].
+/// [`BalanceId::to_hex72`] or [`BalanceId::to_hex64`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BalanceId {
     hash: [u8; 32],
@@ -52,7 +51,7 @@ impl BalanceId {
     /// - the input is not exactly 64 hex characters.
     ///
     /// A 72-character hex input whose first 8 characters decode to a
-    /// discriminant other than `00000000` is rejected outright — it is not
+    /// discriminant other than `00000000` is rejected outright. It is not
     /// silently reinterpreted as a bare-hash or truncated to the trailing 64
     /// characters, since that would accept an id of an id-type the protocol
     /// does not (yet) define as if it were V0.
@@ -92,7 +91,7 @@ impl BalanceId {
         match trimmed.len() {
             72 => {
                 let (prefix, hash_hex) = trimmed.split_at(8);
-                if !prefix.eq_ignore_ascii_case(V0_DISCRIMINANT_HEX) {
+                if prefix != V0_DISCRIMINANT_HEX {
                     return Err(ClaimError::InvalidBalanceId {
                         detail: format!(
                             "72-character hex id must carry the V0 discriminant prefix \
@@ -189,17 +188,9 @@ impl BalanceId {
     }
 
     /// Renders the `B...` claimable-balance strkey form.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::id::BalanceId;
-    ///
-    /// let id = BalanceId::parse(&"00".repeat(32)).unwrap();
-    /// assert!(id.to_strkey().starts_with('B'));
-    /// ```
     #[must_use]
-    pub fn to_strkey(&self) -> String {
+    #[expect(clippy::wrong_self_convention, reason = "renderers borrow the ID")]
+    pub(super) fn to_strkey(&self) -> String {
         let heapless = stellar_strkey::ClaimableBalance::V0(self.hash).to_string();
         format!("{heapless}")
     }
@@ -235,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_uppercase_72_hex_discriminant() {
+    fn parses_uppercase_72_hex_hash() {
         let hex72 = format!("00000000{}", KNOWN_HASH_HEX.to_uppercase());
         let id = BalanceId::parse(&hex72).expect("uppercase hex must be accepted");
         assert_eq!(id.to_hex64(), KNOWN_HASH_HEX);

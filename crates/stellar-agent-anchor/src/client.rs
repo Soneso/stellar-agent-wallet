@@ -15,9 +15,9 @@
 //! - **Request timeout: 30 s**: total round-trip budget; guards against
 //!   slowloris-style stalls.
 //! - **Body cap: 64 KiB**: the body is read through
-//!   [`stellar_agent_core::http_body::read_capped`], which refuses a chunk that
-//!   would take the body past 64 KiB before copying it, so the buffered body
-//!   never exceeds 64 KiB.
+//!   [`stellar_agent_network::http_body::read_capped_response`], which refuses
+//!   a chunk that would take the body past 64 KiB before copying it, so the
+//!   buffered body never exceeds 64 KiB.
 //! - **Bounded `serde_json` decode**: only the already-capped bytes are
 //!   deserialized; oversized bodies are rejected before decode.
 //!
@@ -34,15 +34,16 @@
 //! The network crate's bounded fetch helper accepts only a single overall
 //! timeout and does not set a per-request connect timeout, and a non-HTTPS
 //! variant is needed for local-server tests. Response bodies go through the
-//! core crate's capped reader, which the network crate's `stellar.toml` fetch
-//! also uses.  Per the established per-SEP pattern in
+//! network crate's capped reader, which its `stellar.toml` fetch also uses.
+//! Per the established per-SEP pattern in
 //! this workspace, this crate constructs its own guarded client with equivalent
 //! security properties.
 
 use std::time::Duration;
 
 use reqwest::redirect;
-use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
+use stellar_agent_core::http_body::CappedBodyError;
+use stellar_agent_network::http_body::read_capped_response;
 
 use crate::error::AnchorError;
 
@@ -228,14 +229,14 @@ impl AnchorClient {
 }
 
 /// Reads the response body through
-/// [`stellar_agent_core::http_body::read_capped`] with [`MAX_BODY_BYTES`]: a
-/// chunk that would take the body past the cap is refused before it is
-/// copied, so the buffer's length never exceeds the cap.
+/// [`stellar_agent_network::http_body::read_capped_response`] with
+/// [`MAX_BODY_BYTES`]: a chunk that would take the body past the cap is
+/// refused before it is copied, so the buffer's length never exceeds the cap.
 async fn read_capped_body(
     response: reqwest::Response,
     authority_hint: &str,
 ) -> Result<String, AnchorError> {
-    let body = read_capped(MAX_BODY_BYTES, &mut ResponseChunks(response))
+    let body = read_capped_response(MAX_BODY_BYTES, response)
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => AnchorError::AnchorResponseDecodeFailed {
@@ -257,17 +258,6 @@ async fn read_capped_body(
     })
 }
 
-/// Lends a response to each chunk read through [`ChunkSource`].
-struct ResponseChunks(reqwest::Response);
-
-impl ChunkSource for ResponseChunks {
-    type Error = reqwest::Error;
-
-    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
-        self.0.chunk().await
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -281,14 +271,6 @@ mod tests {
     )]
 
     use super::*;
-
-    #[test]
-    fn response_chunks_reader_future_is_send() {
-        fn assert_send<T: Send>(_: T) {}
-        let _check = |source: &mut ResponseChunks| {
-            assert_send(read_capped(MAX_BODY_BYTES, source));
-        };
-    }
 
     /// `AnchorClient::new()` enforces HTTPS-only at request time.
     ///

@@ -51,10 +51,6 @@ use crate::scval::encode_get_amounts_out_args;
 ///
 /// All variants carry non-sensitive diagnostic information.  The `Display`
 /// impl never leaks a full `C…` address or private data.
-///
-/// # Sibling-variant Display audit
-///
-/// Every variant below is reviewed: none echoes a full address.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum QuoteError {
@@ -97,10 +93,7 @@ pub enum QuoteError {
         "qty_out_min (amount_out_min) must not exceed the current quoted output; refresh the \
          quote and choose a satisfiable minimum."
     )]
-    SlippageExceeded {
-        /// Expected output from the on-chain quote.
-        expected_out: i128,
-    },
+    SlippageExceeded,
 
     /// The quote path returned fewer amounts than expected (should be path.len()).
     #[error("router_get_amounts_out returned {got} amounts for path of length {expected}")]
@@ -147,11 +140,12 @@ impl QuoteResult {
 ///
 /// # Arguments
 ///
-/// - `router_address` — Soroswap router C-strkey.
-/// - `amount_in` — exact input token amount.
-/// - `path` — canonicalised token path (C-strkeys).
-/// - `rpc_url` — primary Soroban RPC URL.
-/// - `network_passphrase` — Stellar network passphrase.
+/// - `router_address`: Soroswap router C-strkey.
+/// - `amount_in`: exact input token amount.
+/// - `path`: canonicalised token path (C-strkeys).
+/// - `rpc_url`: primary Soroban RPC URL.
+/// - `_network_passphrase`: Unused (retained in the public signature;
+///   read-only simulation does not sign).
 ///
 /// # Errors
 ///
@@ -161,7 +155,7 @@ pub async fn fetch_quote(
     amount_in: i128,
     path: &[String],
     rpc_url: &str,
-    network_passphrase: &str,
+    _network_passphrase: &str,
 ) -> Result<QuoteResult, QuoteError> {
     // Encode `router_get_amounts_out` args: [amount_in, path].
     let args =
@@ -170,27 +164,22 @@ pub async fn fetch_quote(
         })?;
 
     // Invoke via the shared read-only simulate scaffold in stellar-agent-defi.
-    let result_scval = simulate_invoke_returning_scval(
-        router_address,
-        "router_get_amounts_out",
-        args,
-        rpc_url,
-        network_passphrase,
-    )
-    .await
-    .map_err(|e| match e {
-        SimulateError::InvalidAddress { reason } => QuoteError::TxBuildFailed { reason },
-        SimulateError::SimulateFailed { reason } => QuoteError::SimulateFailed { reason },
-        SimulateError::SimulateError { reason } => QuoteError::SimulateFailed {
-            reason: format!("simulation returned error: {reason}"),
-        },
-        SimulateError::NoResult => QuoteError::NoResult,
-        SimulateError::DecodeFailed { reason } => QuoteError::DecodeFailed { reason },
-        // SimulateError is #[non_exhaustive]; forward any future variants as SimulateFailed.
-        other => QuoteError::SimulateFailed {
-            reason: format!("simulate call failed: {other}"),
-        },
-    })?;
+    let result_scval =
+        simulate_invoke_returning_scval(router_address, "router_get_amounts_out", args, rpc_url)
+            .await
+            .map_err(|e| match e {
+                SimulateError::InvalidAddress { reason } => QuoteError::TxBuildFailed { reason },
+                SimulateError::SimulateFailed { reason } => QuoteError::SimulateFailed { reason },
+                SimulateError::SimulateError { reason } => QuoteError::SimulateFailed {
+                    reason: format!("simulation returned error: {reason}"),
+                },
+                SimulateError::NoResult => QuoteError::NoResult,
+                SimulateError::DecodeFailed { reason } => QuoteError::DecodeFailed { reason },
+                // SimulateError is #[non_exhaustive]; forward any future variants as SimulateFailed.
+                other => QuoteError::SimulateFailed {
+                    reason: format!("simulate call failed: {other}"),
+                },
+            })?;
 
     let amounts = decode_amounts_vec(&result_scval)?;
 
@@ -243,18 +232,20 @@ pub async fn reverify_slippage(
     path: &[String],
     rpc_url: &str,
     network_passphrase: &str,
-) -> Result<QuoteResult, QuoteError> {
+) -> Result<i128, QuoteError> {
     // Re-fetch immediately: the freshness guarantee is the immediate re-fetch,
     // not a post-fetch age check.  See function-level rustdoc for rationale.
     let quote = fetch_quote(router_address, amount_in, path, rpc_url, network_passphrase).await?;
 
     // Slippage check: expected output must meet the absolute floor.
+    // `fetch_quote` guarantees `amounts.len() == path.len()`, so non-empty paths
+    // always yield `Some`; empty paths from direct callers fail closed with NoResult.
     let expected_out = quote.expected_out().ok_or(QuoteError::NoResult)?;
     check_slippage(expected_out, amount_out_min)?;
 
     debug!(expected_out, amount_out_min, "slippage re-verify: PASS");
 
-    Ok(quote)
+    Ok(expected_out)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -269,7 +260,7 @@ pub async fn reverify_slippage(
 /// Returns [`QuoteError::SlippageExceeded`] when `expected_out < amount_out_min`.
 fn check_slippage(expected_out: i128, amount_out_min: i128) -> Result<(), QuoteError> {
     if expected_out < amount_out_min {
-        return Err(QuoteError::SlippageExceeded { expected_out });
+        return Err(QuoteError::SlippageExceeded);
     }
     Ok(())
 }
@@ -426,7 +417,7 @@ mod tests {
         assert!(
             matches!(
                 check_slippage(999, 1_000),
-                Err(QuoteError::SlippageExceeded { expected_out: 999 })
+                Err(QuoteError::SlippageExceeded)
             ),
             "expected < min must return SlippageExceeded"
         );

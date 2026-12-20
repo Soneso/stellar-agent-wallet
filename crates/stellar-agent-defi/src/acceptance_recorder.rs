@@ -351,7 +351,7 @@ mod tests {
         let unsigned = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx: Transaction {
                 source_account: MuxedAccount::Ed25519(Uint256(public_key_for_seed(seed))),
-                fee: 100,
+                fee: stellar_agent_core::protocol_consts::DEFAULT_CLASSIC_FEE_STROOPS,
                 seq_num: SequenceNumber(1),
                 cond: Preconditions::None,
                 memo: Memo::None,

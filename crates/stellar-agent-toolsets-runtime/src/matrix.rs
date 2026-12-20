@@ -23,11 +23,11 @@
 //!
 //! ### Gated tier
 //!
-//! 5. The gated tool (`stellar_pay_commit`) IS in `SIGNING_DENYLIST` — this is
+//! 5. The gated tool (`stellar_pay_commit`) IS in `SIGNING_DENYLIST`; this is
 //!    INTENTIONAL and is the load-bearing invariant proving the ungated path is
 //!    blocked. The gated tier is NOT in `ALL_MATRIX_ENTRIES`.
 //! 6. The gated tool is reachable ONLY via (four-part check AND a current
-//!    first-invoke grant) — the end-to-end gate is verified by the MCP
+//!    first-invoke grant); the end-to-end gate is verified by the MCP
 //!    server's integration suite once that crate is added (full tool inventory
 //!    required at link time).
 //! 7. `SignPayment` grant ∩ {sep43/sep53 bare-sign tools} = ∅.
@@ -73,21 +73,21 @@ use stellar_agent_toolsets::Capability;
 
 /// Tools granted by [`Capability::ReadBalance`].
 ///
-/// - `stellar_balances` — read native XLM + trustline balances.
+/// - `stellar_balances`: read native XLM + trustline balances.
 pub const READ_BALANCE_GRANTS: &[&str] = &["stellar_balances"];
 
 // ── ProposeTransaction grant ──────────────────────────────────────────────────
 
 /// Tools granted by [`Capability::ProposeTransaction`].
 ///
-/// - `stellar_pay` — simulate/build an UNSIGNED payment envelope ONLY.
+/// - `stellar_pay`: simulate/build an UNSIGNED payment envelope ONLY.
 ///   `stellar_pay_commit` is EXPLICITLY excluded (that is the sign+submit tool).
-/// - `stellar_claim` — simulate/build an UNSIGNED `ClaimClaimableBalance`
+/// - `stellar_claim`: simulate/build an UNSIGNED `ClaimClaimableBalance`
 ///   envelope ONLY. `stellar_claim_commit` is EXPLICITLY excluded (that is the
 ///   sign+submit tool; it is denylist-only, unreachable via toolset routing).
-/// - `stellar_rule_create` — resolve/simulate an agent-proposed
+/// - `stellar_rule_create`: resolve/simulate an agent-proposed
 ///   `add_context_rule` installation ONLY (mints a pending approval; installs
-///   nothing). `stellar_rule_create_commit` is EXPLICITLY excluded — that is
+///   nothing). `stellar_rule_create_commit` is EXPLICITLY excluded; that is
 ///   the gated sign+submit tool, reachable only via `Capability::SignRuleCreate`'s
 ///   gated tier.
 ///
@@ -101,9 +101,9 @@ pub const PROPOSE_TRANSACTION_GRANTS: &[&str] =
 
 /// Tools granted by [`Capability::SuggestDestination`].
 ///
-/// - `stellar_sep47_discover` — SEP-47 claim-discovery (read-only).
-/// - `stellar_sep48_preview_invocation` — SEP-48 typed-preview (read-only).
-/// - `stellar_sep7_parse_uri` — SEP-7 inbound URI parse + verify (read-only).
+/// - `stellar_sep47_discover`: SEP-47 claim-discovery (read-only).
+/// - `stellar_sep48_preview_invocation`: SEP-48 typed-preview (read-only).
+/// - `stellar_sep7_parse_uri`: SEP-7 inbound URI parse + verify (read-only).
 pub const SUGGEST_DESTINATION_GRANTS: &[&str] = &[
     "stellar_sep47_discover",
     "stellar_sep48_preview_invocation",
@@ -114,65 +114,61 @@ pub const SUGGEST_DESTINATION_GRANTS: &[&str] = &[
 
 /// Tools granted by [`Capability::ObserveEvent`].
 ///
-/// EMPTY: no read-only event/stream tool exists yet. An empty grant is valid —
-/// it simply refuses every action for this capability. A tool will be added
-/// here when the event-stream surface lands.
+/// EMPTY: `ObserveEvent` grants no tool, so every action under it refuses.
 pub const OBSERVE_EVENT_GRANTS: &[&str] = &[];
 
 // ── ReadRules grant ───────────────────────────────────────────────────────────
 
 /// Tools granted by [`Capability::ReadRules`].
 ///
-/// - `stellar_rules_list` — enumerate active context rules (read-only).
-/// - `stellar_rules_get` — read a single context rule's metadata and, when
+/// - `stellar_rules_list`: enumerate active context rules (read-only).
+/// - `stellar_rules_get`: read a single context rule's metadata and, when
 ///   exactly one spending-limit policy identifies, its budget snapshot
 ///   (read-only).
 ///
 /// Separately grantable from `read-balance`: rule visibility and balance
 /// visibility are distinct concerns.
-pub const READ_RULES_GRANTS: &[&str] = &["stellar_rules_list", "stellar_rules_get"];
+const READ_RULES_GRANTS: &[&str] = &["stellar_rules_list", "stellar_rules_get"];
 
 // ── Flat matrix entries for iteration ────────────────────────────────────────
 
-/// All (action_name, granting_capability) pairs in the matrix.
-///
-/// Used for exhaustive invariant tests and for [`ALL_MATRIX_TOOL_NAMES`].
-pub const ALL_MATRIX_ENTRIES: &[(&str, Capability)] = &[
-    // ReadBalance
-    ("stellar_balances", Capability::ReadBalance),
-    // ProposeTransaction
-    ("stellar_pay", Capability::ProposeTransaction),
-    ("stellar_claim", Capability::ProposeTransaction),
-    ("stellar_rule_create", Capability::ProposeTransaction),
-    // SuggestDestination
-    ("stellar_sep47_discover", Capability::SuggestDestination),
-    (
-        "stellar_sep48_preview_invocation",
-        Capability::SuggestDestination,
-    ),
-    ("stellar_sep7_parse_uri", Capability::SuggestDestination),
-    // ObserveEvent — empty; no entries.
-    // ReadRules
-    ("stellar_rules_list", Capability::ReadRules),
-    ("stellar_rules_get", Capability::ReadRules),
+/// The per-capability grant arrays of the UNGATED matrix, in matrix order.
+const UNGATED_GRANTS: [(Capability, &[&str]); 5] = [
+    (Capability::ReadBalance, READ_BALANCE_GRANTS),
+    (Capability::ProposeTransaction, PROPOSE_TRANSACTION_GRANTS),
+    (Capability::SuggestDestination, SUGGEST_DESTINATION_GRANTS),
+    (Capability::ObserveEvent, OBSERVE_EVENT_GRANTS),
+    (Capability::ReadRules, READ_RULES_GRANTS),
 ];
 
-/// All tool names that appear in the UNGATED matrix (deduped, in stable order).
-///
-/// This list covers ONLY ungated tools. The gated tool `stellar_pay_commit` is
-/// deliberately absent — it is in `SIGNING_DENYLIST` and in
-/// `GATED_MATRIX_ENTRIES` only.
-pub const ALL_MATRIX_TOOL_NAMES: &[&str] = &[
-    "stellar_balances",
-    "stellar_pay",
-    "stellar_claim",
-    "stellar_rule_create",
-    "stellar_sep47_discover",
-    "stellar_sep48_preview_invocation",
-    "stellar_sep7_parse_uri",
-    "stellar_rules_list",
-    "stellar_rules_get",
-];
+/// The number of (tool, capability) pairs in the UNGATED matrix.
+const UNGATED_ENTRY_COUNT: usize = READ_BALANCE_GRANTS.len()
+    + PROPOSE_TRANSACTION_GRANTS.len()
+    + SUGGEST_DESTINATION_GRANTS.len()
+    + OBSERVE_EVENT_GRANTS.len()
+    + READ_RULES_GRANTS.len();
+
+/// Flattens [`UNGATED_GRANTS`] into (tool, granting capability) pairs.
+const fn flatten_ungated_grants() -> [(&'static str, Capability); UNGATED_ENTRY_COUNT] {
+    let mut entries = [("", Capability::ReadBalance); UNGATED_ENTRY_COUNT];
+    let mut next = 0;
+    let mut group = 0;
+    while group < UNGATED_GRANTS.len() {
+        let (capability, tools) = UNGATED_GRANTS[group];
+        let mut tool = 0;
+        while tool < tools.len() {
+            entries[next] = (tools[tool], capability);
+            next += 1;
+            tool += 1;
+        }
+        group += 1;
+    }
+    entries
+}
+
+/// All (action_name, granting_capability) pairs in the matrix, built from the
+/// per-capability grant arrays.
+pub const ALL_MATRIX_ENTRIES: &[(&str, Capability)] = &flatten_ungated_grants();
 
 // ── GATED capability→tool matrix ─────────────────────────────────────────────
 //
@@ -182,7 +178,7 @@ pub const ALL_MATRIX_TOOL_NAMES: &[&str] = &[
 //   (b) NOT reachable via `resolve_action`,
 //   (c) reachable ONLY through the first-invoke gate + per-action approval.
 //
-// `stellar_pay_commit` STAYS in `SIGNING_DENYLIST` — this is load-bearing.
+// `stellar_pay_commit` STAYS in `SIGNING_DENYLIST`; this is load-bearing.
 // The test `gated_matrix_entries_subset_of_signing_denylist` asserts
 // `{flattened GATED_MATRIX_ENTRIES tools} ⊆ SIGNING_DENYLIST`, which is the
 // structural proof that no gated tool is reachable via the ungated path.
@@ -194,10 +190,10 @@ pub const ALL_MATRIX_TOOL_NAMES: &[&str] = &[
 /// `stellar_pay_commit` routes through the first-invoke gate ONLY. It MUST
 /// remain in `SIGNING_DENYLIST` so the ungated `resolve_action` path is
 /// permanently blocked.
-pub const SIGN_PAYMENT_GATED_TOOLS: &[&str] = &["stellar_pay_commit"];
+const SIGN_PAYMENT_GATED_TOOLS: &[&str] = &["stellar_pay_commit"];
 
-/// Sentinel `authoritative_asset` value for `resolve_toolset_sign_payment_gated`
-/// calls routing `sign-rule-create` (Package D, GH issue #8).
+/// Sentinel `authoritative_asset` value for `resolve_toolset_gated`
+/// calls routing `sign-rule-create`.
 ///
 /// The `ToolsetFirstInvokeGate` / grant-matching machinery is payment-shaped
 /// (destination + asset + amount bucket); `sign-rule-create` repurposes
@@ -206,7 +202,7 @@ pub const SIGN_PAYMENT_GATED_TOOLS: &[&str] = &["stellar_pay_commit"];
 /// fixed, code:issuer-shaped sentinel is used instead of a real asset. The
 /// issuer half is `stellar_agent_core::constants::SIMULATE_SENTINEL_G` (the
 /// well-known all-zero-key sentinel used elsewhere in this codebase for
-/// simulate-only / non-real account references) — never a real trustline
+/// simulate-only / non-real account references), never a real trustline
 /// issuer.
 pub const SIGN_RULE_CREATE_ASSET_SENTINEL: &str =
     "RULECREATE:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -219,7 +215,7 @@ pub const SIGN_RULE_CREATE_ASSET_SENTINEL: &str =
 /// `authoritative_destination` (the smart account), not by this value.
 pub const SIGN_RULE_CREATE_AMOUNT_SENTINEL: i64 = 1;
 
-/// The single gated-tier entry for `SignRuleCreate` (Package D, GH issue #8).
+/// The single gated-tier entry for `SignRuleCreate`.
 ///
 /// `stellar_rule_create_commit` routes through the first-invoke gate ONLY.
 /// It MUST remain in `SIGNING_DENYLIST` so the ungated `resolve_action` path
@@ -231,35 +227,12 @@ pub const SIGN_RULE_CREATE_GATED_TOOLS: &[&str] = &["stellar_rule_create_commit"
 /// This structure is iterated by the gated-tier invariant tests and by the
 /// gated resolver to verify the tool name is a known gated constant.
 ///
-/// NEVER add a gated entry to `ALL_MATRIX_ENTRIES` — that would bypass the
+/// NEVER add a gated entry to `ALL_MATRIX_ENTRIES`; that would bypass the
 /// gate entirely.
 pub const GATED_MATRIX_ENTRIES: &[(Capability, &[&str])] = &[
     (Capability::SignPayment, SIGN_PAYMENT_GATED_TOOLS),
     (Capability::SignRuleCreate, SIGN_RULE_CREATE_GATED_TOOLS),
 ];
-
-/// Returns the gated grant set for a signing-adjacent capability.
-///
-/// Returns the tool slice if `cap` is a gated capability, or `None` if it is
-/// not gated. Used by the gated resolver's closed-routing invariant check.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_agent_toolsets_runtime::matrix::gated_grants_for_capability;
-/// use stellar_agent_toolsets::Capability;
-///
-/// assert!(gated_grants_for_capability(Capability::SignPayment).is_some());
-/// assert!(gated_grants_for_capability(Capability::ReadBalance).is_none());
-/// ```
-#[must_use]
-pub fn gated_grants_for_capability(cap: Capability) -> Option<&'static [&'static str]> {
-    match cap {
-        Capability::SignPayment => Some(SIGN_PAYMENT_GATED_TOOLS),
-        Capability::SignRuleCreate => Some(SIGN_RULE_CREATE_GATED_TOOLS),
-        _ => None,
-    }
-}
 
 // ── Signing / key / policy denylist ──────────────────────────────────────────
 
@@ -324,7 +297,7 @@ pub const SIGNING_DENYLIST: &[&str] = &[
 ///
 /// This is the lookup used by [`resolve_action`] and the listing path.
 /// Signing-adjacent gated capabilities (e.g. [`Capability::SignPayment`])
-/// return an EMPTY slice here — they are NOT ungated and their tool set is
+/// return an EMPTY slice here: they are NOT ungated and their tool set is
 /// only accessible through the first-invoke gate.
 ///
 /// # Examples
@@ -334,26 +307,18 @@ pub const SIGNING_DENYLIST: &[&str] = &[
 /// use stellar_agent_toolsets::Capability;
 ///
 /// assert!(grants_for_capability(Capability::ReadBalance).contains(&"stellar_balances"));
-/// // SignPayment is gated — returns empty slice from the ungated path.
+/// // SignPayment is gated, so the ungated path returns an empty slice.
 /// assert!(grants_for_capability(Capability::SignPayment).is_empty());
 /// ```
 #[must_use]
 pub fn grants_for_capability(cap: Capability) -> &'static [&'static str] {
-    match cap {
-        Capability::ReadBalance => READ_BALANCE_GRANTS,
-        Capability::ProposeTransaction => PROPOSE_TRANSACTION_GRANTS,
-        Capability::SuggestDestination => SUGGEST_DESTINATION_GRANTS,
-        Capability::ObserveEvent => OBSERVE_EVENT_GRANTS,
-        // SignPayment is gated — ungated path always returns empty.
-        // The gated resolver is the sole admission path.
-        Capability::SignPayment => &[],
-        Capability::ReadRules => READ_RULES_GRANTS,
-        // SignRuleCreate is gated — ungated path always returns empty.
-        // The gated resolver is the sole admission path.
-        Capability::SignRuleCreate => &[],
-        // New variants fail closed (empty grant).
-        _ => &[],
-    }
+    // The gated capabilities (SignPayment, SignRuleCreate) and any new variant
+    // have no ungated row, so they fail closed with an empty grant; the gated
+    // resolver is their sole admission path.
+    UNGATED_GRANTS
+        .iter()
+        .find(|(granting, _)| *granting == cap)
+        .map_or(&[], |&(_, tools)| tools)
 }
 
 /// Resolves an `action` string to a `(&'static str, Capability)` pair via the
@@ -363,12 +328,12 @@ pub fn grants_for_capability(cap: Capability) -> &'static [&'static str] {
 /// matrix, or `Err(ToolsetRuntimeError::UnknownToolsetAction)` otherwise.
 ///
 /// This is part (a) + (b) of the four-part enforcement. The returned
-/// `tool_name` is a compile-time constant — it cannot be a toolset-supplied
+/// `tool_name` is a compile-time constant; it cannot be a toolset-supplied
 /// string.
 ///
 /// # Errors
 ///
-/// - [`crate::ToolsetRuntimeError::UnknownToolsetAction`] — the action is not in
+/// - [`crate::ToolsetRuntimeError::UnknownToolsetAction`]: the action is not in
 ///   the matrix.
 pub fn resolve_action(
     action: &str,
@@ -412,76 +377,6 @@ mod tests {
         }
     }
 
-    // ── ALL_MATRIX_ENTRIES covers all per-capability grant arrays ─────────────
-    //
-    // Prevents a grant added to a per-capability array from escaping the
-    // ALL_MATRIX_ENTRIES iteration used for invariant tests.
-
-    #[test]
-    fn all_matrix_entries_covers_every_per_capability_grant() {
-        use std::collections::HashSet;
-
-        // Collect all tools from per-capability grant arrays.
-        let mut from_grants: HashSet<&str> = HashSet::new();
-        for t in READ_BALANCE_GRANTS {
-            from_grants.insert(t);
-        }
-        for t in PROPOSE_TRANSACTION_GRANTS {
-            from_grants.insert(t);
-        }
-        for t in SUGGEST_DESTINATION_GRANTS {
-            from_grants.insert(t);
-        }
-        for t in OBSERVE_EVENT_GRANTS {
-            from_grants.insert(t);
-        }
-        for t in READ_RULES_GRANTS {
-            from_grants.insert(t);
-        }
-
-        // Collect all tools from ALL_MATRIX_ENTRIES.
-        let from_entries: HashSet<&str> = ALL_MATRIX_ENTRIES.iter().map(|(t, _)| *t).collect();
-
-        // Every tool in per-capability grants must be in ALL_MATRIX_ENTRIES.
-        for t in &from_grants {
-            assert!(
-                from_entries.contains(t),
-                "tool '{t}' is in a per-capability grant array but NOT in \
-                 ALL_MATRIX_ENTRIES — add it to keep single source of truth"
-            );
-        }
-
-        // Every tool in ALL_MATRIX_ENTRIES must be in some per-capability grant array.
-        for t in &from_entries {
-            assert!(
-                from_grants.contains(t),
-                "tool '{t}' is in ALL_MATRIX_ENTRIES but NOT in any per-capability \
-                 grant array — ALL_MATRIX_ENTRIES must be derived from the grant arrays"
-            );
-        }
-    }
-
-    // ── ALL_MATRIX_TOOL_NAMES covers every ALL_MATRIX_ENTRIES tool ────────────
-
-    #[test]
-    fn all_matrix_tool_names_covers_every_matrix_entry() {
-        use std::collections::HashSet;
-        let from_entries: HashSet<&str> = ALL_MATRIX_ENTRIES.iter().map(|(t, _)| *t).collect();
-        let from_names: HashSet<&str> = ALL_MATRIX_TOOL_NAMES.iter().copied().collect();
-        for t in &from_entries {
-            assert!(
-                from_names.contains(t),
-                "tool '{t}' is in ALL_MATRIX_ENTRIES but NOT in ALL_MATRIX_TOOL_NAMES"
-            );
-        }
-        for t in &from_names {
-            assert!(
-                from_entries.contains(t),
-                "tool '{t}' is in ALL_MATRIX_TOOL_NAMES but NOT in ALL_MATRIX_ENTRIES"
-            );
-        }
-    }
-
     // ── resolve_action: happy paths ───────────────────────────────────────────
 
     #[test]
@@ -520,6 +415,18 @@ mod tests {
 
     #[test]
     fn resolve_read_rules_tools() {
+        // Every per-capability grant survives flattening with its capability.
+        let expected: Vec<_> = [
+            (Capability::ReadBalance, READ_BALANCE_GRANTS),
+            (Capability::ProposeTransaction, PROPOSE_TRANSACTION_GRANTS),
+            (Capability::SuggestDestination, SUGGEST_DESTINATION_GRANTS),
+            (Capability::ObserveEvent, OBSERVE_EVENT_GRANTS),
+            (Capability::ReadRules, READ_RULES_GRANTS),
+        ]
+        .into_iter()
+        .flat_map(|(capability, tools)| tools.iter().map(move |tool| (*tool, capability)))
+        .collect();
+        assert_eq!(ALL_MATRIX_ENTRIES, expected);
         for tool in ["stellar_rules_list", "stellar_rules_get"] {
             let (resolved, cap) = resolve_action(tool).unwrap();
             assert_eq!(resolved, tool);
@@ -546,7 +453,7 @@ mod tests {
     fn observe_event_grant_is_empty() {
         assert!(
             OBSERVE_EVENT_GRANTS.is_empty(),
-            "ObserveEvent grant must be empty (no event-stream tool exists yet)"
+            "ObserveEvent grant must be empty (ObserveEvent grants no tool)"
         );
     }
 
@@ -587,7 +494,7 @@ mod tests {
 
     #[test]
     fn grants_for_sign_payment_ungated_is_empty() {
-        // SignPayment is gated — the ungated path MUST return empty.
+        // SignPayment is gated: the ungated path MUST return empty.
         // Any non-empty result here would mean the gated tool is reachable ungated.
         let grants = grants_for_capability(Capability::SignPayment);
         assert!(
@@ -663,6 +570,10 @@ mod tests {
         use std::collections::HashSet;
         let denylist: HashSet<&str> = SIGNING_DENYLIST.iter().copied().collect();
         for (cap, tools) in GATED_MATRIX_ENTRIES {
+            assert!(
+                matches!(cap, Capability::SignPayment | Capability::SignRuleCreate),
+                "ungated capability {cap:?} must have no gated row"
+            );
             for tool in *tools {
                 assert!(
                     denylist.contains(tool),
@@ -679,6 +590,9 @@ mod tests {
     //        never to any sep43/sep53 signing tool.)
     #[test]
     fn sign_payment_gated_tools_do_not_include_bare_sign_tools() {
+        assert!(
+            GATED_MATRIX_ENTRIES.contains(&(Capability::SignPayment, SIGN_PAYMENT_GATED_TOOLS))
+        );
         let bare_sign_tools = [
             "stellar_sep43_sign_transaction",
             "stellar_sep43_sign_and_submit_transaction",
@@ -712,43 +626,15 @@ mod tests {
         }
     }
 
-    // (v) gated_grants_for_capability returns Some for SignPayment, None for others.
-    #[test]
-    fn gated_grants_for_sign_payment() {
-        let grants = gated_grants_for_capability(Capability::SignPayment);
-        assert!(grants.is_some(), "SignPayment must have gated grants");
-        let grants = grants.unwrap();
-        assert!(grants.contains(&"stellar_pay_commit"));
-    }
-
-    #[test]
-    fn gated_grants_for_ungated_capabilities_is_none() {
-        for cap in [
-            Capability::ReadBalance,
-            Capability::ProposeTransaction,
-            Capability::SuggestDestination,
-            Capability::ObserveEvent,
-        ] {
-            assert!(
-                gated_grants_for_capability(cap).is_none(),
-                "capability {cap:?} must NOT have gated grants"
-            );
-        }
-    }
-
-    // ── SignRuleCreate gated-tier tests (Package D, GH issue #8) ──────────────
+    // ── SignRuleCreate gated-tier tests ───────────────────────────────────────
     // Mirror the SignPayment tests above exactly.
 
     #[test]
-    fn gated_grants_for_sign_rule_create() {
-        let grants = gated_grants_for_capability(Capability::SignRuleCreate);
-        assert!(grants.is_some(), "SignRuleCreate must have gated grants");
-        let grants = grants.unwrap();
-        assert!(grants.contains(&"stellar_rule_create_commit"));
-    }
-
-    #[test]
     fn sign_rule_create_gated_tools_do_not_include_bare_sign_tools() {
+        assert!(
+            GATED_MATRIX_ENTRIES
+                .contains(&(Capability::SignRuleCreate, SIGN_RULE_CREATE_GATED_TOOLS))
+        );
         let bare_sign_tools = [
             "stellar_sep43_sign_transaction",
             "stellar_sep43_sign_and_submit_transaction",
@@ -771,7 +657,7 @@ mod tests {
     #[test]
     fn resolve_action_does_not_resolve_stellar_rule_create_commit() {
         // The gated commit tool must NOT resolve via the ungated resolve_action
-        // path — already covered generically by
+        // path; already covered generically by
         // `resolve_action_does_not_resolve_gated_tools` (which iterates
         // `flattened_gated_tools()`), but pinned here explicitly for this
         // specific tool name.

@@ -32,11 +32,8 @@ fn scan(dir: &Path, root: &Path) {
             // Static tool descriptions cannot interpolate a server profile.
             let static_placeholder = relative == "stellar-agent-mcp/src/tools/rule_create.rs"
                 && line.contains("--profile <profile>");
-            // Production never constructs this error variant.
-            let unused_runtime_variant = relative == "stellar-agent-toolsets-runtime/src/error.rs"
-                && line.contains("(approval_nonce={approval_nonce}; run `stellar-agent approve --id {approval_nonce}`");
             assert!(
-                line.contains("approve_hint") || static_placeholder || unused_runtime_variant,
+                line.contains("approve_hint") || static_placeholder,
                 "unscoped approve hint at {relative}:{}: {line}",
                 index + 1
             );

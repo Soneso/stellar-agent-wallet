@@ -46,18 +46,12 @@ use crate::abi::{VaultDepositArgs, VaultWithdrawArgs};
 /// Error returned when encoding vault args to `ScVal`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum VaultScValError {
+pub(super) enum VaultScValError {
     /// The vault or account address is not a valid Stellar strkey.
     #[error("invalid address (not a C-strkey): {reason}")]
     InvalidAddress {
         /// Non-sensitive reason string.
         reason: String,
-    },
-    /// A `VecM` collection exceeded the maximum XDR length.
-    #[error("ScVal VecM overflow: {detail}")]
-    VecTooLong {
-        /// Non-sensitive description.
-        detail: String,
     },
 }
 
@@ -72,10 +66,12 @@ pub enum VaultScValError {
 ///
 /// # Errors
 ///
-/// Returns [`VaultScValError`] if any address is invalid or any `VecM` overflows.
-pub fn encode_vault_deposit_args(args: &VaultDepositArgs) -> Result<Vec<ScVal>, VaultScValError> {
-    let amounts_desired_scval = encode_i128_vec(&args.amounts_desired, "amounts_desired")?;
-    let amounts_min_scval = encode_i128_vec(&args.amounts_min, "amounts_min")?;
+/// Returns [`VaultScValError`] if any address is invalid.
+pub(super) fn encode_vault_deposit_args(
+    args: &VaultDepositArgs,
+) -> Result<Vec<ScVal>, VaultScValError> {
+    let amounts_desired_scval = encode_i128_vec(&args.amounts_desired);
+    let amounts_min_scval = encode_i128_vec(&args.amounts_min);
     let from_scval = encode_c_strkey_address(&args.from_address)?;
     let invest_scval = ScVal::Bool(args.invest);
 
@@ -98,10 +94,12 @@ pub fn encode_vault_deposit_args(args: &VaultDepositArgs) -> Result<Vec<ScVal>, 
 ///
 /// # Errors
 ///
-/// Returns [`VaultScValError`] if any address is invalid or any `VecM` overflows.
-pub fn encode_vault_withdraw_args(args: &VaultWithdrawArgs) -> Result<Vec<ScVal>, VaultScValError> {
+/// Returns [`VaultScValError`] if any address is invalid.
+pub(super) fn encode_vault_withdraw_args(
+    args: &VaultWithdrawArgs,
+) -> Result<Vec<ScVal>, VaultScValError> {
     let df_amount_scval = encode_i128(args.withdraw_shares);
-    let min_amounts_out_scval = encode_i128_vec(&args.min_amounts_out, "min_amounts_out")?;
+    let min_amounts_out_scval = encode_i128_vec(&args.min_amounts_out);
     let from_scval = encode_c_strkey_address(&args.from_address)?;
 
     Ok(vec![df_amount_scval, min_amounts_out_scval, from_scval])
@@ -120,7 +118,7 @@ pub fn encode_vault_withdraw_args(args: &VaultWithdrawArgs) -> Result<Vec<ScVal>
 ///
 /// Returns [`VaultScValError::InvalidAddress`] if `strkey` is not a valid
 /// `C`-prefixed contract strkey.
-pub fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
+fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
     let sc_addr =
         contract_strkey_to_sc_address(strkey).map_err(|e| VaultScValError::InvalidAddress {
             reason: format!("{e}"),
@@ -129,28 +127,31 @@ pub fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
 }
 
 /// Encodes a `Vec<i128>` as `ScVal::Vec([ScVal::I128(...), ...])`.
-fn encode_i128_vec(values: &[i128], field_name: &str) -> Result<ScVal, VaultScValError> {
+fn encode_i128_vec(values: &[i128]) -> ScVal {
     let scval_items: Vec<ScVal> = values.iter().copied().map(encode_i128).collect();
+    #[allow(
+        clippy::expect_used,
+        reason = "vault asset amounts are validated against MAX_VAULT_ASSETS (16), far below u32::MAX"
+    )]
     let vec_m: VecM<ScVal> = scval_items
         .try_into()
-        .map_err(|_| VaultScValError::VecTooLong {
-            detail: format!("{field_name} VecM overflow"),
-        })?;
-    Ok(ScVal::Vec(Some(ScVec(vec_m))))
+        .expect("amounts length fits VecM<ScVal>");
+    ScVal::Vec(Some(ScVec(vec_m)))
 }
 
 /// Encodes a `Vec<ScVal>` as the outer `VecM<ScVal>` for `InvokeContractArgs.args`.
 ///
-/// Both the caller and `InvokeContractArgs` use `stellar_xdr` types, so no
-/// XDR round-trip is needed — the values are passed through directly.
+/// # Panics
 ///
-/// # Errors
-///
-/// Returns [`VaultScValError::VecTooLong`] if the `VecM` overflows.
-pub fn args_to_vecm(args: Vec<ScVal>) -> Result<VecM<ScVal>, VaultScValError> {
-    args.try_into().map_err(|_| VaultScValError::VecTooLong {
-        detail: "InvokeContractArgs args VecM overflow".to_owned(),
-    })
+/// Panics if `args.len()` exceeds `u32::MAX` (vault calls pass 3 or 4 arguments).
+#[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "vault deposit/withdraw argument lists hold 4 or 3 items, far below u32::MAX"
+)]
+pub(super) fn args_to_vecm(args: Vec<ScVal>) -> VecM<ScVal> {
+    args.try_into()
+        .expect("vault invocation args fit VecM<ScVal>")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

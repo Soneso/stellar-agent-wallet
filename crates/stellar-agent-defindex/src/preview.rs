@@ -26,15 +26,6 @@ pub enum VaultOperation {
     Withdraw,
 }
 
-impl std::fmt::Display for VaultOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VaultOperation::Deposit => write!(f, "deposit"),
-            VaultOperation::Withdraw => write!(f, "withdraw"),
-        }
-    }
-}
-
 /// Typed vault operation preview.
 ///
 /// Built from verified on-chain data (roles + assets) plus the caller args.
@@ -44,25 +35,23 @@ pub struct VaultOperationPreview {
     /// Operation kind.
     pub operation: VaultOperation,
     /// First-5-last-5 redacted vault address.
-    pub vault_redacted: String,
+    vault_redacted: String,
     /// Network identifier.
-    pub network: String,
+    network: String,
     /// Whether the vault is upgradable.
-    pub is_upgradable: bool,
+    is_upgradable: bool,
     /// Role disclosure.
-    pub roles: VaultRolesSnapshot,
+    roles: VaultRolesSnapshot,
     /// Management mode relative to the depositor/withdrawer address.
-    pub management_mode: VaultManagementMode,
+    management_mode: VaultManagementMode,
     /// Asset/strategy set from on-chain (with Blend detection applied).
-    pub assets: Vec<WalletAssetStrategySet>,
+    assets: Vec<WalletAssetStrategySet>,
     /// For deposit: amounts_desired.
     pub amounts: Vec<i128>,
     /// For deposit: amounts_min / for withdraw: min_amounts_out.
-    pub amounts_floor: Vec<i128>,
-    /// For withdraw: the share count to burn.
-    pub withdraw_shares: Option<i128>,
-    /// Whether invest-on-deposit is requested.
-    pub invest: Option<bool>,
+    amounts_floor: Vec<i128>,
+    /// For withdraw: the share count to burn (`0` for deposit).
+    pub withdraw_shares: i128,
 }
 
 impl VaultOperationPreview {
@@ -86,8 +75,7 @@ impl VaultOperationPreview {
             assets,
             amounts: args.amounts_desired.clone(),
             amounts_floor: args.amounts_min.clone(),
-            withdraw_shares: None,
-            invest: Some(args.invest),
+            withdraw_shares: 0,
         }
     }
 
@@ -111,8 +99,7 @@ impl VaultOperationPreview {
             assets,
             amounts: Vec::new(),
             amounts_floor: args.min_amounts_out.clone(),
-            withdraw_shares: Some(args.withdraw_shares),
-            invest: None,
+            withdraw_shares: args.withdraw_shares,
         }
     }
 
@@ -125,7 +112,7 @@ impl VaultOperationPreview {
         // The preview is built only on the proceeding path (after the gate's
         // upgradable eval passed), so an `upgradable:true` vault here is either
         // self-managed (exempt) or proceeded under a per-invocation
-        // override — NOT refused.  Label it by which, never "REFUSED".
+        // override, not refused. Label it by which, never "REFUSED".
         let upgradable_label = if self.is_upgradable {
             match &self.management_mode {
                 VaultManagementMode::SelfManaged => "upgradable=true(self-managed:exempt)",
@@ -183,7 +170,7 @@ impl VaultOperationPreview {
                 )
             }
             VaultOperation::Withdraw => {
-                let shares = self.withdraw_shares.unwrap_or(0);
+                let shares = self.withdraw_shares;
                 let min_str: String = self
                     .amounts_floor
                     .iter()
@@ -240,8 +227,6 @@ mod tests {
             address: "CBSOMEASSET1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             strategies: vec![WalletStrategy {
                 address: "CBSOMESTRAT1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                name: "blend_fixed_xlm_usdc".to_owned(),
-                paused: false,
                 is_blend_strategy: blend,
             }],
         }]

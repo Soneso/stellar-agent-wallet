@@ -16,8 +16,8 @@
 //!    is a type-level guarantee.
 //!
 //! 3. **Dispatch-verb seam** (`dispatch`) — the capability-witness registration
-//!    and routing types by which a protocol adapter exposes a verb (`lend`,
-//!    `trade`, `vault`, `bridge`) to the existing MCP/CLI dispatch.  Skip-the-gate
+//!    and routing types by which a protocol adapter exposes a verb (`vault`,
+//!    `trade`) to the existing MCP/CLI dispatch.  Skip-the-gate
 //!    is structurally unrepresentable: the submit hand-off requires a witness value
 //!    constructible only from a `GateOutcome::Allow`.
 //!
@@ -72,17 +72,6 @@
 pub mod acceptance_recorder;
 pub mod adapter;
 pub mod dispatch;
-pub mod network;
-pub mod oracle_staleness;
 pub mod pins;
-pub mod reflector;
 pub mod scval;
 pub mod simulate;
-
-// Re-export the most-used oracle-staleness surface at crate root so consumers
-// do not need the full `stellar_agent_defi::oracle_staleness::` path.
-pub use oracle_staleness::{
-    DEFAULT_MAX_STALENESS_SECS, OracleStalenessDenialReason, OracleStalenessEvalExt,
-    OracleStalenessSnapshot, OracleStalenessView, StalenessCheckResult, StalenessOverrideToken,
-    evaluate_staleness, proceed_with_staleness_override,
-};

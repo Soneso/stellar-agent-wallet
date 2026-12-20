@@ -23,7 +23,7 @@ pub enum ClaimError {
     /// discriminant prefix), or bare 64-hex hash.
     #[error("claim.invalid_balance_id: {detail}")]
     InvalidBalanceId {
-        /// Human-readable reason. Never echoes secret material — the
+        /// Human-readable reason. Never echoes secret material. The
         /// balance id is public information, but the message describes the
         /// rejection reason abstractly rather than echoing the raw input.
         detail: String,
@@ -53,7 +53,7 @@ pub enum ClaimError {
 
     /// The matched claimant's predicate uses a form the evaluator refuses to
     /// evaluate: `BeforeRelativeTime` (out-of-protocol-contract for a stored
-    /// entry — stellar-core normalizes relative predicates to absolute ones
+    /// entry, because stellar-core normalizes relative predicates to absolute ones
     /// at entry-creation time per CAP-23), `Not` with no inner predicate,
     /// an `And`/`Or` with fewer than 2 sub-predicates, or nesting beyond the
     /// evaluator's explicit recursion bound.

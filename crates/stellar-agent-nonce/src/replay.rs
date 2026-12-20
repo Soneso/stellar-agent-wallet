@@ -1,7 +1,7 @@
 //! In-memory replay-window for single-use nonce enforcement.
 //!
 //! The [`ReplayWindow`] tracks 48-byte nonces (salt + HMAC tag) that have been
-//! consumed, with TTL-based eviction.  It is in-memory only — a process restart
+//! consumed, with TTL-based eviction.  It is in-memory only; a process restart
 //! wipes it, which is the fail-closed-on-restart property (combined with
 //! the `boot_nonce` HMAC input in [`crate::NonceMint`]).
 //!
@@ -37,6 +37,7 @@
 use std::collections::HashMap;
 
 use crate::error::NonceError;
+use crate::mint::NONCE_LEN;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ReplayWindow
@@ -58,7 +59,7 @@ use crate::error::NonceError;
 /// [`evict_expired`]: ReplayWindow::evict_expired
 pub struct ReplayWindow {
     /// Map from full 48-byte nonce (salt || tag) to expiry unix-milliseconds.
-    inner: HashMap<[u8; 48], u64>,
+    inner: HashMap<[u8; NONCE_LEN], u64>,
 }
 
 impl ReplayWindow {
@@ -115,7 +116,7 @@ impl ReplayWindow {
     /// # Panics
     ///
     /// Never panics.
-    pub(crate) fn check_not_replayed(&self, nonce: &[u8; 48]) -> Result<(), NonceError> {
+    pub(crate) fn check_not_replayed(&self, nonce: &[u8; NONCE_LEN]) -> Result<(), NonceError> {
         if self.inner.contains_key(nonce) {
             return Err(NonceError::Replayed);
         }
@@ -142,7 +143,7 @@ impl ReplayWindow {
     ///
     pub(crate) fn record(
         &mut self,
-        nonce: [u8; 48],
+        nonce: [u8; NONCE_LEN],
         expiry_unix_ms: u64,
     ) -> Result<(), NonceError> {
         use std::collections::hash_map::Entry;
@@ -168,7 +169,7 @@ impl ReplayWindow {
     #[doc(hidden)]
     pub fn record_for_test(
         &mut self,
-        nonce: [u8; 48],
+        nonce: [u8; NONCE_LEN],
         expiry_unix_ms: u64,
     ) -> Result<(), NonceError> {
         self.record(nonce, expiry_unix_ms)
@@ -253,7 +254,7 @@ mod tests {
     #[test]
     fn check_not_replayed_before_record() {
         let mut w = ReplayWindow::new();
-        // Not yet recorded — should pass.
+        // Not yet recorded; should pass.
         w.check_not_replayed(&[3u8; 48]).unwrap();
         // Record it.
         w.record([3u8; 48], 9_999_000).unwrap();

@@ -12,7 +12,7 @@
 //! 1. **Structural no-queue / typed-reject proof** (`tests/concurrency.rs`):
 //!    off-network, N=4 channels, M=8 concurrent `acquire()` calls; proves exactly
 //!    N succeed and M−N return `PoolExhausted` IMMEDIATELY within a tight 50 ms
-//!    timeout; proves `in_flight_count`/`free_count` accounting and
+//!    timeout; proves channel availability and
 //!    no-cross-channel-sequence-sharing without any network.
 //!
 //! 2. **Small-scale concurrent testnet test** (`tests/pool_concurrent_testnet.rs`):
@@ -414,13 +414,12 @@ mod live {
         );
 
         // Pool fully free after all tasks complete.
-        assert_eq!(
-            pool.free_count(),
-            POOL_SIZE,
-            "pool must be fully free after all {TOTAL_ATTEMPTS} tasks complete; \
-             got free_count={}",
-            pool.free_count()
-        );
+        let _leases: Vec<_> = (0..POOL_SIZE)
+            .map(|_| {
+                pool.acquire()
+                    .expect("channel must be free after all submissions")
+            })
+            .collect();
 
         eprintln!(
             "LOAD PASSED: {success_count} successes / {pool_exhausted_count} rejected \

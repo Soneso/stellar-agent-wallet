@@ -1,0 +1,1 @@
+- Breaking: `stellar_agent_defi::dispatch::dispatch_gate` rejects `lend` and `bridge` with `GateError::UnknownVerb` because neither verb has an adapter. Callers must stop dispatching those verbs; no supported operation replaces them. Previously, both verbs returned `Allow`.

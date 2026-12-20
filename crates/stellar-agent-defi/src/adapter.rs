@@ -2,22 +2,21 @@
 //!
 //! # What this module does
 //!
-//! Defines the thin substrate that the five DeFi protocol crates implement:
+//! Defines the thin substrate that the DeFi protocol crates implement:
 //!
-//! - [`DefiPreview`] — the typed, JSON-default, human-renderable preview
-//!   produced at approval.  No raw-vector or opaque-calldata signing is
+//! - [`DefiPreview`]: the typed, JSON-default, human-renderable preview
+//!   produced at approval. No raw-vector or opaque-calldata signing is
 //!   representable; this is a type-level guarantee (no `raw: Vec<Val>` field,
 //!   no `extra: serde_json::Value` escape hatch).
 //!
-//! - [`DefiAdapterCtx`] — the context handle passed to adapters at preview
-//!   time.  Carries the active profile name, the resolved `DefiContractPin` for
-//!   the verb, and an RPC accessor.  `#[non_exhaustive]` so further fields grow
-//!   additively without a breaking trait change.
+//! - [`DefiAdapterCtx`]: the context handle passed to adapters at preview and
+//!   submit time. Carries the resolved `DefiContractPin` for the verb and an
+//!   RPC accessor. `#[non_exhaustive]` so further fields grow additively
+//!   without a breaking trait change.
 //!
-//! - [`DefiAdapter`] — the adapter trait.  Declares verb identity, produces a
-//!   `DefiPreview`, declares the policy-criterion `kind`s it contributes, and
-//!   hands off to submit.  Guards are existing `Criterion` impls (no new policy
-//!   engine added).
+//! - [`DefiAdapter`]: the adapter trait. Declares verb identity, produces a
+//!   `DefiPreview`, and hands off to submit. Guards are existing `Criterion`
+//!   impls (no new policy engine added).
 //!
 //! # No-opaque-calldata discipline
 //!
@@ -32,14 +31,12 @@
 //! add their views via the existing `EvalContext` extension pattern in
 //! `stellar-agent-core`'s policy engine.
 
-use stellar_agent_core::ContextRuleId;
-
 use crate::dispatch::SubmitWitness;
 use crate::pins::DefiContractPin;
 use stellar_agent_network::{Signer, StellarRpcClient};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DefiPreview — typed, serde + schemars, no escape hatch
+// DefiPreview (typed, serde, no escape hatch)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Typed preview produced by a `DefiAdapter` at approval time.
@@ -73,7 +70,7 @@ use stellar_agent_network::{Signer, StellarRpcClient};
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct DefiPreview {
-    /// Protocol identifier (e.g. `"defindex"`, `"soroswap"`, `"axelar"`).
+    /// Protocol identifier (e.g. `"defindex"`, `"soroswap"`).
     pub protocol: String,
     /// Verb identifier (e.g. `"deposit"`, `"withdraw"`, `"trade"`).
     pub verb: String,
@@ -127,15 +124,15 @@ impl DefiPreview {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DefiAdapterCtx — context handle for adapters
+// DefiAdapterCtx (context handle for adapters)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Context passed to [`DefiAdapter::preview`] and [`DefiAdapter::submit`].
 ///
-/// Carries the structural context required by protocol adapters: active profile
-/// name, the resolved `DefiContractPin` for the verb, primary RPC accessor, and
-/// the submission context, including its signer, network, witness endpoint,
-/// timeout, and checked recorder.
+/// Carries the structural context required by protocol adapters: the resolved
+/// `DefiContractPin` for the verb, primary RPC accessor, and the submission
+/// context, including its signer, network, witness endpoint, timeout, and
+/// checked recorder.
 ///
 /// `#[non_exhaustive]` so further fields grow additively without breaking
 /// the trait signature.
@@ -149,26 +146,8 @@ impl DefiPreview {
 /// Preview calls can omit submission fields. A missing recorder refuses with
 /// [`DefiAdapterError::SigningRefusal`] before network access. Other missing
 /// required fields return [`DefiAdapterError::InvalidArguments`].
-///
-/// # `auth_rule_ids`
-///
-/// OZ smart-account context-rule IDs used when signing the auth entry inside
-/// `submit_signed_invoke`.  One entry per auth context the operation produces.
-/// For the DEX swap via `wallet.execute(router, fn, args)`, the Soroswap
-/// router-direct path always produces **exactly 2** auth contexts for the
-/// wallet: (1) the `execute` entrypoint call, and (2) the `token_in.transfer`
-/// call from the wallet (soroswap-core/router:617 @ bb90a65).  Pass two rule
-/// IDs: `&[ContextRuleId::new(0), ContextRuleId::new(0)]` for freshly deployed
-/// accounts with only the constructor bootstrap rule.
-///
-/// `None` is interpreted by the DEX swap adapter as
-/// `&[ContextRuleId::new(0), ContextRuleId::new(0)]` (bootstrap default for
-/// the execute-via-wallet 2-auth-context path).  Other adapters may use a
-/// different default count appropriate for their invocation pattern.
 #[non_exhaustive]
 pub struct DefiAdapterCtx<'a> {
-    /// Name of the active profile (e.g. `"default"`, `"testnet"`).
-    pub profile_name: &'a str,
     /// Resolved contract pin for the verb being previewed or submitted.
     pub pin: &'a DefiContractPin,
     /// Primary Stellar RPC client for on-chain reads and submit.
@@ -197,17 +176,6 @@ pub struct DefiAdapterCtx<'a> {
     ///
     /// `None` uses a caller-determined default inside the adapter (60s).
     pub timeout: Option<std::time::Duration>,
-    /// OZ smart-account context-rule IDs for the auth entry.
-    ///
-    /// One entry per auth context the operation produces.  The required count
-    /// depends on the adapter's invocation pattern.  For the DEX swap adapter
-    /// (`DexSwapAdapter`), the Soroswap router-direct path via
-    /// `wallet.execute(router, fn, args)` always produces 2 auth contexts:
-    /// the `execute` call and the `token_in.transfer` call.  Pass two entries:
-    /// `&[ContextRuleId::new(0), ContextRuleId::new(0)]` for bootstrap accounts.
-    ///
-    /// `None` delegates the default count decision to the concrete adapter.
-    pub auth_rule_ids: Option<&'a [ContextRuleId]>,
     /// Audit writer for the `sa_raw_invocation` row a failed submit writes.
     ///
     /// `None` for preview-only calls and any caller that does not record
@@ -216,17 +184,6 @@ pub struct DefiAdapterCtx<'a> {
     /// profile's audit chain-root HMAC key so `audit verify` covers the row.
     pub audit_writer:
         Option<std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>>,
-    /// Gate-derived value legs: the same descriptor the policy gate sized
-    /// (single-derivation invariant).
-    ///
-    /// No adapter reads this field. The submission recorder carries the legs
-    /// of the rows it writes.
-    pub audit_legs: Option<&'a [stellar_agent_core::audit_log::ValueLegRecord]>,
-    /// MCP/CLI tool identity of the action (e.g. `"stellar_blend_lend"`).
-    ///
-    /// No adapter reads this field. The submission recorder carries the tool
-    /// identity of the rows it writes.
-    pub audit_tool: Option<&'a str>,
     /// Confirmed-sequence floor hook, threaded through to
     /// `SubmitInvokeArgs::sequence_floor` at the adapter's `submit_signed_invoke`
     /// call site.
@@ -235,10 +192,10 @@ pub struct DefiAdapterCtx<'a> {
     /// `SequenceFloorTracker`): the adapter's own account fetch inside
     /// `submit_signed_invoke` benefits from the bounded catch-up poll, and a
     /// confirmed submit records its consumed sequence back into the tracker.
-    /// `None` for CLI call sites and preview-only contexts — CLI processes are
-    /// short-lived and hold no cross-call history to track against, matching
-    /// `stellar_agent_mcp::sequence_floor`'s CLI-out-of-scope-by-design
-    /// discipline for the classic commit verbs.
+    /// `None` for CLI call sites and preview-only contexts, because CLI
+    /// processes are short-lived and hold no cross-call history to track
+    /// against, matching `stellar_agent_mcp::sequence_floor`'s CLI discipline
+    /// for the classic commit verbs.
     pub sequence_floor: Option<&'a dyn stellar_agent_network::SequenceFloorHook>,
     /// Checked admission and durable submission recorder for smart-account signing.
     ///
@@ -249,57 +206,9 @@ pub struct DefiAdapterCtx<'a> {
 }
 
 impl<'a> DefiAdapterCtx<'a> {
-    /// Constructs a preview-only `DefiAdapterCtx` (no submit context).
+    /// Constructs a `DefiAdapterCtx` with optional submit context.
     ///
-    /// Submit fields (`signer`, `network_passphrase`, `chain_id`, `secondary_rpc`,
-    /// `timeout`) are `None`.  Calling `DefiAdapter::submit` on a context
-    /// built with this constructor returns `DefiAdapterError::InvalidArguments`.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_defi::adapter::DefiAdapterCtx;
-    /// use stellar_agent_defi::pins::DefiContractPin;
-    /// use stellar_agent_network::StellarRpcClient;
-    ///
-    /// let pin = DefiContractPin::new(
-    ///     "blend", "v2", "default", "stellar:testnet",
-    ///     "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-    ///     [0u8; 32], "895845f",
-    /// );
-    /// let rpc = StellarRpcClient::new("https://soroban-testnet.stellar.org")
-    ///     .expect("valid URL");
-    /// let ctx = DefiAdapterCtx::new("default", &pin, &rpc);
-    /// assert_eq!(ctx.profile_name, "default");
-    /// ```
-    #[must_use]
-    pub fn new(
-        profile_name: &'a str,
-        pin: &'a DefiContractPin,
-        primary_rpc: &'a StellarRpcClient,
-    ) -> Self {
-        Self {
-            profile_name,
-            pin,
-            primary_rpc,
-            signer: None,
-            network_passphrase: None,
-            chain_id: None,
-            secondary_rpc: None,
-            timeout: None,
-            auth_rule_ids: None,
-            audit_writer: None,
-            audit_legs: None,
-            audit_tool: None,
-            sequence_floor: None,
-            submission_recorder: None,
-        }
-    }
-
-    /// Constructs a full `DefiAdapterCtx` with submit context.
-    ///
-    /// Use this constructor when the adapter's `submit` method will be called.
-    /// Preview-only callers may use [`Self::new`] instead.
+    /// Pass `None` for submit-only fields when building a preview-only context.
     ///
     /// # Examples
     ///
@@ -312,7 +221,7 @@ impl<'a> DefiAdapterCtx<'a> {
     /// // (signer obtained from signer_from_keyring in production)
     /// # fn example(pin: &DefiContractPin, rpc: &StellarRpcClient, signer: &(dyn Signer + Send + Sync)) {
     /// let ctx = DefiAdapterCtx::new_with_submit_ctx(
-    ///     "default", pin, rpc,
+    ///     pin, rpc,
     ///     Some(signer),
     ///     Some("Test SDF Network ; September 2015"),
     ///     Some("stellar:testnet"),
@@ -324,7 +233,6 @@ impl<'a> DefiAdapterCtx<'a> {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_submit_ctx(
-        profile_name: &'a str,
         pin: &'a DefiContractPin,
         primary_rpc: &'a StellarRpcClient,
         signer: Option<&'a (dyn Signer + Send + Sync)>,
@@ -334,7 +242,6 @@ impl<'a> DefiAdapterCtx<'a> {
         timeout: Option<std::time::Duration>,
     ) -> Self {
         Self {
-            profile_name,
             pin,
             primary_rpc,
             signer,
@@ -342,10 +249,7 @@ impl<'a> DefiAdapterCtx<'a> {
             chain_id,
             secondary_rpc,
             timeout,
-            auth_rule_ids: None,
             audit_writer: None,
-            audit_legs: None,
-            audit_tool: None,
             sequence_floor: None,
             submission_recorder: None,
         }
@@ -353,36 +257,27 @@ impl<'a> DefiAdapterCtx<'a> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DefiAdapter — the adapter trait
+// DefiAdapter (the adapter trait)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The DeFi adapter trait implemented by each protocol crate.
 ///
 /// Declares verb identity, produces a [`DefiPreview`] from typed arguments and
-/// a [`DefiAdapterCtx`], declares the policy-criterion `kind`s it contributes
-/// (the guards are existing `Criterion` impls — no new policy engine), and
-/// hands off to submit via the [`SubmitWitness`] seam.
+/// a [`DefiAdapterCtx`], and hands off to submit via the [`SubmitWitness`] seam.
+/// Guards are existing `Criterion` impls (no new policy engine).
 ///
 /// # Context handle
 ///
 /// The `&DefiAdapterCtx<'_>` parameter carries the structural context required
-/// by protocol adapters (profile name, pin, RPC accessor) without forcing a
+/// by protocol adapters (pin, RPC accessor, submit context) without forcing a
 /// trait-signature change as adapters are added.
 #[async_trait::async_trait]
 pub trait DefiAdapter: Send + Sync + std::fmt::Debug {
-    /// The verb identifier this adapter handles (e.g. `"supply"`, `"trade"`).
+    /// The verb identifier this adapter handles (e.g. `"vault"`, `"trade"`).
     ///
     /// Must be a stable, snake_case identifier unique within the dispatch
     /// registry.
     fn verb(&self) -> &'static str;
-
-    /// The policy-criterion `kind`s this adapter contributes.
-    ///
-    /// Returns the snake_case `kind` strings this adapter's guards register.
-    /// Used by the dispatch registry to enumerate criterion contributions.
-    ///
-    /// Returns an empty slice if no adapter-specific criteria exist.
-    fn criterion_kinds(&self) -> &'static [&'static str];
 
     /// Produces a typed [`DefiPreview`] from the supplied typed arguments and
     /// context.
@@ -552,7 +447,6 @@ mod tests {
         };
         let rpc = StellarRpcClient::new("https://soroban-testnet.stellar.org").expect("valid URL");
         let ctx = super::DefiAdapterCtx::new_with_submit_ctx(
-            "default",
             &pin,
             &rpc,
             None,
@@ -561,7 +455,6 @@ mod tests {
             None,
             Some(std::time::Duration::from_secs(60)),
         );
-        assert_eq!(ctx.profile_name, "default");
         assert!(ctx.signer.is_none());
         assert_eq!(
             ctx.network_passphrase,
@@ -614,7 +507,7 @@ mod tests {
         for key in obj.keys() {
             assert!(
                 allowed_keys.contains(key.as_str()),
-                "unexpected field '{key}' in DefiPreview — no escape-hatch fields allowed"
+                "unexpected field '{key}' in DefiPreview, no escape-hatch fields allowed"
             );
         }
     }

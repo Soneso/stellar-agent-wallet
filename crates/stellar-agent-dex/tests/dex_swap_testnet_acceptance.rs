@@ -542,7 +542,6 @@ async fn acceptance_pin_verify_testnet_router() {
     // Pass None as secondary RPC (honest single-RPC; same client for both would
     // defeat the divergence check).
     let result = retry_rpc!(verify_soroswap_router_wasm(
-        SOROSWAP_ROUTER_ADDRESS_TESTNET,
         TESTNET_CHAIN_ID,
         &rpc,
         None, // honest single-RPC; secondary is None when only one endpoint is configured
@@ -573,16 +572,12 @@ async fn acceptance_pin_verify_testnet_router() {
 /// with `DexPinError::PinNotSet`.
 #[tokio::test]
 async fn acceptance_pubnet_tbd_sentinel_refuses() {
-    use stellar_agent_dex::pins::{
-        DexPinError, SOROSWAP_ROUTER_ADDRESS_PUBNET, verify_soroswap_router_wasm,
-    };
+    use stellar_agent_dex::pins::{DexPinError, verify_soroswap_router_wasm};
 
     // The pubnet WASM-hash sentinel makes verification refuse with PinNotSet
     // before any RPC call (the client below is never contacted).
     let rpc = testnet_rpc();
-    let result =
-        verify_soroswap_router_wasm(SOROSWAP_ROUTER_ADDRESS_PUBNET, "stellar:pubnet", &rpc, None)
-            .await;
+    let result = verify_soroswap_router_wasm("stellar:pubnet", &rpc, None).await;
     assert!(
         matches!(result, Err(DexPinError::PinNotSet)),
         "Acceptance FAIL — pubnet must refuse with PinNotSet; got {result:?}"
@@ -658,10 +653,9 @@ async fn acceptance_onchain_quote_and_reverify() {
     ));
 
     match reverify_pass {
-        Ok(qr) => {
+        Ok(expected_out) => {
             eprintln!(
-                "Acceptance — reverify passed with amount_out_min=0: expected_out={:?}",
-                qr.expected_out()
+                "Acceptance — reverify passed with amount_out_min=0: expected_out={expected_out}",
             );
         }
         Err(e) => {
@@ -681,7 +675,7 @@ async fn acceptance_onchain_quote_and_reverify() {
     ));
 
     match reverify_fail {
-        Err(QuoteError::SlippageExceeded { .. }) => {
+        Err(QuoteError::SlippageExceeded) => {
             // Correct: slippage exceeded
         }
         other => {
@@ -828,9 +822,6 @@ async fn acceptance_submit_and_confirm() {
     let request_id = format!("dex-swap-acceptance-{}", now_secs());
     let witness = match dispatch_gate("trade", request_id.clone()) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            panic!("Acceptance FAIL — dispatch_gate returned RequireApproval (unexpected)")
-        }
         Err(e) => {
             panic!("Acceptance FAIL — dispatch_gate returned error: {e:?}")
         }
@@ -854,7 +845,6 @@ async fn acceptance_submit_and_confirm() {
         StellarRpcClient::new(stellar_agent_test_support::testnet_secondary_rpc_url())
             .expect("secondary RPC URL must be valid");
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &pin,
         &primary_rpc,
         Some(signer.as_ref()),
@@ -889,16 +879,7 @@ async fn acceptance_submit_and_confirm() {
         )
         .expect("open audit writer"),
     ));
-    let audit_legs = vec![stellar_agent_core::audit_log::ValueLegRecord::from(
-        &stellar_agent_dex::value::dex_trade_value_leg(
-            trade_args.amount_in,
-            &trade_args.path,
-            SOROSWAP_ROUTER_ADDRESS_TESTNET,
-        ),
-    )];
     ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-    ctx.audit_legs = Some(&audit_legs);
-    ctx.audit_tool = Some("stellar_dex_trade");
 
     // Record the submission before the bytes leave, as the `trade` verb does:
     // the receipt, the pending audit row, the signed-intent charge and the

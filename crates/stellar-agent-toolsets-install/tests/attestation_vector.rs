@@ -35,7 +35,8 @@ use stellar_agent_toolsets_install::attestation::{
 };
 use stellar_agent_toolsets_install::signature::{DOMAIN_TAG, build_preimage};
 use stellar_agent_toolsets_install::{
-    InstallOptions, PinKey, ToolsetInstallError, install_toolset, lock_toolsets, read_pin,
+    InstallOptions, PinKey, TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, install_toolset,
+    lock_toolsets, read_pin,
 };
 use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 use tempfile::TempDir;
@@ -43,6 +44,19 @@ use tempfile::TempDir;
 /// The pin key every install in this suite writes its record under.
 fn test_pin_key() -> PinKey {
     PinKey::from_bytes(zeroize::Zeroizing::new([0x5a; 32]))
+}
+
+/// Asserts that a refusal leaves only the toolsets lock file in `root`.
+fn assert_no_staging(root: &Path) {
+    let entries: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        [TOOLSETS_LOCK_FILE_NAME],
+        "refusal leaves no staged files"
+    );
 }
 
 // ── JSON vector loading helper ────────────────────────────────────────────────
@@ -517,12 +531,16 @@ fn key_touching_no_attestation_required() {
         !toolsets_root.join("sign-toolset").exists(),
         "no partial install must remain after AttestationRequired"
     );
+    assert_no_staging(&toolsets_root);
 }
 
 // ── Valid attestation from trusted auditor → success ─────────────────────────
 
 #[test]
 fn valid_attestation_trusted_auditor_succeeds() {
+    let (warnings, _capture) = stellar_agent_test_support::log_capture::WarningCapture::capture(
+        Some("stellar_agent_toolsets_install"),
+    );
     let publisher_sk = SigningKey::from_bytes(&PUBLISHER_TEST_SEED);
     let publisher_pk = publisher_sk.verifying_key().to_bytes();
     let auditor_sk = SigningKey::from_bytes(&AUDITOR_TEST_SEED);
@@ -565,6 +583,7 @@ fn valid_attestation_trusted_auditor_succeeds() {
     )
     .expect("valid attestation from trusted auditor must succeed");
 
+    assert!(warnings.seen().is_empty(), "distinct auditor must not warn");
     // Verify the pin was written.
     assert!(
         toolsets_root
@@ -679,6 +698,7 @@ fn untrusted_auditor_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(err, ToolsetInstallError::AuditorUntrusted),
@@ -732,6 +752,7 @@ fn attestation_package_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -786,6 +807,7 @@ fn attestation_version_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -841,6 +863,7 @@ fn attestation_shasum_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -898,6 +921,7 @@ fn attestation_capabilities_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -1027,6 +1051,7 @@ fn membership_and_verify_use_same_key_bytes() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     // The gate uses att.auditor_pubkey (second_auditor_pk) for both membership and verify.
     // Because the signature was made with auditor_sk (not second_auditor_sk), verify fails.
@@ -1091,6 +1116,7 @@ fn identity_confusion_attested_for_wrong_name_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     // Accepts ToolsetFormat (NameDirMismatch at Step 8) or IdentityMismatch (Step 9).
     // Both prove the gate never ran against an unconfirmed identity.

@@ -12,8 +12,9 @@
 //!   `Display` output via [`stellar_agent_core::observability::redact::redact_strkey_first5_last5`].
 //! - Auditor public keys are redacted to first-5-last-5 (same rule).
 //! - I/O error details and paths run through
-//!   [`stellar_agent_toolsets::sanitise_display`] (length-cap 256 + control/ANSI
-//!   strip) before inclusion in `Display` output.
+//!   [`stellar_agent_toolsets::sanitise_display`] (length-cap
+//!   `MAX_IO_DETAIL_CHARS` + control/ANSI strip) before inclusion in `Display`
+//!   output.
 //! - Attestation signature bytes NEVER appear in any error `Display` or `Debug`
 //!   output.
 //!
@@ -23,6 +24,11 @@
 //! deletion or addition is caught at CI time.
 
 use stellar_agent_toolsets::ToolsetFormatError;
+
+/// Maximum number of chars of an I/O error detail kept in
+/// [`ToolsetInstallError::Io`], the cap `stellar-agent-toolsets` uses for the
+/// details its own errors echo.
+const MAX_IO_DETAIL_CHARS: usize = 256;
 
 /// Typed closed-set error for toolset install and uninstall operations.
 ///
@@ -68,8 +74,8 @@ use stellar_agent_toolsets::ToolsetFormatError;
 pub enum ToolsetInstallError {
     /// OS-level I/O error.
     ///
-    /// The `detail` string is sanitised (length-capped at 256 chars,
-    /// control/ANSI stripped) to prevent log-injection.
+    /// The `detail` string is sanitised (length-capped at `MAX_IO_DETAIL_CHARS`
+    /// chars, control/ANSI stripped) to prevent log-injection.
     #[error("i/o error: {detail}")]
     Io {
         /// Sanitised I/O error detail (std::io::Error Display, capped + stripped).
@@ -183,9 +189,9 @@ pub enum ToolsetInstallError {
 
     /// Two archive entries normalise to the same ASCII-lowercase key.
     ///
-    /// Rejected to prevent APFS/HFS+ case-folding attacks.  ASCII-lowercase
-    /// collision detection is used; full Unicode NFC+case-fold is not yet
-    /// implemented.
+    /// Rejected to prevent APFS/HFS+ case-folding attacks.  Entry names are
+    /// ASCII-only (a non-ASCII name is refused before this check), and
+    /// collisions are detected on the ASCII-lowercased name.
     #[error("archive duplicate entry: entry names must be unique under ASCII-lowercase comparison")]
     ArchiveDuplicateEntry,
 
@@ -212,7 +218,7 @@ pub enum ToolsetInstallError {
 
     /// Gzip stream contains trailing data after the first member.
     ///
-    /// Any non-zero byte after the first gzip footer is rejected — whether
+    /// Any non-zero byte after the first gzip footer is rejected, whether
     /// it forms a second gzip member (multi-member concatenation) or is
     /// arbitrary garbage.  Only tar end-of-archive zero padding is tolerated.
     #[error("archive trailing data: gzip stream contains trailing bytes after the first member")]
@@ -237,7 +243,7 @@ pub enum ToolsetInstallError {
 
     /// Extracted `TOOLSET.md` `name` does not match the signed package `name`.
     ///
-    /// Version identity is established by the SIGNATURE BINDING — the signed
+    /// Version identity is established by the SIGNATURE BINDING: the signed
     /// tuple includes the version string, so a package cannot be relabeled to
     /// a different version without invalidating the signature.  Only the `name`
     /// field is content-cross-checked here because `TOOLSET.md` carries a name
@@ -362,7 +368,7 @@ pub enum ToolsetInstallError {
     /// - ed25519 `verify_strict` fails for the attestation signature over the
     ///   canonical preimage.
     ///
-    /// The error is intentionally opaque — no key bytes, no signature bytes,
+    /// The error is intentionally opaque: no key bytes, no signature bytes,
     /// no oracle for an attacker to distinguish the two cases.
     #[error("attestation invalid: {detail}")]
     AttestationInvalid {
@@ -377,7 +383,7 @@ pub enum ToolsetInstallError {
     ///
     /// The auditor key carried in the attestation is not present in
     /// `<toolsets_dir>/auditor-trust.txt`.  Note that the auditor trust set is
-    /// DISTINCT from the publisher trust set (`trust.txt`) — placing a key in
+    /// DISTINCT from the publisher trust set (`trust.txt`); placing a key in
     /// `trust.txt` does NOT implicitly grant auditor status.
     ///
     /// The refused key stays out of the error.
@@ -394,8 +400,8 @@ pub enum ToolsetInstallError {
     /// install context.  This prevents cross-package / version / capability
     /// replay attacks.
     ///
-    /// The `field` is a closed set of `&'static str` values —
-    /// `"package"` / `"version"` / `"shasum"` / `"capabilities"` — so no
+    /// The `field` is a closed set of `&'static str` values
+    /// (`"package"` / `"version"` / `"shasum"` / `"capabilities"`), so no
     /// attacker-controlled string reaches the error.
     #[error(
         "attestation field mismatch: attestation {field} does not match the verified install values"
@@ -403,7 +409,7 @@ pub enum ToolsetInstallError {
     AttestationFieldMismatch {
         /// Which field mismatched: `"package"` / `"version"` / `"shasum"` / `"capabilities"`.
         ///
-        /// Closed set of `&'static str` — no attacker-influenced string.
+        /// Closed set of `&'static str`, so no attacker-influenced string.
         field: &'static str,
     },
 }
@@ -411,8 +417,9 @@ pub enum ToolsetInstallError {
 impl ToolsetInstallError {
     /// Constructs an [`ToolsetInstallError::Io`] from a [`std::io::Error`].
     ///
-    /// The error's `Display` string is sanitised (length-capped at 256 chars,
-    /// control/ANSI stripped) to prevent log-injection.
+    /// The error's `Display` string is sanitised (length-capped at
+    /// `MAX_IO_DETAIL_CHARS` chars, control/ANSI stripped) to prevent
+    /// log-injection.
     ///
     /// # Examples
     ///
@@ -431,7 +438,7 @@ impl ToolsetInstallError {
     #[allow(clippy::needless_pass_by_value)]
     pub fn from_io(err: std::io::Error) -> Self {
         Self::Io {
-            detail: stellar_agent_toolsets::sanitise_display(&err.to_string(), 256),
+            detail: stellar_agent_toolsets::sanitise_display(&err.to_string(), MAX_IO_DETAIL_CHARS),
         }
     }
 }

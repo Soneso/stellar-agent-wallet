@@ -1,11 +1,11 @@
-//! Pool allocator — credit-as-capability channel acquisition and release.
+//! Pool allocator: credit-as-capability channel acquisition and release.
 //!
 //! The allocator exposes the `acquire` / `release` semantics for the
 //! channel-account pool.  It is a thin coordination layer over the
 //! [`ChannelPool`] that adds:
 //!
 //! - **Immediate exhaustion**: `acquire` returns [`PoolError::PoolExhausted`]
-//!   IMMEDIATELY when no free channel is available — it NEVER queues.
+//!   IMMEDIATELY when no free channel is available; it NEVER queues.
 //! - **Sequence re-fetch on `tx_bad_seq`**: when `release` is called with
 //!   [`TerminalOutcome::TxBadSeq`] and no `fresh_sequence`, the allocator
 //!   schedules an on-demand re-fetch via [`stellar_agent_network::fetch_account`].
@@ -16,7 +16,7 @@
 //!
 //! The allocator enforces local credit-as-capability accounting: a "credit"
 //! is a free channel slot.  Acquiring a channel consumes one credit; releasing
-//! it replenishes one credit.  No centralised credit ledger is used — the
+//! it replenishes one credit.  No centralised credit ledger is used; the
 //! accounting is purely in-memory.
 //!
 //! # Audit writer threading
@@ -45,8 +45,8 @@ use crate::pool::{ChannelLease, ChannelPool, TerminalOutcome};
 ///
 /// `audit_writer`: when `Some`, a `ChannelAcquired` entry is appended to the
 /// writer after the channel is marked `InFlight`.  A write error is logged at
-/// `warn` level and does NOT abort the acquire — the pool allocation is already
-/// committed and rolling back is not possible.
+/// `warn` level and does NOT abort the acquire, because the pool allocation is
+/// already committed and rolling back is not possible.
 ///
 /// `request_id`: opaque caller-supplied idempotency key written into the audit
 /// entry.  Pass the enclosing submission's request ID for correlation.
@@ -54,7 +54,6 @@ use crate::pool::{ChannelLease, ChannelPool, TerminalOutcome};
 /// # Errors
 ///
 /// Returns [`PoolError::PoolExhausted`] if all channels are in-flight.
-/// Returns [`PoolError::NotInitialised`] if the pool has no channels.
 ///
 /// # Examples
 ///
@@ -93,7 +92,7 @@ pub fn acquire(
 /// asynchronously re-fetches the channel's sequence from the network and
 /// updates the pool.  The channel is marked `Free` before the re-fetch so
 /// that other callers can acquire it immediately (even with a potentially
-/// stale sequence — the next submission will either succeed or trigger another
+/// stale sequence; the next submission will either succeed or trigger another
 /// re-fetch).
 ///
 /// `audit_writer`: when `Some`, a `ChannelReleased` entry is appended after the

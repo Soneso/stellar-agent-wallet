@@ -3,18 +3,19 @@
 //! # What this module does
 //!
 //! Provides:
-//! - [`simulate_invoke_returning_scval`] — builds a read-only simulate call
+//! - [`simulate_invoke_returning_scval`]: builds a read-only simulate call
 //!   to an arbitrary contract function and returns the raw `ScVal` result.
-//! - [`decode_i128_scval`] — decodes `ScVal::I128(Int128Parts {hi, lo})` to
+//! - [`decode_i128_scval`]: decodes `ScVal::I128(Int128Parts {hi, lo})` to
 //!   `i128`.
 //!
 //! # Design rationale
 //!
-//! Both `stellar-agent-defi::reflector` and `stellar-agent-defindex::storage`
-//! use identical read-only simulate scaffolds (dummy source account, fee=100,
-//! no signatures, no auth, `simulate_transaction_envelope`) and the same i128
-//! reconstruction from `Int128Parts`. This module is the single authoritative
-//! implementation; both call sites delegate here.
+//! Both `stellar-agent-defindex::storage` and `stellar-agent-dex::quote`
+//! use identical read-only simulate scaffolds (dummy source account,
+//! `DEFAULT_CLASSIC_FEE_STROOPS`, no signatures, no auth,
+//! `simulate_transaction_envelope`) and the same `i128` reconstruction from
+//! `Int128Parts`. This module is the single authoritative implementation; both
+//! call sites delegate here.
 //!
 //! Error messages name an unexpected `ScVal` by its variant through
 //! [`stellar_agent_core::scval::scval_variant_name`] and never render the
@@ -37,15 +38,16 @@
 //! Test servers (wiremock loopback) are reached via `http://`, which is permitted
 //! by the upstream client without any opt-in.
 
-use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
+use stellar_agent_core::protocol_consts::{
+    DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
+};
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount,
-    Operation, OperationBody, Preconditions, ReadXdr, ScAddress, ScSymbol, ScVal, SequenceNumber,
-    StringM, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256,
-    VecM,
+    HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount, Operation,
+    OperationBody, Preconditions, ReadXdr, ScSymbol, ScVal, SequenceNumber, StringM, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -55,7 +57,7 @@ use stellar_xdr::{
 /// Error returned by [`simulate_invoke_returning_scval`] and
 /// [`decode_i128_scval`].
 ///
-/// No variant carries sensitive data — contract addresses are not echoed, and
+/// No variant carries sensitive data. Contract addresses are not echoed, and
 /// error messages are bounded diagnostic strings.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -97,23 +99,21 @@ pub enum SimulateError {
 /// `contract_address` with the given positional `args` and returns the raw
 /// `ScVal` result.
 ///
-/// This is the shared scaffold used by Reflector `lastprice` queries (in
-/// `stellar-agent-defi::reflector`) and DeFindex vault `balance` / `get_assets`
-/// queries (in `stellar-agent-defindex::storage`).
+/// This is the shared scaffold used by DeFindex vault queries (in
+/// `stellar-agent-defindex::storage`) and Soroswap quote queries (in
+/// `stellar-agent-dex::quote`).
 ///
 /// No auth entries and no signing are required; the dummy all-zeros source
-/// account is used.  The sequence number is 0 — read-only simulations are
-/// stateless with respect to ledger sequence.
+/// account is used. The sequence number is 0, because read-only simulations
+/// are stateless with respect to ledger sequence.
 ///
 /// # Arguments
 ///
-/// - `contract_address` — C-strkey of the contract to invoke.
-/// - `fn_name` — Function name as a `&str` (max 32 bytes for `ScSymbol`).
-/// - `args` — Positional `ScVal` arguments to pass to the function.
-/// - `rpc_url` — Soroban RPC URL (`https://` for production; `http://`
+/// - `contract_address`: C-strkey of the contract to invoke.
+/// - `fn_name`: Function name as a `&str` (max 32 bytes for `ScSymbol`).
+/// - `args`: Positional `ScVal` arguments to pass to the function.
+/// - `rpc_url`: Soroban RPC URL (`https://` for production; `http://`
 ///   accepted only on loopback test servers without any production opt-in).
-/// - `network_passphrase` — Stellar network passphrase (unused in the XDR
-///   envelope itself; the passphrase context is provided by the RPC server).
 ///
 /// # Errors
 ///
@@ -124,18 +124,17 @@ pub async fn simulate_invoke_returning_scval(
     fn_name: &str,
     args: Vec<ScVal>,
     rpc_url: &str,
-    _network_passphrase: &str,
 ) -> Result<ScVal, SimulateError> {
     // Parse contract address.
-    let contract_bytes = stellar_strkey::Contract::from_string(contract_address).map_err(|_| {
-        SimulateError::InvalidAddress {
-            reason: "contract_address must be a C-strkey".to_owned(),
-        }
-    })?;
-    let contract_sc_addr = ScAddress::Contract(ContractId(Hash(contract_bytes.0)));
+    let contract_sc_addr =
+        crate::scval::contract_strkey_to_sc_address(contract_address).map_err(|_| {
+            SimulateError::InvalidAddress {
+                reason: "contract_address must be a C-strkey".to_owned(),
+            }
+        })?;
 
-    // Build function symbol — ScSymbol wraps StringM<32>; exceeding 32 bytes is
-    // rejected here before any network call.
+    // Build function symbol. ScSymbol wraps StringM<32>, so exceeding 32 bytes
+    // is rejected here before any network call.
     let fn_sym: StringM<32> = fn_name
         .try_into()
         .map_err(|_| SimulateError::SimulateFailed {
@@ -174,7 +173,7 @@ pub async fn simulate_invoke_returning_scval(
 
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
-        fee: 100,
+        fee: DEFAULT_CLASSIC_FEE_STROOPS,
         seq_num: SequenceNumber(0),
         cond: Preconditions::None,
         memo: Memo::None,
@@ -209,7 +208,7 @@ pub async fn simulate_invoke_returning_scval(
         });
     }
 
-    // Extract the first result entry — NoResult when results is empty.
+    // Extract the first result entry (NoResult when results is empty).
     let raw_result = simulate_response
         .results
         .into_iter()
@@ -330,7 +329,6 @@ mod tests {
             long_name,
             vec![],
             "https://soroban-testnet.stellar.org",
-            TEST_PASSPHRASE,
         )
         .await;
         assert!(
@@ -346,7 +344,6 @@ mod tests {
             "balance",
             vec![],
             "https://soroban-testnet.stellar.org",
-            "Test SDF Network ; September 2015",
         )
         .await;
         match result {
@@ -361,7 +358,6 @@ mod tests {
 
     // A valid C-strkey for test fixtures.
     const TEST_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-    const TEST_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
     // XDR-base64 for ScVal::Void (SCV_VOID discriminant 1 in xdr-27; Bool=0, Void=1).
     const SCVAL_VOID_B64: &str = "AAAAAQ==";
@@ -383,14 +379,8 @@ mod tests {
                 .up_to_n_times(busy)
                 .mount(&server)
                 .await;
-            let result = simulate_invoke_returning_scval(
-                TEST_CONTRACT,
-                "balance",
-                vec![],
-                &url,
-                TEST_PASSPHRASE,
-            )
-            .await;
+            let result =
+                simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
             if busy == 1 {
                 assert!(matches!(result, Ok(ScVal::Void)), "{result:?}");
             } else {
@@ -456,14 +446,7 @@ mod tests {
     async fn simulate_rpc_error_field_returns_simulate_error() {
         let (_server, url) =
             mock_simulate_server(simulate_error_response_json("contract error: balance")).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await;
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
         assert!(
             matches!(result, Err(SimulateError::SimulateError { ref reason }) if reason.contains("contract error")),
             "error field must return SimulateError with the error message: {result:?}"
@@ -473,14 +456,7 @@ mod tests {
     #[tokio::test]
     async fn simulate_no_results_returns_no_result() {
         let (_server, url) = mock_simulate_server(simulate_no_results_response_json()).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await;
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
         assert!(
             matches!(result, Err(SimulateError::NoResult)),
             "missing results must return NoResult: {result:?}"
@@ -491,14 +467,7 @@ mod tests {
     async fn simulate_success_returns_void_scval() {
         let (_server, url) =
             mock_simulate_server(simulate_success_response_json(SCVAL_VOID_B64)).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await;
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
         assert!(
             matches!(result, Ok(ScVal::Void)),
             "success must return ScVal::Void: {result:?}"
@@ -509,15 +478,9 @@ mod tests {
     async fn simulate_success_returns_i128_scval_with_correct_value() {
         let (_server, url) =
             mock_simulate_server(simulate_success_response_json(SCVAL_I128_B64)).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await
-        .expect("expected Ok");
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url)
+            .await
+            .expect("expected Ok");
         let value = decode_i128_scval(&result).expect("expected I128");
         assert_eq!(
             value, 100_000_000i128,
@@ -529,35 +492,28 @@ mod tests {
     /// `DecodeFailed`.
     ///
     /// `"AAAA"` base64-decodes to three bytes, which is fewer than the four
-    /// bytes needed for the XDR discriminant — so any decoder, bounded or not,
-    /// must reject it.  This is a valid test for the truncated-XDR error path;
-    /// it does NOT exercise the depth bound at line 224.
+    /// bytes needed for the XDR discriminant, so any decoder (bounded or not)
+    /// must reject it. This is a valid test for the truncated-XDR error path;
+    /// it does NOT exercise the `untrusted_decode_limits` depth bound.
     #[tokio::test]
     async fn simulate_truncated_xdr_in_result_returns_decode_failed() {
-        // "AAAA" decodes to three zero bytes — not a valid ScVal XDR encoding.
+        // "AAAA" decodes to three zero bytes, not a valid ScVal XDR encoding.
         let bad_xdr = "AAAA";
         let (_server, url) = mock_simulate_server(simulate_success_response_json(bad_xdr)).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await;
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
         assert!(
             matches!(result, Err(SimulateError::DecodeFailed { .. })),
             "truncated XDR must return DecodeFailed: {result:?}"
         );
     }
 
-    /// Encodes a deeply-nested `ScVal::Vec` chain (501 levels — above the 500
+    /// Encodes a deeply-nested `ScVal::Vec` chain (501 levels, above the 500
     /// level depth bound) with `Limits::none()` on the write side, then feeds
-    /// it through a wiremock simulate response.  The bounded decode in
-    /// `simulate_invoke_returning_scval` (line 224, `untrusted_decode_limits`)
-    /// must reject it with `DecodeFailed`.
+    /// it through a wiremock simulate response. The bounded decode in
+    /// `simulate_invoke_returning_scval` (`untrusted_decode_limits` +
+    /// `ScVal::from_xdr_base64`) must reject it with `DecodeFailed`.
     ///
-    /// This test is DISCRIMINATING: if line 224's bound were reverted to
+    /// This test is DISCRIMINATING: if the decode bound were reverted to
     /// `Limits::none()`, the decode would succeed and the test would fail.
     /// The fixture is never decoded without bounds in the test itself; only the
     /// production function under test attempts to decode it.
@@ -575,7 +531,7 @@ mod tests {
             current = ScVal::Vec(Some(ScVec(inner)));
         }
 
-        // Encode with Limits::none() on the write side — the structure is valid
+        // Encode with Limits::none() on the write side. The structure is valid
         // XDR, just deeply nested beyond the 500-level read limit.
         let depth_bomb_xdr = current
             .to_xdr_base64(Limits::none())
@@ -584,16 +540,9 @@ mod tests {
         // Feed it as the simulate result xdr via wiremock.
         let (_server, url) =
             mock_simulate_server(simulate_success_response_json(&depth_bomb_xdr)).await;
-        let result = simulate_invoke_returning_scval(
-            TEST_CONTRACT,
-            "balance",
-            vec![],
-            &url,
-            TEST_PASSPHRASE,
-        )
-        .await;
+        let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
 
-        // The depth-bounded decode at line 224 must reject this as DecodeFailed.
+        // The depth-bounded decode must reject this as DecodeFailed.
         assert!(
             matches!(result, Err(SimulateError::DecodeFailed { .. })),
             "depth-bomb (501 levels) must be rejected by untrusted_decode_limits as \
@@ -613,27 +562,20 @@ mod tests {
     /// before reaching the `ScVal` decode.
     ///
     /// Skips gracefully when the testnet RPC is unreachable (logs and returns;
-    /// does not fail the task).  Run with `cargo test -- --ignored`.
+    /// does not fail the task). Run with `cargo test -- --ignored`.
     #[tokio::test]
-    #[ignore = "live testnet — run with --ignored"]
+    #[ignore = "live testnet, run with --ignored"]
     async fn live_testnet_usdc_sac_decimals_returns_u32_7() {
         const TESTNET_RPC: &str = "https://soroban-testnet.stellar.org";
-        const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-        // Testnet USDC SAC — token interface; `decimals()` returns U32(7).
+        // Testnet USDC SAC (token interface); `decimals()` returns U32(7).
         const USDC_SAC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
-        let result = simulate_invoke_returning_scval(
-            USDC_SAC,
-            "decimals",
-            vec![],
-            TESTNET_RPC,
-            TESTNET_PASSPHRASE,
-        )
-        .await;
+        let result =
+            simulate_invoke_returning_scval(USDC_SAC, "decimals", vec![], TESTNET_RPC).await;
 
         match result {
             Ok(ScVal::U32(7)) => {
-                // Expected result — wire-contract confirmed.
+                // Expected result; wire-contract confirmed.
             }
             Ok(other) => {
                 panic!("live testnet USDC SAC decimals: expected ScVal::U32(7), got {other:?}");
@@ -643,7 +585,7 @@ mod tests {
                     || reason.contains("dns")
                     || reason.contains("connect") =>
             {
-                // RPC unreachable — skip gracefully.
+                // RPC unreachable; skip gracefully.
                 tracing::info!("live testnet unreachable ({reason}); skipping live smoke test");
             }
             Err(e) => {

@@ -425,7 +425,7 @@ fn production_never_derives_requirements_for_a_grant() {
     assert_calls(&runtime, "resolve_toolsets_root", "default_toolsets_dir");
     assert_calls(
         &runtime,
-        "resolve_toolset_sign_payment_gated",
+        "resolve_toolset_gated",
         "check_invocation_binding",
     );
     assert_calls(

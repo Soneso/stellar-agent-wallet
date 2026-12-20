@@ -1,4 +1,4 @@
-//! DeFindex `DefiAdapter` implementation — the `vault` verb.
+//! DeFindex `DefiAdapter` implementation for the `vault` verb.
 //!
 //! # What this module does
 //!
@@ -14,23 +14,23 @@
 //! `submit_withdraw`, AFTER structural validation and BEFORE ScVal encoding.
 //! The gate steps are enforced in order via `?`-early-return (fail-closed):
 //!
-//! 1. **PIN-VERIFY** — `verify_defindex_vault_wasm` confirms the vault's
+//! 1. **PIN-VERIFY**: `verify_defindex_vault_wasm` confirms the vault's
 //!    on-chain WASM hash matches the pinned DeFindex vault hash (two-RPC check).
-//! 2. **Upgradable flag** — `read_vault_upgradable_flag` reads the
+//! 2. **Upgradable flag**: `read_vault_upgradable_flag` reads the
 //!    `DataKey::Upgradable` value from instance storage.
-//! 3. **Roles + management mode** — `read_vault_roles` reads all four role
+//! 3. **Roles + management mode**: `read_vault_roles` reads all four role
 //!    addresses; `management_mode` is computed from the on-chain snapshot.
-//! 4. **Upgradable refusal** — `UpgradableEvalExt::evaluate` refuses when
+//! 4. **Upgradable refusal**: `UpgradableEvalExt::evaluate` refuses when
 //!    the vault is upgradable and the management mode is not self-managed,
 //!    unless `override_upgradable = true`.
-//! 5. **Asset-count validation** — `read_vault_assets` reads the on-chain
+//! 5. **Asset-count validation**: `read_vault_assets` reads the on-chain
 //!    asset count (bounded by `MAX_VAULT_ASSETS`); `validate_against_asset_count`
 //!    confirms the caller's amounts vectors match.
 //!
 //! The dispatch site (MCP/CLI) builds the RICH `VaultOperationPreview` (role
 //! disclosure, Blend-strategy detection) from its own gate run, which may
-//! happen before `submit` is called.  The REFUSALS (upgradable, pin, counts)
-//! are enforced here in submit — not delegated to the dispatch site.
+//! happen before `submit` is called. The REFUSALS (upgradable, pin, counts)
+//! are enforced here in submit, not delegated to the dispatch site.
 //!
 //! # Signed invocation tree
 //!
@@ -58,6 +58,7 @@ use std::any::Any;
 use async_trait::async_trait;
 
 use stellar_agent_core::ContextRuleId;
+use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
 use stellar_agent_defi::dispatch::SubmitWitness;
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
@@ -84,9 +85,6 @@ const DEFINDEX_WITHDRAW_FN: &str = "withdraw";
 
 /// Operation label for `submit_signed_invoke` observability logs.
 const DEFINDEX_SUBMIT_OP_LABEL: &str = "defindex_vault";
-
-/// Default submit timeout when none is provided in the context.
-const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DefindexVaultAdapter
@@ -118,10 +116,6 @@ impl Default for DefindexVaultAdapter {
 impl DefiAdapter for DefindexVaultAdapter {
     fn verb(&self) -> &'static str {
         "vault"
-    }
-
-    fn criterion_kinds(&self) -> &'static [&'static str] {
-        &["vault_upgradable"]
     }
 
     /// Produces a minimal [`DefiPreview`] from `VaultDepositArgs` or `VaultWithdrawArgs`.
@@ -199,7 +193,7 @@ impl DefiAdapter for DefindexVaultAdapter {
             let withdraw_args = withdraw_args.clone();
             return self.submit_withdraw(&withdraw_args, ctx, witness).await;
         }
-        // Witness is consumed here (drop) even on type mismatch — the gate ran.
+        // Witness is consumed here (drop) even on type mismatch, because the gate ran.
         drop(witness);
         Err(DefiAdapterError::InvalidArguments {
             reason: "expected VaultDepositArgs or VaultWithdrawArgs in submit; downcast failed"
@@ -225,9 +219,7 @@ impl DefindexVaultAdapter {
                 reason: format!("deposit args invalid: {e}"),
             })?;
 
-        // Build a minimal preview using the contract pin's network + redacted address.
-        // On-chain role/assets data is injected by the dispatch site; at preview-only
-        // time we use placeholder text (ordered gate result not yet available).
+        // Built from the caller arguments and contract pin alone.
         let network = ctx.pin.network.clone();
         let vault_redacted = ctx.pin.redacted_address();
         let summary = format!(
@@ -277,19 +269,152 @@ impl DefindexVaultAdapter {
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl DefindexVaultAdapter {
+    async fn run_ordered_trust_gate(
+        vault_address: &str,
+        from_address: &str,
+        override_upgradable: bool,
+        ctx: &DefiAdapterCtx<'_>,
+    ) -> Result<Vec<WalletAssetStrategySet>, DefiAdapterError> {
+        // 3a. PIN-VERIFY: confirm vault WASM hash against the pinned DeFindex hash.
+        crate::pins::verify_defindex_vault_wasm(vault_address, ctx.primary_rpc, ctx.secondary_rpc)
+            .await
+            .map_err(|e| DefiAdapterError::PinFailed {
+                reason: format!("vault WASM pin-verify failed: {e}"),
+            })?;
+
+        // 3b. Read the upgradable flag from instance storage.
+        let is_upgradable =
+            crate::storage::read_vault_upgradable_flag(vault_address, ctx.primary_rpc)
+                .await
+                .map_err(|e| DefiAdapterError::Network {
+                    reason: format!("vault upgradable-flag read failed: {e}"),
+                })?;
+
+        // 3c. Read roles and compute management mode.
+        let roles = crate::roles::read_vault_roles(vault_address, ctx.primary_rpc)
+            .await
+            .map_err(|e| DefiAdapterError::Network {
+                reason: format!("vault roles read failed: {e}"),
+            })?;
+        let mode = roles.management_mode(from_address);
+
+        // 3d. Upgradable refusal (self-managed exempt; delegated/not-manager refused
+        //     unless override_upgradable = true).
+        crate::criteria::upgradable::UpgradableEvalExt::evaluate(
+            is_upgradable,
+            override_upgradable,
+            &mode,
+        )
+        .map_err(|denial| DefiAdapterError::InvalidArguments {
+            reason: denial.to_string(),
+        })?;
+
+        // 3e. Read on-chain asset list (bounded by MAX_VAULT_ASSETS).
+        crate::storage::read_vault_assets(vault_address, ctx.primary_rpc)
+            .await
+            .map_err(|e| DefiAdapterError::Network {
+                reason: format!("vault assets read failed: {e}"),
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_invoke_and_audit(
+        &self,
+        action: &'static str,
+        submitting_msg: &'static str,
+        succeeded_msg: &'static str,
+        vault_address: &str,
+        from_address: &str,
+        host_function: stellar_xdr::HostFunction,
+        sub_invocations: DeclaredSubInvocations<'_>,
+        ctx: &DefiAdapterCtx<'_>,
+        signer: &(dyn stellar_agent_network::Signer + Send + Sync),
+        network_passphrase: &str,
+        chain_id: &str,
+        timeout: std::time::Duration,
+        recorder: &dyn stellar_agent_network::SubmissionRecorder,
+        witness: SubmitWitness,
+    ) -> Result<(), DefiAdapterError> {
+        let secondary_rpc_url = ctx
+            .secondary_rpc
+            .map(stellar_agent_network::StellarRpcClient::url);
+
+        tracing::info!(
+            verb = self.verb(),
+            action,
+            vault_redacted = ctx.pin.redacted_address(),
+            from_redacted =
+                stellar_agent_core::observability::redact_strkey_first5_last5(from_address),
+            request_id = witness.request_id(),
+            "{submitting_msg}"
+        );
+
+        let submit_result = submit_signed_invoke(
+            SubmitInvokeArgs::builder()
+                .target_contract(vault_address)
+                .auth_address(from_address)
+                // Rule 0 only: the bootstrap rule has no pins, so the
+                // submission carries no pinned-hash drift check (`pin_check`
+                // stays `None`); any other rule would be refused without one.
+                .auth_rule_ids(&[ContextRuleId::new(0)])
+                .host_function(host_function)
+                .sub_invocations(sub_invocations)
+                .signer(signer)
+                .primary_rpc_url(ctx.primary_rpc.url())
+                .maybe_secondary_rpc_url(secondary_rpc_url)
+                .network_passphrase(network_passphrase)
+                .chain_id(chain_id)
+                .timeout(timeout)
+                .op_label(DEFINDEX_SUBMIT_OP_LABEL)
+                .emit_observability_logs(true)
+                .maybe_sequence_floor(ctx.sequence_floor)
+                .admission(stellar_agent_network::SigningAdmission::Recorded(recorder))
+                .build(),
+        )
+        .await;
+
+        let request_id = witness.request_id().to_owned();
+        drop(witness);
+
+        match submit_result {
+            Ok(result) => {
+                let tx_hash_redacted = stellar_agent_network::redact_tx_hash(&result.tx_hash);
+                tracing::info!(
+                    verb = self.verb(),
+                    action,
+                    request_id = %request_id,
+                    tx_hash_redacted = %tx_hash_redacted,
+                    "{succeeded_msg}"
+                );
+                // The recorder wrote the pending row before the send; a
+                // reported success writes no further row.
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(writer) = ctx.audit_writer.as_ref() {
+                    let smart_account_redacted =
+                        stellar_agent_core::observability::redact_strkey_first5_last5(from_address);
+                    stellar_agent_smart_account::submit::emit_sa_raw_invocation_failure(
+                        writer,
+                        &smart_account_redacted,
+                        &e,
+                        1,
+                        ctx.chain_id,
+                        &request_id,
+                    );
+                }
+                Err(map_submit_invoke_error(&e))
+            }
+        }
+    }
+
     async fn submit_deposit(
         &self,
         deposit_args: &VaultDepositArgs,
         ctx: &DefiAdapterCtx<'_>,
         witness: SubmitWitness,
     ) -> Result<(), DefiAdapterError> {
-        let recorder = ctx.submission_recorder.ok_or_else(|| {
-            map_submit_invoke_error(
-                &stellar_agent_smart_account::SaError::IntentRecordUnavailable {
-                    class: "missing_recorder",
-                },
-            )
-        })?;
+        let recorder = require_recorder(ctx)?;
 
         // ── Step 1: Structural validation ────────────────────────────────────
         deposit_args
@@ -302,55 +427,13 @@ impl DefindexVaultAdapter {
         let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
 
         // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
-
-        // 3a. PIN-VERIFY: confirm vault WASM hash against the pinned DeFindex hash.
-        crate::pins::verify_defindex_vault_wasm(
+        let vault_assets = Self::run_ordered_trust_gate(
             &deposit_args.vault_address,
-            ctx.primary_rpc,
-            ctx.secondary_rpc,
-        )
-        .await
-        .map_err(|e| DefiAdapterError::PinFailed {
-            reason: format!("vault WASM pin-verify failed: {e}"),
-        })?;
-
-        // 3b. Read the upgradable flag from instance storage.
-        let is_upgradable = crate::storage::read_vault_upgradable_flag(
-            &deposit_args.vault_address,
-            ctx.primary_rpc,
-        )
-        .await
-        .map_err(|e| DefiAdapterError::Network {
-            reason: format!("vault upgradable-flag read failed: {e}"),
-        })?;
-
-        // 3c. Read roles and compute management mode.
-        let roles = crate::roles::read_vault_roles(&deposit_args.vault_address, ctx.primary_rpc)
-            .await
-            .map_err(|e| DefiAdapterError::Network {
-                reason: format!("vault roles read failed: {e}"),
-            })?;
-        let mode = roles.management_mode(&deposit_args.from_address);
-
-        // 3d. Upgradable refusal (self-managed exempt; delegated/not-manager refused
-        //     unless override_upgradable = true).
-        crate::criteria::upgradable::UpgradableEvalExt::evaluate(
-            is_upgradable,
+            &deposit_args.from_address,
             deposit_args.override_upgradable,
-            &mode,
+            ctx,
         )
-        .map_err(|denial| DefiAdapterError::InvalidArguments {
-            reason: denial.to_string(),
-        })?;
-
-        // 3e. Read on-chain asset list (bounded by MAX_VAULT_ASSETS) and validate
-        //     that both amounts_desired and amounts_min lengths match the vault.
-        let vault_assets =
-            crate::storage::read_vault_assets(&deposit_args.vault_address, ctx.primary_rpc)
-                .await
-                .map_err(|e| DefiAdapterError::Network {
-                    reason: format!("vault assets read failed: {e}"),
-                })?;
+        .await?;
         deposit_args
             .validate_against_asset_count(vault_assets.len())
             .map_err(|e| DefiAdapterError::InvalidArguments {
@@ -364,21 +447,20 @@ impl DefindexVaultAdapter {
             "DeFindex vault: ordered trust gate passed (pin/upgradable/roles/asset-count)"
         );
 
-        // ── Step 4: Encode vault address as ScAddress ────────────────────────
-        let vault_sc_addr = crate::scval::encode_c_strkey_address(&deposit_args.vault_address)
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("invalid vault_address: {e}"),
+        // ── Step 4: Encode vault address and deposit args ────────────────────
+        let vault_sc_addr =
+            contract_strkey_to_sc_address(&deposit_args.vault_address).map_err(|e| {
+                DefiAdapterError::InvalidArguments {
+                    reason: format!("invalid vault_address: invalid address (not a C-strkey): {e}"),
+                }
             })?;
 
-        // Encode deposit args as ScVal vector.
         let deposit_scvals = encode_vault_deposit_args(deposit_args).map_err(|e| {
             DefiAdapterError::InvalidArguments {
                 reason: format!("ScVal encoding failed: {e}"),
             }
         })?;
 
-        // Build InvokeContractArgs. Both vault_sc_addr and deposit_scvals are
-        // stellar_xdr types; no round-trip needed.
         let invoke_args =
             build_invoke_contract_args(&vault_sc_addr, DEFINDEX_DEPOSIT_FN, deposit_scvals)?;
         let host_function = stellar_xdr::HostFunction::InvokeContract(invoke_args);
@@ -387,85 +469,30 @@ impl DefindexVaultAdapter {
         // Any simulated subtree other than the deposit's transfers of the vault
         // assets to the vault is refused before signing.
         let declared_transfers = declared_deposit_transfers(
-            &deposit_args.vault_address,
-            &vault_assets,
-            &deposit_args.amounts_desired,
+            &vault_sc_addr,
+            vault_assets
+                .iter()
+                .map(|a| a.address.as_str())
+                .zip(deposit_args.amounts_desired.iter().copied()),
         )?;
 
-        let secondary_rpc_url = ctx
-            .secondary_rpc
-            .map(stellar_agent_network::StellarRpcClient::url);
-
-        tracing::info!(
-            verb = self.verb(),
-            action = "deposit",
-            vault_redacted = ctx.pin.redacted_address(),
-            from_redacted = stellar_agent_core::observability::redact_strkey_first5_last5(
-                &deposit_args.from_address
-            ),
-            request_id = witness.request_id(),
-            "DeFindex vault: submitting deposit via smart-account submit path"
-        );
-
-        let submit_result = submit_signed_invoke(
-            SubmitInvokeArgs::builder()
-                .target_contract(&deposit_args.vault_address)
-                .auth_address(&deposit_args.from_address)
-                // Rule 0 only: the bootstrap rule has no pins, so the
-                // submission carries no pinned-hash drift check (`pin_check`
-                // stays `None`); any other rule would be refused without one.
-                .auth_rule_ids(&[ContextRuleId::new(0)])
-                .host_function(host_function)
-                .sub_invocations(DeclaredSubInvocations::TokenTransfers(&declared_transfers))
-                .signer(signer)
-                .primary_rpc_url(ctx.primary_rpc.url())
-                .maybe_secondary_rpc_url(secondary_rpc_url)
-                .network_passphrase(network_passphrase)
-                .chain_id(chain_id)
-                .timeout(timeout)
-                .op_label(DEFINDEX_SUBMIT_OP_LABEL)
-                .emit_observability_logs(true)
-                .maybe_sequence_floor(ctx.sequence_floor)
-                .admission(stellar_agent_network::SigningAdmission::Recorded(recorder))
-                .build(),
+        self.submit_invoke_and_audit(
+            "deposit",
+            "DeFindex vault: submitting deposit via smart-account submit path",
+            "DeFindex vault deposit: submit succeeded",
+            &deposit_args.vault_address,
+            &deposit_args.from_address,
+            host_function,
+            DeclaredSubInvocations::TokenTransfers(&declared_transfers),
+            ctx,
+            signer,
+            network_passphrase,
+            chain_id,
+            timeout,
+            recorder,
+            witness,
         )
-        .await;
-
-        let request_id = witness.request_id().to_owned();
-        drop(witness);
-
-        match submit_result {
-            Ok(result) => {
-                let tx_hash_redacted = stellar_agent_network::redact_tx_hash(&result.tx_hash);
-                tracing::info!(
-                    verb = self.verb(),
-                    action = "deposit",
-                    request_id = %request_id,
-                    tx_hash_redacted = %tx_hash_redacted,
-                    "DeFindex vault deposit: submit succeeded"
-                );
-                // The recorder wrote the pending row before the send; a
-                // reported success writes no further row.
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(writer) = ctx.audit_writer.as_ref() {
-                    let smart_account_redacted =
-                        stellar_agent_core::observability::redact_strkey_first5_last5(
-                            &deposit_args.from_address,
-                        );
-                    stellar_agent_smart_account::submit::emit_sa_raw_invocation_failure(
-                        writer,
-                        &smart_account_redacted,
-                        &e,
-                        ctx.auth_rule_ids.map_or(1, |ids| ids.len() as u32),
-                        ctx.chain_id,
-                        &request_id,
-                    );
-                }
-                Err(map_submit_invoke_error(&e))
-            }
-        }
+        .await
     }
 
     async fn submit_withdraw(
@@ -474,13 +501,7 @@ impl DefindexVaultAdapter {
         ctx: &DefiAdapterCtx<'_>,
         witness: SubmitWitness,
     ) -> Result<(), DefiAdapterError> {
-        let recorder = ctx.submission_recorder.ok_or_else(|| {
-            map_submit_invoke_error(
-                &stellar_agent_smart_account::SaError::IntentRecordUnavailable {
-                    class: "missing_recorder",
-                },
-            )
-        })?;
+        let recorder = require_recorder(ctx)?;
 
         // ── Step 1: Structural validation ────────────────────────────────────
         withdraw_args
@@ -493,55 +514,13 @@ impl DefindexVaultAdapter {
         let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
 
         // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
-
-        // 3a. PIN-VERIFY: confirm vault WASM hash against the pinned DeFindex hash.
-        crate::pins::verify_defindex_vault_wasm(
+        let vault_assets = Self::run_ordered_trust_gate(
             &withdraw_args.vault_address,
-            ctx.primary_rpc,
-            ctx.secondary_rpc,
-        )
-        .await
-        .map_err(|e| DefiAdapterError::PinFailed {
-            reason: format!("vault WASM pin-verify failed: {e}"),
-        })?;
-
-        // 3b. Read the upgradable flag from instance storage.
-        let is_upgradable = crate::storage::read_vault_upgradable_flag(
-            &withdraw_args.vault_address,
-            ctx.primary_rpc,
-        )
-        .await
-        .map_err(|e| DefiAdapterError::Network {
-            reason: format!("vault upgradable-flag read failed: {e}"),
-        })?;
-
-        // 3c. Read roles and compute management mode.
-        let roles = crate::roles::read_vault_roles(&withdraw_args.vault_address, ctx.primary_rpc)
-            .await
-            .map_err(|e| DefiAdapterError::Network {
-                reason: format!("vault roles read failed: {e}"),
-            })?;
-        let mode = roles.management_mode(&withdraw_args.from_address);
-
-        // 3d. Upgradable refusal (self-managed exempt; delegated/not-manager refused
-        //     unless override_upgradable = true).
-        crate::criteria::upgradable::UpgradableEvalExt::evaluate(
-            is_upgradable,
+            &withdraw_args.from_address,
             withdraw_args.override_upgradable,
-            &mode,
+            ctx,
         )
-        .map_err(|denial| DefiAdapterError::InvalidArguments {
-            reason: denial.to_string(),
-        })?;
-
-        // 3e. Read on-chain asset list (bounded by MAX_VAULT_ASSETS) and validate
-        //     that min_amounts_out length matches the vault asset count.
-        let vault_assets =
-            crate::storage::read_vault_assets(&withdraw_args.vault_address, ctx.primary_rpc)
-                .await
-                .map_err(|e| DefiAdapterError::Network {
-                    reason: format!("vault assets read failed: {e}"),
-                })?;
+        .await?;
         withdraw_args
             .validate_against_asset_count(vault_assets.len())
             .map_err(|e| DefiAdapterError::InvalidArguments {
@@ -555,10 +534,12 @@ impl DefindexVaultAdapter {
             "DeFindex vault: ordered trust gate passed (pin/upgradable/roles/asset-count)"
         );
 
-        // ── Step 4: Encode vault address as ScAddress ────────────────────────
-        let vault_sc_addr = crate::scval::encode_c_strkey_address(&withdraw_args.vault_address)
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("invalid vault_address: {e}"),
+        // ── Step 4: Encode vault address and withdraw args ───────────────────
+        let vault_sc_addr =
+            contract_strkey_to_sc_address(&withdraw_args.vault_address).map_err(|e| {
+                DefiAdapterError::InvalidArguments {
+                    reason: format!("invalid vault_address: invalid address (not a C-strkey): {e}"),
+                }
             })?;
 
         let withdraw_scvals = encode_vault_withdraw_args(withdraw_args).map_err(|e| {
@@ -571,89 +552,44 @@ impl DefindexVaultAdapter {
             build_invoke_contract_args(&vault_sc_addr, DEFINDEX_WITHDRAW_FN, withdraw_scvals)?;
         let host_function = stellar_xdr::HostFunction::InvokeContract(invoke_args);
 
-        let secondary_rpc_url = ctx
-            .secondary_rpc
-            .map(stellar_agent_network::StellarRpcClient::url);
-
-        tracing::info!(
-            verb = self.verb(),
-            action = "withdraw",
-            vault_redacted = ctx.pin.redacted_address(),
-            from_redacted = stellar_agent_core::observability::redact_strkey_first5_last5(
-                &withdraw_args.from_address
-            ),
-            request_id = witness.request_id(),
-            "DeFindex vault: submitting withdraw via smart-account submit path"
-        );
-
-        let submit_result = submit_signed_invoke(
-            SubmitInvokeArgs::builder()
-                .target_contract(&withdraw_args.vault_address)
-                .auth_address(&withdraw_args.from_address)
-                // Rule 0 only: the bootstrap rule has no pins, so the
-                // submission carries no pinned-hash drift check (`pin_check`
-                // stays `None`); any other rule would be refused without one.
-                .auth_rule_ids(&[ContextRuleId::new(0)])
-                .host_function(host_function)
-                // The withdraw's asset transfers move from the vault to the
-                // wallet and are the vault's to authorize: the wallet signs
-                // the `withdraw` call alone, with no sub-invocations.
-                .sub_invocations(DeclaredSubInvocations::None)
-                .signer(signer)
-                .primary_rpc_url(ctx.primary_rpc.url())
-                .maybe_secondary_rpc_url(secondary_rpc_url)
-                .network_passphrase(network_passphrase)
-                .chain_id(chain_id)
-                .timeout(timeout)
-                .op_label(DEFINDEX_SUBMIT_OP_LABEL)
-                .emit_observability_logs(true)
-                .maybe_sequence_floor(ctx.sequence_floor)
-                .admission(stellar_agent_network::SigningAdmission::Recorded(recorder))
-                .build(),
+        // The withdraw's asset transfers move from the vault to the wallet and
+        // are the vault's to authorize: the wallet signs the `withdraw` call
+        // alone, with no sub-invocations.
+        self.submit_invoke_and_audit(
+            "withdraw",
+            "DeFindex vault: submitting withdraw via smart-account submit path",
+            "DeFindex vault withdraw: submit succeeded",
+            &withdraw_args.vault_address,
+            &withdraw_args.from_address,
+            host_function,
+            DeclaredSubInvocations::None,
+            ctx,
+            signer,
+            network_passphrase,
+            chain_id,
+            timeout,
+            recorder,
+            witness,
         )
-        .await;
-
-        let request_id = witness.request_id().to_owned();
-        drop(witness);
-
-        match submit_result {
-            Ok(result) => {
-                let tx_hash_redacted = stellar_agent_network::redact_tx_hash(&result.tx_hash);
-                tracing::info!(
-                    verb = self.verb(),
-                    action = "withdraw",
-                    request_id = %request_id,
-                    tx_hash_redacted = %tx_hash_redacted,
-                    "DeFindex vault withdraw: submit succeeded"
-                );
-                // The recorder wrote the pending row before the send; a
-                // reported success writes no further row.
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(writer) = ctx.audit_writer.as_ref() {
-                    let smart_account_redacted =
-                        stellar_agent_core::observability::redact_strkey_first5_last5(
-                            &withdraw_args.from_address,
-                        );
-                    stellar_agent_smart_account::submit::emit_sa_raw_invocation_failure(
-                        writer,
-                        &smart_account_redacted,
-                        &e,
-                        ctx.auth_rule_ids.map_or(1, |ids| ids.len() as u32),
-                        ctx.chain_id,
-                        &request_id,
-                    );
-                }
-                Err(map_submit_invoke_error(&e))
-            }
-        }
+        .await
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // submit helper functions
 // ─────────────────────────────────────────────────────────────────────────────
+
+fn require_recorder<'a>(
+    ctx: &'a DefiAdapterCtx<'_>,
+) -> Result<&'a dyn stellar_agent_network::SubmissionRecorder, DefiAdapterError> {
+    ctx.submission_recorder.ok_or_else(|| {
+        map_submit_invoke_error(
+            &stellar_agent_smart_account::SaError::IntentRecordUnavailable {
+                class: "missing_recorder",
+            },
+        )
+    })
+}
 
 fn extract_submit_ctx<'a>(
     ctx: &'a DefiAdapterCtx<'_>,
@@ -697,61 +633,33 @@ fn extract_submit_ctx<'a>(
 ///
 /// # Errors
 ///
-/// [`DefiAdapterError::InvalidArguments`] when `vault_assets` and
-/// `amounts_desired` differ in length, or an address is not a C-strkey.
-fn declared_deposit_transfers(
-    vault_address: &str,
-    vault_assets: &[WalletAssetStrategySet],
-    amounts_desired: &[i128],
+/// [`DefiAdapterError::InvalidArguments`] when an asset address is not a
+/// C-strkey.
+fn declared_deposit_transfers<'a>(
+    vault: &stellar_xdr::ScAddress,
+    asset_amounts: impl IntoIterator<Item = (&'a str, i128)>,
 ) -> Result<Vec<DeclaredTransfer>, DefiAdapterError> {
-    if vault_assets.len() != amounts_desired.len() {
-        return Err(DefiAdapterError::InvalidArguments {
-            reason: format!(
-                "{} desired amounts for {} vault assets",
-                amounts_desired.len(),
-                vault_assets.len()
-            ),
-        });
-    }
-    let vault = contract_strkey_to_sc_address(vault_address).map_err(|e| {
-        DefiAdapterError::InvalidArguments {
-            reason: format!("invalid vault_address: {e}"),
-        }
-    })?;
-    vault_assets
-        .iter()
-        .zip(amounts_desired)
-        .map(|(asset, amount)| {
+    asset_amounts
+        .into_iter()
+        .map(|(asset_address, amount)| {
             Ok(DeclaredTransfer {
-                token: contract_strkey_to_sc_address(&asset.address).map_err(|e| {
+                token: contract_strkey_to_sc_address(asset_address).map_err(|e| {
                     DefiAdapterError::InvalidArguments {
                         reason: format!("invalid vault asset address: {e}"),
                     }
                 })?,
                 to: Some(vault.clone()),
-                max_amount: *amount,
+                max_amount: amount,
             })
         })
         .collect()
 }
 
 fn build_invoke_contract_args(
-    contract_sc_addr: &stellar_xdr::ScVal,
+    contract_sc_addr: &stellar_xdr::ScAddress,
     fn_name: &str,
     scval_args: Vec<stellar_xdr::ScVal>,
 ) -> Result<stellar_xdr::InvokeContractArgs, DefiAdapterError> {
-    // Extract the ScAddress directly from the ScVal::Address variant — no XDR
-    // round-trip needed since both the caller and InvokeContractArgs use
-    // stellar_xdr types.
-    let sc_address = match contract_sc_addr {
-        stellar_xdr::ScVal::Address(a) => a.clone(),
-        _ => {
-            return Err(DefiAdapterError::InvalidArguments {
-                reason: "contract_sc_addr is not ScVal::Address".to_owned(),
-            });
-        }
-    };
-
     let fn_sym: stellar_xdr::StringM<32> =
         fn_name
             .try_into()
@@ -759,20 +667,12 @@ fn build_invoke_contract_args(
                 reason: format!("function name '{fn_name}' too long for ScSymbol"),
             })?;
 
-    let args_vecm = args_to_vecm(scval_args).map_err(|e| DefiAdapterError::InvalidArguments {
-        reason: format!("args VecM conversion: {e}"),
-    })?;
-
     Ok(stellar_xdr::InvokeContractArgs {
-        contract_address: sc_address,
+        contract_address: contract_sc_addr.clone(),
         function_name: stellar_xdr::ScSymbol(fn_sym),
-        args: args_vecm,
+        args: args_to_vecm(scval_args),
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Maps a `submit_signed_invoke` failure into the adapter error surface.
 ///
@@ -825,6 +725,10 @@ fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> Defi
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -852,8 +756,12 @@ mod tests {
             address: address.to_owned(),
             strategies: Vec::new(),
         });
-        let declared = declared_deposit_transfers(vault, &assets, &[70, 0]).unwrap();
         let vault_address = contract_strkey_to_sc_address(vault).unwrap();
+        let declared = declared_deposit_transfers(
+            &vault_address,
+            assets.iter().map(|a| a.address.as_str()).zip([70, 0]),
+        )
+        .unwrap();
         assert_eq!(declared.len(), 2);
         for (entry, (asset, amount)) in declared.iter().zip(assets.iter().zip([70, 0])) {
             assert_eq!(
@@ -863,11 +771,6 @@ mod tests {
             assert_eq!(entry.to.as_ref(), Some(&vault_address));
             assert_eq!(entry.max_amount, amount);
         }
-
-        assert!(matches!(
-            declared_deposit_transfers(vault, &assets, &[70]),
-            Err(DefiAdapterError::InvalidArguments { .. })
-        ));
     }
 
     /// A refusal the spending window decided reaches the adapter surface as a
@@ -1012,17 +915,6 @@ mod tests {
         assert_eq!(adapter.verb(), "vault");
     }
 
-    // ── Criterion kinds ──────────────────────────────────────────────────────
-
-    #[test]
-    fn criterion_kinds_includes_vault_upgradable() {
-        let adapter = DefindexVaultAdapter::new();
-        assert!(
-            adapter.criterion_kinds().contains(&"vault_upgradable"),
-            "must include vault_upgradable criterion"
-        );
-    }
-
     // ── Preview with valid deposit args ─────────────────────────────────────
 
     #[tokio::test]
@@ -1030,7 +922,7 @@ mod tests {
         let adapter = DefindexVaultAdapter::new();
         let pin = test_pin();
         let rpc = test_rpc();
-        let ctx = DefiAdapterCtx::new("default", &pin, &rpc);
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         let args = deposit_args();
 
         let result = adapter
@@ -1049,7 +941,7 @@ mod tests {
         let adapter = DefindexVaultAdapter::new();
         let pin = test_pin();
         let rpc = test_rpc();
-        let ctx = DefiAdapterCtx::new("default", &pin, &rpc);
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         let args = withdraw_args();
 
         let result = adapter
@@ -1065,7 +957,7 @@ mod tests {
         let adapter = DefindexVaultAdapter::new();
         let pin = test_pin();
         let rpc = test_rpc();
-        let ctx = DefiAdapterCtx::new("default", &pin, &rpc);
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
 
         let wrong_args = String::from("not vault args");
         let result = adapter
@@ -1086,15 +978,12 @@ mod tests {
         let adapter = DefindexVaultAdapter::new();
         let pin = test_pin();
         let rpc = test_rpc();
-        let mut ctx = DefiAdapterCtx::new("default", &pin, &rpc);
+        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         ctx.submission_recorder =
             Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
         let args = deposit_args();
 
-        // Use the registered "lend" verb to obtain a valid SubmitWitness.
-        // These tests exercise the adapter's submit error-path logic (missing
-        // signer / wrong arg type) — the witness verb does not affect that path.
-        let gate_result = dispatch_gate("lend", "test-req-1");
+        let gate_result = dispatch_gate("vault", "test-req-1");
         let witness = match gate_result {
             Ok(GateOutcome::Allow(w)) => w,
             other => panic!("expected Allow; got {other:?}"),
@@ -1118,12 +1007,11 @@ mod tests {
         let adapter = DefindexVaultAdapter::new();
         let pin = test_pin();
         let rpc = test_rpc();
-        let mut ctx = DefiAdapterCtx::new("default", &pin, &rpc);
+        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         ctx.submission_recorder =
             Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
 
-        // Use "lend" (registered verb) to get a valid SubmitWitness.
-        let gate_result = dispatch_gate("lend", "test-req-2");
+        let gate_result = dispatch_gate("vault", "test-req-2");
         let witness = match gate_result {
             Ok(GateOutcome::Allow(w)) => w,
             other => panic!("expected Allow; got {other:?}"),

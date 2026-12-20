@@ -27,6 +27,11 @@ pub use stellar_agent_core::profile::schema::TOOLSET_PIN_KEY_LOCK_FILE_NAME;
 /// File name of the lock file inside the toolsets root.
 pub const TOOLSETS_LOCK_FILE_NAME: &str = ".toolsets.lock";
 
+/// Unix permission bits of a created lock file: read and write for the owner
+/// only.
+#[cfg(unix)]
+const LOCK_FILE_MODE: u32 = 0o600;
+
 /// An exclusive advisory lock over one toolsets directory.
 ///
 /// Acquired with [`lock_toolsets`] and released when dropped. The guard records
@@ -46,12 +51,6 @@ impl std::fmt::Debug for ToolsetsLock {
 }
 
 impl ToolsetsLock {
-    /// The toolsets root this lock was taken on.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Refuses unless this lock was taken on `toolsets_root`.
     pub(crate) fn check_root(&self, toolsets_root: &Path) -> Result<(), ToolsetInstallError> {
         if self.root == toolsets_root {
@@ -124,7 +123,7 @@ pub fn lock_toolsets_shared(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(LOCK_FILE_MODE);
     }
     shared_lock(toolsets_root, &options)
 }
@@ -187,7 +186,7 @@ fn lock_file(path: &Path, busy: ToolsetInstallError) -> Result<HeldFileLock, Too
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(LOCK_FILE_MODE);
     }
     let mut made = 0;
     loop {
@@ -213,6 +212,14 @@ mod tests {
     )]
 
     use super::*;
+
+    /// The created lock file is readable and writable by its owner only.
+    #[cfg(unix)]
+    fn assert_owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -244,6 +251,8 @@ mod tests {
             root.join(TOOLSETS_LOCK_FILE_NAME).is_file(),
             "the first lock must create the lock file"
         );
+        #[cfg(unix)]
+        assert_owner_only(&root.join(TOOLSETS_LOCK_FILE_NAME));
 
         let started = std::time::Instant::now();
         let err = lock_toolsets(&root).unwrap_err();
@@ -297,6 +306,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         drop(lock_toolsets_shared(&root).unwrap().unwrap());
         assert!(root.join(TOOLSETS_LOCK_FILE_NAME).is_file());
+        #[cfg(unix)]
+        assert_owner_only(&root.join(TOOLSETS_LOCK_FILE_NAME));
         assert!(lock_existing_toolsets_shared(&root).unwrap().is_some());
     }
 
@@ -304,7 +315,6 @@ mod tests {
     fn a_lock_on_another_root_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
         let lock = lock_toolsets(&dir.path().join("a")).unwrap();
-        assert_eq!(lock.root(), dir.path().join("a"));
         lock.check_root(&dir.path().join("a")).unwrap();
         let err = lock.check_root(&dir.path().join("b")).unwrap_err();
         assert!(

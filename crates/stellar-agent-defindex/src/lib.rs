@@ -38,10 +38,6 @@
 //! `→ stellar-agent-smart-account` (submit path),
 //! `→ stellar-agent-core` (Criterion/EvalContext/redaction).
 //!
-//! The oracle-staleness
-//! substrate is consumed from `stellar-agent-defi::oracle_staleness` directly,
-//! never from a sibling protocol adapter.
-//!
 //! # ABI provenance
 //!
 //! DeFindex vault ABI bound from the DeFindex vault contract
@@ -85,6 +81,6 @@ pub mod criteria;
 pub mod pins;
 pub mod preview;
 pub mod roles;
-pub mod scval;
+mod scval;
 pub mod storage;
 pub mod value;

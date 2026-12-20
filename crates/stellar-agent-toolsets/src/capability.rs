@@ -19,23 +19,23 @@ pub(crate) const CAPABILITY_KEY: &str = "stellar-agent-capabilities";
 pub(crate) const RESERVED_PREFIX: &str = "stellar-agent-";
 
 /// The explicitly-forbidden capability token.
-pub(crate) const SIGN_TRANSACTION_TOKEN: &str = "sign-transaction";
+const SIGN_TRANSACTION_TOKEN: &str = "sign-transaction";
 
 /// The `sign-payment` capability token.
 ///
 /// Distinguished from the forbidden bare `sign-transaction` token: this token
 /// is DECLARABLE by a toolset.  Declaring it confers NOTHING at parse or install
-/// time — the capability is INERT until the wallet's first-invoke gate converts
+/// time: the capability is INERT until the wallet's first-invoke gate converts
 /// it into a runtime grant.
-pub(crate) const SIGN_PAYMENT_TOKEN: &str = "sign-payment";
+const SIGN_PAYMENT_TOKEN: &str = "sign-payment";
 
-/// The `sign-rule-create` capability token (Package D, GH issue #8).
+/// The `sign-rule-create` capability token.
 ///
 /// Same inert-at-declaration posture as [`SIGN_PAYMENT_TOKEN`]: declaring it
 /// confers nothing until the first-invoke gate converts it into a runtime
-/// grant. Gates `stellar_rule_create_commit` — installing an agent-proposed
+/// grant. Gates `stellar_rule_create_commit`, which installs an agent-proposed
 /// context rule on-chain.
-pub(crate) const SIGN_RULE_CREATE_TOKEN: &str = "sign-rule-create";
+const SIGN_RULE_CREATE_TOKEN: &str = "sign-rule-create";
 
 /// A wallet capability that a toolset may declare in its manifest.
 ///
@@ -43,7 +43,7 @@ pub(crate) const SIGN_RULE_CREATE_TOKEN: &str = "sign-rule-create";
 /// a breaking change to downstream consumers that match on the enum.
 ///
 /// There is deliberately **no** `SignTransaction` variant.  Signing is not
-/// grantable as a flat capability — the `sign-transaction` token in a manifest
+/// grantable as a flat capability: the `sign-transaction` token in a manifest
 /// is refused with [`ToolsetFormatError::BareSignTransactionForbidden`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,7 +75,7 @@ pub enum Capability {
     /// # Inert at declaration
     ///
     /// Declaring `sign-payment` in a toolset manifest confers NOTHING at parse
-    /// time or install time — unlike the ungated capabilities above, which
+    /// time or install time, unlike the ungated capabilities above, which
     /// immediately grant their matrix tool at dispatch.  This capability is
     /// INERT until the wallet's first-invoke gate queues an out-of-band user
     /// approval and, after the operator approves, converts it into a runtime
@@ -116,8 +116,8 @@ pub enum Capability {
     /// attestation fires unconditionally for every toolset-routed
     /// `stellar_rule_create_commit` call. `sign-rule-create` NEVER replaces
     /// that per-action approval; it is an additive first-invoke consent
-    /// layered before it — same relationship `sign-payment` has to the
-    /// per-action `PaymentSimulated` approval.
+    /// layered before it (the same relationship `sign-payment` has to the
+    /// per-action `PaymentSimulated` approval).
     SignRuleCreate,
 }
 
@@ -131,7 +131,7 @@ impl Capability {
     /// forces a compile error here until classified.
     ///
     /// The explicit `match` with NO wildcard arm (`_ =>`) ensures that every
-    /// future variant addition requires a conscious classification decision —
+    /// future variant addition requires a conscious classification decision;
     /// a compile error here is intentional, not accidental.  Any future
     /// key-touching capability (such as a key-derivation variant) must be
     /// classified as `true` when added.
@@ -181,7 +181,7 @@ impl fmt::Display for Capability {
 
 /// The de-duplicated set of capabilities declared by a toolset.
 ///
-/// An empty set is valid — a toolset that declares no capabilities will be
+/// An empty set is valid: a toolset that declares no capabilities will be
 /// refused access to every gated wallet operation at dispatch time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapabilitySet(BTreeSet<Capability>);
@@ -229,13 +229,16 @@ impl IntoIterator for CapabilitySet {
 // ── Serde impls for Capability and CapabilitySet ──────────────────────────────
 //
 // CapabilitySet serialises as a JSON array of display-token strings
-// (e.g. ["read-balance","propose-transaction"]) — human-readable and
+// (e.g. ["read-balance","propose-transaction"]), human-readable and
 // forward-compatible with the #[non_exhaustive] rule.
 //
 // Deserialise semantics:
 //
-// - Routes each token through the canonical `match_capability_token` (the same
-//   function used by `parse_capability_value`), so the deserialiser and the
+// - A token with a character outside [a-z0-9-] → serde deserialize error,
+//   before any name matching (such a token never appears in a well-formed
+//   record but may appear in a tampered one).
+// - Routes each other token through the canonical `match_capability_token` (the
+//   same function used by `parse_capability_value`), so the deserialiser and the
 //   parser cannot drift.
 // - `Ok(cap)` → insert into the set.
 // - `Err(ToolsetFormatError::UnknownCapability)` → silently skipped (forward-compat:
@@ -245,8 +248,6 @@ impl IntoIterator for CapabilitySet {
 //   A stored record that declares "sign-transaction" is structurally malformed;
 //   we reject the entire deserialise rather than silently dropping the token,
 //   which would mask a corrupt or tampered record.
-// - Other errors → serde deserialize error (e.g. invalid-charset tokens that should
-//   never appear in a well-formed record but may appear in a tampered one).
 
 impl Serialize for CapabilitySet {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -294,21 +295,16 @@ impl<'de> Deserialize<'de> for CapabilitySet {
                             // version was stored in this record; ignore it so the
                             // record remains loadable on an older binary.
                         }
-                        Err(ToolsetFormatError::BareSignTransactionForbidden) => {
-                            // A record declaring "sign-transaction" is structurally
-                            // malformed.  Reject the entire deserialise — do NOT
-                            // silently drop.  This surfaces corrupt or tampered records.
+                        Err(_) => {
+                            // The only other error match_capability_token returns is
+                            // BareSignTransactionForbidden: a record declaring
+                            // "sign-transaction" is structurally malformed.  Reject
+                            // the entire deserialise (do NOT silently drop).  This
+                            // surfaces corrupt or tampered records.
                             return Err(de::Error::custom(
                                 "capability token 'sign-transaction' is forbidden in a \
                                  stored record; the record is structurally malformed",
                             ));
-                        }
-                        Err(other) => {
-                            // Any other parse error (should not occur given the charset
-                            // gate above, but handled for robustness).
-                            return Err(de::Error::custom(format!(
-                                "invalid capability token '{token}': {other}"
-                            )));
                         }
                     }
                 }
@@ -343,24 +339,24 @@ impl<'de> Deserialize<'de> for CapabilitySet {
 ///    - A recognised taxonomy token → its [`Capability`].
 ///    - Any other token → [`ToolsetFormatError::UnknownCapability`].
 /// 4. Duplicate tokens in the value deduplicate (a token appearing twice does
-///    not cause an error — only duplicate mapping KEYS cause an error).
+///    not cause an error; only duplicate mapping KEYS cause an error).
 ///
 /// # Errors
 ///
 /// Returns the first error encountered in token order.
 ///
-/// - [`ToolsetFormatError::CapabilityTokenInvalidChar`] — a token with a character
+/// - [`ToolsetFormatError::CapabilityTokenInvalidChar`]: a token with a character
 ///   outside `[a-z0-9-]` (catches uppercase, underscores, unicode homoglyphs,
 ///   whitespace-internal, control characters).
-/// - [`ToolsetFormatError::BareSignTransactionForbidden`] — the token
+/// - [`ToolsetFormatError::BareSignTransactionForbidden`]: the token
 ///   `sign-transaction` appears in the manifest.
-/// - [`ToolsetFormatError::UnknownCapability`] — a `[a-z0-9-]` token that is not in
+/// - [`ToolsetFormatError::UnknownCapability`]: a `[a-z0-9-]` token that is not in
 ///   the recognised taxonomy.
 pub(crate) fn parse_capability_value(value: &str) -> Result<CapabilitySet, ToolsetFormatError> {
     let mut set = BTreeSet::new();
 
     for token in value.split_ascii_whitespace() {
-        // Step 2: charset gate — must be [a-z0-9-] only.
+        // Step 2: charset gate, [a-z0-9-] only.
         if !token.chars().all(is_valid_token_char) {
             return Err(ToolsetFormatError::CapabilityTokenInvalidChar);
         }
@@ -505,7 +501,7 @@ mod tests {
 
     #[test]
     fn sign_transaction_uppercase_refused_at_charset_gate() {
-        // "Sign-Transaction" has uppercase — charset gate catches it BEFORE
+        // "Sign-Transaction" has uppercase; the charset gate catches it BEFORE
         // the name-match step, so it must be CapabilityTokenInvalidChar,
         // never BareSignTransactionForbidden or UnknownCapability.
         let err = parse_capability_value("Sign-Transaction").unwrap_err();
@@ -547,7 +543,7 @@ mod tests {
 
     #[test]
     fn sign_transaction_unicode_homoglyph_refused_at_charset_gate() {
-        // Use Cyrillic 'ѕ' (U+0455) which looks like 's' — the charset gate must
+        // Use Cyrillic 'ѕ' (U+0455) which looks like 's'; the charset gate must
         // refuse it as CapabilityTokenInvalidChar.
         let homoglyph = "ѕign-transaction"; // Cyrillic ѕ, not ASCII s
         let err = parse_capability_value(homoglyph).unwrap_err();
@@ -581,7 +577,7 @@ mod tests {
     fn tab_in_token_refused_at_charset_gate() {
         // A token containing a tab that survived tokenisation would be caught by
         // the charset gate.  (Tokenisation on ASCII whitespace should strip tabs,
-        // but an embedded tab in a long token could arrive here — test it.)
+        // but an embedded tab in a long token could arrive here; test it.)
         let s = "read\tbalance";
         // split_ascii_whitespace will split on \t, producing "read" and "balance"
         // both of which are unknown tokens (not in taxonomy).
@@ -739,7 +735,7 @@ mod tests {
 
     // ── is_key_touching ───────────────────────────────────────────────────────
     //
-    // Exhaustive table — every variant must be explicitly classified.
+    // Exhaustive table: every variant must be explicitly classified.
     // Adding a variant without updating the match arm produces a compile error.
 
     #[test]
@@ -760,7 +756,7 @@ mod tests {
 
     #[test]
     fn non_signing_capabilities_are_not_key_touching() {
-        // Exhaustive check — every non-signing variant must return false.
+        // Exhaustive check: every non-signing variant must return false.
         // This list MUST be updated if a new variant is added.
         let non_key_touching = [
             Capability::ReadBalance,

@@ -77,6 +77,7 @@ use serde::Deserialize;
 use stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL;
 use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, MAX_ANSWER_BYTES, read_capped};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_network::http_body::{ResponseChunks, read_capped_response};
 
 use crate::entries::AuthorizationEntries;
 use crate::error::Sep45Error;
@@ -570,18 +571,7 @@ fn transport_failure(method: &str, error: reqwest::Error) -> Sep45Error {
     Sep45Error::HttpError { detail }
 }
 
-/// Lends a response to each chunk read through [`ChunkSource`].
-struct ResponseChunks(reqwest::Response);
-
-impl ChunkSource for ResponseChunks {
-    type Error = reqwest::Error;
-
-    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
-        self.0.chunk().await
-    }
-}
-
-/// Reads a successful answer through `read_capped` with
+/// Reads a successful answer through [`read_capped_response`] with
 /// [`MAX_ANSWER_BYTES`].
 ///
 /// A body that crosses the limit is a [`Sep45Error::JwtParseError`] with the
@@ -592,7 +582,7 @@ async fn read_capped_answer(
     phase: &str,
     response: reqwest::Response,
 ) -> Result<Vec<u8>, Sep45Error> {
-    read_capped(MAX_ANSWER_BYTES, &mut ResponseChunks(response))
+    read_capped_response(MAX_ANSWER_BYTES, response)
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => Sep45Error::JwtParseError {

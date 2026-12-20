@@ -43,7 +43,7 @@ use stellar_agent_test_support::signed_envelope::get_network_result;
 use stellar_agent_toolsets_install::{ToolsetInstallError, lock_toolsets};
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, GrantRecheckParams, ToolsetRuntimeError,
-    acquire_toolset_grant_lease, record_first_invoke_grant, resolve_toolset_sign_payment_gated,
+    acquire_toolset_grant_lease, record_first_invoke_grant, resolve_toolset_gated,
 };
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -272,8 +272,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
         approval_dir_override: Some(root.join("approvals")),
         grant_store_path_override: Some(grants.to_path_buf()),
     };
-    let GatedResolveOutcome::Resolved { grant, .. } =
-        resolve_toolset_sign_payment_gated(&params).unwrap()
+    let GatedResolveOutcome::Resolved { grant, .. } = resolve_toolset_gated(&params).unwrap()
     else {
         panic!("the recorded grant covers the invocation")
     };

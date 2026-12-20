@@ -15,7 +15,7 @@ use thiserror::Error;
 pub enum PoolError {
     /// All pool channels are currently in-flight; no free channel is available.
     ///
-    /// Returned IMMEDIATELY at capacity — the pool NEVER queues beyond its
+    /// Returned IMMEDIATELY at capacity; the pool NEVER queues beyond its
     /// size.  The caller should retry after releasing a lease or reduce
     /// concurrent submission throughput.
     ///
@@ -26,7 +26,7 @@ pub enum PoolError {
         pool_size: usize,
     },
 
-    /// Pool initialisation failed — the sponsored-reserve sandwich transaction
+    /// Pool initialisation failed; the sponsored-reserve sandwich transaction
     /// was rejected by the network or timed out.
     ///
     /// The `detail` field contains a redacted error description (no keys,

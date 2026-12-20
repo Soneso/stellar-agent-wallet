@@ -75,8 +75,10 @@ fn acquire_n_leases_from_n_channel_pool() {
             .expect("should succeed while free channels remain");
         leases.push(lease);
     }
-    assert_eq!(pool.in_flight_count(), n);
-    assert_eq!(pool.free_count(), 0);
+    assert!(matches!(
+        pool.acquire(),
+        Err(PoolError::PoolExhausted { pool_size: 3 })
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -249,26 +251,6 @@ fn size_19_accepted() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pool status helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn pool_status_counts_correct() {
-    let pool = make_test_pool(3);
-    assert_eq!(pool.pool_size(), 3);
-    assert_eq!(pool.free_count(), 3);
-    assert_eq!(pool.in_flight_count(), 0);
-
-    let lease = pool.acquire().unwrap();
-    assert_eq!(pool.free_count(), 2);
-    assert_eq!(pool.in_flight_count(), 1);
-
-    pool.release(lease, TerminalOutcome::Success, None);
-    assert_eq!(pool.free_count(), 3);
-    assert_eq!(pool.in_flight_count(), 0);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // allocator::release tx_bad_seq re-fetch error path
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -330,14 +312,8 @@ async fn tx_bad_seq_refetch_error_maps_to_sequence_fetch_failed() {
     }
 
     // Regardless of re-fetch failure, the channel must have been freed.
-    assert_eq!(
-        pool.free_count(),
-        1,
+    assert!(
+        pool.acquire().is_ok(),
         "channel must be free even when re-fetch fails"
-    );
-    assert_eq!(
-        pool.in_flight_count(),
-        0,
-        "no channel should remain in-flight after release"
     );
 }

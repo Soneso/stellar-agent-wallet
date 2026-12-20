@@ -10,17 +10,16 @@
 //! 2. Reject payloads that nest deeper than [`TOOLSET_ARGS_MAX_DEPTH`].
 //!
 //! 3. Reject payloads whose total node count exceeds [`TOOLSET_ARGS_MAX_NODES`].
-//!    This closes the O(payload-width) unbounded case that the depth bound alone
-//!    does not prevent (a flat object with millions of keys passes depth-1 but
-//!    would queue millions of stack entries before the denylist check runs).
+//!    This bounds the visits of a wide payload, which the depth bound alone
+//!    does not (a flat object with millions of keys passes depth 1).
 //!
 //! ## Why this guard exists
 //!
 //! When a JS extension attaches a `toJSON` method to an argument object, the
 //! value that PASSES validation differs from the value DISPATCHED after
 //! `JSON.stringify` (the `toJSON` hook runs during serialisation).  In a
-//! `serde_json::Value` world there is no live `toJSON` method — a `Value` is
-//! inert data — so the Rust realisation of that invariant is: **the exact
+//! `serde_json::Value` world there is no live `toJSON` method (a `Value` is
+//! inert data), so the Rust realisation of that invariant is: **the exact
 //! in-memory `Value` validated here is the one moved into dispatch with no
 //! re-parse**.  The guard is still necessary because:
 //!
@@ -35,7 +34,7 @@
 //!
 //! ## Walk strategy
 //!
-//! The walk is ITERATIVE — it uses an explicit heap-allocated work-stack
+//! The walk is ITERATIVE: it uses an explicit heap-allocated work-stack
 //! (`Vec<(&Value, usize)>`) rather than native C-stack recursion.  This prevents
 //! stack overflow on adversarially-deep payloads.
 //!
@@ -64,27 +63,27 @@ use crate::args_error::ToolsetArgsError;
 ///
 /// ## Matching is post-parse, exact-byte
 ///
-/// `serde_json` decodes JSON unicode escapes (e.g. `__` → `_`) before
+/// `serde_json` decodes JSON unicode escapes (e.g. `\u005f` → `_`) before
 /// our walk runs.  Matching against the already-decoded key string means
-/// escape-variant evasion collapses to the literal key — `__proto__`
-/// IS caught as `__proto__`.  This soundness property holds ONLY because the
-/// walk runs POST-PARSE; moving this guard upstream of `serde_json` parsing
-/// would re-open the escape evasion vector.
+/// escape-variant evasion collapses to the literal key:
+/// `\u005f\u005fproto\u005f\u005f` IS caught as `__proto__`.  This soundness
+/// property holds ONLY because the walk runs POST-PARSE; moving this guard
+/// upstream of `serde_json` parsing would re-open the escape evasion vector.
 ///
 /// ## Why these 11 keys
 ///
-/// - `toJSON` — custom serialisation hook; overrides `JSON.stringify`/`toJSON`.
+/// - `toJSON`: custom serialisation hook; overrides `JSON.stringify`/`toJSON`.
 ///   The value passed validation is NOT the value dispatched after stringify.
-/// - `then` — presence makes an object "thenable"; hijacks `await`/`Promise.resolve`.
-/// - `__proto__` — prototype chain pollution via `Object.assign` or spread (`{...}`).
-/// - `constructor` — class hierarchy tampering (e.g. `obj.constructor.prototype`).
-/// - `prototype` — direct prototype-chain pollution via `constructor.prototype`.
-/// - `toString` — coercion hook; invoked in string contexts (`""+obj`).
-/// - `valueOf` — coercion hook; invoked in numeric contexts (`+obj`, comparisons).
-/// - `__defineGetter__` — `Object.prototype` accessor injection; defines a getter.
-/// - `__defineSetter__` — `Object.prototype` accessor injection; defines a setter.
-/// - `__lookupGetter__` — `Object.prototype` accessor inspection; exposes getter.
-/// - `__lookupSetter__` — `Object.prototype` accessor inspection; exposes setter.
+/// - `then`: presence makes an object "thenable"; hijacks `await`/`Promise.resolve`.
+/// - `__proto__`: prototype chain pollution via `Object.assign` or spread (`{...}`).
+/// - `constructor`: class hierarchy tampering (e.g. `obj.constructor.prototype`).
+/// - `prototype`: direct prototype-chain pollution via `constructor.prototype`.
+/// - `toString`: coercion hook; invoked in string contexts (`""+obj`).
+/// - `valueOf`: coercion hook; invoked in numeric contexts (`+obj`, comparisons).
+/// - `__defineGetter__`: `Object.prototype` accessor injection; defines a getter.
+/// - `__defineSetter__`: `Object.prototype` accessor injection; defines a setter.
+/// - `__lookupGetter__`: `Object.prototype` accessor inspection; exposes getter.
+/// - `__lookupSetter__`: `Object.prototype` accessor inspection; exposes setter.
 ///
 /// No legitimate matrix-tool argument field collides with any of these names
 /// (`chain_id`, `source`, `destination`, `amount`, `account_id`, `envelope_xdr`,
@@ -113,13 +112,13 @@ pub const ARGS_KEY_DENYLIST: &[&str] = &[
 ///
 /// The deepest legitimate matrix-tool argument shapes are flat or single-level:
 ///
-/// - `StellarBalancesArgs` — flat: `{ account_id, chain_id? }`.
-/// - `StellarPayArgs` — flat: `{ source, destination, asset?, amount?,
+/// - `StellarBalancesArgs`, flat: `{ account_id, chain_id? }`.
+/// - `StellarPayArgs`, flat: `{ source, destination, asset?, amount?,
 ///   amount_in_stroops?, memo?, memo_type?, chain_id? }`.
-/// - `StellarPayCommitArgs` — flat: `{ source?, destination, asset?, amount?,
+/// - `StellarPayCommitArgs`, flat: `{ source?, destination, asset?, amount?,
 ///   amount_in_stroops?, memo?, memo_type?, chain_id?, envelope_xdr,
 ///   approval_nonce?, approval_attestation? }`.
-/// - SEP tool args — flat to single nested object for metadata.
+/// - SEP tool args: flat to single nested object for metadata.
 ///
 /// Setting `TOOLSET_ARGS_MAX_DEPTH = 16` is 15x the deepest legitimate depth,
 /// providing headroom for future SEP tool args that may carry one or two levels
@@ -149,14 +148,13 @@ pub const TOOLSET_ARGS_MAX_DEPTH: usize = 16;
 ///
 /// [`TOOLSET_ARGS_MAX_DEPTH`] prevents deep payloads from exceeding the depth bound
 /// but does NOT bound WIDTH: a flat `Value::Object` with N million entries passes
-/// depth-1 but would enqueue N million `&Value` references onto the work-stack in
-/// a single loop iteration.  This node-count cap closes the O(payload-width)
-/// unbounded case.
+/// depth 1.  The walk counts a node when it pops it, so this cap bounds the
+/// number of nodes visited.  It does not bound the work-stack: popping an object
+/// or array pushes every child before the next count check, so the stack can
+/// hold all children of one container (borrows of a payload already in memory).
 ///
-/// The MCP transport bounds message size via the frame-size limit, so a real MCP
-/// caller cannot craft a million-entry object.  However, the CLI `--args` consumer
-/// will NOT have that frame-size guard.  This cap ensures the walk is bounded on
-/// both transports.
+/// The callers are MCP surfaces, where the transport frame-size limit also bounds
+/// the message size; this cap bounds the walk independently of that limit.
 ///
 /// ## Sizing rationale
 ///
@@ -177,7 +175,7 @@ pub const TOOLSET_ARGS_MAX_NODES: usize = 1_024;
 /// - `Value::Object`: each key is checked against [`ARGS_KEY_DENYLIST`].  A
 ///   match returns `Err(ToolsetArgsError::DangerousKey { matched_key })` where
 ///   `matched_key` is the matched `&'static str` constant (NOT the input key
-///   string — the error is redaction-clean).  Object values are pushed onto the
+///   string, so the error is redaction-clean).  Object values are pushed onto the
 ///   work-stack for further traversal.
 /// - `Value::Array`: each element is pushed onto the work-stack.  Objects
 ///   nested inside arrays ARE key-checked when popped.
@@ -189,8 +187,9 @@ pub const TOOLSET_ARGS_MAX_NODES: usize = 1_024;
 ///   `Err(ToolsetArgsError::TooManyNodes)`.
 ///
 /// The walk is allocation-light: the work-stack holds `&Value` BORROWS of the
-/// original tree (no cloning of the payload).  The stack capacity is bounded by
-/// `TOOLSET_ARGS_MAX_NODES`.
+/// original tree (no cloning of the payload).  `TOOLSET_ARGS_MAX_NODES` bounds
+/// the nodes visited; the stack holds at most the children pushed by the nodes
+/// visited.
 ///
 /// ## Caller contract (mutation-before-guard invariant)
 ///
@@ -200,11 +199,11 @@ pub const TOOLSET_ARGS_MAX_NODES: usize = 1_024;
 ///
 /// # Errors
 ///
-/// - [`ToolsetArgsError::DangerousKey`] — a key matching [`ARGS_KEY_DENYLIST`]
+/// - [`ToolsetArgsError::DangerousKey`]: a key matching [`ARGS_KEY_DENYLIST`]
 ///   was found at any depth (including nested in arrays).
-/// - [`ToolsetArgsError::NestingTooDeep`] — payload nesting exceeds
+/// - [`ToolsetArgsError::NestingTooDeep`]: payload nesting exceeds
 ///   [`TOOLSET_ARGS_MAX_DEPTH`].
-/// - [`ToolsetArgsError::TooManyNodes`] — total nodes visited exceeds
+/// - [`ToolsetArgsError::TooManyNodes`]: total nodes visited exceeds
 ///   [`TOOLSET_ARGS_MAX_NODES`].
 ///
 /// # Examples
@@ -228,10 +227,11 @@ pub fn validate_toolset_tool_args(args: &serde_json::Value) -> Result<(), Toolse
     let mut stack: Vec<(&serde_json::Value, usize)> = Vec::new();
     stack.push((args, 0));
 
-    // Total nodes visited (popped from the stack).  Bounds the O(payload-width)
-    // case that TOOLSET_ARGS_MAX_DEPTH alone does not prevent: a flat object with
-    // N million keys passes depth-1 but would enqueue N million refs.
-    // Checked at the top of each iteration, before any work on the node.
+    // Total nodes visited (popped from the stack).  Bounds the visits of a wide
+    // payload, which TOOLSET_ARGS_MAX_DEPTH alone does not: a flat object with
+    // N million keys passes depth 1.  Checked at the top of each iteration,
+    // before any work on the node; the children of a popped container are all
+    // pushed before the next check.
     let mut nodes_visited: usize = 0;
 
     while let Some((value, depth)) = stack.pop() {
@@ -257,7 +257,8 @@ pub fn validate_toolset_tool_args(args: &serde_json::Value) -> Result<(), Toolse
                 for (key, child) in map {
                     // Check key against denylist.  Match is exact-byte against the
                     // already-serde-decoded key string.  The error carries the
-                    // matched `&'static str` constant (NOT `key`) — redaction-clean.
+                    // matched `&'static str` constant (NOT `key`), so it is
+                    // redaction-clean.
                     if let Some(matched) = denylist_match(key.as_str()) {
                         return Err(ToolsetArgsError::DangerousKey {
                             matched_key: matched,
@@ -325,8 +326,7 @@ mod tests {
                     *matched_key, expected_key,
                     "case {case}: expected matched_key = {expected_key:?}, got {matched_key:?}"
                 );
-                // Verify Display does NOT contain any attacker-supplied input.
-                // (The error references the &'static str constant only.)
+                // Verify Display names the matched &'static str denylist constant.
                 let display = err.to_string();
                 assert!(
                     display.contains(expected_key),
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn benign_key_before_dangerous_key_still_caught() {
-        // Safe keys before the dangerous one — the dangerous key must still be caught.
+        // Safe keys before the dangerous one; the dangerous key must still be caught.
         let val = json!({
             "account_id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
             "chain_id": "stellar:testnet",
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn wide_object_over_node_cap_rejected() {
         // Build a flat object with TOOLSET_ARGS_MAX_NODES + 1 entries.
-        // Each entry is a benign (key, scalar) pair — no dangerous keys, no nesting.
+        // Each entry is a benign (key, scalar) pair: no dangerous keys, no nesting.
         let mut map = serde_json::Map::new();
         for i in 0..=TOOLSET_ARGS_MAX_NODES {
             map.insert(format!("field_{i}"), serde_json::Value::String("v".into()));
@@ -751,7 +751,7 @@ mod tests {
     /// A wide flat object UNDER TOOLSET_ARGS_MAX_NODES passes.
     #[test]
     fn wide_object_under_node_cap_passes() {
-        // Build a flat object with TOOLSET_ARGS_MAX_NODES / 2 entries — well under
+        // Build a flat object with TOOLSET_ARGS_MAX_NODES / 2 entries, well under
         // the cap and with no dangerous keys.
         let half = TOOLSET_ARGS_MAX_NODES / 2;
         let mut map = serde_json::Map::new();

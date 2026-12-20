@@ -4,7 +4,7 @@
 //! Stellar transaction via a channel from the pool.  It:
 //!
 //! 1. Calls [`allocator::acquire`] to obtain a [`crate::pool::ChannelLease`] (or
-//!    returns [`PoolError::PoolExhausted`] IMMEDIATELY — no queuing).
+//!    returns [`PoolError::PoolExhausted`] IMMEDIATELY, with no queuing).
 //! 2. Re-derives the channel signing key from the pool master seed (caller reads
 //!    the seed ONCE per batch and passes the same seed for all concurrent calls;
 //!    never re-reads the keyring per submission).
@@ -38,7 +38,7 @@
 //! reads ONCE from the keyring (via [`crate::derive::load_pool_master_seed_from_keyring`])
 //! and passes by reference into every concurrent `submit_pooled` call.  Inside,
 //! the channel signing key is derived into a temporary `SoftwareSigningKey`
-//! that is dropped after `build_and_sign` returns — before the submit `.await`.
+//! that is dropped after `build_and_sign` returns, before the submit `.await`.
 
 use std::time::Duration;
 
@@ -120,12 +120,11 @@ pub struct PoolSubmitResult {
 /// - [`PoolError::Wallet`] wrapping
 ///   [`NetworkError::MainnetWriteForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase.
-/// - [`PoolError::PoolExhausted`] — all channels in-flight; call returned immediately.
-/// - [`PoolError::NotInitialised`] — the pool has no channels.
-/// - [`PoolError::DeriveFailed`] — channel key derivation failed.
-/// - [`PoolError::Wallet`] — signing or submission failed; the channel is
+/// - [`PoolError::PoolExhausted`]: all channels in-flight; call returned immediately.
+/// - [`PoolError::DeriveFailed`]: channel key derivation failed.
+/// - [`PoolError::Wallet`]: signing or submission failed; the channel is
 ///   released with [`TerminalOutcome::Failed`] or [`TerminalOutcome::TxBadSeq`].
-/// - [`PoolError::SequenceFetchFailed`] — `tx_bad_seq` re-fetch failed on release.
+/// - [`PoolError::SequenceFetchFailed`]: `tx_bad_seq` re-fetch failed on release.
 ///
 /// # Panics
 ///
@@ -186,7 +185,7 @@ pub async fn submit_pooled<F>(
 where
     // The closure is synchronous: no .await inside it.  The closure takes a
     // mutable reference to the builder and adds operations to it.  Errors from
-    // ops are ignored here — if no ops are added, build_and_sign returns an
+    // ops are ignored here; if no ops are added, build_and_sign returns an
     // Internal error which maps to PoolError::Wallet.
     F: FnOnce(&mut ClassicOpBuilder),
 {
@@ -221,7 +220,7 @@ where
         Ok(s) => s,
         Err(e) => {
             // Derivation failed: sync release (no network, no TxBadSeq possible).
-            // Use pool.release directly — allocator::release async re-fetch is
+            // Use pool.release directly; allocator::release async re-fetch is
             // not needed here because the transaction was never submitted.
             pool.release(lease, TerminalOutcome::Failed, None);
             tracing::warn!(
@@ -240,7 +239,7 @@ where
     // (Regression test: builder.rs::builder_envelope_seq_num_is_caller_seq_plus_one)
     let mut builder = ClassicOpBuilder::new(
         public_key.as_str(),
-        lease.sequence_number(), // do NOT add 1 here — builder does it internally
+        lease.sequence_number(), // do NOT add 1 here; builder does it internally
         network_passphrase,
         fee_per_op,
     );
@@ -262,7 +261,6 @@ where
         }
     };
 
-    // Signer is dropped here — secret zeroed before submit .await.
     drop(signer);
 
     let submission_result = submit_transaction_and_wait(
@@ -286,7 +284,7 @@ where
                 ledger = sr.ledger,
                 "submit_pooled: confirmed"
             );
-            // release is async (may trigger re-fetch on tx_bad_seq).
+            // Release marks the channel free and advances its sequence (no RPC on Success).
             allocator::release(
                 pool,
                 client,
@@ -398,7 +396,7 @@ mod tests {
 
     use super::is_tx_bad_seq;
 
-    /// `SubmissionError::SequenceNumberStale` returns `true` — the typed primary arm.
+    /// `SubmissionError::SequenceNumberStale` returns `true` (the typed primary arm).
     #[test]
     fn is_tx_bad_seq_sequence_number_stale_returns_true() {
         let e = WalletError::Submission(SubmissionError::SequenceNumberStale);
@@ -409,7 +407,7 @@ mod tests {
     }
 
     /// `SubmissionError::TxMalformed` with `"tx_bad_seq"` in the detail returns
-    /// `true` — the fallback substring arm.
+    /// `true` (the fallback substring arm).
     ///
     /// This arm handles the `sendTransaction ERROR` path where the RPC embeds the
     /// ledger error string inside `TxMalformed.detail` rather than returning a
@@ -425,7 +423,7 @@ mod tests {
         );
     }
 
-    /// An unrelated error returns `false` — no false positives.
+    /// An unrelated error returns `false` (no false positives).
     #[test]
     fn is_tx_bad_seq_unrelated_error_returns_false() {
         use stellar_agent_core::error::NetworkError;

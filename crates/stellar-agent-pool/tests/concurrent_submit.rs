@@ -385,23 +385,23 @@ async fn concurrent_submit_k4_distinct_channels_correct_seq_nums() {
     }
 
     // ── Assertion (c): pool fully free ───────────────────────────────────────
-    assert_eq!(
-        pool.free_count(),
-        K,
-        "pool must be fully free after all K submissions"
-    );
-    assert_eq!(pool.in_flight_count(), 0);
+    let leases: Vec<_> = (0..K)
+        .map(|_| {
+            pool.acquire()
+                .expect("channel must be free after submission")
+        })
+        .collect();
 
     // ── Assertion (d): cached sequence advanced by 1 on each channel ─────────
     // After Success release, each channel's seq = INITIAL_SEQ + 1 = 101.
-    for snap in pool.channel_snapshot() {
+    for lease in leases {
         assert_eq!(
-            snap.sequence_number,
+            lease.sequence_number(),
             INITIAL_SEQ + 1,
             "channel[{}] cached seq must be INITIAL_SEQ+1={} after Success release; got {}",
-            snap.index,
+            lease.index(),
             INITIAL_SEQ + 1,
-            snap.sequence_number
+            lease.sequence_number()
         );
     }
 
@@ -508,11 +508,9 @@ async fn single_submit_mock_rpc_seq_num_correct() {
 
     assert_eq!(result.outcome, TerminalOutcome::Success);
     assert!(result.submission.is_some());
-    assert_eq!(
-        pool.free_count(),
-        4,
-        "pool must be fully free after release"
-    );
+    let _leases: Vec<_> = (0..4)
+        .map(|_| pool.acquire().expect("channel must be free after release"))
+        .collect();
 
     // Verify seq_num from the captured sendTransaction envelope.
     let bodies = captured.lock().expect("lock");

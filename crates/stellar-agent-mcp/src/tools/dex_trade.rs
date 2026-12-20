@@ -391,7 +391,6 @@ impl WalletServer {
 
         let sequence_floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-            "default",
             &router_pin,
             &primary_rpc,
             Some(&signer_handle as &(dyn stellar_agent_network::Signer + Send + Sync)),
@@ -405,13 +404,11 @@ impl WalletServer {
         // classic commit verbs use, and its confirmed submit advances the
         // same floor.
         ctx.sequence_floor = Some(&sequence_floor_hook);
-        // Thread the pre-flight-acquired audit writer + gate-derived leg into
-        // the adapter context. The attached submission recorder owns the
-        // submission's audit rows, so a confirmed submit writes no
-        // ValueActionSubmitted row; the pre-flight above is what fails closed.
+        // Thread the pre-flight-acquired audit writer into the adapter
+        // context. The attached submission recorder owns the submission's
+        // audit rows, so a confirmed submit writes no ValueActionSubmitted
+        // row; the pre-flight above is what fails closed.
         ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-        ctx.audit_legs = Some(&audit_legs);
-        ctx.audit_tool = Some("stellar_dex_trade");
 
         // Record the submission before the bytes leave: the receipt, the
         // pending audit row and the spending-window reservation. The recorder

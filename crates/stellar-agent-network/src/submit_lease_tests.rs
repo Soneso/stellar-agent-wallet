@@ -42,7 +42,7 @@ use stellar_agent_toolsets_install::{ToolsetInstallError, lock_toolsets};
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, GrantRecheckParams, PinKey, ToolsetGrantLease,
     ToolsetRuntimeError, acquire_toolset_grant_lease, record_first_invoke_grant,
-    resolve_toolset_sign_payment_gated,
+    resolve_toolset_gated,
 };
 use wiremock::{
     Mock, Respond as _,
@@ -204,7 +204,7 @@ impl Toolset {
         let pin = pin_key();
         let binding = AttestationBinding::new(&scope.profile, &scope.chain);
         let GatedResolveOutcome::Resolved { grant, .. } =
-            resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+            resolve_toolset_gated(&GatedInvokeParams {
                 toolset_name: TOOLSET,
                 action: ACTION,
                 toolsets_root: &self.root,

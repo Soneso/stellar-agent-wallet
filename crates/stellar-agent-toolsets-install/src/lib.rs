@@ -117,7 +117,7 @@ pub use lock::{
 pub use pin::{PinKey, ToolsetPinRecord, read_pin};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use pin::{write_pin_for_test, write_toolset_for_test};
-pub use signature::{DOMAIN_TAG, load_trust_set, parse_trust_set_content};
+pub use signature::{DOMAIN_TAG, load_trust_set};
 pub use stellar_agent_toolsets::CapabilitySet;
 
 /// The outcome of the attestation gate from a successful install.
@@ -126,12 +126,12 @@ pub use stellar_agent_toolsets::CapabilitySet;
 /// can report the actual gate decision rather than inferring it from inputs.
 /// The variant reflects what the gate ACTUALLY did, not what flags were set:
 ///
-/// - `Attested` — the toolset declared a key-touching capability AND a valid
+/// - `Attested`: the toolset declared a key-touching capability AND a valid
 ///   attestation from a trusted auditor was verified.
-/// - `Overridden` — the toolset declared a key-touching capability AND the gate
+/// - `Overridden`: the toolset declared a key-touching capability AND the gate
 ///   was bypassed via `override_attestation = true` (effective override: the
 ///   flag actually suppressed a firing gate).
-/// - `NotRequired` — the toolset declared no key-touching capabilities; the
+/// - `NotRequired`: the toolset declared no key-touching capabilities; the
 ///   attestation gate did not fire regardless of what flags were set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttestationOutcome {
@@ -171,10 +171,12 @@ impl AttestationOutcome {
 }
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
 use std::path::Path;
 
 use semver::Version;
+use stellar_agent_core::approval::toolset_grant::{
+    TOOLSET_INSTALL_ID_HEX_LEN, TOOLSET_PACKAGE_SHASUM_HEX_LEN,
+};
 use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 use tracing::{debug, info, warn};
 
@@ -190,7 +192,7 @@ pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// Applied as a `Read::take` cap on the gzip decoder output to prevent
 /// decompression bombs.
-pub const MAX_TOTAL_DECOMPRESSED: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_DECOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// Maximum per-entry decompressed size in bytes (32 MiB).
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
@@ -199,16 +201,16 @@ pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 4_096;
 
 /// Maximum entry name length in bytes.
-pub const MAX_NAME_LEN: usize = 4_096;
+const MAX_NAME_LEN: usize = 4_096;
 
 /// Maximum path component count.
-pub const MAX_NAME_COMPONENTS: usize = 64;
+const MAX_NAME_COMPONENTS: usize = 64;
 
 /// Maximum trust-set file size in bytes.
-pub const MAX_TRUST_SET_BYTES: usize = 64 * 1024;
+const MAX_TRUST_SET_BYTES: usize = 64 * 1024;
 
 /// Maximum number of entries in the trust set.
-pub const MAX_TRUST_SET_ENTRIES: usize = 1_024;
+const MAX_TRUST_SET_ENTRIES: usize = 1_024;
 
 /// Maximum attestation JSON file size in bytes (16 KiB).
 ///
@@ -226,7 +228,17 @@ pub const MAX_TRUST_SET_ENTRIES: usize = 1_024;
 pub const MAX_ATTESTATION_BYTES: usize = 16 * 1024;
 
 /// Maximum version string length in bytes (before SemVer parse).
-pub const MAX_VERSION_LEN: usize = 64;
+const MAX_VERSION_LEN: usize = 64;
+
+/// Maximum package name length in bytes.
+///
+/// The same limit `stellar-agent-toolsets` applies to the `TOOLSET.md` `name`,
+/// which must equal the package name.
+const MAX_PACKAGE_NAME_LEN: usize = 64;
+
+/// Initial capacity of a capped read buffer (64 KiB), a size hint only: the
+/// buffer grows up to its cap as bytes arrive.
+const INITIAL_READ_BUF_BYTES: usize = 64 * 1024;
 
 // ── Install options ───────────────────────────────────────────────────────────
 
@@ -276,7 +288,7 @@ pub struct InstallOptions {
     /// time.
     ///
     /// The warn + `overridden` outcome fire ONLY when the override actually
-    /// suppressed a firing gate — i.e. a key-touching toolset with no valid
+    /// suppressed a firing gate, i.e. a key-touching toolset with no valid
     /// attestation.  Setting this flag on a non-key-touching toolset reports
     /// `not-required` as if the flag were absent.
     ///
@@ -300,7 +312,7 @@ pub struct InstallOptions {
 /// 7. Safe-extract from the verified buffer to a staging directory.
 /// 8. Parse + validate `TOOLSET.md`; rollback staging on failure.
 /// 9. Identity cross-check: extracted `TOOLSET.md` `name` == `package`.
-///    Step 9b — Attestation gate: if the verified capability set contains
+///    Step 9b, attestation gate: if the verified capability set contains
 ///    any key-touching capability, load the auditor trust set and verify the
 ///    supplied `attestation` (or bypass if `override_attestation` is set).
 ///    Rollback staging on any refusal; NO pin is written on refusal.
@@ -322,7 +334,7 @@ pub struct InstallOptions {
 /// ## Capability-source invariant
 ///
 /// The gate and the attestation preimage binding read capabilities from the
-/// signature-verified parse of `TOOLSET.md` — NEVER from a re-parse of the
+/// signature-verified parse of `TOOLSET.md`, NEVER from a re-parse of the
 /// on-disk file.
 ///
 /// ## Streaming cap
@@ -330,7 +342,7 @@ pub struct InstallOptions {
 /// This entry point accepts a pre-read `&[u8]` buffer.  The caller is
 /// responsible for applying the [`MAX_PACKAGE_BYTES`] cap before calling
 /// this function.  For file-path based install with an automatic cap, use
-/// [`install_toolset_from_path`] instead — the CLI MUST use that entry point.
+/// [`install_toolset_from_path`] instead; the CLI MUST use that entry point.
 ///
 /// ## Security invariant
 ///
@@ -411,7 +423,7 @@ pub fn install_toolset(
     // Validate the shasum: must be exactly 64 LOWERCASE hex chars.
     // Uppercase hex is rejected with a precise error rather than deferring
     // to a downstream SignatureInvalid.
-    if signed_shasum.len() != 64 {
+    if signed_shasum.len() != TOOLSET_PACKAGE_SHASUM_HEX_LEN {
         return Err(ToolsetInstallError::InvalidShasum {
             detail: format!(
                 "signed_shasum must be exactly 64 lowercase hex characters, got {}",
@@ -499,16 +511,16 @@ pub fn install_toolset(
     }
 
     // ── Step 7: Safe extraction ───────────────────────────────────────────────
-    let staging = extract::extract_and_move(&verified_bytes, package, toolsets_root)?;
+    // Every refusal below returns before the rename, and dropping `staging`
+    // removes the staging directory (no partial install).
+    let staging = extract::extract_to_new_staging(&verified_bytes, package, toolsets_root)?;
     let staging_pkg_dir = staging.path().join(package);
 
     // ── Step 8: Parse + validate TOOLSET.md ────────────────────────────────────
     let toolset = match stellar_agent_toolsets::parse_toolset(&staging_pkg_dir) {
         Ok(s) => s,
         Err(e) => {
-            // Roll back: remove staging dir.
             warn!(package, error = %e, "TOOLSET.md parse failed; rolling back staging");
-            let _ = std::fs::remove_dir_all(staging.path());
             return Err(ToolsetInstallError::ToolsetFormat(e));
         }
     };
@@ -535,18 +547,22 @@ pub fn install_toolset(
             }
             Err(e) => {
                 warn!(package, error = %e, "failed to read TOOLSET.md for its content digest; rolling back staging");
-                let _ = std::fs::remove_dir_all(staging.path());
                 return Err(ToolsetInstallError::from_io(e));
             }
         }
     };
 
     // ── Step 9: Identity cross-check ─────────────────────────────────────────
+    // `parse_toolset` already refuses a name that differs from the staging
+    // directory name, which is `package`; this check states the rule the
+    // attestation gate below relies on.
     if toolset.name != package {
-        let _ = std::fs::remove_dir_all(staging.path());
         return Err(ToolsetInstallError::IdentityMismatch {
             field: "name",
-            extracted: stellar_agent_toolsets::sanitise_display(&toolset.name, 64),
+            extracted: stellar_agent_toolsets::sanitise_display(
+                &toolset.name,
+                MAX_PACKAGE_NAME_LEN,
+            ),
             expected: package.to_owned(),
         });
     }
@@ -560,19 +576,19 @@ pub fn install_toolset(
     // to be validated against an unconfirmed identity.
     //
     // Capability source: `toolset.capabilities` comes from the signature-verified
-    // parse of TOOLSET.md (Step 8) — NEVER from a re-parse of the on-disk file
+    // parse of TOOLSET.md (Step 8), NEVER from a re-parse of the on-disk file
     // (capability-source invariant).
     //
-    // Rollback: any error path uses `let _ = std::fs::remove_dir_all(staging.path())`
-    // identical to the Step 8/9 form.  No pin is written on refusal (Step 11 is
-    // after this gate) — no partial-install window.
+    // Rollback: every refusal returns before the rename, so dropping `staging`
+    // removes it.  No pin is written on refusal (Step 11 is after this gate),
+    // so there is no partial-install window.
     let is_key_touching = toolset.capabilities.iter().any(|c| c.is_key_touching());
 
     // `gate_outcome` is set inside the if-block and used at the Ok(outcome) return.
     let gate_outcome = if is_key_touching {
         if options.override_attestation {
-            // Override is effective (key-touching toolset + gate would have refused)
-            // → emit structured warn and proceed with outcome `Overridden`.
+            // Override is effective (key-touching toolset + gate would have refused):
+            // emit structured warn and proceed with outcome `Overridden`.
             // Shasum is redacted to first-8-last-8.
             let shasum_redacted = stellar_agent_core::hex::redact_hex_first8_last8(signed_shasum);
             warn!(
@@ -589,7 +605,6 @@ pub fn install_toolset(
             let att = match attestation {
                 Some(a) => a,
                 None => {
-                    let _ = std::fs::remove_dir_all(staging.path());
                     return Err(ToolsetInstallError::AttestationRequired {
                         package: package.to_owned(),
                     });
@@ -598,19 +613,15 @@ pub fn install_toolset(
 
             // ── Field cross-checks ────────────────────────────────────────────
             if att.package != package {
-                let _ = std::fs::remove_dir_all(staging.path());
                 return Err(ToolsetInstallError::AttestationFieldMismatch { field: "package" });
             }
             if att.version != version {
-                let _ = std::fs::remove_dir_all(staging.path());
                 return Err(ToolsetInstallError::AttestationFieldMismatch { field: "version" });
             }
             if att.shasum != signed_shasum {
-                let _ = std::fs::remove_dir_all(staging.path());
                 return Err(ToolsetInstallError::AttestationFieldMismatch { field: "shasum" });
             }
             if att.capabilities != toolset.capabilities {
-                let _ = std::fs::remove_dir_all(staging.path());
                 return Err(ToolsetInstallError::AttestationFieldMismatch {
                     field: "capabilities",
                 });
@@ -619,48 +630,20 @@ pub fn install_toolset(
             // ── Auditor trust set + verify ────────────────────────────────────
             //
             // Both the trust-set membership check and the signature verify use
-            // `att.auditor_pubkey` — the SAME bytes (single key source).
+            // `att.auditor_pubkey`, the SAME bytes (single key source).
             // No second key path exists.
-            let auditor_trust_set = attestation::load_auditor_trust_set(auditor_trust_set_path)
-                .inspect_err(|_| {
-                    // Any auditor trust-set load failure is a rollback.
-                    let _ = std::fs::remove_dir_all(staging.path());
-                })?;
-
-            attestation::check_auditor_trusted(&att.auditor_pubkey, &auditor_trust_set)
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_dir_all(staging.path());
-                })?;
-
-            attestation::verify_attestation_signature(att, &toolset.capabilities).inspect_err(
-                |_| {
-                    let _ = std::fs::remove_dir_all(staging.path());
-                },
-            )?;
+            let auditor_trust_set = attestation::load_auditor_trust_set(auditor_trust_set_path)?;
+            attestation::check_auditor_trusted(&att.auditor_pubkey, &auditor_trust_set)?;
+            attestation::verify_attestation_signature(att, &toolset.capabilities)?;
 
             // ── Self-attestation warning ──────────────────────────────────────
             //
             // If the accepted attestation's auditor_pubkey is ALSO present in
-            // the PUBLISHER trust set (not the auditor trust set — those are
-            // separate), emit a warn.  Not refused (over-constrains small-operator
-            // setups) but made visible.
-            //
-            // `redact_strkey_first5_last5` already handles the invalid-point case
-            // by returning "G...?" internally, so no double-fallback is needed.
-            let publisher_trust_set_result = signature::load_trust_set(trust_set_path);
-            if let Ok(publisher_trust_set) = publisher_trust_set_result
-                && publisher_trust_set.contains(&att.auditor_pubkey)
-            {
-                // `from_payload` on a key that just passed `VerifyingKey::from_bytes`
-                // (in verify_attestation_signature) is always valid, but we handle
-                // the error branch via the redact helper's own "G...?" fallback.
-                let key_str = StrPublicKey::from_payload(&att.auditor_pubkey)
-                    .map(|pk| {
-                        stellar_agent_core::observability::redact::redact_strkey_first5_last5(
-                            &pk.to_string(),
-                        )
-                    })
-                    .unwrap_or_else(|_| "G...?".to_owned());
+            // the PUBLISHER trust set loaded at Step 2 (not the auditor trust
+            // set; those are separate), emit a warn.  Not refused
+            // (over-constrains small-operator setups) but made visible.
+            if trust_set.contains(&att.auditor_pubkey) {
+                let key_str = attestation::redacted_strkey(&att.auditor_pubkey);
                 warn!(
                     package,
                     version,
@@ -691,15 +674,9 @@ pub fn install_toolset(
         std::fs::remove_dir_all(&final_dir).map_err(ToolsetInstallError::from_io)?;
     }
 
-    let staging_pkg_path = staging.path().join(package);
-    std::fs::rename(&staging_pkg_path, &final_dir).map_err(|e| {
-        let _ = std::fs::remove_dir_all(staging.path());
-        ToolsetInstallError::from_io(e)
-    })?;
+    std::fs::rename(&staging_pkg_dir, &final_dir).map_err(ToolsetInstallError::from_io)?;
 
-    // Drop the TempDir without deleting (we moved its contents).
-    // Close the TempDir handle; since we moved the package dir out, the
-    // staging dir is now empty (or near-empty). Best-effort cleanup.
+    // Remove the emptied staging directory; a failure to remove it is ignored.
     let _ = staging.close();
 
     // ── Step 11: Atomic pin write ─────────────────────────────────────────────
@@ -737,7 +714,8 @@ pub fn install_toolset(
 
 fn mint_install_id() -> String {
     use rand_core::RngCore as _;
-    let mut bytes = [0u8; 16];
+    // Each byte encodes as two hex characters.
+    let mut bytes = [0u8; TOOLSET_INSTALL_ID_HEX_LEN / 2];
     rand_core::OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
@@ -754,13 +732,13 @@ fn mint_install_id() -> String {
 ///
 /// On success, delegates to [`install_toolset`] with the verified buffer.
 /// The `attestation` and `auditor_trust_set_path` parameters are threaded
-/// through to the gate in [`install_toolset`] — the gate cannot be bypassed by
+/// through to the gate in [`install_toolset`]; the gate cannot be bypassed by
 /// using this entry point.  `lock` and `pin_key` are passed through as well.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`] — cannot open or read the package file.
-/// - [`ToolsetInstallError::PackageTooLarge`] — file exceeds [`MAX_PACKAGE_BYTES`].
+/// - [`ToolsetInstallError::Io`]: cannot open or read the package file.
+/// - [`ToolsetInstallError::PackageTooLarge`]: file exceeds [`MAX_PACKAGE_BYTES`].
 /// - Any error from [`install_toolset`].
 #[allow(clippy::too_many_arguments)]
 pub fn install_toolset_from_path(
@@ -779,19 +757,9 @@ pub fn install_toolset_from_path(
     pin_key: &PinKey,
 ) -> Result<AttestationOutcome, ToolsetInstallError> {
     // Open the file and apply the streaming cap BEFORE reading.
-    // Do NOT call metadata().len() — the source is untrusted.
+    // Do NOT call metadata().len(): the source is untrusted.
     let file = std::fs::File::open(package_path).map_err(ToolsetInstallError::from_io)?;
-    let mut limited = file.take((MAX_PACKAGE_BYTES as u64) + 1);
-    let mut buf: Vec<u8> = Vec::with_capacity((MAX_PACKAGE_BYTES).min(64 * 1024));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(ToolsetInstallError::from_io)?;
-
-    if buf.len() > MAX_PACKAGE_BYTES {
-        return Err(ToolsetInstallError::PackageTooLarge {
-            cap: MAX_PACKAGE_BYTES,
-        });
-    }
+    let buf = hash::read_capped(file)?;
 
     install_toolset(
         package,
@@ -917,7 +885,7 @@ pub fn validate_package_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("package name is empty".to_owned());
     }
-    if name.len() > 64 {
+    if name.len() > MAX_PACKAGE_NAME_LEN {
         return Err("package name exceeds 64 characters".to_owned());
     }
     for (offset, ch) in name.char_indices() {
@@ -1427,7 +1395,7 @@ mod tests {
         )
         .unwrap();
 
-        // Force-reinstall (same version — not a downgrade).
+        // Force-reinstall (same version, not a downgrade).
         let opts = InstallOptions {
             force: true,
             allow_downgrade: false,
@@ -1587,6 +1555,11 @@ mod tests {
             matches!(err, ToolsetInstallError::TrustSetEmpty),
             "expected TrustSetEmpty for absent auditor trust file, got: {err:?}"
         );
+        let remaining: Vec<_> = std::fs::read_dir(&toolsets_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, [TOOLSETS_LOCK_FILE_NAME]);
     }
 
     #[test]
@@ -1641,26 +1614,40 @@ mod tests {
             signature: att_sig,
         };
 
-        let outcome = install_locked(
-            "my-toolset",
-            "1.0.0",
-            &pkg,
-            &shasum,
-            &sig,
-            &shared_pk,
-            &toolsets_root,
-            &trust_path,
-            Some(&att),
-            &auditor_trust_path,
-            &InstallOptions::default(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            AttestationOutcome::Attested,
-            "expected Attested for self-attestation (should succeed with warn)"
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            let outcome = install_locked(
+                "my-toolset",
+                "1.0.0",
+                &pkg,
+                &shasum,
+                &sig,
+                &shared_pk,
+                &toolsets_root,
+                &trust_path,
+                Some(&att),
+                &auditor_trust_path,
+                &InstallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                AttestationOutcome::Attested,
+                "expected Attested for self-attestation (should succeed with warn)"
+            );
+        });
+        let events: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains(" WARN "))
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let redacted = stellar_agent_core::observability::redact::redact_strkey_first5_last5(
+            &publisher_strkey,
         );
+        let expected = format!(
+            " WARN stellar_agent_toolsets_install: attestation auditor is also this package's publisher; self-attestation package=\"my-toolset\" version=\"1.0.0\" auditor_key={redacted}"
+        );
+        assert!(events[0].ends_with(&expected), "{events:?}");
+        assert!(!events[0].contains(publisher_strkey.as_str()));
     }
 
     // ── install_toolset_from_path ───────────────────────────────────────────────
@@ -2103,7 +2090,7 @@ mod tests {
         let pkg_dir = toolsets_root.join("my-toolset");
         std::os::unix::fs::symlink(&real_target, &pkg_dir).unwrap();
 
-        // Write a valid pin inside the package dir (via the symlink — we need the pin
+        // Write a valid pin inside the package dir (via the symlink; we need the pin
         // to be readable so read_pin returns Some).
         let record = pin::ToolsetPinRecord {
             package: "my-toolset".to_owned(),
@@ -2114,7 +2101,7 @@ mod tests {
             capabilities: stellar_agent_toolsets::CapabilitySet::empty(),
             allowed_tools: vec![],
             toolset_md_shasum: "c".repeat(64),
-            install_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            install_id: "a".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
         };
         // Write pin via the symlink so read_pin can find it.
         pin::write_pin_atomic(&record, &toolsets_root, &test_pin_key()).unwrap();
@@ -2125,7 +2112,7 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.package, "my-toolset");
 
-        // Now uninstall — should fail because the toolset directory IS a symlink.
+        // Now uninstall: should fail because the toolset directory IS a symlink.
         let err = uninstall_locked("my-toolset", &toolsets_root).unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::PinRecordMalformed { .. }),

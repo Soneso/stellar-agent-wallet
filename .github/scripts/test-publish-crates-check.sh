@@ -160,14 +160,14 @@ entries = {
 }
 pathlib.Path(sys.argv[3]).write_text(entries[case])
 for package in metadata["packages"]:
-    if package["name"] == "stellar-agent-sep45":
+    if package["name"] == "stellar-agent-toolsets-install":
         package["manifest_path"] = sys.argv[3]
 json.dump(metadata, open(sys.argv[2], "w"))
 PYCASE
   case "$spec" in
     dev|earlier) check_case "$spec dependency allowed" pass "$SCRIPT" "$MATCH" stub ;;
-    later) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-sep45 depends on stellar-agent-sep43" stub ;;
-    *) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-sep45 depends on stellar-agent-network" stub ;;
+    later) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-toolsets-install depends on stellar-agent-sep43" stub ;;
+    *) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-toolsets-install depends on stellar-agent-network" stub ;;
   esac
 done
 

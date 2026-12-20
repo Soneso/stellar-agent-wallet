@@ -20,6 +20,7 @@
 
 mod common;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use serde_json::json;
 use stellar_agent_network::signing::Signer;
@@ -36,6 +37,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const FEE_PER_OP: u32 = 100;
+const TEST_SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The funder and channel accounts, each derived from the seed of the key that
@@ -65,7 +67,7 @@ async fn init_pool_n0_returns_size_out_of_range() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -106,7 +108,7 @@ async fn init_pool_n_exceeds_max_returns_size_out_of_range() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -136,7 +138,7 @@ async fn init_pool_signers_len_mismatch_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -167,7 +169,7 @@ async fn init_pool_indices_len_mismatch_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -308,7 +310,7 @@ async fn init_pool_n2_success_submits_valid_sandwich() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -446,7 +448,7 @@ async fn init_pool_n1_success_single_channel() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -514,7 +516,7 @@ async fn init_pool_rpc_error_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -556,7 +558,7 @@ async fn init_pool_invalid_channel_strkey_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -611,7 +613,7 @@ async fn timed_out_initialization_is_recorded_and_reconcilable() {
     let client = StellarRpcClient::new(&rpc.uri()).unwrap();
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
         funder_strkey: FUNDER_KEY.as_str(),
         funder_sequence: 100,
         funder_signer: &funder,
@@ -750,7 +752,7 @@ async fn submitted_fee(n: u8, fee_per_op: u32) -> u32 {
     let funder_signer = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
         funder_sequence: 700,
@@ -800,7 +802,7 @@ async fn init_pool_fee_overflow_refuses_before_any_request() {
         let funder_signer = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
         let params = InitParams {
             attempt: 0,
-            timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+            timeout: TEST_SUBMIT_TIMEOUT,
             recorder: &task_recording.recorder(),
             funder_strkey: FUNDER_KEY.as_str(),
             funder_sequence: 700,

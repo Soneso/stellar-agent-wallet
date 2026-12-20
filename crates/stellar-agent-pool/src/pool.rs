@@ -1,4 +1,4 @@
-//! `ChannelPool`, `Channel`, and `ChannelLease` — the pool's runtime state.
+//! `ChannelPool`, `Channel`, and `ChannelLease`: the pool's runtime state.
 //!
 //! The pool holds an `Arc<Mutex<PoolState>>` that tracks per-channel runtime
 //! state: sequence number and free/in-flight status.  The lock is a
@@ -19,10 +19,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::config::{PoolChannelRecord, PoolConfig};
-// Internal alias for readability within this module.
+use stellar_agent_core::profile::schema::PoolChannelRecord;
+
 use crate::error::PoolError;
+// Internal alias for readability within this module.
 use PoolChannelRecord as ChannelRecord;
+
+/// Validates that `size` is within [`ChannelPool::MIN_SIZE`]..=[`ChannelPool::MAX_SIZE`].
+pub(crate) fn validate_pool_size(size: usize) -> Result<(), PoolError> {
+    if !(ChannelPool::MIN_SIZE..=ChannelPool::MAX_SIZE).contains(&size) {
+        return Err(PoolError::SizeOutOfRange);
+    }
+    Ok(())
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ChannelStatus
@@ -30,7 +39,7 @@ use PoolChannelRecord as ChannelRecord;
 
 /// Runtime status of a single channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChannelStatus {
+enum ChannelStatus {
     /// The channel is available for allocation.
     Free,
     /// The channel has been allocated to an in-flight submission.
@@ -43,16 +52,16 @@ pub(crate) enum ChannelStatus {
 
 /// Internal per-channel runtime state (behind the pool lock).
 #[derive(Debug, Clone)]
-pub(crate) struct ChannelEntry {
+struct ChannelEntry {
     /// BIP-44 derivation index for this channel (`m/44'/148'/index'`).
-    pub(crate) index: u32,
+    index: u32,
     /// The `G...` Stellar strkey (cached from config; no secret).
-    pub(crate) public_key: String,
+    public_key: String,
     /// Cached on-chain sequence number (incremented locally on success;
     /// re-fetched on `tx_bad_seq`).
-    pub(crate) sequence_number: i64,
+    sequence_number: i64,
     /// Current runtime status.
-    pub(crate) status: ChannelStatus,
+    status: ChannelStatus,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -64,27 +73,9 @@ pub(crate) struct ChannelEntry {
 /// Never accessed without the mutex.  All mutations happen inside a sync lock
 /// guard that is dropped before any `await`.
 #[derive(Debug)]
-pub(crate) struct PoolState {
+struct PoolState {
     /// Per-channel runtime entries, in derivation-index order.
-    pub(crate) channels: Vec<ChannelEntry>,
-}
-
-impl PoolState {
-    /// Returns the number of channels currently free.
-    pub(crate) fn free_count(&self) -> usize {
-        self.channels
-            .iter()
-            .filter(|c| c.status == ChannelStatus::Free)
-            .count()
-    }
-
-    /// Returns the number of channels currently in-flight.
-    pub(crate) fn in_flight_count(&self) -> usize {
-        self.channels
-            .iter()
-            .filter(|c| c.status == ChannelStatus::InFlight)
-            .count()
-    }
+    channels: Vec<ChannelEntry>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -99,19 +90,19 @@ impl PoolState {
 ///
 /// # Invariant
 ///
-/// A lease MUST be returned via [`ChannelPool::release`] — not dropped
-/// silently — so the channel transitions back to `Free` and the pool
+/// A lease MUST be returned via [`ChannelPool::release`] (not dropped
+/// silently), so the channel transitions back to `Free` and the pool
 /// accounting stays correct.  Dropping without releasing leaves the channel
 /// permanently `InFlight`.
 #[derive(Debug)]
 pub struct ChannelLease {
     /// BIP-44 derivation index.
-    pub(crate) index: u32,
+    index: u32,
     /// `G...` public key strkey.
-    pub(crate) public_key: String,
+    public_key: String,
     /// Cached sequence number at the time of acquisition.
     /// The caller uses this as the transaction `seq_num` field.
-    pub(crate) sequence_number: i64,
+    sequence_number: i64,
 }
 
 impl ChannelLease {
@@ -209,7 +200,7 @@ pub struct ChannelPool {
 
 impl ChannelPool {
     /// The minimum valid pool size.
-    pub const MIN_SIZE: usize = 1;
+    const MIN_SIZE: usize = 1;
 
     /// The maximum valid pool size.
     ///
@@ -222,51 +213,6 @@ impl ChannelPool {
     /// Note: the 100-op classic-tx limit (N×3 ≤ 100 → N ≤ 33) is the looser
     /// bound; the 20-signature `VecM` cap is the binding constraint.
     pub const MAX_SIZE: usize = 19;
-
-    /// Constructs a new `ChannelPool` from a `PoolConfig` and a slice of
-    /// per-channel sequence numbers (one per channel, in order).
-    ///
-    /// This is the post-init or post-refresh construction path.  The caller
-    /// must supply an up-to-date sequence number for each channel (fetched
-    /// via `fetch_account`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PoolError::SizeOutOfRange`] if `config.pool_size` is outside
-    /// `1..=19`, or if `config.channels.len()` does not equal `config.pool_size`.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    pub fn from_config(config: &PoolConfig, sequence_numbers: &[i64]) -> Result<Self, PoolError> {
-        let pool_size = config.pool_size;
-        if !(Self::MIN_SIZE..=Self::MAX_SIZE).contains(&pool_size) {
-            return Err(PoolError::SizeOutOfRange);
-        }
-        if config.channels.len() != pool_size || sequence_numbers.len() != pool_size {
-            return Err(PoolError::InitFailed {
-                detail: "config.channels and sequence_numbers must each hold pool_size entries"
-                    .to_owned(),
-            });
-        }
-
-        let entries: Vec<ChannelEntry> = config
-            .channels
-            .iter()
-            .zip(sequence_numbers.iter().copied())
-            .map(|(rec, seq)| ChannelEntry {
-                index: rec.index,
-                public_key: rec.public_key.clone(),
-                sequence_number: seq,
-                status: ChannelStatus::Free,
-            })
-            .collect();
-
-        Ok(Self {
-            state: Arc::new(Mutex::new(PoolState { channels: entries })),
-            pool_size,
-        })
-    }
 
     /// Constructs a `ChannelPool` from a vec of pre-built `ChannelRecord`s
     /// and their sequence numbers.
@@ -288,9 +234,7 @@ impl ChannelPool {
         sequence_numbers: Vec<i64>,
     ) -> Result<Self, PoolError> {
         let pool_size = channels.len();
-        if !(Self::MIN_SIZE..=Self::MAX_SIZE).contains(&pool_size) {
-            return Err(PoolError::SizeOutOfRange);
-        }
+        validate_pool_size(pool_size)?;
         if sequence_numbers.len() != pool_size {
             return Err(PoolError::InitFailed {
                 detail: format!(
@@ -318,67 +262,6 @@ impl ChannelPool {
         })
     }
 
-    /// Total number of channels in this pool.
-    #[must_use]
-    pub fn pool_size(&self) -> usize {
-        self.pool_size
-    }
-
-    /// Returns the number of channels currently free.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
-    #[must_use]
-    pub fn free_count(&self) -> usize {
-        // SAFETY: lock poisoning can only occur if a panic happened while
-        // holding the lock; pool code does not panic while holding the lock.
-        // If the lock is poisoned we recover the guard — the state is still
-        // valid for reading.
-        #[allow(clippy::expect_used)]
-        self.state.lock().expect("pool lock poisoned").free_count()
-    }
-
-    /// Returns the number of channels currently in-flight.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
-    #[must_use]
-    pub fn in_flight_count(&self) -> usize {
-        #[allow(clippy::expect_used)]
-        self.state
-            .lock()
-            .expect("pool lock poisoned")
-            .in_flight_count()
-    }
-
-    /// Returns a snapshot of all channels (index, public_key, seq, status).
-    ///
-    /// Used by `pool list` to display current channel state.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
-    #[must_use]
-    pub fn channel_snapshot(&self) -> Vec<ChannelSnapshot> {
-        #[allow(clippy::expect_used)]
-        let state = self.state.lock().expect("pool lock poisoned");
-        state
-            .channels
-            .iter()
-            .map(|c| ChannelSnapshot {
-                index: c.index,
-                public_key: c.public_key.clone(),
-                sequence_number: c.sequence_number,
-                in_flight: c.status == ChannelStatus::InFlight,
-            })
-            .collect()
-    }
-
     /// Acquires a free channel, returning a [`ChannelLease`].
     ///
     /// The channel is marked `InFlight` while the lease is held.  The caller
@@ -390,9 +273,6 @@ impl ChannelPool {
     /// # Errors
     ///
     /// Returns [`PoolError::PoolExhausted`] if no free channel is available.
-    /// Returns [`PoolError::NotInitialised`] as a fail-closed defensive guard
-    /// if the pool was somehow constructed with zero channels (an invariant the
-    /// public constructors enforce via `SizeOutOfRange`).
     ///
     /// # Panics
     ///
@@ -403,21 +283,13 @@ impl ChannelPool {
     ///
     /// ```no_run
     /// # use stellar_agent_pool::pool::ChannelPool;
-    /// # use stellar_agent_pool::{ChannelRecord, PoolConfig};
+    /// # use stellar_agent_pool::ChannelRecord;
     /// # let channels = vec![ChannelRecord::new(1, "GABC...XYZ")];
     /// # let pool = ChannelPool::from_records(channels, vec![100]).unwrap();
     /// let lease = pool.acquire().unwrap();
     /// // ... submit transaction using lease.public_key() and lease.sequence_number() ...
     /// ```
     pub fn acquire(&self) -> Result<ChannelLease, PoolError> {
-        // Fail-closed guard: public constructors reject pool_size == 0 via
-        // SizeOutOfRange, so this branch is not reachable through the public API.
-        // It is retained as a release-build defensive invariant.
-        if self.pool_size == 0 {
-            return Err(PoolError::NotInitialised);
-        }
-
-        // Lock, inspect, mutate, unlock — never hold across await.
         #[allow(clippy::expect_used)]
         let mut state = self.state.lock().expect("pool lock poisoned");
         let entry = state
@@ -497,8 +369,9 @@ impl ChannelPool {
                     if let Some(seq) = fresh_sequence {
                         channel.sequence_number = seq;
                     }
-                    // Either way, free the channel; the sequence may be stale
-                    // but will be reconciled before the next submission.
+                    // Free the channel; when `fresh_sequence` is None, the
+                    // caller supplies a fresh sequence via `update_sequence` or
+                    // calls `allocator::release`, which re-fetches immediately.
                     channel.status = ChannelStatus::Free;
                 }
                 TerminalOutcome::Failed => {
@@ -535,22 +408,4 @@ impl ChannelPool {
             channel.sequence_number = fresh_sequence;
         }
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ChannelSnapshot (display output)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A snapshot of a single channel's current state (for display / JSON output).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct ChannelSnapshot {
-    /// BIP-44 derivation index.
-    pub index: u32,
-    /// `G...` Stellar strkey.
-    pub public_key: String,
-    /// Cached sequence number.
-    pub sequence_number: i64,
-    /// Whether this channel is currently in-flight.
-    pub in_flight: bool,
 }

@@ -1205,12 +1205,12 @@ async fn assert_defi_gates_refuse(fixture: &Cap85Fixture, resolved: &[u8; 32]) {
     }
 
     match verify_defindex_vault_wasm(&fixture.proxy, &rpc, None).await {
-        Err(DefindexPinError::ExternalRef {
-            owner_redacted,
-            tag,
-        }) => {
-            assert_eq!(owner_redacted, beacon_redacted);
-            assert_eq!(tag, TAG);
+        Err(err @ DefindexPinError::ExternalRef) => {
+            assert_eq!(
+                err.to_string(),
+                "vault_address must identify a DeFindex vault with immutable supported code; \
+                 choose a vault without an external executable reference."
+            );
         }
         other => panic!("expected DefindexPinError::ExternalRef; got {other:?}"),
     }

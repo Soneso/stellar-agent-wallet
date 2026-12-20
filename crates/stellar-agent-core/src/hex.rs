@@ -62,6 +62,50 @@ pub fn encode(bytes: &[u8]) -> String {
         })
 }
 
+/// Decodes a 64-byte ASCII hex literal into 32 bytes at compile time.
+///
+/// Accepts both lowercase and uppercase ASCII hex digits. Intended for
+/// compile-time constant hashes such as pinned contract WASM hashes.
+///
+/// # Panics
+///
+/// Panics (causing a compile error in `const` evaluation) if `hex.len() != 64`
+/// or if any byte is not an ASCII hexadecimal digit.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::hex::decode_hex32_const;
+///
+/// const ZERO: [u8; 32] =
+///     decode_hex32_const(b"0000000000000000000000000000000000000000000000000000000000000000");
+/// assert_eq!(ZERO, [0u8; 32]);
+/// ```
+#[must_use]
+#[allow(
+    clippy::panic,
+    reason = "const-eval assertion on compile-time 64-byte hex literals"
+)]
+pub const fn decode_hex32_const(hex: &[u8]) -> [u8; 32] {
+    assert!(
+        hex.len() == SHA256_HEX_LEN,
+        "expected 64 hex chars for 32 bytes"
+    );
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let Some(hi) = char_to_nibble(hex[i * 2]) else {
+            panic!("invalid hex nibble in compile-time hex literal");
+        };
+        let Some(lo) = char_to_nibble(hex[i * 2 + 1]) else {
+            panic!("invalid hex nibble in compile-time hex literal");
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
 /// Decodes a 64-byte ASCII hex string into 32 bytes.
 ///
 /// Accepts both lowercase and uppercase ASCII hex digits.
@@ -188,7 +232,7 @@ pub fn redact_hex_first8_last8(hex: &str) -> String {
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
-fn char_to_nibble(b: u8) -> Option<u8> {
+const fn char_to_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -226,6 +270,29 @@ mod tests {
     fn encode_all_zeros_32_bytes() {
         let expected = "0".repeat(64);
         assert_eq!(encode(&[0u8; 32]), expected);
+    }
+
+    #[test]
+    fn decode_hex32_const_decodes_known_vector_and_case() {
+        const LOWER: [u8; 32] =
+            decode_hex32_const(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        const UPPER: [u8; 32] =
+            decode_hex32_const(b"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+        assert_eq!(LOWER, UPPER);
+        assert_eq!(LOWER[..8], [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected 64 hex chars")]
+    fn decode_hex32_const_panics_on_wrong_length() {
+        let _ = decode_hex32_const(b"00");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid hex nibble")]
+    fn decode_hex32_const_panics_on_invalid_nibble() {
+        let _ =
+            decode_hex32_const(b"zz00000000000000000000000000000000000000000000000000000000000000");
     }
 
     #[test]

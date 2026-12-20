@@ -4543,7 +4543,7 @@ mod tests {
             server.set_toolset_pin_key_for_test(pin_key());
             server.set_grant_store_path_for_test(grants.clone());
         }
-        let resolved = stellar_agent_toolsets_runtime::resolve_toolset_sign_payment_gated(
+        let resolved = stellar_agent_toolsets_runtime::resolve_toolset_gated(
             &stellar_agent_toolsets_runtime::GatedInvokeParams {
                 toolset_name: "rule-race",
                 action: "stellar_rule_create_commit",

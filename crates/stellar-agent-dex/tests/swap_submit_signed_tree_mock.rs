@@ -198,7 +198,6 @@ async fn swap(
     );
     let signer = CountingSigner::new(SEED);
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &pin,
         &rpc,
         Some(&signer),

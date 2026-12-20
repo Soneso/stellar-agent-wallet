@@ -45,17 +45,14 @@
 #![deny(missing_docs)]
 
 pub mod allocator;
-pub mod config;
 pub mod derive;
 pub mod error;
 pub mod init;
 pub mod pool;
 pub mod submit;
 
-// Re-export the core types from config (which re-exports from stellar-agent-core).
-pub use config::{PoolChannelRecord, PoolConfig};
 pub use error::PoolError;
-pub use pool::{ChannelLease, ChannelPool, ChannelSnapshot, TerminalOutcome};
+pub use pool::{ChannelLease, ChannelPool, TerminalOutcome};
 /// Alias: `ChannelRecord` is `PoolChannelRecord` (the same type from core).
 ///
 /// Type identity: both refer to the same `stellar_agent_core::profile::schema::PoolChannelRecord`.
