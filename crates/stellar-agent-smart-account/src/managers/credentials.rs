@@ -565,8 +565,6 @@ pub enum CredentialsError {
     /// `verify_pinned_policy_against_chain`:
     /// - `SaError::VerifierHashDrift`: live verifier wasm hash differs from pin.
     /// - `SaError::PolicyHashDrift`: live policy wasm hash differs from pin.
-    /// - `SaError::NetworkRpcDivergence`: RPCs disagreed before drift check ran.
-    /// - `SaError::AuditLog`: audit-log integrity violation during pin read.
     ///
     /// The WebAuthn ceremony is aborted BEFORE any `bridge_local_addr` I/O.
     /// The audit log emits `SaVerifierHashDrift` / `SaPolicyHashDrift` BEFORE
@@ -603,8 +601,10 @@ pub enum CredentialsError {
     /// chain. It carries `SaError::PinnedVerifierAbsent` too, the refusal of
     /// a rule holding a live `External` signer whose pin record pins no
     /// verifier, and `SaError::WasmPinIncomplete`, the refusal of a rule
-    /// whose pin record holds eight-byte hash prefixes. No drift row is
-    /// written for any of them.
+    /// whose pin record holds eight-byte hash prefixes. It carries
+    /// `SaError::NetworkRpcDivergence` when the RPCs disagree before the
+    /// drift check runs, and `SaError::AuditLog` on an audit-log integrity
+    /// violation during the pin read. No drift row is written for any of them.
     ///
     /// The WebAuthn ceremony is aborted (fail-closed) BEFORE any bridge I/O.
     /// No `SaVerifierHashDrift` / `SaPolicyHashDrift` audit row is emitted
