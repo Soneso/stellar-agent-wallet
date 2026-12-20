@@ -665,21 +665,13 @@ async fn simulate_prepare_sign_submit(
         // `sendTransaction` errors (including TxBadSeq and TxBadAuth) arrive as
         // `SubmissionError::TxMalformed`; confirmed `FAILED` TxBadSeq answers
         // map to `SubmissionError::SequenceNumberStale`. Audited deployers map
-        // `TxMalformed` to phase "submit" on both steps and also map
-        // `SequenceNumberStale` to "submit" on upload, while deploy falls
-        // through to "deploy". Timelock keeps every error on the step's phase.
+        // both `TxMalformed` and `SequenceNumberStale` to phase "submit" on
+        // both steps. Timelock keeps every error on the step's phase.
         let reason = e.to_string();
         let phase = if params.profile.classify_submit_errors {
-            match (params.step, &e) {
-                (
-                    TxStep::Upload,
-                    WalletError::Submission(
-                        SubmissionError::TxMalformed { .. } | SubmissionError::SequenceNumberStale,
-                    ),
-                )
-                | (
-                    TxStep::Deploy { .. },
-                    WalletError::Submission(SubmissionError::TxMalformed { .. }),
+            match &e {
+                WalletError::Submission(
+                    SubmissionError::TxMalformed { .. } | SubmissionError::SequenceNumberStale,
                 ) => "submit",
                 _ => step_label,
             }
@@ -1487,6 +1479,140 @@ mod tests {
                         "{kind:?} must not write into {slot:?}'s slot"
                     );
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_sequence_reports_submit_phase() {
+        use stellar_agent_core::error::{SubmissionError, WalletError};
+        use stellar_xdr::{TransactionResult, TransactionResultExt, TransactionResultResult};
+
+        let stale = TransactionResult {
+            fee_charged: 100,
+            result: TransactionResultResult::TxBadSeq,
+            ext: TransactionResultExt::V0,
+        }
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let server = wiremock::MockServer::start().await;
+        mount_deploy_rpc_mock(
+            &server,
+            DeployRpcMockConfig {
+                wasm_on_chain: false,
+                contract_data: MockContractDataBehavior::Empty,
+                simulate: MockSimBehavior::Normal {
+                    busy: 0,
+                    delayed: false,
+                    auth_b64: None,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+                send: MockSendBehavior::PendingThenFailed { result_xdr: stale },
+            },
+        )
+        .await;
+
+        let deployer = DeployerKeypair::from_signer(
+            "counting".to_owned(),
+            Box::new(CountingSigner::new([0x61; 32])),
+        );
+        let deployer_pubkey = deployer.deployer_pubkey().await.unwrap();
+        let timeout = Duration::from_secs(5);
+        let clients = DeployClients::new(&server.uri(), timeout).unwrap();
+        let wasm = b"\0asm\x01\0\0\0";
+        let wasm_hash_bytes = [0xAA; 32];
+        let wasm_hash_hex = "aa".repeat(32);
+        let salt_hex = "bb".repeat(32);
+
+        let cases = [
+            (
+                "smart_account",
+                DeployTxProfile::SMART_ACCOUNT,
+                "submit",
+                "submit",
+            ),
+            ("timelock", DeployTxProfile::TIMELOCK, "upload", "deploy"),
+            (
+                "singleton",
+                DeployTxProfile::singleton(DeployLogSink::Ed25519Verifier),
+                "submit",
+                "submit",
+            ),
+        ];
+        for (name, profile, upload_phase, deploy_phase) in cases {
+            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+            let err = ensure_wasm_uploaded(
+                &mut acct,
+                UploadWasmParams {
+                    profile,
+                    clients: &clients,
+                    deployer: &deployer,
+                    deployer_pubkey: &deployer_pubkey,
+                    network_passphrase: TESTNET_PASSPHRASE,
+                    timeout,
+                    base_fee: 100,
+                    wasm,
+                    wasm_hash_bytes,
+                    wasm_hash_hex: &wasm_hash_hex,
+                },
+            )
+            .await
+            .err()
+            .expect("a stale upload sequence must fail");
+            match err {
+                SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                } => {
+                    assert_eq!(phase, upload_phase, "{name}: upload phase");
+                    assert_eq!(
+                        redacted_reason,
+                        format!(
+                            "upload submission failed: {}",
+                            WalletError::Submission(SubmissionError::SequenceNumberStale)
+                        ),
+                        "{name}: upload reason {redacted_reason}"
+                    );
+                }
+                other => panic!("{name}: upload error {other:?}"),
+            }
+
+            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+            let err = execute_create_contract_v2(
+                &mut acct,
+                CreateContractParams {
+                    profile,
+                    clients: &clients,
+                    deployer: &deployer,
+                    deployer_pubkey: &deployer_pubkey,
+                    network_passphrase: TESTNET_PASSPHRASE,
+                    timeout,
+                    base_fee: 100,
+                    salt: [0xBB; 32],
+                    salt_hex: &salt_hex,
+                    wasm_hash_bytes,
+                    wasm_hash_hex: &wasm_hash_hex,
+                    constructor_args: VecM::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+            match err {
+                SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                } => {
+                    assert_eq!(phase, deploy_phase, "{name}: deploy phase");
+                    assert_eq!(
+                        redacted_reason,
+                        format!(
+                            "deploy submission failed: {}",
+                            WalletError::Submission(SubmissionError::SequenceNumberStale)
+                        ),
+                        "{name}: deploy reason {redacted_reason}"
+                    );
+                }
+                other => panic!("{name}: deploy error {other:?}"),
             }
         }
     }

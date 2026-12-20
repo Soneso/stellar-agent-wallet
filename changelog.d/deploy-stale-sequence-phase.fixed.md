@@ -1,0 +1,1 @@
+- Report a deployment whose upload or contract creation transaction the network confirms as failed with a stale sequence number in phase `submit` on both steps, for `stellar-agent accounts deploy-c` and the `smart-account deploy-*` commands. Previously, the contract creation step reported phase `deploy`. Thanks to @ADAMAMZAR.

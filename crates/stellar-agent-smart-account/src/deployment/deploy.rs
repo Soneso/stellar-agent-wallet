@@ -1078,6 +1078,11 @@ pub(crate) mod tests {
 
     pub(crate) enum MockSendBehavior {
         Pending,
+        /// `sendTransaction` answers `PENDING`, then `getTransaction` answers
+        /// `FAILED` with this base64 `TransactionResult`.
+        PendingThenFailed {
+            result_xdr: String,
+        },
         ErrorResult {
             error_result_xdr: String,
             sent_tx: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -1220,7 +1225,8 @@ pub(crate) mod tests {
                         }),
                     },
                     "sendTransaction" => match &config.send {
-                        MockSendBehavior::Pending => serde_json::json!({
+                        MockSendBehavior::Pending
+                        | MockSendBehavior::PendingThenFailed { .. } => serde_json::json!({
                             "status": "PENDING",
                             "hash": stellar_agent_test_support::send_transaction_hash_hex(
                                 &body,
@@ -1246,15 +1252,27 @@ pub(crate) mod tests {
                             })
                         }
                     },
-                    "getTransaction" => serde_json::json!({
-                        "status": "SUCCESS",
-                        "latestLedger": 1001,
-                        "latestLedgerCloseTime": "1234567890",
-                        "oldestLedger": 1,
-                        "oldestLedgerCloseTime": "1234000000",
-                        "createdAt": "1234567890",
-                        "ledger": 1001
-                    }),
+                    "getTransaction" => match &config.send {
+                        MockSendBehavior::PendingThenFailed { result_xdr } => serde_json::json!({
+                            "status": "FAILED",
+                            "latestLedger": 1001,
+                            "latestLedgerCloseTime": "1234567890",
+                            "oldestLedger": 1,
+                            "oldestLedgerCloseTime": "1234000000",
+                            "createdAt": "1234567890",
+                            "ledger": 1001,
+                            "resultXdr": result_xdr
+                        }),
+                        _ => serde_json::json!({
+                            "status": "SUCCESS",
+                            "latestLedger": 1001,
+                            "latestLedgerCloseTime": "1234567890",
+                            "oldestLedger": 1,
+                            "oldestLedgerCloseTime": "1234000000",
+                            "createdAt": "1234567890",
+                            "ledger": 1001
+                        }),
+                    },
                     other => panic!("unexpected method {other}"),
                 };
                 let response = wiremock::ResponseTemplate::new(200).set_body_json(

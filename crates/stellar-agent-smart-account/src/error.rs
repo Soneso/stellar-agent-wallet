@@ -999,8 +999,10 @@ pub enum SaError {
     /// - `"constructor"`: constructor-arg `ScVal` encoding or on-chain
     ///   `__constructor` execution failures.
     /// - `"submit"`: `send_transaction` / submission-layer failures, including the
-    ///   `TxBadSeq` sequence-race case (Debug-formatted `TransactionResultCode`
-    ///   variant in `SubmissionError::TxMalformed::detail`).
+    ///   `TxBadSeq` sequence-race case: rejected at `sendTransaction`
+    ///   (Debug-formatted `TransactionResultCode` variant in
+    ///   `SubmissionError::TxMalformed::detail`) or confirmed `FAILED` by
+    ///   `getTransaction` (`SubmissionError::SequenceNumberStale`).
     /// - `"post_deploy_verification"`: `verify_post_deploy_wasm_hash` helper
     ///   outcomes (nine call sites: `get_ledger_entries`-rpc-failure,
     ///   panic-insulation, no-entry, non-`ContractData`, non-`ContractInstance`,
