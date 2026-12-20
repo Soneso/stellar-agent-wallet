@@ -77,7 +77,7 @@ pub use deploy_webauthn_verifier::{
 /// call site already returns for other failures at that stage, so a budget
 /// timeout classifies identically to any other failure there (see
 /// `map_sa_invocation_result`). `phase` MUST be one of `ALL_EMITTED_PHASES`.
-pub(crate) fn map_budget_elapsed(
+fn map_budget_elapsed(
     elapsed: stellar_agent_core::rpc_budget::SequentialRpcBudgetElapsed,
     phase: &'static str,
 ) -> crate::SaError {

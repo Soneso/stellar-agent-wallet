@@ -60,18 +60,18 @@ use crate::SaError;
 use crate::error::{SimulationDivergenceSubCode, pin_check_reason};
 use crate::managers::auth_entry::{
     AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
-    bound_pre_submit_stage, build_authorization_entry_with_sub_invocations,
-    collect_mixed_signer_entries_within_budget, complete_authorization_entry_within_budget,
+    bound_pre_submit_stage, build_and_sign_delegated_g_key_entry,
+    build_authorization_entry_with_sub_invocations, collect_external_ed25519_entries_within_budget,
+    complete_authorization_entry_within_budget, resimulate_with_signed_auth,
 };
 use crate::managers::authorization::{
     QuorumFailure, plan_quorum_signatures_within_budget, sign_quorum_plan_within_budget,
 };
 use crate::managers::rules::{
-    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_and_sign_delegated_g_key_entry,
-    build_signed_invoke_envelope, chain_id_fingerprint, check_rule_not_expired_standalone,
-    fingerprint_invocation, fingerprint_invocation_nodes, locate_smart_account_auth_entry,
-    parse_c_strkey_to_smart_account, parse_min_resource_fee, passphrase_fingerprint,
-    resimulate_with_signed_auth, scaddress_to_strkey, validate_latest_ledger,
+    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_signed_invoke_envelope,
+    chain_id_fingerprint, check_rule_not_expired_standalone, fingerprint_invocation,
+    fingerprint_invocation_nodes, locate_smart_account_auth_entry, parse_c_strkey_to_smart_account,
+    parse_min_resource_fee, passphrase_fingerprint, scaddress_to_strkey, validate_latest_ledger,
 };
 use crate::managers::signers::{
     BorrowedRuleLocks, RuleLockGuard, SignersManager, V1Handling, find_rule_guard,
@@ -165,8 +165,8 @@ pub struct MulticallCheck {
 /// `None`. An External-Ed25519 signer authenticates entirely inside the
 /// `VerifierClient::verify` WASM-to-WASM call (`storage.rs:341-350`, SHA
 /// `a9c4216`) and therefore needs no G-key sub-entry: [`submit_signed_invoke`]
-/// routes to the crate-internal `collect_mixed_signer_entries` mixed-signer
-/// collector with a single `MixedSignerKind::ExternalEd25519` descriptor
+/// routes to the crate-internal `collect_external_ed25519_entries`
+/// collector with a single `ExternalEd25519Signer` descriptor
 /// instead of calling `complete_authorization_entry` +
 /// `build_and_sign_delegated_g_key_entry`.
 ///
@@ -618,18 +618,20 @@ pub struct SubmitInvokeResult {
 // SubmitInvokeArgs
 // ─────────────────────────────────────────────────────────────────────────────
 
+const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
+
 /// Arguments for [`submit_signed_invoke`].
 ///
 /// Carries all inputs required by the seven-stage signed-invoke flow. The
 /// `required_checks` field enforces that callers declare any check the
 /// host-function shape demands; the free function refuses with
 /// [`SaError::SubmitCheckMissing`] if a declared check is `None`.
+/// Construct via the generated `SubmitInvokeArgs::builder()` associated
+/// function.
 ///
-/// The `horizon_check`, `expiry_check`, and `multicall_check` fields are
-/// `pub(crate)` because they carry internal orchestration types that are not
-/// part of the public API.  External callers leave these fields at their
-/// default (`None`); the builder does not expose setters for `pub(crate)`
-/// fields to external compilation units.
+/// The private `horizon_check`, `expiry_check`, `rule_locks`, and
+/// `expected_return` fields have `pub(crate)` builder setters for internal
+/// orchestration. External callers leave them at their default (`None`).
 ///
 /// # Caller convention
 ///
@@ -662,13 +664,6 @@ pub struct SubmitInvokeResult {
 ///   declares the router's transfer of the input token, the DeFindex deposit
 ///   one transfer per vault asset to the vault, and the multicall submit its
 ///   bundle entries as calls.
-const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
-
-/// Arguments for [`submit_signed_invoke`].
-///
-/// Carries all inputs required by the seven-stage signed-invoke flow.
-/// Construct via the generated `SubmitInvokeArgs::builder()` associated
-/// function.
 #[derive(bon::Builder)]
 #[non_exhaustive]
 pub struct SubmitInvokeArgs<'a> {
@@ -793,10 +788,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair.
     /// `rules.rs` install + update callers supply this; all others pass `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`HorizonCheck`] is an
+    /// The setter is `pub(crate)` because [`HorizonCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) horizon_check: Option<HorizonCheck>,
+    horizon_check: Option<HorizonCheck>,
 
     /// Pre-submission rule expiry check.
     ///
@@ -804,10 +799,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair. Signing-path methods that consume a
     /// `rule_id` supply this; install path passes `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`ExpiryCheck`] is an
+    /// The setter is `pub(crate)` because [`ExpiryCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expiry_check: Option<ExpiryCheck>,
+    expiry_check: Option<ExpiryCheck>,
 
     /// Multicall bundle check. `None` for single-invocation callers.
     pub multicall_check: Option<MulticallCheck>,
@@ -845,7 +840,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// G-key path).
     ///
     /// When `Some`, `submit_signed_invoke`'s single-signer branch routes to
-    /// the crate-internal `collect_mixed_signer_entries` mixed-signer
+    /// the crate-internal `collect_external_ed25519_entries`
     /// collector with a single `ExternalEd25519` descriptor instead of
     /// calling `complete_authorization_entry` +
     /// `build_and_sign_delegated_g_key_entry`; see [`Ed25519RuleSigner`] for
@@ -896,10 +891,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// the locks to the caller. A context without a `pin_check` is refused at
     /// stage `"rule_locks_without_pin_check"`.
     ///
-    /// Field and setter are `pub(crate)`: a context is built only by the
+    /// The setter is `pub(crate)`: a context is built only by the
     /// signers manager, from the guards of one lock acquisition.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
+    rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
 
     /// The shape the simulated return value must have; see
     /// [`ExpectedReturn`].
@@ -909,10 +904,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// [`SaError::DeploymentFailed`] at phase `simulate`, and nothing is
     /// signed or sent. `None` checks nothing.
     ///
-    /// Field and setter are `pub(crate)`: the callers that read an id from
+    /// The setter is `pub(crate)`: the callers that read an id from
     /// the return value are the crate's own managers.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expected_return: Option<ExpectedReturn>,
+    expected_return: Option<ExpectedReturn>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1574,19 +1569,17 @@ pub async fn submit_signed_invoke(
                 verifier,
             }
         } else {
-            use rand_core::RngCore as _;
-            let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
             let root = crate::managers::auth_entry::delegated_g_key_invocation(
                 &auth_scaddr,
                 &partial.auth_digest,
             )?;
-            let address = ScAddress::Account(stellar_xdr::AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(source_pubkey.0)),
-            ));
-            subjects.push(
-                IntentSubject::account_key(&address, nonce, signature_expiration_ledger, &root)
-                    .map_err(|field| SaError::IntentBindingMismatch { field })?,
-            );
+            let (nonce, subject) = crate::managers::auth_entry::plan_delegated_g_key_subject(
+                &source_pubkey.0,
+                &root,
+                signature_expiration_ledger,
+            )
+            .map_err(|field| SaError::IntentBindingMismatch { field })?;
+            subjects.push(subject);
             SigningPlan::SingleDelegated {
                 checked: checked_rules,
                 partial,
@@ -1639,18 +1632,15 @@ pub async fn submit_signed_invoke(
                 signer,
                 verifier,
             } => {
-                let mixed_signers = [crate::managers::auth_entry::MixedSigner {
+                let mixed_signers = [crate::managers::auth_entry::ExternalEd25519Signer {
                     signer,
-                    kind: crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 {
-                        verifier: verifier.clone(),
-                    },
+                    verifier: verifier.clone(),
                 }];
-                collect_mixed_signer_entries_within_budget(
+                collect_external_ed25519_entries_within_budget(
                     &gate,
                     checked,
                     partial,
                     &mixed_signers,
-                    signature_expiration_ledger,
                     args.network_passphrase,
                     Some(pre_submit_budget),
                 )
@@ -2320,7 +2310,7 @@ fn transfer_call(function: &SorobanAuthorizedFunction) -> Option<TransferCall<'_
         token: &call.contract_address,
         from,
         to,
-        amount: (i128::from(amount.hi) << 64) | i128::from(amount.lo),
+        amount: crate::managers::spending_limit_data::i128_from_parts(amount),
     })
 }
 
@@ -3580,14 +3570,14 @@ mod tests {
 
     // ── Ed25519RuleSigner: single-signer routing composition ────────────────
 
-    /// The External-Ed25519 single-signer arm added to `submit_signed_invoke`
-    /// (Step 5) reuses `collect_mixed_signer_entries` with a single
-    /// `ExternalEd25519` descriptor. This test exercises the exact composition
-    /// the arm performs — build a partial via `build_authorization_entry`
-    /// (pure computation, no network I/O), patch `partial.smart_account` to
-    /// the wallet address (the same credential patch the arm applies for
-    /// external-contract calls), then sign via the mixed-signer collector —
-    /// and asserts:
+    /// The External-Ed25519 single-signer arm of `submit_signed_invoke` signs
+    /// through `collect_external_ed25519_entries` with a single
+    /// `ExternalEd25519` descriptor. This test runs the same composition as
+    /// the arm: it builds a partial via `build_authorization_entry` (pure
+    /// computation, no network I/O), patches `partial.smart_account` to the
+    /// wallet address (the same credential patch the arm applies for
+    /// external-contract calls), and signs via the external-Ed25519
+    /// collector. It asserts:
     ///  - exactly one `SorobanAuthorizationEntry` is produced (no G-key
     ///    sub-entry, per the OZ `authenticate(External)` on-chain branch,
     ///    `storage.rs:341-350`, SHA `a9c4216`);
@@ -3604,7 +3594,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use crate::managers::auth_entry::{
-            MixedSigner, MixedSignerKind, build_authorization_entry, collect_mixed_signer_entries,
+            ExternalEd25519Signer, build_authorization_entry, collect_external_ed25519_entries,
         };
         use crate::signing::divergence::AuthContextFingerprint;
         use stellar_agent_network::SoftwareSigningKey;
@@ -3667,19 +3657,16 @@ mod tests {
         partial.smart_account = wallet_address.clone();
 
         let rule_signer_key = SoftwareSigningKey::new_from_bytes([0x60u8; 32]);
-        let mixed_signers = [MixedSigner {
+        let mixed_signers = [ExternalEd25519Signer {
             signer: &rule_signer_key,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: verifier.clone(),
-            },
+            verifier: verifier.clone(),
         }];
 
-        let entries = collect_mixed_signer_entries(
-            &crate::signing::intent_test_helpers::mixed_gate(&partial, &mixed_signers).await,
+        let entries = collect_external_ed25519_entries(
+            &crate::signing::intent_test_helpers::external_gate(&partial, &mixed_signers).await,
             crate::submit::checked_rules_for_test(&partial),
             partial,
             &mixed_signers,
-            simulation.signature_expiration_ledger,
             "Test SDF Network ; September 2015",
         )
         .await
@@ -3705,7 +3692,7 @@ mod tests {
 
     mod signed_tree {
         use stellar_xdr::{
-            ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
+            ContractId, Hash, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
             SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
         };
 
@@ -3740,16 +3727,8 @@ mod tests {
             }
         }
 
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
         fn amount(value: i128) -> ScVal {
-            ScVal::I128(Int128Parts {
-                hi: (value >> 64) as i64,
-                lo: value as u64,
-            })
+            ScVal::I128(crate::managers::spending_limit_data::i128_to_parts(value))
         }
 
         fn transfer(

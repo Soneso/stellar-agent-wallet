@@ -509,20 +509,20 @@ pub async fn pin_referenced_contracts(
 /// The pin of one verifier or policy contract, for a rule install or for a
 /// wallet mutation that adds the contract to an existing rule.
 #[derive(Clone, Debug)]
-pub(crate) struct AddedContractPin {
+pub(super) struct AddedContractPin {
     /// The contract's full effective hash: the Wasm hash or the resolved hash
     /// of an external reference. A contract with no Wasm code is refused
     /// before it is pinned.
-    pub(crate) hash: WasmHashPin,
+    pub(super) hash: WasmHashPin,
     /// Pin of an external-reference executable; `None` otherwise.
-    pub(crate) executable_ref: Option<ExecutableRefPin>,
+    pub(super) executable_ref: Option<ExecutableRefPin>,
     /// The mutable-contract override was applied.
-    pub(crate) mutable_override: bool,
+    pub(super) mutable_override: bool,
     /// The unknown-hash override was applied.
-    pub(crate) unknown_override: bool,
+    pub(super) unknown_override: bool,
     /// The overrides applied to the contract, unknown-hash before mutable,
     /// written once the install or the mutation confirms.
-    pub(crate) pending_overrides: Vec<PendingOverride>,
+    pub(super) pending_overrides: Vec<PendingOverride>,
 }
 
 /// Identifies, probes and pins `contract` of `kind` for rule `rule_id` with
@@ -542,7 +542,7 @@ pub(crate) struct AddedContractPin {
     clippy::too_many_arguments,
     reason = "one contract's pin context: manager, rule, overrides, request, kind"
 )]
-pub(crate) async fn pin_added_contract(
+pub(super) async fn pin_added_contract(
     signers_manager: &SignersManager,
     contract: &ScAddress,
     kind: PinnedKind,
@@ -566,16 +566,16 @@ pub(crate) async fn pin_added_contract(
 /// The pin record a wallet mutation writes for a rule once it confirms, and
 /// the overrides applied while pinning the contracts it adds.
 #[derive(Clone, Debug)]
-pub(crate) struct PlannedPinUpdate {
+pub(super) struct PlannedPinUpdate {
     /// The record the `SaContextRulePinsUpdatedV2` row carries.
-    pub(crate) record: PinnedHashesRecord,
+    pub(super) record: PinnedHashesRecord,
     /// The overrides written, as override rows, before that row.
-    pub(crate) pending_overrides: Vec<PendingOverride>,
+    pub(super) pending_overrides: Vec<PendingOverride>,
 }
 
 impl PlannedPinUpdate {
     /// An update that writes `record` unchanged, with no override.
-    pub(crate) fn unchanged(record: PinnedHashesRecord) -> Self {
+    pub(super) fn unchanged(record: PinnedHashesRecord) -> Self {
         Self {
             record,
             pending_overrides: Vec::new(),
@@ -587,7 +587,7 @@ impl PlannedPinUpdate {
     /// reference list, which stays empty while no pin of the kind is a
     /// reference and is otherwise aligned with the hash list. Folds its
     /// override flags into the record's and queues its pending overrides.
-    pub(crate) fn append_pin(&mut self, kind: PinnedKind, pin: AddedContractPin) {
+    pub(super) fn append_pin(&mut self, kind: PinnedKind, pin: AddedContractPin) {
         let record = &mut self.record;
         let (hashes, refs) = match kind {
             PinnedKind::Verifier => (
@@ -614,7 +614,7 @@ impl PlannedPinUpdate {
     /// Folds the overrides applied to a contract into the record's override
     /// flags and queues their override rows, without adding a pin: the
     /// contract runs an executable the record already pins.
-    pub(crate) fn fold_overrides(
+    pub(super) fn fold_overrides(
         &mut self,
         mutable_override: bool,
         unknown_override: bool,
@@ -633,7 +633,7 @@ impl PlannedPinUpdate {
 /// it: the failure is logged, and a poisoned writer marks the session
 /// degraded. The rule then keeps its previous pin record, which the drift
 /// check compares against the new live verifier or policy set and refuses on.
-pub(crate) fn write_pins_updated_row(
+pub(super) fn write_pins_updated_row(
     signers_manager: &SignersManager,
     smart_account_redacted: &str,
     rule_id: u32,
@@ -686,7 +686,7 @@ pub(crate) fn write_pins_updated_row(
 /// Runs after the operation that applied the overrides confirmed on-chain,
 /// so a failed write cannot undo it: the failure is logged with the rule id,
 /// and a poisoned writer marks the session degraded.
-pub(crate) fn write_pending_override_rows(
+pub(super) fn write_pending_override_rows(
     signers_manager: &SignersManager,
     smart_account_redacted: &str,
     rule_id: u32,
@@ -934,7 +934,7 @@ async fn pin_contract(
 ///
 /// [`SaError::ScAddressEncodingFailed`] when a tag key cannot be encoded for
 /// its digest.
-pub(crate) fn same_executable_reference(
+pub(super) fn same_executable_reference(
     identified: &ObservedExecutable,
     mutability: &MutabilityStatus,
 ) -> Result<bool, SaError> {
@@ -966,11 +966,11 @@ fn tag_key_digest(
 /// The kind of a contract `pin_referenced_contracts` pins.
 ///
 /// The allowlist and both refusal variants of a kind are chosen by
-/// exhaustive matches on this crate-private enum, so they cannot disagree,
+/// exhaustive matches on this enum, so they cannot disagree,
 /// and the audit-schema `ContractKind` (which is `#[non_exhaustive]`) is only
 /// produced from it, never matched with a wildcard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PinnedKind {
+pub(super) enum PinnedKind {
     Verifier,
     Policy,
 }
@@ -1057,7 +1057,7 @@ fn unsupported_instance(
     }
 }
 
-pub(crate) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> {
+pub(super) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> {
     use stellar_xdr::WriteXdr;
 
     addr.to_xdr(stellar_xdr::Limits::none())
@@ -1091,7 +1091,7 @@ pub(crate) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> 
 /// - [`SaError::AuditLog`]: audit-log integrity error (chain break, rotation gap,
 ///   HMAC mismatch, parse error, I/O failure).
 ///
-pub(crate) fn read_pinned_hashes_for_rule(
+pub(super) fn read_pinned_hashes_for_rule(
     signers_manager: &SignersManager,
     rule_id: u32,
     smart_account_redacted: &str,
@@ -4204,12 +4204,12 @@ pub mod test_helpers {
     use crate::managers::signers::{ObservedExecutable, SignersManager};
     use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
 
-    /// Exposed version of [`super::read_pinned_hashes_for_rule`] for
+    /// Reads the rule's pinned hashes from the manager's audit log for
     /// adversarial fixture tests.
     ///
     /// # Errors
     ///
-    /// Same as [`super::read_pinned_hashes_for_rule`].
+    /// Returns [`SaError::AuditLog`] on read failure or [`SaError::WasmPinIncomplete`] on incomplete pins.
     #[doc(hidden)]
     pub fn read_pinned_hashes_for_rule(
         signers_manager: &SignersManager,

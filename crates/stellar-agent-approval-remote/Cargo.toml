@@ -16,7 +16,6 @@ name = "stellar_agent_approval_remote"
 [dependencies]
 stellar-agent-core = { workspace = true }
 stellar-agent-approval-ui = { workspace = true }
-stellar-agent-smart-account = { workspace = true }
 stellar-agent-loopback-http = { workspace = true }
 
 axum = { workspace = true }

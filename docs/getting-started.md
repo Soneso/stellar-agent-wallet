@@ -48,9 +48,7 @@ reads secret keys from a named environment variable, not from the command line.
   first use from `rust-toolchain.toml`.
 - `cargo install` from crates.io uses your own toolchain, which needs Rust
   edition 2024 support. The crates declare no `rust-version`.
-- A source build also compiles OpenSSL from vendored source, which needs a C
-  compiler and Perl. On Windows this is a native Perl such as Strawberry Perl.
-  The MSYS Perl that Git for Windows installs lacks required modules.
+- A source build needs a C compiler for dependencies that build C code.
 - On Linux, a source build also needs `libudev-dev` and `pkg-config` for the
   hardware-wallet USB transport.
 - Some commands need only a classic keyring key, and others require a deployed

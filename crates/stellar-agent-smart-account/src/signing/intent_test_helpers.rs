@@ -326,23 +326,16 @@ pub fn external(verifier: &stellar_xdr::ScAddress, key: [u8; 32]) -> SignerDescr
     }
 }
 
-/// Resolves software fixture keys and plans a mixed signing set.
+/// Resolves software fixture keys and plans an External-Ed25519 signing set.
 #[cfg(test)]
-pub(crate) async fn mixed_gate(
+pub(crate) async fn external_gate(
     partial: &crate::managers::auth_entry::PartialSorobanAuthorizationEntry,
-    signers: &[crate::managers::auth_entry::MixedSigner<'_>],
+    signers: &[crate::managers::auth_entry::ExternalEd25519Signer<'_>],
 ) -> SigningGate {
     let mut descriptors = Vec::new();
     for signer in signers {
         let key = signer.signer.public_key().await.unwrap().0;
-        descriptors.push(match &signer.kind {
-            crate::managers::auth_entry::MixedSignerKind::Delegated => {
-                SignerDescriptor::Delegated { account: key }
-            }
-            crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 { verifier } => {
-                external(verifier, key)
-            }
-        });
+        descriptors.push(external(&signer.verifier, key));
     }
-    partial_gate(partial, descriptors, true)
+    partial_gate(partial, descriptors, false)
 }

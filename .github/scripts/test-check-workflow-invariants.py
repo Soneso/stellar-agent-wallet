@@ -372,7 +372,7 @@ RELEASE_BUILD_STEP = (
     '        run: bash .github/scripts/release/build.sh "$TARGET"\n'
     "\n"
 )
-RELEASE_PERL_STEP = "      - name: Provide a native Perl for the vendored OpenSSL build (Windows)\n"
+RELEASE_SODIUM_STEP = "      - name: Prefetch libsodium dist (Windows)\n"
 ARCHIVE_RUN = 'run: bash .github/scripts/release/verify-archive.sh archives "$VERSION" "$TARGET" "$EXPECTED_MAINNET_WRITE"'
 ARCHIVE_ENV = "          TARGET: ${{ matrix.target }}\n          VERSION: ${{ needs.preflight.outputs.version }}\n" \
     "        run: bash .github/scripts/release/verify-archive.sh"
@@ -1826,7 +1826,7 @@ CASES = [
     ("rehearsal job ID that reads the workflow token", "rehearsal-credentials",
      "release-rehearsal.yml:${{ github.token }}: rehearsal-credentials: "
      "an expression reads the workflow token: github.token", [
-        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 8),
+        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 7),
     ("rehearsal step env key with an unterminated expression", ("rehearsal-credentials", "signing-env"),
      ("release-rehearsal.yml:build: rehearsal-credentials: unterminated expression",
       "release-rehearsal.yml:build: signing-env:"), [
@@ -1897,9 +1897,9 @@ CASES = [
     ("rehearsal shared build call removed", "release-shared-scripts",
      "release-rehearsal.yml: release-shared-scripts: expected one call", [
         (REHEARSAL, 'run: bash .github/scripts/release/build.sh "$TARGET"', 'run: echo skipped', 1)]),
-    ("guard moved before Perl", "release-guard-order", "build must immediately follow", [
+    ("guard moved before sodium", "release-guard-order", "build must immediately follow", [
         (RELEASE, RELEASE_BUILD_STEP, "", 1),
-        (RELEASE, RELEASE_PERL_STEP, RELEASE_BUILD_STEP + RELEASE_PERL_STEP, 1)], 1),
+        (RELEASE, RELEASE_SODIUM_STEP, RELEASE_BUILD_STEP + RELEASE_SODIUM_STEP, 1)], 1),
     ("build guard removed", "release-shared-scripts", "environment guard is not", [
         (BUILD_SCRIPT, ' --env-guard', ' --help', 1)]),
     ("build without the alias comparison", "release-shared-scripts",
@@ -3861,7 +3861,7 @@ for name, needle in (
         ["coverage measured guards wrapped passes"])
 
 
-REHEARSAL_PROBE_SETUP = "      - name: Provide a native Perl for the vendored OpenSSL build (Windows)\n"
+REHEARSAL_PROBE_SETUP = "      - name: Prefetch libsodium dist (Windows)\n"
 
 # Each environment scope reports each forbidden variable independently.
 PROBE_VARIABLES = ("CARGO_BUILD_JOBS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
@@ -5175,7 +5175,7 @@ for lane, block in WINDOWS_LANE_BLOCKS.items():
              "windows-lane-setup", "timeout-minutes must be 90"),
             ("needs", block.replace("    needs: changes\n", "    needs: [changes, fmt]\n"),
              "windows-lane-setup", "job must need changes"),
-            ("Perl step", block.replace("            Write-Error 'Strawberry Perl unavailable'\n            exit 1\n", ""),
+            ("checkout credentials", block.replace("          persist-credentials: false\n", "          persist-credentials: true\n"),
              "windows-lane-setup", "shared checkout, toolchain"),
             ("cache-on-failure", block.replace("          cache-on-failure: true\n", ""),
              "windows-lane-setup", "shared checkout, toolchain"),
@@ -5238,7 +5238,7 @@ for key, needle, label in (
         ("windows-job-missing", "if not isinstance(job, dict):\n                self.report(owner, \"windows-three-lanes\", \"job not found\")",
          "windows-console job renamed"),
         ("windows-cache-key", "if key in (cache.get(\"with\") or {}):", "windows-storage shared-key"),
-        ("windows-setup", "if setup != WINDOWS_SETUP:", "windows-libraries Perl step"),
+        ("windows-setup", "if setup != WINDOWS_SETUP:", "windows-libraries checkout credentials"),
         ("windows-debug-env", "if job.get(\"env\") != WINDOWS_ENV:", "windows-console debug nonzero"),
         ("windows-debug-step", 'if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):',
          "windows-storage debug step override"),

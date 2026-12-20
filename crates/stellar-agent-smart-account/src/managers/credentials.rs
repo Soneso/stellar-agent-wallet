@@ -631,10 +631,10 @@ pub enum CredentialsError {
 
     /// The diversification enforce-default trigger refused the WebAuthn ceremony.
     ///
-    /// Wraps [`crate::SaError::VerifierDiversificationRequired`]: the rule
-    /// references a single verifier wasm hash AND the policy criteria indicates
-    /// a value above `HIGH_VALUE_THRESHOLD_STROOPS` (or is `Undetermined`,
-    /// treated as above-threshold per the fail-CLOSED posture).
+    /// Wraps [`crate::SaError::VerifierDiversificationRequired`]: the rule's
+    /// pinned verifiers belong to at most one party. The gate reads no
+    /// per-transaction value cap, so it treats every such rule as high-value
+    /// (fail closed).
     ///
     /// The WebAuthn ceremony is aborted BEFORE any `bridge_local_addr` I/O,
     /// so no browser window is opened and no passkey tap is requested.
@@ -1884,8 +1884,8 @@ impl CredentialsManager {
     ///   disagreement, or the deadline elapsing); the browser window is never
     ///   opened.
     /// - [`CredentialsError::DiversificationRequired`]: the diversification
-    ///   enforce-default trigger fired: the rule references a single verifier
-    ///   wasm hash and the policy criteria is high-value or `Undetermined`.
+    ///   enforce-default trigger fired: the rule's pinned verifiers belong to
+    ///   at most one party.
     ///   Pass `accept_single_verifier = true` to bypass; that path emits a
     ///   `SaVerifierDiversificationOverride` audit row and proceeds.
     ///
@@ -1930,7 +1930,7 @@ impl CredentialsManager {
         // On bypass, a `SaVerifierDiversificationOverride` audit row is emitted
         // before proceeding.  When `false` (default), the trigger refuses
         // signing with `CredentialsError::DiversificationRequired` on all
-        // single-verifier high-value or Undetermined-criteria rules.
+        // single-party rules.
         accept_single_verifier: bool,
     ) -> Result<SignWithPasskeyOutcome, CredentialsError> {
         // The entry checks precede the ceremony and its audit machinery: a
@@ -2152,15 +2152,10 @@ impl CredentialsManager {
         // reads the audit-log-derived pinned-hash record and applies
         // `check_diversification_required`.
         //
-        // Criteria ScVal: `ScVal::Void` is passed for all rules. The
-        // OpenZeppelin smart-account contract carries no
-        // `PerTxCapCriterion` type; `extract_value_threshold(ScVal::Void)`
-        // returns `Undetermined`, which is treated as above-threshold (fail closed).
+        // The gate reads no per-transaction value cap (the OpenZeppelin
+        // smart-account contract ships no per-transaction value-cap policy),
+        // so it treats every single-party rule as high-value (fail closed).
         // Operators with single-verifier rules must pass `accept_single_verifier = true`.
-        //
-        // Not yet supported: schema-anticipation for a canonical per-transaction
-        // value-cap encoding (the OpenZeppelin contract does not ship a
-        // per-transaction value-cap policy).
         {
             let writer = sm.audit_writer();
             if accept_single_verifier && writer.is_poisoned() {
@@ -2250,14 +2245,10 @@ impl CredentialsManager {
                     }
                 };
 
-                // Criteria: ScVal::Void → Undetermined → fail closed (see above).
-                let criteria = stellar_xdr::ScVal::Void;
-
                 match crate::managers::diversification::check_diversification_required(
                     rule_id,
                     &smart_account_redacted,
                     &pinned_hashes,
-                    &criteria,
                 ) {
                     crate::managers::diversification::DiversificationCheck::NotRequired => {
                         // Proceed normally.
@@ -2351,7 +2342,7 @@ impl CredentialsManager {
             .collect();
         checked_rule_ids.sort_unstable();
         checked_rule_ids.dedup();
-        let budget = PreSubmitBudget::new(sm.timeout_ref());
+        let budget = PreSubmitBudget::new(sm.timeout());
         let checked = check_passkey_rules(
             sm,
             smart_account,
@@ -2939,7 +2930,7 @@ const MAX_CREDENTIAL_NAME_LEN: usize = 64;
 /// - Only printable ASCII (0x20–0x7E), no control characters.
 /// - No `/`, `\`, or `:` (to prevent path-component injection in registry
 ///   TOML key names and keyring entry names).
-pub(crate) fn validate_credential_name(name: &str) -> Result<(), CredentialsError> {
+fn validate_credential_name(name: &str) -> Result<(), CredentialsError> {
     if name.is_empty() {
         return Err(CredentialsError::InvalidName {
             reason: "must not be empty",
@@ -4355,30 +4346,28 @@ registered_at_unix_ms = 1700000000000
 
     // ── Diversification enforce-default trigger tests ─────────────────────────
     //
-    // Six tests for the diversification enforce-default trigger:
+    // Four tests for the diversification enforce-default trigger:
     //   1. diversification_not_required_when_rule_has_two_verifiers
-    //   2. diversification_not_required_when_value_threshold_below_high_value
-    //   3. diversification_required_when_single_verifier_high_value
-    //   4. diversification_required_when_undetermined_threshold_fail_closed
-    //   5. diversification_override_emits_audit_row_when_accept_single_verifier_true
-    //   6. result_tag_failure_verifier_diversification_required_emitted_on_refusal
+    //   2. diversification_required_when_undetermined_threshold_fail_closed
+    //   3. diversification_override_emits_audit_row_when_accept_single_verifier_true
+    //   4. result_tag_failure_verifier_diversification_required_emitted_on_refusal
     //
-    // Tests 1-4 exercise the `check_diversification_required` helper
-    // directly (tested in `managers/diversification.rs`).  Tests 5-6 exercise
+    // Tests 1-2 exercise the `check_diversification_required` helper
+    // directly (tested in `managers/diversification.rs`).  Tests 3-4 exercise
     // the full `sign_with_passkey_rule` pipeline to verify the audit row and
     // result-tag discipline.
     //
-    // Tests 5 and 6 use the non-zero rule_id 1, so the diversification check
+    // Tests 3 and 4 use the non-zero rule_id 1, so the diversification check
     // runs against an empty audit-log baseline; their assertions read the
     // rows the call writes.
     //
     // For the diversification trigger specifically, the `check_diversification_required`
     // unit tests in `diversification.rs` provide the behaviour coverage.
     // `sign_with_passkey_rule` integration is verified here for the
-    // `CredentialsError::DiversificationRequired` path (test 6) using a
+    // `CredentialsError::DiversificationRequired` path (test 4) using a
     // non-zero rule_id and a manager where the audit-log returns an empty
     // `PinnedHashesRecord` (no baseline → treated as single-verifier →
-    // Undetermined criteria → gate fires).
+    // gate fires).
 
     /// Helper: read all `sa_verifier_diversification_override` rows from the audit log.
     fn read_diversification_override_entries(dir: &TempDir) -> Vec<serde_json::Value> {
@@ -4406,7 +4395,7 @@ registered_at_unix_ms = 1700000000000
     ///
     /// Strategy: use a non-zero rule_id (1) with an empty audit-log baseline
     /// so the diversification check fires (no pinned hashes → treated as
-    /// single-verifier; `ScVal::Void` criteria → Undetermined → above threshold).
+    /// single-verifier, which the gate treats as high-value).
     /// With `accept_single_verifier = true`, the gate is bypassed and the
     /// `SaVerifierDiversificationOverride` row is written.  The rule has no
     /// baseline, so the rule checks then refuse it with
@@ -4428,8 +4417,8 @@ registered_at_unix_ms = 1700000000000
 
         // rule_id=1 (non-zero): the diversification check runs; empty audit-log
         // baseline → PinnedHashesRecord::default() → 0 pinned hashes →
-        // single-verifier (fail-CLOSED) + Void criteria → Undetermined →
-        // Required.  accept_single_verifier=true → override path.
+        // single-verifier (fail-CLOSED) → Required.
+        // accept_single_verifier=true → override path.
         let _result = mgr
             .sign_with_passkey_rule(
                 &crate::signing::intent_test_helpers::gate(vec![]),
@@ -4466,7 +4455,7 @@ registered_at_unix_ms = 1700000000000
             row.get("observed_value_threshold_stroops")
                 .and_then(|v| v.as_i64()),
             Some(crate::managers::diversification::DiversificationCheck::SENTINEL_OBSERVED_VALUE_THRESHOLD_STROOPS),
-            "undetermined criteria must use the shared sentinel"
+            "an undetermined value threshold must use the shared sentinel"
         );
         assert!(
             row.get("override_acknowledged_at")

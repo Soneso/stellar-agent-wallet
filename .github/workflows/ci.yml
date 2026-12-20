@@ -789,13 +789,8 @@ jobs:
     #    and seam-injected audit/store failures.
     #
     # Bounded to the touched crates' unit tests (not the full workspace
-    # matrix) to keep each job cheap. The smart-account closure builds
-    # vendored OpenSSL from source (`openssl` with the `vendored` feature,
-    # carried by stellar-agent-smart-account for what webauthn-rs-core
-    # links), so all three Windows jobs provide the same native Perl the
-    # release workflow's Windows target uses and share one setup; everything
-    # else in these closures builds with the runner image's MSVC and LLVM
-    # toolchains.
+    # matrix) to keep each job cheap. All three Windows jobs share one setup
+    # and build with the runner image's MSVC and LLVM toolchains.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -813,22 +808,6 @@ jobs:
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # The vendored OpenSSL build runs OpenSSL's perl-based Configure, which
-      # needs a Windows-native Perl with its full module set; the MSYS perl
-      # that Git for Windows puts on PATH lacks it. openssl-src honors
-      # OPENSSL_SRC_PERL, so point it at Strawberry Perl (preinstalled on the
-      # runner image; installed on the spot if a future image drops it).
-      - name: Provide a native Perl for the vendored OpenSSL build
-        shell: pwsh
-        run: |
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            choco install strawberryperl --no-progress -y
-          }
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            Write-Error 'Strawberry Perl unavailable'
-            exit 1
-          }
-          Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe"
       # Compilation is unbounded below the job ceiling (a compile progresses
       # or errors; only cold-cache runs need the headroom). Test EXECUTION is
       # where a Windows lock deadlock can hang, so every test step runs under
@@ -922,18 +901,6 @@ jobs:
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # The vendored OpenSSL build needs Strawberry Perl; see windows-storage.
-      - name: Provide a native Perl for the vendored OpenSSL build
-        shell: pwsh
-        run: |
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            choco install strawberryperl --no-progress -y
-          }
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            Write-Error 'Strawberry Perl unavailable'
-            exit 1
-          }
-          Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe"
       # Compilation is unbounded below the job ceiling; every test step runs
       # under a 10-minute GNU timeout, as in windows-storage. Package
       # selections are part of each build configuration: narrowing them for a
@@ -999,18 +966,6 @@ jobs:
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # The vendored OpenSSL build needs Strawberry Perl; see windows-storage.
-      - name: Provide a native Perl for the vendored OpenSSL build
-        shell: pwsh
-        run: |
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            choco install strawberryperl --no-progress -y
-          }
-          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
-            Write-Error 'Strawberry Perl unavailable'
-            exit 1
-          }
-          Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe"
       # Compilation is unbounded below the job ceiling; every test step runs
       # under a 10-minute GNU timeout, as in windows-storage. Package
       # selections are part of each build configuration: narrowing them for a

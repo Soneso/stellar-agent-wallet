@@ -1,4 +1,4 @@
-//! Smart-account manager surfaces: signers, rules, policies, credentials, verifiers.
+//! Smart-account manager surfaces: signers, rules, credentials, verifiers.
 //!
 //! Each sub-module wraps the corresponding OZ `stellar-accounts` v0.7.2 on-chain
 //! surface with typed off-chain orchestration primitives.
@@ -17,7 +17,6 @@ pub mod authorization;
 pub mod credentials;
 pub mod diversification;
 pub mod migration;
-pub mod policies;
 pub mod read_source;
 pub mod rule_creation;
 pub mod rules;

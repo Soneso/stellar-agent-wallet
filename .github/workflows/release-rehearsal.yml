@@ -95,11 +95,6 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Provide a native Perl for the vendored OpenSSL build (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        shell: pwsh
-        run: ./.github/scripts/release/windows-perl.ps1
-
       - name: Prefetch libsodium dist (Windows)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash

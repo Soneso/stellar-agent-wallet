@@ -173,8 +173,9 @@ pub enum Combinator {
 /// Declares one or more signer groups, each with its own M-of-N threshold,
 /// and a cross-group combinator.  Used by
 /// [`plan_quorum_signatures`] to select signing authority and by
-/// the [`crate::managers::policies`]-side `quorum_satisfied` criterion to validate
-/// adequacy before submission.
+/// the `quorum_satisfied` policy criterion
+/// ([`stellar_agent_core::policy::v1::criteria::QuorumSatisfiedCriterion`]) to
+/// validate adequacy before submission.
 ///
 /// # Examples
 ///
@@ -594,20 +595,13 @@ pub(crate) async fn plan_quorum_signatures_within_budget(
         .map_err(failure)?;
         let mut nonces = Vec::new();
         for key in &keys {
-            use rand_core::RngCore as _;
-            let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
-            let address = stellar_xdr::ScAddress::Account(stellar_xdr::AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(*key)),
-            ));
-            subjects.push(
-                IntentSubject::account_key(
-                    &address,
-                    nonce,
-                    signature_expiration_ledger,
-                    &invocation,
-                )
-                .map_err(|field| QuorumFailure::Intent(SaError::IntentBindingMismatch { field }))?,
-            );
+            let (nonce, subject) = crate::managers::auth_entry::plan_delegated_g_key_subject(
+                key,
+                &invocation,
+                signature_expiration_ledger,
+            )
+            .map_err(|field| QuorumFailure::Intent(SaError::IntentBindingMismatch { field }))?;
+            subjects.push(subject);
             nonces.push(nonce);
         }
         groups.push(PlannedGroup {
@@ -788,6 +782,7 @@ mod tests {
     )]
 
     use super::*;
+    use stellar_agent_core::profile::caip2::{FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
 
     // ── SignerGroup construction ───────────────────────────────────────────────
 
@@ -1012,7 +1007,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1038,7 +1033,7 @@ mod tests {
             simulation.context.context_rule_ids.clone(),
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1094,7 +1089,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1120,7 +1115,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1180,7 +1175,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1206,7 +1201,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1264,7 +1259,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1291,7 +1286,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1309,9 +1304,6 @@ mod tests {
     }
 
     // ── Mainnet refusal and network binding before any key access ───────────
-
-    /// A non-mainnet network other than testnet.
-    const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
 
     /// Runs a 1-of-1 quorum over one counting signer, declaring
     /// `network_passphrase` with a simulation of the network of
@@ -1452,11 +1444,8 @@ mod tests {
         use stellar_xdr::{ContractId, Hash};
         let address = ScAddress::Contract(ContractId(Hash([0x31; 32])));
         let rule = ContextRuleId::new(1);
-        let simulation = baseline_authorization_simulation(
-            "Test SDF Network ; September 2015",
-            "stellar:testnet",
-            vec![rule],
-        );
+        let simulation =
+            baseline_authorization_simulation(TESTNET_PASSPHRASE, "stellar:testnet", vec![rule]);
         let envelope = matching_envelope_context(&simulation);
         let checked = crate::submit::checked_context_for_test(
             &address,
@@ -1478,7 +1467,7 @@ mod tests {
             vec![rule],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             9999,
         )
         .await
@@ -1499,7 +1488,6 @@ mod tests {
         use crate::managers::auth_entry::test_helpers::{
             baseline_authorization_simulation, matching_envelope_context,
         };
-        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_agent_network::signing::test_doubles::CountingSigner;
         let seeds = [[0x21; 32], [0x22; 32]];
         let keys = seeds.map(|seed| {

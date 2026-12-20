@@ -2337,8 +2337,8 @@ pub enum EventKind {
     /// `smart_account_redacted` is first-5-last-5 C-strkey.
     /// `verifier_hash_first8` is the first eight bytes (16 lowercase hex
     /// characters) of the single verifier wasm hash, or `""` when none is
-    /// available. `observed_value_threshold_stroops` is a numeric
-    /// policy-criteria value (not secret).
+    /// available. `observed_value_threshold_stroops` is `-1`, the value the
+    /// guard sets when it does not know the threshold (not secret).
     ///
     /// # Backward compatibility
     ///
@@ -2352,10 +2352,8 @@ pub enum EventKind {
         /// First eight bytes (16 lowercase hex characters) of the single
         /// verifier wasm hash the rule references, or `""` when unavailable.
         verifier_hash_first8: String,
-        /// Observed `value_threshold` from the active policy criteria (stroops).
-        ///
-        /// The raw stroop value from the active policy criteria; USD conversion
-        /// happens at the policy-engine layer.
+        /// Observed per-transaction value threshold of the rule (stroops);
+        /// `-1` when the guard does not know it. The guard sets this to `-1`.
         observed_value_threshold_stroops: i64,
         /// ISO-8601 UTC timestamp (RFC 3339) when the operator opt-in was
         /// acknowledged.

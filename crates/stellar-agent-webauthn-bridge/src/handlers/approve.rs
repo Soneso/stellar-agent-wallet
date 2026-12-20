@@ -16,7 +16,7 @@
 //! # Error indistinguishability
 //!
 //! POST handlers return GENERIC error codes only. The bridge never echoes typed
-//! `ApprovalError` discriminators, `WebAuthnInvalidReason` variants, or specific
+//! `ApprovalError` discriminators, `WebAuthnAssertionError` variants, or specific
 //! failure modes to the client.
 //!
 //! # Tracing posture
@@ -33,8 +33,10 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use stellar_agent_core::approval::webauthn::{
+    normalize_der_to_compact_low_s, pre_verify_assertion,
+};
 use stellar_agent_core::approval::{ApprovalKind, AssertionInput};
-use stellar_agent_smart_account::webauthn::{normalize_der_to_compact_low_s, pre_verify_assertion};
 
 use super::JsonBody;
 use super::register::current_unix_ms;
@@ -179,18 +181,18 @@ pub(crate) async fn approve_get(
 /// 2. Lookup + `SignWithPasskey` kind check (error collapse).
 /// 3. Constant-time CSRF compare.
 /// 4. Base64url-decode the assertion fields from the wire payload.
-/// 5. Normalise the DER signature to compact + low-S via
-///    `normalize_der_to_compact_low_s`.
+/// 5. Normalise the DER signature to compact + low-S via core
+///    [`normalize_der_to_compact_low_s`].
 /// 6. Compute `rp_id_hash = sha256(rp_id)`; pass raw `authenticator_data` and
 ///    `client_data_json` to `pre_verify_assertion`, which forms the
 ///    `authenticator_data || sha256(client_data_json)` signature payload itself.
-/// 7. Run `pre_verify_assertion` (off-chain verification pipeline).
+/// 7. Run core [`pre_verify_assertion`] (off-chain verification pipeline).
 /// 8. Record the `AssertionInput` in the approval store.
 ///
 /// # Error indistinguishability
 ///
 /// Steps 5, 6, 7, 8 — ALL failures collapse to `{"error":"webauthn_assertion_invalid"}`.
-/// The `WebAuthnInvalidReason` discriminator is NEVER echoed to the client
+/// The `WebAuthnAssertionError` discriminator is NEVER echoed to the client
 /// (timing-oracle defence + error indistinguishability).
 ///
 /// # Errors
@@ -417,7 +419,7 @@ pub(crate) async fn approve_assertion_post(
         sig_compact,
         &rp_id_hash,
     ) {
-        // Error indistinguishability: NEVER echo the WebAuthnInvalidReason discriminator.
+        // Error indistinguishability: NEVER echo the WebAuthnAssertionError discriminator.
         tracing::debug!(path = "/approve/assertion", "pre_verify_assertion failed");
         return (
             StatusCode::BAD_REQUEST,

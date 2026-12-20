@@ -81,7 +81,7 @@ pub const SPENDING_LIMIT_POLICY_WASM: &[u8] = include_bytes!(
     "../vendor/oz-spending-limit-policy/v0.7.2/multisig_spending_limit_policy_example.wasm"
 );
 
-use stellar_xdr::{Int128Parts, ScMap, ScMapEntry, ScSymbol, ScVal, VecM};
+use stellar_xdr::{ScMap, ScMapEntry, ScSymbol, ScVal, VecM};
 
 use crate::SaError;
 use crate::managers::rules::RuleContext;
@@ -120,14 +120,7 @@ pub fn build_spending_limit_install_param(
     let limit_sym = ScSymbol::try_from("spending_limit")
         .map_err(|e| refuse(format!("encode spending_limit symbol: {e:?}")))?;
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-    )]
-    let limit_parts = Int128Parts {
-        hi: (spending_limit >> 64) as i64,
-        lo: spending_limit as u64,
-    };
+    let limit_parts = crate::managers::spending_limit_data::i128_to_parts(spending_limit);
 
     // period_ledgers FIRST (alphabetical key order), spending_limit second.
     let entries: VecM<ScMapEntry> = vec![

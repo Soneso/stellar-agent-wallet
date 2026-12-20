@@ -17,12 +17,11 @@ ignore = [
     # 0.7.6, which elliptic-curve 0.14 uses. soroban-env-host, reached through
     # stellar-accounts and stellar-governance -> soroban-sdk, requires
     # elliptic-curve 0.13, k256 0.13, and p256 0.13 in its newest release,
-    # 30.0.0, so crypto-bigint 0.5.5 stays in the lock. The wallet's only
-    # production use of this graph is webauthn/sig_normalize.rs in the
-    # smart-account crate: it parses an authenticator's P-256 signature and
-    # normalizes its public s value. Passkey private keys never enter the
-    # wallet, every P-256 signing call is test code, and signature verification
-    # runs through webauthn-rs-core. k256 is reached only through
+    # 30.0.0, so crypto-bigint 0.5.5 stays in the lock. Core uses p256 to
+    # normalize signatures and verify assertions in approval/webauthn.rs,
+    # and to validate registration keys in approval/webauthn_registration/mod.rs.
+    # Passkey private keys never enter the wallet, and every P-256 signing
+    # call is test code. k256 is reached only through
     # soroban-env-host, whose host functions the wallet never runs: production
     # code builds no Env and simulates over RPC. Remove this entry once
     # soroban-env-host accepts elliptic-curve 0.14 and the workspace p256 pin

@@ -87,7 +87,7 @@ jobs:
       - name: Free disk space
         # The same directories as the test shards' cleanup. The free-space
         # prints before and after record the headroom the instrumented
-        # workspace build and the vendored OpenSSL source build start with.
+        # workspace build starts with.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet
@@ -156,7 +156,7 @@ jobs:
       - name: Free disk space
         # The same directories as the test shards' cleanup. The free-space
         # prints before and after record the headroom the instrumented
-        # workspace build and the vendored OpenSSL source build start with.
+        # workspace build starts with.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet

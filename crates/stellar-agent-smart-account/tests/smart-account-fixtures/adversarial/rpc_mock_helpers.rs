@@ -96,7 +96,7 @@ pub const SOURCE_G: &str = stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 
 // ── Address helpers ───────────────────────────────────────────────────────────
 
-/// A zero-hash smart-account contract address (`CAAAA...AD2KM`).
+/// A zero-hash smart-account contract address (`CAAAA...ABSC4`).
 pub fn zero_sc_address() -> ScAddress {
     ScAddress::Contract(ContractId(Hash([0u8; 32])))
 }

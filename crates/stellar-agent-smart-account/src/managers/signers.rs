@@ -120,9 +120,8 @@ use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilde
 use stellar_rpc_client::Client;
 use stellar_xdr::LedgerKey;
 use stellar_xdr::{
-    ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
-    Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec,
-    Uint256, VecM,
+    ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Operation,
+    OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec, Uint256, VecM,
 };
 use tracing::{debug, info, warn};
 
@@ -311,7 +310,7 @@ impl RuleLockGuard {
     }
 
     /// The smart account whose rule is locked, as its C-strkey.
-    pub(crate) fn smart_account_strkey(&self) -> &str {
+    fn smart_account_strkey(&self) -> &str {
         &self.key.2
     }
 
@@ -439,7 +438,7 @@ impl<'a> BorrowedRuleLocks<'a> {
 /// of the borrows the submission captures. The type records that `'env`
 /// outlives `'l`, so a submission closure that borrows its caller's data can
 /// return a future tied to the context.
-pub(crate) struct LockedSubmission<'l, 'env> {
+pub(super) struct LockedSubmission<'l, 'env> {
     rule_locks: &'l BorrowedRuleLocks<'l>,
     _env: std::marker::PhantomData<&'l &'env ()>,
 }
@@ -454,13 +453,13 @@ impl<'l> LockedSubmission<'l, '_> {
     }
 
     /// The held-lock context to pass to the submission.
-    pub(crate) fn rule_locks(&self) -> &'l BorrowedRuleLocks<'l> {
+    pub(super) fn rule_locks(&self) -> &'l BorrowedRuleLocks<'l> {
         self.rule_locks
     }
 }
 
 /// The submission a policy entry runs under its locks.
-pub(crate) type LockedSubmitFuture<'l> = std::pin::Pin<
+type LockedSubmitFuture<'l> = std::pin::Pin<
     Box<dyn Future<Output = Result<crate::submit::SubmitInvokeResult, SaError>> + Send + 'l>,
 >;
 
@@ -728,24 +727,14 @@ impl SignersManager {
     }
 
     /// Returns a reference to the primary RPC client.
-    ///
-    /// `pub(crate)`: used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
-    pub(crate) fn primary_rpc_client(&self) -> &StellarRpcClient {
+    pub(super) fn primary_rpc_client(&self) -> &StellarRpcClient {
         &self.primary_rpc_client
     }
 
     /// Returns a reference to the secondary RPC client.
-    ///
-    /// `pub(crate)`: used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
-    pub(crate) fn secondary_rpc_client(&self) -> &StellarRpcClient {
+    pub(super) fn secondary_rpc_client(&self) -> &StellarRpcClient {
         &self.secondary_rpc_client
     }
 
@@ -762,19 +751,16 @@ impl SignersManager {
     ///
     /// [`SaError::MainnetWriteForbidden`] for a mainnet passphrase or a
     /// mainnet-pattern primary endpoint.
-    pub(crate) fn refuse_mainnet_write(&self) -> Result<(), SaError> {
+    pub(super) fn refuse_mainnet_write(&self) -> Result<(), SaError> {
         refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)
     }
 
     /// Returns a clone of the shared `Arc<Mutex<AuditWriter>>`.
     ///
-    /// `pub(crate)`: used by `CredentialsManager::sign_with_passkey_rule`
-    /// to obtain the shared audit writer so that both the `PasskeyAssertion`
-    /// outer row and the inner `SaSignerSetDiverged` row land through the same
-    /// writer instance without opening a second handle on the exclusively
+    /// The shared writer keeps audit rows on the same handle to the exclusively
     /// locked audit-log path.
     #[must_use]
-    pub(crate) fn audit_writer(&self) -> Arc<Mutex<AuditWriter>> {
+    pub(super) fn audit_writer(&self) -> Arc<Mutex<AuditWriter>> {
         Arc::clone(&self.audit_writer)
     }
 
@@ -801,21 +787,15 @@ impl SignersManager {
     /// Delegates to [`AuditWriterHealth::mark_degraded`]; write-once monotone
     /// latch semantics and warning emission are handled there.  The ordering
     /// rationale is documented in [`AuditWriterHealth`].
-    pub(crate) fn mark_audit_writer_degraded(&self) {
+    pub(super) fn mark_audit_writer_degraded(&self) {
         self.health.mark_degraded();
     }
 
     /// Returns a cheap-clone handle to the shared health state.
     ///
-    /// Handles are distributed to free-standing helpers in `rules.rs` and
-    /// `verifiers.rs` that do not have access to the full `SignersManager`
-    /// but need to mark the session degraded on mutex-poison events.
-    ///
     /// Cloning is `O(1)` (only the `Arc` reference count is incremented).
-    ///
-    /// `pub(crate)`: only `managers::*` helpers consume this.
     #[must_use]
-    pub(crate) fn health_handle(&self) -> AuditWriterHealthHandle {
+    pub(super) fn health_handle(&self) -> AuditWriterHealthHandle {
         self.health.handle()
     }
 
@@ -852,18 +832,18 @@ impl SignersManager {
 
     /// Returns the CAIP-2 chain identifier for drift audit entries.
     #[must_use]
-    pub(crate) fn chain_id(&self) -> &str {
+    pub(super) fn chain_id(&self) -> &str {
         &self.chain_id
     }
 
     /// Returns the Stellar network passphrase.
     ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only` for `get_context_rules_count` /
     /// `get_context_rule` read-only simulation calls.
     #[must_use]
-    pub(crate) fn network_passphrase_ref(&self) -> String {
-        self.network_passphrase.clone()
+    pub(super) fn network_passphrase(&self) -> &str {
+        &self.network_passphrase
     }
 
     /// Returns the audit log this manager writes and keys its rule locks by.
@@ -874,10 +854,10 @@ impl SignersManager {
 
     /// Returns the configured submission timeout.
     ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only`.
     #[must_use]
-    pub(crate) fn timeout_ref(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         self.timeout
     }
 
@@ -994,7 +974,7 @@ impl SignersManager {
         reason = "the rule and the signer, the destination and both hash labels, both steps' \
                   arguments, the signer and its source account, and the correlation id"
     )]
-    pub(crate) async fn migrate_signer_pair(
+    pub(super) async fn migrate_signer_pair(
         &self,
         smart_account: &ScAddress,
         rule_id: u32,
@@ -1046,7 +1026,7 @@ impl SignersManager {
         )
         .map_err(|detail| {
             without_pending_add(SaError::VerifierMigrationFailed {
-                phase: crate::error::MIGRATION_PHASES[2], // "plan_build"
+                phase: crate::error::MIGRATION_PHASE_PLAN_BUILD,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.as_str(),
                 ),
@@ -1493,7 +1473,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         request_id: &str,
     ) -> SaError {
-        use crate::error::MIGRATION_PHASES;
+        use crate::error::{MIGRATION_PHASE_SUBMIT_SEND, MIGRATION_PHASE_SUBMIT_SIMULATE};
 
         // The drift check's findings, every argument and lock stage, an
         // unknown submission outcome, and a mainnet refusal keep their own
@@ -1516,9 +1496,9 @@ impl SignersManager {
         // `SaError::DeploymentFailed`; the migration names the phase.
         let phase = match &e {
             SaError::DeploymentFailed { phase, .. } if *phase == "simulate" => {
-                MIGRATION_PHASES[3] // "submit_simulate"
+                MIGRATION_PHASE_SUBMIT_SIMULATE
             }
-            _ => MIGRATION_PHASES[4], // "submit_send"
+            _ => MIGRATION_PHASE_SUBMIT_SEND,
         };
         SaError::VerifierMigrationFailed {
             phase,
@@ -2633,7 +2613,7 @@ impl SignersManager {
         reason = "the account identity, the new rule, its expected state, the confirmed \
                   transaction, the source account and the correlation id"
     )]
-    pub(crate) async fn baseline_confirmed_install(
+    pub(super) async fn baseline_confirmed_install(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -2776,7 +2756,7 @@ impl SignersManager {
                   parameter, the pin overrides, the source account, the submission and the \
                   correlation id"
     )]
-    pub(crate) async fn attach_policy<'env>(
+    pub(super) async fn attach_policy<'env>(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -2981,7 +2961,7 @@ impl SignersManager {
         reason = "the account identity, the rule and its auth rules, the policy id, the source \
                   account, the submission and the correlation id"
     )]
-    pub(crate) async fn detach_policy<'env>(
+    pub(super) async fn detach_policy<'env>(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -3845,14 +3825,7 @@ impl SignersManager {
             }
         })?;
         let context_rule_scval = context_rule.as_scval();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
-        let new_limit_parts = Int128Parts {
-            hi: (new_limit >> 64) as i64,
-            lo: new_limit as u64,
-        };
+        let new_limit_parts = crate::managers::spending_limit_data::i128_to_parts(new_limit);
         // `target_args` = [spending_limit: i128, context_rule: ContextRule,
         // smart_account: Address], per the example contract signature
         // `set_spending_limit(e, spending_limit, context_rule, smart_account)`
@@ -4000,54 +3973,14 @@ impl SignersManager {
             });
         }
 
-        // Build LedgerKey::ContractData(ContractInstance) keys for each policy address.
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        // Two-RPC parallel wasm-hash fetch.
-        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
-            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
-            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
-        );
-
-        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-
-        // Two-RPC agreement check.
-        if primary_hashes != secondary_hashes {
-            let primary_digest: [u8; 32] = Sha256::digest(
-                primary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
+        let primary_hashes = self
+            .agreed_policy_hashes(
+                &context_rule.policies,
+                rule_id,
+                &smart_account_redacted,
+                &request_id,
             )
-            .into();
-            let secondary_digest: [u8; 32] = Sha256::digest(
-                secondary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            return Err(SaError::NetworkRpcDivergence {
-                rule_id: Some(rule_id),
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                primary_view_digest_first8: hash_first8_hex(&primary_digest),
-                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
-                request_id,
-            });
-        }
+            .await?;
 
         // Single-entry allowlist match: exactly-one-match required, fail-closed.
         let mut matched_policy_addr: Option<ScAddress> = None;
@@ -4086,6 +4019,67 @@ impl SignersManager {
                 })
             }
         }
+    }
+
+    /// Fetches the wasm-hash of each policy in `policies` from both RPCs in
+    /// parallel and returns the primary view, one entry per policy, when both
+    /// views agree.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::DeploymentFailed`]: the primary, then the secondary,
+    ///   `getLedgerEntries` request fails.
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
+    ///   disagree on wasm-hash.
+    async fn agreed_policy_hashes(
+        &self,
+        policies: &[ScAddress],
+        rule_id: u32,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<Vec<Option<[u8; 32]>>, SaError> {
+        let policy_keys: Vec<LedgerKey> = policies.iter().map(contract_instance_key).collect();
+
+        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
+            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
+            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
+        );
+
+        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
+        })?;
+        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
+        })?;
+
+        if primary_hashes != secondary_hashes {
+            let primary_digest: [u8; 32] = Sha256::digest(
+                primary_hashes
+                    .iter()
+                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
+                    .collect::<Vec<u8>>(),
+            )
+            .into();
+            let secondary_digest: [u8; 32] = Sha256::digest(
+                secondary_hashes
+                    .iter()
+                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
+                    .collect::<Vec<u8>>(),
+            )
+            .into();
+            return Err(SaError::NetworkRpcDivergence {
+                rule_id: Some(rule_id),
+                smart_account_redacted: RedactedStrkey::from_already_redacted(
+                    smart_account_redacted,
+                ),
+                primary_view_digest_first8: hash_first8_hex(&primary_digest),
+                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
+                request_id: request_id.to_owned(),
+            });
+        }
+        Ok(primary_hashes)
     }
 
     // ── get_spending_limit_data ────────────────────────────────────────────────
@@ -4240,51 +4234,14 @@ impl SignersManager {
             });
         }
 
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
-            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
-            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
-        );
-
-        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-
-        if primary_hashes != secondary_hashes {
-            let primary_digest: [u8; 32] = Sha256::digest(
-                primary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
+        let primary_hashes = self
+            .agreed_policy_hashes(
+                &context_rule.policies,
+                rule_id,
+                &smart_account_redacted,
+                &request_id,
             )
-            .into();
-            let secondary_digest: [u8; 32] = Sha256::digest(
-                secondary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            return Err(SaError::NetworkRpcDivergence {
-                rule_id: Some(rule_id),
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                primary_view_digest_first8: hash_first8_hex(&primary_digest),
-                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
-                request_id,
-            });
-        }
+            .await?;
 
         let mut matched_policy_addr: Option<ScAddress> = None;
         let mut match_count = 0usize;
@@ -5516,7 +5473,7 @@ impl SignersManager {
     ///   malformed entry (reason `UndecodableInstance`); no flag overrides it.
     /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree.
     /// - [`SaError::DeploymentFailed`]: RPC fetch failed.
-    pub(crate) async fn observe_contract(
+    pub(super) async fn observe_contract(
         &self,
         contract_addr: &ScAddress,
         contract_kind: ContractKind,
@@ -5612,7 +5569,7 @@ impl SignersManager {
     /// - [`SaError::SignerSetBaselineLegacy`]: the newest row is version 1
     ///   and `on_v1` is [`V1Handling::RefuseLegacy`].
     /// - [`SaError::AuditLog`]: audit-log integrity violation.
-    pub(crate) fn read_baseline_sync(
+    pub(super) fn read_baseline_sync(
         &self,
         rule_id: u32,
         smart_account_strkey: &str,
@@ -5746,7 +5703,7 @@ impl SignersManager {
     /// # Errors
     ///
     /// The errors of the two steps.
-    pub(crate) async fn verify_signer_set_locked(
+    async fn verify_signer_set_locked(
         &self,
         guard: &RuleLockGuard,
         on_v1: V1Handling,
@@ -7395,12 +7352,12 @@ impl SignersManager {
 /// The overrides `rules create` takes, applied to a verifier or policy a
 /// wallet mutation pins for an existing rule.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PinOverrides {
+pub(super) struct PinOverrides {
     /// Admit a mutable contract, recording a mutable-contract override.
-    pub(crate) accept_mutable_verifier: bool,
+    pub(super) accept_mutable_verifier: bool,
     /// Admit a contract whose hash is outside the allowlist, recording an
     /// unknown-contract override.
-    pub(crate) accept_unknown_verifier: bool,
+    pub(super) accept_unknown_verifier: bool,
 }
 
 /// A policy of an on-chain `ContextRule`, with the number of policies the
@@ -7610,7 +7567,7 @@ pub(crate) struct ComparedState {
 
 impl ComparedState {
     /// The compared rule.
-    pub(crate) fn rule_id(&self) -> u32 {
+    fn rule_id(&self) -> u32 {
         self.observation.rule_id
     }
 
@@ -7625,17 +7582,17 @@ impl ComparedState {
     }
 
     /// The version-2 snapshot the observation built.
-    pub(crate) fn snapshot(&self) -> &SignerSetSnapshotV2 {
+    fn snapshot(&self) -> &SignerSetSnapshotV2 {
         &self.observation.snapshot
     }
 
     /// The rule's attached policies, in the rule's order.
-    pub(crate) fn policies(&self) -> &[ScAddress] {
+    fn policies(&self) -> &[ScAddress] {
         &self.observation.policies
     }
 
     /// The number of attached policies, for a threshold-policy refusal.
-    pub(crate) fn policy_count(&self) -> u32 {
+    fn policy_count(&self) -> u32 {
         self.observation.policy_count
     }
 
@@ -7645,7 +7602,7 @@ impl ComparedState {
     }
 
     /// The primary endpoint's verbatim `get_context_rule` value.
-    pub(crate) fn primary_rule(&self) -> &ScVal {
+    fn primary_rule(&self) -> &ScVal {
         &self.observation.primary_rule
     }
 }
@@ -7693,24 +7650,24 @@ enum RefreshPinPlan {
 
 /// A migration pair that completed: both transactions confirmed and both
 /// state rows were written.
-pub(crate) struct MigratedPair {
+pub(super) struct MigratedPair {
     /// The confirmed removal's transaction hash.
-    pub(crate) remove_tx_hash: String,
+    pub(super) remove_tx_hash: String,
     /// The confirmed add's transaction hash.
-    pub(crate) add_tx_hash: String,
+    pub(super) add_tx_hash: String,
     /// The id the chain assigned to the restored signer.
-    pub(crate) new_signer_id: u32,
+    pub(super) new_signer_id: u32,
 }
 
 /// A migration pair that stopped: the refusal or failure, and the add that
 /// completes the pair once its removal was sent.
-pub(crate) struct PairFailure {
+pub(super) struct PairFailure {
     /// The error the pair stopped on, as the step raised it.
-    pub(crate) error: SaError,
+    pub(super) error: SaError,
     /// The add that completes the pair; `None` when the removal was not
     /// sent or the add confirmed. See "Pending add" on
     /// [`SignersManager::migrate_signer_pair`].
-    pub(crate) pending_add: Option<PendingAddStep>,
+    pub(super) pending_add: Option<PendingAddStep>,
 }
 
 /// A signer add whose transaction confirmed: the outcome of the steps after
@@ -7755,17 +7712,17 @@ pub(crate) enum PolicyAttachOutcome {
 /// the confirmed return value sits beside the recording outcome. The entry
 /// has written its pin rows, and the caller writes its policy row from
 /// `parsed` whatever `recorded` holds.
-pub(crate) struct ConfirmedThresholdChange<T> {
+pub(super) struct ConfirmedThresholdChange<T> {
     /// The confirmed submission.
-    pub(crate) submitted: crate::submit::SubmitInvokeResult,
+    pub(super) submitted: crate::submit::SubmitInvokeResult,
     /// What the entry read from `submitted.return_val`: the attach's policy
     /// id, `None` only when the return value is not a `u32`; nothing for a
     /// detach.
-    pub(crate) parsed: T,
+    pub(super) parsed: T,
     /// The outcome of the observation, the validation and the threshold row
     /// after confirmation; `Ok(())` for a policy other than the
     /// simple-threshold policy.
-    pub(crate) recorded: Result<(), SaError>,
+    pub(super) recorded: Result<(), SaError>,
 }
 
 /// Why an audit row was not written.
@@ -8049,7 +8006,7 @@ fn snapshot_of_rule(
 /// The [`SaError::BaselineWriteFailed`] at stage `observe` of a confirmed
 /// transaction whose resulting state could not be observed because of
 /// `cause`.
-pub(crate) fn observe_failed_after(
+fn observe_failed_after(
     rule_id: u32,
     smart_account_redacted: &str,
     tx_hash: &str,
@@ -8490,7 +8447,7 @@ impl ObservedExecutable {
 
 /// Returns `true` when `hash` is the Wasm hash of a
 /// [`crate::VERIFIER_ALLOWLIST`] entry.
-pub(crate) fn verifier_hash_allowlisted(hash: &[u8; 32]) -> bool {
+pub(super) fn verifier_hash_allowlisted(hash: &[u8; 32]) -> bool {
     crate::VERIFIER_ALLOWLIST
         .iter()
         .any(|entry| &entry.wasm_hash == hash)
@@ -8513,7 +8470,7 @@ fn spending_limit_policy_wasm_hash() -> Result<[u8; 32], SaError> {
 /// hashes ([`THRESHOLD_POLICY_WASM_HASHES`]), the weighted-threshold hashes
 /// ([`WEIGHTED_THRESHOLD_POLICY_WASM_HASHES`]) and the spending-limit hash
 /// ([`crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256`]).
-pub(crate) fn policy_hash_allowlisted(hash: &[u8; 32]) -> bool {
+pub(super) fn policy_hash_allowlisted(hash: &[u8; 32]) -> bool {
     THRESHOLD_POLICY_WASM_HASHES
         .iter()
         .chain(WEIGHTED_THRESHOLD_POLICY_WASM_HASHES)
@@ -8528,21 +8485,21 @@ pub(crate) use stellar_agent_core::hex::wasm_hash_first8_hex as hash_first8_hex;
 /// Identification result of one verifier or policy contract: the observed
 /// executable, its effective hash, and whether that hash is allowlisted.
 #[derive(Clone, Debug)]
-pub(crate) struct ContractObservation {
+pub(super) struct ContractObservation {
     /// The executable both endpoints agreed on.
-    pub(crate) observed: ObservedExecutable,
+    pub(super) observed: ObservedExecutable,
     /// The effective hash: the Wasm hash or the hash an external reference
     /// resolved to; `None` for no Wasm code, which has no hash.
-    pub(crate) effective_hash: Option<[u8; 32]>,
+    pub(super) effective_hash: Option<[u8; 32]>,
     /// `true` when the instance has code and its effective hash is in the
     /// caller's allowlist.
-    pub(crate) allowlisted: bool,
+    pub(super) allowlisted: bool,
 }
 
 impl ContractObservation {
     /// First-8 hex of the effective hash, or `"none"` for no code; the form
     /// the unknown-hash override row carries.
-    pub(crate) fn observed_hash_first8(&self) -> String {
+    pub(super) fn observed_hash_first8(&self) -> String {
         self.effective_hash
             .as_ref()
             .map_or_else(|| "none".to_owned(), hash_first8_hex)
@@ -8584,7 +8541,7 @@ impl ContractObservation {
 /// Verifier pinning: fetches the live on-chain executable without allowlist
 /// enforcement, for install-time identification, signing-time drift
 /// detection and migration planning.
-pub(crate) async fn fetch_observed_executable(
+pub(super) async fn fetch_observed_executable(
     primary: &StellarRpcClient,
     secondary: &StellarRpcClient,
     contract_addr: &ScAddress,
@@ -8765,11 +8722,7 @@ pub fn build_external_signer_scval(
 /// Thin wrapper over [`simulate_read_only_with_ledger`] that discards the
 /// simulation's `latestLedger`; see that function's rustdoc for the full
 /// argument and behavior contract.
-///
-/// `pub(crate)`: used by `managers::migration::MigrationPlanner` for
-/// `get_context_rules_count` and `get_context_rule` read-only calls.
-/// Not part of the public `SignersManager` API surface.
-pub(crate) async fn simulate_read_only(
+pub(super) async fn simulate_read_only(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -8802,10 +8755,7 @@ pub(crate) async fn simulate_read_only(
 /// ledger for any budget or expiry computation derived from the return
 /// value. [`simulate_read_only`] is a thin wrapper that discards it for
 /// callers that only need the decoded `ScVal`.
-///
-/// `pub(crate)`: used by `SignersManager::get_spending_limit_data`, which
-/// needs the as-of ledger for `compute_spending_window`.
-pub(crate) async fn simulate_read_only_with_ledger(
+pub(super) async fn simulate_read_only_with_ledger(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -8829,7 +8779,7 @@ pub(crate) async fn simulate_read_only_with_ledger(
 
 /// [`simulate_read_only_with_ledger`] whose refusal keeps the text error a
 /// caller's decision reads beside the error the wallet shows.
-pub(crate) async fn simulate_read_only_described(
+pub(super) async fn simulate_read_only_described(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -8854,7 +8804,7 @@ pub(crate) async fn simulate_read_only_described(
 /// Selects a simulation source without imposing a caller's timeout policy.
 /// `None` uses the sentinel and sequence zero without an account lookup;
 /// `Some(G)` fetches the existing account's sequence.
-pub(crate) async fn read_only_source<'a>(
+async fn read_only_source<'a>(
     rpc_client: &StellarRpcClient,
     source: Option<&'a str>,
 ) -> Result<(&'a str, String), SaError> {
@@ -9373,7 +9323,7 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
 ///
 /// Returns the [`SaError::DeploymentFailed`] (phase `"simulate"`) refusal of
 /// the shared context-rule decoder.
-pub(crate) fn decode_context_rule_counts(scval: &ScVal) -> Result<(u32, u32), SaError> {
+pub(super) fn decode_context_rule_counts(scval: &ScVal) -> Result<(u32, u32), SaError> {
     let rule = decode_context_rule_scval(scval.clone())?;
     // invariant: each decoded list holds one entry per item of an `ScVec`, a
     // `VecM` of at most `u32::MAX` items, so neither conversion fails. The
@@ -9467,10 +9417,7 @@ fn context_rule_policies(
 ///
 /// Returns `"{field} is not a Vec: {variant}"` when the value is not an
 /// `ScVal::Vec`; the caller prefixes its own context.
-pub(crate) fn context_rule_list_items<'a>(
-    val: &'a ScVal,
-    field: &str,
-) -> Result<Vec<&'a ScVal>, String> {
+fn context_rule_list_items<'a>(val: &'a ScVal, field: &str) -> Result<Vec<&'a ScVal>, String> {
     match val {
         ScVal::Vec(list) => Ok(list.iter().flat_map(|l| l.iter()).collect()),
         other => Err(format!(
@@ -9977,7 +9924,8 @@ pub(crate) mod tests {
 
     /// A migration step keeps a mainnet refusal as itself, so
     /// `MigrationPlan::submit` reports the canonical code; another failure is
-    /// still folded into `VerifierMigrationFailed`.
+    /// still folded into `VerifierMigrationFailed`, at `submit_simulate` for a
+    /// simulation failure and at `submit_send` otherwise.
     #[test]
     fn migration_step_error_passes_the_mainnet_refusal_through() {
         let kept = SignersManager::migration_step_error(
@@ -10010,6 +9958,26 @@ pub(crate) mod tests {
                 }
             ),
             "another failure must still be folded, got {folded:?}"
+        );
+
+        let sent = SignersManager::migration_step_error(
+            SaError::DeploymentFailed {
+                phase: "submit",
+                redacted_reason: "send failed".to_owned(),
+            },
+            "remove_signer",
+            "CAAAA...D2KM",
+            "req-migrate",
+        );
+        assert!(
+            matches!(
+                sent,
+                SaError::VerifierMigrationFailed {
+                    phase: "submit_send",
+                    ..
+                }
+            ),
+            "a failure after the simulation must name the send phase, got {sent:?}"
         );
     }
 
@@ -13307,7 +13275,7 @@ pub(crate) mod tests {
 
     // ── accessor methods ──────────────────────────────────────────────────────
 
-    /// `network_passphrase_ref` and `timeout_ref` must return the configured values.
+    /// `network_passphrase` and `timeout` must return the configured values.
     #[test]
     fn signers_manager_accessor_methods_return_configured_values() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -13328,14 +13296,14 @@ pub(crate) mod tests {
         .expect("manager must construct");
 
         assert_eq!(
-            manager.network_passphrase_ref(),
+            manager.network_passphrase(),
             "Test SDF Network ; September 2015",
-            "network_passphrase_ref must return the configured passphrase"
+            "network_passphrase must return the configured passphrase"
         );
         assert_eq!(
-            manager.timeout_ref(),
+            manager.timeout(),
             Duration::from_secs(30),
-            "timeout_ref must return the configured timeout"
+            "timeout must return the configured timeout"
         );
         assert_eq!(
             manager.chain_id(),

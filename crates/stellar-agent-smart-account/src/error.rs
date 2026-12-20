@@ -174,7 +174,7 @@ const _: () = {
 ///
 /// Bounds an error text that embeds an inner error's Display, which can
 /// carry RPC-supplied bytes of any length.
-pub(crate) fn truncate_to_byte_cap(msg: &str, max_bytes: usize) -> String {
+fn truncate_to_byte_cap(msg: &str, max_bytes: usize) -> String {
     debug_assert!(max_bytes >= TRUNCATION_ELLIPSIS.len());
     if msg.len() <= max_bytes {
         return msg.to_owned();
@@ -1645,7 +1645,7 @@ pub enum SaError {
     ///
     /// # Wire code
     ///
-    /// `sa.webauthn_assertion_invalid::<sub_code>` per `SaError::wire_code()` routing.
+    /// `sa.webauthn_assertion_invalid:<sub_code>` per `SaError::wire_code()` routing.
     #[error("WebAuthn assertion invalid: {reason:?}")]
     #[serde(rename = "sa.webauthn_assertion_invalid")]
     WebAuthnAssertionInvalid {
@@ -2102,14 +2102,13 @@ pub enum SaError {
     ),
 
     // ── Verifier diversification ──────────────────────────────────────────────
-    /// Diversification guard refused signing because only a single verifier wasm
-    /// hash is installed on a high-value rule.
+    /// Diversification guard refused signing because the rule's pinned
+    /// verifiers belong to a single party.
     ///
-    /// Fired when `sign_with_passkey_rule` detects that the rule references a
-    /// single verifier wasm hash AND the rule's policy criteria declares a
-    /// `value_threshold` exceeding the wallet-wide high-value threshold (default:
-    /// USD-equivalent 10,000 as a compile-time stroop constant in
-    /// `managers/policies.rs`).
+    /// Fired when `sign_with_passkey_rule` detects that the rule's pinned
+    /// verifiers belong to at most one party. The guard reads no
+    /// per-transaction value cap from the rule, so it treats every such rule
+    /// as high-value.
     ///
     /// The `accept_single_verifier` opt-in of `sign_with_passkey_rule`
     /// (per-invocation) bypasses the refusal; that path emits
@@ -2120,10 +2119,10 @@ pub enum SaError {
     ///
     /// `smart_account_redacted` MUST be passed through
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at the
-    /// call site. `verifier_hash_first8` carries the first-8 hex chars of the
-    /// single verifier wasm hash for operator correlation.
-    /// `observed_value_threshold_stroops` is the stroop amount extracted from
-    /// the active policy criteria by the value-threshold extractor.
+    /// call site. `verifier_hash_first8` carries the first eight bytes (16 hex
+    /// characters) of the single verifier wasm hash for operator correlation.
+    /// `sign_with_passkey_rule` sets `observed_value_threshold_stroops` to
+    /// `-1`, which the message renders as `undetermined`.
     ///
     /// # Empty verifier_hash_first8
     ///
@@ -2151,19 +2150,18 @@ pub enum SaError {
         /// MUST be redacted at the call site via
         /// `stellar_agent_core::observability::redact_strkey_first5_last5`.
         smart_account_redacted: RedactedStrkey,
-        /// First-8-hex of the single verifier wasm hash referenced by the rule.
+        /// First eight bytes (16 lowercase hex characters) of the single
+        /// verifier wasm hash referenced by the rule.
         ///
-        /// The first-8-hex projection is sufficient for forensic operator triage
+        /// The eight-byte projection is sufficient for forensic operator triage
         /// without leaking the full 32-byte hash preimage.
         ///
         /// Empty string indicates `no baseline row found` triage path; populated
         /// 16-char lower-hex first-8 indicates active drift. Both paths share
         /// the same envelope variant for operator-side forensic correlation.
         verifier_hash_first8: String,
-        /// Observed value_threshold from policy criteria (stroops).
-        ///
-        /// The check is against stroops at the SaError layer; USD conversion
-        /// happens at the policy-engine layer.
+        /// Observed per-transaction value threshold of the rule (stroops);
+        /// `-1` when the guard does not know it.
         observed_value_threshold_stroops: i64,
         /// Per-request correlation identifier (UUIDv4).
         request_id: String,
@@ -2244,12 +2242,12 @@ pub enum SaError {
     ///
     /// Fired by the migration planner and the submission path. The `phase` is a
     /// closed-set `&'static str` discriminator naming the failure stage.
-    /// Production code constructs `phase` exclusively from the `MIGRATION_PHASES`
-    /// constant set defined below.
+    /// Production code constructs `phase` exclusively from the
+    /// `MIGRATION_PHASE_*` constants defined below.
     ///
     /// # Phase set (closed, 5 values)
     ///
-    /// See `MIGRATION_PHASES` and the closed-set test
+    /// See the `MIGRATION_PHASE_*` constants and the closed-set test
     /// `migration_phase_constant_set_is_closed` for the canonical enumeration.
     ///
     /// - `"preflight_destination_unknown"`: destination hash not in
@@ -2268,7 +2266,7 @@ pub enum SaError {
     ///
     /// # Security
     ///
-    /// `phase` is drawn from `MIGRATION_PHASES` + enforced by
+    /// `phase` is drawn from the `MIGRATION_PHASE_*` constants + enforced by
     /// `migration_phase_constant_set_is_closed`. `detail` is pre-redacted at
     /// the call site (no raw strkeys, secret bytes, or hash preimages beyond
     /// 8 hex chars).
@@ -2279,7 +2277,7 @@ pub enum SaError {
     VerifierMigrationFailed {
         /// Closed-set phase discriminator.
         ///
-        /// MUST be one of the 5 values in `MIGRATION_PHASES`. `&'static str`
+        /// MUST be one of the 5 `MIGRATION_PHASE_*` constants. `&'static str`
         /// for zero-allocation construction on the error path; the audit-log
         /// consumer allocates an owned `String` at write time.
         phase: &'static str,
@@ -2568,22 +2566,37 @@ impl From<stellar_agent_core::audit_log::signer_set::SignerSetCanonicalBodyError
     }
 }
 
-/// Canonical closed set for `SaError::VerifierMigrationFailed::phase`.
-///
-/// Every production emit site MUST use a string from this set. The test
-/// `migration_phase_constant_set_is_closed` verifies the set has exactly 5
-/// values, mirroring the `KNOWN_PHASES` / `phase_string_constant_set_is_closed`
-/// discipline for `SaError::DeploymentFailed`.
-///
-/// `pub(crate)` so the migration planner and submission path
-/// can import from the same source of truth; the test module also reads it.
-///
-pub(crate) const MIGRATION_PHASES: &[&str] = &[
-    "preflight_destination_unknown",
-    "preflight_destination_mutable",
-    "plan_build",
-    "submit_simulate",
-    "submit_send",
+/// Phase of [`SaError::VerifierMigrationFailed`] for a destination hash
+/// outside `VERIFIER_ALLOWLIST`.
+pub(crate) const MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN: &str =
+    "preflight_destination_unknown";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for an upgradeable
+/// destination contract.
+pub(crate) const MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE: &str =
+    "preflight_destination_mutable";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for a failure while the
+/// migration plan is built.
+pub(crate) const MIGRATION_PHASE_PLAN_BUILD: &str = "plan_build";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for a failed or misshapen
+/// simulation of a migration step.
+pub(crate) const MIGRATION_PHASE_SUBMIT_SIMULATE: &str = "submit_simulate";
+
+/// Phase of [`SaError::VerifierMigrationFailed`] for every other failure of a
+/// migration step after its simulation.
+pub(crate) const MIGRATION_PHASE_SUBMIT_SEND: &str = "submit_send";
+
+/// The closed set of [`SaError::VerifierMigrationFailed`] phases. The test
+/// `migration_phase_constant_set_is_closed` verifies it has exactly 5 values.
+#[cfg(test)]
+const MIGRATION_PHASES: &[&str] = &[
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
+    MIGRATION_PHASE_PLAN_BUILD,
+    MIGRATION_PHASE_SUBMIT_SIMULATE,
+    MIGRATION_PHASE_SUBMIT_SEND,
 ];
 
 /// Canonical inventory of every `SaError::AuthEntryConstructionFailed::stage`
@@ -2595,11 +2608,8 @@ pub(crate) const MIGRATION_PHASES: &[&str] = &[
 /// that every `stage: "<literal>"` occurrence outside `#[cfg(test)]` blocks
 /// is present in this set. Any undocumented stage value causes that test to
 /// fail with the stray literal named in the assertion message.
-///
-/// `pub(crate)` + `#[cfg(test)]`: the only consumer is the in-crate
-/// `#[cfg(test)]` module in `error.rs`.
 #[cfg(test)]
-pub(crate) const ALL_AUTH_ENTRY_STAGES: &[&str] = &[
+const ALL_AUTH_ENTRY_STAGES: &[&str] = &[
     "context_rule_ids",
     "auth_contexts_args",
     "signature_payload",
@@ -2722,7 +2732,7 @@ pub enum WebAuthnInvalidReason {
     /// secp256r1 verification failed (W3C steps 19+20; on-chain
     /// `webauthn.rs:350-356`).
     ///
-    /// This intentionally collapses malformed public-key input, adapter errors,
+    /// This intentionally collapses malformed public-key input, high-S signatures,
     /// and genuine bad signatures into the single OZ-compatible rejection class
     /// to avoid exposing verifier-internal detail to callers.
     SignatureInvalid,
@@ -2751,12 +2761,32 @@ impl std::fmt::Display for WebAuthnInvalidReason {
 /// Lifts a [`WebAuthnInvalidReason`] sub-code into a
 /// [`SaError::WebAuthnAssertionInvalid`].
 ///
-/// Lets call sites in `webauthn::pre_verifier` use `.into()` and
-/// `.ok_or(WebAuthnInvalidReason::X)?` rather than spelling the variant
-/// constructor at every site. Wire format unchanged.
+/// Preserves the reason in the smart-account error envelope.
 impl From<WebAuthnInvalidReason> for SaError {
     fn from(reason: WebAuthnInvalidReason) -> Self {
         Self::WebAuthnAssertionInvalid { reason }
+    }
+}
+
+/// Maps each core assertion failure to its smart-account error sub-code.
+impl From<stellar_agent_core::approval::webauthn::WebAuthnAssertionError> for SaError {
+    fn from(error: stellar_agent_core::approval::webauthn::WebAuthnAssertionError) -> Self {
+        use stellar_agent_core::approval::webauthn::WebAuthnAssertionError;
+
+        let reason = match error {
+            WebAuthnAssertionError::WrongType => WebAuthnInvalidReason::WrongType,
+            WebAuthnAssertionError::ChallengeMismatch => WebAuthnInvalidReason::ChallengeMismatch,
+            WebAuthnAssertionError::WrongRpId => WebAuthnInvalidReason::WrongRpId,
+            WebAuthnAssertionError::AuthDataTooShort => WebAuthnInvalidReason::AuthDataTooShort,
+            WebAuthnAssertionError::UpUnset => WebAuthnInvalidReason::UpUnset,
+            WebAuthnAssertionError::UvUnset => WebAuthnInvalidReason::UvUnset,
+            WebAuthnAssertionError::BeBsInvalid => WebAuthnInvalidReason::BeBsInvalid,
+            WebAuthnAssertionError::SignatureInvalid => WebAuthnInvalidReason::SignatureInvalid,
+            WebAuthnAssertionError::MalformedClientDataJson => {
+                WebAuthnInvalidReason::MalformedClientDataJson
+            }
+        };
+        Self::from(reason)
     }
 }
 
@@ -3143,6 +3173,64 @@ mod tests {
     use stellar_agent_core::audit_log::verify::VerifyError;
 
     use super::*;
+
+    #[test]
+    fn core_webauthn_errors_preserve_wire_code_and_message() {
+        use stellar_agent_core::approval::webauthn::WebAuthnAssertionError;
+
+        let cases = [
+            (
+                WebAuthnAssertionError::WrongType,
+                "sa.webauthn_assertion_invalid:wrong_type",
+                "WebAuthn assertion invalid: WrongType",
+            ),
+            (
+                WebAuthnAssertionError::ChallengeMismatch,
+                "sa.webauthn_assertion_invalid:challenge_mismatch",
+                "WebAuthn assertion invalid: ChallengeMismatch",
+            ),
+            (
+                WebAuthnAssertionError::WrongRpId,
+                "sa.webauthn_assertion_invalid:wrong_rp_id",
+                "WebAuthn assertion invalid: WrongRpId",
+            ),
+            (
+                WebAuthnAssertionError::AuthDataTooShort,
+                "sa.webauthn_assertion_invalid:auth_data_too_short",
+                "WebAuthn assertion invalid: AuthDataTooShort",
+            ),
+            (
+                WebAuthnAssertionError::UpUnset,
+                "sa.webauthn_assertion_invalid:up_unset",
+                "WebAuthn assertion invalid: UpUnset",
+            ),
+            (
+                WebAuthnAssertionError::UvUnset,
+                "sa.webauthn_assertion_invalid:uv_unset",
+                "WebAuthn assertion invalid: UvUnset",
+            ),
+            (
+                WebAuthnAssertionError::BeBsInvalid,
+                "sa.webauthn_assertion_invalid:be_bs_invalid",
+                "WebAuthn assertion invalid: BeBsInvalid",
+            ),
+            (
+                WebAuthnAssertionError::SignatureInvalid,
+                "sa.webauthn_assertion_invalid:signature_invalid",
+                "WebAuthn assertion invalid: SignatureInvalid",
+            ),
+            (
+                WebAuthnAssertionError::MalformedClientDataJson,
+                "sa.webauthn_assertion_invalid:malformed_client_data_json",
+                "WebAuthn assertion invalid: MalformedClientDataJson",
+            ),
+        ];
+        for (error, code, message) in cases {
+            let mapped = SaError::from(error);
+            assert_eq!(mapped.wire_code(), code);
+            assert_eq!(mapped.to_string(), message);
+        }
+    }
 
     /// Asserts that `wire_code()` returns the correct stable string for each variant.
     ///

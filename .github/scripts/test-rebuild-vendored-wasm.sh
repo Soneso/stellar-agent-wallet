@@ -1070,7 +1070,7 @@ pub mod deployment;
 }'
       ;;
     u2)
-      insert_before "$REPO/$CRATE/src/managers/signers.rs" '^pub\(crate\) fn verifier_hash_allowlisted' ' macro_rules! selected_allowlist { () => { RELEASE_ALLOWLIST }; }
+      insert_before "$REPO/$CRATE/src/managers/signers.rs" '^pub\(super\) fn verifier_hash_allowlisted' ' macro_rules! selected_allowlist { () => { RELEASE_ALLOWLIST }; }
 const RELEASE_ALLOWLIST: &[crate::VerifierAllowlistEntry] = &[
     crate::VerifierAllowlistEntry {
         wasm_hash: [0x33; 32],

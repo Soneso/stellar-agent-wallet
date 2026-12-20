@@ -1040,7 +1040,7 @@ impl VerifierRegistry {
         })?;
 
         // Atomic write: write to temp file, fsync, rename.
-        atomic_write_0600(path, toml_str.as_bytes())
+        atomic_write_0600(parent, path, toml_str.as_bytes())
             .map_err(|e| SaError::NetworksTomlIo { source: e })?;
 
         Ok(())
@@ -1163,7 +1163,7 @@ fn default_networks_toml_path_with_override(
 /// # Errors
 ///
 /// Returns `io::Error` on any filesystem failure.
-fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
+pub(crate) fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -1180,8 +1180,9 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
 
 /// Writes `contents` to `path` atomically via a sibling temp file.
 ///
-/// 1. Create a named temp file in the same directory as `path` (avoids cross-device
-///    rename issues; the rename is then intra-filesystem and atomic on POSIX).
+/// 1. Create a named temp file in `parent`, the existing directory of `path`
+///    (avoids cross-device rename issues; the rename is then intra-filesystem
+///    and atomic on POSIX).
 /// 2. Set the temp file to mode `0600` on POSIX before writing.
 /// 3. Write + `sync_data`.
 /// 4. Rename the temp file over `path`.
@@ -1191,16 +1192,12 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
 /// # Errors
 ///
 /// Returns `io::Error` on any filesystem failure.
-fn atomic_write_0600(path: &std::path::Path, contents: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_0600(
+    parent: &std::path::Path,
+    path: &std::path::Path,
+    contents: &[u8],
+) -> Result<(), std::io::Error> {
     use std::io::Write as _;
-
-    // The parent directory must exist before creating the temp file.
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "registry path has no parent directory",
-        )
-    })?;
 
     // Create a named temp file in the same directory.
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;

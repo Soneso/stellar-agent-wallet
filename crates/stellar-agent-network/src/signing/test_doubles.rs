@@ -15,6 +15,9 @@ use super::{
     TxSigningPayload, WebAuthnAssertion,
 };
 
+/// Operational ledger headroom used by signing-boundary fixtures.
+pub const OPERATIONAL_LEDGER_HEADROOM: u32 = super::ledger_witness::OPERATIONAL_LEDGER_HEADROOM;
+
 /// The precondition labels of the mainnet refusals `capture` recorded, in
 /// emission order.
 #[cfg(test)]

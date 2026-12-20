@@ -1831,7 +1831,7 @@ impl ContextRuleManager {
     ///   manager's timeout.
     /// - [`SaError::DeploymentFailed`]: simulate or submit failure.
     ///   On simulate failure the `redacted_reason` is the
-    ///   `SimulationErrorClass` of the error, with the OZ symbolic name of
+    ///   error's classification, with the OZ symbolic name of
     ///   a known contract error code; notably
     ///   `TooManyPolicies = 3011` (the on-chain defence for a bypassed CLI cap),
     ///   or the pinned rule's policies could not be read.
@@ -2523,7 +2523,7 @@ impl ContextRuleManager {
     /// - [`SaError::DeploymentFailed`] / [`SaError::AuthEntryConstructionFailed`]
     ///   on transport or RPC failure propagated from [`Self::get_rule`].
     ///
-    pub(crate) async fn check_rule_not_expired(
+    async fn check_rule_not_expired(
         &self,
         smart_account: ScAddress,
         rule_id: u32,
@@ -3345,7 +3345,7 @@ impl RuleContext {
 /// `soroban_sdk::Address`, which requires a host `Env` to construct.
 /// `ContextRuleSignerInput` carries only the off-chain XDR types
 /// ([`ScAddress`] + raw `Vec<u8>`) and is encoded to the on-chain
-/// `Signer` ScVal at install time via `encode_signer`.
+/// `Signer` ScVal at install time.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ContextRuleDefinition {
@@ -3369,7 +3369,7 @@ pub struct ContextRuleDefinition {
 /// SHA `a9c4216`). Carries off-chain XDR types so callers don't need a
 /// soroban-sdk host `Env` to construct values.
 ///
-/// Encoded to the on-chain wire shape by `encode_signer`:
+/// Encoded to the on-chain wire shape:
 /// - `Delegated { address }` → `ScVal::Vec([Symbol("Delegated"), Address(address)])`
 /// - `External { verifier, pubkey_data }` →
 ///   `ScVal::Vec([Symbol("External"), Address(verifier), Bytes(pubkey_data)])`
@@ -4264,15 +4264,15 @@ pub fn build_add_context_rule_args_for_test(
 /// The signer-set state an install of a [`ContextRuleDefinition`]
 /// authorizes, which the confirmed rule must show before it is baselined.
 #[derive(Debug)]
-pub(crate) struct ExpectedInstallState {
+pub(super) struct ExpectedInstallState {
     /// The version-2 identities of the definition's signers, in the
     /// definition's order. The chain assigns the ids, so the comparison
     /// treats them as a multiset.
-    pub(crate) signers: Vec<SignerIdentityV2>,
+    pub(super) signers: Vec<SignerIdentityV2>,
     /// The simple-threshold policy and the threshold its install parameter
     /// sets; `None` when no policy of the definition is the simple-threshold
     /// policy.
-    pub(crate) threshold: Option<ThresholdObservation>,
+    pub(super) threshold: Option<ThresholdObservation>,
 }
 
 /// Header context produced by [`ContextRuleManager::preflight_mutation_header`].
@@ -4364,7 +4364,7 @@ fn validate_install_definition_local(
 /// - [`SaError::SimpleThresholdInstallRefused`]: the simple-threshold
 ///   policy's install parameter is not the threshold map with a non-zero
 ///   threshold.
-pub(crate) fn expected_install_state(
+fn expected_install_state(
     definition: &ContextRuleDefinition,
     pinned_policy_wasm_hashes: &[(ScAddress, [u8; 32])],
 ) -> Result<ExpectedInstallState, SaError> {
@@ -4808,7 +4808,7 @@ pub fn decode_context_type_from_scval(rule_scval: &ScVal) -> Result<RuleContext,
 ///   unreadable) or longer than OZ `MAX_EXTERNAL_KEY_SIZE`.
 /// - The same error if `Symbol`, `BytesM`, or `ScVec` construction fails
 ///   (unreachable on well-formed inputs).
-pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError> {
+fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError> {
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
@@ -5120,7 +5120,7 @@ const CONTEXT_RULE_NOT_FOUND_CODE: u32 = 3000;
 /// of a smart account the sent auth entries name confirms a code. That class
 /// is display text only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SimulationErrorClass {
+enum SimulationErrorClass {
     /// The first `Error(Contract, #<code>)` the text names, with the OZ name
     /// of `code` when it is a known discriminant.
     Contract {
@@ -5149,7 +5149,7 @@ pub(crate) enum SimulationErrorClass {
 
 impl SimulationErrorClass {
     /// Classifies the simulation error text `raw`.
-    pub(crate) fn of(raw: &str) -> Self {
+    fn of(raw: &str) -> Self {
         if let Some(code) = first_contract_error_code(raw) {
             return Self::Contract {
                 code,
@@ -5242,7 +5242,7 @@ fn first_host_error(raw: &str) -> Option<(&'static str, &'static str)> {
 /// [`GET_CONTEXT_RULE_NOT_FOUND`]; any other classified failure reads
 /// `<entrypoint> simulation error: <class>`; an unclassified one reads
 /// `<entrypoint> simulation failed`. The reason holds no text of `raw`.
-pub(crate) fn read_only_simulation_reason(entrypoint: &'static str, raw: &str) -> String {
+fn read_only_simulation_reason(entrypoint: &'static str, raw: &str) -> String {
     match SimulationErrorClass::of(raw) {
         class if entrypoint == "get_context_rule" && class.is_context_rule_not_found() => {
             GET_CONTEXT_RULE_NOT_FOUND.to_owned()
@@ -5260,7 +5260,7 @@ const EVENT_LOG_MARKER: &str = "Event log (newest first)";
 ///
 /// The value is display text only. No decision reads it, and only
 /// [`refusal_class_text`] renders it.
-pub(crate) struct EventReason(SimulationErrorClass);
+struct EventReason(SimulationErrorClass);
 
 impl std::fmt::Debug for EventReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -5289,11 +5289,7 @@ fn top_level_error(raw: &str) -> &str {
 /// any event log. A top-level reason named without a code is always shown as
 /// named. Event data only orders the choice. A response without events, or
 /// with an event that does not decode, shows the top-level error.
-pub(crate) fn event_reason(
-    raw: &str,
-    events: &[String],
-    origins: &[ContractId],
-) -> Option<EventReason> {
+fn event_reason(raw: &str, events: &[String], origins: &[ContractId]) -> Option<EventReason> {
     let top = SimulationErrorClass::of(top_level_error(raw));
     let shown = match top {
         SimulationErrorClass::ContractNamed { .. } => top,
@@ -5418,10 +5414,7 @@ fn render_legacy_value(value: &ScVal, out: &mut String) {
 }
 
 /// Renders the displayed class: `reason` when present, otherwise `text`.
-pub(crate) fn refusal_class_text(
-    text: &SimulationErrorClass,
-    reason: Option<&EventReason>,
-) -> String {
+fn refusal_class_text(text: &SimulationErrorClass, reason: Option<&EventReason>) -> String {
     reason.map_or(text, |reason| &reason.0).to_string()
 }
 
@@ -5444,7 +5437,7 @@ pub(crate) fn refusal_text(
 ///
 /// The list holds each id once. Other address kinds, other envelope types,
 /// arguments and sub-invocations add no origin.
-pub(crate) fn simulation_origins(envelope: &stellar_xdr::TransactionEnvelope) -> Vec<ContractId> {
+fn simulation_origins(envelope: &stellar_xdr::TransactionEnvelope) -> Vec<ContractId> {
     let mut origins = Vec::new();
     let stellar_xdr::TransactionEnvelope::Tx(tx) = envelope else {
         return origins;
@@ -5525,7 +5518,7 @@ pub(crate) fn simulation_refusal(
 /// The refusal of a failed read-only simulation of `entrypoint`: the text
 /// error carries [`read_only_simulation_reason`], and the shown error carries
 /// `<entrypoint> simulation error: <displayed class>`.
-pub(crate) fn read_only_refusal(
+pub(super) fn read_only_refusal(
     entrypoint: &'static str,
     raw: &str,
     events: &[String],
@@ -5552,14 +5545,6 @@ pub(crate) fn parse_min_resource_fee(
         redacted_reason: format!("min_resource_fee u64->u32 cast failed: {e}"),
     })
 }
-
-// `build_and_sign_delegated_g_key_entry` and `resimulate_with_signed_auth`
-// live in `managers/auth_entry.rs` with the rest of the auth-entry assembly
-// pipeline. Re-exported here so call sites in `submit.rs` and
-// `authorization.rs` resolve without path changes.
-pub(crate) use crate::managers::auth_entry::{
-    build_and_sign_delegated_g_key_entry, resimulate_with_signed_auth,
-};
 
 /// Builds the final InvokeHostFunction transaction envelope with the signed
 /// smart-account auth-entry injected, ready for SEP-23 source-account
@@ -6271,7 +6256,7 @@ pub(crate) fn scaddress_to_strkey(addr: &ScAddress) -> Result<String, SaError> {
 /// audit formatting never panics on unsupported address variants.
 ///
 /// Delegates to [`stellar_agent_core::sc_address::scaddress_to_strkey`].
-pub(crate) fn xdr_scaddress_to_strkey_or_sentinel(addr: &ScAddress) -> String {
+pub(super) fn xdr_scaddress_to_strkey_or_sentinel(addr: &ScAddress) -> String {
     stellar_agent_core::sc_address::scaddress_to_strkey(addr)
         .unwrap_or_else(|_| "[unknown-address-type]".to_owned())
 }
@@ -6469,6 +6454,7 @@ mod tests {
     use super::*;
     use crate::managers::signers::tests::testnet_target;
     use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
+    use stellar_agent_network::signing::test_doubles::OPERATIONAL_LEDGER_HEADROOM;
     use stellar_xdr::{AccountId, ContractId, PublicKey, Uint256};
 
     fn checked_delegate(byte: u8) -> ContextRuleSignerInput {
@@ -7659,7 +7645,7 @@ mod tests {
     fn validate_latest_ledger_ceiling_accepted() {
         let ceiling = u32::MAX
             .saturating_sub(AUTH_VALIDITY_LEDGERS)
-            .saturating_sub(1_000_000);
+            .saturating_sub(OPERATIONAL_LEDGER_HEADROOM);
         validate_latest_ledger(ceiling).expect("ceiling value must be accepted");
     }
 
@@ -7667,7 +7653,7 @@ mod tests {
     fn validate_latest_ledger_above_ceiling_is_rejected() {
         let above_ceiling = u32::MAX
             .saturating_sub(AUTH_VALIDITY_LEDGERS)
-            .saturating_sub(1_000_000)
+            .saturating_sub(OPERATIONAL_LEDGER_HEADROOM)
             .saturating_add(1);
         let err = validate_latest_ledger(above_ceiling).unwrap_err();
         assert!(

@@ -55,19 +55,19 @@ use stellar_agent_core::audit_log::signer_set::SignerSetView;
 pub struct FrozenChainStateTuple {
     /// The observed signer-set view, in the version of the state row it
     /// matched.
-    pub(crate) observed_chain_state: SignerSetView,
+    observed_chain_state: SignerSetView,
 
     /// `(latest_ledger_seq, observed_at_unix_ms)`: the smallest
     /// `latestLedger` of the comparison's reads and the wall-clock instant
     /// the comparison completed.
-    pub(crate) simulation_ledger: (u32, i64),
+    simulation_ledger: (u32, i64),
 
     /// SHA-256 of the canonical JSON body of the state row the observation
     /// matched.
-    pub(crate) expected_audit_row_hash: [u8; 32],
+    expected_audit_row_hash: [u8; 32],
 
     /// The compared rule.
-    pub(crate) rule_id: u32,
+    rule_id: u32,
 }
 
 impl FrozenChainStateTuple {
