@@ -8,7 +8,7 @@ use stellar_agent_network::signing::Signer;
 
 use crate::{
     AuthorizationRecord, AuthorizationStatus, MppAuthorizationStore, MppError,
-    PreparedSponsoredCharge, RequestContext,
+    PreparedSponsoredCharge, RequestContext, error::replay_error,
 };
 
 /// Policy result that controls whether a prepared authorization is immediately
@@ -155,11 +155,9 @@ pub fn persist_prepared_authorization(
             if existing.status() != AuthorizationStatus::Ready {
                 return Err(MppError::state_unavailable());
             }
-            let store = approval_store
-                .take()
-                .ok_or_else(MppError::state_unavailable)?;
             let existing_prepared = existing.prepared_charge()?;
-            let pending = new_pending_approval(
+            let approval_nonce = insert_pending_approval(
+                &mut approval_store,
                 &existing,
                 &existing_prepared,
                 profile_name,
@@ -167,11 +165,6 @@ pub fn persist_prepared_authorization(
                 process_uid,
                 now_unix,
             )?;
-            let approval_nonce = pending.approval_nonce.clone();
-            let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
-            store
-                .insert(pending, now_ms)
-                .map_err(|_error| MppError::state_unavailable())?;
             let pending_record = state_store.mark_approval_pending(
                 existing.authorization_id(),
                 approval_nonce,
@@ -185,10 +178,8 @@ pub fn persist_prepared_authorization(
     match disposition {
         ApprovalDisposition::Allow => record.allow_commit(now_unix)?,
         ApprovalDisposition::RequireApproval => {
-            let store = approval_store
-                .take()
-                .ok_or_else(MppError::state_unavailable)?;
-            let pending = new_pending_approval(
+            let approval_nonce = insert_pending_approval(
+                &mut approval_store,
                 &record,
                 prepared,
                 profile_name,
@@ -196,17 +187,43 @@ pub fn persist_prepared_authorization(
                 process_uid,
                 now_unix,
             )?;
-            let approval_nonce = pending.approval_nonce.clone();
-            let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
-            store
-                .insert(pending, now_ms)
-                .map_err(|_error| MppError::state_unavailable())?;
             record.require_approval(approval_nonce, now_unix)?;
         }
     }
 
     let persisted = state_store.insert_prepared(record, now_unix)?;
     preview(&persisted)
+}
+
+fn unix_secs_to_ms(now_unix: i64) -> u64 {
+    u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000)
+}
+
+fn insert_pending_approval(
+    approval_store: &mut Option<&mut PendingApprovalStore>,
+    record: &AuthorizationRecord,
+    prepared: &PreparedSponsoredCharge,
+    profile_name: &str,
+    network_passphrase: &str,
+    process_uid: &str,
+    now_unix: i64,
+) -> Result<String, MppError> {
+    let store = approval_store
+        .take()
+        .ok_or_else(MppError::state_unavailable)?;
+    let pending = new_pending_approval(
+        record,
+        prepared,
+        profile_name,
+        network_passphrase,
+        process_uid,
+        now_unix,
+    )?;
+    let approval_nonce = pending.approval_nonce.clone();
+    store
+        .insert(pending, unix_secs_to_ms(now_unix))
+        .map_err(|_error| MppError::state_unavailable())?;
+    Ok(approval_nonce)
 }
 
 /// Builds the pending approval of `record`, with the digests that let every
@@ -319,15 +336,7 @@ pub fn authorization_status(
     now_unix: i64,
 ) -> Result<AuthorizationStatusView, MppError> {
     let record = state_store.load(authorization_id)?;
-    let status = if record.expires_at() <= now_unix
-        && matches!(
-            record.status(),
-            AuthorizationStatus::Prepared
-                | AuthorizationStatus::ApprovalPending
-                | AuthorizationStatus::Ready
-                | AuthorizationStatus::Authorized
-                | AuthorizationStatus::ReceiptObserved
-        ) {
+    let status = if record.is_expired_unresolved(now_unix) {
         AuthorizationStatus::ExpiredUnresolved
     } else {
         record.status()
@@ -418,33 +427,16 @@ where
     BeforeDelivery: FnOnce(&AuthorizedCharge<'_>) -> Result<(), MppError>,
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
-    let mut record = state_store.load(authorization_id)?;
-    if record.status() == AuthorizationStatus::ApprovalPending {
-        let nonce = record
-            .approval_nonce()
-            .ok_or_else(MppError::approval_invalid)?;
-        let approvals = approval_store.ok_or_else(MppError::approval_invalid)?;
-        let key = approval_key.ok_or_else(MppError::approval_invalid)?;
-        let prepared = record.prepared_charge()?;
-        require_displayed_context(approvals, nonce, &prepared)?;
-        let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
-        if !approvals.verify_mpp_charge_attestation(
-            key,
-            binding,
-            nonce,
-            record.fingerprint(),
-            prepared.artifact_hash(),
-            now_ms,
-        ) {
-            return Err(MppError::approval_invalid());
-        }
-        record = state_store.mark_ready(authorization_id, now_unix)?;
-    }
-    if record.status() != AuthorizationStatus::Ready {
-        return Err(replay_error());
-    }
+    let _ready = verify_pending_approval(
+        state_store,
+        approval_store,
+        approval_key,
+        binding,
+        authorization_id,
+        now_unix,
+    )?;
 
-    record = state_store.claim_ready(authorization_id, now_unix)?;
+    let mut record = state_store.claim_ready(authorization_id, now_unix)?;
     let prepared = record.prepared_charge()?;
     let effects = crate::mpp_value_effects(prepared.selected());
     if let Err(error) = before_sign(&record, &prepared, &effects) {
@@ -638,7 +630,7 @@ pub fn verify_pending_approval(
     let key = approval_key.ok_or_else(MppError::approval_invalid)?;
     let prepared = record.prepared_charge()?;
     require_displayed_context(approvals, nonce, &prepared)?;
-    let now_ms = u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000);
+    let now_ms = unix_secs_to_ms(now_unix);
     if !approvals.verify_mpp_charge_attestation(
         key,
         binding,
@@ -677,7 +669,7 @@ fn context_terms(context: &RequestContext) -> (String, String, String) {
     match context {
         // The displayed target strips the query and fragment: query values may
         // carry sensitive request data and must not reach approval summaries
-        // or previews. Replay binding is unaffected — the full canonical
+        // or previews. Replay binding is unaffected; the full canonical
         // resource stays in the context digest and fingerprint.
         RequestContext::Http(http) => (
             "http".to_owned(),
@@ -696,13 +688,6 @@ fn entry_inconsistent_error() -> MppError {
     MppError::new(
         crate::MppErrorCode::EntryInconsistent,
         "the pending approval does not show the request this authorization commits",
-    )
-}
-
-fn replay_error() -> MppError {
-    MppError::new(
-        crate::MppErrorCode::AuthorizationReplayed,
-        "MPP authorization has already been consumed",
     )
 }
 

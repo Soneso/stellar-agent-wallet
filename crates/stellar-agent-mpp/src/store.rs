@@ -16,16 +16,21 @@ use stellar_agent_core::{
     error::{ValidationError, WalletError},
     file_lock::HeldFileLock,
     profile::owner_key::{self, OwnerKeyContext},
-    profile::schema::{KeyringEntryRef, Profile, canonical_data_root, intent_account},
+    profile::schema::{
+        KeyringEntryRef, Profile, canonical_data_root, generation_account, intent_account,
+    },
 };
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::{
-    error::{MppError, MppErrorCode},
+    error::{MppError, MppErrorCode, replay_error},
     limits::MAX_CHALLENGE_LIFETIME_SECS,
     receipt::PaymentReceipt,
-    state::{AuthorizationRecord, AuthorizationStatus, HostObservation, LedgerOutcome},
+    state::{
+        AUTHORIZATION_ID_HEX_LEN, AUTHORIZATION_ID_PREFIX, AuthorizationRecord,
+        AuthorizationStatus, HostObservation, LedgerOutcome, validate_approval_nonce,
+    },
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -263,10 +268,8 @@ impl MppAuthorizationStore {
     ///
     /// Returns `mpp.state_unavailable` if the canonical data root is unavailable.
     pub fn for_profile(profile_name: &str, key: [u8; 32]) -> Result<Self, MppError> {
-        let stem = hex::encode(Sha256::digest(profile_name.as_bytes()));
-        let root = canonical_data_root().map_err(|_error| MppError::state_unavailable())?;
         Ok(Self::at_path(
-            root.join("mpp").join(format!("{stem}.state")),
+            profile_state_path(profile_name)?,
             key,
             generation_entry_ref(&KeyringEntryRef::default_mpp_state_key(profile_name)),
         ))
@@ -288,25 +291,20 @@ impl MppAuthorizationStore {
         profile: &Profile,
         binding: BindingCheck,
     ) -> Result<Self, MppError> {
-        let placeholder = Self::for_profile(profile_name, [0; 32])?;
+        let path = profile_state_path(profile_name)?;
         let entry_ref = KeyringEntryRef::default_mpp_state_key(profile_name);
-        Self::open_for_prepare_audited_at(
-            placeholder.path,
-            &entry_ref,
-            profile_name,
-            |generation| {
-                emit_state_audit(
-                    profile,
+        Self::open_for_prepare_audited_at(path, &entry_ref, profile_name, |generation| {
+            emit_state_audit(
+                profile,
+                profile_name,
+                binding,
+                AuditEntry::new_mpp_state_adopted(
                     profile_name,
-                    binding,
-                    AuditEntry::new_mpp_state_adopted(
-                        profile_name,
-                        generation,
-                        uuid::Uuid::new_v4().to_string(),
-                    ),
-                )
-            },
-        )
+                    generation,
+                    uuid::Uuid::new_v4().to_string(),
+                ),
+            )
+        })
     }
 
     fn open_for_prepare_audited_at(
@@ -370,9 +368,9 @@ impl MppAuthorizationStore {
         profile: &Profile,
         binding: BindingCheck,
     ) -> Result<Option<Self>, MppError> {
-        let placeholder = Self::for_profile(profile_name, [0; 32])?;
+        let path = profile_state_path(profile_name)?;
         let entry_ref = KeyringEntryRef::default_mpp_state_key(profile_name);
-        Self::open_for_read_audited_at(placeholder.path, &entry_ref, profile_name, |generation| {
+        Self::open_for_read_audited_at(path, &entry_ref, profile_name, |generation| {
             emit_state_audit(
                 profile,
                 profile_name,
@@ -521,29 +519,23 @@ impl MppAuthorizationStore {
         reason: &str,
         now_unix: i64,
     ) -> Result<MppStateReset, MppError> {
-        let placeholder = Self::for_profile(profile_name, [0; 32])?;
+        let path = profile_state_path(profile_name)?;
         let key_ref = KeyringEntryRef::default_mpp_state_key(profile_name);
-        Self::reset_at(
-            placeholder.path,
-            &key_ref,
-            profile_name,
-            now_unix,
-            |outcome| {
-                emit_state_audit(
-                    profile,
+        Self::reset_at(path, &key_ref, profile_name, now_unix, |outcome| {
+            emit_state_audit(
+                profile,
+                profile_name,
+                binding,
+                AuditEntry::new_mpp_state_reset(
                     profile_name,
-                    binding,
-                    AuditEntry::new_mpp_state_reset(
-                        profile_name,
-                        outcome.discarded_generation,
-                        outcome.carried_generation,
-                        outcome.stale_carry.is_some(),
-                        reason,
-                        uuid::Uuid::new_v4().to_string(),
-                    ),
-                )
-            },
-        )
+                    outcome.discarded_generation,
+                    outcome.carried_generation,
+                    outcome.stale_carry.is_some(),
+                    reason,
+                    uuid::Uuid::new_v4().to_string(),
+                ),
+            )
+        })
     }
 
     fn reset_at(
@@ -963,9 +955,9 @@ impl MppAuthorizationStore {
     ///
     /// Returns `mpp.receipt_conflict` if a different receipt was already stored,
     /// and `mpp.authorization_not_found` when the store holds no record under
-    /// `authorization_id` — the same answer [`Self::load`] gives, because this
+    /// `authorization_id` (the same answer [`Self::load`] gives, because this
     /// is the one mutating entry point whose identifier comes straight from the
-    /// caller rather than from a record this store just loaded.
+    /// caller rather than from a record this store just loaded).
     pub fn record_receipt(
         &self,
         authorization_id: &str,
@@ -1057,16 +1049,7 @@ impl MppAuthorizationStore {
     pub fn prune(&self, now_unix: i64) -> Result<usize, MppError> {
         self.mutate(|wire| {
             for record in &mut wire.records {
-                if record.expires_at() <= now_unix
-                    && matches!(
-                        record.status(),
-                        AuthorizationStatus::Prepared
-                            | AuthorizationStatus::ApprovalPending
-                            | AuthorizationStatus::Ready
-                            | AuthorizationStatus::Authorized
-                            | AuthorizationStatus::ReceiptObserved
-                    )
-                {
+                if record.is_expired_unresolved(now_unix) {
                     record.transition(AuthorizationStatus::ExpiredUnresolved, now_unix)?;
                 }
             }
@@ -1100,11 +1083,11 @@ impl MppAuthorizationStore {
     ///
     /// The refusal is a parameter because the two caller families mean
     /// different things by a missing record. A caller acting on an identifier
-    /// its user supplied — [`Self::record_receipt`] — is answering a lookup,
+    /// its user supplied ([`Self::record_receipt`]) is answering a lookup,
     /// and must answer it the same way every other lookup does. The internal
-    /// lifecycle transitions loaded the record under this same lock moments
-    /// earlier, so a record missing there is corruption, not a caller mistake,
-    /// and stays `mpp.state_unavailable`.
+    /// lifecycle transitions act on an identifier already loaded by a prior
+    /// store call, so a record missing there is corruption, not a caller
+    /// mistake, and stays `mpp.state_unavailable`.
     fn update_record<F>(
         &self,
         authorization_id: &str,
@@ -1131,7 +1114,7 @@ impl MppAuthorizationStore {
         F: FnOnce(&mut WireStore) -> Result<T, MppError>,
     {
         // The store directory is established by lock acquisition, which every
-        // path — read and write — goes through first.
+        // path (read and write) goes through first.
         let lock = self.acquire_lock()?;
         let mut wire = self.read_verified(&lock)?;
         let generation = wire.generation;
@@ -1235,8 +1218,8 @@ impl MppAuthorizationStore {
                 return Err(rollback_error());
             }
         }
-        // Only a proven absence reads as an empty store. Any other outcome —
-        // a dangling symlink at the state path included — falls through to the
+        // Only a proven absence reads as an empty store. Any other outcome (a
+        // dangling symlink at the state path included) falls through to the
         // symlink and metadata checks and fails closed there.
         if provably_absent(&self.path) {
             return match load_generation(&self.generation_entry)? {
@@ -1378,11 +1361,9 @@ impl MppAuthorizationStore {
             .persist(&self.path)
             .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|_error| MppError::state_unavailable())?;
-        }
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_PUBLICATION)?;
         #[cfg(test)]
@@ -1513,9 +1494,15 @@ fn emit_state_audit(
         .map_err(|_| unavailable())
 }
 
+fn profile_state_path(profile_name: &str) -> Result<PathBuf, MppError> {
+    let stem = hex::encode(Sha256::digest(profile_name.as_bytes()));
+    let root = canonical_data_root().map_err(|_error| MppError::state_unavailable())?;
+    Ok(root.join("mpp").join(format!("{stem}.state")))
+}
+
 /// The counter shares the state key's service and uses a distinct account.
 fn generation_entry_ref(key: &KeyringEntryRef) -> KeyringEntryRef {
-    KeyringEntryRef::new(key.service.clone(), format!("{}-generation", key.account))
+    KeyringEntryRef::new(key.service.clone(), generation_account(&key.account))
 }
 
 /// The intent counter shares the committed counter's service.
@@ -1737,22 +1724,13 @@ fn reject_symlink(path: &Path) -> Result<(), MppError> {
 }
 
 fn validate_authorization_id(value: &str) -> Result<(), MppError> {
-    if value.len() != 36
-        || !value.starts_with("mpp_")
-        || !value[4..]
+    let Some(hex_suffix) = value.strip_prefix(AUTHORIZATION_ID_PREFIX) else {
+        return Err(MppError::state_unavailable());
+    };
+    if hex_suffix.len() != AUTHORIZATION_ID_HEX_LEN
+        || !hex_suffix
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(MppError::state_unavailable());
-    }
-    Ok(())
-}
-
-fn validate_approval_nonce(value: &str) -> Result<(), MppError> {
-    if value.len() != 22
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
         return Err(MppError::state_unavailable());
     }
@@ -1782,16 +1760,9 @@ pub fn absent_state_approval_lookup_error(approval_nonce: &str) -> MppError {
         .unwrap_or_else(MppError::authorization_not_found)
 }
 
-const fn replay_error() -> MppError {
-    MppError::new(
-        MppErrorCode::AuthorizationReplayed,
-        "MPP authorization has already been consumed",
-    )
-}
-
 /// Store tests.
 ///
-/// # Keyring serialisation
+/// # Keyring serialization
 ///
 /// Every test that installs the mock keyring store mutates process-global
 /// state, so all of them are `#[serial_test::serial]`: two running
@@ -2019,8 +1990,8 @@ pub(crate) mod tests {
     ///
     /// The read surface distinguishes exactly one thing: the provable
     /// never-minted state, no key AND no file. Once a file exists, an absent
-    /// key and an environmental keyring failure are indistinguishable — both
-    /// are `mpp.state_unavailable` — so deleting the key, rotating it, or
+    /// key and an environmental keyring failure are indistinguishable (both
+    /// are `mpp.state_unavailable`), so deleting the key, rotating it, or
     /// running without an interactive keyring session can never be answered as
     /// "nothing was ever here" and reset replay protection.
     #[test]
@@ -3146,13 +3117,13 @@ pub(crate) mod tests {
     }
 
     /// `record_receipt` answers an identifier its caller supplied, so a store
-    /// holding no such record answers exactly as `load` does — the verb cannot
+    /// holding no such record answers exactly as `load` does; the verb cannot
     /// return two different codes for one user error depending on store state
     /// the caller cannot see.
     ///
     /// The internal lifecycle transitions keep the state refusal: each acts on
-    /// a record loaded under this same lock moments earlier, so a record
-    /// missing there is corruption, not a caller mistake.
+    /// an identifier already loaded by a prior store call, so a record missing
+    /// there is corruption, not a caller mistake.
     #[test]
     #[serial_test::serial]
     fn a_caller_supplied_identifier_is_not_found_while_a_lifecycle_transition_is_a_state_failure() {
@@ -3211,7 +3182,7 @@ pub(crate) mod tests {
             assert_eq!(
                 outcome.expect_err("no record to transition").code(),
                 STATE_CODE,
-                "{label} acts on a record it loaded under this lock; a vanished one is corruption"
+                "{label} acts on an identifier already loaded by a prior store call; a vanished one is corruption"
             );
         }
     }
@@ -3351,13 +3322,13 @@ pub(crate) mod tests {
     ///
     /// A dangling link is invisible to an existence test that follows links.
     /// Treating "does not resolve" as "is not there" reads the state path as an
-    /// empty store, and skips the lock path's symlink check — after which the
+    /// empty store, and skips the lock path's symlink check, after which the
     /// open creates and locks the file the link points at, since `O_CREAT`
     /// follows symlinks. Read verbs reach both paths.
     ///
     /// The store-directory case is here as an invariant rather than as the
     /// discriminator for a particular implementation: `mkdir` refuses a
-    /// symlinked path with `EEXIST` and never materialises its target, so the
+    /// symlinked path with `EEXIST` and never materializes its target, so the
     /// directory can only ever be refused, whether the inspection runs before
     /// the creation or after it.
     #[cfg(unix)]
@@ -3414,7 +3385,7 @@ pub(crate) mod tests {
         );
         assert!(
             !directory_target.exists(),
-            "the refusal must not materialise the store directory at the link target"
+            "the refusal must not materialize the store directory at the link target"
         );
     }
 

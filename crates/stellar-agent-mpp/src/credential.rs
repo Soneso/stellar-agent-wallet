@@ -15,7 +15,7 @@ use crate::{
     challenge::{ChallengeEcho, SelectedChallenge},
     context::RequestContext,
     error::{MppError, MppErrorCode},
-    limits::{MAX_CREDENTIAL_BYTES, MAX_XDR_BYTES},
+    limits::{MAX_CREDENTIAL_BYTES, MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES},
 };
 
 /// Transport-ready credential returned to a trusted host.
@@ -79,7 +79,7 @@ pub fn build_credential(
             "credential payer must be a classic account",
         ));
     }
-    if transaction_xdr.len() > MAX_XDR_BYTES.saturating_mul(2) {
+    if transaction_xdr.len() > MAX_ENCODED_XDR_BYTES {
         return Err(credential_too_large());
     }
     let decoded = STANDARD.decode(transaction_xdr).map_err(|_error| {
@@ -247,6 +247,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_payer_xdr_and_credential_size() {
+        assert_eq!(MAX_ENCODED_XDR_BYTES, 262_144);
         let xdr = STANDARD.encode([0_u8; 32]);
         assert_eq!(
             build_credential(&selected(), "not-a-payer", &xdr)
@@ -255,7 +256,7 @@ mod tests {
             "mpp.challenge_invalid"
         );
         assert_eq!(
-            build_credential(&selected(), ACCOUNT, &"A".repeat(MAX_XDR_BYTES * 2 + 1))
+            build_credential(&selected(), ACCOUNT, &"A".repeat(MAX_ENCODED_XDR_BYTES + 1))
                 .expect_err("encoded XDR bound")
                 .code(),
             "mpp.credential_too_large"

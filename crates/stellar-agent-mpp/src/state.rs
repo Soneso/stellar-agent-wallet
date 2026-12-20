@@ -8,8 +8,33 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     SelectedChallenge,
     error::{MppError, MppErrorCode},
-    sponsored::{PreparedSponsoredCharge, StoredPreparedCharge},
+    sponsored::{PreparedSponsoredCharge, StoredPreparedCharge, update_length_prefixed},
 };
+
+/// Prefix of every durable MPP authorization identifier.
+pub(crate) const AUTHORIZATION_ID_PREFIX: &str = "mpp_";
+
+/// Number of lowercase hex characters taken from the authorization fingerprint
+/// after [`AUTHORIZATION_ID_PREFIX`] (16 fingerprint bytes = 32 hex chars).
+pub(crate) const AUTHORIZATION_ID_HEX_LEN: usize = 32;
+
+pub(crate) fn format_authorization_id(fingerprint: &[u8; 32]) -> String {
+    format!(
+        "{AUTHORIZATION_ID_PREFIX}{}",
+        &hex::encode(fingerprint)[..AUTHORIZATION_ID_HEX_LEN]
+    )
+}
+
+pub(crate) fn validate_approval_nonce(value: &str) -> Result<(), MppError> {
+    if value.len() != stellar_agent_core::EXPECTED_NONCE_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(MppError::state_unavailable());
+    }
+    Ok(())
+}
 
 /// Durable authorization lifecycle state.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,7 +83,7 @@ impl AuthorizationStatus {
         )
     }
 
-    pub(crate) const fn allows(self, next: Self) -> bool {
+    const fn allows(self, next: Self) -> bool {
         matches!(
             (self, next),
             (Self::Prepared, Self::ApprovalPending | Self::Ready)
@@ -160,7 +185,7 @@ impl AuthorizationRecord {
             prepared.payer(),
             prepared.selected(),
         )?;
-        let authorization_id = format!("mpp_{}", &hex::encode(fingerprint)[..32]);
+        let authorization_id = format_authorization_id(&fingerprint);
         Ok(Self {
             authorization_id,
             fingerprint,
@@ -206,8 +231,7 @@ impl AuthorizationRecord {
             &context_digest,
             selected.challenge_digest(),
         ] {
-            hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
-            hash.update(value);
+            update_length_prefixed(&mut hash, value);
         }
         Ok(hash.finalize().into())
     }
@@ -220,6 +244,12 @@ impl AuthorizationRecord {
     #[must_use]
     pub const fn status(&self) -> AuthorizationStatus {
         self.status
+    }
+
+    /// Returns whether this record has reached or passed expiry while still in
+    /// a status that transitions to [`AuthorizationStatus::ExpiredUnresolved`].
+    pub(crate) const fn is_expired_unresolved(&self, now_unix: i64) -> bool {
+        self.expires_at <= now_unix && self.status.allows(AuthorizationStatus::ExpiredUnresolved)
     }
 
     /// Returns the effective challenge expiry.
@@ -279,20 +309,15 @@ impl AuthorizationRecord {
     }
 
     pub(crate) fn validate(&self) -> Result<(), MppError> {
-        let expected_id = format!("mpp_{}", &hex::encode(self.fingerprint)[..32]);
+        let expected_id = format_authorization_id(&self.fingerprint);
         if self.authorization_id != expected_id
             || self.updated_at < self.created_at
             || self.expires_at < self.created_at
         {
             return Err(MppError::state_unavailable());
         }
-        if let Some(nonce) = self.approval_nonce.as_deref()
-            && (nonce.len() != 22
-                || !nonce
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-        {
-            return Err(MppError::state_unavailable());
+        if let Some(nonce) = self.approval_nonce.as_deref() {
+            validate_approval_nonce(nonce)?;
         }
         if self.status == AuthorizationStatus::ApprovalPending && self.approval_nonce.is_none() {
             return Err(MppError::state_unavailable());
@@ -575,7 +600,7 @@ mod tests {
         record.validate().expect("initial record");
 
         let nonce = "approval_nonce_value12".to_owned();
-        assert_eq!(nonce.len(), 22);
+        assert_eq!(nonce.len(), stellar_agent_core::EXPECTED_NONCE_LEN);
         record
             .require_approval(nonce.clone(), now + 1)
             .expect("pending");

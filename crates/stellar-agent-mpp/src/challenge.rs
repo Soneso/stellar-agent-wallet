@@ -11,8 +11,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     CHARGE_INTENT, STELLAR_METHOD, TESTNET_NETWORK,
-    context::{HttpRequestContext, McpRequestContext, RequestContext},
-    error::{MppError, MppErrorCode},
+    context::{HttpRequestContext, McpRequestContext, RequestContext, is_token_byte},
+    error::{MppError, MppErrorCode, input_too_large},
     json::{canonical_json, parse_strict_json},
     limits::{
         MAX_CHALLENGE_BYTES, MAX_CHALLENGE_LIFETIME_SECS, MAX_CHALLENGES, MAX_FIELD_BYTES,
@@ -478,9 +478,6 @@ fn parse_auth_value(bytes: &[u8], start: usize) -> Result<(String, usize), MppEr
     while let Some(&byte) = bytes.get(index) {
         match byte {
             b'"' => {
-                if value.len() > MAX_HEADER_BYTES {
-                    return Err(input_too_large());
-                }
                 let text = String::from_utf8(value).map_err(|_error| invalid_challenge())?;
                 return Ok((text, index + 1));
             }
@@ -514,27 +511,6 @@ const fn skip_ows(bytes: &[u8], mut index: usize) -> usize {
         index += 1;
     }
     index
-}
-
-const fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
 }
 
 fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(), MppError> {
@@ -635,13 +611,7 @@ fn parse_amount(value: &str) -> Result<i128, MppError> {
     {
         return Err(invalid_challenge());
     }
-    let amount = value
-        .parse::<i128>()
-        .map_err(|_error| invalid_challenge())?;
-    if amount <= 0 {
-        return Err(invalid_challenge());
-    }
-    Ok(amount)
+    value.parse::<i128>().map_err(|_error| invalid_challenge())
 }
 
 fn validate_digest_binding(
@@ -762,13 +732,6 @@ fn validate_long_field(value: &str) -> Result<(), MppError> {
 
 const fn invalid_challenge() -> MppError {
     MppError::new(MppErrorCode::ChallengeInvalid, "invalid payment challenge")
-}
-
-const fn input_too_large() -> MppError {
-    MppError::new(
-        MppErrorCode::InputTooLarge,
-        "MPP input exceeds a named limit",
-    )
 }
 
 #[cfg(test)]
@@ -1248,16 +1211,8 @@ mod tests {
         ] {
             assert!(parse_payment_header(header).is_err(), "accepted {header:?}");
         }
-        // A quoted value beyond the header ceiling fails structurally; an
-        // over-long but header-fitting `id` parses and is then rejected by the
-        // semantic short-field bound during selection.
-        assert!(
-            parse_payment_header(&format!(
-                "Payment id=\"{}\"",
-                "x".repeat(MAX_HEADER_BYTES + 1)
-            ))
-            .is_err()
-        );
+        // An over-long but header-fitting `id` parses and is then rejected by
+        // the semantic short-field bound during selection.
         let long_id = format!(
             "Payment id=\"{}\", realm=server, method=stellar, intent=charge, request=e30",
             "x".repeat(MAX_LONG_FIELD_BYTES + 1)
@@ -1287,8 +1242,13 @@ mod tests {
         else {
             unreachable!()
         };
-        *www_authenticate = vec!["x".repeat(MAX_HEADER_BYTES + 1)];
-        assert!(select_and_validate(&input, 1_700_000_000).is_err());
+        www_authenticate[0].push_str(&" ".repeat(MAX_HEADER_BYTES));
+        assert_eq!(
+            select_and_validate(&input, 1_700_000_000)
+                .expect_err("HTTP header bound")
+                .code(),
+            "mpp.input_too_large"
+        );
     }
 
     #[test]

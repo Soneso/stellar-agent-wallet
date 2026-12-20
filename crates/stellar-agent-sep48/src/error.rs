@@ -6,8 +6,10 @@
 //!
 //! # Redaction
 //!
-//! No variant carries secret material. Contract IDs and RPC URLs are
-//! first-5-last-5 redacted before inclusion in variant fields.
+//! No variant carries secret material. Contract IDs are first-5-last-5
+//! redacted before inclusion in variant fields; RPC error text passes through
+//! `stellar_agent_network::redact_rpc_error`, which strips the scheme,
+//! userinfo, path and query of any URL in it.
 
 use thiserror::Error;
 
@@ -29,7 +31,7 @@ pub enum Sep48Error {
     ///
     /// # Arguments
     ///
-    /// `reason` — a short description of the failure; never contains secret
+    /// `reason`: a short description of the failure; never contains secret
     /// material.
     #[error("RPC fetch failed: {reason}")]
     RpcFetchFailure {
@@ -42,7 +44,7 @@ pub enum Sep48Error {
     ///
     /// # Arguments
     ///
-    /// `reason` — upstream error description from `soroban_spec_tools::Error`.
+    /// `reason`: upstream error description from `soroban_spec_tools::Error`.
     #[error("WASM parse failed: {reason}")]
     WasmParseFailure {
         /// Upstream error description from `soroban_spec_tools::Spec::from_wasm`.
@@ -64,7 +66,7 @@ pub enum Sep48Error {
     ///
     /// # Arguments
     ///
-    /// `reason` — XDR decode error description.
+    /// `reason`: XDR decode error description.
     #[error("InvokeHostFunction decode failed: {reason}")]
     InvokeDecodeFailed {
         /// XDR decode error description.
@@ -76,8 +78,8 @@ pub enum Sep48Error {
     ///
     /// # Arguments
     ///
-    /// `arg_index` — zero-based position of the unsupported argument.
-    /// `type_hint` — human-readable name of the `ScType` that was encountered.
+    /// `arg_index`: zero-based position of the unsupported argument.
+    /// `type_hint`: human-readable name of the `ScType` that was encountered.
     #[error("unsupported arg type at position {arg_index}: {type_hint}")]
     UnsupportedArgType {
         /// Zero-based index of the argument that could not be rendered.
@@ -97,8 +99,8 @@ pub enum Sep48Error {
     ///
     /// # Arguments
     ///
-    /// `expected` — the number of parameters declared in the spec.
-    /// `actual` — the number of positional args supplied by the caller.
+    /// `expected`: the number of parameters declared in the spec.
+    /// `actual`: the number of positional args supplied by the caller.
     #[error(
         "argument count mismatch: expected {expected} (from spec), got {actual} (from invocation)"
     )]

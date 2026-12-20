@@ -7,9 +7,9 @@
 //! # Address kinds
 //!
 //! Per SEP-43 `getAddress`:
-//! - `ClassicG` — standard ed25519 public key (`G...`, 56 chars)
-//! - `SmartAccountC` — contract account (`C...`, 56 chars)
-//! - `MuxedM` — muxed account (`M...`, longer)
+//! - `ClassicG`: standard ed25519 public key (`G...`, 56 chars)
+//! - `SmartAccountC`: contract account (`C...`, 56 chars)
+//! - `MuxedM`: muxed account (`M...`, longer)
 //!
 //! The active address is the strkey from `profile.mcp_signer_default.account`
 //! and may be a `G`, `C`, or `M` strkey. The signing paths require a G-key; the
@@ -35,11 +35,11 @@ use crate::error::Sep43Error;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveAddressType {
-    /// Classic Stellar account — ed25519 public key, `G...` 56-char strkey.
+    /// Classic Stellar account: ed25519 public key, `G...` 56-char strkey.
     ClassicG,
-    /// Smart account — contract account, `C...` 56-char strkey.
+    /// Smart account: contract account, `C...` 56-char strkey.
     SmartAccountC,
-    /// Muxed account — `M...` strkey with embedded account ID.
+    /// Muxed account: `M...` strkey with embedded account ID.
     MuxedM,
 }
 
@@ -50,8 +50,8 @@ pub enum ActiveAddressType {
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MissingAddress`] — `mcp_signer_default.account` is empty.
-/// - [`Sep43Error::InvalidAddress`] — `mcp_signer_default.account` is not a
+/// - [`Sep43Error::MissingAddress`]: `mcp_signer_default.account` is empty.
+/// - [`Sep43Error::InvalidAddress`]: `mcp_signer_default.account` is not a
 ///   valid `G...`, `C...`, or `M...` strkey.
 ///
 /// # Panics
@@ -90,7 +90,7 @@ pub fn resolve_active_address(
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::InvalidAddress`] — the string is not a valid Stellar strkey,
+/// - [`Sep43Error::InvalidAddress`]: the string is not a valid Stellar strkey,
 ///   or is a strkey variant not appropriate as a signing address (e.g. `S...`
 ///   secret key).
 ///

@@ -29,35 +29,21 @@ const PAYER_ADDRESS_FORM: &str = "payer must be a G-strkey";
 // ScVal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Converts a G- or C-strkey to [`ScAddress`] for the SAC asset contract.
+/// Parses a C-strkey (contract address) into its [`ContractId`].
 ///
-/// Accepts G-strkeys (classic accounts, `PublicKeyEd25519`) and C-strkeys
-/// (contract addresses). Muxed (M and W) strkeys are rejected here; the recipient
-/// converter [`strkey_to_recipient_sc_address`] is the one that accepts muxed
-/// addresses.
+/// Muxed (M and W) and classic account (G) strkeys are rejected here; the
+/// recipient converter [`strkey_to_recipient_sc_address`] is the one that
+/// accepts G-, C-, M-, and W-strkeys.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidAssetAddress`] if the strkey is malformed or not a
-///   G- or C-type.
-fn strkey_to_sc_address(strkey: &str) -> Result<ScAddress, X402Error> {
-    use stellar_xdr::{AccountId, Hash, PublicKey, Uint256};
-
-    let parsed = Strkey::from_string(strkey).map_err(|_| X402Error::InvalidAssetAddress {
-        detail: ASSET_ADDRESS_FORM.to_owned(),
-    })?;
-    match parsed {
-        Strkey::PublicKeyEd25519(pk) => {
-            let account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
-            Ok(ScAddress::Account(account_id))
-        }
-        Strkey::Contract(c) => {
-            // Contract strkey carries a raw 32-byte hash used as the contract
-            // ID.  ScAddress::Contract wraps ContractId(Hash([u8; 32])).
-            Ok(ScAddress::Contract(ContractId(Hash(c.0))))
-        }
+/// - [`X402Error::InvalidAssetAddress`] with `detail` if the strkey is
+///   malformed or not a C-strkey.
+pub(crate) fn parse_c_strkey(strkey: &str, detail: &str) -> Result<ContractId, X402Error> {
+    match Strkey::from_string(strkey) {
+        Ok(Strkey::Contract(c)) => Ok(ContractId(stellar_xdr::Hash(c.0))),
         _ => Err(X402Error::InvalidAssetAddress {
-            detail: ASSET_ADDRESS_FORM.to_owned(),
+            detail: detail.to_owned(),
         }),
     }
 }
@@ -161,15 +147,16 @@ pub fn build_sac_transfer_invoke(
     to: &str,
     amount: i128,
 ) -> Result<InvokeContractArgs, X402Error> {
-    let contract_address = strkey_to_sc_address(sac_contract)?;
+    let contract = match Strkey::from_string(sac_contract) {
+        Ok(Strkey::PublicKeyEd25519(_)) => None,
+        _ => Some(parse_c_strkey(sac_contract, ASSET_ADDRESS_FORM)?),
+    };
     let from_sc = g_strkey_to_account_address(from)?;
     let to_sc = strkey_to_recipient_sc_address(to)?;
-
-    let ScAddress::Contract(contract) = contract_address else {
-        return Err(X402Error::InvalidAssetAddress {
-            detail: ASSET_ADDRESS_FORM.to_owned(),
-        });
-    };
+    // A G-strkey asset is refused after the payer and recipient checks.
+    let contract = contract.ok_or_else(|| X402Error::InvalidAssetAddress {
+        detail: ASSET_ADDRESS_FORM.to_owned(),
+    })?;
 
     stellar_agent_network::sep41::build_sep41_transfer_invoke(contract, from_sc, to_sc, amount)
         .map_err(|error| X402Error::TransactionBuildFailed {
@@ -222,7 +209,7 @@ mod tests {
         }
         .to_string();
         assert!(matches!(
-            strkey_to_sc_address(&encoded),
+            parse_c_strkey(&encoded, ASSET_ADDRESS_FORM),
             Err(X402Error::InvalidAssetAddress { .. })
         ));
         assert!(matches!(

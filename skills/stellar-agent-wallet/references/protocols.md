@@ -142,7 +142,6 @@ SEP-43 wire codes (`error.code` under the standard envelope, from `Sep43Error::w
 | `sep43.invalid_xdr`, `sep43.invalid_address`, `sep43.invalid_network_passphrase`, `sep43.missing_address`, `sep43.malformed_auth_entry`, `sep43.invalid_message` | Client-invalid request |
 | `sep43.user_rejected` | User rejected |
 | `sep43.mainnet_signing_forbidden`, `sep43.mainnet_authorization_refused` | Library mainnet signing paths refused |
-| `sep43.unknown_error` | Unclassified error |
 
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.

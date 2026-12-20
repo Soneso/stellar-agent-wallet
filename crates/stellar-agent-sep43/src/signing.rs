@@ -8,7 +8,7 @@
 //!   `HashIdPreimage` of an authorization entry (envelope type 9
 //!   `SorobanAuthorization` or type 10 `SorobanAuthorizationWithAddress`),
 //!   returning a base64 raw signature.
-//! - [`sign_message_bytes`]: SEP-53 message signing for `signMessage`, an
+//! - `sign_message_bytes`: SEP-53 message signing for `signMessage`, an
 //!   ed25519 signature via `sign_message` over
 //!   `SHA256("Stellar Signed Message:\n" ‖ message)`.
 //!
@@ -41,7 +41,7 @@
 //!   `sign_soroban_auth_entry_authorized`, which exists only in builds with
 //!   the `mainnet-write` feature, signs one under a Soroban intent
 //!   authorization through `SorobanAuthPayload::authorized`.
-//! - [`sign_message_bytes`] invokes `Signer::sign_message` over the SEP-53
+//! - `sign_message_bytes` invokes `Signer::sign_message` over the SEP-53
 //!   `MessagePayload` of the message.
 //!
 //! # No HTTP/HTTPS client surface
@@ -91,14 +91,14 @@ use crate::error::Sep43Error;
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — provided passphrase does not
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: provided passphrase does not
 ///   match the profile's.
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet; `attach_signature` refuses it before any key access.
-/// - [`Sep43Error::InvalidXdr`] — `transaction_xdr` is not a valid
+/// - [`Sep43Error::InvalidXdr`]: `transaction_xdr` is not a valid
 ///   base64-encoded `TransactionEnvelope`.
-/// - [`Sep43Error::UserRejected`] — the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`] — the signer returned a
+/// - [`Sep43Error::UserRejected`]: the signer returned a user-rejection error.
+/// - [`Sep43Error::SignerUnavailable`]: the signer returned a
 ///   wallet-state error.
 ///
 /// # Panics
@@ -110,15 +110,7 @@ pub async fn sign_classic_transaction(
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
 ) -> Result<String, Sep43Error> {
-    // Network-passphrase guard: fail-closed if the client supplies a mismatched
-    // passphrase.
-    if let Some(provided) = network_passphrase_override
-        && provided != expected_network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            expected_network_passphrase,
-        ));
-    }
+    check_network_passphrase(network_passphrase_override, expected_network_passphrase)?;
 
     stellar_agent_network::signing::envelope_signing::attach_signature(
         transaction_xdr,
@@ -127,6 +119,24 @@ pub async fn sign_classic_transaction(
     )
     .await
     .map_err(wallet_error_to_sep43)
+}
+
+/// Refuses a caller-supplied network passphrase that differs from
+/// `expected`, the active profile's passphrase; `None` passes.
+///
+/// # Errors
+///
+/// [`Sep43Error::InvalidNetworkPassphrase`] naming `expected` on a mismatch.
+pub(crate) fn check_network_passphrase(
+    provided: Option<&str>,
+    expected: &str,
+) -> Result<(), Sep43Error> {
+    match provided {
+        Some(provided) if provided != expected => {
+            Err(Sep43Error::network_passphrase_mismatch(expected))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Signs a SEP-43 `signAuthEntry` request over an authorization-entry preimage.
@@ -483,14 +493,7 @@ fn decode_preimage(
     network_passphrase_override: Option<&str>,
     admission: Option<&MuxedContractAdmission>,
 ) -> Result<ReceivedPreimage, Sep43Error> {
-    // Network-passphrase guard.
-    if let Some(provided) = network_passphrase_override
-        && provided != expected_network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            expected_network_passphrase,
-        ));
-    }
+    check_network_passphrase(network_passphrase_override, expected_network_passphrase)?;
 
     // Decode the base64 preimage XDR.
     let preimage_bytes = base64::engine::general_purpose::STANDARD
@@ -627,7 +630,9 @@ fn mainnet_signing_forbidden() -> Sep43Error {
 ///   is the mainnet passphrase, before any other check and before the signer
 ///   is called. The SEP-53 digest carries no network, so the refusal rests on
 ///   the network the caller declares; callers pass their profile's
-///   passphrase.
+///   passphrase. The `signMessage` entry already refuses a mainnet profile
+///   before it calls this function; this check is defense in depth, so the
+///   primitive refuses mainnet on its own.
 /// - Returns [`Sep43Error::InvalidMessage`] if `message_bytes` is empty or
 ///   exceeds [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
 ///
@@ -635,14 +640,14 @@ fn mainnet_signing_forbidden() -> Sep43Error {
 ///
 /// - [`Sep43Error::MainnetSigningForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase.
-/// - [`Sep43Error::InvalidMessage`] — `message_bytes` is empty or too large.
-/// - [`Sep43Error::UserRejected`] — signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`] — signer wallet-state error.
+/// - [`Sep43Error::InvalidMessage`]: `message_bytes` is empty or too large.
+/// - [`Sep43Error::UserRejected`]: signer user-rejection.
+/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn sign_message_bytes(
+pub(super) async fn sign_message_bytes(
     message_bytes: &[u8],
     signer: &(dyn Signer + Send + Sync),
     network_passphrase: &str,
@@ -1565,7 +1570,7 @@ mod tests {
             .to_string();
         assert_eq!(addr, expected_addr, "addr must match signer public key");
 
-        // Base64-decode the signature — must be exactly 64 bytes.
+        // Base64-decode the signature; it must be exactly 64 bytes.
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(&b64_sig)
             .expect("returned signature must be valid base64");
@@ -1730,7 +1735,7 @@ mod tests {
             invocation: inner,
         });
 
-        // ENCODE with Limits::none() — write-side; does not invoke the bounded
+        // ENCODE with Limits::none() (write side); does not invoke the bounded
         // read path. Writing 600 levels of nesting fits the test stack.
         let deep_b64 = preimage
             .to_xdr_base64(Limits::none())

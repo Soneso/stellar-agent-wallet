@@ -53,6 +53,8 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use sha2::{Digest, Sha256};
+use stellar_agent_core::hex::wasm_hash_first8_hex;
+use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_network::{
     FetchContractWasmHashError, StellarRpcClient, WasmHashFetch, fetch_contract_wasm_hash,
     redact_rpc_error,
@@ -100,30 +102,6 @@ fn contract_code_ledger_key(wasm_hash: &[u8; 32]) -> LedgerKey {
     LedgerKey::ContractCode(LedgerKeyContractCode {
         hash: Hash(*wasm_hash),
     })
-}
-
-/// Applies first-5-last-5 redaction to a contract ID that passed the strkey
-/// parse.
-///
-/// Contract IDs are redacted before inclusion in log-visible fields or error
-/// messages to prevent leaking user identifiers at info level. A refused value
-/// never reaches this helper.
-fn redact_strkey(s: &str) -> String {
-    if s.len() <= 10 {
-        return "REDACTED".to_owned();
-    }
-    format!("{}...{}", &s[..5], &s[s.len() - 5..])
-}
-
-/// Returns the lowercase hex of `bytes`.
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Returns the lowercase hex of the first 8 bytes of a Wasm hash, the form
-/// used in refusal reasons.
-fn hash_first8(hash: &[u8; 32]) -> String {
-    hex_lower(&hash[..8])
 }
 
 /// Builds the RPC client for `rpc_url`.
@@ -176,20 +154,20 @@ pub async fn fetch_contract_spec(
 ) -> Result<Vec<stellar_xdr::ScSpecEntry>, Sep48Error> {
     let client = rpc_client(rpc_url)?;
     let wasm_hash = resolve_wasm_hash(&client, contract_strkey).await?;
-    let cache_key = hex_lower(&wasm_hash);
+    let cache_key = stellar_agent_core::hex::encode(&wasm_hash);
 
     if let Some(entries) = with_cache(|c| c.get(&cache_key).cloned()) {
         tracing::debug!(
-            contract = %redact_strkey(contract_strkey),
-            wasm_hash = %hash_first8(&wasm_hash),
+            contract = %redact_strkey_first5_last5(contract_strkey),
+            wasm_hash = %wasm_hash_first8_hex(&wasm_hash),
             "sep48: spec cache hit"
         );
         return Ok(entries);
     }
 
     tracing::debug!(
-        contract = %redact_strkey(contract_strkey),
-        wasm_hash = %hash_first8(&wasm_hash),
+        contract = %redact_strkey_first5_last5(contract_strkey),
+        wasm_hash = %wasm_hash_first8_hex(&wasm_hash),
         "sep48: fetching contract code from RPC"
     );
 
@@ -239,7 +217,7 @@ pub(crate) async fn resolve_wasm_hash(
         Ok(WasmHashFetch::ExternalRef(external)) => match external.resolved {
             Some(hash) => {
                 tracing::debug!(
-                    contract = %redact_strkey(contract_strkey),
+                    contract = %redact_strkey_first5_last5(contract_strkey),
                     owner = %external.owner_redacted(),
                     tag = %external.tag_display(),
                     "sep48: external-reference executable resolved through the owner's tag entry"
@@ -250,7 +228,7 @@ pub(crate) async fn resolve_wasm_hash(
                 reason: format!(
                     "contract {} executable is an external reference managed by {} under \
                      tag \"{}\" with no live tag entry",
-                    redact_strkey(contract_strkey),
+                    redact_strkey_first5_last5(contract_strkey),
                     external.owner_redacted(),
                     external.tag_display(),
                 ),
@@ -259,19 +237,19 @@ pub(crate) async fn resolve_wasm_hash(
         Ok(WasmHashFetch::Sac) => Err(Sep48Error::RpcFetchFailure {
             reason: format!(
                 "contract {} is a Stellar Asset Contract (SAC), not a Wasm contract",
-                redact_strkey(contract_strkey)
+                redact_strkey_first5_last5(contract_strkey)
             ),
         }),
         Ok(WasmHashFetch::Absent) => Err(Sep48Error::RpcFetchFailure {
             reason: format!(
                 "no instance ledger entry for contract {}",
-                redact_strkey(contract_strkey)
+                redact_strkey_first5_last5(contract_strkey)
             ),
         }),
         Ok(_) => Err(Sep48Error::RpcFetchFailure {
             reason: format!(
                 "contract {} executable is not a Wasm executable this path reads",
-                redact_strkey(contract_strkey)
+                redact_strkey_first5_last5(contract_strkey)
             ),
         }),
         Err(FetchContractWasmHashError::InvalidAddress { .. }) => {
@@ -324,7 +302,7 @@ fn extract_wasm_bytes_from_code_response(
     code_key: &LedgerKey,
     wasm_hash: &[u8; 32],
 ) -> Result<Vec<u8>, Sep48Error> {
-    let hash_display = hash_first8(wasm_hash);
+    let hash_display = wasm_hash_first8_hex(wasm_hash);
     let mut matched = None;
     for entry in resp.entries.as_deref().unwrap_or_default() {
         let entry_key =
@@ -364,7 +342,7 @@ fn extract_wasm_bytes_from_code_response(
         return Err(Sep48Error::RpcFetchFailure {
             reason: format!(
                 "code hash mismatch: the code entry for Wasm hash {hash_display} hashes to {}",
-                hash_first8(&actual)
+                wasm_hash_first8_hex(&actual)
             ),
         });
     }
@@ -480,7 +458,10 @@ mod tests {
         ));
         assert_eq!(
             reason,
-            format!("no code ledger entry for Wasm hash {}", hash_first8(&hash))
+            format!(
+                "no code ledger entry for Wasm hash {}",
+                wasm_hash_first8_hex(&hash)
+            )
         );
     }
 
@@ -568,26 +549,9 @@ mod tests {
             reason,
             format!(
                 "code hash mismatch: the code entry for Wasm hash {} hashes to {}",
-                hash_first8(&requested),
-                hash_first8(&sha256(WASM))
+                wasm_hash_first8_hex(&requested),
+                wasm_hash_first8_hex(&sha256(WASM))
             )
         );
-    }
-
-    #[test]
-    fn redact_strkey_short() {
-        assert_eq!(redact_strkey("CSHORT"), "REDACTED");
-    }
-
-    #[test]
-    fn redact_strkey_long() {
-        let s = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
-        let redacted = redact_strkey(s);
-        assert_eq!(redacted, "CBIEL...QDAMA", "must emit first-5 ... last-5");
-    }
-
-    #[test]
-    fn hex_lower_renders_lowercase_pairs() {
-        assert_eq!(hex_lower(&[0x00, 0xab, 0x0f, 0xff]), "00ab0fff");
     }
 }

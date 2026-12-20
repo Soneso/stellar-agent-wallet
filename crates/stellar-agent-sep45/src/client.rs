@@ -2,10 +2,10 @@
 //!
 //! [`Sep45Client`] wraps `reqwest::Client` and exposes two async operations:
 //!
-//! - [`Sep45Client::fetch_challenge`] — GET the challenge XDR from the server's
+//! - [`Sep45Client::fetch_challenge`]: GET the challenge XDR from the server's
 //!   `WEB_AUTH_FOR_CONTRACTS_ENDPOINT`, parse the JSON response, and validate
 //!   via [`AuthorizationEntries::parse_and_validate`].
-//! - [`Sep45Client::submit_signed_challenge`] — POST the signed XDR entries to
+//! - [`Sep45Client::submit_signed_challenge`]: POST the signed XDR entries to
 //!   the same endpoint, parse the `{"token": "<jwt>"}` response, and extract a
 //!   [`Sep45Session`] via [`Sep45Session::parse`].
 //!
@@ -19,7 +19,7 @@
 //! &client_domain=<domain>`
 //!
 //! Response JSON (snake_case per spec; testanchor returns camelCase as an
-//! implementation quirk — both field variants are attempted):
+//! implementation quirk, so both field variants are attempted):
 //! ```json
 //! { "authorization_entries": "<xdr_b64>", "network_passphrase": "<passphrase>" }
 //! ```
@@ -44,7 +44,7 @@
 //! # Security model
 //!
 //! All connections MUST use HTTPS (TLS-authenticated). The JWT returned by the
-//! server is trusted based on the TLS channel integrity — see
+//! server is trusted based on the TLS channel integrity; see
 //! [`Sep45Session::parse`] for the no-signature-verification rationale.
 //!
 //! [`Sep45Client::new`] enforces HTTPS-only at the `reqwest` layer via
@@ -57,8 +57,8 @@
 //!
 //! The underlying `reqwest::Client` is configured with:
 //!
-//! - **Connect timeout: 10 seconds** — limits initial TCP+TLS handshake.
-//! - **Request timeout: 30 seconds** — total request budget (defence against
+//! - **Connect timeout: 10 seconds**: limits initial TCP+TLS handshake.
+//! - **Request timeout: 30 seconds**: total request budget (defence against
 //!   slowloris-style stall attacks on the challenge or submit endpoints).
 //!
 //! # Body limits
@@ -81,6 +81,21 @@ use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use crate::entries::AuthorizationEntries;
 use crate::error::Sep45Error;
 use crate::session::Sep45Session;
+
+/// TCP+TLS connect timeout of the web-auth HTTP client.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total request budget of the web-auth HTTP client; a defense against
+/// slowloris-style stalls on the challenge or submit endpoints.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Number of leading characters of a network passphrase shown in a mismatch
+/// refusal or log line.
+const PASSPHRASE_TRUNCATE_CHARS: usize = 16;
+
+/// Number of characters of a refused answer's error page kept in the
+/// [`Sep45Error::HttpError`] detail.
+const MAX_ERROR_PAGE_CHARS: usize = 512;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // JSON response shape helpers
@@ -128,15 +143,15 @@ struct TokenResponse {
 ///
 /// # Fields
 ///
-/// - `web_auth_endpoint` — The server's `WEB_AUTH_FOR_CONTRACTS_ENDPOINT` URL.
-/// - `contract_id` — C-strkey of the contract account being authenticated.
-/// - `home_domain` — Home domain for the `account` query param.
-/// - `expected_web_auth_contract` — C-strkey of the expected web auth contract.
-/// - `expected_server_signing_key` — G-strkey of the server signing key.
-/// - `client_domain` — Optional client domain.
-/// - `web_auth_domain` — Optional override for the web auth domain; when
+/// - `web_auth_endpoint`: The server's `WEB_AUTH_FOR_CONTRACTS_ENDPOINT` URL.
+/// - `contract_id`: C-strkey of the contract account being authenticated.
+/// - `home_domain`: Home domain for the `account` query param.
+/// - `expected_web_auth_contract`: C-strkey of the expected web auth contract.
+/// - `expected_server_signing_key`: G-strkey of the server signing key.
+/// - `client_domain`: Optional client domain.
+/// - `web_auth_domain`: Optional override for the web auth domain; when
 ///   `None`, derived from the host portion of `web_auth_endpoint`.
-/// - `signature_expiration_ledger` — Ledger sequence number until which the
+/// - `signature_expiration_ledger`: Ledger sequence number until which the
 ///   client's auth entry is valid. Per SEP-45 the client sets its own
 ///   `signature_expiration_ledger`; the caller must supply
 ///   `current_ledger + margin` (e.g. +100 ledgers) from its RPC layer.
@@ -207,8 +222,8 @@ impl Sep45Client {
     ///   server; the JWT is trusted via TLS channel integrity).
     /// - **No redirects** (`Policy::none()`): any 3xx web-auth response is
     ///   returned as a non-success HTTP status rather than followed.
-    /// - **Connect timeout: 10 seconds** — limits TCP+TLS handshake duration.
-    /// - **Request timeout: 30 seconds** — total request budget; defence against
+    /// - **Connect timeout: 10 seconds**: limits TCP+TLS handshake duration.
+    /// - **Request timeout: 30 seconds**: total request budget; defence against
     ///   slowloris-style stall attacks on the challenge or submit endpoints.
     ///
     /// This is a cheap one-shot construction; in production callers should
@@ -235,17 +250,14 @@ impl Sep45Client {
         let network_passphrase = network_passphrase.into();
         refuse_mainnet(&network_passphrase)?;
         let http = reqwest::Client::builder()
-            // HTTPS-only enforcement — rejects any http:// URL at request time.
+            // HTTPS-only enforcement: rejects any http:// URL at request time.
             // HTTPS IS the security boundary for SEP-45: the JWT is trusted
             // solely via TLS channel integrity.
             .https_only(true)
             // Do not move a SEP-45 web-auth request to a different origin.
             .redirect(reqwest::redirect::Policy::none())
-            // Connect timeout — limits TCP+TLS handshake to 10 s.
-            .connect_timeout(Duration::from_secs(10))
-            // Request timeout — total round-trip budget of 30 s; defence
-            // against slowloris-style stall attacks.
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| Sep45Error::HttpError {
                 detail: format!("reqwest client construction failed: {e}"),
@@ -258,9 +270,10 @@ impl Sep45Client {
 
     /// Returns the network passphrase this client was constructed with.
     ///
-    /// Useful in tests and diagnostics.
+    /// The signing functions read it for their mainnet refusal and for the
+    /// network id of the authorization preimage.
     #[must_use]
-    pub fn network_passphrase(&self) -> &str {
+    pub(super) fn network_passphrase(&self) -> &str {
         &self.network_passphrase
     }
 
@@ -284,8 +297,8 @@ impl Sep45Client {
     pub fn new_for_unit_test(network_passphrase: impl Into<String>) -> Result<Self, Sep45Error> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| Sep45Error::HttpError {
                 detail: format!("reqwest client construction failed: {e}"),
@@ -411,21 +424,26 @@ impl Sep45Client {
             return Err(Sep45Error::NetworkPassphraseMismatch {
                 detail: format!(
                     "server returned network_passphrase {:?} but client expected {:?}",
-                    // Truncate to 16 chars to avoid echoing the full passphrase.
-                    // `chars().take(16)` avoids a UTF-8 boundary panic that
+                    // Truncate to avoid echoing the full passphrase.
+                    // `chars().take(..)` avoids a UTF-8 boundary panic that
                     // `&str[..N]` would cause at a multi-byte char boundary.
-                    server_passphrase.chars().take(16).collect::<String>(),
-                    self.network_passphrase.chars().take(16).collect::<String>(),
+                    server_passphrase
+                        .chars()
+                        .take(PASSPHRASE_TRUNCATE_CHARS)
+                        .collect::<String>(),
+                    self.network_passphrase
+                        .chars()
+                        .take(PASSPHRASE_TRUNCATE_CHARS)
+                        .collect::<String>(),
                 ),
             });
         }
 
         // Parse and validate the authorization entries XDR (steps 1-12 of
         // SEP-45 validation including server-signature cryptographic
-        // verification; step 13 footprint deferred to caller).
-        // `contract_id` is the expected_account: per SEP-45 step 7.1
-        // (per SEP-45 challenge-validation step 7.1) the challenge's `account`
-        // arg must equal it.
+        // verification; step 13 footprint is left to the caller).
+        // `contract_id` is the expected_account: per SEP-45 challenge-validation
+        // step 7.1 the challenge's `account` arg must equal it.
         AuthorizationEntries::parse_and_validate(
             &challenge_response.authorization_entries,
             &self.network_passphrase,
@@ -521,9 +539,13 @@ impl std::fmt::Debug for Sep45Client {
             .field(
                 "network_passphrase",
                 // Truncate to avoid emitting full passphrase in debug output.
-                // `chars().take(16)` avoids a UTF-8 boundary panic that
-                // `&str[..N]` would cause if a multi-byte char straddles byte 16.
-                &self.network_passphrase.chars().take(16).collect::<String>(),
+                // `chars().take(..)` avoids a UTF-8 boundary panic that
+                // `&str[..N]` would cause if a multi-byte char straddles the cut.
+                &self
+                    .network_passphrase
+                    .chars()
+                    .take(PASSPHRASE_TRUNCATE_CHARS)
+                    .collect::<String>(),
             )
             .finish()
     }
@@ -574,7 +596,7 @@ async fn read_capped_answer(
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => Sep45Error::JwtParseError {
-                detail: format!("{phase} answer exceeds 65536 bytes"),
+                detail: format!("{phase} answer exceeds {MAX_ANSWER_BYTES} bytes"),
             },
             CappedBodyError::Read(err) => transport_failure(method, err),
         })
@@ -602,8 +624,8 @@ fn parse_answer<T: serde::de::DeserializeOwned>(
 /// Builds a refused answer's `HttpError` detail from its error page.
 ///
 /// The page is read under [`MAX_ANSWER_BYTES`]; a page over the limit or one
-/// that fails to read shows as `<unreadable>`. The text is cut after 512
-/// characters, never inside a multi-byte character.
+/// that fails to read shows as `<unreadable>`. The text is cut after
+/// [`MAX_ERROR_PAGE_CHARS`] characters, never inside a multi-byte character.
 async fn error_page_detail<S: ChunkSource>(
     method: &str,
     endpoint: &str,
@@ -614,7 +636,7 @@ async fn error_page_detail<S: ChunkSource>(
         Ok(bytes) => {
             let page = String::from_utf8_lossy(&bytes);
             let mut chars = page.chars();
-            let prefix: String = chars.by_ref().take(512).collect();
+            let prefix: String = chars.by_ref().take(MAX_ERROR_PAGE_CHARS).collect();
             if chars.next().is_some() {
                 format!("{prefix}…")
             } else {
@@ -697,7 +719,7 @@ mod tests {
         let debug = format!("{client:?}");
         // Debug should contain the first 16 chars, not the full passphrase.
         assert!(!debug.contains(TEST_PASSPHRASE));
-        assert!(debug.contains("Test SDF Network"));
+        assert!(debug.contains("\"Test SDF Network\""));
     }
 
     // ── HTTPS-only enforcement ────────────────────────────────────────────────
@@ -1033,7 +1055,7 @@ mod tests {
                 signature_expiration_ledger: 9_999_999,
             })
             .await;
-        // The mock matched (no 404) — that proves query params were correct.
+        // The mock matched (no 404), which proves query params were correct.
         // The result is an error because "bad_xdr" fails XDR decode, which is fine.
         assert!(result.is_err());
         assert!(
@@ -1154,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_challenge_refuses_an_answer_over_the_body_limit() {
-        for len in [65_537, 4 * 1024 * 1024] {
+        for len in [MAX_ANSWER_BYTES + 1, 4 * 1024 * 1024] {
             let body = padded(MISMATCH_WITH_NOTE, len);
             assert_eq!(body.len(), len);
 
@@ -1186,8 +1208,8 @@ mod tests {
 
     #[tokio::test]
     async fn submit_signed_challenge_refuses_an_answer_over_the_body_limit() {
-        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_537);
-        assert_eq!(body.len(), 65_537);
+        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES + 1);
+        assert_eq!(body.len(), MAX_ANSWER_BYTES + 1);
 
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1206,7 +1228,7 @@ mod tests {
             matches!(
                 err,
                 Sep45Error::JwtParseError { ref detail }
-                    if detail == "token answer exceeds 65536 bytes"
+                    if detail == &format!("token answer exceeds {MAX_ANSWER_BYTES} bytes")
             ),
             "expected the oversized refusal, got {err:?}"
         );
@@ -1216,8 +1238,8 @@ mod tests {
 
     #[tokio::test]
     async fn answers_at_the_body_limit_reach_the_parser() {
-        let get_body = padded(MISMATCH_WITH_NOTE, 65_536);
-        assert_eq!(get_body.len(), 65_536);
+        let get_body = padded(MISMATCH_WITH_NOTE, MAX_ANSWER_BYTES);
+        assert_eq!(get_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/auth"))
@@ -1230,13 +1252,19 @@ mod tests {
             .fetch_challenge(challenge_request(&endpoint))
             .await
             .unwrap_err();
+        // Both passphrases are cut after their first 16 characters.
         assert!(
-            matches!(err, Sep45Error::NetworkPassphraseMismatch { .. }),
+            matches!(
+                err,
+                Sep45Error::NetworkPassphraseMismatch { ref detail }
+                    if detail == "server returned network_passphrase \"Public Global St\" \
+                                  but client expected \"Test SDF Network\""
+            ),
             "expected the passphrase mismatch, got {err:?}"
         );
 
-        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_536);
-        assert_eq!(post_body.len(), 65_536);
+        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES);
+        assert_eq!(post_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth"))
@@ -1396,7 +1424,7 @@ mod tests {
         assert_eq!(oversized_chunks.len() * 16 * 1024, 4 * 1024 * 1024);
         let exact_e = "é".repeat(512);
         let truncated_e = format!("{exact_e}…");
-        let truncated_a = format!("{}…", "a".repeat(512));
+        let truncated_a = format!("{}…", "a".repeat(MAX_ERROR_PAGE_CHARS));
         let cases = [
             (
                 "4 MiB in 16 KiB chunks",
@@ -1425,13 +1453,13 @@ mod tests {
             ),
             (
                 "65536 ASCII bytes in one chunk",
-                vec![Ok(vec![b'a'; 65_536])],
+                vec![Ok(vec![b'a'; MAX_ANSWER_BYTES])],
                 truncated_a.as_str(),
                 2,
             ),
             (
                 "65537 ASCII bytes in one chunk",
-                vec![Ok(vec![b'a'; 65_537])],
+                vec![Ok(vec![b'a'; MAX_ANSWER_BYTES + 1])],
                 "<unreadable>",
                 1,
             ),
@@ -1487,8 +1515,7 @@ mod tests {
     // ── camelCase field name compatibility (testanchor quirk) ─────────────────
 
     /// Verifies that the client accepts the camelCase `authorizationEntries`
-    /// and `networkPassphrase` field names that testanchor.stellar.org returns
-    /// (observed 2026-05-28 live check).
+    /// and `networkPassphrase` field names that testanchor.stellar.org returns.
     #[tokio::test]
     async fn fetch_challenge_accepts_camel_case_field_names() {
         let mock_server = MockServer::start().await;
@@ -1520,7 +1547,7 @@ mod tests {
             .await;
         // The JSON parsed successfully (no JwtParseError on the "missing field"
         // branch). The result is a validation error because "bad_xdr" fails XDR
-        // decode — not a JwtParseError.
+        // decode, not a JwtParseError.
         assert!(result.is_err());
         assert!(
             !matches!(
@@ -1545,7 +1572,7 @@ mod tests {
     /// This test exercises the derivation logic by sending a request to a mock
     /// server on a non-default port with `web_auth_domain: None`. The mock
     /// returns a JSON body with `authorization_entries = "bad_xdr"` so the
-    /// request proceeds past JSON parsing but fails at XDR decode — which is
+    /// request proceeds past JSON parsing but fails at XDR decode, which is
     /// expected and proves the derived domain logic ran without error.
     #[tokio::test]
     async fn web_auth_domain_derivation_includes_port_when_present() {
@@ -1589,7 +1616,7 @@ mod tests {
             })
             .await;
 
-        // Expected failure: XDR decode ("bad_xdr") — NOT a WebAuthDomainMismatch.
+        // Expected failure: XDR decode ("bad_xdr"), NOT a WebAuthDomainMismatch.
         // A WebAuthDomainMismatch would mean the derived domain was wrong (missing port).
         match &result {
             Err(Sep45Error::XdrDecodeError { .. }) => {
@@ -1603,7 +1630,7 @@ mod tests {
                 );
             }
             other => {
-                // Any other error (e.g. JwtParseError) is also acceptable here —
+                // Any other error (e.g. JwtParseError) is also acceptable here;
                 // what matters is the absence of WebAuthDomainMismatch.
                 let _ = other;
             }

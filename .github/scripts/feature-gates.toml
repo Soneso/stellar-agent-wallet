@@ -40,7 +40,7 @@ crate = [
   {name = "stellar-agent-toolsets-runtime", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-webauthn-bridge", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-windows-identity", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-x402", positive = 42, negative = 7, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
+  {name = "stellar-agent-x402", positive = 20, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
   {name = "stellar-agent-x402-identity", positive = 23, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 4, unassigned = 0},
   {name = "stellar-agent-xdr-limits", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
 ]
@@ -96,7 +96,6 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn checked", change = "checked-write-context", reason = "The compatibility entry refuses before effects without mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn build", change = "checked-write-context", reason = "The mainnet marker mint requires mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The empty off marker supports authorization_header_mainnet_not_constructible_off and authorization_mainnet_not_constructible_off without granting construction."},
-  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks", reason = "The timeout-aware entry retains the two mainnet-write call-site authorization arguments."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::fn tx", change = "classic-authorization-mint", reason = "The existing Mainnet-only restriction observation seam remains test-only; the production classic engine is shared."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl Pending<'_, C>::fn mint", change = "classic-authorization-mint", reason = "The existing Mainnet contender observer remains test-only; shared contention uses the ledger seam."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl RestrictedFrame<'_, C>::fn evaluate", change = "classic-authorization-mint", reason = "The existing Mainnet restriction observer remains test-only; the production frame is shared."},
@@ -283,8 +282,34 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/approvals/durable_tests::struct IntentFx::field clock", change = "consent-publication"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/recovery::fn claim_fixture_authorization", change = "recovery-settlement-core"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_confirm::mod tests::fn mainnet_producer_without_a_handle_refuses", change = "cli-confirmation-business-entry"},
+  # Zero-gate identities; moved rows below record gated destinations.
+  # Rows record identity retirement, not removal of the destinations' mainnet gates.
+  # In crates/stellar-agent-x402/src/exact.rs, PreparedMode supplies the shared
+  # create_payment_with_pre_sign_and_timeout entry's witness and pre-sign check.
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},
+  # In crates/stellar-agent-x402/src/exact.rs, MainnetMode::Minted and Output
+  # live in its gated PaymentMode implementation; PreparedMode::Minted is unit.
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::type ReleaseAuthorization", change = "x402-authority-hooks"},
+  # In crates/stellar-agent-x402/src/exact.rs, create_payment_inner dispatches
+  # to PreparedMode or the gated PaymentMode implementation for MainnetMode.
+  # MainnetMode holds the proofs, client, witness, and hooks; MainnetSigned holds
+  # the signed state. Shared root construction and metadata compile in both builds.
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_inner", change = "x402-authority-hooks"},
+  # In crates/stellar-agent-x402/src/exact.rs, the resolver imports live in
+  # MainnetMode's gated sign_entry, consume_and_expose, and mint_release methods.
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_inner::use stellar_agent_network::mainnet::resolve::{ SorobanIntent, SorobanIntentRequest, SorobanSubmitRequest, consume_soroban_intent, resolve_soroban_intent, resolve_soroban_submit, }", change = "x402-authority-hooks"},
+  # In crates/stellar-agent-x402-identity/src/gate.rs, complete_authorized_gate
+  # holds authorized completion behind its gate. Transport resolution lives in
+  # the gated resolve_and_verify_counterparty_authorized and
+  # resolve_and_verify_counterparty_authorized_at callers.
+  {crate = "stellar-agent-x402-identity", identity = "stellar-agent-x402-identity:src/gate::fn run_authorized_gate", change = "x402-identity-gate"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},
   {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled", to = "stellar-agent-network:src/mainnet/resolve::mod enabled::mod specialized", change = "classic-authorization-mint"},
+  # Mainnet parameters, signed state, and execution share the former driver identity.
+  {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_inner", to = "stellar-agent-x402:src/exact::struct MainnetMode", change = "x402-authority-hooks"},
+  {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_inner", to = "stellar-agent-x402:src/exact::struct MainnetSigned", change = "x402-authority-hooks"},
+  {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_inner", to = "stellar-agent-x402:src/exact::impl PaymentMode for MainnetMode<'a, 'h>", change = "x402-authority-hooks"},
+  {crate = "stellar-agent-x402-identity", from = "stellar-agent-x402-identity:src/gate::fn run_authorized_gate", to = "stellar-agent-x402-identity:src/gate::fn complete_authorized_gate", change = "x402-identity-gate"},
 ]

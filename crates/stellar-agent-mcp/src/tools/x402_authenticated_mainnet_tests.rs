@@ -2352,7 +2352,10 @@ async fn the_sibling_refuses_a_receipt_with_another_digest() {
         prepared.ephemeral_public_key()
     );
     assert_eq!(receipt.home_domain(), HOME);
-    assert_ne!(receipt.content_digest(), prepared.content_digest());
+    assert_ne!(
+        receipt.content_digest(),
+        prepared.message_facts().content_digest
+    );
     let (capture, _guard) =
         stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
     let error = b.complete(prepared, &receipt).await;
@@ -2670,9 +2673,9 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
     )
     .await
     .unwrap();
-    assert_eq!(session.session().home_domain, HOME);
     let printed = format!("{session:?}");
     let (verified, receipt) = session.into_parts();
+    assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
         format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
@@ -2734,9 +2737,9 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
     )
     .await
     .unwrap();
-    assert_eq!(session.session().home_domain, HOME);
     let printed = format!("{session:?}");
     let (verified, receipt) = session.into_parts();
+    assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
         format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")

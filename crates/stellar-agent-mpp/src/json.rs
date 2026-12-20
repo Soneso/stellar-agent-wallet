@@ -10,6 +10,10 @@ use crate::{
     limits::MAX_JSON_DEPTH,
 };
 
+/// Caps initial `Vec` preallocation from an untrusted `SeqAccess::size_hint`
+/// so a crafted hint cannot trigger a large allocation before elements arrive.
+const MAX_SEQ_PREALLOC: usize = 256;
+
 struct StrictValueSeed {
     depth: usize,
 }
@@ -80,7 +84,8 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     where
         A: SeqAccess<'de>,
     {
-        let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(256));
+        let mut values =
+            Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(MAX_SEQ_PREALLOC));
         while let Some(value) = sequence.next_element_seed(StrictValueSeed {
             depth: self.depth + 1,
         })? {

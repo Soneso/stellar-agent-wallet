@@ -56,7 +56,7 @@ pub struct ResourceInfo {
 ///
 /// Carries all parameters the payer needs to construct a valid payment.
 /// `extra` is modelled as an **open map** (`serde_json::Value`) because the
-/// upstream type is `Record<string, unknown>` — closed-struct modelling would
+/// upstream type is `Record<string, unknown>`; closed-struct modelling would
 /// drop unrecognised fields on round-trip.
 ///
 /// # Validation

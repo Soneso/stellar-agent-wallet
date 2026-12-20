@@ -107,18 +107,18 @@ pub enum GateDecision {
 /// use stellar_agent_network::account::AccountFlagsView;
 /// use stellar_agent_stablecoin::flags::{GateDecision, CLAWBACK_WARNING, clawback_gate};
 ///
-/// // Fetch succeeded; clawback disabled — proceed unconditionally.
+/// // Fetch succeeded; clawback disabled, so proceed unconditionally.
 /// let flags = AccountFlagsView::from_raw(0x2); // revocable only
 /// assert_eq!(clawback_gate(Some(&flags), false), GateDecision::Proceed);
 ///
-/// // Clawback enabled, no opt-in — refuse with warning.
+/// // Clawback enabled, no opt-in: refuse with warning.
 /// let flags_cb = AccountFlagsView::from_raw(0xA); // revocable | clawback
 /// assert!(matches!(
 ///     clawback_gate(Some(&flags_cb), false),
 ///     GateDecision::RefuseWithWarning { .. }
 /// ));
 ///
-/// // Clawback enabled, opt-in present — proceed.
+/// // Clawback enabled, opt-in present: proceed.
 /// assert_eq!(clawback_gate(Some(&flags_cb), true), GateDecision::Proceed);
 ///
 /// // An absent issuer refuses unconditionally.
@@ -140,7 +140,7 @@ pub fn clawback_gate(flags: Option<&AccountFlagsView>, opt_in_present: bool) -> 
                     }
                 }
             } else {
-                // clawback not enabled — proceed regardless of revocable/required/immutable.
+                // Clawback not enabled, so proceed regardless of revocable/required/immutable.
                 GateDecision::Proceed
             }
         }
@@ -148,7 +148,7 @@ pub fn clawback_gate(flags: Option<&AccountFlagsView>, opt_in_present: bool) -> 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests — truth table for clawback_gate
+// Tests: truth table for clawback_gate
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn gate_all_flags_no_opt_in_refuse_with_warning() {
-        // All flags set including clawback — RefuseWithWarning without opt-in.
+        // All flags set including clawback: RefuseWithWarning without opt-in.
         let f = flags(true, true, true, true);
         assert!(matches!(
             clawback_gate(Some(&f), false),
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn gate_all_flags_with_opt_in_proceed() {
-        // All flags set, opt-in present — Proceed.
+        // All flags set, opt-in present: Proceed.
         let f = flags(true, true, true, true);
         assert_eq!(clawback_gate(Some(&f), true), GateDecision::Proceed);
     }

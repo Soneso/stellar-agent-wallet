@@ -64,7 +64,7 @@ pub const X402_STELLAR_TESTNET: &str = "stellar:testnet";
 ///
 /// # Errors
 ///
-/// - [`X402Error::UnsupportedNetwork`] — if `network` is not one of the two
+/// - [`X402Error::UnsupportedNetwork`]: if `network` is not one of the two
 ///   accepted x402 Stellar network identifiers.
 ///
 /// # Examples
@@ -95,7 +95,7 @@ pub fn x402_network_to_passphrase(network: &str) -> Result<&'static str, X402Err
 ///
 /// # Errors
 ///
-/// - [`X402Error::UnsupportedNetwork`] — if `network` is not one of the two
+/// - [`X402Error::UnsupportedNetwork`]: if `network` is not one of the two
 ///   accepted x402 Stellar network identifiers.
 ///
 /// # Examples

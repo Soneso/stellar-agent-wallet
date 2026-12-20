@@ -1,6 +1,6 @@
 //! Typed trustline preview (TrustlinePreview).
 //!
-//! `TrustlinePreview` is the typed, JSON-serialisable preview surface for a
+//! `TrustlinePreview` is the typed, JSON-serializable preview surface for a
 //! proposed `ChangeTrust` operation.  It is produced before any on-chain
 //! submission and presented to the operator for confirmation.
 //!
@@ -30,16 +30,11 @@ use crate::resolve::ResolvedAsset;
 // TrustlinePreview
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A typed, JSON-serialisable preview of a proposed `ChangeTrust` operation.
+/// A typed, JSON-serializable preview of a proposed `ChangeTrust` operation.
 ///
 /// Produced by [`TrustlinePreview::build`] from a `ResolvedAsset` and the live
 /// `AccountFlagsView`.  Carried to the operator for final confirmation before
 /// the `stellar_trustline_commit` path submits the envelope.
-///
-/// # Non-exhaustive
-///
-/// New fields (e.g. decimal-resolved amounts, SEP-1 TOML) will be added
-/// without breaking the serialised shape.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustlinePreview {
@@ -87,9 +82,9 @@ pub struct TrustlinePreview {
     pub gate_decision: GateDecisionView,
 }
 
-/// A serialisable view of [`GateDecision`] for JSON output.
+/// A serializable view of [`GateDecision`] for JSON output.
 ///
-/// Bridges the non-serialisable `GateDecision` enum (which references static
+/// Bridges the non-serializable `GateDecision` enum (which references static
 /// str fields) to a JSON-compatible form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -235,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_fetch_failed_refuse() {
+    fn preview_absent_issuer_refuse() {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
         let preview = TrustlinePreview::build(asset, None, None, false);
         assert!(preview.issuer_flags.is_none());
@@ -298,7 +293,7 @@ mod tests {
                 warning: "some warning".to_owned(),
             },
             GateDecisionView::Refuse {
-                reason: "fetch failed".to_owned(),
+                reason: "issuer account is absent".to_owned(),
             },
         ];
         for case in cases {

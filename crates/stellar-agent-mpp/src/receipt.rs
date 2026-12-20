@@ -10,9 +10,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     STELLAR_METHOD,
-    error::{MppError, MppErrorCode},
+    error::{MppError, MppErrorCode, input_too_large},
     json::{canonical_json, parse_strict_json},
-    limits::{MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
+    limits::{MAX_ENCODED_RECEIPT_BYTES, MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
 };
 
 /// Transport-tagged receipt input from a trusted host.
@@ -125,7 +125,7 @@ struct ReceiptWire {
 pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
     let value = match input {
         ReceiptInput::Http { value } => {
-            if value.is_empty() || value.contains('=') || value.len() > MAX_RECEIPT_BYTES * 2 {
+            if value.is_empty() || value.contains('=') || value.len() > MAX_ENCODED_RECEIPT_BYTES {
                 return Err(receipt_error());
             }
             let decoded = URL_SAFE_NO_PAD
@@ -166,12 +166,10 @@ fn validate_wire(wire: &ReceiptWire) -> Result<(), MppError> {
     if wire.method != STELLAR_METHOD || wire.status != "success" {
         return Err(receipt_error());
     }
-    if wire.reference.len() != 64
-        || !wire
-            .reference
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !stellar_agent_core::hex::is_lower_hex(
+        &wire.reference,
+        stellar_agent_core::hex::SHA256_HEX_LEN,
+    ) {
         return Err(receipt_error());
     }
     OffsetDateTime::parse(&wire.timestamp, &Rfc3339).map_err(|_error| receipt_error())?;
@@ -196,13 +194,6 @@ const fn receipt_error() -> MppError {
     MppError::new(
         MppErrorCode::ReceiptInvalid,
         "invalid Stellar payment receipt",
-    )
-}
-
-const fn input_too_large() -> MppError {
-    MppError::new(
-        MppErrorCode::InputTooLarge,
-        "MPP input exceeds a named limit",
     )
 }
 
@@ -276,11 +267,12 @@ mod tests {
 
     #[test]
     fn rejects_malformed_and_oversized_http_receipts() {
+        assert_eq!(MAX_ENCODED_RECEIPT_BYTES, 32_768);
         for value in [
             String::new(),
             "e30=".to_owned(),
             "!!!!".to_owned(),
-            "x".repeat(MAX_RECEIPT_BYTES * 2 + 1),
+            "x".repeat(MAX_ENCODED_RECEIPT_BYTES + 1),
             URL_SAFE_NO_PAD.encode(b"not JSON"),
             URL_SAFE_NO_PAD.encode(br#"{} {}"#),
         ] {

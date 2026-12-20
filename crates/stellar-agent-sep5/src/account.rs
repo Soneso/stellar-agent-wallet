@@ -80,7 +80,7 @@ impl DerivedAccount {
     }
 }
 
-/// Redacted `Debug` implementation — no secret material.
+/// Redacted `Debug` implementation, with no secret material.
 impl std::fmt::Debug for DerivedAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DerivedAccount")

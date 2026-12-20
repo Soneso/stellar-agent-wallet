@@ -5,7 +5,14 @@ use std::fmt;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+use stellar_agent_core::{
+    observability::redact_strkey_first5_last5,
+    profile::caip2::TESTNET_PASSPHRASE,
+    protocol_consts::{
+        DEFAULT_CLASSIC_FEE_STROOPS, ESTIMATED_LEDGER_CLOSE_SECONDS, MAX_RESOURCE_FEE_STROOPS,
+        SPONSORED_PLACEHOLDER_SOURCE,
+    },
+};
 use stellar_agent_network::{sep41::build_sep41_transfer_invoke, signing::Signer};
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
@@ -28,13 +35,8 @@ use crate::{
     SelectedChallenge,
     credential::{CredentialOutput, build_credential},
     error::{MppError, MppErrorCode},
-    limits::{MAX_XDR_BYTES, MIN_CHALLENGE_LIFETIME_SECS},
+    limits::{MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES, MIN_CHALLENGE_LIFETIME_SECS},
 };
-
-const BASE_FEE_STROOPS: u32 = 100;
-const MAX_RESOURCE_FEE_STROOPS: u32 = 10_000_000;
-const ESTIMATED_LEDGER_CLOSE_SECONDS: u32 = 5;
-const PLACEHOLDER_SOURCE: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 /// RPC boundary used by the sponsored MPP flow.
 #[async_trait]
@@ -85,8 +87,8 @@ impl SponsoredRpc for StellarSponsoredRpc {
 /// intentionally redacted from `Debug`.
 #[derive(Clone)]
 pub struct PreparedSponsoredCharge {
-    pub(crate) selected: SelectedChallenge,
-    pub(crate) payer: String,
+    selected: SelectedChallenge,
+    payer: String,
     pub(crate) invoke: InvokeContractArgs,
     pub(crate) auth_entry: SorobanAuthorizationEntry,
     latest_ledger: u32,
@@ -165,8 +167,8 @@ impl PreparedSponsoredCharge {
     }
 
     pub(crate) fn from_stored(stored: StoredPreparedCharge) -> Result<Self, MppError> {
-        if stored.invoke_xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
-            || stored.auth_entry_xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
+        if stored.invoke_xdr.len() > MAX_ENCODED_XDR_BYTES
+            || stored.auth_entry_xdr.len() > MAX_ENCODED_XDR_BYTES
         {
             return Err(simulation_error());
         }
@@ -174,16 +176,8 @@ impl PreparedSponsoredCharge {
         // The stored artifact is HMAC-authenticated before it reaches this
         // decode; the workspace bounded-decode convention still applies as
         // defense-in-depth.
-        let invoke = InvokeContractArgs::from_xdr_base64(
-            &stored.invoke_xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(stored.invoke_xdr.len()),
-        )
-        .map_err(|_error| simulation_error())?;
-        let auth_entry = SorobanAuthorizationEntry::from_xdr_base64(
-            &stored.auth_entry_xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(stored.auth_entry_xdr.len()),
-        )
-        .map_err(|_error| simulation_error())?;
+        let invoke: InvokeContractArgs = decode_bounded_xdr(&stored.invoke_xdr)?;
+        let auth_entry: SorobanAuthorizationEntry = decode_bounded_xdr(&stored.auth_entry_xdr)?;
         let payer = payer_sc_address(&stored.payer)?;
         validate_auth_entry(&auth_entry, &payer, &invoke)?;
         let expected_hash = prepared_artifact_hash(
@@ -213,7 +207,7 @@ impl fmt::Debug for PreparedSponsoredCharge {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PreparedSponsoredCharge")
-            .field("payer", &redact_strkey(&self.payer))
+            .field("payer", &redact_strkey_first5_last5(&self.payer))
             .field("latest_ledger", &self.latest_ledger)
             .field("artifact_hash", &hex::encode(self.artifact_hash))
             .field("transaction", &"[redacted]")
@@ -252,7 +246,7 @@ pub async fn prepare_sponsored(
     let envelope = build_envelope(
         operation,
         selected.effective_expires_at(),
-        BASE_FEE_STROOPS,
+        DEFAULT_CLASSIC_FEE_STROOPS,
         None,
     )?;
     inspect_envelope(
@@ -284,7 +278,7 @@ pub async fn prepare_sponsored(
     if resource_fee > MAX_RESOURCE_FEE_STROOPS {
         return Err(simulation_error());
     }
-    let simulated_fee_stroops = BASE_FEE_STROOPS
+    let simulated_fee_stroops = DEFAULT_CLASSIC_FEE_STROOPS
         .checked_add(resource_fee)
         .ok_or_else(simulation_error)?;
     let artifact_hash = prepared_artifact_hash(
@@ -454,7 +448,7 @@ pub(crate) async fn commit_sponsored_staged(
     let resim_envelope = build_envelope(
         invoke_operation(prepared.invoke.clone(), auth),
         prepared.selected.effective_expires_at(),
-        BASE_FEE_STROOPS,
+        DEFAULT_CLASSIC_FEE_STROOPS,
         None,
     )
     .map_err(at(Signing))?;
@@ -491,7 +485,7 @@ async fn finish_after_send(
         return Err(simulation_error());
     }
     let soroban_data: stellar_xdr::SorobanTransactionData =
-        decode_rpc_xdr(&response.transaction_data)?;
+        decode_bounded_xdr(&response.transaction_data)?;
     let data_size = soroban_data
         .to_xdr(Limits::none())
         .map_err(|_error| simulation_error())?
@@ -506,7 +500,7 @@ async fn finish_after_send(
     let final_envelope = build_envelope(
         invoke_operation(prepared.invoke.clone(), final_auth),
         prepared.selected.effective_expires_at(),
-        BASE_FEE_STROOPS.saturating_add(resource_fee),
+        DEFAULT_CLASSIC_FEE_STROOPS.saturating_add(resource_fee),
         Some(soroban_data),
     )?;
     inspect_envelope(
@@ -559,8 +553,9 @@ fn invoke_operation(
     }
 }
 
-// Simulation responses expose encoded fields; each decode applies both wallet limits.
-fn decode_rpc_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
+// Simulation responses and stored artifacts expose base64 XDR fields; each
+// decode applies the workspace bounded limits.
+fn decode_bounded_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
     T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
         .map_err(|_error| simulation_error())
 }
@@ -576,9 +571,9 @@ fn decode_simulation_results(
                 auth: result
                     .auth
                     .iter()
-                    .map(|entry| decode_rpc_xdr(entry))
+                    .map(|entry| decode_bounded_xdr(entry))
                     .collect::<Result<_, _>>()?,
-                xdr: decode_rpc_xdr(&result.xdr)?,
+                xdr: decode_bounded_xdr(&result.xdr)?,
             })
         })
         .collect()
@@ -588,14 +583,14 @@ fn validate_simulation_response(response: &SimulateTransactionResponse) -> Resul
     if response.error.is_some()
         || response.min_resource_fee == 0
         || response.transaction_data.is_empty()
-        || response.transaction_data.len() > MAX_XDR_BYTES.saturating_mul(2)
+        || response.transaction_data.len() > MAX_ENCODED_XDR_BYTES
         || response.results.len() != 1
         || response.results.iter().any(|result| {
-            result.xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
+            result.xdr.len() > MAX_ENCODED_XDR_BYTES
                 || result
                     .auth
                     .iter()
-                    .any(|entry| entry.len() > MAX_XDR_BYTES.saturating_mul(2))
+                    .any(|entry| entry.len() > MAX_ENCODED_XDR_BYTES)
         })
     {
         return Err(simulation_error());
@@ -709,7 +704,7 @@ fn prepared_artifact_hash(
     Ok(hash.finalize().into())
 }
 
-fn update_length_prefixed(hash: &mut Sha256, value: &[u8]) {
+pub(crate) fn update_length_prefixed(hash: &mut Sha256, value: &[u8]) {
     hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
     hash.update(value);
 }
@@ -753,7 +748,7 @@ fn symbol(value: &str) -> Result<ScVal, MppError> {
 }
 
 fn placeholder_source_account() -> Result<BaselibAccount, MppError> {
-    BaselibAccount::new(PLACEHOLDER_SOURCE, "0").map_err(|_error| simulation_error())
+    BaselibAccount::new(SPONSORED_PLACEHOLDER_SOURCE, "0").map_err(|_error| simulation_error())
 }
 
 fn contract_id(value: &str) -> Result<ContractId, MppError> {
@@ -786,7 +781,7 @@ fn recipient_sc_address(value: &str) -> Result<ScAddress, MppError> {
 }
 
 // Rounds DOWN so the signed authorization entry expires no later than the
-// challenge under the nominal ledger close time — the entry expiry is the
+// challenge under the nominal ledger close time; the entry expiry is the
 // only wallet-imposed bound once the server rebuilds the outer transaction.
 // The minimum of one ledger keeps a usable window; the 30-second minimum
 // challenge lifetime guarantees at least six nominal ledgers remain.
@@ -801,13 +796,6 @@ fn require_testnet(passphrase: &str) -> Result<(), MppError> {
         return Err(MppError::network_forbidden());
     }
     Ok(())
-}
-
-fn redact_strkey(value: &str) -> String {
-    if value.len() <= 10 {
-        return "[redacted]".to_owned();
-    }
-    format!("{}...{}", &value[..5], &value[value.len() - 5..])
 }
 
 const fn simulation_error() -> MppError {
@@ -1204,7 +1192,7 @@ pub(crate) mod tests {
             .try_into()
             .expect("one footprint key");
             let encoded = data.to_xdr_base64(Limits::none()).expect("fixture XDR");
-            let error = decode_rpc_xdr::<stellar_xdr::SorobanTransactionData>(&encoded)
+            let error = decode_bounded_xdr::<stellar_xdr::SorobanTransactionData>(&encoded)
                 .expect_err("deep footprint must be refused");
             assert_eq!(error.code(), "mpp.simulation_failed");
         });

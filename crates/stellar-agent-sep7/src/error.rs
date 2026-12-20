@@ -2,18 +2,16 @@
 //!
 //! # What this module does
 //!
-//! Provides [`Sep7Error`] — the single typed error enum for all SEP-7
+//! Provides [`Sep7Error`], the single typed error enum for all SEP-7
 //! URI parsing, validation, and signature verification failures.  Every
 //! variant carries enough context for the operator to diagnose the problem
 //! without leaking sensitive material.
 //!
 //! # Display safety
 //!
-//! Variants that embed external-derived strings (e.g. domain names, callback
-//! URLs) expose only the scheme+host (authority component); path, query, and
-//! fragment are never included.  The `TomlFetchFailed` variant discards the
-//! fetched URL entirely and shows only a fixed placeholder
-//! (`"<origin-domain>/stellar.toml"`).
+//! The `TomlFetchFailed` variant discards the fetched URL entirely and shows
+//! only the authority hint `<origin_domain>/.well-known/stellar.toml`: the
+//! validated domain plus the fixed path, with no scheme, query, or fragment.
 
 use thiserror::Error;
 
@@ -118,14 +116,4 @@ pub enum Sep7Error {
         /// Non-leaking description of the failure mode.
         detail: String,
     },
-
-    /// `origin_domain` is present but `signature` is absent.
-    ///
-    /// Per `sep-0007.md`, a URI that claims an origin but omits the signature
-    /// is an anti-phishing red flag — the wallet MUST NOT treat the request as trusted.
-    #[error(
-        "SEP-7 'origin_domain' is present but 'signature' is absent; \
-         this URI is NOT verified and must be treated as untrusted"
-    )]
-    SignatureMissingWithOriginDomain,
 }

@@ -48,8 +48,6 @@ const ALLOWED_SITES: &[(&str, usize)] = &[
     ("crates/stellar-agent-x402/src/exact.rs", 1),
     ("crates/stellar-agent-mpp/src/sponsored.rs", 1),
     ("crates/stellar-agent-mpp/src/reconcile.rs", 1),
-    ("crates/stellar-agent-sep45/src/ephemeral.rs", 2),
-    ("crates/stellar-agent-sep45/src/entries.rs", 1),
 ];
 
 fn workspace_root() -> PathBuf {

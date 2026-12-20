@@ -3031,6 +3031,10 @@ async fn busy_mainnet_resimulation(busy: usize) {
         persisted_send_by > 0 && persisted_send_by < u64::MAX,
         "before_sign must receive a real computed send_by_ms: {persisted_send_by}"
     );
+    let authorized_send_by = authorized_result
+        .as_ref()
+        .ok()
+        .map(|value| value.send_by_ms);
     let result = match authorized_result {
         Ok(authorized) => {
             assert_eq!(
@@ -3067,6 +3071,15 @@ async fn busy_mainnet_resimulation(busy: usize) {
         })
         .collect();
     assert_eq!(consumed.len(), 1, "{state}");
+    if busy == 1 {
+        // The fixture's 60-second authorization TTL is shorter than the 60-ledger
+        // window (60 * 5 s) less the 30-second protected-send margin (270 s).
+        assert_eq!(
+            authorized_send_by,
+            consumed[0]["expires_ms"].as_u64(),
+            "AuthorizedPayment.send_by_ms must equal the shorter authorization expiry"
+        );
+    }
     let records = state["operations"]["records"].as_array().unwrap();
     assert_eq!(records.len(), 1);
     let attempts = records[0]["attempts"].as_array().unwrap();

@@ -309,7 +309,7 @@ mod tests {
 
         // sub must be a C-prefix contract strkey.
         assert!(
-            session.contract_id().starts_with('C'),
+            session.sub.starts_with('C'),
             "session sub must be a C-strkey; sub='{}'",
             session.sub
         );
@@ -333,13 +333,6 @@ mod tests {
             3,
             "JWT must have exactly 3 dot-separated segments; got {}",
             segments.len()
-        );
-
-        // contract_id() must equal sub.
-        assert_eq!(
-            session.contract_id(),
-            session.sub.as_str(),
-            "contract_id() must return the full sub claim"
         );
     }
 

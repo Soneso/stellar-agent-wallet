@@ -5054,6 +5054,7 @@ dependencies = [
  "serial_test",
  "sha2 0.11.0",
  "stellar-agent-core",
+ "stellar-agent-soroban-auth",
  "stellar-agent-xdr-limits",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
@@ -5089,7 +5090,6 @@ dependencies = [
 name = "stellar-agent-sep5"
 version = "0.2.0-alpha.2"
 dependencies = [
- "bip39",
  "ed25519-dalek",
  "hex",
  "hmac 0.13.0",

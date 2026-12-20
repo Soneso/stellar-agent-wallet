@@ -52,7 +52,7 @@ pub struct DecodedInvocation {
 ///
 /// # Arguments
 ///
-/// * `tx_xdr_base64` — base64-encoded XDR of a `TransactionEnvelope`.
+/// * `tx_xdr_base64`: base64-encoded XDR of a `TransactionEnvelope`.
 ///
 /// # Returns
 ///
@@ -62,7 +62,7 @@ pub struct DecodedInvocation {
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::InvokeDecodeFailed`] — XDR parse failed or the transaction
+/// - [`Sep48Error::InvokeDecodeFailed`]: XDR parse failed or the transaction
 ///   contains no `InvokeHostFunction`/`InvokeContract` operation.
 pub fn decode_invoke_host_function(tx_xdr_base64: &str) -> Result<DecodedInvocation, Sep48Error> {
     // `tx_xdr_base64` is caller-supplied (attacker-influenced) input; bounded
@@ -474,7 +474,7 @@ mod tests {
             signatures: VecM::default(),
         });
 
-        // Encode with no limits (write side — not a security concern for the writer).
+        // Encode with no limits (write side, not a security concern for the writer).
         let b64 = env.to_xdr_base64(Limits::none()).unwrap();
 
         // The bounded decode (depth 500) MUST reject this, returning the typed

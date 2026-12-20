@@ -5,7 +5,7 @@
 //! Provides [`get_sep6_info`] which calls ONLY the non-interactive
 //! `GET /info` discovery endpoint of a SEP-6 transfer server.
 //!
-//! # POSITIVE CAPABILITY BOUND — this module calls ONLY `/info`
+//! # POSITIVE CAPABILITY BOUND: this module calls ONLY `/info`
 //!
 //! This module NEVER calls `/deposit`, `/withdraw`, `/deposit-exchange`,
 //! `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
@@ -18,11 +18,12 @@
 //!
 //! # Spec reference
 //!
-//! SEP-6 §5.1 — `GET /info` request and response shape.
+//! SEP-6 §5.1: `GET /info` request and response shape.
 
 use serde::Deserialize;
+use stellar_agent_network::redact_url_authority;
 
-use crate::client::{AnchorClient, authority_hint};
+use crate::client::AnchorClient;
 use crate::error::AnchorError;
 use crate::ssrf::assert_same_domain_or_https_fqdn;
 
@@ -141,34 +142,34 @@ pub struct Sep6Info {
 ///
 /// This function calls ONLY `GET {transfer_server}/info`.  No `/deposit`,
 /// `/withdraw`, `/customer`, or any other path is ever called.  The bound
-/// is structural — see module docs.
+/// is structural (see module docs).
 ///
 /// # Arguments
 ///
-/// - `transfer_server` — the validated `TRANSFER_SERVER` URL (HTTPS, on the
+/// - `transfer_server`: the validated `TRANSFER_SERVER` URL (HTTPS, on the
 ///   anchor domain or a subdomain).  Caller obtains this from
 ///   `MinimalSep1::transfer_server` after the same-domain SSRF bind.
-/// - `anchor_domain` — the operator-typed anchor domain used for same-domain
+/// - `anchor_domain`: the operator-typed anchor domain used for same-domain
 ///   SSRF validation.  Supply `None` when the caller has already validated a
 ///   direct-input URL.
-/// - `asset_code` — optional asset code filter (passed as `?asset_code=`
+/// - `asset_code`: optional asset code filter (passed as `?asset_code=`
 ///   query parameter).  `None` returns all assets.
-/// - `lang` — optional `lang` query parameter (SEP-6 §5.1).
+/// - `lang`: optional `lang` query parameter (SEP-6 §5.1).
 ///
 /// # Errors
 ///
-/// - [`AnchorError::InvalidAnchorDomain`] — `anchor_domain` is supplied but
+/// - [`AnchorError::InvalidAnchorDomain`]: `anchor_domain` is supplied but
 ///   is not a valid public FQDN (empty, single-label, IP address, or invalid
 ///   LDH syntax).  This check happens before any URL comparison so that an
 ///   invalid anchor domain cannot produce a degenerate suffix match.
-/// - [`AnchorError::TransferServerHostMismatch`] — `transfer_server` host does
+/// - [`AnchorError::TransferServerHostMismatch`]: `transfer_server` host does
 ///   not equal `anchor_domain` or a subdomain of it (same-domain SSRF bind).
-/// - [`AnchorError::InvalidDirectUrl`] — direct `transfer_server` URL (no
+/// - [`AnchorError::InvalidDirectUrl`]: direct `transfer_server` URL (no
 ///   `anchor_domain`) is non-HTTPS, is an IP address, or is a single-label
 ///   hostname.
-/// - [`AnchorError::AnchorFetchFailed`] — transport failure.
-/// - [`AnchorError::HttpStatusError`] — anchor returned non-200 HTTP status.
-/// - [`AnchorError::AnchorResponseDecodeFailed`] — body exceeds cap or JSON
+/// - [`AnchorError::AnchorFetchFailed`]: transport failure.
+/// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
+/// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or JSON
 ///   decode failed.
 pub async fn get_sep6_info(
     transfer_server: &str,
@@ -178,19 +179,15 @@ pub async fn get_sep6_info(
 ) -> Result<Sep6Info, AnchorError> {
     // Same-domain SSRF bind: if anchor_domain is provided, assert the
     // transfer-server host is the anchor domain or a subdomain of it.
+    // Otherwise require HTTPS and a public FQDN.
     // SEP-6 §5 states TRANSFER_SERVER must be declared in stellar.toml.
-    if let Some(domain) = anchor_domain {
-        assert_same_domain_or_https_fqdn(transfer_server, Some(domain))?;
-    } else {
-        // Direct URL input: require HTTPS + public FQDN.
-        assert_same_domain_or_https_fqdn(transfer_server, None)?;
-    }
+    assert_same_domain_or_https_fqdn(transfer_server, anchor_domain)?;
 
     // Build the /info URL with optional query params.
     // POSITIVE BOUND: the ONLY path constructed here is `/info`.
     // Adding any other path literal to this file requires a security review.
     let info_url = build_info_url(transfer_server, asset_code, lang)?;
-    let hint = authority_hint(&info_url);
+    let hint = redact_url_authority(&info_url);
 
     tracing::debug!(
         authority = %hint,
@@ -277,8 +274,8 @@ mod tests {
     ///
     /// The test reads the source of THIS FILE and asserts that none of the
     /// KYC-initiating path literals appear as string literals.  If you need to
-    /// add a path that is NOT `/info`, this test will fail — which is the
-    /// intended behaviour.  Adding any other anchor path to this crate requires
+    /// add a path that is NOT `/info`, this test will fail, which is the
+    /// intended behavior.  Adding any other anchor path to this crate requires
     /// a security review.
     ///
     /// This test uses `include_str!` to capture the source at compile time.

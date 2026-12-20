@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+use stellar_agent_core::hex::redact_hex_first8_last8;
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_network::StellarRpcClient;
 use stellar_xdr::{
@@ -131,9 +132,7 @@ pub async fn reconcile_transaction(
     let record = state_store.load(authorization_id)?;
     validate_receipt_reference(&record, transaction_hash)?;
     let observation = rpc.transaction(&hash).await?;
-    if observation.status == TransactionStatus::NotFound
-        || observation.transaction_hash.as_deref() != Some(transaction_hash)
-    {
+    if observation.transaction_hash.as_deref() != Some(transaction_hash) {
         return Err(unavailable());
     }
     let ledger = observation.ledger.ok_or_else(unavailable)?;
@@ -161,7 +160,7 @@ pub async fn reconcile_transaction(
         authorization_id: authorization_id.to_owned(),
         outcome: outcome_name.to_owned(),
         ledger,
-        transaction_reference_redacted: redact_reference(transaction_hash),
+        transaction_reference_redacted: redact_hex_first8_last8(transaction_hash),
     })
 }
 
@@ -338,21 +337,13 @@ fn validate_receipt_reference(
 }
 
 fn parse_hash(value: &str) -> Result<[u8; 32], MppError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !stellar_agent_core::hex::is_lower_hex(value, stellar_agent_core::hex::SHA256_HEX_LEN) {
         return Err(unavailable());
     }
     hex::decode(value)
         .map_err(|_error| unavailable())?
         .try_into()
         .map_err(|_bytes: Vec<u8>| unavailable())
-}
-
-fn redact_reference(value: &str) -> String {
-    format!("{}...{}", &value[..8], &value[value.len() - 8..])
 }
 
 const fn unavailable() -> MppError {
@@ -583,7 +574,7 @@ mod tests {
     #[serial_test::serial]
     async fn not_found_does_not_mutate_authorization_state() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let (_directory, state, id, _envelope) = authorized_fixture("not-found").await;
+        let (_directory, state, id, envelope) = authorized_fixture("not-found").await;
         let rpc = StaticRpc(TransactionObservation {
             status: TransactionStatus::NotFound,
             ledger: None,
@@ -594,6 +585,11 @@ mod tests {
             .await
             .expect_err("not found is not final proof");
 
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        let populated_not_found = observation(TransactionStatus::NotFound, envelope);
+        let error = reconcile_transaction(&state, &id, HASH, NOW + 2, &populated_not_found)
+            .await
+            .expect_err("not found status must be refused even when fields are populated");
         assert_eq!(error.code(), "mpp.reconciliation_unavailable");
         let record = state.load(&id).expect("state");
         assert_eq!(record.status(), AuthorizationStatus::Authorized);

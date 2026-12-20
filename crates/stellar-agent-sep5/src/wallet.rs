@@ -1,12 +1,11 @@
 //! `Sep5Wallet`: the primary entry point for SEP-5 HD-path derivation.
 //!
-//! `Sep5Wallet` wraps a 64-byte BIP-39 seed in a `Zeroizing` buffer and
-//! exposes a single derivation method.  Construction is either from a BIP-39
-//! mnemonic phrase (fallible) or from a pre-computed 64-byte seed (infallible).
+//! `Sep5Wallet` wraps a 64-byte BIP-39 seed and exposes a single derivation
+//! method. It is built from a pre-computed seed the caller already holds in a
+//! `Zeroizing` buffer.
 //!
 //! BIP-44 hardened path `m/44'/148'/<index>'` over SLIP-0010 ed25519.
 
-use bip39::Mnemonic;
 use zeroize::Zeroizing;
 
 use crate::account::DerivedAccount;
@@ -24,80 +23,33 @@ const BIP44_PURPOSE: u32 = 44;
 /// SLIP-0044 row for Stellar (coin type 148).
 const STELLAR_COIN_TYPE: u32 = 148;
 
-/// An HD wallet seeded from a BIP-39 mnemonic or a pre-computed 64-byte seed.
+/// An HD wallet seeded from a pre-computed 64-byte BIP-39 seed.
 ///
 /// The wallet derives Stellar keypairs along the SEP-5 path `m/44'/148'/index'`
 /// using SLIP-0010 ed25519 hardened derivation.  Non-hardened paths are
 /// structurally impossible through the public API: the only varying input is
 /// `index: u32`, which is always hardened before use, and any `index >= 2^31`
 /// is rejected with a typed error before the hardening bit is applied.
-///
-/// ## Note on passphrase coverage
-///
-/// SEP-5 Test 4 uses a non-empty BIP-39 passphrase (`p4ssphr4se`), exercising
-/// the `to_seed_normalized` (NFKD) passphrase path; see `tests/sep5_vectors.rs`.
 pub struct Sep5Wallet {
     /// The 64-byte BIP-39 seed, held in a `Zeroizing` buffer.
-    ///
-    /// `bip39::Mnemonic::to_seed_normalized` does NOT zeroize its return
-    /// value; we wrap it immediately.
     seed: Zeroizing<[u8; 64]>,
 }
 
 impl Sep5Wallet {
-    /// Construct a `Sep5Wallet` from a BIP-39 mnemonic phrase and optional
-    /// passphrase.
-    ///
-    /// The passphrase is normalised to NFKD form via `to_seed_normalized` per
-    /// BIP-39 §"Generating the mnemonic".  An empty string `""` is the standard
-    /// "no passphrase" value.
-    ///
-    /// The resulting 64-byte seed is moved into a `Zeroizing` buffer
-    /// immediately; `bip39` does NOT zeroize its return value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DeriveError::InvalidMnemonic`] if the phrase has an invalid
-    /// checksum, contains unknown words, or has an unsupported word count.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use stellar_agent_sep5::Sep5Wallet;
-    /// let wallet = Sep5Wallet::from_mnemonic(
-    ///     "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-    ///     "",
-    /// ).unwrap();
-    /// let account = wallet.derive_account(0).unwrap();
-    /// assert_eq!(
-    ///     account.public_key_strkey(),
-    ///     "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
-    /// );
-    /// ```
-    pub fn from_mnemonic(phrase: &str, passphrase: &str) -> Result<Self, DeriveError> {
-        let mnemonic: Mnemonic = phrase.parse()?;
-        // to_seed_normalized returns [u8; 64] without zeroizing; wrap immediately.
-        let seed = Zeroizing::new(mnemonic.to_seed_normalized(passphrase));
-        Ok(Self { seed })
-    }
-
     /// Construct a `Sep5Wallet` from a `Zeroizing`-wrapped 64-byte BIP-39 seed.
     ///
     /// The wrapper is consumed and its bytes move directly into the wallet's
     /// internal `Zeroizing` storage, so no bare `[u8; 64]` stack temporary forms
-    /// that would bypass the zeroize-on-drop guarantee.  Use this when the seed
-    /// is already held in a `Zeroizing` buffer (e.g. loaded from the OS keyring).
+    /// that would bypass the zeroize-on-drop guarantee. Callers pass a seed they
+    /// already hold in a `Zeroizing` buffer (for example, loaded from the OS keyring).
     ///
-    /// When the wallet is subsequently dropped, `self.seed` zeroizes the bytes;
-    /// the caller's original `Zeroizing` was consumed (and thus zeroized) on
-    /// entry to this constructor.
+    /// Ownership of the buffer transfers to the wallet, and `self.seed`
+    /// zeroizes the bytes when the wallet drops.
     ///
     /// # Security
     ///
-    /// This is the preferred call site for concurrent derivation from a master
-    /// seed: the caller holds a `Zeroizing<[u8; 64]>` and passes a fresh clone
-    /// into each derivation.  Using this constructor prevents the clone from
-    /// forming an un-zeroized temporary on the stack.
+    /// For concurrent derivation from a master seed, the caller holds a
+    /// `Zeroizing<[u8; 64]>` and passes a fresh clone into each wallet.
     ///
     /// # Examples
     ///
@@ -133,11 +85,15 @@ impl Sep5Wallet {
     ///
     /// ```rust
     /// # use stellar_agent_sep5::Sep5Wallet;
-    /// let wallet = Sep5Wallet::from_mnemonic(
-    ///     "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-    ///     "",
+    /// # use zeroize::Zeroizing;
+    /// // Published BIP-39 seed from SEP-0005, Test 1.
+    /// let mut seed = Zeroizing::new([0u8; 64]);
+    /// hex::decode_to_slice(
+    ///     "e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186",
+    ///     &mut seed[..],
     /// ).unwrap();
-    /// // Derive account 0 — primary key per SEP-5.
+    /// let wallet = Sep5Wallet::from_bip39_seed_zeroizing(seed);
+    /// // Derive account 0, the primary key per SEP-5.
     /// let account = wallet.derive_account(0).unwrap();
     /// assert_eq!(
     ///     account.public_key_strkey(),
@@ -148,7 +104,7 @@ impl Sep5Wallet {
         // Index guard FIRST, on the unhardened account number.
         // The hardened child number is `index | 0x80000000`; this is only
         // unambiguous when `index < 2^31`.
-        if index >= 0x8000_0000 {
+        if index >= slip10::BIP32_HARDENED_OFFSET {
             return Err(DeriveError::IndexOutOfRange { index });
         }
 
@@ -161,20 +117,20 @@ impl Sep5Wallet {
         // Master key: m
         let master = slip10::master_key(seed_copy);
 
-        // m/44' — purpose
+        // m/44' (purpose)
         let purpose = slip10::hardened_child(master, BIP44_PURPOSE);
 
-        // m/44'/148' — coin type (Stellar)
+        // m/44'/148' (coin type, Stellar)
         let coin = slip10::hardened_child(purpose, STELLAR_COIN_TYPE);
 
-        // m/44'/148'/index' — account
+        // m/44'/148'/index' (account)
         let account_key = slip10::hardened_child(coin, index);
 
         Ok(DerivedAccount::from_secret_seed(account_key.key, index))
     }
 }
 
-/// Redacted `Debug` — the seed is never printed.
+/// Redacted `Debug`. The seed is never printed.
 impl std::fmt::Debug for Sep5Wallet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sep5Wallet")

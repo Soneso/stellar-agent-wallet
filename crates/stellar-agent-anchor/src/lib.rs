@@ -16,8 +16,8 @@
 //!
 //! # Primary consumers
 //!
-//! `stellar-agent-mcp` — the two MCP tools `stellar_sep6_deposit_info` and
-//! `stellar_sep24_interactive_url`.
+//! `stellar-agent-mcp`, providing the two MCP tools
+//! `stellar_sep6_deposit_info` and `stellar_sep24_interactive_url`.
 //!
 //! # What this crate does NOT do
 //!
@@ -36,7 +36,7 @@
 //! `ssrf` module): the resolved `TRANSFER_SERVER*` host must equal the
 //! operator-typed anchor domain OR be a subdomain of it
 //! (`host.ends_with(&format!(".{anchor_domain}"))`).
-//! The LEADING DOT is load-bearing — it prevents `evil-anchor.org` from
+//! The LEADING DOT is load-bearing; it prevents `evil-anchor.org` from
 //! matching `anchor.org`.
 //!
 //! The `anchor_domain` itself is validated as a public FQDN before the suffix
@@ -44,9 +44,9 @@
 //!
 //! # Sibling crates
 //!
-//! - `stellar-agent-sep10` — SEP-10 web authentication (caller obtains JWT).
-//! - `stellar-agent-sep45` — SEP-45 Soroban web authentication (caller obtains JWT).
-//! - `stellar-agent-network` — `stellar.toml` fetch + `MinimalSep1` parser
+//! - `stellar-agent-sep10`: SEP-10 web authentication (caller obtains JWT).
+//! - `stellar-agent-sep45`: SEP-45 Soroban web authentication (caller obtains JWT).
+//! - `stellar-agent-network`: `stellar.toml` fetch + `MinimalSep1` parser
 //!   (extended with `transfer_server` + `transfer_server_sep0024`).
 
 #![warn(missing_docs)]
@@ -55,7 +55,7 @@ pub mod error;
 pub mod sep24;
 pub mod sep6;
 
-// Internal modules — not part of the public API.
+// Internal modules, not part of the public API.
 pub(crate) mod client;
 // ssrf is pub(crate) in production; pub when test-helpers is enabled so
 // integration tests can directly call assert_same_domain_or_https_fqdn.
@@ -64,7 +64,7 @@ pub(crate) mod ssrf;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod ssrf;
 
-/// Test helpers — exposed only under `test-helpers` feature or `#[cfg(test)]`.
+/// Test helpers, exposed only under `test-helpers` feature or `#[cfg(test)]`.
 ///
 /// Test-only public helpers are gated with
 /// `#[cfg(any(test, feature = "test-helpers"))]` to keep them out of the
@@ -91,6 +91,6 @@ pub use error::AnchorError;
 pub use sep6::{AssetInfo, Features, Sep6Info, get_sep6_info};
 pub use sep24::{Sep24InteractiveResult, Sep24Operation, Sep24Params, start_sep24_interactive};
 
-/// Test-helper re-exports — available under `test-helpers` feature or `#[cfg(test)]`.
+/// Test-helper re-exports, available under `test-helpers` feature or `#[cfg(test)]`.
 #[cfg(any(test, feature = "test-helpers"))]
 pub use sep24::parse_interactive_response;

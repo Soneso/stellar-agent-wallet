@@ -1,22 +1,21 @@
 //! Denomination-explicit resolver for stablecoin asset inputs.
 //!
 //! `resolve_denomination` is the single entry point for all asset inputs to
-//! the `trustline` verb.  Every input path — SEP-41 C-address, explicit
-//! `code+issuer`, or bare code — flows through this function before any
+//! the `trustline` verb.  Every input path (SEP-41 C-address, explicit
+//! `code+issuer`, or bare code) flows through this function before any
 //! trustline-building logic runs.
 //!
 //! # Accepted inputs
 //!
-//! 1. **SEP-41 C-strkey** (`C...`, 56 chars) — Stellar Asset Contract (SAC)
-//!    address.  The resolver currently returns `UnresolvableSacAddress` because
-//!    SAC-to-asset resolution requires an on-chain RPC call and is not yet
-//!    implemented.  This path is validated structurally so the future wiring
-//!    does not regress.
+//! 1. **SEP-41 C-strkey** (`C...`, 56 chars): a Stellar Asset Contract (SAC)
+//!    address.  The resolver validates the C-strkey and returns
+//!    `UnresolvableSacAddress`, because SAC-to-asset resolution requires an
+//!    on-chain RPC call that the resolver does not make.
 //!
-//! 2. **Explicit `code+issuer`** — both code (1–12 alphanumeric) and issuer
+//! 2. **Explicit `code+issuer`**: both code (1–12 alphanumeric) and issuer
 //!    (G-strkey) are supplied.  Subject to refusal rules 1–3.
 //!
-//! 3. **Bare code** — only an asset code (no issuer) is supplied.  Allowed ONLY
+//! 3. **Bare code**: only an asset code (no issuer) is supplied.  Allowed ONLY
 //!    when the code resolves through the pin table for the active network.
 //!    The pin supplies the issuer; the returned `ResolvedAsset.issuer` is the
 //!    pinned canonical issuer.  Otherwise: `UnpinnedBareCode` refusal.
@@ -33,16 +32,21 @@
 //!
 //! The bare-code-via-pin path is trustline-surface-only: the pin supplies the
 //! issuer, so the caller need not know it.  Bare codes MUST NOT be adopted in
-//! the `pay` verb's asset parser — the pin table is not a runtime-resolution
+//! the `pay` verb's asset parser; the pin table is not a runtime-resolution
 //! mechanism for general payment routing, only for the trustline verb's
 //! user-ergonomics surface.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
+use stellar_agent_core::profile::caip2::Caip2;
 use thiserror::Error;
 use tracing::info;
 
 use crate::deny::{USDT_REFUSAL_WARNING, is_usdt};
-use crate::pins::{NetworkId, is_known_lookalike, pinned_issuer};
+use crate::pins::{is_known_lookalike, pinned_issuer};
+
+/// Maximum length of a Stellar asset code in bytes: the `AssetCode12` type of
+/// the Stellar XDR (`Stellar-ledger-entries.x`, `typedef opaque AssetCode12[12]`).
+const MAX_ASSET_CODE_LEN: usize = 12;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Resolver error
@@ -57,8 +61,8 @@ use crate::pins::{NetworkId, is_known_lookalike, pinned_issuer};
 pub enum ResolveError {
     /// USDT hard-refusal.
     ///
-    /// The named warning [`USDT_REFUSAL_WARNING`] is included in the message.
-    /// No override path exists at v1.
+    /// The named warning `USDT_REFUSAL_WARNING` is included in the message.
+    /// No override path exists.
     #[error(
         "USDT-on-Stellar-lookalike-risk: asset must name a permitted denomination; use a \
          supported bare code or an explicit CODE:ISSUER."
@@ -102,15 +106,15 @@ pub enum ResolveError {
     )]
     UnpinnedBareCode {
         /// The active network.
-        network: NetworkId,
+        network: Caip2,
     },
 
     /// The supplied passphrase does not match any known network (mainnet/testnet).
     #[error("unsupported network passphrase — cannot resolve stablecoin pins for unknown network")]
     UnknownNetwork,
 
-    /// A SEP-41 C-strkey SAC address was supplied but SAC resolution is not
-    /// yet implemented (requires an on-chain RPC call).
+    /// A valid SEP-41 C-strkey SAC address was supplied; the resolver does not
+    /// resolve SAC addresses (that requires an on-chain RPC call).
     #[error(
         "asset must use CODE:ISSUER because SAC-address resolution is unavailable; supply the \
          asset code and its G-strkey issuer."
@@ -158,7 +162,7 @@ pub struct ResolvedAsset {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Denominator input
+// Denomination input
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The caller-supplied denomination input to [`resolve_denomination`].
@@ -186,7 +190,7 @@ pub enum DenominationInput {
 /// Resolves a denomination input to a canonical `(code, issuer)` pair.
 ///
 /// This is the single entry point for all asset inputs to the `trustline` verb.
-/// Every input — SEP-41 C-address, explicit `code+issuer`, or bare code —
+/// Every input (SEP-41 C-address, explicit `code+issuer`, or bare code)
 /// flows through this function before any trustline-building logic runs.
 ///
 /// # Parameters
@@ -230,20 +234,19 @@ pub fn resolve_denomination(
     input: DenominationInput,
     network_passphrase: &str,
 ) -> Result<ResolvedAsset, ResolveError> {
-    // Resolve network — fail fast for unknown passphrases.
-    let network =
-        NetworkId::from_passphrase(network_passphrase).ok_or(ResolveError::UnknownNetwork)?;
+    // Resolve network; fail fast for unknown passphrases.
+    let network = Caip2::from_passphrase(network_passphrase).ok_or(ResolveError::UnknownNetwork)?;
 
     match input {
         // ── Path 1: SEP-41 C-strkey SAC address ──────────────────────────────
         DenominationInput::SacAddress(addr) => {
-            // Validate using stellar_strkey — this performs the full CRC-16
+            // Validate using stellar_strkey; this performs the full CRC-16
             // check, not just a length/prefix heuristic (mirrors the issuer
             // path below which uses stellar_strkey::ed25519::PublicKey).
             match stellar_strkey::Contract::from_string(&addr) {
                 Ok(_) => {
-                    // SAC-to-asset resolution requires an on-chain RPC call.
-                    // Not yet implemented; return a typed error.
+                    // SAC-to-asset resolution requires an on-chain RPC call,
+                    // which the resolver does not make; return a typed error.
                     Err(ResolveError::UnresolvableSacAddress)
                 }
                 Err(_) => {
@@ -303,7 +306,10 @@ pub fn resolve_denomination(
 /// Accepts 1–12 ASCII alphanumeric characters; rejects empty codes, codes
 /// longer than 12 chars, and codes containing non-ASCII-alphanumeric characters.
 fn validate_and_upper_code(code: &str) -> Result<String, ResolveError> {
-    if code.is_empty() || code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if code.is_empty()
+        || code.len() > MAX_ASSET_CODE_LEN
+        || !code.chars().all(|c| c.is_ascii_alphanumeric())
+    {
         return Err(ResolveError::InvalidCode);
     }
     Ok(code.to_ascii_uppercase())
@@ -324,9 +330,9 @@ fn validate_g_strkey(issuer: &str) -> Result<(), ResolveError> {
 fn resolve_with_code_and_issuer(
     code_upper: String,
     issuer: String,
-    network: NetworkId,
+    network: Caip2,
 ) -> Result<ResolvedAsset, ResolveError> {
-    // Rule 1: USDT hard-deny — checked before issuer lookup.
+    // Rule 1: USDT hard-deny, checked before issuer lookup.
     if is_usdt(&code_upper) {
         info!(warning = USDT_REFUSAL_WARNING, "USDT trustline refused");
         return Err(ResolveError::UsdtRefused);
@@ -360,7 +366,7 @@ fn resolve_with_code_and_issuer(
                 pinned_issuer_redacted: pinned_redacted,
             });
         }
-        // Issuer matches the pin — allowed.
+        // Issuer matches the pin: allowed.
         info!(
             code = %code_upper,
             issuer = %redact_strkey_first5_last5(&issuer),
@@ -373,7 +379,7 @@ fn resolve_with_code_and_issuer(
         });
     }
 
-    // Rule 5: explicit non-pinned code+issuer — allowed.
+    // Rule 5: explicit non-pinned code+issuer is allowed.
     info!(
         code = %code_upper,
         issuer = %redact_strkey_first5_last5(&issuer),
@@ -387,7 +393,7 @@ fn resolve_with_code_and_issuer(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests — KATs for all five refusal paths + happy paths
+// Tests: KATs for all five refusal paths + happy paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -607,7 +613,7 @@ mod tests {
         let err = resolve_denomination(DenominationInput::BareCode("EURAU".to_owned()), TESTNET)
             .unwrap_err();
         assert!(
-            matches!(err, ResolveError::UnpinnedBareCode { network } if network == NetworkId::Testnet),
+            matches!(err, ResolveError::UnpinnedBareCode { network } if network == Caip2::Testnet),
             "expected UnpinnedBareCode, got: {err:?}"
         );
     }
@@ -619,7 +625,7 @@ mod tests {
         assert!(matches!(err, ResolveError::UnpinnedBareCode { .. }));
     }
 
-    // ── Rule 5: Non-pinned explicit code+issuer — allowed ────────────────────
+    // ── Rule 5: Non-pinned explicit code+issuer is allowed ───────────────────
 
     #[test]
     fn kat_non_pinned_explicit_allowed() {

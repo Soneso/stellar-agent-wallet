@@ -5,12 +5,12 @@
 //!
 //! There are two client-side signing paths:
 //!
-//! - [`auth_with_ephemeral_key`] — full auth flow using a per-request ephemeral
+//! - [`auth_with_ephemeral_key`]: full auth flow using a per-request ephemeral
 //!   keypair. Use only for contracts that register the ephemeral public key or
 //!   do not require a fixed client signature (e.g. contracts whose `__check_auth`
 //!   accepts any public key presented in the signature).
 //!
-//! - [`sign_authorization_entries`] — signs the client entry with one or more
+//! - [`sign_authorization_entries`]: signs the client entry with one or more
 //!   real, persistent ed25519 keypairs (e.g. a multisig wallet). Use this when
 //!   the smart contract's `__check_auth` verifies a specific known public key.
 //!
@@ -40,16 +40,14 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{OsRng, RngCore};
-use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    BytesM, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, Limits, ScBytes, ScMap,
-    ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAuthorizationEntries, SorobanAuthorizationEntry,
-    SorobanCredentials, VecM, WriteXdr,
+    BytesM, Limits, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec,
+    SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanCredentials, VecM, WriteXdr,
 };
 use zeroize::Zeroizing;
 
 use crate::client::{ChallengeRequest, Sep45Client, refuse_mainnet};
-use crate::entries::AuthorizationEntries;
+use crate::entries::{AuthorizationEntries, auth_payload_hash};
 use crate::error::Sep45Error;
 use crate::session::Sep45Session;
 
@@ -61,7 +59,7 @@ use crate::session::Sep45Session;
 /// `web_auth_endpoint` using a fresh per-request ephemeral ed25519 key.
 ///
 /// This function is appropriate only for contracts whose `__check_auth`
-/// accepts the ephemeral public key that is generated internally — typically
+/// accepts the ephemeral public key that is generated internally, typically
 /// contracts that register the presented public key at auth time or that do
 /// not require a fixed client signature. For contracts that require a
 /// specific, known public key (e.g. a multisig wallet), use
@@ -71,14 +69,14 @@ use crate::session::Sep45Session;
 /// Generates a one-shot ephemeral keypair and uses it to sign the client
 /// entry returned by the server's challenge. Because the server constructed
 /// the client entry for the actual `contract_id` C-strkey, this function does
-/// NOT need to derive a G-key from the ephemeral pubkey — the ephemeral key
+/// NOT need to derive a G-key from the ephemeral pubkey; the ephemeral key
 /// is used purely as the signing authority for the client entry, and the
 /// signature is attached in the SEP-45 `Vec<Map{public_key, signature}>` shape.
 ///
 /// # SEP-45 signing flow
 ///
 /// Per the SEP-45 signing section, the client must sign the
-/// `HashIdPreimageSorobanAuthorization` of its auth entry — the same preimage
+/// `HashIdPreimageSorobanAuthorization` of its auth entry, the same preimage
 /// the server signs for the server entry. The signature is attached to
 /// `SorobanAddressCredentials::signature` as
 /// `ScVal::Vec([ScVal::Map({public_key: ScBytes(32), signature: ScBytes(64)})])`.
@@ -162,7 +160,7 @@ pub async fn auth_with_ephemeral_key(
     // Step 1: Generate a fresh ephemeral ed25519 SigningKey.
     // The 32-byte raw seed is placed in a `Zeroizing<[u8; 32]>` wrapper so
     // it is guaranteed to be zeroed when the binding drops. `SigningKey` also
-    // implements `ZeroizeOnDrop` — key material zeroed automatically when
+    // implements `ZeroizeOnDrop`, so key material is zeroed automatically when
     // `ephemeral_key` drops at end of function scope.
     let mut seed = Zeroizing::new([0u8; 32]);
     #[cfg(test)]
@@ -199,7 +197,7 @@ pub async fn auth_with_ephemeral_key(
         });
     }
 
-    // Step 8: `ephemeral_key` drops here — ZeroizeOnDrop zeroes the key material.
+    // Step 8: `ephemeral_key` drops here; ZeroizeOnDrop zeroes the key material.
     Ok(session)
 }
 
@@ -212,7 +210,7 @@ pub async fn auth_with_ephemeral_key(
 ///
 /// Per the SEP-45 signing section:
 ///
-/// 1. Reject `signature_expiration_ledger == 0` — caller must supply a non-zero
+/// 1. Reject `signature_expiration_ledger == 0`; the caller must supply a non-zero
 ///    future ledger sequence (e.g. `current_ledger + 100`).
 /// 2. Extract the client entry at `challenge.client_entry_index`.
 /// 3. SET `addr_creds.signature_expiration_ledger = signature_expiration_ledger`
@@ -240,7 +238,7 @@ pub async fn auth_with_ephemeral_key(
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn sign_client_entry(
+fn sign_client_entry(
     challenge: &AuthorizationEntries,
     signing_key: &SigningKey,
     client: &Sep45Client,
@@ -276,90 +274,92 @@ pub(crate) fn sign_client_entry(
     // the credentials before computing the preimage.
     addr_creds.signature_expiration_ledger = signature_expiration_ledger;
 
-    // Compute the auth preimage for this entry.
-    // HashIdPreimageSorobanAuthorization: { network_id, nonce, signature_expiration_ledger, invocation }
-    let network_id_hash: [u8; 32] = Sha256::digest(client.network_passphrase().as_bytes()).into();
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id_hash),
-        nonce: addr_creds.nonce,
-        signature_expiration_ledger: addr_creds.signature_expiration_ledger,
-        invocation: client_entry.root_invocation.clone(),
-    });
-    let preimage_xdr = preimage
-        .to_xdr(Limits::none())
-        .map_err(|e| Sep45Error::XdrDecodeError {
-            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {e}"),
-        })?;
-    let payload_hash: [u8; 32] = Sha256::digest(&preimage_xdr).into();
+    let payload_hash = auth_payload_hash(
+        client.network_passphrase(),
+        addr_creds,
+        &client_entry.root_invocation,
+        |detail| Sep45Error::XdrDecodeError {
+            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {detail}"),
+        },
+    )?;
 
     // Sign the hash with the ephemeral key.
     // `ed25519_dalek::Signer::sign(&hash)` produces a 64-byte signature.
     #[cfg(test)]
     SIGNATURES.with(|count| count.set(count.get() + 1));
-    let signature = signing_key.sign(&payload_hash);
-    let sig_bytes: [u8; 64] = signature.to_bytes();
-
-    // Build the SEP-45 signature shape:
-    // `ScVal::Vec([ScVal::Map({public_key: ScBytes(32), signature: ScBytes(64)})])`
-    // Per the SEP-45 signing convention (same shape used by the server;
-    // client must match).
+    let sig_bytes: [u8; 64] = signing_key.sign(&payload_hash).to_bytes();
     #[cfg(test)]
     KEY_READS.with(|count| count.set(count.get() + 1));
     let pubkey_bytes = signing_key.verifying_key().to_bytes();
 
-    let pk_bytesm: BytesM =
-        pubkey_bytes
-            .to_vec()
-            .try_into()
-            .map_err(|_| Sep45Error::XdrDecodeError {
-                detail: "public key bytes BytesM conversion failed (impossible for 32 bytes)"
-                    .to_owned(),
-            })?;
-    let sig_bytesm: BytesM =
-        sig_bytes
-            .to_vec()
-            .try_into()
-            .map_err(|_| Sep45Error::XdrDecodeError {
-                detail: "signature bytes BytesM conversion failed (impossible for 64 bytes)"
-                    .to_owned(),
-            })?;
-
-    let sig_map: VecM<ScMapEntry> = vec![
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol::try_from("public_key").map_err(|e| {
-                Sep45Error::XdrDecodeError {
-                    detail: format!("ScSymbol 'public_key' encode failed: {e:?}"),
-                }
-            })?),
-            val: ScVal::Bytes(ScBytes(pk_bytesm)),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol::try_from("signature").map_err(|e| {
-                Sep45Error::XdrDecodeError {
-                    detail: format!("ScSymbol 'signature' encode failed: {e:?}"),
-                }
-            })?),
-            val: ScVal::Bytes(ScBytes(sig_bytesm)),
-        },
-    ]
-    .try_into()
-    .map_err(|_| Sep45Error::XdrDecodeError {
-        detail: "signature map VecM conversion failed".to_owned(),
-    })?;
-
-    let sig_val = ScVal::Vec(Some(ScVec(
-        vec![ScVal::Map(Some(ScMap(sig_map)))]
-            .try_into()
-            .map_err(|_| Sep45Error::XdrDecodeError {
-                detail: "signature Vec outer ScVec conversion failed".to_owned(),
-            })?,
-    )));
-
     // Attach the signature to the client entry credentials.
-    addr_creds.signature = sig_val;
+    addr_creds.signature = signature_credential(&[(pubkey_bytes, sig_bytes)])?;
 
     // Re-encode all entries (server entry unchanged; client entry now signed).
     re_encode_entries(&entries)
+}
+
+/// Builds the SEP-45 client signature value
+/// `ScVal::Vec([ScVal::Map({public_key: ScBytes(32), signature: ScBytes(64)}), ..])`,
+/// one map per `(public_key, signature)` pair in the order given (the SEP-45
+/// signing convention, the same shape the server uses).
+///
+/// # Errors
+///
+/// [`Sep45Error::XdrDecodeError`] if an XDR conversion fails. None can for
+/// 32- and 64-byte values, the two fixed symbols, a two-entry map and the
+/// signer counts the callers pass; the refusals keep the function panic-free.
+fn signature_credential(pairs: &[([u8; 32], [u8; 64])]) -> Result<ScVal, Sep45Error> {
+    let mut maps: Vec<ScVal> = Vec::with_capacity(pairs.len());
+    for (public_key, signature) in pairs {
+        let pk_bytesm: BytesM =
+            public_key
+                .to_vec()
+                .try_into()
+                .map_err(|_| Sep45Error::XdrDecodeError {
+                    detail: "public key bytes BytesM conversion failed (impossible for 32 bytes)"
+                        .to_owned(),
+                })?;
+        let sig_bytesm: BytesM =
+            signature
+                .to_vec()
+                .try_into()
+                .map_err(|_| Sep45Error::XdrDecodeError {
+                    detail: "signature bytes BytesM conversion failed (impossible for 64 bytes)"
+                        .to_owned(),
+                })?;
+
+        let entry_map: VecM<ScMapEntry> = vec![
+            ScMapEntry {
+                key: ScVal::Symbol(ScSymbol::try_from("public_key").map_err(|e| {
+                    Sep45Error::XdrDecodeError {
+                        detail: format!("ScSymbol 'public_key' encode failed: {e:?}"),
+                    }
+                })?),
+                val: ScVal::Bytes(ScBytes(pk_bytesm)),
+            },
+            ScMapEntry {
+                key: ScVal::Symbol(ScSymbol::try_from("signature").map_err(|e| {
+                    Sep45Error::XdrDecodeError {
+                        detail: format!("ScSymbol 'signature' encode failed: {e:?}"),
+                    }
+                })?),
+                val: ScVal::Bytes(ScBytes(sig_bytesm)),
+            },
+        ]
+        .try_into()
+        .map_err(|_| Sep45Error::XdrDecodeError {
+            detail: "signature map VecM conversion failed".to_owned(),
+        })?;
+
+        maps.push(ScVal::Map(Some(ScMap(entry_map))));
+    }
+
+    Ok(ScVal::Vec(Some(ScVec(maps.try_into().map_err(|_| {
+        Sep45Error::XdrDecodeError {
+            detail: "signature outer ScVec conversion failed".to_owned(),
+        }
+    })?))))
 }
 
 /// Re-encodes a list of `SorobanAuthorizationEntry` values as a base64 XDR
@@ -423,7 +423,7 @@ pub fn signing_key_from_seed(seed: &Zeroizing<[u8; 32]>) -> SigningKey {
 /// All other entries (server entry, client-domain entry) are passed through
 /// unchanged.
 ///
-/// When `signers` is empty no entry is modified — the client entry credentials
+/// When `signers` is empty no entry is modified: the client entry credentials
 /// remain as the server issued them (suitable for contracts that do not require a
 /// client signature).
 ///
@@ -434,11 +434,11 @@ pub fn signing_key_from_seed(seed: &Zeroizing<[u8; 32]>) -> SigningKey {
 ///
 /// # Parameters
 ///
-/// - `challenge` — validated challenge returned by [`Sep45Client::fetch_challenge`].
-/// - `signers` — slice of ed25519 signing keys. May be empty (no-op).
-/// - `client` — `Sep45Client` whose `network_passphrase()` is used for the
+/// - `challenge`: validated challenge returned by [`Sep45Client::fetch_challenge`].
+/// - `signers`: slice of ed25519 signing keys. May be empty (no-op).
+/// - `client`: the `Sep45Client` whose network passphrase is used for the
 ///   auth preimage.
-/// - `signature_expiration_ledger` — non-zero future ledger sequence written into
+/// - `signature_expiration_ledger`: non-zero future ledger sequence written into
 ///   the client entry's `SorobanAddressCredentials` before hashing.
 ///
 /// # Errors
@@ -524,29 +524,22 @@ pub fn sign_authorization_entries(
     };
 
     // Write the caller-supplied expiration into the credentials BEFORE computing
-    // the preimage — the preimage includes signature_expiration_ledger.
+    // the preimage, which includes signature_expiration_ledger.
     addr_creds.signature_expiration_ledger = signature_expiration_ledger;
 
-    // Compute the auth preimage hash.
-    let network_id_hash: [u8; 32] = Sha256::digest(client.network_passphrase().as_bytes()).into();
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id_hash),
-        nonce: addr_creds.nonce,
-        signature_expiration_ledger: addr_creds.signature_expiration_ledger,
-        invocation: client_entry.root_invocation.clone(),
-    });
-    let preimage_xdr = preimage
-        .to_xdr(Limits::none())
-        .map_err(|e| Sep45Error::XdrDecodeError {
-            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {e}"),
-        })?;
-    let payload_hash: [u8; 32] = Sha256::digest(&preimage_xdr).into();
+    let payload_hash = auth_payload_hash(
+        client.network_passphrase(),
+        addr_creds,
+        &client_entry.root_invocation,
+        |detail| Sep45Error::XdrDecodeError {
+            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {detail}"),
+        },
+    )?;
 
-    // Build one `ScVal::Map({public_key, signature})` per signer and collect
-    // into the outer `ScVal::Vec` that `SorobanAddressCredentials::signature`
-    // expects: `Vec<Map{public_key: Bytes(32), signature: Bytes(64)}>`.
-    // Order is preserved — entry[i] corresponds to signers[i].
-    let mut inner_vals: Vec<ScVal> = Vec::with_capacity(signers.len());
+    // Sign once per signer; the credential holds one
+    // `Map{public_key, signature}` per signer, and order is preserved
+    // (entry[i] corresponds to signers[i]).
+    let mut pairs: Vec<([u8; 32], [u8; 64])> = Vec::with_capacity(signers.len());
     for signer in signers {
         #[cfg(test)]
         KEY_READS.with(|count| count.set(count.get() + 1));
@@ -554,57 +547,10 @@ pub fn sign_authorization_entries(
         #[cfg(test)]
         SIGNATURES.with(|count| count.set(count.get() + 1));
         let sig_bytes: [u8; 64] = signer.sign(&payload_hash).to_bytes();
-
-        let pk_bytesm: BytesM =
-            pubkey_bytes
-                .to_vec()
-                .try_into()
-                .map_err(|_| Sep45Error::XdrDecodeError {
-                    detail: "public key bytes BytesM conversion failed (impossible for 32 bytes)"
-                        .to_owned(),
-                })?;
-        let sig_bytesm: BytesM =
-            sig_bytes
-                .to_vec()
-                .try_into()
-                .map_err(|_| Sep45Error::XdrDecodeError {
-                    detail: "signature bytes BytesM conversion failed (impossible for 64 bytes)"
-                        .to_owned(),
-                })?;
-
-        let entry_map: VecM<ScMapEntry> = vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol::try_from("public_key").map_err(|e| {
-                    Sep45Error::XdrDecodeError {
-                        detail: format!("ScSymbol 'public_key' encode failed: {e:?}"),
-                    }
-                })?),
-                val: ScVal::Bytes(ScBytes(pk_bytesm)),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol::try_from("signature").map_err(|e| {
-                    Sep45Error::XdrDecodeError {
-                        detail: format!("ScSymbol 'signature' encode failed: {e:?}"),
-                    }
-                })?),
-                val: ScVal::Bytes(ScBytes(sig_bytesm)),
-            },
-        ]
-        .try_into()
-        .map_err(|_| Sep45Error::XdrDecodeError {
-            detail: "signature map VecM conversion failed".to_owned(),
-        })?;
-
-        inner_vals.push(ScVal::Map(Some(ScMap(entry_map))));
+        pairs.push((pubkey_bytes, sig_bytes));
     }
 
-    let sig_val = ScVal::Vec(Some(ScVec(inner_vals.try_into().map_err(|_| {
-        Sep45Error::XdrDecodeError {
-            detail: "signature outer ScVec conversion failed".to_owned(),
-        }
-    })?)));
-
-    addr_creds.signature = sig_val;
+    addr_creds.signature = signature_credential(&pairs)?;
 
     re_encode_entries(&entries)
 }

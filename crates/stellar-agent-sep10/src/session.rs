@@ -16,11 +16,11 @@
 //! # `sub` claim format
 //!
 //! The `sub` claim has three possible formats (SEP-10 v3.4.1):
-//! 1. Plain G-key: `"G...WXYZ"` — use [`Sep10Session::account_id`].
-//! 2. G-key with memo: `"G...WXYZ:17509749319012223907"` — use
-//!    [`Sep10Session::account_id`] for the G-key prefix and
-//!    [`Sep10Session::memo`] for the u64 memo.
-//! 3. Muxed M-key: `"M..."` — use [`Sep10Session::account_id`] directly
+//! 1. Plain G-key: `"G...WXYZ"`, accessed via [`Sep10Session::account_id`].
+//! 2. G-key with memo: `"G...WXYZ:17509749319012223907"`, where
+//!    [`Sep10Session::account_id`] returns the G-key prefix and the `:MEMO`
+//!    suffix is validated as a `u64` in [`Sep10Session::parse`].
+//! 3. Muxed M-key: `"M..."`, accessed via [`Sep10Session::account_id`] directly
 //!    (full muxed strkey).
 
 use base64::{
@@ -47,28 +47,27 @@ pub struct Sep10Session {
     /// endpoints that require bearer-token authentication.
     pub jwt: String,
 
-    /// The `sub` (subject) claim — identifies the authenticated Stellar account.
+    /// The `sub` (subject) claim, identifying the authenticated Stellar account.
     ///
     /// Format per SEP-10 v3.4.1:
     /// - Plain G-key: `"G..."`
     /// - G-key with memo: `"G...:17509749319012223907"`
     /// - Muxed M-key: `"M..."`
     ///
-    /// Use [`Sep10Session::account_id`] to extract the account portion and
-    /// [`Sep10Session::memo`] to extract the memo if present.
+    /// Use [`Sep10Session::account_id`] to extract the account portion.
     pub sub: String,
 
-    /// The `iss` (issuer) claim — URI identifying the SEP-10 server.
+    /// The `iss` (issuer) claim: URI identifying the SEP-10 server.
     pub iss: String,
 
-    /// The `iat` (issued-at) claim — Unix timestamp of JWT issuance.
+    /// The `iat` (issued-at) claim: Unix timestamp of JWT issuance.
     pub iat: u64,
 
-    /// The `exp` (expiration) claim — Unix timestamp after which the JWT
+    /// The `exp` (expiration) claim: Unix timestamp after which the JWT
     /// must not be accepted.
     pub exp: u64,
 
-    /// The `client_domain` claim — present if the challenge included a
+    /// The `client_domain` claim, present if the challenge included a
     /// `client_domain` ManageData operation.
     pub client_domain: Option<String>,
 }
@@ -293,10 +292,10 @@ impl Sep10Session {
     ///
     /// Handles all three `sub` formats from SEP-10 v3.4.1:
     ///
-    /// - Plain G-key (`"G..."`) — returns the full `sub`.
-    /// - G-key with memo (`"G...:17509749319012223907"`) — returns the G-key
+    /// - Plain G-key (`"G..."`): returns the full `sub`.
+    /// - G-key with memo (`"G...:17509749319012223907"`): returns the G-key
     ///   prefix (before the first `:`).
-    /// - Muxed M-key (`"M..."`) — returns the full `sub` (M-keys encode the
+    /// - Muxed M-key (`"M..."`): returns the full `sub` (M-keys encode the
     ///   memo in the strkey itself; there is no `:` separator).
     ///
     /// The returned account is the server-issued `sub` claim. It is validated
@@ -327,7 +326,7 @@ impl Sep10Session {
     /// let jwt2 = format!("{}.{}.sig", URL_SAFE_NO_PAD.encode("{}"), b64_2);
     /// let s2 = Sep10Session::parse(&jwt2).unwrap();
     /// assert_eq!(s2.account_id(), "GABC");
-    /// assert_eq!(s2.memo(), Some(12345));
+    /// assert_eq!(s2.sub, "GABC:12345");
     /// ```
     #[must_use]
     pub fn account_id(&self) -> &str {
@@ -337,38 +336,6 @@ impl Sep10Session {
             Some(idx) => &self.sub[..idx],
             None => &self.sub,
         }
-    }
-
-    /// Returns the numeric memo from the `sub` claim, if present.
-    ///
-    /// The memo is present only when `sub` is in the `"G...:MEMO"` format.
-    /// M-key subjects do not carry a separate memo (the memo is encoded in
-    /// the M-key ID).
-    ///
-    /// Returns `None` if there is no `:` separator. The memo portion is
-    /// guaranteed to be a valid `u64` because [`Sep10Session::parse`] rejects
-    /// malformed memo values at construction time.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep10::Sep10Session;
-    /// use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    ///
-    /// let p = r#"{"sub":"GABC:17509749319012223907","iss":"https://x.com","iat":0,"exp":9999}"#;
-    /// let b64 = URL_SAFE_NO_PAD.encode(p);
-    /// let jwt = format!("{}.{}.sig", URL_SAFE_NO_PAD.encode("{}"), b64);
-    /// let s = Sep10Session::parse(&jwt).unwrap();
-    /// assert_eq!(s.memo(), Some(17_509_749_319_012_223_907));
-    /// ```
-    #[must_use]
-    pub fn memo(&self) -> Option<u64> {
-        let colon_idx = self.sub.find(':')?;
-        self.sub[colon_idx + 1..].parse::<u64>().ok()
     }
 }
 
@@ -421,7 +388,6 @@ mod tests {
         let session = Sep10Session::parse(&jwt).unwrap();
         assert_eq!(session.sub, "GABCDEFGHIJKLMNOP");
         assert_eq!(session.account_id(), "GABCDEFGHIJKLMNOP");
-        assert_eq!(session.memo(), None);
         assert_eq!(session.iss, "https://testanchor.stellar.org");
         assert!(!session.is_expired(1_700_000_001));
     }
@@ -434,20 +400,18 @@ mod tests {
         let session = Sep10Session::parse(&jwt).unwrap();
         assert_eq!(session.sub, "GABC:17509749319012223907");
         assert_eq!(session.account_id(), "GABC");
-        assert_eq!(session.memo(), Some(17_509_749_319_012_223_907u64));
     }
 
     // ── Muxed M-key sub ───────────────────────────────────────────────────────
 
     #[test]
     fn parse_muxed_m_key_sub() {
-        // M-keys don't have ':' separators — account_id returns the full M-key.
+        // M-keys don't have ':' separators, so account_id returns the full M-key.
         let muxed_key =
             "MAAAAAAAAAAAAAB7BQ2L7E2W3YWBWNZN3V7JQUQPKGDM7GV7V72J3GNYFQ4MAAAAAAAAAPC2L2ZFK4";
         let jwt = build_jwt(muxed_key, 9_999_999_999);
         let session = Sep10Session::parse(&jwt).unwrap();
         assert_eq!(session.account_id(), muxed_key);
-        assert_eq!(session.memo(), None);
     }
 
     // ── Expiry detection ──────────────────────────────────────────────────────
@@ -669,8 +633,7 @@ mod tests {
         assert_eq!(err.wire_code(), "sep10.jwt_parse_error");
     }
 
-    /// A `sub` claim with a valid `:MEMO` format must parse successfully
-    /// and `memo()` must return the correct u64.
+    /// A `sub` claim with a valid `:MEMO` format must parse successfully.
     #[test]
     fn accept_valid_memo_in_sub() {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
@@ -685,6 +648,6 @@ mod tests {
         let jwt = format!("{header}.{payload_b64}.fakesignature");
         let session = Sep10Session::parse(&jwt).unwrap();
         assert_eq!(session.account_id(), "GABCDEFGHIJKLMNOP");
-        assert_eq!(session.memo(), Some(42));
+        assert_eq!(session.sub, "GABCDEFGHIJKLMNOP:42");
     }
 }

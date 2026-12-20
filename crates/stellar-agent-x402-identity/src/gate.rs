@@ -15,7 +15,7 @@
 //!    [`stellar_agent_network::counterparty::parse_minimal_sep1`].
 //! 3. Extract `WEB_AUTH_ENDPOINT` (→ [`IdentityError::WebAuthEndpointMissing`])
 //!    and `SIGNING_KEY` (→ [`IdentityError::SigningKeyMissing`]).
-//! 4. Assert `WEB_AUTH_ENDPOINT` host is `home_domain` or a subdomain — the
+//! 4. Assert `WEB_AUTH_ENDPOINT` host is `home_domain` or a subdomain, the
 //!    **SSRF same-domain bind** (→ [`IdentityError::WebAuthEndpointHostMismatch`]).
 //! 5. Run the SEP-10 ephemeral-key challenge/response via
 //!    [`stellar_agent_sep10::ephemeral::auth_with_ephemeral_key`] →
@@ -69,7 +69,7 @@
 //! This function is the ONLY entry into the x402 identity gate.  Callers MUST
 //! NOT call `stellar_agent_x402::exact::create_payment` if this function returns
 //! `Err(...)`.  The gate is designed to be structurally incapable of partial
-//! success — every error path returns before any payment-construction state is
+//! success; every error path returns before any payment-construction state is
 //! created.
 
 use tracing::{debug, warn};
@@ -87,7 +87,7 @@ use stellar_agent_network::counterparty::{
     CounterpartyError,
     fetch::{fetch_stellar_toml, validate_home_domain},
     parser::parse_minimal_sep1,
-    validation::is_valid_ldh_home_domain,
+    validation::{is_same_domain_or_subdomain, strip_trailing_dot},
 };
 #[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
@@ -125,7 +125,7 @@ use crate::error::{IdentityError, authority_hint};
 ///
 /// The JWT is the **HTTP-layer identity companion** to the x402 payment.  It is
 /// NOT embedded in the Soroban transaction XDR, the SAC auth-entry, or the
-/// payment memo — the x402 wire format (`ExactStellarPayloadV2 = { transaction }`)
+/// payment memo; the x402 wire format (`ExactStellarPayloadV2 = { transaction }`)
 /// has no identity slot.  The payer (wallet) returns both to the MCP host:
 ///
 /// - `PAYMENT-SIGNATURE` header ← the x402 `PaymentPayload` (from `create_payment`)
@@ -172,7 +172,7 @@ pub struct VerifiedCounterpartySession {
     ///   Comparing `payTo` against this list gives a best-effort anchoring
     ///   signal.
     /// - **Empty**: the domain's `stellar.toml` omitted the `ACCOUNTS` field
-    ///   or declared an empty array.  Anchoring is "unknown" — absence does
+    ///   or declared an empty array.  Anchoring is "unknown", because absence does
     ///   NOT mean the destination is unowned by the domain; SEP-1 `ACCOUNTS`
     ///   does not reliably enumerate SAC payment destinations.
     ///
@@ -199,20 +199,28 @@ impl std::fmt::Debug for VerifiedCounterpartySession {
     }
 }
 
+/// Characters revealed at each end of a JWT in `Debug` output.
+const JWT_DEBUG_EDGE_CHARS: usize = 8;
+
+/// Maximum JWT length (in characters) that is fully redacted in `Debug` output
+/// so the hidden middle is always strictly longer than the `2 * JWT_DEBUG_EDGE_CHARS`
+/// (16) revealed characters (`4 * JWT_DEBUG_EDGE_CHARS = 32`).
+const JWT_DEBUG_MIN_LEN: usize = JWT_DEBUG_EDGE_CHARS * 4;
+
 fn redact_jwt_for_debug(jwt: &str) -> String {
     // chars()-based slicing so `Debug` never panics on a non-ASCII value. The
     // first-8-last-8 form is shown only when the hidden middle is strictly
     // larger than the 16 revealed characters; values of 32 characters or fewer
     // are fully redacted so a short token never reveals most of itself.
     let char_count = jwt.chars().count();
-    if char_count <= 32 {
+    if char_count <= JWT_DEBUG_MIN_LEN {
         return "<redacted>".to_owned();
     }
-    let first: String = jwt.chars().take(8).collect();
+    let first: String = jwt.chars().take(JWT_DEBUG_EDGE_CHARS).collect();
     let last: String = jwt
         .chars()
         .rev()
-        .take(8)
+        .take(JWT_DEBUG_EDGE_CHARS)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -221,7 +229,7 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolve_and_verify_counterparty — production entry point
+// resolve_and_verify_counterparty (production entry point)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the SEP-10 counterparty-identity gate for an x402 payment.
@@ -229,7 +237,7 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
 /// Resolves `home_domain` → `stellar.toml` → `WEB_AUTH_ENDPOINT` + `SIGNING_KEY`
 /// → SSRF same-domain bind → ephemeral SEP-10 challenge/response → JWT.
 ///
-/// Any failure **aborts before any x402 payment is constructed** — no
+/// Any failure **aborts before any x402 payment is constructed**, so no
 /// `PaymentPayload` or SAC auth-entry is built on an error return.
 ///
 /// # Client construction
@@ -237,44 +245,44 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
 /// The stellar.toml fetch goes through
 /// [`stellar_agent_network::counterparty::fetch::fetch_stellar_toml`], which
 /// builds a per-request HTTPS-only, no-redirect, no-decompression client
-/// pinned to egress-filtered addresses (a DNS-rebinding + SSRF egress defence).
+/// pinned to egress-filtered addresses (a DNS-rebinding + SSRF egress defense).
 /// The gate does NOT accept a caller-supplied `reqwest::Client`, preventing a
 /// silent 3xx-follow to an attacker-chosen host.  The SEP-10 client is also
 /// built internally with `https_only(true)`.
 ///
 /// # Arguments
 ///
-/// - `home_domain` — the operator-supplied home domain for the x402-protected
+/// - `home_domain`: the operator-supplied home domain for the x402-protected
 ///   resource.  Must be a valid lowercase LDH public FQDN; an invalid domain
 ///   returns [`IdentityError::HomeDomainInvalid`] before any network I/O.
-/// - `network_passphrase` — Stellar network passphrase; passed to the
+/// - `network_passphrase`: Stellar network passphrase; passed to the
 ///   [`Sep10Client`] for challenge validation and signature-payload construction.
 ///
 /// # Return
 ///
 /// [`VerifiedCounterpartySession`] on success:
-/// - `jwt` — the SEP-10 Bearer token, ready for `Authorization: Bearer <jwt>`.
-/// - `sub` — the G-strkey of the ephemeral account (for operator display).
-/// - `home_domain` — echoed from the input for operator display.
-/// - `accounts` — the raw `ACCOUNTS` strings from the home domain's
+/// - `jwt`: the SEP-10 Bearer token, ready for `Authorization: Bearer <jwt>`.
+/// - `sub`: the G-strkey of the ephemeral account (for operator display).
+/// - `home_domain`: echoed from the input for operator display.
+/// - `accounts`: the raw `ACCOUNTS` strings from the home domain's
 ///   `stellar.toml`; empty when the field is absent.
 ///
 /// # Errors
 ///
-/// - [`IdentityError::HomeDomainInvalid`] — `home_domain` fails LDH / ASCII /
+/// - [`IdentityError::HomeDomainInvalid`]: `home_domain` fails LDH / ASCII /
 ///   length validation (caller-input error; no I/O attempted).
-/// - [`IdentityError::HomeDomainUnresolvable`] — HTTPS GET to `stellar.toml`
+/// - [`IdentityError::HomeDomainUnresolvable`]: HTTPS GET to `stellar.toml`
 ///   failed (DNS, TCP, TLS, redirect, or non-2xx response).
-/// - [`IdentityError::TomlFetchFailed`] — `stellar.toml` body could not be
+/// - [`IdentityError::TomlFetchFailed`]: `stellar.toml` body could not be
 ///   parsed as valid SEP-1 TOML.
-/// - [`IdentityError::WebAuthEndpointMissing`] — `WEB_AUTH_ENDPOINT` is absent
+/// - [`IdentityError::WebAuthEndpointMissing`]: `WEB_AUTH_ENDPOINT` is absent
 ///   from the parsed `stellar.toml`.
-/// - [`IdentityError::SigningKeyMissing`] — `SIGNING_KEY` is absent from the
+/// - [`IdentityError::SigningKeyMissing`]: `SIGNING_KEY` is absent from the
 ///   parsed `stellar.toml`.
-/// - [`IdentityError::WebAuthEndpointHostMismatch`] — the `WEB_AUTH_ENDPOINT`
+/// - [`IdentityError::WebAuthEndpointHostMismatch`]: the `WEB_AUTH_ENDPOINT`
 ///   host is not `home_domain` or a subdomain of it (SSRF same-domain bind
 ///   rejected).
-/// - [`IdentityError::Sep10AuthFailed`] — the SEP-10 challenge/response cycle
+/// - [`IdentityError::Sep10AuthFailed`]: the SEP-10 challenge/response cycle
 ///   failed (server signature mismatch, HTTP error, JWT parse failure, etc.).
 /// - [`IdentityError::MainnetSigningForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase; nothing is fetched. A mainnet counterparty is
@@ -305,18 +313,31 @@ pub async fn resolve_and_verify_counterparty(
     home_domain: &str,
     network_passphrase: &str,
 ) -> Result<VerifiedCounterpartySession, IdentityError> {
+    if network_passphrase == MAINNET_PASSPHRASE {
+        return Err(mainnet_signing_forbidden());
+    }
     // The production path fetches stellar.toml via `fetch_stellar_toml`, which
     // builds its own no-redirect / HTTPS-only client internally; no caller-side
     // client is needed.
-    run_gate_with_override(home_domain, network_passphrase, None, None, None).await
+    let resolved = resolve_web_auth(home_domain).await?;
+    let sep10_client = sep10_client(network_passphrase)?;
+    complete_gate(home_domain, resolved, sep10_client).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Test seam — only available under test or test-helpers feature
+// Test seam (only available under test or test-helpers feature)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Bundled transport overrides for the test-seam gate entries.
+#[cfg(any(test, feature = "test-helpers"))]
+struct TestTransport<'a> {
+    http: &'a reqwest::Client,
+    toml_base_url: &'a str,
+    web_auth_endpoint_override: Option<&'a str>,
+}
+
 /// Test seam: runs the full gate against explicit base URLs instead of
-/// synthesising `https://{home_domain}/...`.
+/// synthesizing `https://{home_domain}/...`.
 ///
 /// This allows wiremock servers (which use plain HTTP on `127.0.0.1:PORT`,
 /// a domain that fails the production LDH validator) to drive the gate
@@ -327,14 +348,14 @@ pub async fn resolve_and_verify_counterparty(
 ///
 /// # Arguments
 ///
-/// - `home_domain` — the logical home domain used for SSRF same-domain bind
+/// - `home_domain`: the logical home domain used for SSRF same-domain bind
 ///   checking and the SEP-10 `home_domain` parameter.  Does NOT need to be a
 ///   valid LDH FQDN in test mode (LDH validation is bypassed).
-/// - `network_passphrase` — Stellar network passphrase.
-/// - `toml_base_url` — the base URL to fetch stellar.toml from (e.g.
+/// - `network_passphrase`: Stellar network passphrase.
+/// - `toml_base_url`: the base URL to fetch stellar.toml from (e.g.
 ///   `http://127.0.0.1:PORT`); the gate appends `/.well-known/stellar.toml`.
-/// - `http` — caller-supplied `reqwest::Client` (allows HTTP for wiremock).
-/// - `web_auth_override` — optional override for the WEB_AUTH_ENDPOINT parsed
+/// - `http`: caller-supplied `reqwest::Client` (allows HTTP for wiremock).
+/// - `web_auth_override`: optional override for the WEB_AUTH_ENDPOINT parsed
 ///   from stellar.toml.  When `Some(url)`, the gate uses this URL for the
 ///   SEP-10 challenge instead of the TOML's `WEB_AUTH_ENDPOINT`.  This allows
 ///   tests to serve `https://...` in the TOML (passing parser validation) while
@@ -360,45 +381,34 @@ pub async fn resolve_and_verify_counterparty_at(
     http: &reqwest::Client,
     web_auth_override: Option<&str>,
 ) -> Result<VerifiedCounterpartySession, IdentityError> {
-    run_gate_with_override(
-        home_domain,
-        network_passphrase,
-        Some(http),
-        Some(toml_base_url),
-        web_auth_override,
-    )
-    .await
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// run_gate — shared implementation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Internal gate runner of the entries that never sign on mainnet, shared by
-/// the production entry point and the test seam.
-///
-/// Refuses the mainnet passphrase before any request, resolves the web auth
-/// endpoint with [`resolve_web_auth`], and runs the SEP-10 ephemeral-key
-/// challenge/response with the endpoint's host as the web auth domain.
-async fn run_gate_with_override(
-    home_domain: &str,
-    network_passphrase: &str,
-    http: Option<&reqwest::Client>,
-    toml_base_url_override: Option<&str>,
-    web_auth_endpoint_override: Option<&str>,
-) -> Result<VerifiedCounterpartySession, IdentityError> {
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(mainnet_signing_forbidden());
     }
-    let resolved = resolve_web_auth(
+    let resolved = resolve_web_auth_at(
         home_domain,
-        http,
-        toml_base_url_override,
-        web_auth_endpoint_override,
+        TestTransport {
+            http,
+            toml_base_url,
+            web_auth_endpoint_override: web_auth_override,
+        },
     )
     .await?;
+    let sep10_client = sep10_client_for_test(network_passphrase)?;
+    complete_gate(home_domain, resolved, sep10_client).await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// complete_gate (shared implementation)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Runs the SEP-10 ephemeral-key challenge/response with the resolved endpoint
+/// and client for the entries that never sign on mainnet.
+async fn complete_gate(
+    home_domain: &str,
+    resolved: ResolvedWebAuth,
+    sep10_client: Sep10Client,
+) -> Result<VerifiedCounterpartySession, IdentityError> {
     let web_auth_endpoint = resolved.web_auth_endpoint;
-    let sep10_client = sep10_client(network_passphrase, toml_base_url_override)?;
 
     debug!(
         authority = %authority_hint(&web_auth_endpoint),
@@ -446,132 +456,129 @@ struct ResolvedWebAuth {
 }
 
 /// Fetches and parses the stellar.toml of `home_domain`, reads
-/// `WEB_AUTH_ENDPOINT` and `SIGNING_KEY`, binds the endpoint to the home
-/// domain, and applies the test seam's endpoint override after the bind.
+/// `WEB_AUTH_ENDPOINT` and `SIGNING_KEY`, and binds the endpoint to the home
+/// domain.
 ///
-/// When `toml_base_url_override` is `None` (production path), synthesises
-/// `https://{home_domain}/.well-known/stellar.toml` and validates the
-/// home_domain as a valid LDH FQDN first.
-///
-/// When `toml_base_url_override` is `Some(base)` (test seam path), uses
-/// `{base}/.well-known/stellar.toml` directly and bypasses LDH validation.
-///
-/// When `web_auth_endpoint_override` is `Some(url)`, overrides the parsed
-/// WEB_AUTH_ENDPOINT for the SEP-10 challenge step.  This allows test
-/// stellar.tomls to contain `https://` WEB_AUTH_ENDPOINT (passing parser
-/// validation) while actually directing Sep10 calls to a plain-HTTP server.
-/// Always `None` in production; `Some(...)` only in the test seam.
-async fn resolve_web_auth(
-    home_domain: &str,
-    http: Option<&reqwest::Client>,
-    toml_base_url_override: Option<&str>,
-    web_auth_endpoint_override: Option<&str>,
-) -> Result<ResolvedWebAuth, IdentityError> {
-    // ── Step 1: Fetch stellar.toml ────────────────────────────────────────────
-    let (body, toml_authority) = if let Some(base) = toml_base_url_override {
-        // Test-seam path: use the provided base URL, bypass LDH validation.
-        let toml_url = format!("{base}/.well-known/stellar.toml");
-        let auth = authority_hint(&toml_url);
-        debug!(authority = %auth, "x402-identity[test]: fetching stellar.toml at override URL");
-
-        // Manually fetch from the override URL (not via fetch_stellar_toml which
-        // enforces LDH validation and `https://` prefix). This test-only path
-        // intentionally OMITS the `text/*` content-type check + 64 KiB body cap
-        // that fetch_stellar_toml enforces on the production path — those
-        // fetch-layer invariants are owned + tested in `stellar-agent-network`;
-        // this seam exists only to exercise the gate orchestration.
-        // The test seam always supplies an http client alongside the override.
-        let Some(http) = http else {
-            return Err(IdentityError::TomlFetchFailed {
-                authority: auth.clone(),
-                reason: "test-seam override requires an http client".to_owned(),
-            });
-        };
-        let resp = http.get(&toml_url).send().await.map_err(|_e| {
-            warn!(authority = %auth, "x402-identity[test]: stellar.toml fetch failed");
-            IdentityError::HomeDomainUnresolvable {
-                authority: auth.clone(),
-            }
-        })?;
-
-        if !resp.status().is_success() {
-            warn!(authority = %auth, status = %resp.status(), "x402-identity[test]: non-200 stellar.toml");
-            return Err(IdentityError::HomeDomainUnresolvable {
-                authority: auth.clone(),
-            });
+/// Synthesizes `https://{home_domain}/.well-known/stellar.toml` and validates
+/// `home_domain` as a valid LDH FQDN first.
+async fn resolve_web_auth(home_domain: &str) -> Result<ResolvedWebAuth, IdentityError> {
+    // Production path: validate home_domain as LDH FQDN, then use
+    // fetch_stellar_toml (which enforces HTTPS + no-redirect + cap). The
+    // validation runs before the authority exists, so no event below
+    // holds a refused domain.
+    validate_home_domain(home_domain).map_err(|e| match e {
+        CounterpartyError::HomeDomainInvalid { detail } => {
+            IdentityError::HomeDomainInvalid { detail }
         }
+        _ => IdentityError::HomeDomainInvalid {
+            detail: "home_domain must be a valid domain name".to_owned(),
+        },
+    })?;
+    let toml_url = format!("https://{home_domain}/.well-known/stellar.toml");
+    let auth = authority_hint(&toml_url);
 
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| IdentityError::TomlFetchFailed {
+    debug!(authority = %auth, "x402-identity: fetching stellar.toml");
+
+    let body = fetch_stellar_toml(home_domain).await.map_err(|e| {
+        warn!(authority = %auth, "x402-identity: stellar.toml fetch failed");
+        match e {
+            // FetchFailed = network / HTTP error → reachability failure.
+            CounterpartyError::FetchFailed { .. } => IdentityError::HomeDomainUnresolvable {
                 authority: auth.clone(),
-                reason: "body read failed".to_owned(),
-            })?;
-        (text, auth)
-    } else {
-        // Production path: validate home_domain as LDH FQDN, then use
-        // fetch_stellar_toml (which enforces HTTPS + no-redirect + cap). The
-        // validation runs before the authority exists, so no event below
-        // holds a refused domain.
-        validate_home_domain(home_domain).map_err(|e| match e {
-            CounterpartyError::HomeDomainInvalid { detail } => {
-                IdentityError::HomeDomainInvalid { detail }
-            }
-            _ => IdentityError::HomeDomainInvalid {
-                detail: "home_domain must be a valid domain name".to_owned(),
             },
+            // Forward-compatibility fallback: `CounterpartyError` is
+            // `#[non_exhaustive]`. `validate_home_domain` already ran above,
+            // so `fetch_stellar_toml` only produces `FetchFailed` here; any
+            // other variant maps to a fetch failure with a fixed reason, so no
+            // text of an unknown variant is relayed.
+            _ => IdentityError::TomlFetchFailed {
+                authority: auth.clone(),
+                reason: "unexpected stellar.toml failure".to_owned(),
+            },
+        }
+    })?;
+
+    let resolved = parse_web_auth_toml(home_domain, &body, &auth)?;
+    validate_web_auth_endpoint_host(&resolved.web_auth_endpoint, home_domain)?;
+    Ok(resolved)
+}
+
+/// Test-seam variant of [`resolve_web_auth`]: fetches stellar.toml from
+/// `transport.toml_base_url`, bypasses LDH validation, strips any port from
+/// `home_domain` during the bind check, and applies
+/// `transport.web_auth_endpoint_override` after the bind passes.
+#[cfg(any(test, feature = "test-helpers"))]
+async fn resolve_web_auth_at(
+    home_domain: &str,
+    transport: TestTransport<'_>,
+) -> Result<ResolvedWebAuth, IdentityError> {
+    let toml_url = format!("{}/.well-known/stellar.toml", transport.toml_base_url);
+    let auth = authority_hint(&toml_url);
+    debug!(authority = %auth, "x402-identity[test]: fetching stellar.toml at override URL");
+
+    // Manually fetch from the override URL (not via fetch_stellar_toml which
+    // enforces LDH validation and `https://` prefix). This test-only path
+    // intentionally OMITS the `text/*` content-type check + 64 KiB body cap
+    // that fetch_stellar_toml enforces on the production path. Those
+    // fetch-layer invariants are owned + tested in `stellar-agent-network`;
+    // this seam exists only to exercise the gate orchestration.
+    let resp = transport.http.get(&toml_url).send().await.map_err(|_e| {
+        warn!(authority = %auth, "x402-identity[test]: stellar.toml fetch failed");
+        IdentityError::HomeDomainUnresolvable {
+            authority: auth.clone(),
+        }
+    })?;
+
+    if !resp.status().is_success() {
+        warn!(authority = %auth, status = %resp.status(), "x402-identity[test]: non-200 stellar.toml");
+        return Err(IdentityError::HomeDomainUnresolvable {
+            authority: auth.clone(),
+        });
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| IdentityError::TomlFetchFailed {
+            authority: auth.clone(),
+            reason: "body read failed".to_owned(),
         })?;
-        let toml_url = format!("https://{home_domain}/.well-known/stellar.toml");
-        let auth = authority_hint(&toml_url);
 
-        debug!(authority = %auth, "x402-identity: fetching stellar.toml");
+    let mut resolved = parse_web_auth_toml(home_domain, &body, &auth)?;
+    // The bind ALWAYS checks the TOML's WEB_AUTH_ENDPOINT (not the override),
+    // so the test seam's SSRF tests still catch mismatches from the TOML value.
+    validate_web_auth_endpoint_host_against(
+        &resolved.web_auth_endpoint,
+        home_domain,
+        strip_port(home_domain),
+    )?;
+    if let Some(override_endpoint) = transport.web_auth_endpoint_override {
+        resolved.web_auth_endpoint = override_endpoint.to_owned();
+    }
+    Ok(resolved)
+}
 
-        let body = fetch_stellar_toml(home_domain).await.map_err(|e| {
-            warn!(authority = %auth, "x402-identity: stellar.toml fetch failed");
-            match e {
-                // HomeDomainInvalid = caller-input error; distinct from network failure.
-                CounterpartyError::HomeDomainInvalid { detail } => {
-                    IdentityError::HomeDomainInvalid { detail }
-                }
-                // FetchFailed = network / HTTP error → reachability failure.
-                CounterpartyError::FetchFailed { .. } => IdentityError::HomeDomainUnresolvable {
-                    authority: auth.clone(),
-                },
-                // Forward-compatibility fallback: `CounterpartyError` is
-                // `#[non_exhaustive]`. For the current `fetch_stellar_toml`, only
-                // `HomeDomainInvalid` and `FetchFailed` (handled above) are
-                // produced; any future variant maps to a fetch failure with a
-                // fixed reason, so no text of an unknown variant is relayed.
-                _ => IdentityError::TomlFetchFailed {
-                    authority: auth.clone(),
-                    reason: "unexpected stellar.toml failure".to_owned(),
-                },
-            }
-        })?;
-        (body, auth)
-    };
-
-    // ── Step 2: Parse stellar.toml ────────────────────────────────────────────
+/// Parses `body` as SEP-1 TOML and extracts `WEB_AUTH_ENDPOINT`, `SIGNING_KEY`,
+/// and `ACCOUNTS`.
+fn parse_web_auth_toml(
+    home_domain: &str,
+    body: &str,
+    toml_authority: &str,
+) -> Result<ResolvedWebAuth, IdentityError> {
     // Every parse error goes through the same quote: a TOML syntax error
     // carries only its line and column, and the other variants name the field
     // or the rule a value breaks without the value. The quote escapes and
     // bounds the text all the same, so the reason stays safe to render.
-    let sep1 = parse_minimal_sep1(&body).map_err(|e| {
+    let sep1 = parse_minimal_sep1(body).map_err(|e| {
         warn!(authority = %toml_authority, "x402-identity: stellar.toml parse failed");
         IdentityError::TomlFetchFailed {
-            authority: toml_authority.clone(),
+            authority: toml_authority.to_owned(),
             reason: quote_server_text(&e.to_string()),
         }
     })?;
 
-    // ── Step 2 (cont.): Extract ACCOUNTS for payTo-anchoring signal ──────────
-    // Extracted before the field moves below consume `sep1`.
-    // Empty when stellar.toml omits ACCOUNTS; see VerifiedCounterpartySession::accounts
-    // for semantics.
-    let sep1_accounts = sep1.accounts.clone();
+    let sep1_accounts = sep1.accounts;
 
-    // ── Step 3: Extract WEB_AUTH_ENDPOINT ────────────────────────────────────
     let web_auth_endpoint = sep1.web_auth_endpoint.ok_or_else(|| {
         warn!(home_domain = %home_domain, "x402-identity: stellar.toml missing WEB_AUTH_ENDPOINT");
         IdentityError::WebAuthEndpointMissing {
@@ -579,35 +586,12 @@ async fn resolve_web_auth(
         }
     })?;
 
-    // ── Step 3 (cont.): Extract SIGNING_KEY ──────────────────────────────────
     let signing_key = sep1.signing_key.ok_or_else(|| {
         warn!(home_domain = %home_domain, "x402-identity: stellar.toml missing SIGNING_KEY");
         IdentityError::SigningKeyMissing {
             home_domain: home_domain.to_owned(),
         }
     })?;
-
-    // ── Step 4: SSRF same-domain bind ─────────────────────────────────────────
-    // Validates WEB_AUTH_ENDPOINT host == home_domain or a subdomain.  Inlined
-    // because the error type is crate-specific (IdentityError) and this crate
-    // does not take an anchor crate dependency.
-    // The home_domain FQDN guard before the suffix comparison defends against
-    // degenerate domains (e.g. "" → "." that matches any host).
-    //
-    // The bind ALWAYS checks the TOML's WEB_AUTH_ENDPOINT (not the override),
-    // so the test seam's SSRF tests still catch mismatches from the TOML value.
-    validate_web_auth_endpoint_host(&web_auth_endpoint, home_domain)?;
-
-    // ── Apply web_auth_endpoint_override (test seam only) ──────────────────
-    // When the test seam provides a web_auth_override, use it for the Sep10
-    // challenge instead of the TOML's WEB_AUTH_ENDPOINT.  This allows tests
-    // to put `https://...` in the TOML (passing parser HTTPS validation) while
-    // directing the Sep10 call to the wiremock's plain-HTTP endpoint.
-    // The SSRF bind above already ran on the TOML value; the override is only
-    // applied AFTER the bind check passes.
-    let web_auth_endpoint = web_auth_endpoint_override
-        .map(str::to_owned)
-        .unwrap_or(web_auth_endpoint);
 
     Ok(ResolvedWebAuth {
         web_auth_endpoint,
@@ -616,45 +600,25 @@ async fn resolve_web_auth(
     })
 }
 
-/// The SEP-10 client for `network_passphrase`.
-///
-/// Test-seam path: when `toml_base_url_override` is `Some(...)` we are in
-/// test mode and may need to reach a plain-HTTP wiremock server, so the
-/// client is `new_for_unit_test`, which omits `https_only(true)`. That
-/// constructor is only compiled under `cfg(any(test, feature =
-/// "test-helpers"))`.
-fn sep10_client(
-    network_passphrase: &str,
-    toml_base_url_override: Option<&str>,
-) -> Result<Sep10Client, IdentityError> {
-    // Production builds always use the HTTPS-only client.
-    #[cfg(not(any(test, feature = "test-helpers")))]
-    let _ = toml_base_url_override;
-    #[cfg(not(any(test, feature = "test-helpers")))]
-    let client = Sep10Client::new(network_passphrase).map_err(|e| {
+/// The production HTTPS-only SEP-10 client for `network_passphrase`.
+fn sep10_client(network_passphrase: &str) -> Result<Sep10Client, IdentityError> {
+    Sep10Client::new(network_passphrase).map_err(|e| {
         warn!("x402-identity: Sep10Client::new failed: {e}");
         IdentityError::Sep10AuthFailed {
             reason: quote_server_text(&e.to_string()),
         }
-    })?;
-    #[cfg(any(test, feature = "test-helpers"))]
-    let client = if toml_base_url_override.is_some() {
-        // Test-seam: plain-HTTP client for wiremock.
-        Sep10Client::new_for_unit_test(network_passphrase).map_err(|e| {
-            warn!("x402-identity[test]: Sep10Client::new_for_unit_test failed: {e}");
-            IdentityError::Sep10AuthFailed {
-                reason: quote_server_text(&e.to_string()),
-            }
-        })?
-    } else {
-        Sep10Client::new(network_passphrase).map_err(|e| {
-            warn!("x402-identity: Sep10Client::new failed: {e}");
-            IdentityError::Sep10AuthFailed {
-                reason: quote_server_text(&e.to_string()),
-            }
-        })?
-    };
-    Ok(client)
+    })
+}
+
+/// Test-seam plain-HTTP SEP-10 client for wiremock servers.
+#[cfg(any(test, feature = "test-helpers"))]
+fn sep10_client_for_test(network_passphrase: &str) -> Result<Sep10Client, IdentityError> {
+    Sep10Client::new_for_unit_test(network_passphrase).map_err(|e| {
+        warn!("x402-identity[test]: Sep10Client::new_for_unit_test failed: {e}");
+        IdentityError::Sep10AuthFailed {
+            reason: quote_server_text(&e.to_string()),
+        }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -708,12 +672,6 @@ pub struct MainnetCounterpartySession {
 
 #[cfg(feature = "mainnet-write")]
 impl MainnetCounterpartySession {
-    /// The verified session.
-    #[must_use]
-    pub fn session(&self) -> &VerifiedCounterpartySession {
-        &self.session
-    }
-
     /// The verified session and the message receipt.
     #[must_use]
     pub fn into_parts(self) -> (VerifiedCounterpartySession, MessageUseReceipt) {
@@ -784,7 +742,8 @@ pub async fn resolve_and_verify_counterparty_authorized(
     home_domain: &str,
     inputs: MainnetIdentityInputs<'_>,
 ) -> Result<MainnetCounterpartySession, IdentityError> {
-    run_authorized_gate(home_domain, None, None, None, inputs).await
+    let resolved = resolve_web_auth(home_domain).await?;
+    complete_authorized_gate(home_domain, resolved, sep10_client, inputs).await
 }
 
 /// Test seam of [`resolve_and_verify_counterparty_authorized`]: the
@@ -811,37 +770,31 @@ pub async fn resolve_and_verify_counterparty_authorized_at(
     web_auth_override: Option<&str>,
     inputs: MainnetIdentityInputs<'_>,
 ) -> Result<MainnetCounterpartySession, IdentityError> {
-    run_authorized_gate(
+    let resolved = resolve_web_auth_at(
         home_domain,
-        Some(http),
-        Some(toml_base_url),
-        web_auth_override,
-        inputs,
-    )
-    .await
-}
-
-/// The authorized gate shared by the mainnet entry point and its test seam.
-#[cfg(feature = "mainnet-write")]
-async fn run_authorized_gate(
-    home_domain: &str,
-    http: Option<&reqwest::Client>,
-    toml_base_url_override: Option<&str>,
-    web_auth_endpoint_override: Option<&str>,
-    inputs: MainnetIdentityInputs<'_>,
-) -> Result<MainnetCounterpartySession, IdentityError> {
-    let resolved = resolve_web_auth(
-        home_domain,
-        http,
-        toml_base_url_override,
-        web_auth_endpoint_override,
+        TestTransport {
+            http,
+            toml_base_url,
+            web_auth_endpoint_override: web_auth_override,
+        },
     )
     .await?;
+    complete_authorized_gate(home_domain, resolved, sep10_client_for_test, inputs).await
+}
+
+/// Completes the authorized mainnet gate once stellar.toml is resolved.
+#[cfg(feature = "mainnet-write")]
+async fn complete_authorized_gate(
+    home_domain: &str,
+    resolved: ResolvedWebAuth,
+    make_client: fn(&str) -> Result<Sep10Client, IdentityError>,
+    inputs: MainnetIdentityInputs<'_>,
+) -> Result<MainnetCounterpartySession, IdentityError> {
     let web_auth_endpoint = resolved.web_auth_endpoint;
     let sep10_failure = |e: Sep10Error| sep10_identity_error(&e, &web_auth_endpoint, home_domain);
     let web_auth_domain =
         web_auth_domain_for_endpoint(&web_auth_endpoint).map_err(sep10_failure)?;
-    let client = sep10_client(inputs.context.network_passphrase(), toml_base_url_override)?;
+    let client = make_client(inputs.context.network_passphrase())?;
 
     debug!(
         authority = %authority_hint(&web_auth_endpoint),
@@ -985,13 +938,13 @@ fn sep10_failure_reason(error: &Sep10Error, web_auth_endpoint: &str) -> String {
 ///
 /// Returns the host portion only (`"example.com"` from `"example.com"`,
 /// `"127.0.0.1"` from `"127.0.0.1:8080"`).  If there is no `:`, returns the
-/// input unchanged.  Used to normalise `home_domain` before comparing against
-/// the URL's `host_str()` (which never includes the port).
+/// input unchanged.  Used by the test seam to normalize `home_domain` before
+/// comparing against the URL's `host_str()` (which never includes the port).
+#[cfg(any(test, feature = "test-helpers"))]
 fn strip_port(host_and_maybe_port: &str) -> &str {
     // IPv6 addresses are already handled by the URL parser (they appear as [::1]
-    // in host_str(), not "::1:PORT").  For our purposes a simple rfind(':') is
-    // sufficient because home_domain in production is always a DNS name (no ':')
-    // and in the test seam is "127.0.0.1:PORT" (a simple IPv4:port).
+    // in host_str(), not "::1:PORT").  For the test seam a simple rfind(':') is
+    // sufficient because its home_domain is a DNS name or "127.0.0.1:PORT".
     if let Some(colon_pos) = host_and_maybe_port.rfind(':') {
         let after = &host_and_maybe_port[colon_pos + 1..];
         // Only treat as port if everything after the colon is ASCII digits.
@@ -1002,61 +955,19 @@ fn strip_port(host_and_maybe_port: &str) -> &str {
     host_and_maybe_port
 }
 
-/// Returns `true` if `host` is a public FQDN suitable for the same-domain
-/// suffix bind: a valid lowercase LDH domain with at least two labels, not an IP
-/// address, and not an all-numeric dotted string.
-///
-/// A single-label host (e.g. `"com"`) or an IP/numeric host would make the
-/// `".{host}"` suffix bind degenerate to a TLD-wide or always-true match, so
-/// such hosts return `false` and the caller falls back to an exact-match bind.
-fn is_public_fqdn(host: &str) -> bool {
-    // Reject IP addresses.
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    // Reject purely numeric dotted strings.
-    let all_labels_numeric = host
-        .split('.')
-        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()));
-    if all_labels_numeric {
-        return false;
-    }
-    // Require at least two labels (an interior dot).
-    if host.split('.').filter(|l| !l.is_empty()).count() < 2 {
-        return false;
-    }
-    // Require valid LDH syntax.
-    is_valid_ldh_home_domain(host)
-}
-
 /// Validates that `web_auth_endpoint` host is `home_domain` or a subdomain.
 ///
-/// The `WEB_AUTH_ENDPOINT` is resolved from `stellar.toml` which is
-/// attacker-influenced — a malicious operator could set `WEB_AUTH_ENDPOINT` to
+/// The `WEB_AUTH_ENDPOINT` is resolved from `stellar.toml`, which is
+/// attacker-influenced; a malicious operator could set `WEB_AUTH_ENDPOINT` to
 /// an arbitrary host.  The bind prevents SSRF by requiring the endpoint host
 /// to be the same registrable domain as `home_domain` or a subdomain.
 ///
 /// # Bind logic
 ///
-/// ```text
-/// valid if: host == home_domain
-///        || host.ends_with(&format!(".{home_domain}"))
-/// ```
-///
-/// The LEADING DOT in `.{home_domain}` is load-bearing:
-/// - `evil-example.com`.ends_with(`.example.com`) == `false` ← correct
-/// - `auth.example.com`.ends_with(`.example.com`) == `true` ← correct
-/// - `example.com` == `example.com` ← exact match covers root domain
-///
-/// # FQDN pre-validation of `home_domain`
-///
-/// Before building the suffix pattern, `home_domain` is validated as a public
-/// FQDN via `is_public_fqdn` (rejects IP addresses and all-numeric hosts,
-/// requires at least two labels, then defers to LDH validation).  An empty,
-/// single-label, or IP-style domain would produce a degenerate suffix (e.g.
-/// `""` → `"."` that matches
-/// any host ending in `.`).  In the test-seam path the domain may be an IP
-/// address; this falls back to a direct string match only.
+/// Delegates to
+/// [`stellar_agent_network::counterparty::validation::is_same_domain_or_subdomain`],
+/// which requires a leading-dot subdomain match when `home_domain` is a public
+/// FQDN and falls back to an exact host match otherwise.
 ///
 /// # Errors
 ///
@@ -1066,9 +977,17 @@ fn is_public_fqdn(host: &str) -> bool {
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn validate_web_auth_endpoint_host(
+fn validate_web_auth_endpoint_host(
     web_auth_endpoint: &str,
     home_domain: &str,
+) -> Result<(), IdentityError> {
+    validate_web_auth_endpoint_host_against(web_auth_endpoint, home_domain, home_domain)
+}
+
+fn validate_web_auth_endpoint_host_against(
+    web_auth_endpoint: &str,
+    home_domain: &str,
+    bind_host: &str,
 ) -> Result<(), IdentityError> {
     let parsed =
         Url::parse(web_auth_endpoint).map_err(|_| IdentityError::WebAuthEndpointHostMismatch {
@@ -1084,41 +1003,9 @@ pub(crate) fn validate_web_auth_endpoint_host(
         })?;
 
     // Strip trailing dot (RFC 1034 fully-qualified form) before comparison.
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = strip_trailing_dot(host);
 
-    // Extract the host-only portion of home_domain for comparison.  In production
-    // home_domain is always a pure hostname (no port).  In the test-seam path
-    // home_domain may be "127.0.0.1:PORT"; the URL's host_str() returns "127.0.0.1"
-    // (no port), so we must strip the port from home_domain before comparing.
-    // Stripping is safe: if home_domain has no ':', strip_port returns it unchanged.
-    let home_domain_host = strip_port(home_domain);
-
-    // FQDN pre-validation before building the suffix pattern.
-    // A single-label, IP-style, or all-numeric domain degenerates the suffix
-    // check (e.g. a single-label "com" → ".com" would match ANY *.com host).
-    // When home_domain is not a public FQDN (>= 2 labels, not an IP, not
-    // all-numeric, valid LDH) — including the "127.0.0.1:PORT" test-seam case —
-    // fall back to an exact-match-only bind so the suffix can never widen to a
-    // whole TLD.
-    if !is_public_fqdn(home_domain_host) {
-        let is_direct_match = host == home_domain_host;
-        if !is_direct_match {
-            return Err(IdentityError::WebAuthEndpointHostMismatch {
-                endpoint_host: host.to_owned(),
-                home_domain: home_domain.to_owned(),
-            });
-        }
-        return Ok(());
-    }
-
-    // Same-domain bind.
-    // EXACT: host == home_domain_host
-    // SUBDOMAIN: host.ends_with(".{home_domain_host}") (LEADING DOT is load-bearing)
-    let subdomain_suffix = format!(".{home_domain_host}");
-    let is_same_or_subdomain =
-        host == home_domain_host || host.ends_with(subdomain_suffix.as_str());
-
-    if !is_same_or_subdomain {
+    if !is_same_domain_or_subdomain(host, bind_host) {
         return Err(IdentityError::WebAuthEndpointHostMismatch {
             endpoint_host: host.to_owned(),
             home_domain: home_domain.to_owned(),
@@ -1181,6 +1068,8 @@ mod tests {
 
     #[test]
     fn debug_redacts_jwt() {
+        assert_eq!(JWT_DEBUG_EDGE_CHARS, 8);
+        assert_eq!(JWT_DEBUG_MIN_LEN, 32);
         let jwt = "header123.payload-middle-secret.signature789".to_owned();
         let session = VerifiedCounterpartySession {
             jwt: jwt.clone(),
@@ -1192,7 +1081,7 @@ mod tests {
 
         assert!(!debug.contains(&jwt), "Debug must not expose full JWT");
         assert!(
-            !debug.contains(&jwt[8..jwt.len() - 8]),
+            !debug.contains(&jwt[JWT_DEBUG_EDGE_CHARS..jwt.len() - JWT_DEBUG_EDGE_CHARS]),
             "Debug must not expose JWT middle segment: {debug}"
         );
         assert!(
@@ -1245,7 +1134,7 @@ mod tests {
     /// accounts key does NOT appear in the debug output.
     #[test]
     fn debug_shows_accounts_count_not_raw_list() {
-        // A distinct G-strkey for the accounts entry — different from sub so the
+        // A distinct G-strkey for the accounts entry, different from sub so the
         // assertion below can reliably verify accounts are NOT printed verbatim.
         let accounts_key = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
         let session = VerifiedCounterpartySession {
@@ -1269,7 +1158,7 @@ mod tests {
 
     // ── validate_web_auth_endpoint_host (SSRF same-domain bind) ───────────────
 
-    /// SSRF bind — exact match: endpoint host == home_domain → accepted.
+    /// SSRF bind (exact match): endpoint host == home_domain → accepted.
     #[test]
     fn ssrf_bind_exact_match_accepted() {
         let result = validate_web_auth_endpoint_host("https://example.com/auth", "example.com");
@@ -1279,7 +1168,7 @@ mod tests {
         );
     }
 
-    /// SSRF bind — subdomain match: `auth.example.com` vs `example.com` → accepted.
+    /// SSRF bind (subdomain match): `auth.example.com` vs `example.com` → accepted.
     #[test]
     fn ssrf_bind_subdomain_accepted() {
         let result =
@@ -1290,7 +1179,7 @@ mod tests {
         );
     }
 
-    /// SSRF bind — multi-level subdomain: `sep10.auth.example.com` vs `example.com` → accepted.
+    /// SSRF bind (multi-level subdomain): `sep10.auth.example.com` vs `example.com` → accepted.
     #[test]
     fn ssrf_bind_multi_level_subdomain_accepted() {
         let result =
@@ -1333,11 +1222,11 @@ mod tests {
 
     /// SSRF bind: trailing-dot host is stripped before comparison (RFC 1034 FQDN form).
     #[test]
-    fn ssrf_bind_trailing_dot_host_normalised() {
+    fn ssrf_bind_trailing_dot_host_normalized() {
         let result = validate_web_auth_endpoint_host("https://example.com./auth", "example.com");
         assert!(
             result.is_ok(),
-            "trailing-dot host must be normalised and accepted; got: {result:?}"
+            "trailing-dot host must be normalized and accepted; got: {result:?}"
         );
     }
 
@@ -1354,8 +1243,8 @@ mod tests {
         );
     }
 
-    /// SSRF bind FQDN guard: empty home_domain degenerates suffix to "." — must
-    /// reject any endpoint host that doesn't directly match.
+    /// SSRF bind FQDN guard: empty home_domain degenerates suffix to ".", so it
+    /// must reject any endpoint host that doesn't directly match.
     #[test]
     fn ssrf_bind_empty_home_domain_direct_match_only() {
         // An empty home_domain fails is_public_fqdn; falls back to
@@ -1370,7 +1259,7 @@ mod tests {
         );
     }
 
-    // ── SSRF FQDN guard — single-label home_domain falls back to exact match ──
+    // ── SSRF FQDN guard: single-label home_domain falls back to exact match ──
     //
     // A single-label home_domain (e.g. "com") fails is_public_fqdn (< 2 labels)
     // and therefore falls back to exact-match-only.  Without this guard, the
@@ -1380,11 +1269,11 @@ mod tests {
     // 2. A genuine 2-label subdomain (auth.example.com / example.com) is still
     //    ACCEPTED via the suffix bind.
 
-    /// SSRF guard: single-label home_domain "com" — endpoint "attacker.com"
+    /// SSRF guard: single-label home_domain "com" with endpoint "attacker.com"
     /// must be REJECTED (exact-match fallback; "attacker.com" != "com").
     ///
     /// Without the `is_public_fqdn` guard, the suffix `".com"` would match
-    /// `"attacker.com".ends_with(".com")` — accepting any *.com host.
+    /// `"attacker.com".ends_with(".com")`, accepting any *.com host.
     #[test]
     fn ssrf_bind_single_label_home_domain_falls_back_to_exact_match() {
         let result = validate_web_auth_endpoint_host("https://attacker.com/auth", "com");

@@ -41,7 +41,7 @@ pub mod verify;
 
 pub use error::Sep7Error;
 pub use parse::{Sep7Request, parse_sep7_uri};
-pub use verify::{SignatureStatus, build_signature_payload, verify_origin_signature};
+pub use verify::SignatureStatus;
 
 // Re-export the post-fetch verify seam under test-helpers so integration
 // tests can inject a stellar.toml body without re-implementing the
@@ -83,14 +83,8 @@ pub fn parse_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error>
     let request = parse_sep7_uri(uri)?;
 
     // Determine status purely from parameter presence/absence.
-    let status = match &request {
-        Sep7Request::Tx(tx) => {
-            determine_static_status(tx.origin_domain.as_deref(), tx.signature_raw.as_deref())
-        }
-        Sep7Request::Pay(pay) => {
-            determine_static_status(pay.origin_domain.as_deref(), pay.signature_raw.as_deref())
-        }
-    };
+    let (origin_domain, signature_raw) = request.origin_and_signature();
+    let status = determine_static_status(origin_domain, signature_raw);
 
     Ok((request, status))
 }
@@ -105,7 +99,7 @@ pub fn parse_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error>
 /// # Errors
 ///
 /// Returns [`Sep7Error`] on parse failures, fetch failures, or
-/// signing-key-not-in-toml.  A failed ed25519 verification is NOT an error —
+/// signing-key-not-in-toml.  A failed ed25519 verification is NOT an error;
 /// it returns `Ok(..SignatureStatus::Failed..)`.
 ///
 /// # Panics
@@ -114,12 +108,9 @@ pub fn parse_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error>
 pub async fn parse_and_verify_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error> {
     let request = parse_sep7_uri(uri)?;
 
-    let (origin_domain, signature_raw) = match &request {
-        Sep7Request::Tx(tx) => (tx.origin_domain.as_deref(), tx.signature_raw.as_deref()),
-        Sep7Request::Pay(pay) => (pay.origin_domain.as_deref(), pay.signature_raw.as_deref()),
-    };
+    let (origin_domain, signature_raw) = request.origin_and_signature();
 
-    let status = verify_origin_signature(uri, origin_domain, signature_raw).await?;
+    let status = verify::verify_origin_signature(uri, origin_domain, signature_raw).await?;
 
     Ok((request, status))
 }
@@ -137,8 +128,8 @@ fn determine_static_status(
         (Some(_), None) => SignatureStatus::MissingRequired,
         // Both origin_domain and signature are present, but the caller chose
         // parse_only (verify_origin=false).  Return NotChecked so the preview
-        // clearly signals "signature present but not verified" — not the same
-        // as Absent (no signature supplied at all).
+        // clearly signals "signature present but not verified", which is not
+        // the same as Absent (no signature supplied at all).
         (Some(_), Some(_)) => SignatureStatus::NotChecked,
     }
 }
@@ -199,7 +190,7 @@ mod tests {
     #[test]
     fn parse_uri_returns_not_checked_when_origin_and_signature_both_present() {
         // When both origin_domain and signature are present but verify_origin=false
-        // (i.e. parse_uri, not parse_and_verify_uri), the status is NotChecked —
+        // (i.e. parse_uri, not parse_and_verify_uri), the status is NotChecked,
         // distinct from Absent to signal "signature present but not verified".
         let uri = "web+stellar:pay?\
             destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
@@ -232,7 +223,7 @@ mod tests {
 
     #[test]
     fn parse_uri_tx_with_origin_and_sig_yields_not_checked() {
-        // Exercises the Tx arm with both origin_domain and signature — NotChecked.
+        // Exercises the Tx arm with both origin_domain and signature: NotChecked.
         let xdr = minimal_tx_xdr_urlenc();
         let uri = format!("web+stellar:tx?xdr={xdr}&origin_domain=example.com&signature=dummysig");
         let (req, status) = parse_uri(&uri).unwrap();
@@ -243,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn parse_and_verify_uri_pay_no_origin_returns_absent() {
         // parse_and_verify_uri with no origin_domain calls verify_origin_signature
-        // which returns Absent immediately — no network I/O.
+        // which returns Absent immediately, with no network I/O.
         // This exercises the entire parse_and_verify_uri body (lines 114-125).
         let uri = "web+stellar:pay?\
             destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";

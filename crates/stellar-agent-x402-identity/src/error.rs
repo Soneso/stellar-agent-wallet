@@ -10,8 +10,8 @@
 //!
 //! # URL redaction discipline
 //!
-//! - Fetch URLs: authority (`host[:port]`) only — no path, no query, no
-//!   fragment.  Prevents operator URLs and resource paths from leaking into
+//! - Fetch URLs: authority (`host[:port]`) only (no path, no query, no
+//!   fragment).  Prevents operator URLs and resource paths from leaking into
 //!   operator logs.
 //! - JWT: never included in any error variant.  The JWT is the product of a
 //!   successful gate run; on failure there is no JWT to leak.
@@ -23,7 +23,8 @@ use thiserror::Error;
 /// Typed error for the counterparty-identity pre-payment gate.
 ///
 /// Returned by [`crate::gate::resolve_and_verify_counterparty`] and
-/// [`crate::gate::resolve_and_verify_counterparty_at`] (test seam).
+/// `crate::gate::resolve_and_verify_counterparty_at` (test seam, available with
+/// `test-helpers`).
 ///
 /// All variants implement non-leaky `Display`: fetch URLs are authority-only;
 /// JWT material is never included; ephemeral key seeds are never surfaced.
@@ -37,10 +38,10 @@ pub enum IdentityError {
     /// [`HomeDomainUnresolvable`](Self::HomeDomainUnresolvable) which represents
     /// a reachability failure after a valid domain was accepted.
     ///
-    /// Display: the sanitised detail string from the underlying validator.
+    /// Display: the sanitized detail string from the underlying validator.
     #[error("x402-identity: home domain is invalid: {detail}")]
     HomeDomainInvalid {
-        /// Sanitised validation failure detail, safe to log.
+        /// Sanitized validation failure detail, safe to log.
         detail: String,
     },
 
@@ -120,7 +121,7 @@ pub enum IdentityError {
 
     /// The SEP-10 ephemeral-key challenge/response cycle failed.
     ///
-    /// This variant maps all [`stellar_agent_sep10::Sep10Error`] sub-variants —
+    /// This variant maps all [`stellar_agent_sep10::Sep10Error`] sub-variants:
     /// HTTP errors on the challenge GET, challenge validation failures (wrong
     /// server key, expired window, bad nonce, etc.), and JWT parse failures.
     ///
@@ -339,7 +340,7 @@ mod tests {
     // ── Display non-leaky checks ──────────────────────────────────────────────
 
     /// Verify that Display for HomeDomainUnresolvable does NOT include a full
-    /// URL path or query — authority-only is the contract.
+    /// URL path or query (authority-only is the contract).
     #[test]
     fn home_domain_unresolvable_display_is_authority_only() {
         let err = IdentityError::HomeDomainUnresolvable {

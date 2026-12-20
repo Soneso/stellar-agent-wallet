@@ -14,7 +14,6 @@ categories = ["cryptography::cryptocurrencies", "cryptography"]
 hmac = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
-bip39 = { workspace = true }
 stellar-strkey = { workspace = true }
 zeroize = { workspace = true }
 secrecy = { workspace = true }

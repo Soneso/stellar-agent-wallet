@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 use url::Url;
 
 use crate::{
@@ -269,7 +270,7 @@ fn normalize_http_method(value: &str) -> Result<String, MppError> {
     Ok(value.to_ascii_uppercase())
 }
 
-const fn is_token_byte(byte: u8) -> bool {
+pub(crate) const fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
@@ -306,11 +307,7 @@ fn validate_content_digest(value: &str) -> Result<String, MppError> {
 }
 
 fn validate_hex_digest(value: &str) -> Result<String, MppError> {
-    if value.len() != stellar_agent_core::hex::SHA256_HEX_LEN
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !is_lower_hex(value, SHA256_HEX_LEN) {
         return Err(context_error("invalid idempotency-key digest"));
     }
     Ok(value.to_owned())

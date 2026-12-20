@@ -36,13 +36,14 @@ use crate::verify::SignatureStatus;
 /// destination before deciding whether to invoke any further action.
 #[derive(Debug, Clone)]
 pub struct CallbackInfo {
-    /// The full callback URL (without the `url:` prefix).
-    pub url: String,
     /// The authority component (host\[:port\]) extracted from the URL.
-    pub authority: String,
+    authority: String,
     /// Whether the scheme is HTTPS.
     pub is_https: bool,
-    /// Whether the host is a private/loopback IP address.
+    /// Whether the host is a loopback, private, link-local, unique-local,
+    /// broadcast, unspecified, documentation or multicast IP address (IPv4,
+    /// IPv6 or IPv4-mapped IPv6), or the hostname `localhost` or
+    /// `localhost.localdomain`.
     pub is_private_or_loopback: bool,
     /// Whether the scheme is a dangerous non-HTTP scheme.
     pub is_dangerous_scheme: bool,
@@ -77,7 +78,6 @@ pub fn inspect_callback(callback_raw: Option<&str>) -> Option<CallbackInfo> {
     let is_private_or_loopback = is_private_or_loopback_host(parsed.host_str().unwrap_or(""));
 
     Some(CallbackInfo {
-        url: url_str.to_owned(),
         authority,
         is_https,
         is_private_or_loopback,
@@ -91,7 +91,8 @@ fn is_private_or_loopback_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    // Check for IPv4 loopback / RFC-1918 private ranges.
+    // Flag loopback, private, link-local, unique-local, broadcast, unspecified,
+    // documentation and multicast IP addresses.
     if let Ok(addr) = host.parse::<std::net::IpAddr>() {
         return match addr {
             std::net::IpAddr::V4(v4) => {
@@ -107,7 +108,7 @@ fn is_private_or_loopback_host(host: &str) -> bool {
                 if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                     return true;
                 }
-                // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) — delegate to the
+                // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d): delegate to the
                 // IPv4 check so ::ffff:192.168.1.1 is correctly flagged.
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     return is_private_or_loopback_host(&v4.to_string());
@@ -166,7 +167,7 @@ fn build_tx_preview(tx: &Sep7TxParams, sig_status: &SignatureStatus) -> Value {
         "origin_domain": tx.origin_domain,
         "origin_verified": origin_verified,
         "signature_status": sig_status.as_str(),
-        // Wallet action safety: these are always false — parse-and-verify only.
+        // Wallet action safety: these are always false (parse-and-verify only).
         "will_auto_submit": false,
         "will_auto_post_callback": false,
     })
@@ -198,7 +199,7 @@ fn build_pay_preview(pay: &Sep7PayParams, sig_status: &SignatureStatus) -> Value
         "origin_domain": pay.origin_domain,
         "origin_verified": origin_verified,
         "signature_status": sig_status.as_str(),
-        // Wallet action safety: these are always false — parse-and-verify only.
+        // Wallet action safety: these are always false (parse-and-verify only).
         "will_auto_submit": false,
         "will_auto_post_callback": false,
     })
@@ -315,7 +316,7 @@ mod tests {
 
     fn minimal_tx_params() -> Sep7TxParams {
         Sep7TxParams {
-            // A valid canonical XDR string is not required here — preview does not
+            // A valid canonical XDR string is not required here; preview does not
             // re-validate; we use a placeholder that represents the field.
             xdr_canonical: "AAAA".to_owned(),
             replace: None,

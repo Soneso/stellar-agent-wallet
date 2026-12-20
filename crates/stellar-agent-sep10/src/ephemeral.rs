@@ -32,13 +32,14 @@
 //! throwaway one-shot and is zeroed automatically on drop via
 //! `ZeroizeOnDrop`. No mlock is required for a per-request throwaway key.
 
-use crate::challenge::Challenge;
+use crate::challenge::{
+    Challenge, ChallengeEnvelopeDecodeError, decode_v1_challenge_envelope, signature_payload_hash,
+};
 use crate::client::{ChallengeRequest, Sep10Client, web_auth_domain_for_endpoint};
 use crate::error::Sep10Error;
 use crate::session::Sep10Session;
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
-use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
@@ -54,18 +55,16 @@ use stellar_agent_network::mainnet::{
     MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
 };
 use stellar_xdr::{
-    DecoratedSignature, Hash, Limits, ReadXdr, SignatureHint, Transaction, TransactionEnvelope,
-    TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    TransactionV1Envelope, WriteXdr,
+    DecoratedSignature, Limits, SignatureHint, TransactionEnvelope, TransactionV1Envelope, WriteXdr,
 };
 
 /// Derives the G-key strkey for an ed25519 `VerifyingKey`.
-fn ephemeral_account_id(signing_key: &SigningKey) -> Result<String, Sep10Error> {
+fn ephemeral_account_id(signing_key: &SigningKey) -> String {
     let pubkey_bytes = signing_key.verifying_key().to_bytes();
     let pk = stellar_strkey::ed25519::PublicKey(pubkey_bytes);
     // stellar-strkey to_string() returns heapless::String<N>; format! via
     // Display coerces it to heap-allocated String.
-    Ok(format!("{pk}"))
+    format!("{pk}")
 }
 
 #[cfg(test)]
@@ -111,12 +110,6 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
     }
 }
 
-/// The SHA-256 of a network passphrase: the network id a signature payload
-/// names.
-fn network_id(network_passphrase: &str) -> [u8; 32] {
-    Sha256::digest(network_passphrase.as_bytes()).into()
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // auth_with_ephemeral_key
 // ─────────────────────────────────────────────────────────────────────────────
@@ -127,7 +120,7 @@ fn network_id(network_passphrase: &str) -> [u8; 32] {
 /// Generates a one-shot ephemeral keypair and derives its G-key strkey as the
 /// `account_id`. Because the ephemeral account does not exist on the Stellar
 /// ledger, the server follows SEP-10 v3.4.1 and accepts the challenge signed
-/// by the master key of the ephemeral G-key — which is the ephemeral signing
+/// by the master key of the ephemeral G-key, which is the ephemeral signing
 /// key itself. The session JWT `sub` claim will be the ephemeral G-key.
 ///
 /// Using a non-existent ephemeral account gives per-request credential
@@ -279,13 +272,6 @@ impl PreparedEphemeralAuth {
         self.key.verifying_key().to_bytes()
     }
 
-    /// The SHA-256 of the challenge's `TransactionSignaturePayload` XDR: the
-    /// hash the ephemeral key signs.
-    #[must_use]
-    pub fn content_digest(&self) -> [u8; 32] {
-        self.content_digest
-    }
-
     /// The home domain, web auth domain and server key the challenge was
     /// validated against.
     #[must_use]
@@ -376,7 +362,7 @@ async fn prepare_body(
     let key = generate_ephemeral_key();
     // SEP-10 v3.4.1: the server uses the master key path for a non-existent
     // account, so the signature must be by the G-key's own key.
-    let account_id = ephemeral_account_id(&key)?;
+    let account_id = ephemeral_account_id(&key);
     // fetch_challenge performs the 13-point SEP-10 validation and verifies
     // the server signature against expected_server_signing_key.
     let challenge = client
@@ -404,7 +390,7 @@ async fn prepare_body(
         home_domain: home_domain.to_owned(),
         content_digest,
         #[cfg(feature = "mainnet-write")]
-        validated_network_id: network_id(client.network_passphrase()),
+        validated_network_id: crate::challenge::network_id(client.network_passphrase()),
     })
 }
 
@@ -496,7 +482,7 @@ pub async fn complete_ephemeral_auth_authorized(
     };
     let challenge = ChallengeFacts {
         validated_network_id: prepared.validated_network_id,
-        completion_network_id: network_id(client.network_passphrase()),
+        completion_network_id: crate::challenge::network_id(client.network_passphrase()),
         message: &message,
         client_account: &prepared.challenge.client_account,
     };
@@ -633,45 +619,17 @@ fn decode_challenge_envelope(envelope_xdr: &str) -> Result<TransactionV1Envelope
     // Even though the envelope was validated by `parse_and_validate`, it
     // originates from an untrusted anchor server; bounded limits are applied
     // consistently to every decode of externally-sourced XDR.
-    let envelope = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    )
-    .map_err(|e| Sep10Error::XdrDecodeError {
-        detail: format!(
-            "re-decode of validated challenge envelope failed (should not happen): {e}"
-        ),
-    })?;
-    // parse_and_validate already rejected non-V1 envelopes.
-    match envelope {
-        TransactionEnvelope::Tx(v1) => Ok(v1),
-        _ => Err(Sep10Error::XdrDecodeError {
+    decode_v1_challenge_envelope(envelope_xdr).map_err(|err| match err {
+        ChallengeEnvelopeDecodeError::Xdr(e) => Sep10Error::XdrDecodeError {
+            detail: format!(
+                "re-decode of validated challenge envelope failed (should not happen): {e}"
+            ),
+        },
+        ChallengeEnvelopeDecodeError::NotV1(_) => Sep10Error::XdrDecodeError {
             detail: "challenge envelope is not TransactionEnvelope::Tx (V1) after re-decode"
                 .to_owned(),
-        }),
-    }
-}
-
-/// The SHA-256 of the `TransactionSignaturePayload` XDR of `tx` under
-/// `network_passphrase`.
-fn signature_payload_hash(
-    tx: &Transaction,
-    network_passphrase: &str,
-) -> Result<[u8; 32], Sep10Error> {
-    // TransactionSignaturePayload:
-    //   network_id: Hash(SHA-256(network_passphrase))
-    //   tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx)
-    let sig_payload = TransactionSignaturePayload {
-        network_id: Hash(network_id(network_passphrase)),
-        tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.clone()),
-    };
-    let payload_xdr =
-        sig_payload
-            .to_xdr(Limits::none())
-            .map_err(|e| Sep10Error::XdrDecodeError {
-                detail: format!("TransactionSignaturePayload XDR encode failed: {e}"),
-            })?;
-    Ok(Sha256::digest(&payload_xdr).into())
+        },
+    })
 }
 
 /// The hash an ephemeral key signs for the challenge `envelope_xdr` under
@@ -681,12 +639,16 @@ fn signature_payload_hash(
 ///
 /// [`Sep10Error::XdrDecodeError`] when the envelope cannot be decoded or is
 /// not a V1 envelope.
-pub(crate) fn challenge_payload_hash(
+fn challenge_payload_hash(
     envelope_xdr: &str,
     network_passphrase: &str,
 ) -> Result<[u8; 32], Sep10Error> {
     let envelope = decode_challenge_envelope(envelope_xdr)?;
-    signature_payload_hash(&envelope.tx, network_passphrase)
+    signature_payload_hash(&envelope.tx, network_passphrase).map_err(|e| {
+        Sep10Error::XdrDecodeError {
+            detail: format!("TransactionSignaturePayload XDR encode failed: {e}"),
+        }
+    })
 }
 
 /// Signs `hash` with `key`, attaches the decorated signature to the
@@ -708,15 +670,10 @@ fn attach_ephemeral_signature(
     let sig_bytes: [u8; 64] = key.sign(hash).to_bytes();
 
     // The signature hint: last 4 bytes of the 32-byte public key.
-    let pubkey_bytes = key.verifying_key().to_bytes();
-    let hint: [u8; 4] =
-        pubkey_bytes[28..32]
-            .try_into()
-            .map_err(|_| Sep10Error::XdrDecodeError {
-                detail: "ephemeral public key shorter than 32 bytes (impossible)".to_owned(),
-            })?;
+    let [.., h0, h1, h2, h3] = key.verifying_key().to_bytes();
     let dec_sig = DecoratedSignature {
-        hint: SignatureHint(hint),
+        hint: SignatureHint([h0, h1, h2, h3]),
+        // BytesM<64> exposes only a fallible TryFrom; sig_bytes is [u8; 64].
         signature: stellar_xdr::Signature::try_from(sig_bytes.to_vec()).map_err(|e| {
             Sep10Error::XdrDecodeError {
                 detail: format!("signature bytes are not a valid Stellar Signature: {e}"),
@@ -758,7 +715,7 @@ fn attach_ephemeral_signature(
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn sign_challenge_with_key(
+fn sign_challenge_with_key(
     envelope_xdr: &str,
     signing_key: &SigningKey,
     client: &Sep10Client,
@@ -798,9 +755,8 @@ pub fn signing_key_from_seed(seed: &zeroize::Zeroizing<[u8; 32]>) -> SigningKey 
 /// Signs a challenge `envelope_xdr` with `signing_key` and returns the
 /// re-encoded base64 XDR.
 ///
-/// Thin `pub` wrapper over the crate-private `sign_challenge_with_key` for use in integration
-/// test binaries that cannot access `pub(crate)` items. A client on the
-/// mainnet passphrase is refused before signing.
+/// Calls the private `sign_challenge_with_key` helper for integration
+/// tests. A client on the mainnet passphrase is refused before signing.
 ///
 /// Only available under `--features test-helpers`.
 ///
@@ -808,7 +764,7 @@ pub fn signing_key_from_seed(seed: &zeroize::Zeroizing<[u8; 32]>) -> SigningKey 
 ///
 /// - [`Sep10Error::MainnetSigningForbidden`] when the client's passphrase is
 ///   the mainnet passphrase.
-/// - Otherwise the errors of the wrapped crate-private
+/// - Otherwise the errors of the private
 ///   `sign_challenge_with_key`.
 ///
 /// # Panics
@@ -1035,7 +991,7 @@ mod tests {
         );
         assert_eq!(err.wire_code(), "sep10.session_account_mismatch");
 
-        // Both GET and POST were received — the check fires after the POST.
+        // Both GET and POST were received; the check fires after the POST.
         assert_eq!(
             mock_server.received_requests().await.unwrap().len(),
             2,
@@ -1067,7 +1023,7 @@ mod tests {
         let jwt_exp = now + 900;
 
         // A deterministic signing key whose G-key strkey is known ahead of
-        // time — this lets us pre-build the JWT with the correct `sub`.
+        // time, letting us pre-build the JWT with the correct `sub`.
         let test_signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
         let test_signing_vk = test_signing_key.verifying_key();
         let test_g_key = format!(
@@ -1455,8 +1411,9 @@ mod tests {
                 let served = double.served.lock().unwrap();
                 (served.account.clone(), served.envelope.clone())
             };
+            let facts = prepared.message_facts();
             assert_eq!(
-                prepared.content_digest(),
+                facts.content_digest,
                 independent_payload_hash(&envelope, passphrase),
                 "{passphrase}"
             );
@@ -1471,11 +1428,9 @@ mod tests {
             assert_eq!(domain.home_domain, PREPARE_HOME_DOMAIN);
             assert_eq!(domain.web_auth_domain, PREPARE_WEB_AUTH_DOMAIN);
             assert_eq!(domain.server_key, server_key().verifying_key().to_bytes());
-            let facts = prepared.message_facts();
             assert_eq!(facts.domain, domain);
-            assert_eq!(facts.content_digest, prepared.content_digest());
             assert_eq!(facts.ephemeral_public_key, prepared.ephemeral_public_key());
-            digests.push(prepared.content_digest());
+            digests.push(facts.content_digest);
             double.server.verify().await;
         }
         assert_ne!(digests[0], digests[1]);
@@ -1628,7 +1583,7 @@ mod tests {
             format!("{seed:?}"),
             format!("{key:?}"),
             stellar_agent_core::hex::encode(&key),
-            stellar_agent_core::hex::encode(&prepared.content_digest()),
+            stellar_agent_core::hex::encode(&prepared.message_facts().content_digest),
             served.envelope.clone(),
         ] {
             assert!(!debug.contains(&secret), "{debug}");
