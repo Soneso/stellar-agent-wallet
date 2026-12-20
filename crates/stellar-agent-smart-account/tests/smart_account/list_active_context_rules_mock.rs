@@ -606,8 +606,8 @@ async fn t5_max_scan_id_exhaustion_returns_error() {
 /// 2. `get_rule(0)` → error `"ContextRuleNotFound: rule 0 not found"` (symbolic).
 /// 3. `get_rule(1)` → rule-1 ScVal.
 ///
-/// The symbolic string `"ContextRuleNotFound"` triggers the
-/// `redacted_reason.contains("ContextRuleNotFound")` branch in the decoder.
+/// The symbolic name `ContextRuleNotFound` classifies the error as a missing
+/// rule, the same class as code 3000.
 #[tokio::test]
 #[serial_test::serial]
 async fn t6_symbolic_not_found_treated_as_gap() {
@@ -670,8 +670,8 @@ async fn t6_symbolic_not_found_treated_as_gap() {
 // non-ContextRuleNotFound error propagates (not silently skipped)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A `simulate_transaction` response with an error that does NOT contain
-/// `"ContextRuleNotFound"` or `"#3000"` is defensively skipped (not propagated).
+/// A `simulate_transaction` response with an error that is neither
+/// `ContextRuleNotFound` nor contract code 3000 is defensively skipped (not propagated).
 ///
 /// `list_active_context_rules` uses skip-and-count semantics for per-rule simulate
 /// failures. A transient RPC blip on one rule must not abort the whole enumeration.

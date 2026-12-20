@@ -2423,15 +2423,15 @@ impl ContextRuleManager {
                         phase,
                         redacted_reason,
                     } if *phase == "simulate"
-                        && (redacted_reason.contains("ContextRuleNotFound")
-                            || redacted_reason.contains("#3000"))
+                        && redacted_reason == GET_CONTEXT_RULE_NOT_FOUND
                 ) =>
             {
                 // `failure.text_error()` carries the fixed class text from
-                // `read_only_simulation_reason`; a `ContextRuleNotFound` class
-                // (OZ discriminant 3000, `packages/accounts/src/smart_account/mod.rs:540`,
-                // SHA `a9c4216`) always reads `GET_CONTEXT_RULE_NOT_FOUND` and
-                // marks a gap.
+                // `read_only_simulation_reason`, which reads
+                // `GET_CONTEXT_RULE_NOT_FOUND` exactly when the class is
+                // `ContextRuleNotFound` (OZ discriminant 3000,
+                // `packages/accounts/src/smart_account/mod.rs:540`, SHA
+                // `a9c4216`) and marks a gap.
                 Ok(None)
             }
             Err(other) => Err(other.into_shown()),
@@ -14313,6 +14313,33 @@ pub(crate) mod event_reason_tests {
             .get_rule(address(SMART_ACCOUNT), 7, &source)
             .await;
         assert!(matches!(missing, Ok(None)), "{missing:?}");
+    }
+
+    /// Only code 3000 marks a missing rule; a code whose digits extend 3000
+    /// is a simulation refusal.
+    #[tokio::test]
+    async fn get_rule_refuses_codes_that_extend_3000() {
+        let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        for code in [30_001, 300_000] {
+            let text = old_text(
+                &format!("Error(Contract, #{code})"),
+                &[(Some(id(SMART_ACCOUNT)), error_topics(code), ScVal::Void)],
+            );
+            let server = read_only_server(&source, refusal_result(&text, &[])).await;
+            let result = manager_at(server.uri())
+                .get_rule(address(SMART_ACCOUNT), 7, &source)
+                .await;
+            match result {
+                Err(SaError::DeploymentFailed {
+                    phase: "simulate",
+                    redacted_reason,
+                }) => assert_eq!(
+                    redacted_reason,
+                    format!("get_context_rule simulation error: Error(Contract, #{code})")
+                ),
+                other => panic!("code {code} must be refused, got {other:?}"),
+            }
+        }
     }
 
     /// Writes a version 2 signer-set baseline row for `rule_id` of `target`.

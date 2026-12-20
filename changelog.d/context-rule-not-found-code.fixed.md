@@ -1,0 +1,1 @@
+- Treat only contract error code 3000 (`ContextRuleNotFound`) as a missing context rule; `stellar-agent smart-account rules get` now refuses other codes such as `#30001` with `sa.deployment_failed` instead of reporting the rule as absent. Thanks to @ifaizk5.
