@@ -1225,7 +1225,8 @@ pub(crate) mod tests {
                         }),
                     },
                     "sendTransaction" => match &config.send {
-                        MockSendBehavior::Pending | MockSendBehavior::PendingThenFailed { .. } => serde_json::json!({
+                        MockSendBehavior::Pending
+                        | MockSendBehavior::PendingThenFailed { .. } => serde_json::json!({
                             "status": "PENDING",
                             "hash": stellar_agent_test_support::send_transaction_hash_hex(
                                 &body,
