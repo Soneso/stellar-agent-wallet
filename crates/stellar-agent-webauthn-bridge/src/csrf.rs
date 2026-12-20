@@ -57,8 +57,9 @@ impl CsrfToken {
     /// # Errors
     ///
     /// Returns [`CsrfTokenParseError::WrongLength`] when `s` is not exactly 64
-    /// characters.  Returns [`CsrfTokenParseError::NonHexChar`] when `s`
-    /// contains a character outside `[0-9a-fA-F]`.
+    /// bytes long, counted as the UTF-8 bytes of the input string.  Returns
+    /// [`CsrfTokenParseError::NonHexChar`] when `s` contains a character
+    /// outside `[0-9a-fA-F]`.
     pub(super) fn from_hex(s: &str) -> Result<Self, CsrfTokenParseError> {
         let actual = s.len();
         if actual != CSRF_TOKEN_HEX_LEN {
@@ -116,7 +117,7 @@ impl std::fmt::Debug for CsrfToken {
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub(super) enum CsrfTokenParseError {
-    /// The input string is not exactly 64 hex characters.
+    /// The input string is not exactly 64 bytes long, counted as UTF-8 bytes.
     #[error("csrf token must be exactly 64 hex characters, got {actual} bytes")]
     WrongLength {
         /// Actual input length in bytes.
