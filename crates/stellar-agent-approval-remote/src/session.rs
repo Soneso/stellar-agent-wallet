@@ -4,7 +4,7 @@
 //! cookie, and every state-changing request carries a per-nonce CSRF HMAC.
 //! The token and CSRF primitives are the ones the loopback approval servers
 //! use ([`OpaqueToken`], [`compute_csrf`],
-//! [`verify_csrf`](stellar_agent_approval_ui::verify_csrf)). The passkey login
+//! [`verify_csrf`]). The passkey login
 //! ceremony establishes the session; there is no bootstrap-URL token.
 //!
 //! The session cookie is `HttpOnly; Secure; SameSite=Strict`. `Secure` keeps
