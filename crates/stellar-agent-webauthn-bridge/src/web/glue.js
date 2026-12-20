@@ -1,8 +1,8 @@
 /*
- * Stellar Agent Wallet WebAuthn bridge — browser glue.
+ * Stellar Agent Wallet WebAuthn bridge: browser glue.
  *
- * Loaded by both `register.html` and `approve.html` after the vendored
- * `@simplewebauthn/browser` UMD bundle (which exposes the global
+ * Loaded by the registration and approval pages `templates.rs` renders, after
+ * the vendored `@simplewebauthn/browser` UMD bundle (which exposes the global
  * `SimpleWebAuthnBrowser`).  This file:
  *
  *   1. Reads the server-rendered `<script type="application/json"
@@ -97,21 +97,17 @@
     }
     var out = new Uint8Array(hex.length / 2);
     for (var i = 0; i < out.length; i++) {
-      var b = parseInt(hex.substr(i * 2, 2), 16);
-      if (isNaN(b)) {
+      var pair = hex.slice(i * 2, i * 2 + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) {
         throw new Error("invalid hex byte");
       }
-      out[i] = b;
+      out[i] = parseInt(pair, 16);
     }
     return out;
   }
 
   function bytesToBase64url(bytes) {
-    var s = "";
-    for (var i = 0; i < bytes.length; i++) {
-      s += String.fromCharCode(bytes[i]);
-    }
-    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return bytesToBase64Standard(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
   function base64urlToBytes(b64u) {
@@ -154,6 +150,15 @@
   // terminal computes the code under the same domain.
   var PASSKEY_REGISTRATION_CODE_DOMAIN =
     "stellar-agent-passkey-registration-confirmation:v1";
+
+  // COSE algorithm identifier of ES256 (ECDSA with SHA-256 on P-256), from
+  // RFC 8152 §8.1 and the IANA COSE Algorithms registry.
+  var COSE_ALG_ES256 = -7;
+
+  // The `timeout` hint, in milliseconds, of both ceremonies (WebAuthn Level 2
+  // §5.4 `PublicKeyCredentialCreationOptions.timeout` and §5.5
+  // `PublicKeyCredentialRequestOptions.timeout`): one minute.
+  var WEBAUTHN_CEREMONY_TIMEOUT_MS = 60000;
 
   // The confirmation code, under `domain`, of the credential this page's
   // ceremony created: the first 16 hexadecimal digits of SHA-256 over the
@@ -207,7 +212,7 @@
   // Returns the parsed response on 2xx; throws on non-2xx with a generic
   // message (the bridge collapses error details before responding).
   //
-  // A rejected fetch means the transport never completed — in practice the
+  // A rejected fetch means the transport never completed. In practice the
   // bridge has already shut down because its one-shot link expired. That is
   // the operator's actual situation, so it is reported as such; the raw
   // reason (a browser-specific TypeError) goes to the console instead, where
@@ -265,13 +270,13 @@
         name: "stellar-agent-wallet-user",
         displayName: "Stellar Agent Wallet",
       },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      pubKeyCredParams: [{ type: "public-key", alg: COSE_ALG_ES256 }],
       authenticatorSelection: {
         residentKey: "preferred",
         userVerification: "required",
       },
       attestation: "none",
-      timeout: 60000,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
     };
 
     return SimpleWebAuthnBrowser.startRegistration({ optionsJSON: optionsJSON })
@@ -346,7 +351,7 @@
         },
       ],
       userVerification: "required",
-      timeout: 60000,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
     };
 
     return SimpleWebAuthnBrowser.startAuthentication({ optionsJSON: optionsJSON })

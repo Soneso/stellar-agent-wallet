@@ -31,7 +31,7 @@
 //!    `/static/operator-enroll.js`, so the virtual authenticator generates
 //!    its own credential id and P-256 keypair, exactly as a hardware key
 //!    would, and returns its own `clientDataJSON` and `attestationObject`.
-//! 5. `handle.await_completion` resolves once the server has verified the
+//! 5. `handle.await_completion_until` resolves once the server has verified the
 //!    registration and staged the credential. The page shows its
 //!    confirmation code, and the credential store is still empty: nothing
 //!    is enrolled before the terminal confirmation.
@@ -122,7 +122,8 @@ use stellar_agent_approval_ui::operator_enroll::test_support::{
     EnrollmentClient, SoftwareRegistrar,
 };
 use stellar_agent_approval_ui::operator_enroll::{
-    OperatorEnrollHandle, PendingOperatorEnrollment, start_operator_enroll_server,
+    OperatorEnrollHandle, PendingOperatorEnrollment, RemoteOperatorEnrollment,
+    start_operator_enroll_server,
 };
 use stellar_agent_approval_ui::{DecisionContext, ServeConfig, start_serve};
 use stellar_agent_core::approval::operator_credentials::{
@@ -164,7 +165,7 @@ impl Drop for BrowserGuard {
 }
 
 /// RAII guard that shuts down the operator-enroll server on drop.
-struct OperatorEnrollGuard(Option<OperatorEnrollHandle>);
+struct OperatorEnrollGuard(Option<OperatorEnrollHandle<RemoteOperatorEnrollment>>);
 
 impl Drop for OperatorEnrollGuard {
     #[allow(
@@ -299,12 +300,12 @@ async fn staged_from_page(
     guard: &mut OperatorEnrollGuard,
     page: &chromiumoxide::Page,
     store: &OperatorApprovalCredentialStore,
-) -> (PendingOperatorEnrollment, String) {
+) -> (PendingOperatorEnrollment<RemoteOperatorEnrollment>, String) {
     let pending = guard
         .0
         .as_mut()
         .expect("handle must be present")
-        .await_completion(Duration::from_secs(30))
+        .await_completion_until(std::time::Instant::now() + Duration::from_secs(30))
         .await
         .expect("the page's registration must verify within 30s");
     poll_status_contains(
@@ -750,7 +751,7 @@ async fn post_duplicate_credential_id_is_refused_over_real_server() {
         .0
         .as_mut()
         .expect("handle present")
-        .await_completion(Duration::from_secs(5))
+        .await_completion_until(std::time::Instant::now() + Duration::from_secs(5))
         .await
         .expect("the distinct registration is staged");
     let enrolled = pending

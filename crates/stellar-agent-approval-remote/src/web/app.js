@@ -1,9 +1,10 @@
-// Stellar Agent Wallet — remote-approval post-authentication browser glue.
+// Stellar Agent Wallet, remote-approval post-authentication browser glue.
 //
 // Same-origin, no build step. Served behind the session cookie at
 // GET /static/app.js, and loaded AFTER /static/app-shared.js, which carries the
-// rendering both approval surfaces share; this file holds only what is specific
-// to the remote server: its CSRF header and the per-action passkey ceremony.
+// rendering and base64url helpers both approval surfaces share; this file holds
+// only what is specific to the remote server: its CSRF header and the
+// per-action passkey ceremony.
 // Loaded on both the inbox shell and the per-approval detail page; detects
 // which page it is on by the presence of the corresponding JSON data island
 // (#pending-data or #approval-data).
@@ -31,34 +32,18 @@
 
   var shared = stellarAgentApproval;
   var CSRF_HEADER = "x-stellar-remote-approval-csrf";
-
-  function b64urlToBytes(b64url) {
-    var b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
-    var pad = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    var bin = atob(pad);
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
-  }
-
-  function bytesToB64url(bytes) {
-    var bin = "";
-    var arr = new Uint8Array(bytes);
-    for (var i = 0; i < arr.length; i++) {
-      bin += String.fromCharCode(arr[i]);
-    }
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  }
+  // The inbox re-fetch period and the WebAuthn ceremony timeout, in
+  // milliseconds.
+  var POLL_INTERVAL_MS = 2000;
+  var WEBAUTHN_TIMEOUT_MS = 60000;
 
   function assertionToWire(assertion) {
     return {
       id: assertion.id,
       response: {
-        authenticator_data: bytesToB64url(assertion.response.authenticatorData),
-        client_data_json: bytesToB64url(assertion.response.clientDataJSON),
-        signature: bytesToB64url(assertion.response.signature),
+        authenticator_data: shared.b64urlEncode(assertion.response.authenticatorData),
+        client_data_json: shared.b64urlEncode(assertion.response.clientDataJSON),
+        signature: shared.b64urlEncode(assertion.response.signature),
       },
     };
   }
@@ -100,7 +85,7 @@
         });
     }
 
-    setInterval(poll, 2000);
+    setInterval(poll, POLL_INTERVAL_MS);
   }
 
   // ── Detail / per-action ceremony ──────────────────────────────────────
@@ -150,9 +135,9 @@
         return navigator.credentials
           .get({
             publicKey: {
-              challenge: b64urlToBytes(minted.data.challenge),
+              challenge: shared.b64urlDecode(minted.data.challenge),
               userVerification: "required",
-              timeout: 60000,
+              timeout: WEBAUTHN_TIMEOUT_MS,
             },
           })
           .then(function (assertion) {
@@ -193,7 +178,7 @@
     var viewDigest = island.view_digest;
 
     shared.refreshTimestamps();
-    setInterval(shared.refreshTimestamps, 1000);
+    setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
 
     var approveBtn = document.getElementById("approve-btn");
     if (approveBtn) {

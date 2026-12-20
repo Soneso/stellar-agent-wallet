@@ -47,7 +47,7 @@
 //!    `registration`). A response that fails verification changes nothing.
 //!    The first one that passes consumes the challenge and the single-use
 //!    completion latch together, and is handed to
-//!    [`OperatorEnrollHandle::await_completion`]; every later post is
+//!    [`OperatorEnrollHandle::await_completion_until`]; every later post is
 //!    refused with `already_completed`.
 //! 4. The page computes the confirmation code from the credential its own
 //!    ceremony created and shows it. The CLI asks for it at the terminal and
@@ -162,8 +162,9 @@ mod web;
 mod router_tests;
 
 pub use confirmation::{
-    ConfirmedOperatorEnrollment, MainnetCredentialExportError, OperatorEnrollmentConfirmationError,
-    PendingOperatorEnrollment,
+    ConfirmedOperatorEnrollment, EnrollmentKind, MainnetApprovalEnrollment,
+    MainnetCredentialExportError, OperatorEnrollmentConfirmationError, PendingOperatorEnrollment,
+    RemoteOperatorEnrollment,
 };
 pub use error::{OperatorEnrollAwaitError, OperatorEnrollShutdownError, OperatorEnrollStartError};
 
@@ -171,14 +172,7 @@ use confirmation::StagedEnrollment;
 use enrollment_code::EnrollmentCode;
 use registration::{REGISTRATION_RP_ID, RegistrationChallenge};
 
-/// Maximum request body size accepted by this server, in bytes (16 KiB) —
-/// the same cap the approval-inbox server and the WebAuthn bridge apply.
-/// Applied at both `tower_http::limit::RequestBodyLimitLayer` and
-/// `axum::extract::DefaultBodyLimit`.
-const BODY_LIMIT_BYTES: usize = 16 * 1024;
-
-/// Shutdown deadline for [`OperatorEnrollHandle::shutdown`].
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+use crate::{BODY_LIMIT_BYTES, SHUTDOWN_DEADLINE};
 
 /// What a ceremony enrolls a credential for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +196,7 @@ impl EnrollmentPurpose {
 
     /// The value the server renders into the page's `data-purpose`
     /// attribute, from which the page derives its code domain.
-    pub(crate) fn page_value(self) -> &'static str {
+    fn page_value(self) -> &'static str {
         match self {
             Self::RemoteOperator => "remote-operator",
             Self::MainnetApproval => "mainnet-approval",
@@ -210,7 +204,7 @@ impl EnrollmentPurpose {
     }
 
     /// The domain separator of this purpose's confirmation code.
-    pub(crate) fn code_domain(self) -> &'static [u8] {
+    fn code_domain(self) -> &'static [u8] {
         match self {
             Self::RemoteOperator => OPERATOR_CODE_DOMAIN,
             Self::MainnetApproval => MAINNET_APPROVAL_CODE_DOMAIN,
@@ -294,7 +288,7 @@ struct Ceremony {
 // OperatorEnrollHandle
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Handle to a running interactive operator-enrollment server.
+/// Handle to a running interactive enrollment server of a `K` ceremony.
 ///
 /// # Drop behaviour
 ///
@@ -303,18 +297,19 @@ struct Ceremony {
 /// both addresses stop accepting without waiting for open connections.
 /// Call `shutdown` to let open connections finish and to wait for both
 /// listeners.
-pub struct OperatorEnrollHandle {
+pub struct OperatorEnrollHandle<K: EnrollmentKind> {
     local_addr: SocketAddr,
     bootstrap_token_hex: String,
-    /// `Some` until [`Self::await_completion`] is called once; `take`n so a
+    /// `Some` until [`Self::await_completion_until`] is called once; `take`n so a
     /// second call has a clear, typed error rather than reusing an already
     /// resolved future.
     completion_rx: Option<oneshot::Receiver<StagedEnrollment>>,
     /// The `127.0.0.1` and `[::1]` listeners on the ceremony's port.
     server: PairServer,
+    kind: std::marker::PhantomData<K>,
 }
 
-impl std::fmt::Debug for OperatorEnrollHandle {
+impl<K: EnrollmentKind> std::fmt::Debug for OperatorEnrollHandle<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperatorEnrollHandle")
             .field("local_addr", &self.local_addr)
@@ -322,7 +317,7 @@ impl std::fmt::Debug for OperatorEnrollHandle {
     }
 }
 
-impl OperatorEnrollHandle {
+impl<K: EnrollmentKind> OperatorEnrollHandle<K> {
     /// Observes completion of both listener tasks for shutdown assertions.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
@@ -333,6 +328,7 @@ impl OperatorEnrollHandle {
     /// The IPv4 address of the listener pair, `127.0.0.1:<port>` (the
     /// OS-assigned port when `0` was requested). `[::1]` is bound on the same
     /// port.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -340,6 +336,7 @@ impl OperatorEnrollHandle {
 
     /// The one-time bootstrap token, hex-encoded, for assembling the
     /// `http://localhost:<port>/bootstrap/<token>` URL.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn bootstrap_token_hex(&self) -> &str {
         &self.bootstrap_token_hex
@@ -370,20 +367,6 @@ impl OperatorEnrollHandle {
         )
     }
 
-    /// Await the verified registration the page posts, for at most
-    /// `timeout`. The returned [`PendingOperatorEnrollment`] expires at the
-    /// end of that window, so the terminal confirmation shares it.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::await_completion_until`].
-    pub async fn await_completion(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
-        self.await_completion_until(Instant::now() + timeout).await
-    }
-
     /// Await the verified registration the page posts, until `deadline`.
     /// The returned [`PendingOperatorEnrollment`] carries `deadline`, after
     /// which its confirmation refuses.
@@ -400,7 +383,7 @@ impl OperatorEnrollHandle {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<K>, OperatorEnrollAwaitError> {
         let Some(rx) = self.completion_rx.take() else {
             return Err(OperatorEnrollAwaitError::AlreadyAwaited);
         };
@@ -458,7 +441,7 @@ impl OperatorEnrollHandle {
 ///
 /// # Errors
 ///
-/// - [`OperatorEnrollStartError::NonLoopbackBind`] — `bind_addr.ip()` is not
+/// - [`OperatorEnrollStartError::NonLoopbackBind`]: `bind_addr.ip()` is not
 ///   a loopback address. Enforced at runtime as a defence-in-depth measure:
 ///   a credential created against a non-loopback origin could never carry
 ///   rp-id `"localhost"` anyway, so a non-loopback bind here can only be a
@@ -472,9 +455,8 @@ pub async fn start_operator_enroll_server(
     bind_addr: SocketAddr,
     label_prefill: Option<String>,
     page_identity: PageIdentity,
-) -> Result<OperatorEnrollHandle, OperatorEnrollStartError> {
+) -> Result<OperatorEnrollHandle<RemoteOperatorEnrollment>, OperatorEnrollStartError> {
     start(
-        EnrollmentPurpose::RemoteOperator,
         Some(OperatorApprovalCredentialStore::new(store_path)),
         profile.into(),
         bind_addr,
@@ -502,9 +484,8 @@ pub async fn start_mainnet_approval_enroll(
     profile: String,
     label_prefill: Option<String>,
     page_identity: PageIdentity,
-) -> Result<OperatorEnrollHandle, OperatorEnrollStartError> {
+) -> Result<OperatorEnrollHandle<MainnetApprovalEnrollment>, OperatorEnrollStartError> {
     start(
-        EnrollmentPurpose::MainnetApproval,
         None,
         profile,
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
@@ -515,15 +496,15 @@ pub async fn start_mainnet_approval_enroll(
 }
 
 /// Binds the loopback pair on the port of `bind_addr`, then mints the
-/// bootstrap token and serves the ceremony for `purpose` on both listeners.
-async fn start(
-    purpose: EnrollmentPurpose,
+/// bootstrap token and serves the ceremony of kind `K` on both listeners.
+async fn start<K: EnrollmentKind>(
     store: Option<OperatorApprovalCredentialStore>,
     profile: String,
     bind_addr: SocketAddr,
     label_prefill: Option<String>,
     page_identity: PageIdentity,
-) -> Result<OperatorEnrollHandle, OperatorEnrollStartError> {
+) -> Result<OperatorEnrollHandle<K>, OperatorEnrollStartError> {
+    let purpose = K::PURPOSE;
     if !bind_addr.ip().is_loopback() {
         return Err(OperatorEnrollStartError::NonLoopbackBind { addr: bind_addr });
     }
@@ -563,6 +544,7 @@ async fn start(
         bootstrap_token_hex,
         completion_rx: Some(completion_rx),
         server,
+        kind: std::marker::PhantomData,
     })
 }
 
@@ -617,7 +599,7 @@ pub(crate) fn signed_ceremony(
     page_identity: PageIdentity,
     timeout: Duration,
 ) -> (Router, SignedEnrollmentCeremony) {
-    let purpose = EnrollmentPurpose::MainnetApproval;
+    let purpose = MainnetApprovalEnrollment::PURPOSE;
     let session_token = OpaqueToken::generate();
     let session_token_hex = session_token.to_hex();
     let auth = AuthState::new(session_token, purpose.session_purpose()).with_secure_cookie();
@@ -718,7 +700,8 @@ impl SignedEnrollmentCeremony {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    {
         let Some(mut rx) = self.completion_rx.take() else {
             return Err(OperatorEnrollAwaitError::AlreadyAwaited);
         };
@@ -951,36 +934,40 @@ mod tests {
         )
         .await
         .unwrap();
-        for handle in [operator, mainnet, from_ipv6] {
-            let port = handle.local_addr().port();
-            assert_eq!(
-                handle.local_addr(),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-            );
+        holds_both_families(operator).await;
+        holds_both_families(mainnet).await;
+        holds_both_families(from_ipv6).await;
+    }
+
+    async fn holds_both_families<K: EnrollmentKind>(handle: OperatorEnrollHandle<K>) {
+        let port = handle.local_addr().port();
+        assert_eq!(
+            handle.local_addr(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        );
+        assert!(
+            handle
+                .enroll_url()
+                .starts_with(&format!("http://localhost:{port}/"))
+        );
+        let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+        for addr in [handle.local_addr(), ipv6] {
+            let head = enroll_page_head(addr).await;
             assert!(
-                handle
-                    .enroll_url()
-                    .starts_with(&format!("http://localhost:{port}/"))
+                head.starts_with("http/1.1 404") && head.contains("content-security-policy:"),
+                "the wallet's enrollment server answers on {addr}: {head}"
             );
-            let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-            for addr in [handle.local_addr(), ipv6] {
-                let head = enroll_page_head(addr).await;
-                assert!(
-                    head.starts_with("http/1.1 404") && head.contains("content-security-policy:"),
-                    "the wallet's enrollment server answers on {addr}: {head}"
-                );
-            }
-            assert_eq!(
-                std::net::TcpListener::bind(ipv6).unwrap_err().kind(),
-                std::io::ErrorKind::AddrInUse,
-                "no other socket can bind [::1]:{port}"
-            );
-            let tasks = handle.listener_tasks();
-            assert_eq!(tasks.len(), 2, "one listener task per bound family");
-            handle.shutdown().await.expect("clean shutdown");
-            for task in tasks {
-                assert!(task.is_finished(), "listener stopped after shutdown");
-            }
+        }
+        assert_eq!(
+            std::net::TcpListener::bind(ipv6).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse,
+            "no other socket can bind [::1]:{port}"
+        );
+        let tasks = handle.listener_tasks();
+        assert_eq!(tasks.len(), 2, "one listener task per bound family");
+        handle.shutdown().await.expect("clean shutdown");
+        for task in tasks {
+            assert!(task.is_finished(), "listener stopped after shutdown");
         }
     }
 
@@ -1014,7 +1001,7 @@ mod tests {
         .await
         .expect("start should succeed");
         let err = handle
-            .await_completion(Duration::from_millis(50))
+            .await_completion_until(Instant::now() + Duration::from_millis(50))
             .await
             .unwrap_err();
         assert!(matches!(err, OperatorEnrollAwaitError::Timeout));
@@ -1034,9 +1021,11 @@ mod tests {
         )
         .await
         .expect("start should succeed");
-        let _ = handle.await_completion(Duration::from_millis(10)).await;
+        let _ = handle
+            .await_completion_until(Instant::now() + Duration::from_millis(10))
+            .await;
         let err = handle
-            .await_completion(Duration::from_millis(10))
+            .await_completion_until(Instant::now() + Duration::from_millis(10))
             .await
             .unwrap_err();
         assert!(matches!(err, OperatorEnrollAwaitError::AlreadyAwaited));

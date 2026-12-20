@@ -1,13 +1,13 @@
 //! Protection-mode seal/open primitives.
 //!
 //! Two independent protection modes, selected once at store construction and
-//! held for the store's lifetime — never mixed within one file:
+//! held for the store's lifetime, never mixed within one file:
 //!
-//! - [`ProtectionMode::EnvKey`] — XChaCha20-Poly1305 AEAD with a 32-byte key
+//! - [`ProtectionMode::EnvKey`]: XChaCha20-Poly1305 AEAD with a 32-byte key
 //!   supplied by the operator via environment variable. The env var is the
 //!   root of trust: anyone who can read it can decrypt every entry. Works on
 //!   every platform; the intended target is Linux services and CI.
-//! - [`ProtectionMode::Dpapi`] (Windows only) — `CryptProtectData` /
+//! - [`ProtectionMode::Dpapi`] (Windows only): `CryptProtectData` /
 //!   `CryptUnprotectData`, CurrentUser scope, via
 //!   `stellar_agent_windows_identity::dpapi_protect_with_entropy` /
 //!   `dpapi_unprotect_with_entropy`. Processes running as the same Windows user
@@ -43,6 +43,9 @@ use zeroize::Zeroizing;
 
 /// XChaCha20-Poly1305 nonce length in bytes.
 pub(crate) const NONCE_LEN: usize = 24;
+
+/// XChaCha20-Poly1305 key length in bytes (RFC 8439 §2.3, a 256-bit key).
+pub(crate) const KEY_LEN: usize = 32;
 
 /// Errors from the seal/open primitives.
 #[derive(Debug, thiserror::Error)]
@@ -82,7 +85,7 @@ pub enum ProtectionMode {
     /// environment variable. Shared (`Arc`) rather than duplicated per
     /// credential instance; still `Zeroizing` so the key is wiped when the
     /// last reference drops.
-    EnvKey(Arc<Zeroizing<[u8; 32]>>),
+    EnvKey(Arc<Zeroizing<[u8; KEY_LEN]>>),
     /// DPAPI CurrentUser scope. Windows-only; selecting this on any other
     /// target fails every seal/open call with
     /// [`CryptoError::DpapiUnsupportedPlatform`].
@@ -100,7 +103,7 @@ impl std::fmt::Debug for ProtectionMode {
 
 impl ProtectionMode {
     /// The backend-kind label recorded in the wire file and emitted on the
-    /// tracing log line — never the key material.
+    /// tracing log line, never the key material.
     #[must_use]
     pub(crate) fn label(&self) -> &'static str {
         match self {
@@ -114,8 +117,8 @@ impl ProtectionMode {
 pub(crate) struct Sealed {
     /// Present for [`ProtectionMode::EnvKey`] (the AEAD nonce); `None` for
     /// [`ProtectionMode::Dpapi`] (DPAPI manages its own IV internally).
-    pub nonce: Option<[u8; NONCE_LEN]>,
-    pub ciphertext: Vec<u8>,
+    pub(super) nonce: Option<[u8; NONCE_LEN]>,
+    pub(super) ciphertext: Vec<u8>,
 }
 
 /// Whether an opened value is bound to the coordinate it was opened under.
@@ -129,8 +132,8 @@ pub(crate) enum EntryBinding {
 
 /// A value [`open`] recovered, and whether it is bound to its coordinate.
 pub(crate) struct Opened {
-    pub plaintext: Zeroizing<Vec<u8>>,
-    pub binding: EntryBinding,
+    pub(super) plaintext: Zeroizing<Vec<u8>>,
+    pub(super) binding: EntryBinding,
 }
 
 /// Seals `plaintext` under `mode`, bound to `aad`, the `service`/`account`
@@ -290,16 +293,16 @@ fn dpapi_open(_aad: &[u8], _ciphertext: &[u8]) -> Result<Opened, CryptoError> {
 }
 
 /// Parses the `env-key` protection mode's 32-byte key from `raw` (expected:
-/// URL-safe base64, no padding — the same encoding convention every other
+/// URL-safe base64, no padding, the same encoding convention every other
 /// 32-byte secret in this codebase uses, e.g.
 /// `stellar_agent_network::keyring::rotate_keyring_secret_32`).
 ///
 /// # Errors
 ///
-/// Returns [`CryptoError::InvalidEnvKey`] if `raw` is not valid URL-safe
-/// base64 without padding, naming the cause (see [`undecodable_key_detail`]),
-/// or does not decode to exactly 32 bytes.
-pub(crate) fn parse_env_key(raw: &str) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+/// Returns the refusal detail if `raw` is not valid URL-safe base64 without
+/// padding, naming the cause (see [`undecodable_key_detail`]), or does not
+/// decode to exactly 32 bytes.
+pub(crate) fn parse_env_key(raw: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, &'static str> {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -307,14 +310,12 @@ pub(crate) fn parse_env_key(raw: &str) -> Result<Zeroizing<[u8; 32]>, CryptoErro
     let decoded = Zeroizing::new(
         URL_SAFE_NO_PAD
             .decode(value)
-            .map_err(|_| CryptoError::InvalidEnvKey(undecodable_key_detail(value)))?,
+            .map_err(|_| undecodable_key_detail(value))?,
     );
-    if decoded.len() != 32 {
-        return Err(CryptoError::InvalidEnvKey(
-            "decoded value must be exactly 32 bytes",
-        ));
+    if decoded.len() != KEY_LEN {
+        return Err("decoded value must be exactly 32 bytes");
     }
-    let mut key = Zeroizing::new([0u8; 32]);
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
     key.copy_from_slice(&decoded);
     Ok(key)
 }
@@ -381,7 +382,6 @@ mod tests {
                 api: "hostile-api-label",
             },
             DpapiError::InputTooLarge,
-            DpapiError::UnsupportedPlatform,
         ] {
             with_dpapi_protect_result(Err(error), || {
                 assert!(matches!(
@@ -547,7 +547,7 @@ mod tests {
         let encoded = URL_SAFE_NO_PAD.encode([0x11u8; 16]);
         assert!(matches!(
             parse_env_key(&encoded),
-            Err(CryptoError::InvalidEnvKey(_))
+            Err("decoded value must be exactly 32 bytes")
         ));
     }
 
@@ -555,9 +555,7 @@ mod tests {
     fn parse_env_key_rejects_invalid_base64() {
         assert!(matches!(
             parse_env_key("not valid base64!!"),
-            Err(CryptoError::InvalidEnvKey(
-                "value is not valid URL-safe base64"
-            ))
+            Err("value is not valid URL-safe base64")
         ));
     }
 
@@ -571,9 +569,7 @@ mod tests {
         assert!(padded.ends_with('=') && !padded.contains(['+', '/']));
         assert!(matches!(
             parse_env_key(&padded),
-            Err(CryptoError::InvalidEnvKey(
-                "value has base64 padding; use URL-safe base64 without padding, 43 characters"
-            ))
+            Err("value has base64 padding; use URL-safe base64 without padding, 43 characters")
         ));
     }
 
@@ -587,9 +583,7 @@ mod tests {
         assert!(padded.ends_with('=') && padded.contains(['+', '/']));
         assert!(matches!(
             parse_env_key(&padded),
-            Err(CryptoError::InvalidEnvKey(
-                "value has base64 padding; use URL-safe base64 without padding, 43 characters"
-            ))
+            Err("value has base64 padding; use URL-safe base64 without padding, 43 characters")
         ));
     }
 
@@ -603,9 +597,7 @@ mod tests {
         assert!(standard.contains(['+', '/']) && !standard.ends_with('='));
         assert!(matches!(
             parse_env_key(&standard),
-            Err(CryptoError::InvalidEnvKey(
-                "value uses the standard base64 alphabet; use URL-safe base64 without padding"
-            ))
+            Err("value uses the standard base64 alphabet; use URL-safe base64 without padding")
         ));
     }
 }

@@ -1,15 +1,15 @@
 //! [`HeadlessStore`] (`CredentialStoreApi`) and `HeadlessCredential`
-//! (`CredentialApi`) — the file-backed keyring store `keyring_core::Entry`
+//! (`CredentialApi`): the file-backed keyring store `keyring_core::Entry`
 //! transparently routes to once [`crate::init_headless_store`] registers it
 //! as the process default.
 //!
-//! One JSON file for the host, holding every `(service, account)` entry —
-//! the coordinate space is already profile-scoped by the wallet's naming
+//! One JSON file for the host, holding every `(service, account)` entry: the
+//! coordinate space is already profile-scoped by the wallet's naming
 //! convention, mirroring how the platform keyring is one shared store. Every
 //! mutation re-reads, modifies, and atomically re-writes the WHOLE file
-//! (temp-file + `sync_data` + rename + parent-directory fsync on Unix — the
-//! `PersistedWindowStore` / `stellar_agent_core::audit_log` sidecar-write
-//! precedent). Mutations are serialised ACROSS PROCESSES by an exclusive OS
+//! (temp-file + `sync_data` + rename + parent-directory fsync on Unix, as the
+//! `PersistedWindowStore` / `stellar_agent_core::audit_log` sidecar writes
+//! do). Mutations are serialised ACROSS PROCESSES by an exclusive OS
 //! lock on a sidecar file (see `acquire_store_lock`), so a long-lived MCP
 //! server writing (e.g. an HMAC-key rotation) cannot silently discard a
 //! concurrent CLI enrollment's write, or vice versa. Reads take no lock: the
@@ -47,7 +47,7 @@ struct WireFile {
     version: u32,
     /// Protection-mode label the file was last written under
     /// (`"headless-env"` / `"headless-dpapi"`), for operator diagnostics
-    /// only — never used to select the decrypt path (the LIVE
+    /// only, never used to select the decrypt path (the LIVE
     /// [`ProtectionMode`] the store was constructed with is always what
     /// decrypts; a file written under one mode read back under the other
     /// simply fails to decrypt, which is the correct fail-closed outcome for
@@ -67,9 +67,8 @@ struct WireEntry {
 }
 
 /// Coordinate key within [`WireFile::entries`]: `service`, then a NUL byte,
-/// then `account`. NUL is not a valid byte in either component in practice
-/// (keyring service/account strings are always plain ASCII-ish identifiers
-/// throughout this codebase), so this cannot collide.
+/// then `account`. [`HeadlessStore`]'s `build` rejects every ASCII control
+/// byte, NUL included, in either component, so this cannot collide.
 fn coord_key(service: &str, account: &str) -> String {
     format!("{service}\0{account}")
 }
@@ -79,7 +78,7 @@ fn aad_bytes(service: &str, account: &str) -> Vec<u8> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeadlessStore — CredentialStoreApi
+// HeadlessStore: CredentialStoreApi
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The opt-in file-backed keyring store.
@@ -105,7 +104,7 @@ impl HeadlessStore {
     /// The protection mode's backend label: `"headless-env"` or
     /// `"headless-dpapi"`.
     #[must_use]
-    pub fn backend_label(&self) -> &'static str {
+    pub(super) fn backend_label(&self) -> &'static str {
         self.mode.label()
     }
 }
@@ -162,7 +161,7 @@ impl CredentialStoreApi for HeadlessStore {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeadlessCredential — CredentialApi
+// HeadlessCredential: CredentialApi
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -342,7 +341,7 @@ const STORE_LOCK_RETRY_ATTEMPTS: u32 = 40;
 const STORE_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Serialises every read-modify-write of the store file across processes by
-/// holding an exclusive OS lock on a SIDECAR file (`<store>.lock`) — never on
+/// holding an exclusive OS lock on a SIDECAR file (`<store>.lock`), never on
 /// the store file itself, where a Windows exclusive lock would block other
 /// handles' reads and collide with the atomic rename. Two concurrent writers
 /// (a long-lived MCP server rotating a key while an operator runs a CLI
@@ -354,13 +353,7 @@ const STORE_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_mi
 /// open handle, not on the file's existence). Reads take no lock: the atomic
 /// rename guarantees a reader sees a complete former or current file.
 fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
-    let mut lock_path = path.to_path_buf();
-    let name = lock_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("headless.keyring")
-        .to_owned();
-    lock_path.set_file_name(format!("{name}.lock"));
+    let lock_path = sidecar_path(path, "lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
     }
@@ -386,6 +379,21 @@ fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
         "headless keyring store is locked by another process; retry once it finishes",
     ))
 }
+
+/// The sidecar `<name>.<suffix>` beside the store file at `path`, with
+/// `headless.keyring` as `<name>` when `path` has no UTF-8 file name.
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("headless.keyring");
+    path.with_file_name(format!("{name}.{suffix}"))
+}
+
+/// Unix mode of the store file: read and write for the owner only (POSIX
+/// `S_IRUSR | S_IWUSR`), since the file holds sealed secrets.
+#[cfg(unix)]
+const STORE_FILE_MODE: u32 = 0o600;
 
 fn read_wire_file(path: &Path) -> KcResult<WireFile> {
     let bytes = match fs::read(path) {
@@ -415,13 +423,7 @@ fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
     let body =
         serde_json::to_vec_pretty(file).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
 
-    let mut tmp = path.to_path_buf();
-    let name = tmp
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("headless.keyring")
-        .to_owned();
-    tmp.set_file_name(format!("{name}.tmp"));
+    let tmp = sidecar_path(path, "tmp");
     {
         #[cfg(unix)]
         let mut f = {
@@ -430,7 +432,7 @@ fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600)
+                .mode(STORE_FILE_MODE)
                 .open(&tmp)
                 .map_err(|e| KcError::PlatformFailure(Box::new(e)))?
         };
@@ -508,6 +510,16 @@ mod tests {
             contender.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+    }
+
+    /// A store path without a file name names its sidecars after
+    /// `headless.keyring`.
+    #[test]
+    fn a_path_without_a_file_name_uses_the_fallback_sidecar_name() {
+        assert_eq!(
+            sidecar_path(Path::new("/"), "lock"),
+            Path::new("/headless.keyring.lock")
+        );
     }
 
     #[test]

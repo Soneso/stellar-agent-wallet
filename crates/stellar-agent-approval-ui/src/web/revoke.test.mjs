@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const source = fs.readFileSync(new URL('./revoke.js', import.meta.url), 'utf8');
+// The page loads /static/app-shared.js before /static/revoke.js.
+const source = fs.readFileSync(new URL('./app_shared.js', import.meta.url), 'utf8') + '\n'
+  + fs.readFileSync(new URL('./revoke.js', import.meta.url), 'utf8');
 
 test('revocation_action_posts_only_the_selected_record', async () => {
   for (const signed of [false, true]) {

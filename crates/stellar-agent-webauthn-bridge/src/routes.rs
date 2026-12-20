@@ -15,7 +15,7 @@
 //!
 //! The middleware stack (TraceLayer, `HostHeaderAllowlistLayer`,
 //! `OriginHeaderAllowlistLayer`, `SecurityHeadersLayer`,
-//! `RequestBodyLimitLayer`, `DefaultBodyLimit`) is NOT applied here — it is
+//! `RequestBodyLimitLayer`, `DefaultBodyLimit`) is NOT applied here; it is
 //! applied at the router level by [`crate::start_bridge_register_only`] so that the
 //! middleware wraps the entire router consistently.
 //!
@@ -30,7 +30,7 @@
 //!
 //! Both responses set `Content-Type: application/javascript; charset=utf-8`.
 //! The `SecurityHeadersLayer` injects `Cache-Control: no-store` on every
-//! response — including these static-asset responses — so a stale browser
+//! response (these static-asset responses included), so a stale browser
 //! cache cannot outlive a re-vendoring step.
 
 use axum::{
@@ -103,8 +103,9 @@ async fn static_webauthn_bundle() -> impl IntoResponse {
 /// Returns `200 OK` + `Content-Type: application/javascript; charset=utf-8`
 /// + the bytes from `crate::web::WALLET_GLUE_JS`.
 ///
-/// The glue is loaded by both `register.html` and `approve.html` after the
-/// vendored bundle; it reads the server-rendered data island and invokes
+/// The glue is loaded by the registration and approval pages
+/// `crate::templates` renders, after the vendored bundle; it reads the
+/// server-rendered data island and invokes
 /// `SimpleWebAuthnBrowser.start{Registration,Authentication}` accordingly.
 async fn static_wallet_glue() -> impl IntoResponse {
     (

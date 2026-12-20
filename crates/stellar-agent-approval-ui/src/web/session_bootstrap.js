@@ -1,8 +1,10 @@
 // Session bootstrap for the loopback approval inbox, the enrollment pages and
-// the mainnet consent page.
+// the protected consent page.
 //
-// Same-origin, no build step, no external dependency. Served by both loopback
-// servers at GET /static/session-bootstrap.js and loaded only by the page the
+// Same-origin, no build step, no external dependency. Served by the three
+// loopback servers (the approval inbox, the operator-enrollment server and the
+// one-shot protected consent listener) at GET /static/session-bootstrap.js
+// and loaded only by the page the
 // successful bootstrap exchange returns. That page carries the session proof
 // in the #session-bootstrap-data JSON island; this file stores the proof in
 // sessionStorage under the key the island names, removes it from the page,
@@ -17,7 +19,7 @@
 // so: navigating on would open a page whose every action is refused.
 //
 // The landing path is admitted by the storage key it arrives with: the inbox
-// key lands on /inbox, the two enrollment keys on /enroll, and the mainnet
+// key lands on /inbox, the two enrollment keys on /enroll, and the protected
 // consent key on the consent page of exactly one pending entry,
 // /approval/<nonce> with the 22-character base64url approval nonce. Any other
 // combination is refused rather than followed.

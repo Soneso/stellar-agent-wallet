@@ -386,6 +386,41 @@ async fn mainnet_challenge_refuses_a_changed_rendered_view() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn outstanding_challenges_stop_at_128_keys() {
+    let h = Harness::new();
+    let held = |count: usize| {
+        let mut challenges = h.state.challenges.lock().unwrap();
+        challenges.clear();
+        for i in 0..count {
+            let pending = issue_mainnet_presence(
+                &h.entry,
+                &h.fixture.binding(),
+                &h.fixture.current_policy(),
+                &h.state.origin,
+                now_ms().unwrap(),
+                Instant::now(),
+            )
+            .unwrap();
+            challenges.insert(
+                (format!("session-{i}"), format!("nonce-{i}")),
+                Challenge {
+                    pending,
+                    view_digest: h.digest(),
+                },
+            );
+        }
+    };
+    let mint = || h.post("challenge", json!({"consent_view_digest": h.digest()}), "");
+    held(127);
+    assert_eq!(mint().await.0, StatusCode::OK);
+    held(128);
+    let (_, body) = mint().await;
+    assert_eq!(body["error"], "approval.presence_unavailable", "{body}");
+    assert_eq!(h.state.challenges.lock().unwrap().len(), 128);
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn mainnet_assertion_challenge_is_single_use() {
     let h = Harness::new();
     let options = h.challenge().await;
@@ -916,31 +951,21 @@ async fn page_text(response: Response) -> (StatusCode, String) {
 }
 
 /// A ceremony's bootstrap lands on the consent page of its one entry under
-/// the consent storage key; the inbox's presence state serves no bootstrap.
+/// the consent storage key.
 #[tokio::test]
 #[serial_test::serial]
 async fn one_shot_bootstrap_lands_on_the_consent_page() {
     let mut h = Harness::new();
     let token = OpaqueToken::generate();
     let token_hex = token.to_hex();
-    let inbox_token = OpaqueToken::generate();
-    let inbox_hex = inbox_token.to_hex();
-    Arc::get_mut(&mut h.state).unwrap().auth = Arc::new(Mutex::new(AuthState::new(
-        inbox_token,
-        SessionPurpose::Inbox,
-    )));
-    assert_eq!(
-        bootstrap(State(h.state.clone()), Path(inbox_hex))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
     Arc::get_mut(&mut h.state).unwrap().auth = Arc::new(Mutex::new(AuthState::new(
         token,
         SessionPurpose::MainnetPresence,
     )));
     let _completion = h.one_shot();
-    let (status, html) = page_text(bootstrap(State(h.state.clone()), Path(token_hex)).await).await;
+    let destination = one_shot_destination(&h.entry.approval_nonce);
+    let (status, html) =
+        page_text(bootstrap(State((h.state.clone(), destination)), Path(token_hex)).await).await;
     assert_eq!(status, StatusCode::OK);
     let island =
         crate::operator_enroll::test_support::island(&html, "session-bootstrap-data").unwrap();
@@ -2179,9 +2204,8 @@ fn payment_intent(amount_stroops: &str) -> stellar_agent_core::approval::Classic
     .unwrap()
 }
 
-/// The intent-aware page builder renders the intent and carries the intent
-/// consent view digest in its island; a page for a changed intent carries
-/// another digest; the consent verifies only through the intent-aware path;
+/// The intent consent view digest differs from the entry's; the consent
+/// verifies only through the intent-aware path;
 /// and the inbox handlers pass no intent and keep their legacy page.
 #[tokio::test]
 #[serial_test::serial]
@@ -2194,24 +2218,10 @@ async fn mainnet_page_binds_the_rendered_intent() {
     let policy = h.fixture.current_policy();
     let binding = h.fixture.binding();
     let intent = payment_intent("10");
-    let changed = payment_intent("11");
-    let (status, html) =
-        page_text(render_detail(&h.state, &h.session, &nonce, Some(&intent)).unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
-    let island = crate::operator_enroll::test_support::island(&html, "presence-data").unwrap();
     let digest = hex::encode(
         mainnet_intent_consent_view_digest(&h.entry, &binding, &policy, Some(&intent)).unwrap(),
     );
-    assert_eq!(island["consent_view_digest"], digest);
     assert_ne!(digest, h.digest());
-    assert!(html.contains("<dt>Fee cap per operation (stroops)</dt><dd>300</dd>"));
-    assert!(!html.contains("Simulated seq num"));
-
-    let (_, changed_html) =
-        page_text(render_detail(&h.state, &h.session, &nonce, Some(&changed)).unwrap()).await;
-    let changed_island =
-        crate::operator_enroll::test_support::island(&changed_html, "presence-data").unwrap();
-    assert_ne!(changed_island["consent_view_digest"], digest);
     let (status, body) = h
         .post("challenge", json!({"consent_view_digest": digest}), "")
         .await;

@@ -20,8 +20,8 @@
 //! # Presentation
 //!
 //! The inbox and detail pages render the shared design from
-//! [`stellar_agent_loopback_http::brand`] — inline stylesheet, no fetched
-//! asset — plus the page-local rules in [`INBOX_STYLE`] and [`DETAIL_STYLE`].
+//! [`stellar_agent_loopback_http::brand`] (inline stylesheet, no fetched
+//! asset) plus the page-local rules in [`INBOX_STYLE`] and [`DETAIL_STYLE`].
 //! The identity rendered inside that design is the caller's
 //! [`PageIdentity`], which is neutral unless the deployment configured a
 //! display name or the project mark. Nothing in the transaction-detail block
@@ -45,12 +45,13 @@ use stellar_agent_core::approval::{
     try_decode_spending_limit_params,
 };
 use stellar_agent_core::observability::redact::escape_untrusted_text;
-use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_LOOPBACK};
+use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity};
 
 // The single escaping definition every served page uses; re-exported so this
 // crate's public `html_escape` path is the same function
 // `stellar-agent-approval-remote` and `brand::PageIdentity` apply.
 pub use stellar_agent_loopback_http::escape::html_escape;
+use stellar_agent_loopback_http::escape::json_data_island;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Page-local styling
@@ -179,20 +180,6 @@ pub fn pending_json_value(pending: &[PendingApprovalView]) -> serde_json::Value 
     value
 }
 
-/// Serialise `value` to JSON safe to embed inside a
-/// `<script type="application/json">` element.
-///
-/// `serde_json` performs JSON-string escaping; `<`, `>`, and `&` are then
-/// replaced with their `\uXXXX` forms so the text can never contain a literal
-/// `</script>` sequence, while remaining valid JSON for `JSON.parse`.
-fn json_data_island(value: &serde_json::Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-}
-
 /// Render the page the successful bootstrap exchange returns.
 ///
 /// The page is the only response that ever carries the session proof. The
@@ -246,10 +233,10 @@ pub(crate) fn render_session_bootstrap_destination(
     )
 }
 
-/// Returns `true` when a kind can be approved (attested / consented) from this
-/// UI. Passkey kinds and rejected tombstones are informational here.
+/// Returns `true` when a kind can be approved (attested / consented) from an
+/// approval page. Passkey kinds and rejected tombstones are informational there.
 #[must_use]
-pub(crate) fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
+pub fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
     matches!(
         summary,
         ApprovalSummaryView::Payment { .. }
@@ -279,16 +266,28 @@ pub(crate) fn render_inbox_page(
     activity_csrf_hex: &str,
     identity: &PageIdentity,
 ) -> String {
-    let data_island = json_data_island(&serde_json::json!({
+    let data = serde_json::json!({
         "pending": pending_json_value(pending),
         "expired_count": expired_count,
         "include_expired": include_expired,
         "activity_csrf": activity_csrf_hex,
-    }));
+    });
+    render_inbox_shell(&data, pending.is_empty(), identity)
+}
+
+/// The inbox shell page of both approval surfaces, with `data` in its
+/// `#pending-data` island and the empty state hidden unless `pending_is_empty`.
+#[must_use]
+pub fn render_inbox_shell(
+    data: &serde_json::Value,
+    pending_is_empty: bool,
+    identity: &PageIdentity,
+) -> String {
+    let data_island = json_data_island(data);
     let title = identity.page_title("Approvals");
     let topbar = identity.topbar_html("Approvals");
     let empty_mark = identity.empty_state_mark_html();
-    let empty_hidden = if pending.is_empty() { "" } else { " hidden" };
+    let empty_hidden = if pending_is_empty { "" } else { " hidden" };
 
     format!(
         r#"<!DOCTYPE html>
@@ -318,11 +317,12 @@ pub(crate) fn render_inbox_page(
     )
 }
 
-/// Render a clean "not found in queue" page (HTTP 200, authenticated UX case).
+/// Render a clean "not found in queue" page (HTTP 200, authenticated UX case)
+/// ending in the serving surface's `trust_line`.
 ///
 /// The page holds no form of the requested nonce: the lookup refused it.
 #[must_use]
-pub(crate) fn render_not_found_page(identity: &PageIdentity) -> String {
+pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> String {
     let title = identity.page_title("Approval not found");
     let card_header = identity.card_header_html();
     format!(
@@ -342,7 +342,7 @@ pub(crate) fn render_not_found_page(identity: &PageIdentity) -> String {
       <p class="lead">Approval nonce must identify a pending approval; return to the inbox and
          select an available request.</p>
       <p class="help"><a class="back" href="/inbox">&larr; Back to inbox</a></p>
-{TRUST_LINE_LOOPBACK}
+{trust_line}
     </div>
   </main>
 </body>
@@ -383,33 +383,48 @@ pub(crate) fn render_detail_page(
         view,
         context,
         csrf_hex,
-        activity_csrf_hex,
         attestation_blob,
         view_digest_hex,
         identity,
-        true,
+        DetailSurface::Loopback {
+            activity_csrf_hex,
+            decisions: true,
+        },
     )
 }
 
-/// [`render_detail_page`] with the decision buttons offered only when
-/// `decisions` is set. A listener without decision routes, the single
-/// protected consent ceremony, renders the same card, notices and recorded
-/// attestation with no action.
+/// The listener a detail page serves.
+#[derive(Clone, Copy, Debug)]
+pub enum DetailSurface<'a> {
+    /// A loopback listener. The page carries the session activity CSRF value
+    /// and offers the decision buttons only when `decisions` is set.
+    Loopback {
+        /// The CSRF value of the session activity route.
+        activity_csrf_hex: &'a str,
+        /// Whether the listener has decision routes.
+        decisions: bool,
+    },
+    /// The remote-approval listener, which offers the decision buttons.
+    Remote,
+}
+
+/// Renders the per-approval detail page for the listener `surface`. A
+/// listener without decision routes, the single protected consent ceremony,
+/// renders the same card, notices and recorded attestation with no action.
 #[must_use]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the page renders the view, its context, both CSRF values, the recorded attestation, the view digest, the identity and the decision mode"
-)]
-pub(crate) fn render_detail_page_with(
+pub fn render_detail_page_with(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     csrf_hex: &str,
-    activity_csrf_hex: &str,
     attestation_blob: Option<&str>,
     view_digest_hex: Option<&str>,
     identity: &PageIdentity,
-    decisions: bool,
+    surface: DetailSurface<'_>,
 ) -> String {
+    let decisions = match surface {
+        DetailSurface::Loopback { decisions, .. } => decisions,
+        DetailSurface::Remote => true,
+    };
     let approvable =
         decisions && kind_is_approvable(&view.summary) && !view.expired && !view.attested;
     let summary_html = render_summary_html(view);
@@ -426,7 +441,7 @@ pub(crate) fn render_detail_page_with(
     };
 
     let kind_head = kind_head_html(view);
-    let status_notice = status_notice_html(view, decisions);
+    let status_notice = status_notice_html(view, surface);
 
     let attested_block = match (view.attested, attestation_blob) {
         (true, Some(blob)) => format!(
@@ -472,13 +487,24 @@ pub(crate) fn render_detail_page_with(
 
     let expiry_line = render_expiry_html(view, false);
 
-    let data_island = json_data_island(&serde_json::json!({
-        "nonce": view.approval_nonce,
-        "csrf": csrf_hex,
-        "activity_csrf": activity_csrf_hex,
-        "approvable": approvable,
-        "view_digest": if approvable { view_digest_hex } else { None },
-    }));
+    let view_digest = if approvable { view_digest_hex } else { None };
+    let data_island = json_data_island(&match surface {
+        DetailSurface::Loopback {
+            activity_csrf_hex, ..
+        } => serde_json::json!({
+            "nonce": view.approval_nonce,
+            "csrf": csrf_hex,
+            "activity_csrf": activity_csrf_hex,
+            "approvable": approvable,
+            "view_digest": view_digest,
+        }),
+        DetailSurface::Remote => serde_json::json!({
+            "nonce": view.approval_nonce,
+            "csrf": csrf_hex,
+            "approvable": approvable,
+            "view_digest": view_digest,
+        }),
+    });
     let title = identity.page_title("Approval detail");
     let topbar = identity.topbar_html("Approvals");
     let back = if decisions {
@@ -658,11 +684,20 @@ fn kind_head_html(view: &PendingApprovalView) -> String {
 ///
 /// The neutral (pending) state carries no notice: the expiry line already
 /// states where the request stands. A notice appears only when the entry
-/// cannot be approved, so it never competes with the decision. `rejectable`
-/// says whether the serving listener has a reject route: only then does the
-/// expired notice offer rejection, and otherwise it points at a new request.
-fn status_notice_html(view: &PendingApprovalView, rejectable: bool) -> &'static str {
-    if view.attested {
+/// cannot be approved, so it never competes with the decision. Only a
+/// `surface` with a reject route offers rejection in the expired notice;
+/// otherwise the notice points at a new request.
+fn status_notice_html(view: &PendingApprovalView, surface: DetailSurface<'_>) -> &'static str {
+    let rejectable = !matches!(
+        surface,
+        DetailSurface::Loopback {
+            decisions: false,
+            ..
+        }
+    );
+    if view.attested && matches!(surface, DetailSurface::Remote) {
+        r#"<div class="notice">Already resolved &mdash; consent for this request is recorded.</div>"#
+    } else if view.attested {
         r#"<div class="notice">Already resolved. Consent for this request is recorded.</div>"#
     } else if matches!(view.summary, ApprovalSummaryView::Rejected { .. }) {
         r#"<div class="notice">This request was rejected. Nothing was signed.</div>"#
@@ -765,8 +800,8 @@ pub const SIMULATED_FEE_NOTE: &str = "not bound to this approval";
 /// differently from the kinds that carry a decision here. An inconsistent
 /// entry takes it too: it cannot be approved anywhere.
 ///
-/// Falls back to the entry's `kind_name` for a future
-/// [`ApprovalSummaryView`] variant, which is `#[non_exhaustive]`.
+/// An x402 payment, which has no pill of its own, shows the entry's
+/// `kind_name` in upper case.
 pub fn kind_pill(view: &PendingApprovalView) -> (String, bool) {
     match &view.summary {
         ApprovalSummaryView::Payment { .. } => ("PAYMENT".to_owned(), false),
@@ -1168,17 +1203,8 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             smart_account_redacted,
             rule_ids,
             rp_id,
-        } => {
-            let mut rows = String::new();
-            rows.push_str(&fact_row("Rule ids", &format!("{rule_ids:?}")));
-            rows.push_str(&fact_row("RP id", rp_id));
-            format!(
-                "{}{}",
-                address_block("Smart account", smart_account_redacted),
-                facts(&rows)
-            )
         }
-        ApprovalSummaryView::RegisterPasskey {
+        | ApprovalSummaryView::RegisterPasskey {
             smart_account_redacted,
             rule_ids,
             rp_id,
@@ -1304,8 +1330,8 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
         ApprovalSummaryView::Rejected { original_kind_name } => {
             facts(&fact_row("Rejected kind", original_kind_name))
         }
-        // `ApprovalSummaryView` is `#[non_exhaustive]`; a future variant renders
-        // a minimal placeholder rather than failing to build.
+        // A spent (`Consumed`) entry has no summary of its own and renders
+        // this placeholder.
         _ => facts("        <dt>Summary</dt><dd>(unrecognised kind)</dd>\n"),
     }
 }
@@ -1334,13 +1360,13 @@ pub fn asset_code(asset: &str) -> &str {
 /// Renders the full resolved rule definition of a `RuleProposalSimulated`
 /// entry: context type (with a prominent account-wide-authority callout for
 /// `Default`), name, expiry, a signer table (kind, verifier/address, the
-/// FULL pubkey hex — not a prefix, so it is meaningfully verifiable against
-/// `proposal_sha256` — and a PROPOSER tag), a policy table (typed params
+/// FULL pubkey hex (not a prefix, so it is meaningfully verifiable against
+/// `proposal_sha256`), and a PROPOSER tag), a policy table (typed params
 /// where recognized, else the raw base64 XDR params string), `auth_rule_ids`,
 /// and the two override warning lines when set.
 ///
 /// Every snapshot-derived string is passed through [`escape_value`]. No
-/// inline `<script>` or event-handler attribute is produced — this fn emits
+/// inline `<script>` or event-handler attribute is produced: this fn emits
 /// static markup only, consistent with the page's `script-src 'self'` CSP.
 ///
 /// `pub` (re-exported at the crate root) so `stellar-agent-approval-remote`
@@ -1404,14 +1430,13 @@ pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnap
             RuleProposalSignerKind::External => (
                 "External",
                 signer.verifier.as_deref().unwrap_or("<missing>").to_owned(),
-                // WYSIWYS: the FULL pubkey is rendered — not a prefix — so
+                // WYSIWYS: the FULL pubkey is rendered, not a prefix, so
                 // the operator can meaningfully verify it against the
-                // signer bytes bound into `proposal_sha256`. A truncated
-                // prefix cannot be verified against the digest.
+                // signer bytes bound into `proposal_sha256`.
                 signer
                     .pubkey_data
                     .as_deref()
-                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                    .map(hex::encode)
                     .unwrap_or_else(|| "<none>".to_owned()),
             ),
         };
@@ -1502,6 +1527,7 @@ mod tests {
         ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, fixtures,
         process_uid_for_attestation,
     };
+    use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
     use tempfile::TempDir;
 
     fn test_context() -> stellar_agent_core::approval::ApprovalContext {
@@ -1561,14 +1587,6 @@ mod tests {
                 .unwrap();
         }
         store.snapshot(snapshot_at).into_iter().next().unwrap()
-    }
-
-    #[test]
-    fn json_data_island_neutralises_script_breakout() {
-        let out = json_data_island(&serde_json::json!({ "k": "a</script><b>&c" }));
-        assert!(!out.contains("</script>"));
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["k"], "a</script><b>&c");
     }
 
     /// A bidirectional override inside a rendered value is neutralised.
@@ -2838,13 +2856,14 @@ mod tests {
 
     #[test]
     fn render_not_found_page_states_the_check_and_links_inbox() {
-        let html = render_not_found_page(&neutral());
+        let html = render_not_found_page(&neutral(), TRUST_LINE_LOOPBACK);
         assert!(html.contains(
             "Approval nonce must identify a pending approval; return to the inbox and\n         \
              select an available request."
         ));
         assert!(html.contains(r#"href="/inbox""#));
         assert!(html.contains("Approval not found"));
+        assert!(html.contains(TRUST_LINE_LOOPBACK));
     }
 
     // ── Design surface and per-deployment identity ───────────────────────
@@ -2872,7 +2891,10 @@ mod tests {
                     identity,
                 ),
             ),
-            ("not found", render_not_found_page(identity)),
+            (
+                "not found",
+                render_not_found_page(identity, TRUST_LINE_LOOPBACK),
+            ),
         ]
     }
 

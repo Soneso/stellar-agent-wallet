@@ -45,11 +45,11 @@
 //!   requests do not count as activity.
 //! - **Layered defence stack.** Host allowlist, security headers + CSP
 //!   (`script-src 'self'`), Origin allowlist on state-changing methods, and a
-//!   16 KiB body cap — the same `stellar-agent-loopback-http` layers the
+//!   16 KiB body cap: the same `stellar-agent-loopback-http` layers the
 //!   WebAuthn bridge applies.
 //! - **No resident store.** Every watcher tick and every handler action opens
 //!   the store via [`stellar_agent_core::approval::open_with_retry`], performs
-//!   one action, and drops it — releasing the advisory file lock — before
+//!   one action, and drops it (releasing the advisory file lock) before
 //!   returning. Lock contention surfaces as a `503` busy response, never a
 //!   panic or a `500`.
 //!
@@ -93,8 +93,8 @@ mod tests;
 mod trace_capture;
 
 pub use decision::{
-    Decision, DecisionContext, Outcome, REJECT_TOMBSTONE_TTL_MS, RequestIdentity, apply_decision,
-    consent_changed, shown_view_digest,
+    Decision, DecisionContext, Outcome, RequestIdentity, apply_decision, consent_changed,
+    shown_view_digest,
 };
 pub use error::{PresenceStartRefusal, ServeShutdownError, ServeStartError};
 pub use stellar_agent_loopback_http::brand::PageIdentity;
@@ -107,24 +107,31 @@ pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
 // two copies. The browser-side half is served by both servers at
 // `/static/app-shared.js`; the server-side half renders the decision card.
 pub use templates::{
-    DETAIL_STYLE, INBOX_STYLE, INCONSISTENT_MESSAGE, INCONSISTENT_NOTICE, SIMULATED_FEE_NOTE,
-    approve_button_label, asset_code, escape_value, html_escape, kind_pill, pending_json_value,
-    render_context_header_html, render_expiry_html, render_rule_proposal_definition_html,
-    render_summary_html,
+    DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE, INCONSISTENT_NOTICE,
+    SIMULATED_FEE_NOTE, approve_button_label, asset_code, escape_value, html_escape,
+    kind_is_approvable, kind_pill, pending_json_value, render_context_header_html,
+    render_detail_page_with, render_expiry_html, render_inbox_shell, render_not_found_page,
+    render_rule_proposal_definition_html, render_summary_html,
 };
 pub use web::APP_SHARED_JS;
 
-use auth::{AuthState, OpaqueToken, SessionPurpose};
+// Session primitives and the decision response reused as-is by
+// `stellar-agent-approval-remote`.
+pub use auth::{CSRF_HEADER_NAME, OpaqueToken, compute_csrf, session_cookie_value, verify_csrf};
+pub use routes::outcome_to_response;
+
+use auth::{AuthState, SessionPurpose};
 
 /// Maximum request body size accepted by the server, in bytes (16 KiB).
 ///
-/// Approval-action POSTs carry no body; the tight cap is defence-in-depth,
-/// applied at both `tower_http::limit::RequestBodyLimitLayer` and
+/// Approval, presence and enrollment POSTs carry small JSON bodies; the tight
+/// cap is defense-in-depth, applied at both
+/// `tower_http::limit::RequestBodyLimitLayer` and
 /// `axum::extract::DefaultBodyLimit`.
 pub const BODY_LIMIT_BYTES: usize = 16 * 1024;
 
-/// Deadline for [`ServeHandle::shutdown`] to await each spawned task.
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// Deadline for a server's shutdown to await each spawned task.
+pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Shared axum state for all handlers.
 #[derive(Clone)]
@@ -144,20 +151,20 @@ pub struct ServeConfig {
     ///
     /// A protected inbox uses only the port and binds `127.0.0.1` and `[::1]`
     /// on it; a standard-testnet inbox binds this address.
-    pub bind_addr: SocketAddr,
+    bind_addr: SocketAddr,
     /// The decision context (store path, keyring ref, audit writer, profile).
-    pub context: DecisionContext,
+    context: DecisionContext,
     /// Channel the watcher sends the new total pending count on when the queue
     /// grows. The CLI reads the paired receiver and prints the notice.
-    pub on_pending_count_changed: UnboundedSender<usize>,
+    on_pending_count_changed: UnboundedSender<usize>,
     /// Whether to attempt a best-effort OS toast on a count increase.
-    pub notify_enabled: bool,
+    notify_enabled: bool,
     /// The identity the served pages announce.
     ///
     /// [`PageIdentity::neutral`] unless [`ServeConfig::with_page_identity`]
     /// supplies one: a deployment that configured nothing serves pages with a
     /// plain title, no name, and no mark.
-    pub page_identity: PageIdentity,
+    page_identity: PageIdentity,
 }
 
 impl ServeConfig {
@@ -279,6 +286,7 @@ impl ServeHandle {
     /// bootstrap URL: `http://127.0.0.1:<port>/bootstrap/<token>` for a
     /// standard-testnet inbox, `http://localhost:<port>/bootstrap/<token>` for a
     /// protected one.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn bootstrap_token_hex(&self) -> &str {
         &self.bootstrap_token_hex
@@ -299,20 +307,14 @@ impl ServeHandle {
     ///
     /// # Errors
     ///
-    /// - [`ServeShutdownError::Timeout`] — a task did not stop within the
+    /// - [`ServeShutdownError::Timeout`]: a task did not stop within the
     ///   deadline.
     /// - [`ServeShutdownError::JoinFailed`]: a task panicked, or a listener
     ///   of a protected inbox ended with an I/O error.
     pub async fn shutdown(self) -> Result<(), ServeShutdownError> {
         let _ = self.watcher_shutdown_tx.send(());
         let server = self.server.shutdown().await;
-        let watcher = match tokio::time::timeout(SHUTDOWN_DEADLINE, self.watcher_join).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(join_err)) => Err(ServeShutdownError::JoinFailed {
-                detail: join_err.to_string(),
-            }),
-            Err(_elapsed) => Err(ServeShutdownError::Timeout),
-        };
+        let watcher = join_within_deadline(self.watcher_join).await;
         server.and(watcher)
     }
 }
@@ -333,7 +335,7 @@ impl ServeHandle {
 ///
 /// # Errors
 ///
-/// - [`ServeStartError::NonLoopbackBind`] — `config.bind_addr` is not loopback.
+/// - [`ServeStartError::NonLoopbackBind`]: `config.bind_addr` is not loopback.
 /// - [`ServeStartError::Bind`]: the standard-testnet TCP listener could not be bound
 ///   (port in use, permission, etc.).
 /// - [`ServeStartError::LoopbackPair`]: a protected inbox could not hold both
@@ -467,8 +469,24 @@ impl InboxListeners {
     }
 }
 
-/// Build the axum `Router` with state and the full Clone-compatible middleware
-/// stack.
+/// Build the axum `Router` with state and the loopback middleware stack.
+fn build_router(state: ServeState, local_addr: SocketAddr) -> Router {
+    let presence = state.presence.clone();
+    let mut router = routes::build_router().with_state(state);
+    if let Some(presence) = presence {
+        router = router.merge(presence::routes(presence));
+    }
+    loopback_layers(router, local_addr, |request| {
+        tracing::info_span!(
+            "approval_inbox_request",
+            method = %request.method(),
+            path = stellar_agent_loopback_http::request_trace::route_label(request),
+        )
+    })
+}
+
+/// Applies the loopback middleware stack for a listener at `address`;
+/// `make_span` names the span of each request.
 ///
 /// Inbound processing order (the last `.layer()` wraps outermost):
 ///
@@ -481,29 +499,19 @@ impl InboxListeners {
 ///   → TraceLayer (innermost)
 ///   → handler
 /// ```
-fn build_router(state: ServeState, local_addr: SocketAddr) -> Router {
-    // The span records the matched route template, never the request path:
-    // the bootstrap and approval paths carry a token or a nonce.
-    let trace_layer = TraceLayer::new_for_http().make_span_with(
-        |request: &axum::http::Request<axum::body::Body>| {
-            tracing::info_span!(
-                "approval_inbox_request",
-                method = %request.method(),
-                path = stellar_agent_loopback_http::request_trace::route_label(request),
-            )
-        },
-    );
-
-    let presence = state.presence.clone();
-    let mut router = routes::build_router().with_state(state);
-    if let Some(presence) = presence {
-        router = router.merge(presence::routes(presence));
-    }
+///
+/// The span records the matched route template, never the request path: the
+/// bootstrap and approval paths carry a token or a nonce.
+pub(crate) fn loopback_layers(
+    router: Router,
+    address: SocketAddr,
+    make_span: fn(&axum::http::Request<axum::body::Body>) -> tracing::Span,
+) -> Router {
     router
-        .layer(trace_layer)
+        .layer(TraceLayer::new_for_http().make_span_with(make_span))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES))
-        .layer(OriginHeaderAllowlistLayer::new(local_addr))
+        .layer(OriginHeaderAllowlistLayer::new(address))
         .layer(SecurityHeadersLayer::new())
-        .layer(HostHeaderAllowlistLayer::new(local_addr))
+        .layer(HostHeaderAllowlistLayer::new(address))
 }

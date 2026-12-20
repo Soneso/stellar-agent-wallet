@@ -1,9 +1,9 @@
-// Stellar Agent Wallet — remote-approval passkey enrollment helper page.
+// Stellar Agent Wallet, remote-approval passkey enrollment helper page.
 //
 // Same-origin, no build step. Served ungated at GET /static/enroll.js: like
 // the login ceremony, enrollment must run before any session exists. Runs
 // navigator.credentials.create() against THIS origin's rp_id (read from the
-// #enroll-data island — a WebAuthn credential is bound to its rp.id at
+// #enroll-data island; a WebAuthn credential is bound to its rp.id at
 // creation, so this page must be served from https://<rp_id> for the result
 // to be usable against this listener) and displays the resulting credential
 // id, SEC1-uncompressed public key, and a best-effort seeded sign count for
@@ -13,6 +13,13 @@
 
 (function () {
   "use strict";
+
+  // COSE algorithm identifier of ES256 (RFC 9053 section 2.1), the length of
+  // the client-side challenge (WebAuthn Level 2 section 13.4.3 asks for at
+  // least 16 random bytes) and of the random user handle, in bytes.
+  var COSE_ALG_ES256 = -7;
+  var CHALLENGE_BYTES = 32;
+  var USER_ID_BYTES = 16;
 
   function b64urlFromBytes(bytes) {
     var bin = "";
@@ -46,7 +53,7 @@
   }
 
   // Extracts the 32-bit big-endian signature counter from authenticatorData
-  // bytes [33..37) — rp_id_hash (0..32) + flags (32) + counter (33..37) —
+  // bytes [33..37) (rp_id_hash (0..32) + flags (32) + counter (33..37)),
   // the same offsets stellar-agent-approval-remote::verify reads at
   // assertion time. Returns 0 ("counter unsupported", per WebAuthn Level 2)
   // when the browser lacks getAuthenticatorData() rather than parsing the
@@ -124,15 +131,15 @@
 
   function enroll(island) {
     setStatus("Creating passkey\u2026", "busy");
-    var challenge = crypto.getRandomValues(new Uint8Array(32));
-    var userId = crypto.getRandomValues(new Uint8Array(16));
+    var challenge = crypto.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
+    var userId = crypto.getRandomValues(new Uint8Array(USER_ID_BYTES));
     return navigator.credentials
       .create({
         publicKey: {
           rp: { id: island.rp_id, name: "Stellar Agent Wallet" },
           user: { id: userId, name: "operator", displayName: "Operator" },
           challenge: challenge,
-          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          pubKeyCredParams: [{ type: "public-key", alg: COSE_ALG_ES256 }],
           authenticatorSelection: {
             residentKey: "required",
             userVerification: "required",

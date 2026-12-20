@@ -40,6 +40,8 @@
   var PROOF_KEY = "stellar-agent-approval-session-proof";
   var ACTIVITY_AT_KEY = "stellar-agent-approval-session-activity-at";
   var ACTIVITY_INTERVAL_MS = 60000;
+  // The inbox re-fetch period in milliseconds.
+  var POLL_INTERVAL_MS = 2000;
   var ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"];
 
   function storageGet(key) {
@@ -134,12 +136,12 @@
         });
     }
 
-    setInterval(poll, 2000);
+    setInterval(poll, POLL_INTERVAL_MS);
   }
 
   // Posts a decision and renders what the server actually did with it. A
-  // non-2xx is a refusal — a stale CSRF value, an entry that resolved
-  // elsewhere, a store that could not be written — and means nothing was
+  // non-2xx is a refusal (a stale CSRF value, an entry that resolved
+  // elsewhere, a store that could not be written) and means nothing was
   // signed, so it renders in the refusal treatment rather than as a status
   // line the operator could read as success.
   //
@@ -209,7 +211,7 @@
     var viewDigest = island.view_digest;
 
     shared.refreshTimestamps();
-    setInterval(shared.refreshTimestamps, 1000);
+    setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
 
     var approveBtn = document.getElementById("approve-btn");
     if (approveBtn) {

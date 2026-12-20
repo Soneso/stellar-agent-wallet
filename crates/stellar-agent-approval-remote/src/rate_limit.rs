@@ -1,13 +1,12 @@
-//! A minimal in-process token bucket bounding concurrent unauthenticated
-//! login attempts.
+//! A minimal in-process token bucket bounding the request rate of
+//! unauthenticated `POST /login/challenge` and `GET /enroll` requests.
 //!
-//! The remote-approval listener's pre-authentication endpoints (the login
-//! page and login-challenge mint) are reachable by anyone who can route to
-//! the bound address, before any WebAuthn assertion is checked. This bucket
-//! is a cheap, dependency-free backstop against a naive flood of mint
-//! requests; it is deliberately not a substitute for per-IP connection
-//! limiting or a firewall, which stay an operator responsibility
-//! (documented in the remote-approval onboarding guide).
+//! Both endpoints are reachable by anyone who can route to the bound
+//! address, before any WebAuthn assertion is checked, and they share one
+//! bucket. This bucket is a cheap, dependency-free backstop against a naive
+//! flood of requests; it is not a substitute for per-IP connection limiting
+//! or a firewall, which stay an operator responsibility (documented in the
+//! remote-approval onboarding guide).
 
 use std::time::Instant;
 
@@ -20,12 +19,12 @@ const REFILL_PER_SECOND: f64 = 2.0;
 /// A single-bucket, non-keyed token-bucket limiter.
 ///
 /// Not keyed per source IP: this is process-wide, cheap, dependency-free
-/// hardening against a single flooding client — not a fairness mechanism
+/// hardening against a single flooding client, not a fairness mechanism
 /// across many distinct legitimate operators (remote approval targets a
 /// single-operator deployment; see the profile's `RemoteApprovalConfig`
 /// design). Operators expecting multiple distinct source IPs should also
 /// apply firewall-level per-IP limiting.
-pub struct TokenBucket {
+pub(super) struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
     capacity: f64,
@@ -34,15 +33,16 @@ pub struct TokenBucket {
 
 impl Default for TokenBucket {
     fn default() -> Self {
-        Self::new(BUCKET_CAPACITY, REFILL_PER_SECOND)
+        Self::new_at(BUCKET_CAPACITY, REFILL_PER_SECOND, Instant::now())
     }
 }
 
 impl TokenBucket {
     /// Constructs a bucket with the given capacity and refill rate, starting
     /// full.
+    #[cfg(all(test, feature = "test-helpers"))]
     #[must_use]
-    pub fn new(capacity: f64, refill_per_second: f64) -> Self {
+    pub(crate) fn new(capacity: f64, refill_per_second: f64) -> Self {
         Self::new_at(capacity, refill_per_second, Instant::now())
     }
 
@@ -58,9 +58,10 @@ impl TokenBucket {
     /// Attempts to consume one token.
     ///
     /// Returns `true` (and consumes a token) if at least one was available
-    /// after refilling for elapsed time; `false` if the bucket is empty —
-    /// the caller should reject the request (e.g. `429 Too Many Requests`).
-    pub fn try_acquire(&mut self) -> bool {
+    /// after refilling for elapsed time; `false` if the bucket is empty, and
+    /// the caller then rejects the request (for example with `429 Too Many
+    /// Requests`).
+    pub(super) fn try_acquire(&mut self) -> bool {
         self.try_acquire_at(Instant::now())
     }
 

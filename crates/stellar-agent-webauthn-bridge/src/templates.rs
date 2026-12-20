@@ -37,7 +37,7 @@
 //! loopback interface. That is a property of the listener, not copy: the bind
 //! guard in [`crate::start_serve`] refuses any address for which
 //! `SocketAddr::ip().is_loopback()` is false, which admits `::1` as well as
-//! `127.0.0.1` — hence the interface rather than one literal address.
+//! `127.0.0.1`, hence the interface rather than one literal address.
 //!
 //! The card's face and status pill both reflect a single ceremony state
 //! (`busy` / `ok` / `error`). The server renders `busy`; `/static/glue.js`
@@ -45,6 +45,7 @@
 //! `dataset.state`.
 
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_LOOPBACK};
+use stellar_agent_loopback_http::escape::json_data_island;
 
 /// The registration page's style for the confirmation code it shows once the
 /// bridge accepted the browser's response.
@@ -58,27 +59,6 @@ const REGISTER_STYLE: &str = r#"
   margin: 14px 0 0;
 }
 "#;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Data island
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Serialise `value` to a JSON string safe to embed inside a
-/// `<script type="application/json">` element.
-///
-/// `serde_json` performs all JSON-string escaping; the `<`, `>`, and `&`
-/// characters are then replaced with their `\uXXXX` JSON escapes so the text
-/// cannot contain a literal `</script>` sequence (a `<script>` element's
-/// content is raw text, so only `</script` — not HTML entities — can terminate
-/// it). The result is still valid JSON that `JSON.parse` decodes back to the
-/// original characters.
-fn json_data_island(value: &serde_json::Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Page renderers
@@ -293,28 +273,6 @@ mod tests {
     /// Parse a rendered page's data island back into a JSON value.
     fn parse_island(html: &str) -> serde_json::Value {
         serde_json::from_str(data_island(html)).expect("data island must be valid JSON")
-    }
-
-    #[test]
-    fn json_data_island_escapes_script_breakout_chars() {
-        let out = json_data_island(&serde_json::json!({ "k": "a</script><b>&c" }));
-        assert!(
-            !out.contains("</script>"),
-            "serialised island must not contain a literal </script>, got: {out}"
-        );
-        assert!(out.contains("\\u003c") && out.contains("\\u003e") && out.contains("\\u0026"));
-        // Still valid JSON that round-trips to the original value.
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["k"], "a</script><b>&c");
-    }
-
-    #[test]
-    fn json_data_island_escapes_quote_and_backslash() {
-        // serde_json handles JSON-string escaping for quotes/backslashes, so the
-        // island stays valid JSON even for values the old HTML-escape missed.
-        let out = json_data_island(&serde_json::json!({ "k": "a\"b\\c" }));
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["k"], "a\"b\\c");
     }
 
     #[test]

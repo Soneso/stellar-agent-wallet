@@ -78,7 +78,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(Some("   ".to_owned()), false));
-        assert_eq!(page_identity_for(&p).display_name(), None);
+        assert_eq!(page_identity_for(&p), PageIdentity::neutral());
     }
 
     #[test]
@@ -89,9 +89,10 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(Some("Acme Ops".to_owned()), true));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), Some("Acme Ops"));
-        assert!(identity.shows_project_mark());
+        assert_eq!(
+            page_identity_for(&p),
+            PageIdentity::new(Some("Acme Ops"), true)
+        );
     }
 
     /// The mark can be enabled without a name, and a name without the mark.
@@ -103,13 +104,12 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(None, true));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), None);
-        assert!(identity.shows_project_mark());
+        assert_eq!(page_identity_for(&p), PageIdentity::new(None, true));
 
         p.served_pages = Some(ServedPagesConfig::new(Some("Acme Ops".to_owned()), false));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), Some("Acme Ops"));
-        assert!(!identity.shows_project_mark());
+        assert_eq!(
+            page_identity_for(&p),
+            PageIdentity::new(Some("Acme Ops"), false)
+        );
     }
 }

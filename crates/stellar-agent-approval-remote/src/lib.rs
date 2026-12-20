@@ -20,29 +20,26 @@
 
 #![deny(unsafe_code)]
 
-pub mod challenge_store;
+mod challenge_store;
 pub mod config_validate;
 pub mod enroll_listener;
-pub mod rate_limit;
-pub mod remote_origin;
+mod rate_limit;
+mod remote_origin;
 pub mod session;
 pub mod tls;
-pub mod verify;
-pub mod wire;
+mod verify;
+mod wire;
 
 mod routes;
 mod templates;
 mod web;
 
 // Gated on the feature alone, not `any(test, feature = "test-helpers")`: the
-// module needs the optional `p256` dependency, which is gated to the SAME
-// feature (`test-helpers = ["dep:p256"]`) — `cfg(test)` alone would compile
-// this module (and its `use p256::...` imports) without the dependency
-// present, an unresolved-import build failure under any bare `cargo test`/
-// `cargo build --tests` invocation that omits `--features test-helpers`. The
-// sole internal consumer (`routes.rs`) is already double-gated
-// `#[cfg(all(test, feature = "test-helpers"))]`, so no caller depends on this
-// module compiling under `cfg(test)` alone.
+// module needs the optional `p256` dependency, which is gated to the same
+// feature (`test-helpers = ["dep:p256"]`), so `cfg(test)` alone would compile
+// its `use p256::...` imports without the dependency. Every internal consumer
+// (`signed_origin_test_leaf` and test code in `routes.rs`,
+// `enroll_listener.rs`, `tls.rs` and this file) is gated on the feature too.
 #[cfg(feature = "test-helpers")]
 pub mod test_helpers;
 
@@ -68,7 +65,7 @@ use std::time::Duration;
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
 
-/// [`axum_server::Handle`] specialised to a plain socket-address listener.
+/// [`axum_server::Handle`] specialized to a plain socket-address listener.
 type ServerHandle = axum_server::Handle<SocketAddr>;
 use stellar_agent_approval_ui::DecisionContext;
 use stellar_agent_approval_ui::presence::{
@@ -89,26 +86,29 @@ use challenge_store::{ActionChallengeStore, LoginChallengeStore};
 use rate_limit::TokenBucket;
 use session::SessionState;
 
-/// Maximum request body size accepted by the server, in bytes (16 KiB) —
-/// matches the loopback approval-inbox server's cap; assertion payloads are
-/// well under this.
-pub const BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// Maximum request body size accepted by the server: the loopback
+/// approval-inbox server's cap; assertion payloads are well under it.
+pub use stellar_agent_approval_ui::BODY_LIMIT_BYTES;
 
-/// Deadline for [`RemoteServeHandle::shutdown`] to await the server task.
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// Deadline for a listener's graceful shutdown to finish its connections.
+pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Time a listener's shutdown waits for the server task beyond
+/// [`SHUTDOWN_DEADLINE`] before it reports the task as stuck.
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Configuration for [`start_remote_serve`].
 #[non_exhaustive]
 pub struct RemoteServeConfig {
     /// Backend address, validated at preparation and startup independently of the public origin.
     pub bind_addr: SocketAddr,
-    /// WebAuthn Relying Party ID — a DNS hostname, never an IP literal.
+    /// WebAuthn Relying Party ID: a DNS hostname, never an IP literal.
     pub rp_id: String,
     /// Where the current stored profile lives. Standard consent uses its
     /// allowlist and enrollment; signed consent uses the canonical counter store.
     pub authority: RemoteApprovalAuthority,
-    /// The decision context (store path, keyring ref, audit writer, profile)
-    /// — reused verbatim from `stellar-agent-approval-ui`, so this crate
+    /// The decision context (store path, keyring ref, audit writer, profile),
+    /// reused verbatim from `stellar-agent-approval-ui`, so this crate
     /// never re-implements attestation, grant persistence, or audit
     /// plumbing.
     pub decision_context: DecisionContext,
@@ -120,15 +120,16 @@ pub struct RemoteServeConfig {
     /// [`RemoteServeConfig::with_page_identity`] supplies one: a deployment
     /// that configured nothing serves pages with a plain title, no name, and
     /// no mark.
-    pub page_identity: PageIdentity,
+    page_identity: PageIdentity,
     one_shot: Option<MainnetPresenceConfig>,
 }
 
 impl RemoteServeConfig {
     /// Constructs a `RemoteServeConfig`.
     ///
-    /// `#[non_exhaustive]` blocks external struct-literal construction; this
-    /// is the canonical entry point for `stellar-agent-cli`.
+    /// `#[non_exhaustive]` blocks external struct-literal construction.
+    /// `stellar-agent-cli` builds its configuration with
+    /// [`RemoteServeConfig::from_profile`].
     #[must_use]
     pub fn new(
         bind_addr: SocketAddr,
@@ -174,7 +175,7 @@ impl RemoteServeConfig {
         }
         let pin = signed
             .as_ref()
-            .map(|(_, _, identity)| identity.cert_spki_sha256());
+            .map(|(_, _, listener)| listener.identity.cert_spki_sha256());
         let (tls, _) =
             tls::select_tls(&decision_context.context.profile_name, remote, pin.as_ref()).await?;
         Ok(Self::new(
@@ -201,10 +202,18 @@ impl RemoteServeConfig {
     }
 }
 
+/// The identity of a signed-origin listener and the protected authority whose
+/// policy admits it.
+#[derive(Clone)]
+pub(crate) struct SignedListener {
+    pub(crate) identity: ListenerIdentity,
+    pub(crate) authority: MainnetApprovalAuthority,
+}
+
 /// Shared axum state for all handlers.
 #[derive(Clone)]
 pub(crate) struct RemoteServeState {
-    pub(crate) listener_identity: Option<ListenerIdentity>,
+    pub(crate) listener: Option<SignedListener>,
     pub(crate) selected_nonce: Option<std::sync::Arc<str>>,
     pub(crate) rp_id: std::sync::Arc<str>,
     /// The exact `https://<rp_id>[:<port>]` origin every WebAuthn
@@ -222,8 +231,8 @@ pub(crate) struct RemoteServeState {
     pub(crate) login_challenges: std::sync::Arc<StdMutex<LoginChallengeStore>>,
     pub(crate) action_challenges: std::sync::Arc<StdMutex<ActionChallengeStore>>,
     pub(crate) login_rate_limiter: std::sync::Arc<StdMutex<TokenBucket>>,
-    /// Single live session — remote approval is single-operator-sufficient;
-    /// a fresh login replaces any prior session.
+    /// Single live session: remote approval is single-operator-sufficient,
+    /// and a fresh login replaces any prior session.
     pub(crate) session: std::sync::Arc<StdMutex<Option<SessionState>>>,
     /// The identity every served page renders, neutral unless the deployment
     /// configured one.
@@ -317,7 +326,7 @@ impl RemoteServeHandle {
     /// shutdown deadline or panicked.
     pub async fn shutdown(self) -> Result<(), String> {
         self.axum_handle.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + Duration::from_secs(1), self.server_join)
+        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.server_join)
             .await
             .map_err(|_| {
                 "remote-approval server did not stop within the shutdown deadline".to_owned()
@@ -407,18 +416,10 @@ fn check_context(
     Ok(())
 }
 
-/// Compares every field of the parsed source profiles, including loader metadata.
-fn same_security_profile(
-    a: &stellar_agent_core::profile::schema::Profile,
-    b: &stellar_agent_core::profile::schema::Profile,
-) -> bool {
-    a == b
-}
-
 type SignedProfile = (
     CurrentMainnetApprovalPolicy,
     stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin,
-    ListenerIdentity,
+    SignedListener,
 );
 
 fn check_protected_authority(
@@ -482,7 +483,7 @@ fn admit_profile(
         check_protected_authority(authority, protected)?;
         let current = protected.load_current()?;
         context.check_policy(&current)?;
-        if !same_security_profile(loaded.profile(), current.profile()) {
+        if loaded.profile() != current.profile() {
             return Err(policy_unavailable().into());
         }
         let origin = current
@@ -494,7 +495,11 @@ fn admit_profile(
         if remote.rp_id != origin.rp_id() || rp_id != origin.rp_id() {
             return Err(WalletError::Approval(ApprovalFailure::OriginProfileMismatch).into());
         }
-        Some((current, origin, identity))
+        let listener = SignedListener {
+            identity,
+            authority: protected.clone(),
+        };
+        Some((current, origin, listener))
     } else {
         if protected.is_some() || remote.rp_id != rp_id {
             return Err(policy_unavailable().into());
@@ -509,7 +514,7 @@ pub(crate) fn current_listener_matches(
     state: &RemoteServeState,
     current: &CurrentMainnetApprovalPolicy,
 ) -> bool {
-    let Some(listener) = &state.listener_identity else {
+    let Some(listener) = &state.listener else {
         return false;
     };
     let Ok(loaded) = state.authority.load_current() else {
@@ -520,13 +525,13 @@ pub(crate) fn current_listener_matches(
     state.ctx.context.check_policy(current).is_ok()
         && check_context(&state.ctx.context, &state.authority, &loaded).is_ok()
         && loaded.chain() == state.chain
-        && same_security_profile(loaded.profile(), current.profile())
+        && loaded.profile() == current.profile()
         && loaded.rp_id() == state.rp_id.as_ref()
         && current.policy().mainnet().is_some_and(|body| {
             body.approval_origin.as_ref().is_some_and(|origin| {
                 origin.as_str() == state.expected_origin.as_ref()
                     && origin.rp_id() == state.rp_id.as_ref()
-            }) && body.approval_cert_spki_sha256 == Some(listener.cert_spki_sha256())
+            }) && body.approval_cert_spki_sha256 == Some(listener.identity.cert_spki_sha256())
         })
 }
 
@@ -589,7 +594,7 @@ async fn prepare_remote_presence(
     let bind_addr = validate_config(&remote.bind, &remote.rp_id)?;
     let pin = current
         .as_ref()
-        .map(|(_, _, identity)| identity.cert_spki_sha256());
+        .map(|(_, _, listener)| listener.identity.cert_spki_sha256());
     let (tls, _) = tls::select_tls(&config.context.profile_name, remote, pin.as_ref()).await?;
     let context = RemoteContext {
         context: config.context.clone(),
@@ -638,8 +643,8 @@ async fn start_admitted_listener(
         check_one_shot_scope(one, &config.authority, &config.decision_context.store_path)?;
         one.context.check_policy(current)?;
     }
-    if let Some((_, _, identity)) = &signed {
-        tls::verify_pin(&config.tls, &identity.cert_spki_sha256())?;
+    if let Some((_, _, listener)) = &signed {
+        tls::verify_pin(&config.tls, &listener.identity.cert_spki_sha256())?;
     }
     // Public PEM fields may have changed since preparation.
     let rustls_config = if signed.is_some() {
@@ -656,15 +661,13 @@ async fn start_admitted_listener(
     let operator_credentials =
         OperatorApprovalCredentialStore::new(config.authority.credentials_path().to_path_buf());
 
+    // The unsigned listener sets its origin once the socket is bound.
     let expected_origin: std::sync::Arc<str> = signed
         .as_ref()
-        .map_or_else(
-            || remote_origin::expected_https_origin(&config.rp_id, config.bind_addr.port()),
-            |(_, origin, _)| origin.as_str().to_owned(),
-        )
+        .map_or("", |(_, origin, _)| origin.as_str())
         .into();
     let mut state = RemoteServeState {
-        listener_identity: signed.as_ref().map(|(_, _, identity)| identity.clone()),
+        listener: signed.as_ref().map(|(_, _, listener)| listener.clone()),
         selected_nonce: config
             .one_shot
             .as_ref()
@@ -685,7 +688,7 @@ async fn start_admitted_listener(
     #[cfg(feature = "test-helpers")]
     let test_session = state.session.clone();
     let one_shot = config.one_shot.is_some();
-    let signed_router = if let Some((_, origin, identity)) = signed {
+    let signed_router = if let Some((_, origin, listener)) = signed {
         let mode = match config.one_shot {
             Some(one) => SignedOriginMode::OneShot(Box::new(one)),
             None => SignedOriginMode::Inbox {
@@ -699,7 +702,7 @@ async fn start_admitted_listener(
         };
         let consent = signed_origin_consent(
             mode,
-            identity,
+            listener.identity,
             origin.as_str(),
             std::sync::Arc::new(state.clone()),
         )
@@ -808,7 +811,7 @@ pub(crate) fn open_store(
 /// allowlist, body limits, tracing).
 ///
 /// Visible within the crate (not only this module) so tests can exercise the
-/// real, fully-layered response a browser receives — in particular the CSP
+/// real, fully-layered response a browser receives, in particular the CSP
 /// contract, which only the layer stack applied here enforces.
 pub(crate) fn build_router(
     state: RemoteServeState,
@@ -885,11 +888,11 @@ mod mainnet_presence_tests {
             Some(&fixture.authority()),
         )
         .unwrap();
-        let (current, origin, identity) = signed.unwrap();
-        assert!(same_security_profile(loaded.profile(), current.profile()));
+        let (current, origin, listener) = signed.unwrap();
+        assert!(loaded.profile() == current.profile());
         assert_eq!(origin.as_str(), SIGNED_ORIGIN);
-        assert_eq!(identity.cert_spki_sha256(), [7; 32]);
-        assert_eq!(identity.policy_digest(), current.policy().digest());
+        assert_eq!(listener.identity.cert_spki_sha256(), [7; 32]);
+        assert_eq!(listener.identity.policy_digest(), current.policy().digest());
         assert_eq!(current.policy().digest(), fixture.current_policy().digest());
     }
 
@@ -898,9 +901,9 @@ mod mainnet_presence_tests {
     fn security_identity_compares_counterparty_key() {
         let profile = security_profile();
         let mut other = profile.clone();
-        assert!(same_security_profile(&profile, &other));
+        assert!(profile == other);
         other.counterparty_cache_key_id.account = "foreign".into();
-        assert!(!same_security_profile(&profile, &other));
+        assert!(profile != other);
     }
 
     #[tokio::test]
@@ -947,8 +950,11 @@ mod mainnet_presence_tests {
         );
         assert_eq!(config.rp_id, SIGNED_RP_ID);
         assert_eq!(config.tls.cert_pem, leaf.chain_pem().as_bytes());
-        assert!(same_security_profile(loaded.profile(), fixture.profile()));
-        assert_eq!(signed.as_ref().unwrap().2.cert_spki_sha256(), leaf.pin);
+        assert!(loaded.profile() == fixture.profile());
+        assert_eq!(
+            signed.as_ref().unwrap().2.identity.cert_spki_sha256(),
+            leaf.pin
+        );
         // A later profile edit cannot replace the admitted configuration. Stop
         // at the TLS check to exercise this boundary without opening a socket.
         let mut changed = fixture.profile().clone();
@@ -1012,7 +1018,7 @@ mod mainnet_presence_tests {
             let mut other = original.clone();
             other[field] = value;
             let other = serde_json::from_value(other).unwrap();
-            assert!(!same_security_profile(&profile, &other), "{field}");
+            assert!(profile != other, "{field}");
         }
     }
 
@@ -1178,7 +1184,7 @@ mod mainnet_presence_tests {
         other.pool_master_key_id = Some(stellar_agent_core::profile::schema::KeyringEntryRef::new(
             "pool", "foreign",
         ));
-        assert!(!same_security_profile(&profile, &other));
+        assert!(profile != other);
     }
 
     #[test]
@@ -1203,11 +1209,11 @@ mod mainnet_presence_tests {
             let mut other = original.clone();
             other["remote_approval"][field] = value;
             let other = serde_json::from_value(other).unwrap();
-            assert!(!same_security_profile(&profile, &other), "{field}");
+            assert!(profile != other, "{field}");
         }
         let mut other = profile.clone();
         other.remote_approval = None;
-        assert!(!same_security_profile(&profile, &other));
+        assert!(profile != other);
     }
 
     #[test]
@@ -1239,7 +1245,7 @@ mod mainnet_presence_tests {
                 _ => other[field]["service"] = serde_json::json!("foreign"),
             }
             let other = serde_json::from_value(other).unwrap();
-            assert!(!same_security_profile(&profile, &other), "{field}");
+            assert!(profile != other, "{field}");
         }
     }
 

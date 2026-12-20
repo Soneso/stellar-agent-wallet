@@ -5,14 +5,8 @@
   var button = document.getElementById('revoke-btn');
   var result = document.getElementById('revoke-result');
   var busy = false;
-  function decode(value) {
-    return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), function (c) { return c.charCodeAt(0); });
-  }
-  function encode(value) {
-    var text = '';
-    new Uint8Array(value).forEach(function (byte) { text += String.fromCharCode(byte); });
-    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
+  var decode = stellarAgentApproval.b64urlDecode;
+  var encode = stellarAgentApproval.b64urlEncode;
   async function post(action, body) {
     var headers = { 'Content-Type': 'application/json', 'X-Stellar-Approval-CSRF': data.csrf };
     if (!data.signed_origin) {

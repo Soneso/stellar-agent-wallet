@@ -149,15 +149,6 @@ impl Mode {
         }
     }
 
-    /// The page the ceremony's bootstrap lands on, or `None` for the inbox,
-    /// whose bootstrap route lands on `/inbox`.
-    fn destination(&self) -> Option<String> {
-        match self {
-            Self::Inbox(_) => None,
-            Self::OneShot { nonce, .. } => Some(one_shot_destination(nonce)),
-        }
-    }
-
     fn page_mode(&self) -> ConsentPageMode {
         match self {
             Self::Inbox(_) => ConsentPageMode::Inbox,
@@ -165,6 +156,11 @@ impl Mode {
         }
     }
 }
+
+/// Most outstanding presence challenges a listener holds across its sessions
+/// and entries, a fixed memory bound of this listener; a further mint for a
+/// new session and entry refuses.
+const MAX_OUTSTANDING_CHALLENGES: usize = 128;
 
 /// The consent page a ceremony's bootstrap lands on: the detail page of its
 /// one entry, `/approval/{nonce}`.
@@ -339,11 +335,10 @@ impl<G: ConsentSessionGate> PresenceState<G> {
 
     /// The pending store and the current policy, read before the store opens:
     /// through `admission` when the request holds one, otherwise by a load
-    /// that advances the pin when `advance` is set.
+    /// that advances the pin and refuses a signed listener's stale policy.
     fn snapshot(
         &self,
         nonce: &str,
-        advance: bool,
         admission: Option<&PolicyAdmission>,
     ) -> Result<
         (
@@ -358,8 +353,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         }
         let current = match admission {
             Some(admission) => self.authority.load_admitted(admission)?,
-            None if advance => self.authority.load_current()?,
-            None => self.authority.load_current_compare_only()?,
+            None => self.authority.load_current()?,
         };
         self.context.check_policy(&current)?;
         if matches!(self.site, Site::Loopback)
@@ -370,7 +364,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         {
             return Err(failure(Failure::OriginSignedRemote));
         }
-        if advance
+        if admission.is_none()
             && let Site::Signed(listener) = &self.site
             && (listener.policy_digest() != current.policy().digest()
                 || current
@@ -390,13 +384,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         // chain or policy; the chain and policy clause holds the same for a
         // one-shot intent, which no lookup checked.
         if let Some(entry) = store.get(nonce)
-            && ((entry.subject_kind
-                == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
-                != intent.is_some()
-                || intent.as_ref().is_some_and(|intent| {
-                    intent.base().chain_id() != self.context.chain_id
-                        || *intent.base().policy_digest() != current.policy().digest()
-                }))
+            && !intent_in_scope(entry, intent.as_ref(), &self.context, &current)
         {
             return Err(failure(Failure::PresenceChanged));
         }
@@ -410,28 +398,6 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             DEFAULT_RETRY_BACKOFF,
         )
         .map_err(|_| failure(Failure::PresenceUnavailable))
-    }
-
-    /// The entry `nonce` while it still awaits a decision: unknown, expired,
-    /// attested, rejected and spent entries refuse with their entry
-    /// failures, which the consent routes answer as the inbox does.
-    fn live_entry(
-        &self,
-        store: &PendingApprovalStore,
-        nonce: &str,
-    ) -> Result<PendingApproval, WalletError> {
-        let uid =
-            process_uid_for_attestation().map_err(|_| failure(Failure::PresenceUnavailable))?;
-        let entry = load_and_validate_entry(store, nonce, &ApproverIdentity::OsUid(uid), &[])?;
-        match entry.kind {
-            ApprovalKind::Rejected { .. } => Err(failure(Failure::Rejected {
-                detail: "this pending approval was rejected".to_owned(),
-            })),
-            ApprovalKind::Consumed { .. } => Err(failure(Failure::Consumed {
-                detail: "this approval was already spent on a submission".to_owned(),
-            })),
-            _ => Ok(entry),
-        }
     }
 
     /// The refusal `error` of an inbox assertion for `nonce`. An assertion
@@ -451,7 +417,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         if error.code() != "approval.presence_consumed" {
             return error;
         }
-        let Ok((store, current, _)) = self.snapshot(nonce, false, Some(&admission)) else {
+        let Ok((store, current, _)) = self.snapshot(nonce, Some(&admission)) else {
             return error;
         };
         if !store.get(nonce).is_some_and(|entry| {
@@ -532,11 +498,13 @@ impl<G: ConsentSessionGate> PresenceState<G> {
                 view,
                 &self.context,
                 &csrf,
-                "",
                 attestation,
                 None,
                 &self.identity,
-                false,
+                crate::templates::DetailSurface::Loopback {
+                    activity_csrf_hex: "",
+                    decisions: false,
+                },
             ),
         };
         Html(html).into_response()
@@ -712,6 +680,7 @@ where
         token.to_hex()
     );
     let (sender, completion) = oneshot::channel();
+    let destination = one_shot_destination(&config.entry.approval_nonce);
     let state = Arc::new(PresenceState {
         auth: Arc::new(Mutex::new(AuthState::new(
             token,
@@ -734,7 +703,7 @@ where
     let router = routes(state.clone())
         .route(
             "/bootstrap/{token}",
-            get(bootstrap).with_state(state.clone()),
+            get(bootstrap).with_state((state.clone(), destination)),
         )
         .route(
             "/approval/{nonce}",
@@ -773,9 +742,43 @@ fn check_presented<G: ConsentSessionGate>(
     presented: &PendingApproval,
 ) -> Result<(), ServeStartError> {
     let (store, current, intent) = state
-        .snapshot(&presented.approval_nonce, true, None)
+        .snapshot(&presented.approval_nonce, None)
         .map_err(|error| start_refusal(&error))?;
     check_presented_entry(&state.context, &store, &current, presented, intent.as_ref())
+}
+
+/// The entry `nonce` while it still awaits a decision: unknown, expired,
+/// attested, rejected and spent entries refuse with their entry failures,
+/// which the consent routes answer as the inbox does.
+fn live_entry(store: &PendingApprovalStore, nonce: &str) -> Result<PendingApproval, WalletError> {
+    let uid = process_uid_for_attestation().map_err(|_| failure(Failure::PresenceUnavailable))?;
+    let entry = load_and_validate_entry(store, nonce, &ApproverIdentity::OsUid(uid), &[])?;
+    match entry.kind {
+        ApprovalKind::Rejected { .. } => Err(failure(Failure::Rejected {
+            detail: "this pending approval was rejected".to_owned(),
+        })),
+        ApprovalKind::Consumed { .. } => Err(failure(Failure::Consumed {
+            detail: "this approval was already spent on a submission".to_owned(),
+        })),
+        _ => Ok(entry),
+    }
+}
+
+/// Whether `intent` is the scope of `entry`: an intent-digest entry has an
+/// intent of the chain of `context` and of the `current` policy, and any
+/// other entry has none.
+fn intent_in_scope(
+    entry: &PendingApproval,
+    intent: Option<&ClassicIntent>,
+    context: &ApprovalContext,
+    current: &CurrentMainnetApprovalPolicy,
+) -> bool {
+    (entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
+        == intent.is_some()
+        && intent.is_none_or(|intent| {
+            intent.base().chain_id() == context.chain_id
+                && *intent.base().policy_digest() == current.policy().digest()
+        })
 }
 
 fn check_presented_entry(
@@ -785,25 +788,9 @@ fn check_presented_entry(
     presented: &PendingApproval,
     intent: Option<&ClassicIntent>,
 ) -> Result<(), ServeStartError> {
-    let uid = process_uid_for_attestation()
-        .map_err(|_| ServeStartError::Presence(PresenceStartRefusal::Unavailable))?;
-    let entry = load_and_validate_entry(
-        store,
-        &presented.approval_nonce,
-        &ApproverIdentity::OsUid(uid),
-        &[],
-    )
-    .map_err(|error| start_refusal(&error))?;
-    if matches!(
-        entry.kind,
-        ApprovalKind::Rejected { .. } | ApprovalKind::Consumed { .. }
-    ) || (entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
-        != intent.is_some()
-        || intent.is_some_and(|intent| {
-            intent.base().chain_id() != context.chain_id
-                || *intent.base().policy_digest() != current.policy().digest()
-        })
-    {
+    let entry =
+        live_entry(store, &presented.approval_nonce).map_err(|error| start_refusal(&error))?;
+    if !intent_in_scope(&entry, intent, context, current) {
         return Err(ServeStartError::Presence(PresenceStartRefusal::Changed));
     }
     let binding = context.binding();
@@ -921,6 +908,7 @@ pub fn signed_origin_consent<G: ConsentSessionGate>(
                 .ok_or(ServeStartError::Presence(
                     PresenceStartRefusal::PolicyUnavailable,
                 ))?;
+            let decisions = Arc::clone(&context);
             let state = Arc::new(PresenceState {
                 auth: gate,
                 context: context.context.clone(),
@@ -935,11 +923,11 @@ pub fn signed_origin_consent<G: ConsentSessionGate>(
             let router = signed_origin_routes(state.clone())
                 .route(
                     "/approval/{nonce}/revoke",
-                    post(signed_revoke::<G>).with_state(state.clone()),
+                    post(signed_revoke::<G>).with_state((state.clone(), decisions.clone())),
                 )
                 .route(
                     "/approval/{nonce}/reject",
-                    post(signed_reject::<G>).with_state(state),
+                    post(signed_reject::<G>).with_state((state, decisions)),
                 );
             Ok(SignedOriginConsent {
                 router,
@@ -988,15 +976,12 @@ fn signed_origin_routes<G: ConsentSessionGate>(state: Arc<PresenceState<G>>) -> 
         .route("/approval/{nonce}", get(detail_get::<G>).with_state(state))
 }
 
-pub(crate) fn layers(router: Router, address: SocketAddr) -> Router {
-    router.layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<axum::body::Body>| {
-        tracing::info_span!("mainnet_presence_request", method = %request.method(), path = stellar_agent_loopback_http::request_trace::route_label(request))
-    }))
-        .layer(axum::extract::DefaultBodyLimit::max(crate::BODY_LIMIT_BYTES))
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(crate::BODY_LIMIT_BYTES))
-        .layer(crate::OriginHeaderAllowlistLayer::new(address))
-        .layer(crate::SecurityHeadersLayer::new())
-        .layer(crate::HostHeaderAllowlistLayer::new(address))
+fn layers(router: Router, address: SocketAddr) -> Router {
+    crate::loopback_layers(
+        router,
+        address,
+        |request| tracing::info_span!("mainnet_presence_request", method = %request.method(), path = stellar_agent_loopback_http::request_trace::route_label(request)),
+    )
 }
 
 pub(crate) fn routes<G: ConsentSessionGate>(state: Arc<PresenceState<G>>) -> Router {
@@ -1039,7 +1024,7 @@ fn session_again<G: ConsentSessionGate>(
 /// that cannot be read or stays busy. A failure that is not a presence refusal is a
 /// server error.
 #[must_use]
-pub fn refusal_status(failure: &Failure) -> StatusCode {
+fn refusal_status(failure: &Failure) -> StatusCode {
     match failure {
         Failure::PresenceRequired
         | Failure::PresenceInvalid
@@ -1058,8 +1043,12 @@ pub fn refusal_status(failure: &Failure) -> StatusCode {
     }
 }
 
-/// The HTTP status of the presence refusal whose stable code is `code`, as
-/// [`refusal_status`] answers for the failure carrying that code.
+/// The HTTP status of the presence refusal whose stable code is `code`.
+///
+/// Returns 403 for a refusal no retry of the same request can overcome, 409
+/// for a challenge or entry that changed or ended, 503 for an authority or
+/// store that cannot be read or stays busy, and 500 for any code that does
+/// not name a presence refusal.
 #[must_use]
 pub fn refusal_status_of_code(code: &str) -> StatusCode {
     crate::decision::presence_refusal_failure(code)
@@ -1078,23 +1067,36 @@ fn error_response(error: &WalletError) -> Response {
     )
 }
 
-async fn bootstrap(State(state): State<Arc<PresenceState>>, Path(token): Path<String>) -> Response {
-    let Some(destination) = state.mode.destination() else {
+/// `GET /bootstrap/{token}` of a ceremony, landing on its `destination`.
+async fn bootstrap(
+    State((state, destination)): State<(Arc<PresenceState>, String)>,
+    Path(token): Path<String>,
+) -> Response {
+    let Ok(auth) = state.auth.lock() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(mut auth) = state.auth.lock() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    bootstrap_exchange(auth, &token, &destination)
+}
+
+/// Exchanges the bootstrap `token` that `auth` holds for a session and
+/// answers the bootstrap page landing on `destination` with the session
+/// cookie, or a bare `404` for any other token.
+pub(crate) fn bootstrap_exchange(
+    mut auth: std::sync::MutexGuard<'_, AuthState>,
+    token: &str,
+    destination: &str,
+) -> Response {
     let now = auth.now();
-    let Some(session) = auth.exchange_bootstrap(&token, now) else {
+    let Some(session) = auth.exchange_bootstrap(token, now) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let cookie = auth.set_cookie_value(&session);
+    let purpose = auth.purpose();
     drop(auth);
     let html = crate::templates::render_session_bootstrap_destination(
         &session.session_proof.to_hex(),
-        state.mode.purpose(),
-        &destination,
+        purpose,
+        destination,
     );
     ([(header::SET_COOKIE, cookie)], Html(html)).into_response()
 }
@@ -1123,15 +1125,14 @@ pub(crate) fn detail<G: ConsentSessionGate>(
     session: &G::Session,
     nonce: &str,
 ) -> Response {
-    match render_detail(state, session, nonce, None) {
+    match render_detail(state, session, nonce) {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
 }
 
-/// The detail page of `nonce`, showing `intent` in place of the envelope
-/// summary when one is given. An absent `intent` falls back to the
-/// authenticated stored intent the snapshot reads.
+/// The detail page of `nonce`, showing the authenticated stored intent the
+/// snapshot reads, when there is one, in place of the envelope summary.
 ///
 /// The island carries the consent view digest of the entry with that
 /// intent, [`mainnet_intent_consent_view_digest`], so the page stands for
@@ -1140,7 +1141,6 @@ fn render_detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
     nonce: &str,
-    intent: Option<&ClassicIntent>,
 ) -> Result<Response, WalletError> {
     if !state.mode.serves(nonce) {
         return Err(failure(Failure::PresenceChanged));
@@ -1149,8 +1149,8 @@ fn render_detail<G: ConsentSessionGate>(
     // the pending store.
     let admission = state.authority.admit()?;
     let key = state.reshow_key(nonce, &admission)?;
-    let (store, current, stored_intent) = state.snapshot(nonce, false, Some(&admission))?;
-    let intent = intent.or(stored_intent.as_ref());
+    let (store, current, stored_intent) = state.snapshot(nonce, Some(&admission))?;
+    let intent = stored_intent.as_ref();
     let Some(view) = store
         .snapshot(now_ms()?)
         .into_iter()
@@ -1159,7 +1159,10 @@ fn render_detail<G: ConsentSessionGate>(
         drop(store);
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(render_not_found_page(&state.identity)),
+            Html(render_not_found_page(
+                &state.identity,
+                stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK,
+            )),
         )
             .into_response());
     };
@@ -1223,7 +1226,7 @@ fn render_detail<G: ConsentSessionGate>(
         drop(store);
         return Ok(state.settled_page(&view, session, None));
     }
-    let consent = state.live_entry(&store, nonce).and_then(|entry| {
+    let consent = live_entry(&store, nonce).and_then(|entry| {
         let digest = mainnet_intent_consent_view_digest(
             &entry,
             &state.context.binding(),
@@ -1276,13 +1279,14 @@ fn render_detail<G: ConsentSessionGate>(
 }
 
 async fn signed_revoke<G: ConsentSessionGate>(
-    State(state): State<Arc<PresenceState<G>>>,
+    State((state, context)): State<(Arc<PresenceState<G>>, Arc<DecisionContext>)>,
     headers: HeaderMap,
     Path(nonce): Path<String>,
     body: Bytes,
 ) -> Response {
     signed_action(
         &state,
+        &context,
         &headers,
         nonce,
         &body,
@@ -1291,8 +1295,9 @@ async fn signed_revoke<G: ConsentSessionGate>(
     )
 }
 
-/// Applies `decision` for `nonce` after the session, its per-nonce CSRF and
-/// a fresh action assertion verify on the signed-origin inbox.
+/// Applies `decision` for `nonce` in the inbox `context` after the session,
+/// its per-nonce CSRF and a fresh action assertion verify on the
+/// signed-origin inbox.
 ///
 /// The gate takes the admission `admit` makes after its cookie and CSRF
 /// checks and before the challenge is consumed, so a busy lock answers
@@ -1301,6 +1306,7 @@ async fn signed_revoke<G: ConsentSessionGate>(
 /// revocation takes it exclusively, so its durable write needs no lock.
 fn signed_action<G: ConsentSessionGate>(
     state: &PresenceState<G>,
+    context: &DecisionContext,
     headers: &HeaderMap,
     nonce: String,
     body: &[u8],
@@ -1317,9 +1323,6 @@ fn signed_action<G: ConsentSessionGate>(
         Err(response) => return response,
     };
     let result = (|| {
-        let Mode::Inbox(context) = &state.mode else {
-            return Err(failure(Failure::PresenceChanged));
-        };
         let (presence, _) = verified_presence(state, &session, &nonce, body, &admission)?;
         state.discard(&nonce);
         Ok(outcome_to_response(apply_admitted_decision(
@@ -1347,7 +1350,7 @@ async fn revoke_style<G: ConsentSessionGate>(
     headers: HeaderMap,
 ) -> Response {
     session_asset(
-        &state,
+        &*state.auth,
         &headers,
         "text/css; charset=utf-8",
         crate::web::REVOKE_CSS,
@@ -1454,8 +1457,8 @@ async fn challenge<G: ConsentSessionGate>(
         let session = session_again(state.auth.as_ref(), &headers)?;
         let request: PresenceChallengeRequest =
             serde_json::from_slice(&body).map_err(|_| failure(Failure::PresenceChanged))?;
-        let (store, current, intent) = state.snapshot(&nonce, true, None)?;
-        let entry = state.live_entry(&store, &nonce)?;
+        let (store, current, intent) = state.snapshot(&nonce, None)?;
+        let entry = live_entry(&store, &nonce)?;
         if let Mode::Inbox(context) = &state.mode {
             crate::decision::precheck_consent(context, &entry)?;
         }
@@ -1507,7 +1510,7 @@ async fn challenge<G: ConsentSessionGate>(
             .map_err(|_| failure(Failure::PresenceUnavailable))?;
         challenges.retain(|_, challenge| challenge.pending.is_live(now, instant));
         let key = (state.auth.session_key(&session), nonce);
-        if challenges.len() >= 128 && !challenges.contains_key(&key) {
+        if challenges.len() >= MAX_OUTSTANDING_CHALLENGES && !challenges.contains_key(&key) {
             return Err(failure(Failure::PresenceUnavailable));
         }
         challenges.insert(
@@ -1612,8 +1615,8 @@ async fn assertion<G: ConsentSessionGate>(
                 Ok(verified) => verified,
                 Err(error) => return Err(state.recover_consumed(&nonce, admission, error)),
             };
-        let (store, current, intent) = state.snapshot(&nonce, false, Some(&admission))?;
-        let entry = state.live_entry(&store, &nonce)?;
+        let (store, current, intent) = state.snapshot(&nonce, Some(&admission))?;
+        let entry = live_entry(&store, &nonce)?;
         if hex::encode(mainnet_intent_consent_view_digest(
             &entry,
             &state.context.binding(),
@@ -1742,13 +1745,14 @@ async fn cancel<G: ConsentSessionGate>(
 /// A request without a verified assertion refuses and leaves the entry pending.
 /// A verified rejection drops every outstanding challenge for the entry.
 async fn signed_reject<G: ConsentSessionGate>(
-    State(state): State<Arc<PresenceState<G>>>,
+    State((state, context)): State<(Arc<PresenceState<G>>, Arc<DecisionContext>)>,
     headers: HeaderMap,
     Path(nonce): Path<String>,
     body: Bytes,
 ) -> Response {
     signed_action(
         &state,
+        &context,
         &headers,
         nonce,
         &body,
@@ -1774,21 +1778,22 @@ fn session_script<G: ConsentSessionGate>(
     source: &'static [u8],
 ) -> Response {
     session_asset(
-        state,
+        &*state.auth,
         headers,
         "application/javascript; charset=utf-8",
         source,
     )
 }
 
-/// Serves `source` with `content_type` to a request that holds a session.
-fn session_asset<G: ConsentSessionGate>(
-    state: &PresenceState<G>,
+/// Serves `source` with `content_type` to a request that holds a session of
+/// `gate`.
+pub(crate) fn session_asset<G: ConsentSessionGate>(
+    gate: &G,
     headers: &HeaderMap,
     content_type: &'static str,
     source: &'static [u8],
 ) -> Response {
-    if let Err(response) = state.auth.session(headers) {
+    if let Err(response) = gate.session(headers) {
         return response;
     }
     ([(header::CONTENT_TYPE, content_type)], source).into_response()

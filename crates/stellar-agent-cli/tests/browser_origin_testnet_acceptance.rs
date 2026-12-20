@@ -706,7 +706,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 }
                 click_selector(page, "#enroll-btn").await?;
                 let staged = enrollment
-                    .await_completion(STEP_TIMEOUT)
+                    .await_completion_until(Instant::now() + STEP_TIMEOUT)
                     .await
                     .map_err(|_| refused("local_enrollment", "registration_failed"))?;
                 wait_text_contains(page, "status", "Awaiting confirmation").await?;

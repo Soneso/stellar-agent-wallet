@@ -6,9 +6,9 @@
 //! A third, [`SESSION_BOOTSTRAP_JS`], runs only on the page the bootstrap
 //! exchange returns, on this server and on the operator-enrollment server.
 //!
-//! The split is a single-source-of-truth boundary, not a size optimisation.
-//! [`APP_SHARED_JS`] renders an approval — the row markup, the kind labels, the
-//! amount and timestamp formatting, the decision-result panel — and
+//! The split is a single-source-of-truth boundary, not a size optimization.
+//! [`APP_SHARED_JS`] renders an approval (the row markup, the kind labels, the
+//! amount and timestamp formatting, the decision-result panel), and
 //! `stellar-agent-approval-remote` serves THESE bytes for its own
 //! `/static/app-shared.js`, so the two approval surfaces cannot show the same
 //! entry differently. [`APP_JS`] holds only what is specific to this loopback

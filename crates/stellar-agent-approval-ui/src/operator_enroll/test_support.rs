@@ -24,7 +24,7 @@ use stellar_agent_core::approval::webauthn_registration::COSE_ALG_ES256;
 
 use super::EnrollmentPurpose;
 use super::confirmation::enrollment_confirmation_code;
-use super::registration::{EnrollCredentialRequest, REGISTRATION_RP_ID};
+use super::registration::{CHALLENGE_BYTES, EnrollCredentialRequest, REGISTRATION_RP_ID};
 
 /// A minimal CBOR encoder for building registration fixtures, including
 /// malformed ones. Every head it writes uses the shortest encoding.
@@ -176,7 +176,7 @@ impl SoftwareRegistrar {
     /// A builder for this registrar's response to `challenge` at `origin`,
     /// valid until a setter changes it.
     #[must_use]
-    pub fn builder(&self, challenge: &[u8; 32], origin: &str) -> RegistrationBuilder {
+    pub fn builder(&self, challenge: &[u8; CHALLENGE_BYTES], origin: &str) -> RegistrationBuilder {
         RegistrationBuilder {
             challenge: *challenge,
             origin: origin.to_owned(),
@@ -208,7 +208,7 @@ impl SoftwareRegistrar {
 /// part, so a test changes exactly the field it is about.
 #[derive(Clone)]
 pub struct RegistrationBuilder {
-    challenge: [u8; 32],
+    challenge: [u8; CHALLENGE_BYTES],
     origin: String,
     client_type: String,
     cross_origin: Option<bool>,
@@ -238,7 +238,7 @@ impl RegistrationBuilder {
 
     /// Sets the challenge `clientDataJSON` carries.
     #[must_use]
-    pub fn challenge(mut self, value: &[u8; 32]) -> Self {
+    pub fn challenge(mut self, value: &[u8; CHALLENGE_BYTES]) -> Self {
         self.challenge = *value;
         self
     }
@@ -731,7 +731,7 @@ impl EnrollmentClient {
         label: &str,
     ) -> std::io::Result<(HttpReply, RegistrationBuilder)> {
         let reply = self.challenge().await?;
-        let challenge: [u8; 32] = reply.json()["challenge"]
+        let challenge: [u8; CHALLENGE_BYTES] = reply.json()["challenge"]
             .as_str()
             .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
             .and_then(|bytes| bytes.try_into().ok())

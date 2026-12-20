@@ -18,24 +18,24 @@ use rand_core::{OsRng, RngCore as _};
 use subtle::ConstantTimeEq as _;
 
 /// The number of decimal digits of an enrollment code.
-pub(crate) const CODE_DIGITS: usize = 8;
+pub(super) const CODE_DIGITS: usize = 8;
 
 /// The longest lifetime of an enrollment code.
-pub(crate) const CODE_LIFETIME_MAX: Duration = Duration::from_secs(600);
+const CODE_LIFETIME_MAX: Duration = Duration::from_secs(600);
 
 /// The number of wrong codes an enrollment code tolerates. The attempt
 /// after the last tolerated wrong code exhausts it.
-pub(crate) const CODE_ATTEMPTS: u32 = 5;
+const CODE_ATTEMPTS: u32 = 5;
 
 /// The lifetime of the code of a ceremony with `timeout`.
 #[must_use]
-pub(crate) fn code_lifetime(timeout: Duration) -> Duration {
+pub(super) fn code_lifetime(timeout: Duration) -> Duration {
     timeout.min(CODE_LIFETIME_MAX)
 }
 
 /// The answer to one submitted code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CodeAttempt {
+pub(super) enum CodeAttempt {
     /// The code matches; it is now spent.
     Accepted,
     /// The code does not match, or the code is already spent.
@@ -49,7 +49,7 @@ pub(crate) enum CodeAttempt {
 /// One enrollment code and its attempt count.
 ///
 /// `Debug` redacts the digits, so no log line or debug output carries them.
-pub(crate) struct EnrollmentCode {
+pub(super) struct EnrollmentCode {
     digits: [u8; CODE_DIGITS],
     expires_at: Instant,
     wrong: u32,
@@ -59,7 +59,7 @@ pub(crate) struct EnrollmentCode {
 impl EnrollmentCode {
     /// A fresh code from the OS random source, valid from `now` for
     /// `lifetime`.
-    pub(crate) fn generate(now: Instant, lifetime: Duration) -> Self {
+    pub(super) fn generate(now: Instant, lifetime: Duration) -> Self {
         let mut digits = [0u8; CODE_DIGITS];
         for digit in &mut digits {
             *digit = b'0' + uniform_digit();
@@ -68,7 +68,7 @@ impl EnrollmentCode {
     }
 
     /// A code with the given ASCII digits and expiry.
-    pub(crate) fn from_digits(digits: [u8; CODE_DIGITS], expires_at: Instant) -> Self {
+    fn from_digits(digits: [u8; CODE_DIGITS], expires_at: Instant) -> Self {
         Self {
             digits,
             expires_at,
@@ -78,12 +78,12 @@ impl EnrollmentCode {
     }
 
     /// The digits, for the terminal.
-    pub(crate) fn digits(&self) -> &str {
+    pub(super) fn digits(&self) -> &str {
         std::str::from_utf8(&self.digits).unwrap_or_default()
     }
 
     /// When the code expires.
-    pub(crate) fn expires_at(&self) -> Instant {
+    pub(super) fn expires_at(&self) -> Instant {
         self.expires_at
     }
 
@@ -97,7 +97,7 @@ impl EnrollmentCode {
     ///
     /// Expiry comes first, then the attempt limit, then the comparison,
     /// which runs in constant time over the eight digits.
-    pub(crate) fn attempt(&mut self, submitted: &str, now: Instant) -> CodeAttempt {
+    pub(super) fn attempt(&mut self, submitted: &str, now: Instant) -> CodeAttempt {
         if now >= self.expires_at {
             return CodeAttempt::Expired;
         }

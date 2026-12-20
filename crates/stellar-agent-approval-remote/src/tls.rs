@@ -132,17 +132,6 @@ impl TlsProvisionError {
             source: e,
         }
     }
-
-    /// The approval failure this refusal reports, for a refusal that has
-    /// an approval code: [`ApprovalFailure::CertPinMismatch`] for
-    /// [`Self::CertPinMismatch`].
-    #[must_use]
-    pub fn approval_failure(&self) -> Option<ApprovalFailure> {
-        match self {
-            Self::CertPinMismatch => Some(ApprovalFailure::CertPinMismatch),
-            _ => None,
-        }
-    }
 }
 
 /// The configuration field that names a TLS file.
@@ -158,7 +147,7 @@ pub enum TlsFileField {
 impl TlsFileField {
     /// The field name.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::CertPath => "cert_path",
             Self::KeyPath => "key_path",
@@ -206,8 +195,8 @@ impl std::fmt::Display for TlsFileProblem {
 ///
 /// `Debug` is hand-implemented to redact `cert_pem` and `key_pem` (the key
 /// PEM is secret material; the cert PEM is not secret but is long and
-/// uninformative in a log line — the fingerprint already carries the useful
-/// summary).
+/// uninformative in a log line, and the fingerprint already carries the
+/// useful summary).
 pub struct ProvisionedTls {
     /// PEM-encoded certificate chain, leaf first.
     pub cert_pem: Vec<u8>,
@@ -390,7 +379,7 @@ pub async fn select_tls(
     Ok((tls, server))
 }
 
-pub(crate) async fn server_config(
+async fn server_config(
     tls: &ProvisionedTls,
 ) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
     axum_server::tls_rustls::RustlsConfig::from_pem(tls.cert_pem.clone(), tls.key_pem.clone())
@@ -632,7 +621,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsProvision
 
 /// Refuses to proceed if `key_path`'s Unix mode is looser than `0600`.
 ///
-/// A no-op on non-Unix platforms — Windows ACL enforcement is out of scope
+/// A no-op on non-Unix platforms: Windows ACL enforcement is out of scope
 /// for this check.
 fn enforce_key_permissions(key_path: &Path) -> Result<(), TlsProvisionError> {
     #[cfg(unix)]
@@ -665,9 +654,8 @@ fn fingerprint_from_pem(cert_pem: &[u8]) -> Result<String, TlsProvisionError> {
     Ok(hex_sha256(&der))
 }
 
-/// Minimal single-block PEM decoder (base64 body between `-----BEGIN
-/// CERTIFICATE-----` and `-----END CERTIFICATE-----`), avoiding a dependency
-/// on a general-purpose PEM crate for this one read path.
+/// Minimal single-block PEM decoder: the base64 body between the first
+/// `-----BEGIN CERTIFICATE-----` and the first `-----END CERTIFICATE-----`.
 fn pem_decode_first_block(pem_str: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let start = pem_str.find("-----BEGIN CERTIFICATE-----")?;
@@ -685,8 +673,7 @@ fn pem_decode_first_block(pem_str: &str) -> Option<Vec<u8>> {
 
 /// Lowercase-hex SHA-256 of `bytes`.
 fn hex_sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -1045,7 +1032,7 @@ mod tests {
                 let (cert_path, key_path) = write_pair(dir.path(), &pem, &served.key_pem);
                 let error = load_pinned(&cert_path, &key_path, &signed.pin).unwrap_err();
                 assert!(matches!(error, TlsProvisionError::CertPinMismatch));
-                let failure = error.approval_failure().unwrap();
+                let failure = error.wallet_error();
                 assert_eq!(failure.code(), "approval.cert_pin_mismatch");
                 assert_eq!(
                     error.to_string(),
@@ -1154,7 +1141,10 @@ mod tests {
                         other => panic!("{field} {problem:?}: {other:?}"),
                     }
                     assert!(error.to_string().contains(field.as_str()), "{error}");
-                    assert!(error.approval_failure().is_none());
+                    assert_eq!(
+                        error.wallet_error().code(),
+                        "approve.remote_tls_unavailable"
+                    );
                 }
                 let (generated_cert, generated_key) = tls_file_paths("default").unwrap();
                 assert!(generated_cert.starts_with(home));

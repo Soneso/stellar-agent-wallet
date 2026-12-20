@@ -13,7 +13,7 @@
 //
 // This file carries no literal closing script tag, in a comment or anywhere
 // else. It is always served as its own resource, so one would be harmless
-// there — but it would silently truncate any tool that inlines these bytes
+// there, but it would silently truncate any tool that inlines these bytes
 // into a page.
 //
 // # The one global
@@ -41,8 +41,10 @@ var stellarAgentApproval = (function () {
   "use strict";
 
   var TEN_MINUTES_MS = 10 * 60 * 1000;
-  // Non-ASCII literals are written as escapes so the file stays reviewable
-  // in any editor and diffable byte-for-byte.
+  // Decimal places of a Stellar amount: one unit is 10^7 stroops.
+  var STROOP_DECIMALS = 7;
+  // Escaped forms of two non-ASCII characters; the row separators below also
+  // carry the middle dot as a literal character.
   var MIDDOT = "\u00B7";
   var CHEVRON = "\u203A";
 
@@ -75,11 +77,11 @@ var stellarAgentApproval = (function () {
     if (!/^[0-9]+$/.test(digits)) {
       return null;
     }
-    while (digits.length <= 7) {
+    while (digits.length <= STROOP_DECIMALS) {
       digits = "0" + digits;
     }
-    var whole = digits.slice(0, digits.length - 7);
-    var fraction = digits.slice(digits.length - 7);
+    var whole = digits.slice(0, digits.length - STROOP_DECIMALS);
+    var fraction = digits.slice(digits.length - STROOP_DECIMALS);
     return (negative ? "-" : "") + whole + "." + fraction;
   }
 
@@ -159,7 +161,7 @@ var stellarAgentApproval = (function () {
     );
   }
 
-  // "today" / "yesterday" / "tomorrow" for the neighbouring local days, and the
+  // "today" / "yesterday" / "tomorrow" for the neighboring local days, and the
   // ISO date otherwise: a bare clock time is ambiguous across a day boundary.
   function dayLabel(date, now) {
     var dayMs = 24 * 60 * 60 * 1000;
@@ -444,6 +446,10 @@ var stellarAgentApproval = (function () {
     }
   }
 
+  // How often a page re-runs refreshTimestamps, in milliseconds: once a
+  // second.
+  var TIMESTAMP_REFRESH_MS = 1000;
+
   // Renders a decision the server accepted: its status line and, when the
   // decision produced one, the attestation blob to hand to the commit tool.
   function renderResult(result, data) {
@@ -515,20 +521,30 @@ var stellarAgentApproval = (function () {
     document.documentElement.setAttribute("data-state", state);
   }
 
+  // The bytes of an unpadded base64url string, and the unpadded base64url
+  // string of a byte buffer: the form WebAuthn fields travel in.
+  function b64urlDecode(value) {
+    return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), function (c) {
+      return c.charCodeAt(0);
+    });
+  }
+
+  function b64urlEncode(value) {
+    var text = "";
+    new Uint8Array(value).forEach(function (byte) {
+      text += String.fromCharCode(byte);
+    });
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
   return {
+    b64urlDecode: b64urlDecode,
+    b64urlEncode: b64urlEncode,
     readIsland: readIsland,
-    stroopsToDecimal: stroopsToDecimal,
-    assetCode: assetCode,
-    amountText: amountText,
-    absoluteText: absoluteText,
-    remainingText: remainingText,
-    kindLabel: kindLabel,
-    headlineText: headlineText,
-    metaText: metaText,
-    approvalRow: approvalRow,
     renderInbox: renderInbox,
     subtitleText: subtitleText,
     refreshTimestamps: refreshTimestamps,
+    TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,
     renderRefusal: renderRefusal,
     setPageState: setPageState,

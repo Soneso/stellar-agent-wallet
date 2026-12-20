@@ -1,14 +1,12 @@
 //! `Origin`-header allowlist middleware for the remote-approval listener.
 //!
-//! Replaces the loopback `HostHeaderAllowlistLayer` /
-//! `OriginHeaderAllowlistLayer` pair from `stellar-agent-loopback-http`: those
-//! two layers assume a `127.0.0.1` / `localhost` bind, which does not apply
-//! once the listener is reachable from beyond loopback. This layer instead
-//! allows only `Origin: https://<rp_id>:<port>` — the exact TLS origin the
-//! WebAuthn ceremony's Relying Party ID is scoped to — on ALL methods
-//! (including `GET`), since every route here is part of the authenticated
-//! surface and there is no unauthenticated static-asset case to special-case
-//! the way the loopback bootstrap flow does.
+//! The remote-approval listener is reachable beyond loopback, so it does not
+//! use the loopback host and origin layers of `stellar-agent-loopback-http`.
+//! This layer allows only the listener's TLS origin (see
+//! [`expected_https_origin`]: `https://<rp_id>`, with `:<port>` unless the
+//! port is 443), the origin the WebAuthn Relying Party ID is scoped to. It
+//! checks every method (including `GET`) on every route, the unauthenticated
+//! login page and static scripts included.
 
 use std::{
     future::Future,
@@ -29,15 +27,14 @@ use tower::{Layer, Service};
 ///
 /// Browsers omit the port from both the `Origin` header and
 /// `clientDataJSON.origin` when it is the default port for the scheme (443
-/// for `https:`) — an expected-origin string that always includes `:443`
-/// would never match a real browser's request on that port. This is the
-/// single, startup-time construction of the expected origin; both the
+/// for `https:`), so the expected origin omits `:443` on that port. This is
+/// the single, startup-time construction of the expected origin; both the
 /// `Origin`-header layer ([`RemoteOriginAllowlistLayer`]) and the
 /// `clientDataJSON.origin` check (`crate::verify::verify_wire_assertion`)
 /// derive their expected value from this function so the two checks can
 /// never disagree.
 #[must_use]
-pub fn expected_https_origin(rp_id: &str, port: u16) -> String {
+pub(super) fn expected_https_origin(rp_id: &str, port: u16) -> String {
     if port == 443 {
         format!("https://{rp_id}")
     } else {
@@ -52,14 +49,13 @@ pub fn expected_https_origin(rp_id: &str, port: u16) -> String {
 /// `Origin` on plain navigations / same-origin GETs in some cases). The
 /// authoritative same-origin proof for the WebAuthn ceremonies is
 /// `crate::verify::verify_wire_assertion`'s comparison of the signed
-/// `clientDataJSON.origin` field against this same expected-origin string —
-/// that check runs on every login and per-action assertion regardless of
-/// what `Origin` header (if any) the request carried, so a request missing
-/// or spoofing this header cannot bypass it. This layer is
+/// `clientDataJSON.origin` field against this same expected-origin string.
+/// That check runs on every login and per-action assertion regardless of
+/// what `Origin` header (if any) the request carried. This layer is
 /// belt-and-suspenders hardening against a foreign page's cross-origin
 /// fetch, not the primary origin-binding mechanism.
 #[derive(Clone, Debug)]
-pub struct RemoteOriginAllowlistLayer {
+pub(super) struct RemoteOriginAllowlistLayer {
     expected_origin: String,
 }
 
@@ -67,7 +63,7 @@ impl RemoteOriginAllowlistLayer {
     /// Constructs a layer that allows only the expected origin for `rp_id`
     /// bound on `port` (see [`expected_https_origin`]).
     #[must_use]
-    pub fn new(rp_id: &str, port: u16) -> Self {
+    pub(super) fn new(rp_id: &str, port: u16) -> Self {
         Self {
             expected_origin: expected_https_origin(rp_id, port),
         }

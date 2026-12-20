@@ -32,7 +32,7 @@ use stellar_agent_core::approval::operator_credentials::{
 use crate::auth::{AuthState, OpaqueToken, SESSION_IDLE_TIMEOUT, SessionClock, SessionPurpose};
 
 use super::confirmation::StagedEnrollment;
-use super::registration::REGISTRATION_CHALLENGE_TTL;
+use super::registration::{CHALLENGE_BYTES, REGISTRATION_CHALLENGE_TTL};
 use super::test_support::{RegistrationBuilder, SoftwareRegistrar};
 use super::{Ceremony, OperatorEnrollState, build_router, expected_origin};
 
@@ -243,7 +243,7 @@ impl Harness {
 
     /// `POST /enroll/challenge` with the session's CSRF value and proof;
     /// returns the challenge it issued.
-    async fn challenge(&self, cookie: &str, csrf: &str) -> [u8; 32] {
+    async fn challenge(&self, cookie: &str, csrf: &str) -> [u8; CHALLENGE_BYTES] {
         let (status, body) = self
             .post("/enroll/challenge", Some(cookie), Some(csrf), json!({}))
             .await;
@@ -333,12 +333,12 @@ fn registrar(seed: u8) -> SoftwareRegistrar {
 
 /// The page's registration response from `registrar(seed)` over
 /// `challenge`.
-fn registration(seed: u8, challenge: &[u8; 32]) -> RegistrationBuilder {
+fn registration(seed: u8, challenge: &[u8; CHALLENGE_BYTES]) -> RegistrationBuilder {
     registrar(seed).builder(challenge, PAGE_ORIGIN)
 }
 
 /// A verified registration body over `challenge`.
-fn valid_body(seed: u8, challenge: &[u8; 32]) -> serde_json::Value {
+fn valid_body(seed: u8, challenge: &[u8; CHALLENGE_BYTES]) -> serde_json::Value {
     registration(seed, challenge).json()
 }
 
@@ -644,7 +644,7 @@ async fn post_label_oversized_is_rejected() {
     let (cookie, csrf) = h.establish_session().await;
     let challenge = h.challenge(&cookie, &csrf).await;
     let mut body = valid_body(9, &challenge);
-    body["label"] = json!("x".repeat(65));
+    body["label"] = json!("x".repeat(super::registration::MAX_LABEL_BYTES + 1));
     let (status, body) = h
         .post("/enroll/credential", Some(&cookie), Some(&csrf), body)
         .await;
@@ -691,7 +691,9 @@ async fn post_label_with_any_control_at_any_position_is_rejected() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let staged = h.staged().expect("the spaced label is staged");
     assert_eq!(
-        staged.with_deadline(std::time::Instant::now()).label(),
+        staged
+            .with_deadline::<super::RemoteOperatorEnrollment>(std::time::Instant::now())
+            .label(),
         "laptop"
     );
 }
@@ -730,7 +732,9 @@ async fn post_label_with_control_character_is_rejected() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let staged = h.staged().expect("the clean label is staged");
     assert_eq!(
-        staged.with_deadline(std::time::Instant::now()).label(),
+        staged
+            .with_deadline::<super::RemoteOperatorEnrollment>(std::time::Instant::now())
+            .label(),
         "laptop phone"
     );
 }
@@ -1522,7 +1526,7 @@ fn other_code(code: &str) -> String {
 async fn signed_enrollment_code_form_and_exchange() {
     let (router, ceremony) = signed();
     let code = ceremony.enrollment_code().to_owned();
-    assert_eq!(code.len(), 8);
+    assert_eq!(code.len(), super::enrollment_code::CODE_DIGITS);
 
     let (status, headers, form) = send(&router, "GET", "/enroll", &[], None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1813,22 +1817,36 @@ async fn raw_exchange(
 /// remaining time replaced by fixed names.
 async fn loopback_transcript(purpose: super::EnrollmentPurpose) -> String {
     let dir = TempDir::new().unwrap();
-    let handle = match purpose {
-        super::EnrollmentPurpose::RemoteOperator => super::start_operator_enroll_server(
-            dir.path().join("default.toml"),
-            "default",
-            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            Some("laptop".to_owned()),
-            PageIdentity::neutral(),
-        )
-        .await
-        .unwrap(),
-        super::EnrollmentPurpose::MainnetApproval => {
-            super::start_mainnet_approval_enroll("main".to_owned(), None, PageIdentity::neutral())
-                .await
-                .unwrap()
+    match purpose {
+        super::EnrollmentPurpose::RemoteOperator => {
+            let handle = super::start_operator_enroll_server(
+                dir.path().join("default.toml"),
+                "default",
+                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+                Some("laptop".to_owned()),
+                PageIdentity::neutral(),
+            )
+            .await
+            .unwrap();
+            handle_transcript(handle).await
         }
-    };
+        super::EnrollmentPurpose::MainnetApproval => {
+            let handle = super::start_mainnet_approval_enroll(
+                "main".to_owned(),
+                None,
+                PageIdentity::neutral(),
+            )
+            .await
+            .unwrap();
+            handle_transcript(handle).await
+        }
+    }
+}
+
+/// The loopback transcript of the ceremony behind `handle`.
+async fn handle_transcript<K: super::EnrollmentKind>(
+    handle: super::OperatorEnrollHandle<K>,
+) -> String {
     let addr = handle.local_addr();
     let token = handle.bootstrap_token_hex().to_owned();
     let mut transcript = format!("url {}\n", handle.enroll_url());
@@ -1903,13 +1921,13 @@ async fn loopback_enrollment_transcript_keeps_base_bytes() {
     for (purpose, expected, whole_name) in [
         (
             super::EnrollmentPurpose::RemoteOperator,
-            "bc088d4b85c679d9d7205548f9c034f2c0af046c83a205ab0b11ad370c15b6ad",
-            "69ef27d9f7d663e72cd41b91040abe54a1c6c05b3a12f1bb1713cc8e10cb1ebe",
+            "b3968450b0bdb61589fca9a6d43506441fc20c5d076d11f47916209fc9de333d",
+            "04a1a846b20ad004576dfbf4d2084512aa1165b87d50e3f4a3116409fe85f368",
         ),
         (
             super::EnrollmentPurpose::MainnetApproval,
-            "bf42b9391d4facf3772d553a49616ebbac42a837148f0c85fb647f2bd918d586",
-            "16b91857ac9a3b175491dc0cc1df5d4afc53ddc4d498facb197379827f0f3f2e",
+            "e7fbba0769d0bbecededcf0492caa4cb827045d8e588d97179121be20cb18229",
+            "ac9fb699b9d01bfbca86de0c451b06a1d02196bf6c6e4501d9a4b0c4a953b94b",
         ),
     ] {
         let transcript = loopback_transcript(purpose).await;

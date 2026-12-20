@@ -66,25 +66,24 @@ use stellar_agent_core::approval::webauthn_registration::{
     PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN,
 };
 
-use crate::auth::{
-    CSRF_HEADER_NAME, SessionState, compute_csrf, require_session_proof, verify_csrf,
-};
+use crate::auth::{CSRF_HEADER_NAME, compute_csrf, require_session_proof, verify_csrf};
+use crate::routes::require_session;
 use crate::templates::render_session_bootstrap_page;
 
 use super::confirmation::StagedEnrollment;
 use super::enrollment_code::CodeAttempt;
 use super::registration::{
-    EnrollCredentialRequest, OperatorRegistrationError, RegistrationChallenge,
+    CHALLENGE_BYTES, EnrollCredentialRequest, OperatorRegistrationError, RegistrationChallenge,
     VerifiedOperatorRegistration, normalized_label, verify_operator_registration,
 };
 use super::templates::{render_code_page, render_enroll_page};
 use super::web;
 use super::{Ceremony, CodePhase, OperatorEnrollState};
 
-/// The single logical action this server's per-session CSRF binds to. Unlike
-/// the approval-inbox server (one CSRF value per pending-approval nonce),
-/// this server has exactly one state-changing action, so a fixed nonce is
-/// sufficient.
+/// The fixed nonce this server's per-session CSRF value binds to. Unlike the
+/// approval-inbox server (one CSRF value per pending-approval nonce), every
+/// CSRF-gated POST route of the ceremony (`/enroll/challenge` and
+/// `/enroll/credential`) checks the value of this one nonce.
 const ENROLL_NONCE: &str = "operator-enroll";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -125,7 +124,7 @@ pub(super) fn build_signed_router() -> Router<Arc<OperatorEnrollState>> {
 // Auth boundary helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A bare `404 Not Found` with no body — the uniform auth-boundary posture.
+/// A bare `404 Not Found` with no body: the uniform auth-boundary posture.
 ///
 /// Absent / malformed / mismatched session, and an already-consumed or
 /// unrecognised bootstrap token, collapse to this so no route reveals that a
@@ -134,33 +133,11 @@ fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// Recovers the [`SessionState`] iff the request carries the cookie of a
-/// live, unexpired session.
-///
-/// Returns the session on success (with its per-run CSRF key), or a `404`
-/// response on an absent / malformed / mismatched cookie or an expired
-/// session. Never records activity.
-#[allow(
-    clippy::result_large_err,
-    reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection; boxing would only add an allocation on the reject path"
-)]
-fn require_session(
-    state: &OperatorEnrollState,
-    headers: &HeaderMap,
-) -> Result<SessionState, Response> {
-    let mut guard = match state.auth.lock() {
-        Ok(g) => g,
-        Err(poison) => poison.into_inner(),
-    };
-    let now = guard.now();
-    guard.require_session(headers, now).ok_or_else(not_found)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /bootstrap/{token}
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `GET /bootstrap/{token}` — one-time exchange of the bootstrap token for a
+/// `GET /bootstrap/{token}`: one-time exchange of the bootstrap token for a
 /// session.
 ///
 /// The success response sets the session cookie and returns the bootstrap
@@ -218,7 +195,7 @@ async fn session_bootstrap_js_get() -> Response {
 // GET /enroll
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `GET /enroll` — the interactive enrollment page.
+/// `GET /enroll`: the interactive enrollment page.
 ///
 /// Without a session a signed-origin ceremony renders the code form; a
 /// loopback ceremony answers `404`.
@@ -226,7 +203,7 @@ async fn enroll_page_get(
     State(state): State<Arc<OperatorEnrollState>>,
     headers: HeaderMap,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state.auth, &headers) {
         Ok(s) => s,
         Err(resp) => {
             if state.signed.is_some() {
@@ -348,12 +325,12 @@ async fn enroll_code_post(State(state): State<Arc<OperatorEnrollState>>, body: B
 // GET /static/operator-enroll.js
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `GET /static/operator-enroll.js` — the ceremony browser glue.
+/// `GET /static/operator-enroll.js`: the ceremony browser glue.
 async fn operator_enroll_js_get(
     State(state): State<Arc<OperatorEnrollState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_session(&state, &headers) {
+    if let Err(resp) = require_session(&state.auth, &headers) {
         return resp;
     }
     (
@@ -428,7 +405,7 @@ fn authorize_post(
     state: &OperatorEnrollState,
     headers: &HeaderMap,
 ) -> Result<std::time::Instant, Response> {
-    let session = require_session(state, headers)?;
+    let session = require_session(&state.auth, headers)?;
     let Some(submitted_hex) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
         return Err(csrf_invalid());
     };
@@ -534,7 +511,7 @@ fn verify_against_ceremony(
     expected_origin: &str,
     rp_id: &str,
     now: std::time::Instant,
-) -> Result<(VerifiedOperatorRegistration, [u8; 32]), OperatorRegistrationError> {
+) -> Result<(VerifiedOperatorRegistration, [u8; CHALLENGE_BYTES]), OperatorRegistrationError> {
     if ceremony.completion.is_none() {
         return Err(OperatorRegistrationError::AlreadyCompleted);
     }

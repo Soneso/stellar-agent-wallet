@@ -711,9 +711,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_required"`.
-    #[error(
-        "Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page."
-    )]
+    #[error("{}", Self::PRESENCE_REQUIRED)]
     PresenceRequired,
     /// A mainnet presence assertion is malformed, names a credential the
     /// signed policy does not list, or fails a signature, challenge, origin
@@ -722,7 +720,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_invalid"`.
-    #[error("The mainnet presence assertion is invalid; start a new approval ceremony.")]
+    #[error("{}", Self::PRESENCE_INVALID)]
     PresenceInvalid,
     /// The consent details a page renders differ from the current entry or
     /// policy: when a mainnet challenge is requested or its assertion
@@ -733,7 +731,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_changed"`.
-    #[error("The consent details have changed; reload the approval page and review them again.")]
+    #[error("{}", Self::PRESENCE_CHANGED)]
     PresenceChanged,
     /// The presence challenge's deadline has passed on either clock, or the
     /// wall clock moved before its issue time.
@@ -741,16 +739,14 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_expired"`.
-    #[error("The mainnet presence challenge has expired; start a new approval ceremony.")]
+    #[error("{}", Self::PRESENCE_EXPIRED)]
     PresenceExpired,
     /// No outstanding presence challenge matches the request.
     ///
     /// # Wire code
     ///
     /// `"approval.presence_consumed"`.
-    #[error(
-        "The mainnet presence challenge is unavailable or already used; start a new approval ceremony."
-    )]
+    #[error("{}", Self::PRESENCE_CONSUMED)]
     PresenceConsumed,
     /// The current owner-signed mainnet approval policy cannot be loaded and
     /// verified, lists no approval credential, or differs from the policy the
@@ -759,9 +755,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_policy_unavailable"`.
-    #[error(
-        "The current owner-signed mainnet approval policy cannot be verified; restore a valid policy and start a new approval ceremony."
-    )]
+    #[error("{}", Self::PRESENCE_POLICY_UNAVAILABLE)]
     PresencePolicyUnavailable,
     /// The policy-state lock that the current owner-signed mainnet approval
     /// policy load requires stays busy through the final retry. The pin
@@ -770,9 +764,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_policy_busy"`.
-    #[error(
-        "The owner-signed mainnet approval policy is in use by another request; retry the request."
-    )]
+    #[error("{}", Self::PRESENCE_POLICY_BUSY)]
     PresencePolicyBusy,
     /// A signed-origin listener's identity names a policy digest or
     /// certificate pin other than the current owner-signed policy's.
@@ -780,9 +772,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.listener_policy_stale"`.
-    #[error(
-        "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy."
-    )]
+    #[error("{}", Self::LISTENER_POLICY_STALE)]
     ListenerPolicyStale,
     /// The leaf certificate a signed-origin listener would serve does not
     /// match the certificate pin of the owner-signed policy.
@@ -811,9 +801,7 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.origin_signed_remote"`.
-    #[error(
-        "The owner-signed policy serves mainnet consent at its approval origin; approve there."
-    )]
+    #[error("{}", Self::ORIGIN_SIGNED_REMOTE)]
     OriginSignedRemote,
     /// Another approval listener holds the remote approval socket.
     ///
@@ -836,32 +824,28 @@ pub enum ApprovalFailure {
     /// # Wire code
     ///
     /// `"approval.presence_browser_required"`.
-    #[error(
-        "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."
-    )]
+    #[error("{}", Self::PRESENCE_BROWSER_REQUIRED)]
     PresenceBrowserRequired,
     /// The presence ceremony cannot start or complete.
     ///
     /// # Wire code
     ///
     /// `"approval.presence_unavailable"`.
-    #[error("The mainnet presence ceremony cannot start or complete; no approval is recorded.")]
+    #[error("{}", Self::PRESENCE_UNAVAILABLE)]
     PresenceUnavailable,
     /// The operator canceled the presence ceremony.
     ///
     /// # Wire code
     ///
     /// `"approval.presence_canceled"`.
-    #[error("Mainnet consent is canceled; no approval is recorded.")]
+    #[error("{}", Self::PRESENCE_CANCELED)]
     PresenceCanceled,
     /// A remote approval surface reached a mainnet consent.
     ///
     /// # Wire code
     ///
     /// `"approval.mainnet_remote_unsupported"`.
-    #[error(
-        "Mainnet consent uses the local passkey page; remote approval is unavailable for mainnet."
-    )]
+    #[error("{}", Self::MAINNET_REMOTE_UNSUPPORTED)]
     MainnetRemoteUnsupported,
     /// Delivery evidence is unavailable; storage recovery retains the approval.
     ///
@@ -936,6 +920,49 @@ impl ApprovalFailure {
             Self::ConsentUndelivered { .. } => "approval.consent_undelivered",
             Self::EvidenceCapacity => "approval.evidence_capacity",
         }
+    }
+
+    const PRESENCE_REQUIRED: &'static str = "Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.";
+    const PRESENCE_INVALID: &'static str =
+        "The mainnet presence assertion is invalid; start a new approval ceremony.";
+    const PRESENCE_CHANGED: &'static str =
+        "The consent details have changed; reload the approval page and review them again.";
+    const PRESENCE_EXPIRED: &'static str =
+        "The mainnet presence challenge has expired; start a new approval ceremony.";
+    const PRESENCE_CONSUMED: &'static str = "The mainnet presence challenge is unavailable or already used; start a new approval ceremony.";
+    const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed mainnet approval policy cannot be verified; restore a valid policy and start a new approval ceremony.";
+    const PRESENCE_POLICY_BUSY: &'static str =
+        "The owner-signed mainnet approval policy is in use by another request; retry the request.";
+    const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy.";
+    const ORIGIN_SIGNED_REMOTE: &'static str =
+        "The owner-signed policy serves mainnet consent at its approval origin; approve there.";
+    const PRESENCE_BROWSER_REQUIRED: &'static str = "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.";
+    const PRESENCE_UNAVAILABLE: &'static str =
+        "The mainnet presence ceremony cannot start or complete; no approval is recorded.";
+    const PRESENCE_CANCELED: &'static str = "Mainnet consent is canceled; no approval is recorded.";
+    const MAINNET_REMOTE_UNSUPPORTED: &'static str =
+        "Mainnet consent uses the local passkey page; remote approval is unavailable for mainnet.";
+
+    /// The fixed message of a presence refusal, the text its `Display`
+    /// renders; `None` for every other failure.
+    #[must_use]
+    pub const fn presence_refusal_message(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::PresenceRequired => Self::PRESENCE_REQUIRED,
+            Self::PresenceInvalid => Self::PRESENCE_INVALID,
+            Self::PresenceChanged => Self::PRESENCE_CHANGED,
+            Self::PresenceExpired => Self::PRESENCE_EXPIRED,
+            Self::PresenceConsumed => Self::PRESENCE_CONSUMED,
+            Self::PresencePolicyUnavailable => Self::PRESENCE_POLICY_UNAVAILABLE,
+            Self::PresencePolicyBusy => Self::PRESENCE_POLICY_BUSY,
+            Self::PresenceBrowserRequired => Self::PRESENCE_BROWSER_REQUIRED,
+            Self::PresenceUnavailable => Self::PRESENCE_UNAVAILABLE,
+            Self::PresenceCanceled => Self::PRESENCE_CANCELED,
+            Self::MainnetRemoteUnsupported => Self::MAINNET_REMOTE_UNSUPPORTED,
+            Self::ListenerPolicyStale => Self::LISTENER_POLICY_STALE,
+            Self::OriginSignedRemote => Self::ORIGIN_SIGNED_REMOTE,
+            _ => return None,
+        })
     }
 }
 

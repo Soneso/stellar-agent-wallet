@@ -1,4 +1,4 @@
-//! Shared defence-in-depth middleware for the wallet's loopback-only HTTP
+//! Shared defense-in-depth middleware for the wallet's loopback-only HTTP
 //! listeners.
 //!
 //! [`stellar-agent-webauthn-bridge`](https://docs.rs/stellar-agent-webauthn-bridge)
@@ -11,9 +11,9 @@
 //! implementation of the three tower layers that guard against that threat
 //! model, so the listeners cannot silently drift apart.
 //!
-//! - [`host_header`] — `Host:` header allowlist (DNS-rebinding defence).
-//! - [`origin_header`] — `Origin:` header allowlist on state-changing methods.
-//! - [`security_headers`] — hardened response headers + CSP on every response.
+//! - [`host_header`]: `Host:` header allowlist (DNS-rebinding defense).
+//! - [`origin_header`]: `Origin:` header allowlist on state-changing methods.
+//! - [`security_headers`]: hardened response headers + CSP on every response.
 //!
 //! Each consumer constructs the layers with its own bound [`std::net::SocketAddr`]
 //! and applies them via `Router::layer`. The layers read only the port, so
@@ -27,12 +27,12 @@
 //! [`brand`] is the second shared surface: the stylesheet and inline mark the
 //! operator-facing pages render, plus [`brand::PageIdentity`], the optional
 //! per-deployment name and mark rendered inside that design. Kept here for the
-//! same reason as the middleware — one definition, so the listeners cannot
+//! same reason as the middleware (one definition), so the listeners cannot
 //! drift apart. It fits inside the CSP [`security_headers`] sets and adds no
 //! served asset and no executable content.
 //!
-//! [`escape`] is the third: the single HTML-escaping definition every page
-//! applies to dynamic text.
+//! [`escape`] is the third: the single definition of the HTML escaping every
+//! page applies to dynamic text and of the JSON encoding of its data islands.
 //!
 //! [`request_trace`] is the fourth: the route label each listener's request
 //! span records in place of the request path, which can carry a bearer
@@ -58,7 +58,5 @@ pub mod request_trace;
 pub mod security_headers;
 pub mod signed_origin;
 
-pub use loopback_pair::{
-    LoopbackFamily, LoopbackPair, PAIR_BIND_ATTEMPTS, PairBindError, PairServer,
-};
+pub use loopback_pair::{LoopbackFamily, LoopbackPair, PairBindError, PairServer};
 pub use signed_origin::{SignedHostLayer, SignedOriginLayer};

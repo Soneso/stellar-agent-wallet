@@ -1,13 +1,13 @@
-//! Host-header allowlist middleware (DNS-rebinding defence).
+//! Host-header allowlist middleware (DNS-rebinding defense).
 //!
 //! Every inbound HTTP request must carry a `Host` header whose value is
 //! exactly `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>`, where
 //! `<port>` is the listener's actual bound port. Requests with any other
-//! `Host` value — including a missing header — are rejected with
+//! `Host` value (including a missing header) are rejected with
 //! `421 Misdirected Request` and a JSON error body
 //! `{"error":"host_header_rejected"}`, before any route handler runs.
 //!
-//! # Why this defence matters
+//! # Why this defense matters
 //!
 //! A malicious site `attacker.example` can repoint its DNS A-record to
 //! `127.0.0.1` while a tab is open (DNS rebinding). The browser then permits
@@ -37,10 +37,10 @@ use std::{
 use axum::{
     body::Body,
     http::{Request, Response, StatusCode},
-    response::IntoResponse,
 };
-use serde_json::json;
 use tower::{Layer, Service};
+
+use crate::signed_origin::rejection;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Layer
@@ -133,16 +133,7 @@ where
                      ssh -L <port>:127.0.0.1:<port>"
                 );
             }
-            let body = json!({"error": "host_header_rejected"}).to_string();
-            let resp = Response::builder()
-                .status(StatusCode::MISDIRECTED_REQUEST)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap_or_else(|_| {
-                    // Builder failure here is a logic error (fixed status +
-                    // header values). Fall back to an empty 421.
-                    (StatusCode::MISDIRECTED_REQUEST, "").into_response()
-                });
+            let resp = rejection(StatusCode::MISDIRECTED_REQUEST, "host_header_rejected");
             return Box::pin(async move { Ok(resp) });
         }
         Box::pin(self.inner.call(req))
@@ -162,8 +153,8 @@ where
 /// `localhost:<port>` is. The numeric port suffix is compared verbatim
 /// (RFC 9110 requires exact match for the port digits).
 ///
-/// Rejects: missing header, userinfo (`user@host:port`), subdomain of
-/// `localhost` (e.g. `rebound.attacker.example:<port>`), wrong port.
+/// Rejects: missing header, userinfo (`user@host:port`), any other host name
+/// (e.g. the DNS-rebound `rebound.attacker.example:<port>`), wrong port.
 fn host_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     let Some(host_value) = headers.get(axum::http::header::HOST) else {
         return false;
@@ -171,9 +162,6 @@ fn host_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     let Ok(host_str) = host_value.to_str() else {
         return false;
     };
-    if host_str.contains('@') {
-        return false;
-    }
     let v4_form = format!("127.0.0.1:{port}");
     let localhost_form = format!("localhost:{port}");
     let ipv6_form = format!("[::1]:{port}");
@@ -273,9 +261,9 @@ mod tests {
         assert_eq!(do_request(test_router(8080), None).await, 421);
     }
 
-    /// A `Host` header carrying userinfo (`user@host:port`) is rejected
-    /// outright, even though the trailing host:port would otherwise match —
-    /// this defends against userinfo-based Host confusion.
+    /// A `Host` header carrying userinfo (`user@host:port`) is rejected: the
+    /// whole value must equal one of the three admitted forms, so a trailing
+    /// loopback host:port does not admit it.
     #[tokio::test]
     async fn rejects_host_with_userinfo() {
         assert_eq!(
@@ -304,8 +292,8 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 421);
     }
 
-    /// RFC 9110 §7.2 — host-name comparison is case-insensitive. Browsers
-    /// occasionally normalise the `Host` header to mixed case; the listener
+    /// RFC 9110 §7.2: host-name comparison is case-insensitive. Browsers
+    /// occasionally normalize the `Host` header to mixed case; the listener
     /// must accept `LocalHost:<port>` and `LOCALHOST:<port>` identically to
     /// `localhost:<port>`.
     #[tokio::test]
@@ -345,14 +333,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
         assert_eq!(
             parsed,
-            json!({"error": "host_header_rejected"}),
+            serde_json::json!({"error": "host_header_rejected"}),
             "rejection body should be {{\"error\":\"host_header_rejected\"}}"
         );
     }
 
     /// The wrong-port tunnel hint fires only for a loopback NAME at the wrong
     /// port; a wire-level rejection still occurs either way (covered by
-    /// `rejects_bad_host` above) — this test covers the pure classifier
+    /// `rejects_bad_host` above). This test covers the pure classifier
     /// directly so the two cases (hint vs. no hint) are independently
     /// verified rather than only inferred from log output.
     #[test]

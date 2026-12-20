@@ -90,17 +90,20 @@
 
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "test-helpers"))]
+use std::path::PathBuf;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Router, extract::DefaultBodyLimit};
 use stellar_agent_core::approval::store::PendingApprovalStore;
 use stellar_agent_loopback_http::{LoopbackPair, PairServer};
+#[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_smart_account::managers::credentials::CredentialsManager;
 use tokio::sync::Mutex;
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::instrument;
 
-pub mod csrf;
+mod csrf;
 pub mod error;
 pub(crate) mod templates;
 // `wire` carries the @simplewebauthn/browser 13.x JSON shapes. All struct
@@ -112,14 +115,13 @@ pub(crate) mod wire;
 
 mod handlers;
 mod routes;
-// `web` holds the vendored `@simplewebauthn/browser` bundle bytes, the
-// unminified-source audit companion, and the wallet-authored DOM/fetch glue.
+// `web` holds the vendored `@simplewebauthn/browser` bundle bytes and the
+// wallet-authored DOM/fetch glue.
 // Crate-private: only `routes` consumes the `include_bytes!` constants for the
 // two `/static/*.js` handlers.
 pub(crate) mod web;
 
 // Re-export public API surface.
-pub use csrf::{CsrfToken, CsrfTokenParseError};
 pub use error::{BridgeShutdownError, BridgeStartError};
 pub use stellar_agent_loopback_http::brand::PageIdentity;
 pub use stellar_agent_loopback_http::host_header::HostHeaderAllowlistLayer;
@@ -133,14 +135,14 @@ pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
 
 /// Maximum request body size accepted by the bridge, in bytes.
 ///
-/// Set to 16 KiB — tighter than the 64 KiB default. Authentic WebAuthn
+/// Set to 16 KiB, tighter than the 64 KiB default. Authentic WebAuthn
 /// assertion JSON payloads are well under 4 KiB; the additional headroom serves
 /// no legitimate request shape.
 ///
 /// Applied at two independent enforcement points:
 /// - `tower_http::limit::RequestBodyLimitLayer::new(BRIDGE_BODY_LIMIT_BYTES)`
 /// - `axum::extract::DefaultBodyLimit::max(BRIDGE_BODY_LIMIT_BYTES)`
-pub const BRIDGE_BODY_LIMIT_BYTES: usize = 16 * 1024;
+const BRIDGE_BODY_LIMIT_BYTES: usize = 16 * 1024;
 
 /// Shutdown deadline for `BridgeHandle::shutdown`.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
@@ -195,15 +197,17 @@ impl ApprovalPubkeyLookup for MissingApprovalPubkeyLookup {
     }
 }
 
-/// Passkeys-registry backed approval public-key lookup.
+/// Passkeys-registry backed approval public-key lookup for tests.
 ///
 /// This adapter reads the same per-profile passkeys registry used by
-/// [`CredentialsManager`]. It is intended for passkey-signing bridge sessions;
-/// registration-only sessions may keep using [`start_bridge_register_only`].
+/// [`CredentialsManager`]. Available in unit tests and with `test-helpers`.
+/// Signing sessions inject it through [`start_bridge_with_pubkey_lookup`].
+#[cfg(any(test, feature = "test-helpers"))]
 pub struct PasskeysRegistryPubkeyLookup {
     manager: CredentialsManager,
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 impl PasskeysRegistryPubkeyLookup {
     /// Create a lookup adapter for `<passkeys_dir>/<profile_name>.toml`.
     #[must_use]
@@ -218,6 +222,7 @@ impl PasskeysRegistryPubkeyLookup {
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 impl ApprovalPubkeyLookup for PasskeysRegistryPubkeyLookup {
     fn public_key_sec1_for_credential_id(
         &self,
@@ -297,9 +302,9 @@ impl BridgeHandle {
     ///
     /// Sends a shutdown signal, then waits up to 5 seconds for both listener
     /// tasks to finish.  Returns [`BridgeShutdownError::Timeout`] if they do
-    /// not stop within the deadline, in which case both are aborted, or
-    /// [`BridgeShutdownError::JoinFailed`] if a task panicked or ended with an
-    /// I/O error.
+    /// not stop within the deadline, in which case both are aborted before it
+    /// returns, or [`BridgeShutdownError::JoinFailed`] if a task panicked or
+    /// ended with an I/O error.
     ///
     /// # Errors
     ///
@@ -309,7 +314,7 @@ impl BridgeHandle {
     ///   ended with an I/O error.
     pub async fn shutdown(self) -> Result<(), BridgeShutdownError> {
         self.server.shutdown();
-        match tokio::time::timeout(SHUTDOWN_DEADLINE, self.server.join()).await {
+        match self.server.join_with_timeout(SHUTDOWN_DEADLINE).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(join_err)) => Err(BridgeShutdownError::JoinFailed {
                 detail: join_err.to_string(),
@@ -343,7 +348,7 @@ impl BridgeHandle {
 ///
 /// # Errors
 ///
-/// - [`BridgeStartError::NonLoopbackBind`] — `bind_addr.ip()` is not a
+/// - [`BridgeStartError::NonLoopbackBind`]: `bind_addr.ip()` is not a
 ///   loopback address.  The bridge enforces loopback-only at runtime as a
 ///   defence-in-depth measure on top of the loopback-only bind invariant.
 /// - [`BridgeStartError::LoopbackPair`]: `127.0.0.1` and `[::1]` could not
@@ -377,7 +382,7 @@ impl BridgeHandle {
 /// `webauthn_assertion_invalid`. **Use
 /// this only for registration-only sessions.** Signing sessions MUST go
 /// through [`start_bridge_with_pubkey_lookup`] with an injected
-/// [`ApprovalPubkeyLookup`] (typically [`PasskeysRegistryPubkeyLookup`]).
+/// [`ApprovalPubkeyLookup`].
 /// The function name encodes the constraint to make the misuse hard to reach.
 #[instrument(skip(approval_store), fields(bind_addr = %bind_addr))]
 pub async fn start_bridge_register_only(
@@ -537,7 +542,7 @@ mod tests {
     // Each call creates a fresh temporary directory so tests remain independent.
     // Returns the `Arc<Mutex<PendingApprovalStore>>` together with the `TempDir`
     // hold-handle. The caller binds the `TempDir` into a local so it lives
-    // until the test ends — `TempDir::drop` removes the directory; leaking
+    // until the test ends: `TempDir::drop` removes the directory; leaking
     // would litter the disk over a long test run.
     fn test_store() -> (Arc<Mutex<PendingApprovalStore>>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -745,7 +750,7 @@ mod tests {
         let err = ApprovalPubkeyLookupError;
         // Confirm it satisfies the std::error::Error bound.
         let _: &dyn std::error::Error = &err;
-        // No source chain — it is a terminal, opaque error.
+        // No source chain: it is a terminal, opaque error.
         assert!(
             std::error::Error::source(&err).is_none(),
             "ApprovalPubkeyLookupError must have no error source"
@@ -756,12 +761,12 @@ mod tests {
 
     /// `PasskeysRegistryPubkeyLookup` wraps `CredentialsManager`. With an
     /// empty / nonexistent passkeys registry, looking up any credential ID
-    /// returns `Ok(None)` — no match, no error.
+    /// returns `Ok(None)`: no match, no error.
     #[test]
     fn passkeys_registry_pubkey_lookup_returns_none_for_missing_credential() {
         let dir = tempfile::tempdir().expect("tempdir");
         let passkeys_dir = dir.path().join("passkeys");
-        // Do NOT create the directory — CredentialsManager should handle missing
+        // Do NOT create the directory: CredentialsManager should handle missing
         // directories gracefully and return Ok(None) for unknown credential IDs.
         let lookup = PasskeysRegistryPubkeyLookup::new(&passkeys_dir, "test-profile", "localhost");
         let cred_id = [0xAAu8; 16];

@@ -6,19 +6,19 @@
 //! mark; [`TRUST_LINE_LOOPBACK`] and [`TRUST_LINE_SELF_HOSTED`] are the markup
 //! fragments the single-card pages repeat. Each serving crate emits them into
 //! its own page markup, so the WebAuthn bridge, the loopback approval inbox,
-//! the operator-enrollment page, and the remote-approval surface cannot drift
-//! apart the way independently hand-written copies would.
+//! the operator-enrollment page, and the remote-approval surface render the
+//! same constants.
 //!
 //! # Design is shared; identity is per-deployment
 //!
 //! The design ([`BRAND_STYLE`]) is the same on every deployment and is not
-//! configurable. It carries the security value of the decision surface —
-//! amount-first hierarchy, an untruncated destination, an approve control that
-//! cannot be mistaken for the reject control — so a deployment cannot restyle
+//! configurable. It carries the security value of the decision surface
+//! (amount-first hierarchy, an untruncated destination, an approve control that
+//! cannot be mistaken for the reject control), so a deployment cannot restyle
 //! what an operator is consenting to.
 //!
-//! The IDENTITY — the name a page announces and whether the project mark is
-//! shown — is [`PageIdentity`], and it defaults to
+//! The IDENTITY (the name a page announces and whether the project mark is
+//! shown) is [`PageIdentity`], and it defaults to
 //! [`neutral`](PageIdentity::neutral): a page whose deployment configured
 //! nothing carries a plain title, no mark, and no wordmark. This wallet is a
 //! self-hosted runtime that third parties deploy, so an identity default would
@@ -29,8 +29,7 @@
 //! Every operator-facing listener already depends on this crate for the
 //! middleware that guards it, this crate is internal-tier with no API-stability
 //! promise, and presentation constants follow the same single-definition rule
-//! the security headers do. A separate crate would add a dependency edge
-//! without removing one. This is the invariant, not a staging point.
+//! the security headers do.
 //!
 //! # Why constants and not files
 //!
@@ -49,7 +48,7 @@
 //! [`BUDDY_MARK_SVG`] carries every face variant at once; [`BRAND_STYLE`]
 //! shows exactly one of them based on the nearest ancestor's `data-state`
 //! attribute (`ok`, `error`, or absent for the neutral face). A page sets that
-//! attribute from the flow it is in — the server renders the initial value and
+//! attribute from the flow it is in. The server renders the initial value, and
 //! the page's own script updates `document.documentElement.dataset.state` when
 //! the ceremony resolves. The face is never drawn or animated from script.
 
@@ -62,34 +61,34 @@ use crate::escape::html_escape;
 /// Design tokens and shared page components, as a `<style>` body.
 ///
 /// Emit this once per page, inside a `<style>` element in `<head>`, before any
-/// page-specific rules (which override by source order). Page-specific layout —
-/// inbox rows, the decision card's amount treatment, the empty state — stays
+/// page-specific rules (which override by source order). Page-specific layout
+/// (inbox rows, the decision card's amount treatment, the empty state) stays
 /// with the page that owns it; this constant carries only what more than one
 /// page needs.
 ///
 /// # What it defines
 ///
-/// - The colour tokens as `:root` custom properties, plus the UI and monospace
+/// - The color tokens as `:root` custom properties, plus the UI and monospace
 ///   font stacks. Both stacks are system fonts: no webfont is fetched, so the
 ///   pages render identically with `default-src 'none'`.
-/// - `.buddy` — sizing and the `data-state` face switch for [`BUDDY_MARK_SVG`],
+/// - `.buddy`: sizing and the `data-state` face switch for [`BUDDY_MARK_SVG`],
 ///   plus `.buddy-face`, a wrapper for a mark whose state is local to it rather
 ///   than taken from the page.
-/// - `.page` / `.card` — the centred single-card layout (bridge, sign-in,
+/// - `.page` / `.card`: the centered single-card layout (bridge, sign-in,
 ///   enrollment, message pages).
-/// - `.topbar` / `.content` — the header bar and column used by the list and
+/// - `.topbar` / `.content`: the header bar and column used by the list and
 ///   detail pages.
-/// - `.status` — the status pill, with `busy` / `ok` / `error` variants
+/// - `.status`: the status pill, with `busy` / `ok` / `error` variants
 ///   selected through its own `data-state` attribute. The `busy` spinner is a
 ///   `::before` pseudo-element, so a page updating the pill through
 ///   `textContent` cannot erase it.
-/// - `.kind` — the approval-kind pill, with a `.warn` variant.
-/// - `.addr` / `.facts` — the never-truncated address block and the label/value
+/// - `.kind`: the approval-kind pill, with a `.warn` variant.
+/// - `.addr` / `.facts`: the never-truncated address block and the label/value
 ///   grid used for the remaining approval fields.
-/// - `.actions` / `.btn` — the decision buttons. `.approve` is ink-navy;
+/// - `.actions` / `.btn`: the decision buttons. `.approve` is ink-navy;
 ///   `.reject` is an outlined red, so the destructive affordance never reads as
 ///   the branded primary action.
-/// - `.help` / `.foot` / `.caution` / `.notice` / `.warning` — the supporting
+/// - `.help` / `.foot` / `.caution` / `.notice` / `.warning`: the supporting
 ///   text treatments, including the callouts the rule-proposal renderer emits.
 ///
 /// # Motion
@@ -430,16 +429,16 @@ body {
 
 /// The Buddy brand mark as inline SVG, carrying every face variant.
 ///
-/// Geometry, stroke widths, and colours come from the repository's canonical
+/// Geometry, stroke widths, and colors come from the repository's canonical
 /// asset at `docs/assets/mark.svg`, which is the source of truth: the head,
 /// antenna, eye, and neutral-mouth coordinates here are that file's. The
 /// canonical asset animates a wink on a timer; these pages do not, because the
 /// face reports the state of a ceremony rather than the passage of time.
 ///
 /// Emit the string as-is wherever the mark belongs. Show a non-neutral face by
-/// setting `data-state="ok"` or `data-state="error"` on any ancestor — the
+/// setting `data-state="ok"` or `data-state="error"` on any ancestor (the
 /// `<html>` element for a page-wide ceremony state, or a wrapper element for a
-/// single mark on an otherwise neutral page. [`BRAND_STYLE`] must be present on
+/// single mark on an otherwise neutral page). [`BRAND_STYLE`] must be present on
 /// the same page or every variant renders at once.
 ///
 /// The mark is `aria-hidden`: on every surface that uses it, adjacent text
@@ -496,7 +495,7 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 /// purpose is the faithful display of what is about to be signed. Configured
 /// styling that could reach it would let anything able to write the
 /// configuration make the page lie about the transaction without touching a
-/// signing key. So the configurable surface is a name and a boolean — never
+/// signing key. So the configurable surface is a name and a boolean, never
 /// CSS, never markup, never an asset URL.
 ///
 /// # Escaping
@@ -541,7 +540,7 @@ impl PageIdentity {
     /// Constructs an identity from a deployment's configuration.
     ///
     /// A `display_name` that is `None`, empty, or whitespace-only yields no
-    /// name — absent configuration never falls back to a built-in name.
+    /// name. Absent configuration never falls back to a built-in name.
     /// Surrounding whitespace is trimmed and the remainder is truncated to
     /// [`MAX_DISPLAY_NAME_CHARS`] characters.
     #[must_use]
@@ -554,18 +553,6 @@ impl PageIdentity {
             display_name,
             show_project_mark,
         }
-    }
-
-    /// The configured display name, if any, unescaped.
-    #[must_use]
-    pub fn display_name(&self) -> Option<&str> {
-        self.display_name.as_deref()
-    }
-
-    /// Whether this identity renders the project mark.
-    #[must_use]
-    pub const fn shows_project_mark(&self) -> bool {
-        self.show_project_mark
     }
 
     /// The contents of a page's `<title>` element.
@@ -585,7 +572,7 @@ impl PageIdentity {
     /// of the `.card` element, above the page's `<h1>`.
     ///
     /// Renders the mark when enabled, the display name as the wordmark when
-    /// set, and always the accent bar — the bar is design, not identity, and
+    /// set, and always the accent bar. The bar is design, not identity, and
     /// carries the card's vertical rhythm on every deployment.
     #[must_use]
     pub fn card_header_html(&self) -> String {
@@ -760,8 +747,8 @@ mod tests {
     fn default_identity_is_neutral() {
         let default = PageIdentity::default();
         assert_eq!(default, PageIdentity::neutral());
-        assert_eq!(default.display_name(), None);
-        assert!(!default.shows_project_mark());
+        assert_eq!(default.display_name, None);
+        assert!(!default.show_project_mark);
     }
 
     #[test]
@@ -779,7 +766,7 @@ mod tests {
     #[test]
     fn a_configured_name_renders_in_the_title_card_and_topbar() {
         let id = PageIdentity::new(Some("Acme Ops"), false);
-        assert_eq!(id.display_name(), Some("Acme Ops"));
+        assert_eq!(id.display_name.as_deref(), Some("Acme Ops"));
         assert_eq!(id.page_title("Approvals"), "Approvals \u{2014} Acme Ops");
         assert!(
             id.card_header_html()
@@ -796,7 +783,7 @@ mod tests {
     #[test]
     fn the_mark_renders_only_when_enabled() {
         let with_mark = PageIdentity::new(None, true);
-        assert!(with_mark.shows_project_mark());
+        assert!(with_mark.show_project_mark);
         assert!(with_mark.card_header_html().contains(BUDDY_MARK_SVG));
         assert!(with_mark.topbar_html("Approvals").contains(BUDDY_MARK_SVG));
         assert!(
@@ -815,7 +802,7 @@ mod tests {
     fn an_empty_name_is_no_name() {
         for candidate in [None, Some(""), Some("   "), Some("\t\n")] {
             let id = PageIdentity::new(candidate, false);
-            assert_eq!(id.display_name(), None, "candidate: {candidate:?}");
+            assert_eq!(id.display_name, None, "candidate: {candidate:?}");
             assert_eq!(id.page_title("Approvals"), "Approvals");
         }
     }
@@ -823,13 +810,15 @@ mod tests {
     #[test]
     fn a_name_is_trimmed_and_truncated_to_the_bound() {
         assert_eq!(
-            PageIdentity::new(Some("  Acme Ops  "), false).display_name(),
+            PageIdentity::new(Some("  Acme Ops  "), false)
+                .display_name
+                .as_deref(),
             Some("Acme Ops")
         );
         let long = "n".repeat(MAX_DISPLAY_NAME_CHARS + 40);
         let id = PageIdentity::new(Some(&long), false);
         assert_eq!(
-            id.display_name().map(str::len),
+            id.display_name.as_deref().map(str::len),
             Some(MAX_DISPLAY_NAME_CHARS)
         );
     }
@@ -841,7 +830,7 @@ mod tests {
         let long = "\u{4E2D}".repeat(MAX_DISPLAY_NAME_CHARS + 10);
         let id = PageIdentity::new(Some(&long), false);
         assert_eq!(
-            id.display_name().map(|n| n.chars().count()),
+            id.display_name.as_deref().map(|n| n.chars().count()),
             Some(MAX_DISPLAY_NAME_CHARS)
         );
     }

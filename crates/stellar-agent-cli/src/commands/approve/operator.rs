@@ -61,9 +61,9 @@ use std::time::{Duration, Instant};
 use clap::{ArgGroup, Args, Subcommand};
 
 use stellar_agent_approval_ui::operator_enroll::{
-    ConfirmedOperatorEnrollment, OperatorEnrollAwaitError, OperatorEnrollHandle,
+    ConfirmedOperatorEnrollment, EnrollmentKind, OperatorEnrollAwaitError, OperatorEnrollHandle,
     OperatorEnrollStartError, OperatorEnrollmentConfirmationError, PendingOperatorEnrollment,
-    start_operator_enroll_server,
+    RemoteOperatorEnrollment, start_operator_enroll_server,
 };
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::{
@@ -523,18 +523,22 @@ impl CeremonyLog {
 /// The handle operations the shared ceremony loop needs, over both the
 /// loopback server and the signed-origin listener.
 pub(super) trait EnrollCeremony {
+    /// The kind of credential the ceremony enrolls.
+    type Kind: EnrollmentKind;
     /// The URL the operator opens.
     fn enroll_url(&self) -> String;
     /// Waits for the verified registration until `deadline`.
     async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError>;
+    ) -> Result<PendingOperatorEnrollment<Self::Kind>, OperatorEnrollAwaitError>;
     /// Stops the server.
     async fn shutdown(self) -> Result<(), String>;
 }
 
-impl EnrollCeremony for OperatorEnrollHandle {
+impl<K: EnrollmentKind> EnrollCeremony for OperatorEnrollHandle<K> {
+    type Kind = K;
+
     fn enroll_url(&self) -> String {
         Self::enroll_url(self)
     }
@@ -542,7 +546,7 @@ impl EnrollCeremony for OperatorEnrollHandle {
     async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<K>, OperatorEnrollAwaitError> {
         Self::await_completion_until(self, deadline).await
     }
 
@@ -555,9 +559,9 @@ impl EnrollCeremony for OperatorEnrollHandle {
 
 /// How an enrollment ceremony ended.
 #[derive(Debug)]
-pub(super) enum EnrollmentEnd {
+pub(super) enum EnrollmentEnd<K: EnrollmentKind> {
     /// The operator typed the page's code before the deadline.
-    Confirmed(ConfirmedOperatorEnrollment),
+    Confirmed(ConfirmedOperatorEnrollment<K>),
     /// No verified registration arrived before the deadline.
     TimedOut,
     /// The enrollment server failed before a registration arrived.
@@ -582,14 +586,14 @@ pub(super) enum EnrollmentEnd {
 /// fails, the URL printed at startup is the handoff. The ceremony then runs
 /// as [`confirm_registration`] describes.
 async fn enroll_until_done<Code>(
-    handle: OperatorEnrollHandle,
+    handle: OperatorEnrollHandle<RemoteOperatorEnrollment>,
     url: &str,
     open_browser: bool,
     opener: impl FnOnce(&str) -> io::Result<()>,
     timeout: Duration,
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
-) -> EnrollmentEnd
+) -> EnrollmentEnd<RemoteOperatorEnrollment>
 where
     Code: Future<Output = io::Result<Option<String>>>,
 {
@@ -628,7 +632,7 @@ pub(super) async fn confirm_registration<Handle, Code>(
     log: CeremonyLog,
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
-) -> EnrollmentEnd
+) -> EnrollmentEnd<Handle::Kind>
 where
     Handle: EnrollCeremony,
     Code: Future<Output = io::Result<Option<String>>>,
@@ -729,7 +733,10 @@ pub(super) mod enroll_trace {
 /// Renders the envelope for how the enrollment ended and returns the exit
 /// code: `0` for a persisted credential, `1` otherwise. Only a confirmed
 /// enrollment writes the store.
-fn report_enrollment_end(end: EnrollmentEnd, store: &OperatorApprovalCredentialStore) -> i32 {
+fn report_enrollment_end(
+    end: EnrollmentEnd<RemoteOperatorEnrollment>,
+    store: &OperatorApprovalCredentialStore,
+) -> i32 {
     if let EnrollmentEnd::ReadFailed(error) = &end {
         tracing::debug!(
             target: "stellar_agent::commands::approve::operator",
@@ -774,7 +781,7 @@ fn report_enrollment_end(end: EnrollmentEnd, store: &OperatorApprovalCredentialS
 /// Persists the confirmed credential and renders the success envelope from
 /// the record written.
 fn persist_confirmed(
-    confirmed: ConfirmedOperatorEnrollment,
+    confirmed: ConfirmedOperatorEnrollment<RemoteOperatorEnrollment>,
     store: &OperatorApprovalCredentialStore,
 ) -> i32 {
     match confirmed.persist(store) {
@@ -967,7 +974,11 @@ mod tests {
     /// bootstrap token.
     async fn start_test_enrollment(
         dir: &tempfile::TempDir,
-    ) -> (OperatorEnrollHandle, String, String) {
+    ) -> (
+        OperatorEnrollHandle<RemoteOperatorEnrollment>,
+        String,
+        String,
+    ) {
         let handle = start_operator_enroll_server(
             dir.path().join("enroll-test.toml"),
             "enroll-test".to_owned(),
@@ -1152,7 +1163,7 @@ mod tests {
         typing: Typing,
         timeout: Duration,
     ) -> (
-        EnrollmentEnd,
+        EnrollmentEnd<RemoteOperatorEnrollment>,
         OperatorApprovalCredentialStore,
         stellar_agent_approval_ui::operator_enroll::test_support::SoftwareRegistrar,
     ) {

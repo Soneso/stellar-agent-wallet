@@ -5,9 +5,8 @@
 //! endpoint cannot be used to exhaust process memory: the 16 KiB request-body
 //! limit bounds a single request's cost, but does not bound how many
 //! outstanding challenges accumulate across many requests. Neither store is
-//! ever persisted to disk — a process restart invalidates every outstanding
-//! challenge, which is the correct fail-safe (an in-flight ceremony simply
-//! restarts).
+//! ever persisted to disk, so a process restart invalidates every outstanding
+//! challenge and an in-flight ceremony restarts.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -16,19 +15,19 @@ use rand_core::{OsRng, RngCore as _};
 
 /// Hard cap on outstanding login challenges (pre-authentication, so this
 /// bounds the network-exposed mint endpoint's memory cost). When full, minting
-/// a new login challenge fails closed — the pre-auth path has no session
-/// context to evict by, so evict-oldest would let an attacker keep evicting a
-/// legitimate operator's in-flight challenge by flooding mint requests.
-pub const LOGIN_CHALLENGE_STORE_CAP: usize = 256;
+/// a new login challenge fails closed. The pre-auth path has no session
+/// context to evict by, so a flood of mint requests cannot evict a
+/// legitimate operator's in-flight challenge.
+const LOGIN_CHALLENGE_STORE_CAP: usize = 256;
 
 /// Hard cap on outstanding per-action challenges. These are minted only after
 /// a successful login (session-scoped), so when full the oldest entry is
-/// evicted rather than failing closed — a legitimate, already-authenticated
-/// session should not be locked out by its own past activity.
-pub const ACTION_CHALLENGE_STORE_CAP: usize = 256;
+/// evicted rather than failing closed, so an already-authenticated session
+/// is not locked out by its own past activity.
+const ACTION_CHALLENGE_STORE_CAP: usize = 256;
 
 /// Time-to-live for a minted challenge before it is treated as expired.
-pub const CHALLENGE_TTL: Duration = Duration::from_secs(120);
+const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 
 /// One outstanding login challenge: the 32 random bytes handed to the
 /// browser as the WebAuthn `challenge`, plus its mint time.
@@ -42,27 +41,26 @@ struct LoginChallengeEntry {
 /// # Fail-closed capacity
 ///
 /// [`Self::mint`] returns `None` when the store is already at
-/// [`LOGIN_CHALLENGE_STORE_CAP`] non-expired entries — the pre-authentication
-/// mint endpoint is network-exposed, so a hard cap with fail-closed behaviour
-/// (rather than silent unbounded growth) is required, not optional.
+/// [`LOGIN_CHALLENGE_STORE_CAP`] non-expired entries, because the
+/// pre-authentication mint endpoint is network-exposed.
 #[derive(Default)]
-pub struct LoginChallengeStore {
+pub(super) struct LoginChallengeStore {
     entries: VecDeque<LoginChallengeEntry>,
 }
 
 impl LoginChallengeStore {
     /// Constructs an empty store.
     #[must_use]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
     /// Prunes expired entries, then mints and stores a fresh 32-byte
     /// challenge, returning it.
     ///
-    /// Returns `None` if the store is at capacity after pruning — the caller
-    /// must reject the mint request (fail closed) rather than mint anyway.
-    pub fn mint(&mut self) -> Option<[u8; 32]> {
+    /// Returns `None` if the store is at capacity after pruning; the caller
+    /// then rejects the mint request (fail closed).
+    pub(super) fn mint(&mut self) -> Option<[u8; 32]> {
         self.mint_at(Instant::now())
     }
 
@@ -82,10 +80,10 @@ impl LoginChallengeStore {
 
     /// Consumes (removes) `challenge` if it is present and not expired.
     ///
-    /// Returns `true` iff the challenge was found and unexpired — this is
+    /// Returns `true` iff the challenge was found and unexpired. This is
     /// the single-use check: a second call with the same bytes always
     /// returns `false`.
-    pub fn consume(&mut self, challenge: &[u8; 32]) -> bool {
+    pub(super) fn consume(&mut self, challenge: &[u8; 32]) -> bool {
         self.consume_at(challenge, Instant::now())
     }
 
@@ -104,22 +102,10 @@ impl LoginChallengeStore {
         self.entries
             .retain(|e| now.duration_since(e.minted_at) < CHALLENGE_TTL);
     }
-
-    /// Current number of outstanding (not-yet-pruned) entries. Test/metrics use.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if no entries are outstanding.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// One outstanding per-action challenge: the full derived 32-byte challenge,
-/// the approval nonce it is bound to (for a defence-in-depth cross-check at
+/// the approval nonce it is bound to (for a defense-in-depth cross-check at
 /// consume time), the view digest it was minted over, and its mint time.
 struct ActionChallengeEntry {
     challenge: [u8; 32],
@@ -132,10 +118,10 @@ struct ActionChallengeEntry {
 /// page that requested it, which an approve compares with the entry it
 /// attests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsumedActionChallenge {
+pub(super) struct ConsumedActionChallenge {
     /// The view digest the challenge was minted over; `None` for a challenge
     /// minted without one, which can reject but not approve.
-    pub shown_view_digest: Option<[u8; 32]>,
+    pub(super) shown_view_digest: Option<[u8; 32]>,
 }
 
 /// Memory-only, single-use, capped store of outstanding per-action approve/
@@ -147,33 +133,32 @@ pub struct ConsumedActionChallenge {
 /// own bookkeeping) to the specific approval nonce it was minted for and to
 /// the view digest it was derived from. [`Self::consume`] requires the
 /// caller to also pass the nonce it expects, so a challenge minted for
-/// entry A can never be consumed as if it were valid for entry B even if
-/// the raw challenge bytes were somehow replayed against the wrong nonce
-/// parameter, and returns the view digest, so the passkey assertion over
-/// the challenge fixes the digest the decision compares.
+/// entry A is consumed only under entry A's nonce, and returns the view
+/// digest, so the passkey assertion over the challenge fixes the digest the
+/// decision compares.
 ///
 /// # Bounded capacity
 ///
 /// Session-scoped (minted only after login), so [`Self::mint`] evicts the
 /// oldest entry when at [`ACTION_CHALLENGE_STORE_CAP`] rather than failing
-/// closed — an authenticated operator's own activity should not lock them
+/// closed, and an authenticated operator's own activity does not lock them
 /// out.
 #[derive(Default)]
-pub struct ActionChallengeStore {
+pub(super) struct ActionChallengeStore {
     entries: VecDeque<ActionChallengeEntry>,
 }
 
 impl ActionChallengeStore {
     /// Constructs an empty store.
     #[must_use]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
     /// Prunes expired entries, evicts the oldest if at capacity, then stores
     /// `challenge` bound to `approval_nonce` and to the view digest it was
     /// derived from (`None` for a challenge derived without one).
-    pub fn mint(
+    pub(super) fn mint(
         &mut self,
         challenge: [u8; 32],
         approval_nonce: impl Into<String>,
@@ -206,11 +191,10 @@ impl ActionChallengeStore {
     /// digest it was minted over.
     ///
     /// Returns `None` iff no such entry existed. A challenge minted for a
-    /// different nonce than the one presented here never matches, even if
-    /// the raw 32 bytes happened to collide (astronomically unlikely, but
-    /// the nonce check makes the store's cross-entry binding independent of
-    /// that assumption).
-    pub fn consume(
+    /// different nonce than the one presented here never matches, whatever
+    /// its 32 bytes, so the cross-entry binding does not rest on the bytes
+    /// being unique.
+    pub(super) fn consume(
         &mut self,
         challenge: &[u8; 32],
         approval_nonce: &str,
@@ -242,15 +226,9 @@ impl ActionChallengeStore {
             .retain(|e| now.duration_since(e.minted_at) < CHALLENGE_TTL);
     }
 
-    /// Current number of outstanding (not-yet-pruned) entries. Test/metrics use.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Returns `true` if no entries are outstanding.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
+    #[cfg(all(test, feature = "test-helpers"))]
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -263,7 +241,7 @@ impl ActionChallengeStore {
 /// bytes for a challenge minted without one. A passkey assertion over the
 /// challenge therefore commits to the terms the page showed.
 #[must_use]
-pub fn derive_action_challenge(
+pub(super) fn derive_action_challenge(
     rand32: &[u8; 32],
     view_digest: &[u8; 32],
     approval_nonce: &str,
@@ -279,7 +257,7 @@ pub fn derive_action_challenge(
 /// Generates a fresh 32-byte random value for [`derive_action_challenge`]'s
 /// `rand32` input.
 #[must_use]
-pub fn random_32() -> [u8; 32] {
+pub(super) fn random_32() -> [u8; 32] {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     bytes
@@ -295,9 +273,9 @@ mod tests {
         let now = Instant::now();
         let mut store = LoginChallengeStore::new();
         let challenge = store.mint_at(now).unwrap();
-        assert_eq!(store.len(), 1);
+        assert_eq!(store.entries.len(), 1);
         assert!(store.consume_at(&challenge, now));
-        assert!(store.is_empty());
+        assert!(store.entries.is_empty());
     }
 
     #[test]
@@ -308,7 +286,7 @@ mod tests {
         assert!(store.consume_at(&challenge, now));
         assert!(
             !store.consume_at(&challenge, now),
-            "a second consume of the same challenge must fail — replay must be refused"
+            "a second consume of the same challenge must fail, so a replay is refused"
         );
     }
 
@@ -326,7 +304,7 @@ mod tests {
         let second = store.mint_at(now).unwrap();
         assert!(store.consume_at(&first, now + CHALLENGE_TTL - Duration::from_nanos(1)));
         assert!(!store.consume_at(&second, now + CHALLENGE_TTL));
-        assert!(store.is_empty());
+        assert!(store.entries.is_empty());
     }
 
     #[test]
@@ -340,7 +318,7 @@ mod tests {
             store.mint_at(now).is_none(),
             "minting past the cap must fail closed, not evict"
         );
-        assert_eq!(store.len(), LOGIN_CHALLENGE_STORE_CAP);
+        assert_eq!(store.entries.len(), LOGIN_CHALLENGE_STORE_CAP);
     }
 
     #[test]
@@ -357,7 +335,7 @@ mod tests {
             store.consume_at(&challenge, "nonce-a", now).is_some(),
             "consuming with the correct nonce must succeed"
         );
-        assert!(store.is_empty());
+        assert!(store.entries.is_empty());
     }
 
     #[test]
@@ -390,7 +368,7 @@ mod tests {
                 .consume_at(&[0x22; 32], "nonce-b", now + CHALLENGE_TTL)
                 .is_none()
         );
-        assert!(store.is_empty());
+        assert!(store.entries.is_empty());
     }
 
     /// WYSIWYS: a challenge derived from one view digest differs from one
@@ -418,11 +396,11 @@ mod tests {
             let c = derive_action_challenge(&random_32(), &[i as u8; 32], &format!("nonce-{i}"));
             store.mint_at(c, format!("nonce-{i}"), None, now);
         }
-        assert_eq!(store.len(), ACTION_CHALLENGE_STORE_CAP);
+        assert_eq!(store.entries.len(), ACTION_CHALLENGE_STORE_CAP);
         // Minting one more evicts the oldest (`first` / "nonce-0").
         let extra = derive_action_challenge(&random_32(), &[0xFF; 32], "nonce-extra");
         store.mint_at(extra, "nonce-extra", None, now);
-        assert_eq!(store.len(), ACTION_CHALLENGE_STORE_CAP);
+        assert_eq!(store.entries.len(), ACTION_CHALLENGE_STORE_CAP);
         assert!(
             store.consume_at(&first, "nonce-0", now).is_none(),
             "the oldest entry must have been evicted"
@@ -452,7 +430,7 @@ mod tests {
             }),
             "a challenge yields the digest it was minted over"
         );
-        assert!(store.is_empty());
+        assert!(store.entries.is_empty());
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! The single HTML-escaping definition every server-rendered operator page
-//! uses for dynamic text.
+//! Shared HTML and JSON escaping for server-rendered operator pages.
 //!
 //! [`html_escape`] escapes the five markup-significant ASCII characters and
 //! replaces bidirectional and invisible-format code points with U+FFFD. It
@@ -7,9 +6,10 @@
 //! needs it and a second copy would drift: a page that escapes through a
 //! different definition is a page whose escaping guarantees differ.
 //!
-//! The output is safe both as element text and as a double-quoted attribute
-//! value. It is NOT safe in an unquoted attribute, in a `<script>` body, or in
-//! a `<style>` body; no page places a dynamic value in any of those contexts.
+//! The HTML output is safe both as element text and as a double-quoted
+//! attribute value. It is NOT safe in an unquoted attribute, in a `<script>`
+//! body, or in a `<style>` body. [`json_data_island`] encodes dynamic values
+//! for JSON data islands inside `<script type="application/json">` elements.
 
 /// `true` for a bidirectional-override or invisible-format code point.
 ///
@@ -25,7 +25,7 @@ const fn is_bidi_or_format_control(c: char) -> bool {
 }
 
 /// HTML-escapes a string for safe interpolation into element text or a
-/// double-quoted attribute value, and neutralises bidirectional and
+/// double-quoted attribute value, and neutralizes bidirectional and
 /// invisible-format controls.
 ///
 /// The five-character escaping stops a value from becoming markup. The control
@@ -64,8 +64,32 @@ pub fn html_escape(s: &str) -> String {
     out
 }
 
+/// Serialize `value` to JSON safe to embed inside a
+/// `<script type="application/json">` element.
+///
+/// A `<script>` element's content is raw text, so only `</script`, not an HTML
+/// entity, can end it.
+///
+/// `serde_json` performs JSON-string escaping; `<`, `>`, and `&` are then
+/// replaced with their `\uXXXX` forms so the text can never contain a literal
+/// `</script>` sequence, while remaining valid JSON for `JSON.parse`.
+#[must_use]
+pub fn json_data_island(value: &serde_json::Value) -> String {
+    value
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test-only"
+    )]
     use super::*;
 
     #[test]
@@ -106,5 +130,27 @@ mod tests {
     #[test]
     fn leaves_ordinary_non_ascii_text_intact() {
         assert_eq!(html_escape("a\u{00E9}\u{4E2D}b"), "a\u{00E9}\u{4E2D}b");
+    }
+
+    #[test]
+    fn json_data_island_escapes_script_breakout_chars() {
+        let out = json_data_island(&serde_json::json!({ "k": "a</script><b>&c" }));
+        assert!(
+            !out.contains("</script>"),
+            "serialised island must not contain a literal </script>, got: {out}"
+        );
+        assert_eq!(out, r#"{"k":"a\u003c/script\u003e\u003cb\u003e\u0026c"}"#);
+        // Still valid JSON that round-trips to the original value.
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["k"], "a</script><b>&c");
+    }
+
+    #[test]
+    fn json_data_island_escapes_quote_and_backslash() {
+        // serde_json escapes quotes and backslashes inside JSON strings, so
+        // the island stays valid JSON for such values.
+        let out = json_data_island(&serde_json::json!({ "k": "a\"b\\c" }));
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["k"], "a\"b\\c");
     }
 }

@@ -95,7 +95,7 @@ See [Getting started](../getting-started.md) for installation and [Building](bui
 | `stellar-agent-loopback-http` | Shared HTTP middleware for Host and Origin allowlists and security headers. The `brand` module supplies page identity and styles; `escape` provides HTML escaping for dynamic text. |
 | `stellar-agent-approval-ui` | Localhost approval-inbox web UI: a loopback HTTP server surfacing the pending-approval queue for browser approve/reject (`approve serve`). |
 | `stellar-agent-approval-remote` | TLS-protected, passkey-authenticated remote approval surface: approve or reject pending actions from a device other than the wallet host (`approve serve --remote`). |
-| `stellar-agent-windows-identity` | Safe wrappers for Windows user identity and DPAPI encryption, with scoped `unsafe` calls to Win32. Builds on other platforms as a shim returning `UnsupportedPlatform`; consumers gate the dependency to Windows. |
+| `stellar-agent-windows-identity` | Safe wrappers for Windows user identity and DPAPI encryption, with scoped `unsafe` calls to Win32. Builds on other platforms with error types only; consumers gate the dependency to Windows. |
 | `stellar-agent-headless-keyring` | Explicitly selected file-backed credential store with sidecar locks. Uses XChaCha20-Poly1305 with an operator-supplied key or Windows DPAPI. Configuration failures refuse access. |
 | `stellar-agent-pool` | SEP-5-derived channel-account pool with in-pool sequence management for concurrent submission without `tx_bad_seq`. |
 | `stellar-agent-sep7` | Inbound `web+stellar:` URI parse and anti-phishing origin-domain signature verification; never signs, submits, or auto-POSTs. |

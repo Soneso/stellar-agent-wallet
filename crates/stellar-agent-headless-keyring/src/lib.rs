@@ -53,10 +53,13 @@
 //!   environment variables under access control the operator trusts.
 //! - **`headless-dpapi`** (Windows only) — every entry is sealed with
 //!   `CryptProtectData` / `CryptUnprotectData`, CurrentUser scope, via
-//!   `stellar_agent_windows_identity::dpapi_protect` /
-//!   `dpapi_unprotect` (`CRYPTPROTECT_UI_FORBIDDEN`, so a headless session
-//!   can never block on a UI prompt). Processes running as the same Windows
-//!   user can decrypt when the session can access that user's DPAPI master key.
+//!   `stellar_agent_windows_identity::dpapi_protect_with_entropy` /
+//!   `dpapi_unprotect_with_entropy`, with the entry coordinate as entropy
+//!   (`CRYPTPROTECT_UI_FORBIDDEN`, so a headless session can never block on a
+//!   UI prompt). An entry sealed without entropy opens once through
+//!   `dpapi_unprotect` and is rewritten bound to its coordinate. Processes
+//!   running as the same Windows user can decrypt when the session can access
+//!   that user's DPAPI master key.
 //!   Key-authenticated SSH sessions can lack access; an interactive desktop
 //!   logon may help. `headless-env` needs its configured encryption key and has
 //!   no DPAPI dependency.
@@ -173,19 +176,18 @@ pub fn registered_backend() -> Option<&'static str> {
 /// The root key environment variable retains its value for the process lifetime.
 /// The local copy zeroizes on drop.
 ///
-/// One store, one file, for the whole process — mirroring the platform
+/// One store, one file, for the whole process, mirroring the platform
 /// keyring's own shape (one Keychain / one Secret Service collection / one
 /// Credential Manager vault shared by every profile on the host). This is
-/// safe because the `(service, account)` coordinate space is ALREADY
-/// profile-scoped by convention throughout this codebase (e.g.
-/// `stellar-agent-owner-<profile>`, `stellar-agent-signer-<profile>`) — the
-/// SAME disambiguation the platform keyring already relies on, not a new
-/// property this store introduces.
+/// safe because the `(service, account)` coordinate space is profile-scoped
+/// by convention throughout this codebase (e.g.
+/// `stellar-agent-owner-<profile>`, `stellar-agent-signer-<profile>`), the
+/// same disambiguation the platform keyring relies on.
 ///
 /// Called by `stellar_agent_network::keyring::init_platform_keyring_store`
 /// when [`requested_backend`] returns `Some`, in place of registering the
 /// platform store. Never falls back to the platform store or to an
-/// unprotected store on any failure — the caller MUST propagate `Err` and
+/// unprotected store on any failure: the caller MUST propagate `Err` and
 /// refuse the operation (fail-closed).
 ///
 /// # Errors
@@ -200,12 +202,8 @@ pub fn init_headless_store(backend: &str) -> Result<(), HeadlessKeyringInitError
             let raw = Zeroizing::new(std::env::var(ENV_KEY_VAR).map_err(|_| {
                 HeadlessKeyringInitError::InvalidEnvKey("environment variable is not set")
             })?);
-            let key = crypto::parse_env_key(&raw).map_err(|e| match e {
-                crypto::CryptoError::InvalidEnvKey(detail) => {
-                    HeadlessKeyringInitError::InvalidEnvKey(detail)
-                }
-                _ => HeadlessKeyringInitError::InvalidEnvKey("key parse failed"),
-            })?;
+            let key =
+                crypto::parse_env_key(&raw).map_err(HeadlessKeyringInitError::InvalidEnvKey)?;
             ProtectionMode::EnvKey(Arc::new(key))
         }
         "headless-dpapi" => {
@@ -234,7 +232,7 @@ pub fn init_headless_store(backend: &str) -> Result<(), HeadlessKeyringInitError
 /// Returns the OS-conventional headless-keyring file path:
 /// `<canonical_data_root>/headless-keyring/store.keyring`.
 ///
-/// One file for the whole host/user — see [`init_headless_store`]'s docs for
+/// One file for the whole host/user. See [`init_headless_store`]'s docs for
 /// why this is safe (the coordinate space inside the file is already
 /// profile-scoped, mirroring the platform keyring's own single-shared-store
 /// shape).

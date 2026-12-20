@@ -45,8 +45,8 @@ use stellar_agent_approval_remote::enroll_listener::{
     SignedEnrollmentConfig, SignedEnrollmentHandle, start_signed_enrollment,
 };
 use stellar_agent_approval_ui::operator_enroll::{
-    MainnetCredentialExportError, OperatorEnrollAwaitError, OperatorEnrollStartError,
-    PendingOperatorEnrollment, start_mainnet_approval_enroll,
+    MainnetApprovalEnrollment, MainnetCredentialExportError, OperatorEnrollAwaitError,
+    OperatorEnrollStartError, PendingOperatorEnrollment, start_mainnet_approval_enroll,
 };
 use stellar_agent_core::approval::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential};
 use stellar_agent_core::envelope::Envelope;
@@ -393,6 +393,8 @@ fn signed_origin_from(
 }
 
 impl EnrollCeremony for SignedEnrollmentHandle {
+    type Kind = MainnetApprovalEnrollment;
+
     fn enroll_url(&self) -> String {
         Self::enroll_url(self)
     }
@@ -400,7 +402,8 @@ impl EnrollCeremony for SignedEnrollmentHandle {
     async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    {
         Self::await_completion_until(self, deadline).await
     }
 
@@ -444,7 +447,7 @@ async fn enroll_until_done<Handle, Code>(
     read_code: impl FnOnce() -> Code,
 ) -> EnrollmentEnd
 where
-    Handle: EnrollCeremony,
+    Handle: EnrollCeremony<Kind = MainnetApprovalEnrollment>,
     Code: Future<Output = io::Result<Option<String>>>,
 {
     let handoff = match mode.open(&handle.enroll_url(), opener) {
@@ -470,10 +473,7 @@ where
     {
         CeremonyEnd::Confirmed(confirmed) => match confirmed.into_mainnet_policy_credential() {
             Ok(credential) => EnrollmentEnd::Exported(credential),
-            Err(
-                MainnetCredentialExportError::WrongPurpose
-                | MainnetCredentialExportError::CredentialInvalid,
-            ) => EnrollmentEnd::Unavailable,
+            Err(MainnetCredentialExportError::CredentialInvalid) => EnrollmentEnd::Unavailable,
         },
         CeremonyEnd::TimedOut | CeremonyEnd::Expired => EnrollmentEnd::Expired,
         CeremonyEnd::Failed(OperatorEnrollAwaitError::CodeExhausted) => {
@@ -748,7 +748,11 @@ pub(crate) mod tests {
 
     /// A started mainnet approval enrollment server, its URL and bootstrap
     /// token.
-    async fn start() -> (OperatorEnrollHandle, String, String) {
+    async fn start() -> (
+        OperatorEnrollHandle<MainnetApprovalEnrollment>,
+        String,
+        String,
+    ) {
         let handle =
             start_mainnet_approval_enroll("main".to_owned(), None, PageIdentity::neutral())
                 .await
@@ -1537,6 +1541,8 @@ pub(crate) mod tests {
     pub(crate) struct FailingShutdown;
 
     impl EnrollCeremony for FailingShutdown {
+        type Kind = MainnetApprovalEnrollment;
+
         fn enroll_url(&self) -> String {
             "http://localhost:65535/enroll".to_owned()
         }
@@ -1544,7 +1550,8 @@ pub(crate) mod tests {
         async fn await_completion_until(
             &mut self,
             _deadline: Instant,
-        ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+        ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+        {
             Err(OperatorEnrollAwaitError::Timeout)
         }
 
@@ -1622,7 +1629,7 @@ pub(crate) mod tests {
         let reply = client.post_credential(&valid.json()).await.unwrap();
         assert_eq!(reply.status, 200, "{reply:?}");
         let pending = handle
-            .await_completion(Duration::from_secs(30))
+            .await_completion_until(Instant::now() + Duration::from_secs(30))
             .await
             .unwrap();
         assert_eq!(pending.purpose(), EnrollmentPurpose::MainnetApproval);
@@ -1656,7 +1663,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(reply.status, 200, "{reply:?}");
         let pending = handle
-            .await_completion(Duration::from_secs(30))
+            .await_completion_until(Instant::now() + Duration::from_secs(30))
             .await
             .unwrap();
         assert_eq!(pending.purpose(), EnrollmentPurpose::RemoteOperator);
