@@ -1,14 +1,19 @@
 //! Fail-closed validation of [`stellar_agent_core::profile::schema::RemoteApprovalConfig`]
 //! at `approve serve --remote` start time.
 //!
-//! `RemoteApprovalConfig.rp_id` and `.bind` deserialise as free-form strings —
-//! the profile schema itself does not (and should not; it has no network
+//! `RemoteApprovalConfig.rp_id` and `.bind` deserialize as free-form strings.
+//! The profile schema itself does not (and should not; it has no network
 //! concept) validate that `rp_id` is a usable WebAuthn Relying Party ID or
 //! that `bind` is a parseable socket address. This module is the single place
 //! that rejects a malformed config BEFORE the process attempts to bind a
 //! TLS listener or provision a certificate for it.
 
 use std::net::SocketAddr;
+
+/// Maximum length of a DNS hostname in its text form: 255 octets on the wire
+/// (RFC 1035 section 2.3.4) less the leading length octet and the root label,
+/// as RFC 1123 section 2.1 applies it to host names.
+const MAX_DNS_HOSTNAME_BYTES: usize = 253;
 
 /// A `RemoteApprovalConfig` value failed validation for remote-approval start.
 #[derive(Debug, thiserror::Error)]
@@ -67,7 +72,7 @@ pub fn validate_remote_config(
 /// See [`RemoteConfigValidationError::EmptyRpId`],
 /// [`RemoteConfigValidationError::RpIdIsIpLiteral`],
 /// [`RemoteConfigValidationError::RpIdNotAHostname`].
-pub fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
+fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
     if rp_id.is_empty() {
         return Err(RemoteConfigValidationError::EmptyRpId);
     }
@@ -81,7 +86,7 @@ pub fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
         return Err(RemoteConfigValidationError::RpIdIsIpLiteral);
     }
 
-    if rp_id.len() > 253 || !is_well_formed_hostname(rp_id) {
+    if rp_id.len() > MAX_DNS_HOSTNAME_BYTES || !is_well_formed_hostname(rp_id) {
         return Err(RemoteConfigValidationError::RpIdNotAHostname);
     }
 
@@ -93,12 +98,9 @@ pub fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
 /// characters, never starting or ending with a hyphen.
 ///
 /// This is a conservative syntactic check (RFC 1123), not a resolvability
-/// check — the operator is responsible for making `rp_id` actually resolve
+/// check. The operator is responsible for making `rp_id` actually resolve
 /// from the approving device (internal DNS or a hosts-file entry).
 fn is_well_formed_hostname(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
     s.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
@@ -179,6 +181,15 @@ mod tests {
                 "expected RpIdNotAHostname for {bad:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn rp_id_length_is_capped_at_253_bytes() {
+        let longest = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
+        assert_eq!(longest.len(), 253);
+        assert!(validate_rp_id(&longest).is_ok());
+        let err = validate_rp_id(&format!("{longest}a")).unwrap_err();
+        assert!(matches!(err, RemoteConfigValidationError::RpIdNotAHostname));
     }
 
     #[test]

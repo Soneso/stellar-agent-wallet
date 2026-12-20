@@ -366,17 +366,25 @@ body {
   </main>
   <script src="/static/login.js"></script>
 </body>
-</html>200application/javascript; charset=utf-8default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'// Stellar Agent Wallet — remote-approval login-page browser glue.
+</html>200application/javascript; charset=utf-8default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'// Stellar Agent Wallet, remote-approval login-page browser glue.
 //
-// Same-origin, no build step. Served ungated at GET /static/login.js: the
-// passkey login ceremony IS the authentication step, so there is no session
-// yet for this script to run behind. Runs the WebAuthn login ceremony —
-// mints a single-use login challenge, invokes navigator.credentials.get,
-// posts the resulting assertion — and on success navigates to /inbox (the
-// server has already set the session cookie by the time the POST resolves).
+// Same-origin, no build step. Served ungated at GET /static/login.js and, on
+// a signed-origin listener, at GET /static/signed-login.js: the passkey login
+// ceremony IS the authentication step, so there is no session yet for this
+// script to run behind. Runs the WebAuthn login ceremony (mints a single-use
+// login challenge, invokes navigator.credentials.get, posts the resulting
+// assertion) and on success navigates to /inbox (the server has already set
+// the session cookie by the time the POST resolves). A signed-origin page
+// carries a #login-destination island: there the ceremony uses the relying
+// party the challenge names and navigates to the island's destination.
 
 (function () {
   "use strict";
+
+  // The WebAuthn ceremony timeout in milliseconds, and how often a busy
+  // server answer is retried.
+  var WEBAUTHN_TIMEOUT_MS = 60000;
+  var MAX_BUSY_RETRIES = 3;
 
   function b64urlToBytes(b64url) {
     var b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
@@ -421,6 +429,12 @@ body {
     document.documentElement.setAttribute("data-state", state);
   }
 
+  // The #login-destination island of a signed-origin login page, which
+  // follows this script's tag and is read once the operator clicks.
+  function destinationIsland() {
+    return document.getElementById("login-destination");
+  }
+
   function login(retries) {
     setStatus("Requesting challenge\u2026", "busy");
     return fetch("/login/challenge", { method: "POST" })
@@ -431,13 +445,15 @@ body {
         return resp.json();
       })
       .then(function (body) {
-        return navigator.credentials.get({
-          publicKey: {
-            challenge: b64urlToBytes(body.challenge),
-            userVerification: "required",
-            timeout: 60000,
-          },
-        });
+        var publicKey = {
+          challenge: b64urlToBytes(body.challenge),
+          userVerification: "required",
+          timeout: WEBAUTHN_TIMEOUT_MS,
+        };
+        if (destinationIsland()) {
+          publicKey.rpId = body.rp_id;
+        }
+        return navigator.credentials.get({ publicKey: publicKey });
       })
       .then(function (assertion) {
         setStatus("Verifying\u2026", "busy");
@@ -463,7 +479,8 @@ body {
           throw new Error("login_failed");
         }
         setStatus("Signed in.", "ok");
-        window.location.href = "/inbox";
+        var island = destinationIsland();
+        window.location.href = island ? JSON.parse(island.textContent).destination : "/inbox";
       })
       .catch(function (error) {
         var message = error.message === "store_busy"
@@ -476,16 +493,16 @@ body {
   var btn = document.getElementById("login-btn");
   if (btn) {
     btn.addEventListener("click", function () {
-      login(3);
+      login(MAX_BUSY_RETRIES);
     });
   }
 })();
-200application/javascript; charset=utf-8default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'// Stellar Agent Wallet — remote-approval passkey enrollment helper page.
+200application/javascript; charset=utf-8default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'// Stellar Agent Wallet, remote-approval passkey enrollment helper page.
 //
 // Same-origin, no build step. Served ungated at GET /static/enroll.js: like
 // the login ceremony, enrollment must run before any session exists. Runs
 // navigator.credentials.create() against THIS origin's rp_id (read from the
-// #enroll-data island — a WebAuthn credential is bound to its rp.id at
+// #enroll-data island; a WebAuthn credential is bound to its rp.id at
 // creation, so this page must be served from https://<rp_id> for the result
 // to be usable against this listener) and displays the resulting credential
 // id, SEC1-uncompressed public key, and a best-effort seeded sign count for
@@ -495,6 +512,13 @@ body {
 
 (function () {
   "use strict";
+
+  // COSE algorithm identifier of ES256 (RFC 9053 section 2.1), the length of
+  // the client-side challenge (WebAuthn Level 2 section 13.4.3 asks for at
+  // least 16 random bytes) and of the random user handle, in bytes.
+  var COSE_ALG_ES256 = -7;
+  var CHALLENGE_BYTES = 32;
+  var USER_ID_BYTES = 16;
 
   function b64urlFromBytes(bytes) {
     var bin = "";
@@ -528,7 +552,7 @@ body {
   }
 
   // Extracts the 32-bit big-endian signature counter from authenticatorData
-  // bytes [33..37) — rp_id_hash (0..32) + flags (32) + counter (33..37) —
+  // bytes [33..37) (rp_id_hash (0..32) + flags (32) + counter (33..37)),
   // the same offsets stellar-agent-approval-remote::verify reads at
   // assertion time. Returns 0 ("counter unsupported", per WebAuthn Level 2)
   // when the browser lacks getAuthenticatorData() rather than parsing the
@@ -606,15 +630,15 @@ body {
 
   function enroll(island) {
     setStatus("Creating passkey\u2026", "busy");
-    var challenge = crypto.getRandomValues(new Uint8Array(32));
-    var userId = crypto.getRandomValues(new Uint8Array(16));
+    var challenge = crypto.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
+    var userId = crypto.getRandomValues(new Uint8Array(USER_ID_BYTES));
     return navigator.credentials
       .create({
         publicKey: {
           rp: { id: island.rp_id, name: "Stellar Agent Wallet" },
           user: { id: userId, name: "operator", displayName: "Operator" },
           challenge: challenge,
-          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          pubKeyCredParams: [{ type: "public-key", alg: COSE_ALG_ES256 }],
           authenticatorSelection: {
             residentKey: "required",
             userVerification: "required",

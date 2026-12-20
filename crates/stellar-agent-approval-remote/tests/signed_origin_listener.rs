@@ -2769,6 +2769,16 @@ async fn signed_origin_login_continues_to_the_selected_id() {
     );
     assert!(html.contains("/static/signed-login.js"));
     assert!(!html.contains("/bootstrap/"));
+    let script = browser
+        .request("GET", "/static/signed-login.js")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script.text().await.unwrap(),
+        include_str!("../src/web/login.js")
+    );
     browser.login(1).await;
     let response = browser
         .request("GET", &format!("/approvals/{nonce}"))

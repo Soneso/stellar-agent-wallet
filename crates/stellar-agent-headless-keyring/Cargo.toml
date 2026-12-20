@@ -31,6 +31,9 @@ chacha20poly1305 = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 stellar-agent-windows-identity = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+stellar-agent-windows-identity = { workspace = true, features = ["test-helpers"] }
+
 [dev-dependencies]
 stellar-agent-headless-keyring = { path = ".", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }

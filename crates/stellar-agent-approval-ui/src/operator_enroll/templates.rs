@@ -3,7 +3,7 @@
 //! One page is rendered server-side: `GET /enroll`. Dynamic values are
 //! embedded only through a `<script type="application/json">` data island,
 //! never inline JS, matching the convention documented at
-//! `crate::templates` — the browser does not execute `application/json`
+//! `crate::templates`: the browser does not execute `application/json`
 //! content, so the embedded values cannot escalate to script execution. All
 //! executable logic lives in the same-origin `/static/operator-enroll.js`,
 //! keeping the CSP at `script-src 'self'` with no `'unsafe-inline'`.
@@ -11,13 +11,15 @@
 //! # Presentation
 //!
 //! The centred-card layout from [`stellar_agent_loopback_http::brand`], the
-//! same one the WebAuthn bridge's ceremony pages use — this page is also a
-//! single one-shot ceremony the operator either completes or abandons.
+//! same one the WebAuthn bridge's ceremony pages use, because this page is
+//! also a single one-shot ceremony the operator either completes or abandons.
 
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_LOOPBACK};
-use stellar_agent_loopback_http::escape::html_escape;
+use stellar_agent_loopback_http::escape::{html_escape, json_data_island};
 
 use super::EnrollmentPurpose;
+use super::enrollment_code::CODE_DIGITS;
+use super::registration::MAX_LABEL_BYTES;
 
 /// Enrollment-only rules: the label field, its caption, and the
 /// confirmation code.
@@ -64,20 +66,6 @@ const ENROLL_STYLE: &str = r"
   margin-top: 16px;
 }
 ";
-
-/// Serialise `value` to JSON safe to embed inside a
-/// `<script type="application/json">` element.
-///
-/// `serde_json` performs JSON-string escaping; `<`, `>`, and `&` are then
-/// replaced with their `\uXXXX` forms so the text can never contain a literal
-/// `</script>` sequence, while remaining valid JSON for `JSON.parse`.
-fn json_data_island(value: &serde_json::Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-}
 
 /// Renders the interactive operator-enrollment page (`GET /enroll`).
 ///
@@ -169,7 +157,7 @@ pub(super) fn render_enroll_page(
          the code this page shows at the terminal that started the enrollment.</p>
       <div class="field">
         <label for="label-input">Label (e.g. "laptop")</label>
-        <input type="text" id="label-input" maxlength="64" autocomplete="off"{label_prefill_attr}>
+        <input type="text" id="label-input" maxlength="{MAX_LABEL_BYTES}" autocomplete="off"{label_prefill_attr}>
       </div>
       <div class="status" id="status">Enter a label and create the passkey.</div>
       <p class="confirmation-code" id="confirmation-code" hidden></p>
@@ -230,7 +218,7 @@ pub(super) fn render_code_page(profile: &str, origin: &str, identity: &PageIdent
          admits five attempts and expires with the enrollment.</p>
       <div class="field">
         <label for="code-input">Enrollment code</label>
-        <input type="text" id="code-input" maxlength="8" inputmode="numeric" autocomplete="off">
+        <input type="text" id="code-input" maxlength="{CODE_DIGITS}" inputmode="numeric" autocomplete="off">
       </div>
       <div class="status" id="status">Enter the code from the terminal.</div>
       <button class="enroll-btn" id="code-btn" type="button">Continue</button>

@@ -1,6 +1,6 @@
 //! `GET /healthz` readiness-probe handler.
 //!
-//! Returns `{"status":"ok"}` with `200 OK`. No authentication or CSRF check —
+//! Returns `{"status":"ok"}` with `200 OK`. No authentication or CSRF check:
 //! this is a public diagnostic endpoint.
 //!
 //! # Tracing posture
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 // GET /healthz
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Readiness probe — returns `{"status":"ok"}` with `200 OK`.
+/// Readiness probe: returns `{"status":"ok"}` with `200 OK`.
 ///
 /// This route requires no authentication and carries no CSRF check; it is a
 /// public diagnostic endpoint.  The response shape is fixed and deterministic.

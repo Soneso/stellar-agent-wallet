@@ -13,7 +13,7 @@
 ///
 /// # Variants
 ///
-/// - [`BridgeStartError::NonLoopbackBind`] — the caller supplied a non-loopback
+/// - [`BridgeStartError::NonLoopbackBind`]: the caller supplied a non-loopback
 ///   address.  The bridge only accepts `127.0.0.1` (IPv4 loopback) or `::1`
 ///   (IPv6 loopback) as a runtime defence.
 /// - [`BridgeStartError::LoopbackPair`]: `127.0.0.1` and `[::1]` could not

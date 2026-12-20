@@ -13,6 +13,10 @@ categories = ["os::windows-apis", "authentication"]
 [lib]
 name = "stellar_agent_windows_identity"
 
+[features]
+# Exposes the Windows `dpapi_protect` fixture to other crates' tests; never enabled in a release build.
+test-helpers = []
+
 [dependencies]
 thiserror = { workspace = true }
 

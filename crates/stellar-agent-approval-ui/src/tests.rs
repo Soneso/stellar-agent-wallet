@@ -662,7 +662,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 
 /// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs.
 /// Consent page titles and browser messages use neutral protected-consent copy;
-/// the remaining renderings and scripts retain their prior byte pins.
+/// the remaining HTML renderings retain their prior byte pins.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
@@ -703,15 +703,15 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app.js",
-        "d9d9539353991cf5f404b8c05555530f91eed203747afaca0ee2bc54aab1d18d",
+        "76c70da7342f49b0e207c458706d8b47e70d543919fa157c27b51608bda0a155",
     ),
     (
         "app_shared.js",
-        "2b322abfb843c8b828e37230e088fea2b9780cf3c01176aff735735bfed510ec",
+        "d0e991f522ee5329028e7332295e40de6ea87d32152232adf705e7a68dcb5437",
     ),
     (
         "mainnet-presence.js",
-        "e05448996a93e07c41572775e4e934824ec2badad48a3741f27664210999a07b",
+        "19dc1ed77ad99e300376e147da816b42064083280264b1b1f909d891ffb681f7",
     ),
 ];
 

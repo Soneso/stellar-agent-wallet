@@ -6,7 +6,7 @@
 //! This small Windows-only crate
 //! contains the Win32 FFI these two callers need and exposes safe APIs.
 //!
-//! - [`current_user_sid_string`] reads the current process token's user
+//! - `current_user_sid_string` reads the current process token's user
 //!   account SID. The SID binds approval attestations to the OS user that
 //!   created them, so an attestation blob minted by one user cannot be
 //!   replayed by another user on the same machine.
@@ -16,11 +16,13 @@
 //!   grants nothing to anyone else. The CLI writes its private browser
 //!   redirect file into such a directory. Both are Windows-only and have no
 //!   stub on other targets.
-//! - [`dpapi_protect`] / [`dpapi_unprotect`] wrap DPAPI CurrentUser-scope
-//!   protect/unprotect, and [`dpapi_protect_with_entropy`] /
-//!   [`dpapi_unprotect_with_entropy`] add DPAPI's optional entropy, consumed
-//!   by `stellar-agent-headless-keyring`'s `dpapi` protection mode. Both calls require access to the current user's
-//!   DPAPI master key and pass `CRYPTPROTECT_UI_FORBIDDEN` to prevent UI prompts.
+//! - `dpapi_unprotect` opens DPAPI CurrentUser-scope blobs without entropy.
+//!   `dpapi_protect` seals them in Windows unit tests or with `test-helpers`.
+//!   `dpapi_protect_with_entropy` /
+//!   `dpapi_unprotect_with_entropy` add DPAPI's optional entropy, consumed
+//!   by `stellar-agent-headless-keyring`'s `dpapi` protection mode. All four calls
+//!   require access to the current user's DPAPI master key and pass
+//!   `CRYPTPROTECT_UI_FORBIDDEN` to prevent UI prompts.
 //!   Key-authenticated SSH sessions can lack master-key access; an interactive
 //!   desktop logon may help. The wallet's `headless-env` backend avoids this
 //!   dependency and requires its configured encryption key.
@@ -61,10 +63,6 @@ pub enum WindowsIdentityError {
     /// A path passed to a Win32 API contains a NUL character.
     #[error("path contains a NUL character")]
     PathContainsNul,
-    /// Returned only by the non-Windows stub of [`current_user_sid_string`];
-    /// unreachable when the crate is used as intended, behind a Windows cfg.
-    #[error("Windows SID lookup is only available on Windows")]
-    UnsupportedPlatform,
 }
 
 /// Returns the current process token user's SID string, for example
@@ -77,21 +75,6 @@ pub enum WindowsIdentityError {
 #[cfg(target_os = "windows")]
 pub fn current_user_sid_string() -> Result<String, WindowsIdentityError> {
     windows::current_user_sid_string()
-}
-
-/// Non-Windows stub so the wrapper crate remains buildable on authoring hosts.
-///
-/// `stellar-agent-core` only calls this crate behind `#[cfg(target_os =
-/// "windows")]`; this function exists for direct crate tests and docs on other
-/// platforms.
-///
-/// # Errors
-///
-/// Always returns [`WindowsIdentityError::UnsupportedPlatform`] on non-Windows
-/// targets.
-#[cfg(not(target_os = "windows"))]
-pub fn current_user_sid_string() -> Result<String, WindowsIdentityError> {
-    Err(WindowsIdentityError::UnsupportedPlatform)
 }
 
 /// Creates `path` as a new directory whose DACL grants full access to the
@@ -153,20 +136,15 @@ pub enum DpapiError {
         /// The Win32 API label.
         api: &'static str,
     },
-    /// The input exceeds DPAPI's `u32` length field. Unreachable for
-    /// keyring-sized secrets; refusing is strictly safer than sealing a
-    /// silently truncated prefix.
+    /// The input or entropy length exceeds DPAPI's `u32` length field.
     #[error("input exceeds the DPAPI maximum length")]
     InputTooLarge,
-    /// Returned only by the non-Windows stubs of [`dpapi_protect`] /
-    /// [`dpapi_unprotect`]; unreachable when the crate is used as intended,
-    /// behind a Windows cfg.
-    #[error("DPAPI is only available on Windows")]
-    UnsupportedPlatform,
 }
 
 /// Encrypts `plaintext` with DPAPI CurrentUser scope
 /// (`CryptProtectData`, no optional entropy, no `LOCAL_MACHINE` flag).
+///
+/// Available on Windows in unit tests or with the `test-helpers` feature.
 ///
 /// Processes running as the same Windows user can decrypt with
 /// [`dpapi_unprotect`] when their session can access that user's DPAPI master
@@ -175,17 +153,17 @@ pub enum DpapiError {
 /// # Errors
 ///
 /// Returns [`DpapiError`] if the underlying `CryptProtectData` call fails.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", any(test, feature = "test-helpers")))]
 pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, DpapiError> {
     dpapi::protect(plaintext, None)
 }
 
-/// Decrypts `ciphertext` previously produced by [`dpapi_protect`].
+/// Decrypts `ciphertext` previously produced by `dpapi_protect`.
 ///
 /// # Errors
 ///
 /// Returns [`DpapiError`] if the underlying `CryptUnprotectData` call fails
-/// (including the fail-closed case of a corrupted or tampered blob — DPAPI
+/// (including the fail-closed case of a corrupted or tampered blob: DPAPI
 /// blobs carry their own integrity protection, and a modified blob fails to
 /// unprotect rather than silently returning altered plaintext).
 #[cfg(target_os = "windows")]
@@ -193,7 +171,7 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, DpapiError> {
     dpapi::unprotect(ciphertext, None)
 }
 
-/// Encrypts `plaintext` as [`dpapi_protect`] does, with `entropy` as DPAPI's
+/// Encrypts `plaintext` as `dpapi_protect` does, with `entropy` as DPAPI's
 /// optional entropy.
 ///
 /// The blob opens only through [`dpapi_unprotect_with_entropy`] with the same
@@ -226,53 +204,6 @@ pub fn dpapi_unprotect_with_entropy(
     dpapi::unprotect(ciphertext, Some(entropy))
 }
 
-/// Non-Windows stub; see [`current_user_sid_string`]'s stub doc for the
-/// rationale (this crate must stay buildable on authoring hosts).
-///
-/// # Errors
-///
-/// Always returns [`DpapiError::UnsupportedPlatform`] on non-Windows targets.
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, DpapiError> {
-    Err(DpapiError::UnsupportedPlatform)
-}
-
-/// Non-Windows stub; see [`dpapi_protect`]'s stub doc for the rationale.
-///
-/// # Errors
-///
-/// Always returns [`DpapiError::UnsupportedPlatform`] on non-Windows targets.
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, DpapiError> {
-    Err(DpapiError::UnsupportedPlatform)
-}
-
-/// Non-Windows stub; see [`dpapi_protect`]'s stub doc for the rationale.
-///
-/// # Errors
-///
-/// Always returns [`DpapiError::UnsupportedPlatform`] on non-Windows targets.
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_protect_with_entropy(
-    _plaintext: &[u8],
-    _entropy: &[u8],
-) -> Result<Vec<u8>, DpapiError> {
-    Err(DpapiError::UnsupportedPlatform)
-}
-
-/// Non-Windows stub; see [`dpapi_protect`]'s stub doc for the rationale.
-///
-/// # Errors
-///
-/// Always returns [`DpapiError::UnsupportedPlatform`] on non-Windows targets.
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_unprotect_with_entropy(
-    _ciphertext: &[u8],
-    _entropy: &[u8],
-) -> Result<Vec<u8>, DpapiError> {
-    Err(DpapiError::UnsupportedPlatform)
-}
-
 /// Reads the volume serial number and the 64-bit file index of the file behind
 /// an open handle, which together identify the file on its volume
 /// independently of its path.
@@ -283,17 +214,6 @@ pub fn dpapi_unprotect_with_entropy(
 #[cfg(target_os = "windows")]
 pub fn file_identity(file: &std::fs::File) -> Result<(u32, u64), WindowsIdentityError> {
     windows::file_identity(file)
-}
-
-/// Non-Windows stub for [`file_identity`].
-///
-/// # Errors
-///
-/// Always returns [`WindowsIdentityError::UnsupportedPlatform`] on non-Windows
-/// targets.
-#[cfg(not(target_os = "windows"))]
-pub fn file_identity(_file: &std::fs::File) -> Result<(u32, u64), WindowsIdentityError> {
-    Err(WindowsIdentityError::UnsupportedPlatform)
 }
 
 // The Win32 FFI is the only place in the crate that needs unsafe; the workspace
@@ -593,10 +513,10 @@ mod windows {
         pub(super) ace_type: u8,
         /// The inheritance flags, for example `OBJECT_INHERIT_ACE` or
         /// `INHERITED_ACE`.
-        #[cfg_attr(not(test), allow(dead_code, reason = "read by the DACL shape tests"))]
+        #[cfg(test)]
         pub(super) flags: u8,
         /// The access mask of an access-allowed ACE; zero for other types.
-        #[cfg_attr(not(test), allow(dead_code, reason = "read by the DACL shape tests"))]
+        #[cfg(test)]
         pub(super) mask: u32,
         /// The trustee of an access-allowed ACE; `None` for other types and
         /// for an ACE whose trustee is not a valid SID.
@@ -610,7 +530,7 @@ mod windows {
         ///
         /// A NULL or absent DACL grants everyone full access and an empty
         /// DACL grants nothing; both are refused.
-        pub(super) fn admits_only(&self, user: &Sid, require_protected: bool) -> bool {
+        fn admits_only(&self, user: &Sid, require_protected: bool) -> bool {
             if require_protected && !self.protected {
                 return false;
             }
@@ -682,17 +602,20 @@ mod windows {
             // SAFETY: `ace` points to an ACE, which starts with an
             // `ACE_HEADER`.
             let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
-            let (mask, trustee) = if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
+            let trustee = if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
                 // SAFETY: `ace` points to an access-allowed ACE whose header
                 // gives its size in bytes.
-                unsafe { allowed_ace_body(ace, header.AceSize) }
+                unsafe { allowed_ace_trustee(ace, header.AceSize) }
             } else {
-                (0, None)
+                None
             };
             entries.push(AceEntry {
                 ace_type: header.AceType,
+                #[cfg(test)]
                 flags: header.AceFlags,
-                mask,
+                // SAFETY: `ace` points to the ACE that `header` describes.
+                #[cfg(test)]
+                mask: unsafe { allowed_ace_mask(ace, &header) },
                 trustee,
             });
         }
@@ -702,29 +625,42 @@ mod windows {
         })
     }
 
-    /// The access mask and trustee of the access-allowed ACE at `ace`. The
-    /// trustee is `None` when the ACE is too short for a valid SID.
+    /// The trustee of the access-allowed ACE at `ace`, or `None` when the ACE
+    /// is too short for a valid SID.
     ///
     /// # Safety
     ///
     /// `ace` must point to an access-allowed ACE of `size` readable bytes.
-    unsafe fn allowed_ace_body(ace: *const c_void, size: u16) -> (u32, Option<Sid>) {
+    unsafe fn allowed_ace_trustee(ace: *const c_void, size: u16) -> Option<Sid> {
         let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-        let Some(available) = usize::from(size).checked_sub(sid_offset) else {
-            return (0, None);
-        };
+        let available = usize::from(size).checked_sub(sid_offset)?;
         let base = ace.cast::<u8>();
-        // SAFETY: the ACE holds at least `sid_offset` bytes (checked above),
-        // and the mask lies before the SID.
-        let mask = unsafe {
-            base.add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask))
-                .cast::<u32>()
-                .read_unaligned()
-        };
         // SAFETY: the trustee starts `sid_offset` bytes into the ACE and the
         // `available` bytes after it lie within the ACE.
-        let trustee = unsafe { Sid::copy_from(base.add(sid_offset).cast_mut().cast(), available) };
-        (mask, trustee)
+        unsafe { Sid::copy_from(base.add(sid_offset).cast_mut().cast(), available) }
+    }
+
+    /// The access mask of the ACE at `ace`: zero unless it is an access-allowed
+    /// ACE that reaches its SID.
+    ///
+    /// # Safety
+    ///
+    /// `ace` must point to an ACE of `header.AceSize` readable bytes.
+    #[cfg(test)]
+    unsafe fn allowed_ace_mask(ace: *const c_void, header: &ACE_HEADER) -> u32 {
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || usize::from(header.AceSize) < std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+        {
+            return 0;
+        }
+        // SAFETY: the ACE holds at least its SID offset in bytes (checked
+        // above), and the mask lies before the SID.
+        unsafe {
+            ace.cast::<u8>()
+                .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask))
+                .cast::<u32>()
+                .read_unaligned()
+        }
     }
 
     /// Reads the DACL of `path`.
@@ -851,7 +787,7 @@ mod windows {
         let mut sid_string_ptr: *mut u16 = null_mut();
         // SAFETY: `sid` holds a valid SID live for the call and
         // `sid_string_ptr` is a valid out-pointer. Win32 allocates the returned
-        // string with LocalAlloc; this function frees it with LocalFree.
+        // string with LocalAlloc, owned below by `LocalAllocation`.
         let converted = unsafe { ConvertSidToStringSidW(sid.as_psid(), &mut sid_string_ptr) };
         if converted == 0 {
             return Err(last_error("ConvertSidToStringSidW"));
@@ -861,18 +797,12 @@ mod windows {
                 api: "ConvertSidToStringSidW",
             });
         }
+        let _allocation = LocalAllocation(sid_string_ptr.cast::<c_void>());
 
-        // Decode first, then free unconditionally: the SID string allocation
-        // must be released on both the success and the decode-failure path.
         // SAFETY: `sid_string_ptr` is non-null (checked above) and points to the
         // NUL-terminated UTF-16 string produced by `ConvertSidToStringSidW`,
-        // which stays live until the `LocalFree` below.
-        let decoded = unsafe { wide_null_terminated_to_string(sid_string_ptr) };
-        // SAFETY: `sid_string_ptr` was allocated by `ConvertSidToStringSidW` and
-        // must be released exactly once with `LocalFree`. `LocalFree` returns
-        // null on success; the handle is not used afterward.
-        let _ = unsafe { LocalFree(sid_string_ptr.cast::<c_void>()) };
-        decoded
+        // which `_allocation` keeps live until this function returns.
+        unsafe { wide_null_terminated_to_string(sid_string_ptr) }
     }
 
     /// Decodes a NUL-terminated UTF-16 string into an owned `String`.
@@ -938,7 +868,7 @@ mod dpapi {
                 // SAFETY: `pbData` was allocated by DPAPI (via LocalAlloc) on
                 // the success path that sets it non-null; the buffer may hold
                 // recovered PLAINTEXT (the unprotect path), so it is wiped
-                // before release — a freed-but-unwiped LocalAlloc block would
+                // before release: a freed-but-unwiped LocalAlloc block would
                 // retain a plaintext copy. Freeing exactly once on drop
                 // matches the Win32 ownership contract.
                 unsafe {
@@ -978,13 +908,7 @@ mod dpapi {
 
     pub(super) fn protect(plaintext: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, DpapiError> {
         let entropy = entropy.map(input_blob).transpose()?;
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: u32::try_from(plaintext.len()).map_err(|_| DpapiError::InputTooLarge)?,
-            // CryptProtectData does not mutate the input blob despite the
-            // non-const pointer in its signature; casting away const here
-            // matches the documented (if awkwardly typed) Win32 contract.
-            pbData: plaintext.as_ptr().cast_mut(),
-        };
+        let input = input_blob(plaintext)?;
         let mut out = OutBlob::default();
 
         // SAFETY: `input` points to `plaintext` for `plaintext.len()` bytes,
@@ -1027,10 +951,7 @@ mod dpapi {
         entropy: Option<&[u8]>,
     ) -> Result<Vec<u8>, DpapiError> {
         let entropy = entropy.map(input_blob).transpose()?;
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: u32::try_from(ciphertext.len()).map_err(|_| DpapiError::InputTooLarge)?,
-            pbData: ciphertext.as_ptr().cast_mut(),
-        };
+        let input = input_blob(ciphertext)?;
         let mut out = OutBlob::default();
 
         // SAFETY: same discipline as `protect` above, the entropy pointer
@@ -1049,7 +970,7 @@ mod dpapi {
         };
         if ok == 0 {
             // A tampered/corrupted blob surfaces here as an ordinary Win32
-            // failure (DPAPI blobs are self-authenticating) — the fail-closed
+            // failure (DPAPI blobs are self-authenticating): the fail-closed
             // path callers rely on.
             // SAFETY: `GetLastError` has no preconditions.
             let code = unsafe { GetLastError() };
@@ -1088,15 +1009,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn current_user_sid_string_is_windows_only() {
-        assert!(matches!(
-            current_user_sid_string(),
-            Err(WindowsIdentityError::UnsupportedPlatform)
-        ));
-    }
-
-    #[test]
     #[cfg(target_os = "windows")]
     fn file_identity_names_the_file_not_the_handle() {
         let exe = std::env::current_exe().expect("test binary path");
@@ -1106,17 +1018,6 @@ mod tests {
             file_identity(&first).expect("identity"),
             file_identity(&second).expect("identity")
         );
-    }
-
-    #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn file_identity_is_windows_only() {
-        let exe = std::env::current_exe().expect("test binary path");
-        let file = std::fs::File::open(exe).expect("open test binary");
-        assert!(matches!(
-            file_identity(&file),
-            Err(WindowsIdentityError::UnsupportedPlatform)
-        ));
     }
 
     #[test]
@@ -1139,10 +1040,6 @@ mod tests {
         assert_eq!(
             WindowsIdentityError::InvalidUtf16.to_string(),
             "SID string was not valid UTF-16"
-        );
-        assert_eq!(
-            WindowsIdentityError::UnsupportedPlatform.to_string(),
-            "Windows SID lookup is only available on Windows"
         );
         assert_eq!(
             WindowsIdentityError::InvalidSid {
@@ -1333,27 +1230,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn dpapi_functions_are_windows_only() {
-        assert!(matches!(
-            dpapi_protect(b"x"),
-            Err(DpapiError::UnsupportedPlatform)
-        ));
-        assert!(matches!(
-            dpapi_unprotect(b"x"),
-            Err(DpapiError::UnsupportedPlatform)
-        ));
-        assert!(matches!(
-            dpapi_protect_with_entropy(b"x", b"e"),
-            Err(DpapiError::UnsupportedPlatform)
-        ));
-        assert!(matches!(
-            dpapi_unprotect_with_entropy(b"x", b"e"),
-            Err(DpapiError::UnsupportedPlatform)
-        ));
-    }
-
-    #[test]
     fn dpapi_error_display_is_stable_for_every_variant() {
         assert_eq!(
             DpapiError::Win32 {
@@ -1373,10 +1249,6 @@ mod tests {
         assert_eq!(
             DpapiError::InputTooLarge.to_string(),
             "input exceeds the DPAPI maximum length"
-        );
-        assert_eq!(
-            DpapiError::UnsupportedPlatform.to_string(),
-            "DPAPI is only available on Windows"
         );
     }
 }

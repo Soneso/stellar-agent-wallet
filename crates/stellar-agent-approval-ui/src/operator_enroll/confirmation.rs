@@ -6,10 +6,11 @@
 //! the confirmation code the enrollment page displays.
 //! [`PendingOperatorEnrollment::confirm`] compares it, once, with the code of
 //! the staged credential; only the [`ConfirmedOperatorEnrollment`] it returns
-//! can [`ConfirmedOperatorEnrollment::persist`] an operator credential or
-//! [`ConfirmedOperatorEnrollment::into_mainnet_policy_credential`] export a
-//! mainnet approval credential, each for its own
-//! [`super::EnrollmentPurpose`] only.
+//! can persist an operator credential (a [`RemoteOperatorEnrollment`]
+//! ceremony) or export a mainnet approval credential (a
+//! [`MainnetApprovalEnrollment`] ceremony). The ceremony's
+//! [`EnrollmentKind`] is part of the type, so each confirmed enrollment
+//! offers only the step of its own purpose.
 //!
 //! # The confirmation code
 //!
@@ -25,6 +26,7 @@
 //! staged credential is that one. [`ConfirmationCode`] computes and compares
 //! it.
 
+use std::marker::PhantomData;
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -40,7 +42,7 @@ use stellar_agent_core::approval::webauthn_registration::ConfirmationCode;
 use stellar_agent_core::approval::webauthn_registration::PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN;
 
 use super::EnrollmentPurpose;
-use super::registration::{REGISTRATION_RP_ID, VerifiedOperatorRegistration};
+use super::registration::{CHALLENGE_BYTES, REGISTRATION_RP_ID, VerifiedOperatorRegistration};
 
 /// Domain separator of an operator credential's confirmation code.
 pub(super) const OPERATOR_CODE_DOMAIN: &[u8] = b"stellar-agent-operator-enrollment-confirmation:v1";
@@ -49,14 +51,43 @@ pub(super) const OPERATOR_CODE_DOMAIN: &[u8] = b"stellar-agent-operator-enrollme
 pub(super) const MAINNET_APPROVAL_CODE_DOMAIN: &[u8] =
     b"stellar-agent-mainnet-approval-enrollment-confirmation:v1";
 
-/// The message of a confirmed enrollment used for the other purpose.
-const WRONG_PURPOSE_MESSAGE: &str = "The enrollment purpose does not match the requested export.";
+/// What a ceremony enrolls a credential for, as a type: the
+/// [`EnrollmentPurpose`] of every pending and confirmed enrollment it yields.
+pub trait EnrollmentKind: sealed::Sealed {
+    /// The purpose of the ceremony.
+    const PURPOSE: EnrollmentPurpose;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// The kind of an operator credential ceremony
+/// ([`EnrollmentPurpose::RemoteOperator`]).
+#[derive(Debug)]
+pub enum RemoteOperatorEnrollment {}
+
+/// The kind of a mainnet approval credential ceremony
+/// ([`EnrollmentPurpose::MainnetApproval`]).
+#[derive(Debug)]
+pub enum MainnetApprovalEnrollment {}
+
+impl sealed::Sealed for RemoteOperatorEnrollment {}
+impl sealed::Sealed for MainnetApprovalEnrollment {}
+
+impl EnrollmentKind for RemoteOperatorEnrollment {
+    const PURPOSE: EnrollmentPurpose = EnrollmentPurpose::RemoteOperator;
+}
+
+impl EnrollmentKind for MainnetApprovalEnrollment {
+    const PURPOSE: EnrollmentPurpose = EnrollmentPurpose::MainnetApproval;
+}
 
 /// The operator credential's confirmation code of a credential registered
 /// over `challenge`; see [`enrollment_confirmation_code`].
 #[cfg(test)]
 pub(crate) fn operator_enrollment_confirmation_code(
-    challenge: &[u8; 32],
+    challenge: &[u8; CHALLENGE_BYTES],
     credential_id: &[u8],
     public_key_sec1: &[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN],
 ) -> String {
@@ -76,7 +107,7 @@ pub(crate) fn operator_enrollment_confirmation_code(
 #[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn enrollment_confirmation_code(
     purpose: EnrollmentPurpose,
-    challenge: &[u8; 32],
+    challenge: &[u8; CHALLENGE_BYTES],
     credential_id: &[u8],
     public_key_sec1: &[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN],
 ) -> String {
@@ -91,18 +122,19 @@ pub(crate) fn enrollment_confirmation_code(
 
 /// A verified registration the server accepted, with the code its page
 /// shows. Crosses from the server to the handle; never serialized.
-pub(crate) struct StagedEnrollment {
+pub(super) struct StagedEnrollment {
     registration: VerifiedOperatorRegistration,
     expected_code: ConfirmationCode,
+    #[cfg(any(test, feature = "test-helpers"))]
     purpose: EnrollmentPurpose,
 }
 
 impl StagedEnrollment {
     /// Stages `registration`, accepted for `challenge` by a `purpose`
     /// ceremony.
-    pub(crate) fn new(
+    pub(super) fn new(
         registration: VerifiedOperatorRegistration,
-        challenge: &[u8; 32],
+        challenge: &[u8; CHALLENGE_BYTES],
         purpose: EnrollmentPurpose,
     ) -> Self {
         let expected_code = ConfirmationCode::compute(
@@ -114,31 +146,38 @@ impl StagedEnrollment {
         Self {
             registration,
             expected_code,
+            #[cfg(any(test, feature = "test-helpers"))]
             purpose,
         }
     }
 
-    /// The staged registration awaiting confirmation until `deadline`.
-    pub(crate) fn with_deadline(self, deadline: Instant) -> PendingOperatorEnrollment {
+    /// The staged registration of a `K` ceremony awaiting confirmation until
+    /// `deadline`.
+    pub(super) fn with_deadline<K: EnrollmentKind>(
+        self,
+        deadline: Instant,
+    ) -> PendingOperatorEnrollment<K> {
         PendingOperatorEnrollment {
             staged: self,
             deadline,
+            kind: PhantomData,
         }
     }
 }
 
-/// A verified operator credential awaiting the operator's terminal
+/// A verified credential of a `K` ceremony awaiting the operator's terminal
 /// confirmation.
 ///
-/// Returned by [`super::OperatorEnrollHandle::await_completion`]. It carries
+/// Returned by [`super::OperatorEnrollHandle::await_completion_until`]. It carries
 /// the ceremony's deadline. It cannot be serialized, and `Debug` shows
 /// nothing of the credential or the expected code.
-pub struct PendingOperatorEnrollment {
+pub struct PendingOperatorEnrollment<K: EnrollmentKind> {
     staged: StagedEnrollment,
     deadline: Instant,
+    kind: PhantomData<K>,
 }
 
-impl PendingOperatorEnrollment {
+impl<K: EnrollmentKind> PendingOperatorEnrollment<K> {
     /// The ceremony deadline after which [`Self::confirm`] refuses.
     #[must_use]
     pub fn deadline(&self) -> Instant {
@@ -153,6 +192,7 @@ impl PendingOperatorEnrollment {
     }
 
     /// What the ceremony enrolled the credential for.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn purpose(&self) -> EnrollmentPurpose {
         self.staged.purpose
@@ -175,7 +215,7 @@ impl PendingOperatorEnrollment {
         self,
         submitted_code: &str,
         now: Instant,
-    ) -> Result<ConfirmedOperatorEnrollment, OperatorEnrollmentConfirmationError> {
+    ) -> Result<ConfirmedOperatorEnrollment<K>, OperatorEnrollmentConfirmationError> {
         if now >= self.deadline {
             return Err(OperatorEnrollmentConfirmationError::Expired);
         }
@@ -184,57 +224,79 @@ impl PendingOperatorEnrollment {
         }
         Ok(ConfirmedOperatorEnrollment {
             registration: self.staged.registration,
-            purpose: self.staged.purpose,
+            kind: PhantomData,
         })
     }
 }
 
-impl std::fmt::Debug for PendingOperatorEnrollment {
+impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingOperatorEnrollment")
             .finish_non_exhaustive()
     }
 }
 
-/// A credential the operator confirmed at the terminal, ready to persist or
-/// export for its purpose.
-pub struct ConfirmedOperatorEnrollment {
+/// A credential of a `K` ceremony the operator confirmed at the terminal,
+/// ready to persist or export for that purpose.
+///
+/// An operator credential ceremony's confirmation offers no export:
+///
+/// ```compile_fail
+/// use stellar_agent_approval_ui::operator_enroll::{
+///     ConfirmedOperatorEnrollment, RemoteOperatorEnrollment,
+/// };
+///
+/// fn export(confirmed: ConfirmedOperatorEnrollment<RemoteOperatorEnrollment>) {
+///     let _ = confirmed.into_mainnet_policy_credential();
+/// }
+/// ```
+///
+/// A mainnet approval ceremony's confirmation offers no `persist`:
+///
+/// ```compile_fail
+/// use stellar_agent_approval_ui::operator_enroll::{
+///     ConfirmedOperatorEnrollment, MainnetApprovalEnrollment,
+/// };
+/// use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
+///
+/// fn persist(
+///     confirmed: ConfirmedOperatorEnrollment<MainnetApprovalEnrollment>,
+///     store: &OperatorApprovalCredentialStore,
+/// ) {
+///     let _ = confirmed.persist(store);
+/// }
+/// ```
+pub struct ConfirmedOperatorEnrollment<K: EnrollmentKind> {
     registration: VerifiedOperatorRegistration,
-    purpose: EnrollmentPurpose,
+    kind: PhantomData<K>,
 }
 
-impl ConfirmedOperatorEnrollment {
-    /// The mainnet approval credential of a
-    /// [`EnrollmentPurpose::MainnetApproval`] ceremony, for the owner to add
+impl ConfirmedOperatorEnrollment<MainnetApprovalEnrollment> {
+    /// The mainnet approval credential of the ceremony, for the owner to add
     /// to `mainnet.approval_credentials` and sign. Nothing is written.
     ///
     /// # Errors
     ///
-    /// - [`MainnetCredentialExportError::WrongPurpose`] for an operator
-    ///   credential ceremony.
-    /// - [`MainnetCredentialExportError::CredentialInvalid`] when the
-    ///   verified registration has no policy form.
+    /// [`MainnetCredentialExportError::CredentialInvalid`] when the verified
+    /// registration has no policy form.
     pub fn into_mainnet_policy_credential(
         self,
     ) -> Result<MainnetApprovalCredential, MainnetCredentialExportError> {
-        if self.purpose != EnrollmentPurpose::MainnetApproval {
-            return Err(MainnetCredentialExportError::WrongPurpose);
-        }
         MainnetApprovalCredential::from_encoded(
             self.registration.credential_id_b64url(),
             &URL_SAFE_NO_PAD.encode(self.registration.public_key_sec1()),
         )
         .map_err(|_| MainnetCredentialExportError::CredentialInvalid)
     }
+}
 
+impl ConfirmedOperatorEnrollment<RemoteOperatorEnrollment> {
     /// Enrolls the confirmed credential into `store`, bound to
     /// `rp_id: "localhost"`, and returns the record written.
     ///
     /// # Errors
     ///
-    /// [`ApprovalError::Invalid`] for a mainnet approval credential
-    /// ceremony, whose credential is exported and never stored here. The
-    /// errors of [`OperatorApprovalCredentialStore::enroll`], including
+    /// The errors of [`OperatorApprovalCredentialStore::enroll`], including
     /// [`ApprovalError::DuplicateCredentialId`] when the ID was enrolled
     /// since the server staged it, and [`ApprovalError::WriterLocked`] under
     /// contention; an [`ApprovalError::Io`] when the system clock reads
@@ -243,11 +305,6 @@ impl ConfirmedOperatorEnrollment {
         self,
         store: &OperatorApprovalCredentialStore,
     ) -> Result<OperatorApprovalCredential, ApprovalError> {
-        if self.purpose != EnrollmentPurpose::RemoteOperator {
-            return Err(ApprovalError::Invalid {
-                reason: WRONG_PURPOSE_MESSAGE.to_owned(),
-            });
-        }
         let registered_at_unix_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(|e| ApprovalError::Io {
                 kind: std::io::ErrorKind::Other,
@@ -268,7 +325,7 @@ impl ConfirmedOperatorEnrollment {
     }
 }
 
-impl std::fmt::Debug for ConfirmedOperatorEnrollment {
+impl<K: EnrollmentKind> std::fmt::Debug for ConfirmedOperatorEnrollment<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfirmedOperatorEnrollment")
             .finish_non_exhaustive()
@@ -290,10 +347,6 @@ pub enum OperatorEnrollmentConfirmationError {
 /// refused.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainnetCredentialExportError {
-    /// The confirmed enrollment was requested for another purpose than the
-    /// ceremony enrolled it for.
-    #[error("The enrollment purpose does not match the requested export.")]
-    WrongPurpose,
     /// The verified registration has no mainnet policy form.
     #[error("The enrolled credential is not a valid mainnet approval credential.")]
     CredentialInvalid,
@@ -387,14 +440,20 @@ mod tests {
         assert_eq!(code(&challenge, &[0xa5; 32], &key), "1c3b-c8a8-faf5-58cb");
     }
 
-    fn pending(deadline: Instant) -> (PendingOperatorEnrollment, String, SoftwareRegistrar) {
-        pending_for(EnrollmentPurpose::RemoteOperator, deadline)
+    fn pending(
+        deadline: Instant,
+    ) -> (
+        PendingOperatorEnrollment<RemoteOperatorEnrollment>,
+        String,
+        SoftwareRegistrar,
+    ) {
+        pending_for(deadline)
     }
 
-    fn pending_for(
-        purpose: EnrollmentPurpose,
+    fn pending_for<K: EnrollmentKind>(
         deadline: Instant,
-    ) -> (PendingOperatorEnrollment, String, SoftwareRegistrar) {
+    ) -> (PendingOperatorEnrollment<K>, String, SoftwareRegistrar) {
+        let purpose = K::PURPOSE;
         let registrar = SoftwareRegistrar::new([0x11; 32], vec![0xa5; 16]);
         let challenge =
             RegistrationChallenge::from_parts([0x42; 32], Instant::now() + Duration::from_secs(60));
@@ -477,8 +536,9 @@ mod tests {
     }
 
     /// A code of one purpose never confirms a ceremony of the other; a
-    /// confirmed mainnet approval credential is exported and never
-    /// persisted, and a confirmed operator credential is never exported.
+    /// confirmed mainnet approval credential is exported and the store stays
+    /// empty. Only an operator ceremony's confirmation offers `persist`, and
+    /// only an approval ceremony's offers the export.
     #[test]
     fn export_and_persist_follow_the_purpose() {
         let dir = tempfile::tempdir().unwrap();
@@ -486,8 +546,8 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(30);
 
-        let (remote, remote_code, _) = pending_for(EnrollmentPurpose::RemoteOperator, deadline);
-        let (mainnet, mainnet_code, _) = pending_for(EnrollmentPurpose::MainnetApproval, deadline);
+        let (remote, remote_code, _) = pending_for::<RemoteOperatorEnrollment>(deadline);
+        let (mainnet, mainnet_code, _) = pending_for::<MainnetApprovalEnrollment>(deadline);
         assert_ne!(remote_code, mainnet_code);
         assert_eq!(
             mainnet.confirm(&remote_code, now).unwrap_err(),
@@ -498,31 +558,11 @@ mod tests {
             OperatorEnrollmentConfirmationError::Mismatch
         );
 
-        let (remote, code, _) = pending_for(EnrollmentPurpose::RemoteOperator, deadline);
+        let (remote, _, _) = pending_for::<RemoteOperatorEnrollment>(deadline);
         assert_eq!(remote.purpose(), EnrollmentPurpose::RemoteOperator);
-        assert_eq!(
-            remote
-                .confirm(&code, now)
-                .unwrap()
-                .into_mainnet_policy_credential()
-                .unwrap_err(),
-            MainnetCredentialExportError::WrongPurpose
-        );
-        assert_eq!(
-            MainnetCredentialExportError::WrongPurpose.to_string(),
-            "The enrollment purpose does not match the requested export."
-        );
 
-        let (mainnet, code, registrar) = pending_for(EnrollmentPurpose::MainnetApproval, deadline);
+        let (mainnet, code, registrar) = pending_for::<MainnetApprovalEnrollment>(deadline);
         assert_eq!(mainnet.purpose(), EnrollmentPurpose::MainnetApproval);
-        let confirmed = mainnet.confirm(&code, now).unwrap();
-        let ApprovalError::Invalid { reason } = confirmed.persist(&store).unwrap_err() else {
-            panic!("a mainnet approval credential is never stored");
-        };
-        assert_eq!(reason, WRONG_PURPOSE_MESSAGE);
-        assert!(store.list().unwrap().is_empty());
-
-        let (mainnet, code, _) = pending_for(EnrollmentPurpose::MainnetApproval, deadline);
         let exported = mainnet
             .confirm(&code, now)
             .unwrap()

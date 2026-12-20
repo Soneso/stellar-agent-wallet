@@ -47,7 +47,7 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 /// A port another account holds on `::1` costs one attempt; sixteen
 /// independent OS-assigned ports all held that way means the host is not in
 /// a state where a ceremony should start.
-pub const PAIR_BIND_ATTEMPTS: u32 = 16;
+const PAIR_BIND_ATTEMPTS: u32 = 16;
 
 /// The address family of one listener of a [`LoopbackPair`].
 ///
@@ -180,7 +180,7 @@ impl LoopbackPair {
     /// Port `0` asks the OS for a port on IPv4 and binds IPv6 on the same
     /// port. A bind of either family that fails with
     /// [`io::ErrorKind::AddrInUse`] releases what was bound and tries the
-    /// next port, at most [`PAIR_BIND_ATTEMPTS`] times; every other kind
+    /// next port, at most sixteen times; every other kind
     /// refuses at once and releases what was bound.
     ///
     /// A non-zero port is bound as given on both families.
@@ -199,7 +199,7 @@ impl LoopbackPair {
     ///   be bound for any other reason, such as a host without IPv6
     ///   loopback.
     /// - [`PairBindError::Exhausted`]: no OS-assigned port could be held on
-    ///   both families within [`PAIR_BIND_ATTEMPTS`] attempts.
+    ///   both families within sixteen attempts.
     pub async fn bind(port: u16) -> Result<Self, PairBindError> {
         if port == 0 {
             bind_ephemeral_with(
@@ -211,12 +211,6 @@ impl LoopbackPair {
         } else {
             bind_fixed(port).await
         }
-    }
-
-    /// The port both listeners hold.
-    #[must_use]
-    pub fn port(&self) -> u16 {
-        self.port
     }
 
     /// The IPv4 listener's address, `127.0.0.1:<port>`.
@@ -252,7 +246,7 @@ impl LoopbackPair {
 /// A bind of either family that fails with [`io::ErrorKind::AddrInUse`]
 /// releases what was bound and tries the next port, at most `attempts`
 /// times; every other kind refuses at once and releases what was bound.
-pub(crate) async fn bind_ephemeral_with<V4, V4Fut, V6, V6Fut>(
+async fn bind_ephemeral_with<V4, V4Fut, V6, V6Fut>(
     mut next_v4: V4,
     mut bind_v6: V6,
     attempts: u32,
@@ -310,7 +304,7 @@ async fn bind_fixed(port: u16) -> Result<LoopbackPair, PairBindError> {
 ///
 /// A failed bind refuses as [`fixed_port_refusal`] maps it, and a refusal
 /// releases what was bound.
-pub(crate) async fn bind_fixed_with<V4, V4Fut, V6, V6Fut>(
+async fn bind_fixed_with<V4, V4Fut, V6, V6Fut>(
     port: u16,
     bind_v4: V4,
     bind_v6: V6,
@@ -343,11 +337,11 @@ fn fixed_port_refusal(port: u16, family: LoopbackFamily, error: &io::Error) -> P
 }
 
 /// Resolves once a [`PairServer`] asks its listeners to stop.
-pub(crate) struct ShutdownSignal(watch::Receiver<bool>);
+struct ShutdownSignal(watch::Receiver<bool>);
 
 impl ShutdownSignal {
     /// Completes when shutdown is requested or every sender is gone.
-    pub(crate) async fn requested(mut self) {
+    async fn requested(mut self) {
         let _stopped_or_closed = self.0.wait_for(|stop| *stop).await;
     }
 }
@@ -405,7 +399,7 @@ impl PairServer {
     /// Spawns `serve` once per listener, each with its own shutdown signal,
     /// and makes the end of either task, a panic or an abort included,
     /// request the end of the other.
-    pub(crate) fn spawn<F, Fut>(pair: LoopbackPair, serve: F) -> Self
+    fn spawn<F, Fut>(pair: LoopbackPair, serve: F) -> Self
     where
         F: Fn(TcpListener, ShutdownSignal) -> Fut,
         Fut: Future<Output = io::Result<()>> + Send + 'static,
@@ -590,13 +584,13 @@ mod tests {
         let offered = offered.lock().unwrap().clone();
         assert_eq!(offered.first(), Some(&held), "the first IPv4 port is P");
         assert!(offered.len() >= 2, "a held IPv6 port costs one attempt");
-        assert_ne!(pair.port(), held, "the pair lands on another port");
-        assert_eq!(pair.v4.local_addr().unwrap(), v4(pair.port()));
-        assert_eq!(pair.v6.local_addr().unwrap(), v6(pair.port()));
-        assert_eq!(pair.v4_addr(), v4(pair.port()));
+        assert_ne!(pair.port, held, "the pair lands on another port");
+        assert_eq!(pair.v4.local_addr().unwrap(), v4(pair.port));
+        assert_eq!(pair.v6.local_addr().unwrap(), v6(pair.port));
+        assert_eq!(pair.v4_addr(), v4(pair.port));
         queued_connection_closes(queued).await;
-        assert!(accepts(v4(pair.port())).await);
-        assert!(accepts(v6(pair.port())).await);
+        assert!(accepts(v4(pair.port)).await);
+        assert!(accepts(v6(pair.port)).await);
     }
 
     #[tokio::test]
@@ -624,7 +618,7 @@ mod tests {
         let pair = bind_fixed_with(port, |_| async move { Ok(v4) }, |_| async move { Ok(v6) })
             .await
             .expect("both successful binds produce a fixed-port pair");
-        assert_eq!(pair.port(), port, "the pair keeps the requested port");
+        assert_eq!(pair.port, port, "the pair keeps the requested port");
         assert_eq!(pair.v4.local_addr().unwrap(), self::v4(port));
         assert_eq!(pair.v6.local_addr().unwrap(), self::v6(port));
     }
@@ -821,7 +815,7 @@ mod tests {
             )
             .with_state(Arc::clone(&hits));
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(router);
         let tasks = server.listener_tasks();
         assert_eq!(tasks.len(), 2, "one listener task per bound family");
@@ -915,7 +909,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(Router::new());
         assert!(accepts(v6(port)).await);
         let tasks = server.listener_tasks();
@@ -925,7 +919,7 @@ mod tests {
 
         // A pending join that is dropped aborts both servers.
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(Router::new());
         assert!(accepts(v4(port)).await);
         assert!(accepts(v6(port)).await);
@@ -997,7 +991,7 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let pair = LoopbackPair::bind(0).await.unwrap();
-            let port = pair.port();
+            let port = pair.port;
             let server = pair.serve(slow_router(Arc::clone(&entered), Arc::clone(&release)));
             let tasks = server.listener_tasks();
             assert_eq!(tasks.len(), 2, "one listener task per bound family");

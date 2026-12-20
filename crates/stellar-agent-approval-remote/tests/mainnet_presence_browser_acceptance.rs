@@ -222,7 +222,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
         .await
         .unwrap();
     let staged = enrollment
-        .await_completion(Duration::from_secs(30))
+        .await_completion_until(std::time::Instant::now() + Duration::from_secs(30))
         .await
         .unwrap();
     wait_text(&page, "status", "Awaiting confirmation").await;

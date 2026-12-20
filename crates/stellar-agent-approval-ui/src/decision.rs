@@ -10,7 +10,7 @@
 //! The server never holds a resident
 //! [`PendingApprovalStore`].
 //! Every call here opens the store via [`open_with_retry`], performs the one
-//! action, and lets the store drop — releasing the advisory file lock — before
+//! action, and lets the store drop (releasing the advisory file lock) before
 //! returning. Lock contention that survives the bounded retry surfaces as
 //! [`Outcome::Busy`] rather than an error or a panic.
 //!
@@ -95,7 +95,8 @@ use stellar_agent_core::approval::witness::{
 };
 use stellar_agent_core::approval::{
     ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit, ConsentAuthorization,
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore,
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, MAINNET_ATTESTATION_VERSION,
+    MAINNET_INTENT_ATTESTATION_VERSION, PendingApproval, PendingApprovalStore,
     RemoteApprovalAuthority, Surface, VerifiedConsentPublication, approval_view_digest,
     attest::attest_and_persist_with_row, attest_and_persist, decode_sha256_hex,
     load_and_validate_entry, load_attestation_key, open_with_retry, process_uid_for_attestation,
@@ -114,7 +115,7 @@ use stellar_agent_core::timefmt;
 /// One hour: long enough that a re-issued or replayed nonce resolves to the
 /// tombstone (idempotent reject) rather than reappearing as pending, short
 /// enough to be swept by the normal expiry/gc path.
-pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
+const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 
 /// The authenticated identity behind a decision, supplied by the HTTP layer
 /// that already performed authentication.
@@ -378,14 +379,7 @@ pub trait IntentLookup: Send + Sync {
 /// Whether consent to `kind` needs a durable record on this context's chain:
 /// a protected payment, claim, trustline or x402 approval.
 pub(crate) fn needs_durable_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    ctx.context.requirements().is_protected()
-        && matches!(
-            kind,
-            ApprovalKind::PaymentSimulated { .. }
-                | ApprovalKind::ClaimSimulated { .. }
-                | ApprovalKind::TrustlineSimulated { .. }
-                | ApprovalKind::X402Payment { .. }
-        )
+    ctx.context.requirements().is_protected() && approved_kind(kind).is_some()
 }
 
 /// The durable record kind of a value approval kind.
@@ -404,8 +398,10 @@ fn approved_kind(kind: &ApprovalKind) -> Option<ApprovedKind> {
 /// not authenticate the entry or authorize an approval.
 #[must_use]
 pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
-    matches!(entry.attestation_version, 5 | 6)
-        || entry.mainnet_presence.is_some()
+    matches!(
+        entry.attestation_version,
+        MAINNET_ATTESTATION_VERSION | MAINNET_INTENT_ATTESTATION_VERSION
+    ) || entry.mainnet_presence.is_some()
         || entry.consent_publication.is_some()
         || matches!(
             entry.attested_approver,
@@ -702,7 +698,7 @@ pub struct DecisionContext {
     /// Optional grant-store path override for the `ToolsetFirstInvokeGate`
     /// branch. Production passes `None` (the path is resolved from the profile
     /// name); integration tests pass `Some(temp_dir_path)` for isolation.
-    pub grant_store_path_override: Option<PathBuf>,
+    grant_store_path_override: Option<PathBuf>,
 }
 
 impl DecisionContext {
@@ -735,7 +731,7 @@ impl DecisionContext {
 
     /// Whether an authenticated pending page offers revocation.
     #[must_use]
-    pub fn permits_revocation(&self, nonce: &str) -> bool {
+    pub(crate) fn permits_revocation(&self, nonce: &str) -> bool {
         self.revocation.as_ref().is_some_and(|access| {
             access
                 .lookup(nonce)
@@ -856,67 +852,19 @@ pub enum Outcome {
 }
 
 /// The mainnet presence refusal of `error`, when it is one: its stable code
-/// and fixed message.
+/// and the fixed message of
+/// [`stellar_agent_core::ApprovalFailure::presence_refusal_message`].
 ///
-/// The table is fixed text, so a refusal carries no detail of the failure
+/// The message is fixed text, so a refusal carries no detail of the failure
 /// and needs no `Clone` or `Eq` on the error.
 #[must_use]
 pub(crate) fn presence_refusal(error: &WalletError) -> Option<Outcome> {
-    use stellar_agent_core::ApprovalFailure as F;
     let WalletError::Approval(failure) = error else {
         return None;
     };
-    let message = match failure {
-        F::PresenceRequired => {
-            "Mainnet consent requires a verified assertion from an approval credential in the \
-             owner-signed policy; use the local passkey approval page."
-        }
-        F::PresenceInvalid => {
-            "The mainnet presence assertion is invalid; start a new approval ceremony."
-        }
-        F::PresenceChanged => {
-            "The consent details have changed; reload the approval page and review them again."
-        }
-        F::PresenceExpired => {
-            "The mainnet presence challenge has expired; start a new approval ceremony."
-        }
-        F::PresenceConsumed => {
-            "The mainnet presence challenge is unavailable or already used; start a new \
-             approval ceremony."
-        }
-        F::PresencePolicyUnavailable => {
-            "The current owner-signed mainnet approval policy cannot be verified; restore a \
-             valid policy and start a new approval ceremony."
-        }
-        F::PresencePolicyBusy => {
-            "The owner-signed mainnet approval policy is in use by another request; retry the \
-             request."
-        }
-        F::PresenceBrowserRequired => {
-            "Mainnet consent requires a local browser with WebAuthn user verification; no \
-             approval is recorded."
-        }
-        F::PresenceUnavailable => {
-            "The mainnet presence ceremony cannot start or complete; no approval is recorded."
-        }
-        F::PresenceCanceled => "Mainnet consent is canceled; no approval is recorded.",
-        F::MainnetRemoteUnsupported => {
-            "Mainnet consent uses the local passkey page; remote approval is \
-             unavailable for mainnet."
-        }
-        F::ListenerPolicyStale => {
-            "The approval listener serves an earlier owner-signed mainnet policy; restart it \
-             under the current policy."
-        }
-        F::OriginSignedRemote => {
-            "The owner-signed policy serves mainnet consent at its approval origin; approve \
-             there."
-        }
-        _ => return None,
-    };
     Some(Outcome::PresenceRefused {
         code: failure.code(),
-        message,
+        message: failure.presence_refusal_message()?,
     })
 }
 
@@ -1018,8 +966,8 @@ pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
 /// Apply one operator [`Decision`] against the profile's approval store, on
 /// behalf of `requester`.
 ///
-/// This is synchronous file/keyring I/O plus at most one audit write — no
-/// network — matching the CLI `approve` command's in-async-fn synchronous
+/// This is synchronous file/keyring I/O plus at most one audit write (no
+/// network), matching the CLI `approve` command's in-async-fn synchronous
 /// house style. All authentication and CSRF checks happen at the HTTP boundary
 /// before this is called; `requester` says WHO is deciding, not whether they
 /// were authenticated.
@@ -1347,8 +1295,8 @@ pub(crate) mod wait_hook {
 /// Opens the profile's approval store, mapping [`ApprovalError::WriterLocked`]
 /// and any other open failure directly onto a terminal [`Outcome`].
 ///
-/// Every store open in this module goes through this helper so the two
-/// action paths share one lock-contention / unavailable mapping.
+/// The approve, reject and revoke paths open the store through this helper,
+/// so they share one lock-contention / unavailable mapping.
 fn open_store(ctx: &DecisionContext, op: &'static str) -> Result<PendingApprovalStore, Outcome> {
     open_with_retry(
         &ctx.store_path,
@@ -1364,9 +1312,12 @@ fn open_store(ctx: &DecisionContext, op: &'static str) -> Result<PendingApproval
     })
 }
 
-/// Compares the structured approval code independently of operator-facing text.
-fn approval_code_is(err: &WalletError, code: &str) -> bool {
-    err.code() == code
+/// Whether `err` reports an entry another handle already attested.
+fn is_already_attested(err: &WalletError) -> bool {
+    matches!(
+        err,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::AlreadyAttested { .. })
+    )
 }
 
 fn apply_approve(
@@ -1439,49 +1390,49 @@ fn apply_approve(
     ) {
         Ok(e) => e,
         Err(e) => {
-            if approval_code_is(&e, "approval.user_mismatch") {
-                return Outcome::UserMismatch;
-            }
-            if approval_code_is(&e, "approval.expired") {
-                return Outcome::Expired;
-            }
-            if approval_code_is(&e, "approval.not_found") {
-                return Outcome::NotFound;
-            }
-            if approval_code_is(&e, "approval.already_attested") {
-                if ctx.context.requirements().is_protected() {
-                    // A repeated approve of a value entry completes the
-                    // durable consent an earlier approve may have left.
-                    if store
-                        .get(nonce)
-                        .is_some_and(|entry| needs_durable_consent(ctx, &entry.kind))
-                    {
-                        let completed = complete_admitted(
-                            ctx,
-                            store,
-                            nonce,
-                            admission,
-                            ConsentRowSource::Recovered,
-                        );
-                        if let Err(error) = completed {
-                            tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                            return Outcome::Unavailable;
-                        }
+            if !is_already_attested(&e) {
+                // Validation answers only these three outcomes; every other
+                // failure is unavailable.
+                return match entry_outcome(&e) {
+                    outcome @ (Outcome::UserMismatch | Outcome::Expired | Outcome::NotFound) => {
+                        outcome
                     }
-                    return presence_refusal(&WalletError::Approval(
-                        stellar_agent_core::ApprovalFailure::PresenceConsumed,
-                    ))
-                    .unwrap_or(Outcome::Unavailable);
-                }
-                // Recoverable lost-response re-show: return the already-stored
-                // blob without re-attesting.
-                let attestation = store
-                    .get(nonce)
-                    .and_then(|e| e.attestation_blob_b64.clone());
-                return Outcome::AlreadyResolved { attestation };
+                    _ => {
+                        tracing::warn!(error = %e, "approve: entry validation failed");
+                        Outcome::Unavailable
+                    }
+                };
             }
-            tracing::warn!(error = %e, "approve: entry validation failed");
-            return Outcome::Unavailable;
+            if ctx.context.requirements().is_protected() {
+                // A repeated approve of a value entry completes the
+                // durable consent an earlier approve may have left.
+                if store
+                    .get(nonce)
+                    .is_some_and(|entry| needs_durable_consent(ctx, &entry.kind))
+                {
+                    let completed = complete_admitted(
+                        ctx,
+                        store,
+                        nonce,
+                        admission,
+                        ConsentRowSource::Recovered,
+                    );
+                    if let Err(error) = completed {
+                        tracing::warn!(code = %error.code(), "approve: consent completion failed");
+                        return Outcome::Unavailable;
+                    }
+                }
+                return presence_refusal(&WalletError::Approval(
+                    stellar_agent_core::ApprovalFailure::PresenceConsumed,
+                ))
+                .unwrap_or(Outcome::Unavailable);
+            }
+            // Recoverable lost-response re-show: return the already-stored
+            // blob without re-attesting.
+            let attestation = store
+                .get(nonce)
+                .and_then(|e| e.attestation_blob_b64.clone());
+            return Outcome::AlreadyResolved { attestation };
         }
     };
 
@@ -1573,18 +1524,12 @@ fn apply_approve(
     }
     let grant_override = ctx.grant_store_path_override.clone();
     let profile_name = ctx.context.profile_name.as_str();
-    let current = if presence_bearing {
-        match current_policy(ctx, admission.as_ref()) {
-            Ok(current) => Some(current),
-            Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
-        }
-    } else {
-        None
-    };
+    let current;
     let authorization = match requester {
         RequestIdentity::Mainnet(presence) | RequestIdentity::SignedOrigin(presence) => {
-            let Some(current) = &current else {
-                return Outcome::Unavailable;
+            current = match current_policy(ctx, admission.as_ref()) {
+                Ok(current) => current,
+                Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
             };
             match &admission {
                 Some(admission) => ConsentAuthorization::MainnetAdmitted {
@@ -1660,29 +1605,7 @@ fn apply_approve(
             if let Some(refusal) = presence_refusal(&e) {
                 return refusal;
             }
-            if approval_code_is(&e, "approval.binding_mismatch") {
-                return Outcome::BindingMismatch;
-            }
-            if approval_code_is(&e, "approval.wrong_kind") {
-                return Outcome::WrongKind;
-            }
-            if approval_code_is(&e, "approval.entry_inconsistent") {
-                return Outcome::Inconsistent;
-            }
-            if approval_code_is(&e, "approval.not_found") {
-                return Outcome::NotFound;
-            }
-            if approval_code_is(&e, "approval.expired") {
-                return Outcome::Expired;
-            }
-            if approval_code_is(&e, "approval.rejected")
-                || approval_code_is(&e, "approval.consumed")
-            {
-                // A rejected or spent tombstone is already resolved, and its
-                // attestation is not handed back.
-                return Outcome::AlreadyResolved { attestation: None };
-            }
-            if approval_code_is(&e, "approval.already_attested") {
+            if is_already_attested(&e) {
                 // Another handle attested this entry since it was validated:
                 // no row was written here, and the stored attestation is the
                 // one to re-show once a value entry's consent is durable.
@@ -1705,9 +1628,15 @@ fn apply_approve(
                 }
                 return Outcome::AlreadyResolved { attestation };
             }
-            // A refused consent row lands here: nothing was persisted.
-            tracing::warn!(error = %e, "approve: attest_and_persist failed");
-            Outcome::Unavailable
+            match entry_outcome(&e) {
+                // Attestation answers a user mismatch as unavailable. A
+                // refused consent row lands here too: nothing was persisted.
+                Outcome::UserMismatch | Outcome::Unavailable => {
+                    tracing::warn!(error = %e, "approve: attest_and_persist failed");
+                    Outcome::Unavailable
+                }
+                outcome => outcome,
+            }
         }
     }
 }
@@ -1770,51 +1699,36 @@ fn apply_reject(
     // Idempotency + capture-before-mutate: read what we need, then mutate.
     // The full entry is cloned (not just its fields) because the
     // ApproverIdentity check below needs `process_uid` and `approval_nonce`.
-    let entry = store.get(nonce).cloned();
-    let (already_resolved, resolved_attestation, original_kind_name) = match &entry {
-        None => (true, None, None),
-        Some(e) => match &e.kind {
-            ApprovalKind::Rejected { .. } => (true, None, None),
-            // A spent approval is resolved, and its attestation is not handed
-            // back: the blob is retained so the commit gate can tell a retry
-            // from a first attempt, not so a second flow can present it again.
-            ApprovalKind::Consumed { .. } => (true, None, None),
-            _ if e.attestation_blob_b64.is_some() => (true, e.attestation_blob_b64.clone(), None),
-            _ => (false, None, Some(e.kind.kind_name().to_owned())),
-        },
+    let Some(entry) = store.get(nonce).cloned() else {
+        return Outcome::AlreadyResolved { attestation: None };
+    };
+    let resolved_attestation = match &entry.kind {
+        ApprovalKind::Rejected { .. } => Some(None),
+        // A spent approval is resolved, and its attestation is not handed
+        // back: the blob is retained so the commit gate can tell a retry
+        // from a first attempt, not so a second flow can present it again.
+        ApprovalKind::Consumed { .. } => Some(None),
+        _ => entry.attestation_blob_b64.clone().map(Some),
     };
 
-    if already_resolved {
-        if let Some(entry) = &entry
-            && (ctx.context.requirements().is_protected()
-                || check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
-                    .is_err())
+    if let Some(attestation) = resolved_attestation {
+        if ctx.context.requirements().is_protected()
+            || check_consent_origin(&ctx.context, &store, &entry, ctx.consent.as_deref()).is_err()
         {
             return Outcome::AlreadyResolved { attestation: None };
         }
-        return Outcome::AlreadyResolved {
-            attestation: resolved_attestation,
-        };
+        return Outcome::AlreadyResolved { attestation };
     }
 
-    // Same ApproverIdentity gate `apply_approve` enforces via
-    // `load_and_validate_entry`: without it, a caller reachable over HTTP but
-    // not authorized for this entry could inject a terminal "no" the
-    // operator never gave — reject is not exempt from the identity binding
-    // just because it carries no attestation. Threaded symmetrically with
-    // `apply_approve` via `is_authorized_for_entry`, so a `RequestIdentity::Remote`
-    // reject is gated by the same allowlist + entry-binding checks as an
-    // approve. A remote requester's authorization is read here, after the
-    // store lock is held, and again once the audit-writer lock is held.
+    // A reject requires the requester to be authorized for the entry, as an
+    // approve does through `load_and_validate_entry`: both check
+    // `is_authorized_for_entry`, so a `RequestIdentity::Remote` reject passes
+    // the same allowlist and entry-binding checks as an approve. A remote
+    // requester's authorization is read here, after the store lock is held,
+    // and again once the audit-writer lock is held.
     let resolved = match resolve_requester(requester) {
         Ok(resolved) => resolved,
         Err(outcome) => return outcome,
-    };
-    // `entry` is `Some` here: `already_resolved` is `true` for every arm
-    // above where it is `None`.
-    let Some(entry) = entry else {
-        tracing::warn!("reject: entry unexpectedly absent after not-already-resolved check");
-        return Outcome::Unavailable;
     };
     if !resolved.identity.is_authorized_for_entry(
         &entry.process_uid,
@@ -1875,7 +1789,7 @@ fn apply_reject(
             return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
         }
     }
-    let kind_name = original_kind_name.unwrap_or_else(|| "unknown".to_owned());
+    let kind_name = entry.kind.kind_name().to_owned();
     let audit_entry = match operator_credential_id {
         Some(cred_id) => AuditEntry::new_approval_rejected_remote(
             kind_name,
@@ -2391,73 +2305,48 @@ mod tests {
     }
 
     #[test]
-    fn approval_classifications_use_wire_codes() {
-        use stellar_agent_core::ApprovalFailure;
-        let cases = [
-            (
-                ApprovalFailure::UserMismatch {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.user_mismatch",
-            ),
-            (
-                ApprovalFailure::Expired {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.expired",
-            ),
-            (
-                ApprovalFailure::NotFound {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.not_found",
-            ),
-            (
-                ApprovalFailure::AlreadyAttested {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.already_attested",
-            ),
-            (
-                ApprovalFailure::BindingMismatch {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.binding_mismatch",
-            ),
-            (
-                ApprovalFailure::WrongKind {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.wrong_kind",
-            ),
-            (
-                ApprovalFailure::Rejected {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.rejected",
-            ),
-            (
-                ApprovalFailure::Consumed {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.consumed",
-            ),
-            (
-                ApprovalFailure::EntryInconsistent {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.entry_inconsistent",
-            ),
+    fn entry_outcomes_follow_the_failure_variant() {
+        use stellar_agent_core::ApprovalFailure as F;
+        type Expected = fn(&Outcome) -> bool;
+        let detail = || "plain diagnostic".to_owned();
+        let cases: [(F, Expected); 9] = [
+            (F::UserMismatch { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::UserMismatch)
+            }),
+            (F::Expired { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Expired)
+            }),
+            (F::NotFound { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::NotFound)
+            }),
+            (F::AlreadyAttested { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::PresenceRefused { .. })
+            }),
+            (F::BindingMismatch { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::BindingMismatch)
+            }),
+            (F::WrongKind { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::WrongKind)
+            }),
+            (F::Rejected { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::AlreadyResolved { attestation: None })
+            }),
+            (F::Consumed { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::AlreadyResolved { attestation: None })
+            }),
+            (F::EntryInconsistent { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Inconsistent)
+            }),
         ];
-        for (failure, code) in cases {
+        for (failure, expected) in cases {
             let error = WalletError::Approval(failure);
             assert_eq!(error.message(), "plain diagnostic");
-            assert!(approval_code_is(&error, code));
+            assert!(expected(&entry_outcome(&error)), "{error:?}");
         }
     }
 
     #[test]
-    fn approval_classifications_ignore_message_tokens() {
+    fn entry_outcomes_ignore_message_tokens() {
         for code in [
             "approval.user_mismatch",
             "approval.expired",
@@ -2473,7 +2362,7 @@ mod tests {
                 WalletError::Internal(stellar_agent_core::InternalError::UnexpectedState {
                     detail: format!("unrelated diagnostic contains {code}: quoted text"),
                 });
-            assert!(!approval_code_is(&unrelated, code));
+            assert!(matches!(entry_outcome(&unrelated), Outcome::Unavailable));
         }
     }
 
@@ -3110,9 +2999,8 @@ mod tests {
         );
         assert_eq!(outcome, Outcome::UserMismatch);
 
-        // Without the ApproverIdentity gate, a cross-user caller could inject
-        // a terminal "no" the operator never gave: assert the entry was NOT
-        // turned into a `Rejected` tombstone.
+        // A reject requires the requester to be authorized for the entry: the
+        // entry was NOT turned into a `Rejected` tombstone.
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         let entry = store.get(&nonce).unwrap();
         assert!(
@@ -3122,7 +3010,7 @@ mod tests {
     }
 
     /// `open_store`'s non-`WriterLocked` error arm (a genuinely corrupt store
-    /// file, not lock contention) maps to `Outcome::Unavailable` — distinct
+    /// file, not lock contention) maps to `Outcome::Unavailable`, distinct
     /// from the `WriterLocked` -> `Outcome::Busy` path exercised elsewhere.
     #[test]
     #[serial]

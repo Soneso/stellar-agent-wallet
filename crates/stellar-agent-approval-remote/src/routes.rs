@@ -82,7 +82,6 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::timefmt;
 
-use crate::RemoteServeState;
 use crate::challenge_store::derive_action_challenge;
 use crate::open_store;
 use crate::session::{
@@ -96,6 +95,8 @@ use crate::templates::{
 use crate::verify::verify_wire_assertion;
 use crate::web;
 use crate::wire::{ActionAssertionRequest, LoginAssertionRequest};
+use crate::{RemoteServeState, SignedListener};
+use stellar_agent_approval_ui::CSRF_HEADER_NAME as CONSENT_CSRF_HEADER_NAME;
 
 /// Allows concurrent verified assertions two seconds to acquire the lock on the blocking pool.
 const ASSERTION_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -128,7 +129,7 @@ pub(crate) fn build_router(
 pub(crate) fn signed_router() -> Router<RemoteServeState> {
     Router::new()
         .route("/", get(login_page_get))
-        .route("/static/signed-login.js", get(signed_login_js_get))
+        .route("/static/signed-login.js", get(login_js_get))
         .route("/login/challenge", post(login_challenge_post))
         .route("/login/assertion", post(login_assertion_post))
         .route("/approvals/{nonce}", get(approval_link_get))
@@ -147,14 +148,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
 
     fn authorize_mutation(&self, headers: &HeaderMap, nonce: &str) -> Result<(), Response> {
         let session = require_session(self, headers)?;
-        let value = headers
-            .get("x-stellar-approval-csrf")
-            .and_then(|value| value.to_str().ok());
-        if value.is_some_and(|value| verify_csrf(&session.csrf_key, nonce, value)) {
-            Ok(())
-        } else {
-            Err(csrf_rejected())
-        }
+        require_csrf(&session, headers, CONSENT_CSRF_HEADER_NAME, nonce)
     }
 
     fn session_key(&self, session: &SessionState) -> String {
@@ -179,12 +173,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
         admit: &dyn Fn() -> Result<PolicyAdmission, Response>,
     ) -> Result<(SessionState, PolicyAdmission), Response> {
         let session = live_session(self, headers)?;
-        let value = headers
-            .get("x-stellar-approval-csrf")
-            .and_then(|value| value.to_str().ok());
-        if !value.is_some_and(|value| verify_csrf(&session.csrf_key, nonce, value)) {
-            return Err(csrf_rejected());
-        }
+        require_csrf(&session, headers, CONSENT_CSRF_HEADER_NAME, nonce)?;
         let admission = admit()?;
         match authorize(self, &session.credential_id_b64url, Some(&admission)) {
             Authorization::Admitted => Ok((session, admission)),
@@ -214,7 +203,10 @@ fn verified_under(
 ) -> Result<(), stellar_agent_core::WalletError> {
     use stellar_agent_core::{ApprovalFailure, WalletError};
     let invalid = || WalletError::Approval(ApprovalFailure::PresenceInvalid);
-    match policy_credential(state, &presence.credential_id_b64url(), admission) {
+    let Some(listener) = &state.listener else {
+        return Err(invalid());
+    };
+    match policy_credential(state, listener, &presence.credential_id_b64url(), admission) {
         PolicyCredential::Listed(credential) if &credential == presence.credential() => {}
         PolicyCredential::Busy => {
             return Err(WalletError::Approval(ApprovalFailure::PresencePolicyBusy));
@@ -260,21 +252,19 @@ fn is_policy_busy(error: &stellar_agent_core::WalletError) -> bool {
     )
 }
 
-/// Reads the current policy and looks up the credential `id` in it. A busy
-/// policy-state lock is [`PolicyCredential::Busy`], never a missing
-/// credential. A request that holds `admission` reads through its guard and
-/// takes no lock.
+/// Reads the current policy of the signed `listener` and looks up the
+/// credential `id` in it. A busy policy-state lock is
+/// [`PolicyCredential::Busy`], never a missing credential. A request that
+/// holds `admission` reads through its guard and takes no lock.
 fn policy_credential(
     state: &RemoteServeState,
+    listener: &SignedListener,
     id: &str,
     admission: Option<&PolicyAdmission>,
 ) -> PolicyCredential {
-    let Some(authority) = state.ctx.mainnet_authority.as_ref() else {
-        return PolicyCredential::Unlisted;
-    };
     let loaded = match admission {
-        Some(admission) => authority.load_admitted(admission),
-        None => authority.load_current_compare_only(),
+        Some(admission) => listener.authority.load_admitted(admission),
+        None => listener.authority.load_current_compare_only(),
     };
     match loaded {
         Ok(current) => listed_credential(state, &current, id)
@@ -298,13 +288,10 @@ fn policy_credential(
     reason = "the Err variant is the ready-to-return Response for the refusal"
 )]
 fn signed_admission(state: &RemoteServeState) -> Result<Option<PolicyAdmission>, Response> {
-    if state.listener_identity.is_none() {
+    let Some(listener) = &state.listener else {
         return Ok(None);
-    }
-    let Some(authority) = state.ctx.mainnet_authority.as_ref() else {
-        return Err(assertion_invalid());
     };
-    match authority.admit() {
+    match listener.authority.admit() {
         Ok(admission) => Ok(Some(admission)),
         Err(error) if is_policy_busy(&error) => Err(store_busy()),
         Err(_) => Err(assertion_invalid()),
@@ -437,10 +424,7 @@ fn require_session(
     reason = "the Err variant is the ready-to-return Response for the auth-boundary rejection"
 )]
 fn live_session(state: &RemoteServeState, headers: &HeaderMap) -> Result<SessionState, Response> {
-    let mut guard = match state.session.lock() {
-        Ok(g) => g,
-        Err(poison) => poison.into_inner(),
-    };
+    let mut guard = lock_recovering(&state.session);
 
     let expired = guard.as_ref().is_some_and(SessionState::is_expired);
     if expired {
@@ -459,10 +443,7 @@ fn live_session(state: &RemoteServeState, headers: &HeaderMap) -> Result<Session
 
 /// Drops `session` when it is still the live one.
 fn drop_session(state: &RemoteServeState, session: &SessionState) {
-    let mut guard = match state.session.lock() {
-        Ok(g) => g,
-        Err(poison) => poison.into_inner(),
-    };
+    let mut guard = lock_recovering(&state.session);
     if guard
         .as_ref()
         .is_some_and(|live| live.session_id.ct_eq(&session.session_id))
@@ -481,8 +462,8 @@ fn authorize(
     credential_id_b64url: &str,
     admission: Option<&PolicyAdmission>,
 ) -> Authorization {
-    if state.listener_identity.is_some() {
-        return match policy_credential(state, credential_id_b64url, admission) {
+    if let Some(listener) = &state.listener {
+        return match policy_credential(state, listener, credential_id_b64url, admission) {
             PolicyCredential::Listed(_) => Authorization::Admitted,
             PolicyCredential::Unlisted => Authorization::Refused,
             PolicyCredential::Busy => Authorization::Busy,
@@ -500,13 +481,20 @@ fn authorize(
     }
 }
 
+/// Checks the `header_name` CSRF value of `headers` against `session`'s
+/// HMAC for `nonce`; a missing, non-ASCII or wrong value is `csrf_rejected`.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the CSRF rejection"
 )]
-fn require_csrf(session: &SessionState, headers: &HeaderMap, nonce: &str) -> Result<(), Response> {
+fn require_csrf(
+    session: &SessionState,
+    headers: &HeaderMap,
+    header_name: &str,
+    nonce: &str,
+) -> Result<(), Response> {
     let submitted = headers
-        .get(CSRF_HEADER_NAME)
+        .get(header_name)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(csrf_rejected)?;
     if verify_csrf(&session.csrf_key, nonce, submitted) {
@@ -516,13 +504,21 @@ fn require_csrf(session: &SessionState, headers: &HeaderMap, nonce: &str) -> Res
     }
 }
 
+/// Locks `mutex`, recovering the guard of a poisoned lock: every value these
+/// handlers guard stays valid after a panic in another holder.
+fn lock_recovering<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Handlers — login
+// Handlers: login
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `GET /` serves the public login page with the asset for its listener mode.
 async fn login_page_get(State(state): State<RemoteServeState>) -> Response {
-    if state.listener_identity.is_some() {
+    if state.listener.is_some() {
         let destination = match state.selected_nonce.as_ref() {
             None => "/inbox".to_owned(),
             Some(nonce) => match approval_destination(nonce) {
@@ -547,9 +543,14 @@ async fn login_page_get(State(state): State<RemoteServeState>) -> Response {
     .into_response()
 }
 
+/// Longest nonce path segment a login destination is built from. A store
+/// nonce has `stellar_agent_core::EXPECTED_NONCE_LEN` (22) characters, so
+/// this bounds the segment with headroom.
+const MAX_APPROVAL_NONCE_BYTES: usize = 64;
+
 fn approval_destination(nonce: &str) -> Option<String> {
     if nonce.is_empty()
-        || nonce.len() > 64
+        || nonce.len() > MAX_APPROVAL_NONCE_BYTES
         || !nonce
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
@@ -589,19 +590,9 @@ async fn approval_link_get(
     .into_response()
 }
 
-async fn signed_login_js_get() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        web::SIGNED_LOGIN_JS,
-    )
-        .into_response()
-}
-
-/// `GET /static/login.js` — the pre-authentication login-ceremony browser
-/// glue. Ungated: the login ceremony itself IS the authentication step.
+/// `GET /static/login.js` and `GET /static/signed-login.js`: the
+/// pre-authentication login-ceremony browser glue. Ungated: the login
+/// ceremony itself IS the authentication step.
 async fn login_js_get() -> Response {
     (
         StatusCode::OK,
@@ -614,20 +605,13 @@ async fn login_js_get() -> Response {
         .into_response()
 }
 
-/// `POST /login/challenge` — mints a single-use login challenge.
+/// `POST /login/challenge`: mints a single-use login challenge.
 ///
-/// Rate-limited by a process-wide token bucket (see
-/// `crate::rate_limit`) — this is the only endpoint reachable before any
-/// WebAuthn assertion is checked, so it is the network-exposed surface the
-/// bucket protects.
+/// Rate-limited by the process-wide token bucket (see `crate::rate_limit`)
+/// that `GET /enroll` shares: both are pre-authentication endpoints that do
+/// work before any WebAuthn assertion is checked.
 async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response {
-    let allowed = {
-        let mut limiter = match state.login_rate_limiter.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        limiter.try_acquire()
-    };
+    let allowed = lock_recovering(&state.login_rate_limiter).try_acquire();
     if !allowed {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -635,8 +619,8 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
         );
     }
 
-    if let Some(authority) = &state.ctx.mainnet_authority {
-        match authority.load_current() {
+    if let Some(listener) = &state.listener {
+        match listener.authority.load_current() {
             Ok(current) if crate::current_listener_matches(&state, &current) => {}
             Ok(_) => return assertion_invalid(),
             Err(error) if is_policy_busy(&error) => return store_busy(),
@@ -653,13 +637,7 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
             return assertion_invalid();
         }
     }
-    let challenge = {
-        let mut store = match state.login_challenges.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        store.mint()
-    };
+    let challenge = lock_recovering(&state.login_challenges).mint();
     let Some(challenge) = challenge else {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -676,7 +654,7 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
     )
 }
 
-/// `POST /login/assertion` — verifies a login assertion and establishes a
+/// `POST /login/assertion`: verifies a login assertion and establishes a
 /// session.
 ///
 /// Reads current authorization before verification and before creating the session.
@@ -699,59 +677,41 @@ async fn login_assertion_post(
         Ok(admission) => admission,
         Err(response) => return response,
     };
-    match authorize(&state, &credential_id, admission.as_ref()) {
-        Authorization::Admitted => {}
-        Authorization::Busy => return store_busy(),
-        Authorization::Refused => return assertion_invalid(),
-    }
-
-    let policy_key = if state.listener_identity.is_some() {
-        match policy_credential(&state, &credential_id, admission.as_ref()) {
-            PolicyCredential::Listed(credential) => Some(credential),
-            PolicyCredential::Busy => return store_busy(),
-            PolicyCredential::Unlisted => return assertion_invalid(),
+    let policy_key = match &state.listener {
+        Some(listener) => {
+            match policy_credential(&state, listener, &credential_id, admission.as_ref()) {
+                PolicyCredential::Listed(credential) => Some((listener, credential)),
+                PolicyCredential::Busy => return store_busy(),
+                PolicyCredential::Unlisted => return assertion_invalid(),
+            }
         }
-    } else {
-        None
+        None => {
+            match authorize(&state, &credential_id, admission.as_ref()) {
+                Authorization::Admitted => {}
+                Authorization::Busy => return store_busy(),
+                Authorization::Refused => return assertion_invalid(),
+            }
+            None
+        }
     };
-    let pubkey = if let Some(credential) = &policy_key {
+    let pubkey = if let Some((_, credential)) = &policy_key {
         *credential.public_key_sec1()
     } else {
-        let Ok(Some(record)) = state
-            .operator_credentials
-            .find_by_credential_id(&credential_id)
-        else {
-            return assertion_invalid();
-        };
-
-        let Ok(pubkey_bytes) = base64::Engine::decode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            &record.public_key_sec1_b64,
-        ) else {
-            return assertion_invalid();
-        };
-        let Ok(pubkey): Result<[u8; 65], _> = pubkey_bytes.try_into() else {
+        let Some(pubkey) = enrolled_public_key(&state, &credential_id) else {
             return assertion_invalid();
         };
         pubkey
     };
 
-    // The challenge is embedded in clientDataJSON; recover the raw bytes by
-    // decoding it back out rather than trusting a separate field, so the
-    // consumed value is exactly what is verified below. Decoded once and
-    // reused for both the consume check and verification.
+    // The challenge is embedded in clientDataJSON. The handler consumes and
+    // verifies the bytes decoded from it, so the consumed value is exactly
+    // the one verified below.
     let Some(challenge) = challenge_from_client_data(&request.assertion.response.client_data_json)
     else {
         return assertion_invalid();
     };
 
-    let consumed = {
-        let mut store = match state.login_challenges.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        store.consume(&challenge)
-    };
+    let consumed = lock_recovering(&state.login_challenges).consume(&challenge);
     if !consumed {
         return assertion_invalid();
     }
@@ -774,7 +734,9 @@ async fn login_assertion_post(
     if let Err(response) = record_counter(
         &state,
         &credential_id,
-        policy_key.clone(),
+        policy_key
+            .as_ref()
+            .map(|(_, credential)| credential.clone()),
         verified.sign_count,
     )
     .await
@@ -784,29 +746,25 @@ async fn login_assertion_post(
 
     #[cfg(all(test, feature = "test-helpers"))]
     login_hook::fire(login_hook::Point::Counted);
-    match authorize(&state, &credential_id, admission.as_ref()) {
-        Authorization::Admitted => {}
-        Authorization::Busy => return store_busy(),
-        Authorization::Refused => return assertion_invalid(),
-    }
-    if let Some(credential) = &policy_key {
-        match policy_credential(&state, &credential_id, admission.as_ref()) {
-            PolicyCredential::Listed(current) if current == *credential => {}
-            PolicyCredential::Busy => return store_busy(),
-            PolicyCredential::Listed(_) | PolicyCredential::Unlisted => {
-                return assertion_invalid();
+    match &policy_key {
+        Some((listener, credential)) => {
+            match policy_credential(&state, listener, &credential_id, admission.as_ref()) {
+                PolicyCredential::Listed(current) if current == *credential => {}
+                PolicyCredential::Busy => return store_busy(),
+                PolicyCredential::Listed(_) | PolicyCredential::Unlisted => {
+                    return assertion_invalid();
+                }
             }
         }
+        None => match authorize(&state, &credential_id, admission.as_ref()) {
+            Authorization::Admitted => {}
+            Authorization::Busy => return store_busy(),
+            Authorization::Refused => return assertion_invalid(),
+        },
     }
     let session = SessionState::generate(credential_id);
     let cookie_value = session.session_id.to_hex();
-    {
-        let mut guard = match state.session.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        *guard = Some(session);
-    }
+    *lock_recovering(&state.session) = Some(session);
     drop(admission);
 
     let mut resp = json_response(StatusCode::OK, &json!({"status": "logged_in"}));
@@ -876,8 +834,24 @@ fn base64_url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// The SEC1 public key of the enrolled operator credential `credential_id`,
+/// or `None` when the store cannot be read, has no such credential, or holds
+/// a key that does not decode to 65 bytes.
+fn enrolled_public_key(state: &RemoteServeState, credential_id: &str) -> Option<[u8; 65]> {
+    let record = state
+        .operator_credentials
+        .find_by_credential_id(credential_id)
+        .ok()??;
+    let pubkey_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        &record.public_key_sec1_b64,
+    )
+    .ok()?;
+    pubkey_bytes.try_into().ok()
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Handlers — enrollment helper page
+// Handlers: enrollment helper page
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `GET /enroll`: the standard-testnet passkey-enrollment helper page. No session
@@ -885,7 +859,7 @@ fn base64_url(bytes: &[u8]) -> String {
 /// enrollment must run from this origin before any session can exist. The
 /// signed router does not mount it.
 ///
-/// Shares the SAME token-bucket rate limiter `/login/challenge` uses — this
+/// Shares the SAME token-bucket rate limiter `/login/challenge` uses: this
 /// is the only other pre-authentication endpoint that does real work before
 /// any WebAuthn assertion is checked.
 ///
@@ -896,13 +870,7 @@ fn base64_url(bytes: &[u8]) -> String {
 /// crate documentation states. There is no corresponding write endpoint on
 /// this surface; signed-origin enrollment runs on [`crate::enroll_listener`].
 async fn enroll_page_get(State(state): State<RemoteServeState>) -> Response {
-    let allowed = {
-        let mut limiter = match state.login_rate_limiter.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        limiter.try_acquire()
-    };
+    let allowed = lock_recovering(&state.login_rate_limiter).try_acquire();
     if !allowed {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -917,7 +885,7 @@ async fn enroll_page_get(State(state): State<RemoteServeState>) -> Response {
     Html(render_enroll_page(&state.rp_id, &state.identity)).into_response()
 }
 
-/// `GET /static/enroll.js` — the enrollment-page browser glue. Ungated, like
+/// `GET /static/enroll.js`: the enrollment-page browser glue. Ungated, like
 /// `/static/login.js`: it must run before any session exists.
 async fn enroll_js_get() -> Response {
     (
@@ -932,7 +900,7 @@ async fn enroll_js_get() -> Response {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Handlers — pending list + detail
+// Handlers: pending list + detail
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The outcome of taking a store snapshot: the filtered pending views, or the
@@ -960,7 +928,7 @@ fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     SnapshotResult::Ok(snapshot.into_iter().filter(|v| !v.expired).collect())
 }
 
-/// `GET /inbox` — HTML shell seeded with the current snapshot.
+/// `GET /inbox`: HTML shell seeded with the current snapshot.
 async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -979,7 +947,7 @@ async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) ->
     }
 }
 
-/// `GET /pending.json` — the current pending-approval snapshot as JSON, used
+/// `GET /pending.json`: the current pending-approval snapshot as JSON, used
 /// by `/static/app.js`'s two-second poll.
 async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
@@ -1004,7 +972,7 @@ fn scope_snapshot(state: &RemoteServeState, pending: &mut Vec<PendingApprovalVie
     }
 }
 
-/// `GET /approval/{nonce}` — the per-approval detail page.
+/// `GET /approval/{nonce}`: the per-approval detail page.
 ///
 /// The view and the [`approval_view_digest`] the page carries come from one
 /// store handle. An approve sends that digest to [`action_challenge_post`],
@@ -1066,7 +1034,7 @@ async fn approval_detail_get(
     .into_response()
 }
 
-/// `GET /static/app-shared.js` — the approval rendering both approval
+/// `GET /static/app-shared.js`: the approval rendering both approval
 /// surfaces share. Session-gated.
 ///
 /// Serves `stellar-agent-approval-ui`'s bytes verbatim: one definition of how
@@ -1087,7 +1055,7 @@ async fn app_shared_js_get(State(state): State<RemoteServeState>, headers: Heade
         .into_response()
 }
 
-/// `GET /static/app.js` — the remote-specific browser glue.
+/// `GET /static/app.js`: the remote-specific browser glue.
 async fn app_js_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -1104,7 +1072,7 @@ async fn app_js_get(State(state): State<RemoteServeState>, headers: HeaderMap) -
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Handlers — per-action ceremony
+// Handlers: per-action ceremony
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `POST /approval/{nonce}/challenge`: mints the per-action challenge.
@@ -1126,7 +1094,7 @@ async fn action_challenge_post(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if let Err(resp) = require_csrf(&session, &headers, &nonce) {
+    if let Err(resp) = require_csrf(&session, &headers, CSRF_HEADER_NAME, &nonce) {
         return resp;
     }
 
@@ -1154,13 +1122,7 @@ async fn action_challenge_post(
     let challenge =
         derive_action_challenge(&rand32, &shown.unwrap_or([0u8; 32]), &entry.approval_nonce);
 
-    {
-        let mut store = match state.action_challenges.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        store.mint(challenge, entry.approval_nonce.clone(), shown);
-    }
+    lock_recovering(&state.action_challenges).mint(challenge, entry.approval_nonce.clone(), shown);
 
     json_response(
         StatusCode::OK,
@@ -1168,7 +1130,7 @@ async fn action_challenge_post(
     )
 }
 
-/// `POST /approval/{nonce}/decision` — verifies the per-action assertion and
+/// `POST /approval/{nonce}/decision`: verifies the per-action assertion and
 /// applies the decision.
 async fn action_decision_post(
     State(state): State<RemoteServeState>,
@@ -1183,7 +1145,7 @@ async fn action_decision_post(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if let Err(resp) = require_csrf(&session, &headers, &nonce) {
+    if let Err(resp) = require_csrf(&session, &headers, CSRF_HEADER_NAME, &nonce) {
         return resp;
     }
 
@@ -1199,26 +1161,14 @@ async fn action_decision_post(
     }
 
     // The assertion's credential id must be the SAME operator who logged in
-    // for this session — a stolen session cookie alone cannot approve or
-    // reject, because it carries no assertion, and an assertion from a
-    // different (even allowlisted) credential does not match this session.
+    // for this session: a session cookie alone carries no assertion, and an
+    // assertion from a different (even allowlisted) credential does not match
+    // this session.
     if request.assertion.id != session.credential_id_b64url {
         return assertion_invalid();
     }
 
-    let Ok(Some(record)) = state
-        .operator_credentials
-        .find_by_credential_id(&request.assertion.id)
-    else {
-        return assertion_invalid();
-    };
-    let Ok(pubkey_bytes) = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        &record.public_key_sec1_b64,
-    ) else {
-        return assertion_invalid();
-    };
-    let Ok(pubkey): Result<[u8; 65], _> = pubkey_bytes.try_into() else {
+    let Some(pubkey) = enrolled_public_key(&state, &request.assertion.id) else {
         return assertion_invalid();
     };
 
@@ -1227,16 +1177,9 @@ async fn action_decision_post(
         return assertion_invalid();
     };
 
-    // Consume-then-verify: single-use and bound to THIS nonce. A challenge
-    // minted for a different entry never consumes here even if the raw
-    // bytes were replayed against this nonce parameter.
-    let consumed = {
-        let mut store = match state.action_challenges.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        store.consume(&challenge, &nonce)
-    };
+    // Consume-then-verify: single-use and bound to THIS nonce. Only a
+    // challenge minted for this entry consumes here.
+    let consumed = lock_recovering(&state.action_challenges).consume(&challenge, &nonce);
     let Some(consumed) = consumed else {
         return assertion_invalid();
     };
@@ -1258,12 +1201,10 @@ async fn action_decision_post(
         return response;
     }
 
-    // The witness is bound to `nonce` — the entry actually being decided —
-    // and consumes the ACTUAL `Result` `verify_wire_assertion` produced
-    // (mapped to `()` on success), not a value asserted to be `Ok`. This is
-    // what makes `VerifiedPasskeyAssertion::new_verified` a genuine proof of
-    // verification rather than a claim: a caller cannot skip the check
-    // above and still obtain a witness.
+    // The witness is bound to `nonce`, the entry being decided, and consumes
+    // the `Result` that `verify_wire_assertion` produced (mapped to `()` on
+    // success), so `VerifiedPasskeyAssertion::new_verified` yields a witness
+    // only for a verified assertion.
     let Some(witness) =
         VerifiedPasskeyAssertion::new_verified(nonce.clone(), verify_result.map(|_| ()))
     else {
@@ -1296,74 +1237,22 @@ async fn action_decision_post(
     outcome_to_response(outcome)
 }
 
+/// Maps an approve or reject [`stellar_agent_approval_ui::Outcome`] onto the
+/// response the loopback inbox answers, except for two outcomes.
 fn outcome_to_response(outcome: stellar_agent_approval_ui::Outcome) -> Response {
     use stellar_agent_approval_ui::Outcome;
-    let (status, body) = match outcome {
-        Outcome::Attested {
-            attestation: Some(blob),
-            expires_at_unix_ms,
-        } => (
-            StatusCode::OK,
-            json!({"status": "attested", "attestation": blob, "expires_at_unix_ms": expires_at_unix_ms}),
-        ),
-        Outcome::Attested {
-            attestation: None, ..
-        } => (StatusCode::OK, json!({"status": "grant_active"})),
-        Outcome::Rejected => (StatusCode::OK, json!({"status": "rejected"})),
-        Outcome::AlreadyResolved { attestation } => (
-            StatusCode::OK,
-            json!({"status": "already_resolved", "attestation": attestation}),
-        ),
-        Outcome::Expired => (StatusCode::OK, json!({"status": "expired"})),
-        Outcome::BindingMismatch => (
-            StatusCode::OK,
-            json!({"status": "binding_mismatch", "message": "this request belongs to another profile or network"}),
-        ),
-        Outcome::UserMismatch => (StatusCode::OK, json!({"status": "user_mismatch"})),
-        Outcome::NotFound => (StatusCode::OK, json!({"status": "not_found"})),
-        Outcome::WrongKind => (
-            StatusCode::CONFLICT,
-            json!({"status": "wrong_kind", "error": "approval.wrong_kind"}),
-        ),
-        Outcome::Inconsistent => (
-            StatusCode::CONFLICT,
-            json!({
-                "status": "inconsistent",
-                "error": "approval.entry_inconsistent",
-                "message": stellar_agent_approval_ui::INCONSISTENT_MESSAGE,
-            }),
-        ),
-        Outcome::Busy => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "busy", "retriable": true}),
-        ),
-        Outcome::Unavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "unavailable", "retriable": false}),
-        ),
+    match outcome {
         // A credential the current authorization does not admit answers
         // like an invalid assertion, so the response does not tell a
         // removed credential from a bad signature.
-        Outcome::Unauthorized => return assertion_invalid(),
-        Outcome::PresenceRefused { code, .. }
-            if code == stellar_agent_core::ApprovalFailure::PresencePolicyBusy.code() =>
-        {
-            return store_busy();
-        }
-        Outcome::PresenceRefused { code, message } => (
-            stellar_agent_approval_ui::presence::refusal_status_of_code(code),
-            json!({"error": code, "message": message}),
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "unavailable", "retriable": false}),
-        ),
-    };
-    json_response(status, &body)
+        Outcome::Unauthorized => assertion_invalid(),
+        Outcome::UserMismatch => json_response(StatusCode::OK, &json!({"status": "user_mismatch"})),
+        outcome => stellar_agent_approval_ui::outcome_to_response(outcome),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests — the full ceremony, exercised through the real HTTP handlers
+// Tests: the full ceremony, exercised through the real HTTP handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(all(test, feature = "test-helpers"))]
@@ -1402,6 +1291,31 @@ mod tests {
             super::outcome_to_response(Outcome::NotFound).status(),
             axum::http::StatusCode::OK
         );
+    }
+
+    /// A one-shot login destination admits a nonce path segment of at most
+    /// 64 bytes.
+    #[test]
+    fn approval_destination_admits_at_most_64_nonce_bytes() {
+        let longest = "a".repeat(64);
+        assert_eq!(
+            super::approval_destination(&longest),
+            Some(format!("/approval/{longest}"))
+        );
+        assert_eq!(super::approval_destination(&"a".repeat(65)), None);
+    }
+
+    /// A handler lock recovers the guard of a mutex poisoned by a panic in
+    /// another holder.
+    #[test]
+    fn lock_recovering_returns_the_guard_of_a_poisoned_mutex() {
+        let mutex = StdMutex::new(7_u8);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("poison the mutex");
+        }));
+        assert!(mutex.is_poisoned());
+        assert_eq!(*super::lock_recovering(&mutex), 7);
     }
 
     use std::sync::{Arc, Mutex as StdMutex};
@@ -1580,7 +1494,7 @@ mod tests {
         .with_consent_recording(Arc::new(NoDurableRecords));
 
         let state = RemoteServeState {
-            listener_identity: None,
+            listener: None,
             selected_nonce: None,
             rp_id: RP_ID.into(),
             expected_origin: ORIGIN.into(),
@@ -1623,7 +1537,7 @@ mod tests {
             1_234_567,
             // Must be a well-formed process_uid (numeric ASCII / SID / stub)
             // for the store's on-reload validator, but its VALUE is
-            // irrelevant to a `PasskeyCredential` identity's authorization —
+            // irrelevant to a `PasskeyCredential` identity's authorization:
             // `is_authorized_for_entry` never consults `entry.process_uid`
             // for that variant.
             "424242".to_owned(),
@@ -1780,7 +1694,7 @@ mod tests {
     /// Pinned at the HTTP response, not at the import: a vendored or edited
     /// copy would let the two approval surfaces present the same entry
     /// differently, which is the whole reason the file is shared. The failure
-    /// mode it guards is silent — a drifted copy still parses, still loads,
+    /// mode it guards is silent. A drifted copy still parses, still loads,
     /// and only renders differently.
     #[tokio::test]
     #[serial]
@@ -1872,7 +1786,7 @@ mod tests {
 
     /// Extracts a named string field out of a `<script type="application/json"
     /// id="{island_id}">…</script>` data island embedded in rendered page
-    /// HTML — the same island `/static/app.js` reads via `readIsland` in a
+    /// HTML, the same island `/static/app.js` reads via `readIsland` in a
     /// real browser.
     fn extract_data_island_field(html: &str, island_id: &str, field: &str) -> String {
         data_island(html, island_id)[field]
@@ -1896,7 +1810,7 @@ mod tests {
     }
 
     /// Fetches the detail page and extracts its CSRF value from the
-    /// `#approval-data` island — the real path a browser follows before
+    /// `#approval-data` island, the real path a browser follows before
     /// minting an action challenge.
     async fn get_csrf(
         router: &Router<RemoteServeState>,
@@ -2668,7 +2582,7 @@ mod tests {
             let csrf = get_csrf(&router, &fx.state, &cookie, &nonce).await;
             let challenge = mint_action_challenge(&router, &fx.state, &cookie, &csrf, &nonce).await;
             // Correct rp_id, but a clientDataJSON origin that does not match
-            // the server's expected origin — as if a foreign page relayed a
+            // the server's expected origin, as if a foreign page relayed a
             // same-RP-ID assertion.
             let assertion = fx
                 .authenticator
@@ -2761,7 +2675,7 @@ mod tests {
             // Overwrite the freshly-minted session with one anchored far
             // enough in the past to already be expired, keeping the same
             // session id / csrf key so the cookie the client holds is still
-            // the "right" one — only its age makes it invalid.
+            // the "right" one; only its age makes it invalid.
             {
                 let mut guard = fx.state.session.lock().unwrap();
                 let live = guard.as_ref().unwrap().clone();
@@ -3433,8 +3347,10 @@ mod tests {
                 signed.sign_signed_origin_policy(&[&signer], &[7; 32]);
                 let current = signed.authority().load_current().unwrap();
                 let mut state = fx.state.clone();
-                state.listener_identity =
-                    Some(ListenerIdentity::capture(current.policy()).unwrap());
+                state.listener = Some(crate::SignedListener {
+                    identity: ListenerIdentity::capture(current.policy()).unwrap(),
+                    authority: signed.authority(),
+                });
                 state.rp_id = SIGNED_RP_ID.into();
                 state.expected_origin = SIGNED_ORIGIN.into();
                 state.chain = chain;
@@ -3510,6 +3426,7 @@ mod tests {
                     matches!(
                         policy_credential(
                             &state,
+                            state.listener.as_ref().unwrap(),
                             fx.authenticator.credential_id_b64url(),
                             Some(&admission)
                         ),
@@ -3762,6 +3679,17 @@ mod tests {
         });
     }
 
+    /// A user mismatch answers 200 with the bare status and no message.
+    #[test]
+    fn user_mismatch_outcome_answers_the_bare_status() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let resp = outcome_to_response(stellar_agent_approval_ui::Outcome::UserMismatch);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(html_body(resp).await, r#"{"status":"user_mismatch"}"#);
+        });
+    }
+
     fn decision_body_login(assertion: &crate::wire::AssertionWire) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "assertion": {
@@ -3836,7 +3764,7 @@ mod tests {
             let csrf = get_csrf(&router, &fx.state, &cookie, &nonce).await;
             let challenge2 =
                 mint_action_challenge(&router, &fx.state, &cookie, &csrf, &nonce).await;
-            // Present counter 3 — LOWER than the stored counter (5): a
+            // Present counter 3, LOWER than the stored counter (5): a
             // cloned-authenticator signal.
             let assertion2 = fx.authenticator.sign_valid(&challenge2, RP_ID, ORIGIN, 3);
 
@@ -3865,7 +3793,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Tests — enrollment helper page
+    // Tests: enrollment helper page
     // ─────────────────────────────────────────────────────────────────────
 
     /// The signed-origin router mounts neither enrollment helper path,
@@ -4080,7 +4008,7 @@ mod tests {
     }
 
     /// Returns `true` if `html` contains a known inline-event-handler
-    /// attribute (`onclick=`, `onload=`, etc.) — this codebase never uses
+    /// attribute (`onclick=`, `onload=`, etc.). This codebase never uses
     /// one; every ceremony is wired via `addEventListener` in same-origin JS,
     /// which is what keeps the CSP at `script-src 'self'` with no
     /// `'unsafe-inline'` meaningful (an inline handler attribute executes
@@ -4117,7 +4045,7 @@ mod tests {
 
             // The fully-layered router (`crate::build_router`, not this
             // module's unlayered `build_router`) is the only one that applies
-            // `SecurityHeadersLayer` — the CSP contract only holds through
+            // `SecurityHeadersLayer`; the CSP contract only holds through
             // that stack, exactly as a real browser experiences it.
             let layered_router = crate::build_router(
                 fx.state.clone(),
@@ -4195,7 +4123,7 @@ mod tests {
     /// Asserts `resp` carries the hardened CSP (`script-src 'self'`, no
     /// `unsafe-inline`/`unsafe-eval` on it) and that its HTML body contains
     /// no `<script>` tag lacking a `src` attribute, UNLESS that tag is a
-    /// `type="application/json"` data island — inert to the browser (never
+    /// `type="application/json"` data island (inert to the browser, never
     /// executed as script), the same sanctioned exception `crate::templates`
     /// relies on throughout.
     async fn assert_csp_contract(resp: Response) {
@@ -4220,7 +4148,7 @@ mod tests {
 
     /// Returns `true` if `html` contains a `<script>` tag that is neither
     /// externally sourced (`src=`) nor an inert JSON data island
-    /// (`type="application/json"`) — i.e. a real, executable inline script,
+    /// (`type="application/json"`), i.e. a real, executable inline script,
     /// which the CSP's `script-src 'self'` (no `'unsafe-inline'`) would block
     /// in a real browser and which this codebase must never reintroduce.
     fn html_has_disallowed_inline_script(html: &str) -> bool {
@@ -4234,7 +4162,7 @@ mod tests {
             // Attribute-token matching: `src=` must be its own attribute
             // token, so a hypothetical `data-src=` attribute never counts as
             // externally sourced, and both quote styles of the inert JSON
-            // data-island type are recognised.
+            // data-island type are recognized.
             let is_data_island = tag_attrs
                 .split_whitespace()
                 .any(|t| t == r#"type="application/json""# || t == "type='application/json'");

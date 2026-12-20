@@ -1,22 +1,24 @@
-// Stellar Agent Wallet: interactive enrollment ceremony (loopback), for an
-// operator credential or a mainnet approval credential.
+// Stellar Agent Wallet: interactive enrollment ceremony, for an operator
+// credential or a mainnet approval credential, on a loopback server or at a
+// signed HTTPS origin.
 //
-// Same-origin, no build step. Served only after the operator's browser has
-// exchanged the one-time bootstrap token for a session cookie at
-// GET /bootstrap/{token}; this file and the /enroll page it runs inside are
-// both gated on that cookie. The bootstrap page also stored a session proof
-// in this tab's sessionStorage (see /static/session-bootstrap.js); both POSTs
-// carry it in the X-Session-Proof header, and a tab without it refuses to
-// start the ceremony, because the server would refuse the result.
+// Same-origin, no build step. Served only after the operator's browser holds
+// a session cookie: on loopback from the one-time bootstrap token exchange at
+// GET /bootstrap/{token}, at a signed origin from the enrollment code
+// exchange at POST /enroll/code. This file and the /enroll page it runs
+// inside are both gated on that cookie. The exchange also stored a session
+// proof in this tab's sessionStorage; both POSTs carry it in the
+// X-Session-Proof header, and a tab without it refuses to start the
+// ceremony, because the server would refuse the result.
 //
 // The ceremony:
 //
 // 1. POST /enroll/challenge returns the server's single-use registration
 //    challenge and options.
 // 2. navigator.credentials.create() registers a credential over that
-//    challenge against rp.id "localhost", the only rp.id a loopback HTTP
-//    origin can claim (a WebAuthn credential is bound to its rp.id at
-//    creation).
+//    challenge against the rp.id the server's options name (options.rp_id):
+//    "localhost" on loopback, the signed host at a signed origin (a WebAuthn
+//    credential is bound to its rp.id at creation).
 // 3. POST /enroll/credential sends the credential ID, the uncompressed SEC1
 //    public key, the label, and the authenticator's clientDataJSON and
 //    attestationObject, which the server verifies against its challenge.
@@ -41,6 +43,10 @@
 
 (function () {
   "use strict";
+
+  // Length of the random WebAuthn user handle (user.id) in bytes; WebAuthn
+  // Level 2 section 5.4.3 allows at most 64.
+  var USER_HANDLE_BYTES = 16;
 
   var PURPOSES = {
     "remote-operator": {
@@ -172,7 +178,7 @@
     }
   }
 
-  // A rejected fetch means the transport never completed — in practice the
+  // A rejected fetch means the transport never completed; in practice the
   // enrollment server has already shut down, because its window is one-shot.
   // The raw reason (a browser-specific TypeError) goes to the console, where
   // it is available for diagnosis.
@@ -194,7 +200,7 @@
       // Tagged so the outer handler can tell a dead link from a passkey the
       // operator declined; a DOMException from credentials.create() also
       // carries a message, so the message alone cannot distinguish them.
-      err.walletTransport = true;
+      err.pageMessage = true;
       throw err;
     });
   }
@@ -210,7 +216,7 @@
         var err = new Error(
           "Enrollment failed: " + (body && body.error ? body.error : "unknown error")
         );
-        err.walletTransport = true;
+        err.pageMessage = true;
         throw err;
       });
   }
@@ -249,7 +255,7 @@
           publicKey: {
             rp: { id: options.rp_id, name: "Stellar Agent Wallet" },
             user: {
-              id: crypto.getRandomValues(new Uint8Array(16)),
+              id: crypto.getRandomValues(new Uint8Array(USER_HANDLE_BYTES)),
               name: label,
               displayName: label,
             },
@@ -271,7 +277,7 @@
           var unusable = new Error(
             "Your authenticator did not return a usable public key. Try a different authenticator."
           );
-          unusable.walletTransport = true;
+          unusable.pageMessage = true;
           throw unusable;
         }
         ceremony.credentialId = new Uint8Array(credential.rawId);
@@ -310,7 +316,7 @@
         // A passkey-creation rejection is a DOMException; every refusal and
         // transport failure this page raises itself is tagged.
         setStatus(
-          e && e.walletTransport
+          e && e.pageMessage
             ? e.message
             : "Passkey creation failed. Try again.",
           "error"

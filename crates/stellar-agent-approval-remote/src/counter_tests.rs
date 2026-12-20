@@ -53,7 +53,10 @@ fn state_for(fixture: &MainnetConsentFixture) -> RemoteServeState {
     let current = fixture.authority().load_current().unwrap();
     let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
     RemoteServeState {
-        listener_identity: Some(ListenerIdentity::capture(current.policy()).unwrap()),
+        listener: Some(crate::SignedListener {
+            identity: ListenerIdentity::capture(current.policy()).unwrap(),
+            authority: fixture.authority(),
+        }),
         selected_nonce: None,
         rp_id: SIGNED_RP_ID.into(),
         expected_origin: SIGNED_ORIGIN.into(),

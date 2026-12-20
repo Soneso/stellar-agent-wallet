@@ -6,7 +6,7 @@
 //! those methods are rejected with `403 Forbidden` and a JSON body
 //! `{"error":"origin_header_rejected"}`.
 //!
-//! `GET` and `HEAD` requests are allowed through unconditionally — browsers do
+//! `GET` and `HEAD` requests are allowed through unconditionally: browsers do
 //! not reliably send `Origin` on same-origin GET requests, and these methods
 //! cause no state change.
 //!
@@ -18,7 +18,7 @@
 //!
 //! The host part of the `Origin:` header is compared ASCII-case-insensitively
 //! per RFC 9110 §7.2. The scheme is compared in lowercase (browsers always
-//! normalise the scheme to lowercase in `Origin:`).
+//! normalize the scheme to lowercase in `Origin:`).
 //!
 //! # DNS rebinding
 //!
@@ -40,10 +40,10 @@ use std::{
 use axum::{
     body::Body,
     http::{Method, Request, Response, StatusCode},
-    response::IntoResponse,
 };
-use serde_json::json;
 use tower::{Layer, Service};
+
+use crate::signed_origin::rejection;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Layer
@@ -133,15 +133,7 @@ where
         // For state-changing methods: require a valid Origin header.
         let allowed = origin_is_allowed(req.headers(), port);
         if !allowed {
-            let body = json!({"error": "origin_header_rejected"}).to_string();
-            let resp = Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap_or_else(|_| {
-                    // Builder failure is a logic error (fixed status + header values).
-                    (StatusCode::FORBIDDEN, "").into_response()
-                });
+            let resp = rejection(StatusCode::FORBIDDEN, "origin_header_rejected");
             return Box::pin(async move { Ok(resp) });
         }
 
@@ -156,7 +148,7 @@ where
 /// Returns `true` iff the `Origin` header value matches
 /// `http://127.0.0.1:<port>` or `http://localhost:<port>`.
 ///
-/// The scheme is always lowercase (`http://`) — browsers normalise it.
+/// The scheme is always lowercase (`http://`), because browsers normalize it.
 /// The host component is compared ASCII-case-insensitively per RFC 9110 §7.2
 /// so that `LOCALHOST` and `LocalHost` are accepted alongside `localhost`.
 /// The numeric port is compared verbatim.
@@ -184,7 +176,7 @@ fn origin_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     }
 
     // Compare localhost form case-insensitively on the host component per RFC 9110 §7.2.
-    // The scheme prefix `http://` is lowercase-fixed (browsers normalise it); only
+    // The scheme prefix `http://` is lowercase-fixed (browsers normalize it); only
     // the host varies. Split at the `http://` boundary to compare host independently.
     if let Some(rest) = origin_str.strip_prefix("http://") {
         // rest is "<host>:<port>"
@@ -298,7 +290,7 @@ mod tests {
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            json!({"error": "origin_header_rejected"})
+            serde_json::json!({"error": "origin_header_rejected"})
         );
     }
 

@@ -1,14 +1,22 @@
-// Stellar Agent Wallet — remote-approval login-page browser glue.
+// Stellar Agent Wallet, remote-approval login-page browser glue.
 //
-// Same-origin, no build step. Served ungated at GET /static/login.js: the
-// passkey login ceremony IS the authentication step, so there is no session
-// yet for this script to run behind. Runs the WebAuthn login ceremony —
-// mints a single-use login challenge, invokes navigator.credentials.get,
-// posts the resulting assertion — and on success navigates to /inbox (the
-// server has already set the session cookie by the time the POST resolves).
+// Same-origin, no build step. Served ungated at GET /static/login.js and, on
+// a signed-origin listener, at GET /static/signed-login.js: the passkey login
+// ceremony IS the authentication step, so there is no session yet for this
+// script to run behind. Runs the WebAuthn login ceremony (mints a single-use
+// login challenge, invokes navigator.credentials.get, posts the resulting
+// assertion) and on success navigates to /inbox (the server has already set
+// the session cookie by the time the POST resolves). A signed-origin page
+// carries a #login-destination island: there the ceremony uses the relying
+// party the challenge names and navigates to the island's destination.
 
 (function () {
   "use strict";
+
+  // The WebAuthn ceremony timeout in milliseconds, and how often a busy
+  // server answer is retried.
+  var WEBAUTHN_TIMEOUT_MS = 60000;
+  var MAX_BUSY_RETRIES = 3;
 
   function b64urlToBytes(b64url) {
     var b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
@@ -53,6 +61,12 @@
     document.documentElement.setAttribute("data-state", state);
   }
 
+  // The #login-destination island of a signed-origin login page, which
+  // follows this script's tag and is read once the operator clicks.
+  function destinationIsland() {
+    return document.getElementById("login-destination");
+  }
+
   function login(retries) {
     setStatus("Requesting challenge\u2026", "busy");
     return fetch("/login/challenge", { method: "POST" })
@@ -63,13 +77,15 @@
         return resp.json();
       })
       .then(function (body) {
-        return navigator.credentials.get({
-          publicKey: {
-            challenge: b64urlToBytes(body.challenge),
-            userVerification: "required",
-            timeout: 60000,
-          },
-        });
+        var publicKey = {
+          challenge: b64urlToBytes(body.challenge),
+          userVerification: "required",
+          timeout: WEBAUTHN_TIMEOUT_MS,
+        };
+        if (destinationIsland()) {
+          publicKey.rpId = body.rp_id;
+        }
+        return navigator.credentials.get({ publicKey: publicKey });
       })
       .then(function (assertion) {
         setStatus("Verifying\u2026", "busy");
@@ -95,7 +111,8 @@
           throw new Error("login_failed");
         }
         setStatus("Signed in.", "ok");
-        window.location.href = "/inbox";
+        var island = destinationIsland();
+        window.location.href = island ? JSON.parse(island.textContent).destination : "/inbox";
       })
       .catch(function (error) {
         var message = error.message === "store_busy"
@@ -108,7 +125,7 @@
   var btn = document.getElementById("login-btn");
   if (btn) {
     btn.addEventListener("click", function () {
-      login(3);
+      login(MAX_BUSY_RETRIES);
     });
   }
 })();

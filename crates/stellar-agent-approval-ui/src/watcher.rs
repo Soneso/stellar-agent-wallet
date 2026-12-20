@@ -1,14 +1,15 @@
 //! Pending-approval watcher: notifies the operator when the queue grows.
 //!
 //! A 500ms interval task opens the store (never resident), snapshots it, drops
-//! it, and diffs the set of genuinely-pending nonces against the previous tick.
-//! When the count increases it (a) sends the new total on an mpsc channel the
-//! CLI reads to print a one-line notice + optional terminal bell, and (b) fires
-//! a best-effort OS toast, rate-limited to at most one per 30 seconds.
+//! it, and compares the count of genuinely-pending entries with the previous
+//! tick's. When the count increases it (a) sends the new total on an mpsc
+//! channel the CLI reads to print a one-line notice + optional terminal bell,
+//! and (b) fires a best-effort OS toast, rate-limited to at most one per 30
+//! seconds.
 //!
 //! The library never prints: `print_stdout` / `print_stderr` are denied
 //! crate-wide, so all operator-visible text is emitted by the CLI from the mpsc
-//! receiver. The toast text is count-only — never a URL, address, amount, or
+//! receiver. The toast text is count-only: never a URL, address, amount, or
 //! nonce.
 
 use std::path::PathBuf;
@@ -35,14 +36,8 @@ const TOAST_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// interpolated into the script source, so no operator input reaches the script
 /// text. Element `[0]` is the program name.
 #[must_use]
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(
-        dead_code,
-        reason = "macOS toast builder; unused on other targets' non-test build, exercised by unit tests everywhere"
-    )
-)]
-pub(crate) fn build_osascript_argv(count: usize) -> Vec<String> {
+#[cfg(any(target_os = "macos", test))]
+fn build_osascript_argv(count: usize) -> Vec<String> {
     vec![
         "osascript".to_owned(),
         "-e".to_owned(),
@@ -59,14 +54,8 @@ pub(crate) fn build_osascript_argv(count: usize) -> Vec<String> {
 /// Builds the exact `notify-send` argv for a Linux toast of `count` pending
 /// approvals. Element `[0]` is the program name.
 #[must_use]
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(
-        dead_code,
-        reason = "Linux toast builder; unused on other targets' non-test build, exercised by unit tests everywhere"
-    )
-)]
-pub(crate) fn build_notify_send_argv(count: usize) -> Vec<String> {
+#[cfg(any(target_os = "linux", test))]
+fn build_notify_send_argv(count: usize) -> Vec<String> {
     vec![
         "notify-send".to_owned(),
         "Stellar Agent Wallet".to_owned(),
@@ -109,21 +98,22 @@ fn fire_toast(argv: Vec<String>) {
     });
 }
 
-/// Counts genuinely-pending entries in a snapshot: kind is not `Rejected`,
-/// not expired, not yet attested.
-///
-/// Only the count is needed for the count-transition check below (never
-/// which nonces changed), so this counts directly rather than collecting a
-/// set of nonces just to discard them.
+/// Counts genuinely-pending entries in a snapshot: not a rejected tombstone,
+/// not expired, not yet attested. The count-transition check below needs only
+/// this count.
 fn pending_count(views: &[stellar_agent_core::approval::PendingApprovalView]) -> usize {
     views
         .iter()
-        .filter(|v| !v.expired && !v.attested && v.kind_name != REJECTED_KIND_NAME)
+        .filter(|v| {
+            !v.expired
+                && !v.attested
+                && !matches!(
+                    v.summary,
+                    stellar_agent_core::approval::ApprovalSummaryView::Rejected { .. }
+                )
+        })
         .count()
 }
-
-/// `ApprovalKind::kind_name()` value for a rejected tombstone.
-const REJECTED_KIND_NAME: &str = "Rejected";
 
 /// Spawns the watcher task with the platform OS toast. Returns its
 /// [`JoinHandle`]; the task runs until `shutdown_rx` resolves.
@@ -177,7 +167,7 @@ where
                         Ok(s) => s,
                         Err(e) => {
                             // Lock contention or transient I/O: skip this tick,
-                            // keep the previous set for the next diff.
+                            // keep the previous count for the next comparison.
                             tracing::debug!(error = %e, "watcher: store open skipped this tick");
                             continue;
                         }

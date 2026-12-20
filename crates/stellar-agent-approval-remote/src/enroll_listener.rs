@@ -40,38 +40,38 @@ use std::time::{Duration, Instant};
 
 use axum_server::tls_rustls::RustlsConfig;
 use stellar_agent_approval_ui::operator_enroll::{
-    OperatorEnrollAwaitError, PendingOperatorEnrollment, SignedEnrollmentCeremony,
-    signed_mainnet_approval_enroll,
+    MainnetApprovalEnrollment, OperatorEnrollAwaitError, PendingOperatorEnrollment,
+    SignedEnrollmentCeremony, signed_mainnet_approval_enroll,
 };
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::{ApprovalFailure, WalletError};
 use tokio::task::JoinHandle;
 
-use crate::{PageIdentity, RemoteServeStartError, ServerHandle, validate_remote_config};
-
-/// Deadline for [`SignedEnrollmentHandle::shutdown`].
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+use crate::{
+    PageIdentity, RemoteServeStartError, SHUTDOWN_DEADLINE, SHUTDOWN_GRACE, ServerHandle,
+    validate_remote_config,
+};
 
 /// What [`start_signed_enrollment`] serves.
 #[non_exhaustive]
 pub struct SignedEnrollmentConfig {
     /// The profile name, which also names the default TLS paths that a
     /// signed origin never uses.
-    pub profile_name: String,
+    profile_name: String,
     /// The protected profile with its `[remote_approval]` table.
-    pub profile: Profile,
+    profile: Profile,
     /// The validated `approval_origin` of the unsigned policy body.
-    pub origin: ApprovalOrigin,
+    origin: ApprovalOrigin,
     /// The body's `approval_cert_spki_sha256` pin.
-    pub cert_spki_sha256: [u8; 32],
+    cert_spki_sha256: [u8; 32],
     /// The ceremony timeout; the enrollment code lives at most ten minutes
     /// of it.
-    pub timeout: Duration,
+    timeout: Duration,
     /// Optional pre-fill of the page's label field.
-    pub label_prefill: Option<String>,
+    label_prefill: Option<String>,
     /// The identity the pages announce.
-    pub page_identity: PageIdentity,
+    page_identity: PageIdentity,
 }
 
 impl SignedEnrollmentConfig {
@@ -156,6 +156,7 @@ impl SignedEnrollmentHandle {
     }
 
     /// The signed origin, with its canonical port.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn public_origin(&self) -> &str {
         &self.public_origin
@@ -199,7 +200,8 @@ impl SignedEnrollmentHandle {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    {
         self.ceremony.await_completion_until(deadline).await
     }
 
@@ -211,7 +213,7 @@ impl SignedEnrollmentHandle {
     /// deadline or ends in a panic.
     pub async fn shutdown(self) -> Result<(), String> {
         self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + Duration::from_secs(1), self.server_join)
+        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.server_join)
             .await
             .map_err(|_| {
                 "enrollment listener did not stop within the shutdown deadline".to_owned()

@@ -17,13 +17,13 @@
 /// `GET /static/operator-enroll.js`.
 ///
 /// Source-of-truth: `src/operator_enroll/web/operator-enroll.js`.
-pub(crate) const OPERATOR_ENROLL_JS: &[u8] = include_bytes!("operator-enroll.js");
+pub(super) const OPERATOR_ENROLL_JS: &[u8] = include_bytes!("operator-enroll.js");
 
 /// The enrollment code form's script, served at
 /// `GET /static/operator-enroll-code.js` by a signed-origin listener only.
 ///
 /// Source-of-truth: `src/operator_enroll/web/operator-enroll-code.js`.
-pub(crate) const OPERATOR_ENROLL_CODE_JS: &[u8] = include_bytes!("operator-enroll-code.js");
+pub(super) const OPERATOR_ENROLL_CODE_JS: &[u8] = include_bytes!("operator-enroll-code.js");
 
 #[cfg(test)]
 mod tests {
@@ -41,7 +41,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         assert_eq!(
             hex::encode(Sha256::digest(OPERATOR_ENROLL_JS)),
-            "da747bdae1c0422427f443ed7fdae094c4177fedd7316c30e803d08ee9895b7a"
+            "58cdb3513a962f036997f26f930d93f441620f4238b08bf688f7e227a519ea94"
         );
     }
 

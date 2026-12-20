@@ -14,7 +14,7 @@ categories = ["authentication", "cryptography::cryptocurrencies"]
 name = "stellar_agent_webauthn_bridge"
 
 [features]
-# Exposes listener task completion to dependent crates' tests.
+# Exposes listener task completion and `PasskeysRegistryPubkeyLookup` to dependent crates' tests.
 test-helpers = ["stellar-agent-loopback-http/test-helpers"]
 
 [dependencies]
@@ -35,9 +35,6 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "syn
 
 # Constant-time comparison for CSRF token validation.
 subtle = { workspace = true }
-
-# OS CSPRNG for CSRF token generation.
-rand_core = { workspace = true }
 
 # Hex encoding for CSRF tokens (URL emission as 64 lowercase hex chars).
 hex = { workspace = true }

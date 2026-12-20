@@ -264,6 +264,7 @@ function consentPage({ webauthn = true, failure, mode = "one_shot", replies = {}
 test("the consent page requests pinned UV only on a trusted click and posts raw bytes", async () => {
   const page = consentPage(); page.run("./mainnet-presence.js");
   assert.equal(page.fetches.length, 0);
+  assert.deepEqual(page.intervals.map(({ callback, ms }) => [callback.name, ms]), [["refreshTimestamps", 1000]]);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: false });
   assert.equal(page.fetches.length, 0);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });

@@ -1,8 +1,8 @@
-// The mainnet consent page: one WebAuthn assertion per trusted click.
+// The protected consent page: one WebAuthn assertion per trusted click.
 //
 // Same-origin, no build step, no external dependency. Loaded after
 // /static/app-shared.js, whose renderers show every decision outcome, so this
-// page and the testnet detail page render a result the same way.
+// page and the standard detail page render a result the same way.
 //
 // The #presence-data island names the entry, its CSRF value, the digest of the
 // rendered consent view, the sessionStorage key of the session proof, and the
@@ -41,16 +41,9 @@
     });
   }
   shared.refreshTimestamps();
-  setInterval(shared.refreshTimestamps, 1000);
-  function decode(value) {
-    return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), function (c) { return c.charCodeAt(0); });
-  }
-  function encode(value) {
-    var bytes = new Uint8Array(value);
-    var text = '';
-    bytes.forEach(function (byte) { text += String.fromCharCode(byte); });
-    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
+  setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
+  var decode = shared.b64urlDecode;
+  var encode = shared.b64urlEncode;
   function SessionEnded() {}
   // Sends one guarded POST and resolves to its status and JSON body. A body
   // that is not JSON, a bare 404 of an ended session among them, rejects

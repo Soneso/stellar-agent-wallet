@@ -1,8 +1,10 @@
-//! Session and CSRF primitives for the approval-inbox and operator-enrollment
-//! servers.
+//! Session and CSRF primitives for the approval inbox, the two enrollment
+//! servers and the one-shot protected consent listener (see
+//! [`SessionPurpose`]).
 //!
-//! Both loopback servers replace the WebAuthn bridge's URL-token-on-every-route
-//! model with a one-time bootstrap-token exchange:
+//! A loopback server authenticates its page with a one-time bootstrap-token
+//! exchange; a signed-origin enrollment exchanges its enrollment code instead
+//! and its cookie also carries `Secure`:
 //!
 //! - A 32-byte [`OpaqueToken`] bootstrap token is minted at server start and
 //!   emitted once as `GET /bootstrap/<hex>`. On the first successful exchange
@@ -46,7 +48,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 
 /// Request header carrying the per-nonce CSRF value on state-changing POSTs.
-pub(crate) const CSRF_HEADER_NAME: &str = "x-stellar-approval-csrf";
+pub const CSRF_HEADER_NAME: &str = "x-stellar-approval-csrf";
 
 /// Request header carrying the session proof on state-changing POSTs.
 pub(crate) const SESSION_PROOF_HEADER_NAME: &str = "x-session-proof";
@@ -61,7 +63,7 @@ pub(crate) const SESSION_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(8 * 60
 /// `Max-Age` of the session cookie, in seconds: the absolute limit. The
 /// server-side idle and absolute checks stay authoritative; the attribute
 /// only stops a browser from presenting a cookie no server would accept.
-pub(crate) const SESSION_COOKIE_MAX_AGE_SECS: u64 = SESSION_ABSOLUTE_TIMEOUT.as_secs();
+const SESSION_COOKIE_MAX_AGE_SECS: u64 = SESSION_ABSOLUTE_TIMEOUT.as_secs();
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -72,7 +74,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// implemented. Raw bytes are never exposed via `Debug`; hex is only for URL,
 /// cookie and bootstrap-page emission.
 #[derive(Clone)]
-pub(crate) struct OpaqueToken([u8; 32]);
+pub struct OpaqueToken([u8; 32]);
 
 #[cfg(test)]
 thread_local! {
@@ -89,7 +91,8 @@ pub(crate) fn tokens_generated_on_this_thread() -> u64 {
 
 impl OpaqueToken {
     /// Generate a fresh 32-byte token from `rand_core::OsRng`.
-    pub(crate) fn generate() -> Self {
+    #[must_use]
+    pub fn generate() -> Self {
         #[cfg(test)]
         GENERATED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
         let mut bytes = [0u8; 32];
@@ -98,28 +101,24 @@ impl OpaqueToken {
     }
 
     /// Hex-encode the token (64 lowercase hex characters) for URL / cookie use.
-    pub(crate) fn to_hex(&self) -> String {
+    #[must_use]
+    pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
 
     /// Parse a 64-character lowercase-or-uppercase hex string into a token.
     ///
     /// Returns `None` when the input is not exactly 64 hex characters.
-    pub(crate) fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != 64 || s.bytes().any(|b| !b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let decoded = hex::decode(s).ok()?;
+    #[must_use]
+    pub fn from_hex(s: &str) -> Option<Self> {
         let mut arr = [0u8; 32];
-        if decoded.len() != 32 {
-            return None;
-        }
-        arr.copy_from_slice(&decoded);
+        hex::decode_to_slice(s, &mut arr).ok()?;
         Some(Self(arr))
     }
 
     /// Constant-time equality comparison via [`subtle::ConstantTimeEq`].
-    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()
     }
 }
@@ -207,7 +206,7 @@ pub(crate) struct SessionState {
 
 impl SessionState {
     /// Mint a fresh session at `now`: random session id, CSRF key and proof.
-    pub(crate) fn generate(now: Instant) -> Self {
+    fn generate(now: Instant) -> Self {
         let mut csrf_key = [0u8; 32];
         OsRng.fill_bytes(&mut csrf_key);
         Self {
@@ -223,7 +222,7 @@ impl SessionState {
     ///
     /// A deadline that does not fit in an [`Instant`] counts as reached, so an
     /// arithmetic overflow fails closed.
-    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+    fn is_expired(&self, now: Instant) -> bool {
         let reached = |start: Instant, limit: Duration| {
             start
                 .checked_add(limit)
@@ -235,7 +234,7 @@ impl SessionState {
 
     /// `true` iff `submitted` is the hex form of this session's proof,
     /// compared in constant time.
-    pub(crate) fn verify_proof(&self, submitted: &str) -> bool {
+    fn verify_proof(&self, submitted: &str) -> bool {
         OpaqueToken::from_hex(submitted).is_some_and(|token| self.session_proof.ct_eq(&token))
     }
 }
@@ -246,7 +245,7 @@ impl SessionState {
 /// Expiry checks and activity updates both happen under that mutex.
 pub(crate) struct AuthState {
     /// The single-use bootstrap token; `None` once consumed.
-    pub(crate) bootstrap: Option<OpaqueToken>,
+    bootstrap: Option<OpaqueToken>,
     /// The live session; `None` until a bootstrap exchange succeeds, and
     /// `None` again once it expires.
     pub(crate) session: Option<SessionState>,
@@ -408,12 +407,12 @@ pub(crate) struct SessionClock {
 
 impl SessionClock {
     /// The system monotonic clock.
-    pub(crate) fn system() -> Self {
+    fn system() -> Self {
         Self::default()
     }
 
     /// The current time on this clock.
-    pub(crate) fn now(&self) -> Instant {
+    fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(manual) = &self.manual {
             return *manual
@@ -444,7 +443,7 @@ impl SessionClock {
 }
 
 /// A `403 Forbidden` with the `session_proof_invalid` JSON body.
-pub(crate) fn session_proof_invalid() -> Response {
+fn session_proof_invalid() -> Response {
     (
         StatusCode::FORBIDDEN,
         [(header::CONTENT_TYPE, "application/json")],
@@ -481,9 +480,13 @@ pub(crate) fn require_session_proof(
 /// This is the value embedded in rendered pages and required back on POSTs. It
 /// binds a CSRF value to a specific nonce so a value minted for one approval
 /// cannot authorise an action on another.
-pub(crate) fn compute_csrf(csrf_key: &[u8; 32], approval_nonce: &str) -> String {
-    // `new_from_slice` fails only for a zero-length key; `&[u8; 32]` is always
-    // 32 bytes, so initialisation is infallible here.
+///
+/// # Panics
+///
+/// Never panics: `new_from_slice` fails only for a zero-length key, and
+/// `csrf_key` is always exactly 32 bytes.
+#[must_use]
+pub fn compute_csrf(csrf_key: &[u8; 32], approval_nonce: &str) -> String {
     #[allow(
         clippy::expect_used,
         reason = "HMAC key init with a 32-byte array is infallible"
@@ -496,9 +499,11 @@ pub(crate) fn compute_csrf(csrf_key: &[u8; 32], approval_nonce: &str) -> String 
 
 /// Verifies a submitted CSRF hex value against the recomputed HMAC for `nonce`.
 ///
-/// Returns `true` only when the submitted value decodes to the exact 32-byte
-/// HMAC of `approval_nonce` under `csrf_key`, compared in constant time.
-pub(crate) fn verify_csrf(csrf_key: &[u8; 32], approval_nonce: &str, submitted_hex: &str) -> bool {
+/// Returns `true` only when the submitted value equals the lowercase hex of the
+/// HMAC of `approval_nonce` under `csrf_key` ([`compute_csrf`]), compared byte
+/// for byte in constant time.
+#[must_use]
+pub fn verify_csrf(csrf_key: &[u8; 32], approval_nonce: &str, submitted_hex: &str) -> bool {
     let expected = compute_csrf(csrf_key, approval_nonce);
     if submitted_hex.len() != expected.len() {
         return false;
@@ -511,7 +516,8 @@ pub(crate) fn verify_csrf(csrf_key: &[u8; 32], approval_nonce: &str, submitted_h
 ///
 /// Parses the standard `name=value; name2=value2` cookie syntax. Returns
 /// `None` when the header is absent, non-ASCII, or does not carry that cookie.
-pub(crate) fn session_cookie_value(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+#[must_use]
+pub fn session_cookie_value(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in raw.split(';') {
         let pair = pair.trim();

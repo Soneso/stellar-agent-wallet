@@ -6,7 +6,7 @@
 //!
 //! # Headers injected
 //!
-//! | Header | Value | Defence |
+//! | Header | Value | Defense |
 //! |---|---|---|
 //! | `Cache-Control` | `no-store` | Prevents browser/proxy caching of credential pages |
 //! | `X-Content-Type-Options` | `nosniff` | Prevents MIME sniffing |
@@ -20,18 +20,18 @@
 //! It restricts executable content to `'self'` (the listener's own origin)
 //! only:
 //!
-//! - `default-src 'none'` — deny-by-default for all resource types.
-//! - `script-src 'self'` — only the listener's own same-origin script may
+//! - `default-src 'none'`: deny-by-default for all resource types.
+//! - `script-src 'self'`: only the listener's own same-origin script may
 //!   execute.
-//! - `style-src 'self' 'unsafe-inline'` — inline `<style>` blocks permitted
+//! - `style-src 'self' 'unsafe-inline'`: inline `<style>` blocks permitted
 //!   for the minimal UI (no external stylesheet dependencies).
-//! - `connect-src 'self'` — only same-origin XHR/fetch.
-//! - `img-src 'self'` — only same-origin images.
-//! - `base-uri 'none'` — `<base>` tag attacks disabled.
-//! - `form-action 'none'` — `<form>` submissions disabled (callers use XHR).
-//! - `frame-ancestors 'none'` — supersedes `X-Frame-Options: DENY` per
+//! - `connect-src 'self'`: only same-origin XHR/fetch.
+//! - `img-src 'self'`: only same-origin images.
+//! - `base-uri 'none'`: `<base>` tag attacks disabled.
+//! - `form-action 'none'`: `<form>` submissions disabled (callers use XHR).
+//! - `frame-ancestors 'none'`: supersedes `X-Frame-Options: DENY` per
 //!   CSP3 §6.3.1 in modern browsers; pairs with the XFO header for legacy
-//!   fallback (clickjacking defence in depth).
+//!   fallback (clickjacking defense in depth).
 //!
 //! `'unsafe-eval'` and remote origins are intentionally absent.
 //!
@@ -64,7 +64,7 @@ use tower::{Layer, Service};
 /// This constant is a single `'static` `&str` to ensure byte-for-byte
 /// consistency across all response headers. Tests validate against this
 /// exact constant.
-pub(crate) const CSP_VALUE: &str = "default-src 'none'; \
+const CSP_VALUE: &str = "default-src 'none'; \
     script-src 'self'; \
     style-src 'self' 'unsafe-inline'; \
     connect-src 'self'; \

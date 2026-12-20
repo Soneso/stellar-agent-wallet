@@ -30,12 +30,11 @@
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
 };
 use base64::{
     Engine as _, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD,
 };
-use serde_json::json;
 
 use stellar_agent_core::approval::webauthn_registration::{
     CREDENTIAL_ID_MAX_BYTES, MAX_ATTESTATION_OBJECT_BYTES, MAX_CLIENT_DATA_JSON_BYTES,
@@ -44,8 +43,8 @@ use stellar_agent_core::approval::webauthn_registration::{
 };
 use stellar_agent_core::approval::{ApprovalKind, RegistrationInput};
 
-use super::JsonBody;
-use crate::{BridgeState, CsrfToken, templates, wire::RegistrationResponseJSON};
+use super::{JsonBody, csrf_invalid, json_error, json_recorded, parse_csrf_header, verify_csrf};
+use crate::{BridgeState, templates, wire::RegistrationResponseJSON};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /register/<nonce>
@@ -62,7 +61,7 @@ use crate::{BridgeState, CsrfToken, templates, wire::RegistrationResponseJSON};
 /// - `404 Not Found` + `{"error":"approval_not_found"}`: nonce absent,
 ///   expired, or the entry carries no registration challenge (the three
 ///   indistinguishable from the caller's view).
-/// - `400 Bad Request` + `{"error":"approval_kind_mismatch"}` — entry
+/// - `400 Bad Request` + `{"error":"approval_kind_mismatch"}`: entry
 ///   present but not `RegisterPasskey`. This deliberately distinguishes
 ///   wrong-kind from not-found because the caller (operator's MCP client
 ///   or browser) already knows the nonce via the URL path; the same-
@@ -74,7 +73,7 @@ use crate::{BridgeState, CsrfToken, templates, wire::RegistrationResponseJSON};
 /// # Errors
 ///
 /// - `404 Not Found`: nonce absent or expired, or no registration challenge.
-/// - `400 Bad Request` — entry is present but not a `RegisterPasskey` entry.
+/// - `400 Bad Request`: entry is present but not a `RegisterPasskey` entry.
 pub(crate) async fn register_get(
     Path(nonce): Path<String>,
     State(state): State<BridgeState>,
@@ -83,31 +82,19 @@ pub(crate) async fn register_get(
 
     let entry = match guard.get(&nonce) {
         Some(e) => e,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                [("content-type", "application/json")],
-                json!({"error": "approval_not_found"}).to_string(),
-            )
-                .into_response();
-        }
+        None => return json_error(StatusCode::NOT_FOUND, "approval_not_found"),
     };
 
     // Check expiry against current system time.
     let now_ms = current_unix_ms();
     if entry.is_expired(now_ms) {
         tracing::debug!(path = "/register", "approval entry expired");
-        return (
-            StatusCode::NOT_FOUND,
-            [("content-type", "application/json")],
-            json!({"error": "approval_not_found"}).to_string(),
-        )
-            .into_response();
+        return json_error(StatusCode::NOT_FOUND, "approval_not_found");
     }
 
-    // Kind check — must be RegisterPasskey. Mismatch returns 400
+    // Kind check: must be RegisterPasskey. Mismatch returns 400
     // with a distinct code (not 404) so the client knows the nonce exists but
-    // is the wrong kind — acceptable because the nonce is already known to
+    // is the wrong kind, which is acceptable because the nonce is already known to
     // the caller (they navigated to this URL).
     let (csrf_bytes, rp_id, user_handle, challenge) = match &entry.kind {
         ApprovalKind::RegisterPasskey {
@@ -124,12 +111,7 @@ pub(crate) async fn register_get(
         ),
         _ => {
             tracing::debug!(path = "/register", "approval kind mismatch");
-            return (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json!({"error": "approval_kind_mismatch"}).to_string(),
-            )
-                .into_response();
+            return json_error(StatusCode::BAD_REQUEST, "approval_kind_mismatch");
         }
     };
 
@@ -143,12 +125,7 @@ pub(crate) async fn register_get(
             path = "/register",
             "registration entry carries no challenge"
         );
-        return (
-            StatusCode::NOT_FOUND,
-            [("content-type", "application/json")],
-            json!({"error": "approval_not_found"}).to_string(),
-        )
-            .into_response();
+        return json_error(StatusCode::NOT_FOUND, "approval_not_found");
     };
 
     let csrf_hex = hex::encode(csrf_bytes);
@@ -163,11 +140,7 @@ pub(crate) async fn register_get(
         &challenge_b64url,
         &state.identity,
     );
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/html; charset=utf-8")
-        .body(axum::body::Body::from(html))
-        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "").into_response())
+    Html(html).into_response()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -211,11 +184,11 @@ pub(crate) async fn register_get(
 ///
 /// - `{"error":"invalid_body"}` with the status of the JSON extractor's refusal:
 ///   the body is not the expected JSON.
-/// - `403 Forbidden` — CSRF header absent, non-hex, or mismatch.
+/// - `403 Forbidden`: CSRF header absent, non-hex, or mismatch.
 /// - `400 Bad Request`: nonce not found / expired / wrong kind / no
 ///   registration challenge; or the response failed decoding or
 ///   verification.
-/// - `200 OK` — `{"status":"recorded"}` on success.
+/// - `200 OK`: `{"status":"recorded"}` on success.
 pub(crate) async fn register_post(
     Path(nonce): Path<String>,
     State(state): State<BridgeState>,
@@ -223,38 +196,8 @@ pub(crate) async fn register_post(
     JsonBody(payload): JsonBody<RegistrationResponseJSON>,
 ) -> impl IntoResponse {
     // ── CSRF header read + decode ─────────────────────────────────────────
-    let csrf_header = match headers.get("x-stellar-approval-csrf") {
-        Some(v) => v,
-        None => {
-            return (
-                StatusCode::FORBIDDEN,
-                [("content-type", "application/json")],
-                json!({"error": "csrf_invalid"}).to_string(),
-            )
-                .into_response();
-        }
-    };
-    let csrf_str = match csrf_header.to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            return (
-                StatusCode::FORBIDDEN,
-                [("content-type", "application/json")],
-                json!({"error": "csrf_invalid"}).to_string(),
-            )
-                .into_response();
-        }
-    };
-    let submitted_csrf = match CsrfToken::from_hex(csrf_str) {
-        Ok(t) => t,
-        Err(_) => {
-            return (
-                StatusCode::FORBIDDEN,
-                [("content-type", "application/json")],
-                json!({"error": "csrf_invalid"}).to_string(),
-            )
-                .into_response();
-        }
+    let Some(submitted_csrf) = parse_csrf_header(&headers) else {
+        return csrf_invalid();
     };
 
     // ── Lookup + kind check ───────────────────────────────────────────────
@@ -264,23 +207,11 @@ pub(crate) async fn register_post(
         let guard = state.approval_store.lock().await;
         let entry = match guard.get(&nonce) {
             Some(e) => e,
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    [("content-type", "application/json")],
-                    json!({"error": "approval_not_found"}).to_string(),
-                )
-                    .into_response();
-            }
+            None => return json_error(StatusCode::BAD_REQUEST, "approval_not_found"),
         };
         let now_ms = current_unix_ms();
         if entry.is_expired(now_ms) {
-            return (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json!({"error": "approval_not_found"}).to_string(),
-            )
-                .into_response();
+            return json_error(StatusCode::BAD_REQUEST, "approval_not_found");
         }
         match &entry.kind {
             ApprovalKind::RegisterPasskey {
@@ -289,37 +220,17 @@ pub(crate) async fn register_post(
                 rp_id,
                 ..
             } => (*csrf_token, *registration_challenge, rp_id.clone()),
-            _ => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    [("content-type", "application/json")],
-                    json!({"error": "approval_not_found"}).to_string(),
-                )
-                    .into_response();
-            }
+            _ => return json_error(StatusCode::BAD_REQUEST, "approval_not_found"),
         }
     };
 
     // ── Constant-time CSRF compare ────────────────────────────────────────
-    // Build a CsrfToken from the stored raw bytes for ct_eq comparison.
-    let expected_csrf = CsrfToken::from_bytes(expected_csrf_bytes);
-    let csrf_ok: bool = submitted_csrf.ct_eq(&expected_csrf).into();
-    if !csrf_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            [("content-type", "application/json")],
-            json!({"error": "csrf_invalid"}).to_string(),
-        )
-            .into_response();
+    if !verify_csrf(&submitted_csrf, expected_csrf_bytes) {
+        return csrf_invalid();
     }
 
     let Some(registration_challenge) = registration_challenge else {
-        return (
-            StatusCode::BAD_REQUEST,
-            [("content-type", "application/json")],
-            json!({"error": "approval_not_found"}).to_string(),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "approval_not_found");
     };
 
     // ── Decode and verify the registration response ───────────────────────
@@ -330,12 +241,7 @@ pub(crate) async fn register_post(
         &rp_id,
     ) else {
         // Error indistinguishability: never echo which rule refused.
-        return (
-            StatusCode::BAD_REQUEST,
-            [("content-type", "application/json")],
-            json!({"error": "webauthn_registration_invalid"}).to_string(),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "webauthn_registration_invalid");
     };
 
     // ── Record in store ───────────────────────────────────────────────────
@@ -345,21 +251,9 @@ pub(crate) async fn register_post(
     };
 
     match result {
-        Ok(()) => (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            json!({"status": "recorded"}).to_string(),
-        )
-            .into_response(),
-        Err(_) => {
-            // Error indistinguishability: collapse all store errors to a single code.
-            (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json!({"error": "approval_not_found"}).to_string(),
-            )
-                .into_response()
-        }
+        Ok(()) => json_recorded(),
+        // Error indistinguishability: collapse all store errors to a single code.
+        Err(_) => json_error(StatusCode::BAD_REQUEST, "approval_not_found"),
     }
 }
 
@@ -427,7 +321,7 @@ fn verified_registration_input(
 /// `expires_at_unix_ms` via `is_expired`, so on a clock failure every entry is
 /// treated as expired and the handler returns the not-found response rather
 /// than serving a possibly-stale approval.
-pub(crate) fn current_unix_ms() -> u64 {
+pub(super) fn current_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

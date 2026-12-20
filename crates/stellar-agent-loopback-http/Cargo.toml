@@ -31,7 +31,7 @@ tokio = { workspace = true, features = ["net", "sync", "rt", "time"] }
 # Layer/Service traits the middleware implements.
 tower = { workspace = true }
 
-# JSON rejection bodies (`{"error": "..."}`).
+# JSON rejection bodies (`{"error": "..."}`) and the `escape::json_data_island` encoder.
 serde_json = { workspace = true }
 
 # Diagnostic log line on a loopback-named Host at the wrong port.

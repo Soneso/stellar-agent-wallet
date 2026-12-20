@@ -41,27 +41,14 @@ test("resolved detail keeps absolute timestamps", () => {
   });
   page.clock.now = created;
   page.run("./app_shared.js");
-  const renderers = module.exports;
-  renderers.refreshTimestamps();
-  assert.equal(page.byId["created-text"].textContent, renderers.absoluteText(created));
-  assert.equal(page.byId["expires-text"].textContent, renderers.absoluteText(expires));
+  module.exports.refreshTimestamps();
+  assert.equal(page.byId["created-text"].textContent, "today 12:00");
+  assert.equal(page.byId["expires-text"].textContent, "today 12:10");
 });
 
 test("inbox requests say approve within", () => {
-  globalThis.document = {
-    createElement: () => ({ children: [], appendChild(child) { this.children.push(child); } }),
-    createTextNode: (text) => ({ textContent: text }), getElementById: () => null,
-  };
-  const row = renderers.approvalRow({ expires_at_unix_ms: Date.now() + 600_000, summary: { kind: "payment" } });
-  assert.equal(row.children[2].children[0].textContent, "approve within");
-});
-
-test("today's approval deadline includes its clock time and remaining minutes", () => {
-  const module = { exports: {} };
-  const page = browser({ globals: { module } });
-  page.clock.now = new Date(2026, 0, 2, 12, 0).getTime();
-  page.run("./app_shared.js");
-  assert.equal(module.exports.remainingText(page.clock.now + 600_000), "12:10 (in 10 minutes)");
+  const row = renderedRow({ expires_at_unix_ms: Date.now() + 600_000, summary: { kind: "payment" } });
+  assert.equal(row.expiry, "approve within");
 });
 
 for (const [limit, rendered] of [
@@ -78,9 +65,10 @@ for (const [limit, rendered] of [
       kind: "trustline", holder, asset_code: "USDC", asset_issuer: issuer,
       limit_stroops: limit, fee_stroops: "100", seq_num: 42,
     }};
-    assert.equal(renderers.kindLabel(view), "TRUSTLINE");
-    assert.equal(renderers.headlineText(view), `Trustline USDC:${issuer}`);
-    assert.equal(renderers.metaText(view), `limit ${rendered} for ${holder} · memo none`);
+    const row = renderedRow(view);
+    assert.equal(row.kind, "TRUSTLINE");
+    assert.equal(row.headline, `Trustline USDC:${issuer}`);
+    assert.equal(row.meta, `limit ${rendered} for ${holder} · memo none`);
   });
 }
 
@@ -89,9 +77,10 @@ test("an inconsistent entry reads as one that cannot be approved", () => {
     kind: "inconsistent", original_kind_name: "PaymentSimulated",
     reason: "the stored digest is not the digest of the stored envelope",
   }};
-  assert.equal(renderers.kindLabel(view), "INCONSISTENT");
-  assert.equal(renderers.headlineText(view), "Inconsistent PaymentSimulated");
-  assert.equal(renderers.metaText(view), "cannot be approved");
+  const row = renderedRow(view);
+  assert.equal(row.kind, "INCONSISTENT");
+  assert.equal(row.headline, "Inconsistent PaymentSimulated");
+  assert.equal(row.meta, "cannot be approved");
 });
 
 function renderedRow(view) {
@@ -103,9 +92,11 @@ function renderedRow(view) {
   }, getElementById() { return null; } };
   const container = element();
   renderers.renderInbox(container, [view]);
-  const main = container.children[0].children[1];
-  return { headline: main.children[0].textContent, meta: main.children[1].textContent,
-    metaClasses: main.children[1].className.split(" ") };
+  const row = container.children[0];
+  const main = row.children[1];
+  return { kind: row.children[0].textContent, headline: main.children[0].textContent,
+    meta: main.children[1].textContent, metaClasses: main.children[1].className.split(" "),
+    expiry: row.children[2].children[0] && row.children[2].children[0].textContent };
 }
 
 test("claim row renders signed fields and the ledger-value qualification", () => {
@@ -449,6 +440,12 @@ function detailPage(storage) {
   page.run("./app.js");
   return page;
 }
+
+test("both detail pages refresh their timestamps once a second", () => {
+  for (const page of [detailPage({}), remoteDetailPage()]) {
+    assert.deepEqual(page.intervals.map(({ callback, ms }) => [callback.name, ms]), [["refreshTimestamps", 1000]]);
+  }
+});
 
 for (const action of ["approve", "reject"]) {
   test(`${action} carries the session proof and the CSRF value`, () => {
@@ -935,14 +932,14 @@ function digestDetailPage(reply) {
   return page;
 }
 
-function remoteDetailPage(reply) {
+function remoteDetailPage(reply, credential = () => { throw new Error("no passkey is asked for in this test"); }) {
   const page = browser({
     islands: {
       "approval-data": { nonce: "NONCE", csrf: "c".repeat(64), approvable: true, view_digest: VIEW_DIGEST },
     },
     elements: ["approve-btn", "reject-btn", "result"],
     reply,
-    credential: () => { throw new Error("no passkey is asked for in this test"); },
+    credential,
   });
   page.run("./app_shared.js");
   page.run("../../../stellar-agent-approval-remote/src/web/app.js");
@@ -969,6 +966,20 @@ test("the remote approve posts it to the challenge route", () => {
   assert.equal(init.headers["content-type"], "application/json");
   assert.equal(init.headers["x-stellar-remote-approval-csrf"], "c".repeat(64));
   assert.deepEqual(JSON.parse(init.body), { view_digest: VIEW_DIGEST });
+});
+
+// "-_-_AQ" is the unpadded base64url form of these bytes ("+/+/AQ==").
+test("the remote ceremony signs the minted challenge and posts the assertion in base64url", async () => {
+  const raw = Uint8Array.of(251, 255, 191, 1).buffer;
+  const page = remoteDetailPage(
+    (url) => jsonReply(200, url.endsWith("/challenge") ? { challenge: "-_-_AQ" } : {}),
+    () => ({ id: "credential", response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } }),
+  );
+  page.byId["approve-btn"].listeners.click[0]();
+  await until(() => page.fetches.length === 2, "the decision");
+  assert.deepEqual([...page.credentialCalls[0].publicKey.challenge], [251, 255, 191, 1]);
+  assert.deepEqual(JSON.parse(page.fetches[1].init.body).assertion.response,
+    { authenticator_data: "-_-_AQ", client_data_json: "-_-_AQ", signature: "-_-_AQ" });
 });
 
 test("a reject posts no digest", () => {

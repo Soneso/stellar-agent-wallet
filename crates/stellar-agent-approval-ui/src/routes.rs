@@ -24,7 +24,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -36,13 +36,13 @@ use stellar_agent_core::approval::{
     open_with_retry,
 };
 use stellar_agent_core::timefmt;
+use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
 
 use crate::ServeState;
 use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_csrf};
 use crate::decision::{Decision, Outcome, RequestIdentity, apply_decision, shown_view_digest};
-use crate::templates::{
-    render_detail_page, render_inbox_page, render_not_found_page, render_session_bootstrap_page,
-};
+use crate::presence::session_asset;
+use crate::templates::{render_detail_page, render_inbox_page, render_not_found_page};
 use crate::web;
 
 /// The fixed CSRF nonce `POST /session/activity` binds to; the inbox and
@@ -84,7 +84,7 @@ fn include_expired_flag(raw_query: Option<&str>) -> bool {
 // Auth boundary helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A bare `404 Not Found` with no body — the uniform auth-boundary posture.
+/// A bare `404 Not Found` with no body: the uniform auth-boundary posture.
 ///
 /// Absent / malformed / mismatched session, and any non-bootstrap request that
 /// fails the session check, collapse to this so no route reveals that a session
@@ -242,36 +242,21 @@ fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> Snapsho
 // Handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `GET /bootstrap/{token}` — one-time exchange of the bootstrap token for a
+/// `GET /bootstrap/{token}`: one-time exchange of the bootstrap token for a
 /// session.
 ///
 /// The success response sets the session cookie and returns the bootstrap
 /// page, which carries the session proof and navigates to `/inbox` once the
 /// proof is stored. This is the only response that ever carries the proof.
 async fn bootstrap_get(State(state): State<ServeState>, Path(token): Path<String>) -> Response {
-    let mut guard = match state.auth.lock() {
-        Ok(g) => g,
-        Err(poison) => poison.into_inner(),
-    };
-    let now = guard.now();
-    let Some(session) = guard.exchange_bootstrap(&token, now) else {
-        return not_found();
-    };
-    let cookie = guard.set_cookie_value(&session);
-    let purpose = guard.purpose();
-    drop(guard);
-
-    let Some(page) = render_session_bootstrap_page(&session.session_proof.to_hex(), purpose) else {
-        return not_found();
-    };
-    let mut resp = Html(page).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, hv);
-    }
-    resp
+    let guard = state
+        .auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::presence::bootstrap_exchange(guard, &token, "/inbox")
 }
 
-/// `GET /inbox` — HTML shell seeded with the current snapshot.
+/// `GET /inbox`: HTML shell seeded with the current snapshot.
 async fn inbox_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -309,7 +294,7 @@ async fn inbox_get(
     }
 }
 
-/// `GET /pending.json` — the current snapshot as JSON.
+/// `GET /pending.json`: the current snapshot as JSON.
 async fn pending_json(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -334,7 +319,7 @@ async fn pending_json(
     }
 }
 
-/// `GET /approval/{nonce}` — the per-approval detail page.
+/// `GET /approval/{nonce}`: the per-approval detail page.
 ///
 /// The view and the [`approval_view_digest`] the page carries come from one
 /// store handle, so the digest an approve returns is the digest of the
@@ -375,7 +360,7 @@ async fn approval_detail_get(
         .find(|v| v.approval_nonce == nonce);
 
     let Some(view) = view else {
-        return Html(render_not_found_page(&state.identity)).into_response();
+        return Html(render_not_found_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
     };
 
     // For an already-attested payment-style entry, surface the stored blob so a
@@ -466,7 +451,7 @@ async fn revoke_post(
 
 async fn revoke_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     session_asset(
-        &state,
+        &*state.auth,
         &headers,
         "application/javascript; charset=utf-8",
         web::REVOKE_JS,
@@ -474,23 +459,15 @@ async fn revoke_js(State(state): State<ServeState>, headers: HeaderMap) -> Respo
 }
 
 async fn revoke_css(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    session_asset(&state, &headers, "text/css; charset=utf-8", web::REVOKE_CSS)
+    session_asset(
+        &*state.auth,
+        &headers,
+        "text/css; charset=utf-8",
+        web::REVOKE_CSS,
+    )
 }
 
-/// Serves `body` with `content_type` to a request that holds a session.
-fn session_asset(
-    state: &ServeState,
-    headers: &HeaderMap,
-    content_type: &'static str,
-    body: &'static [u8],
-) -> Response {
-    if let Err(response) = require_session(&state.auth, headers) {
-        return response;
-    }
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
-}
-
-/// `POST /approval/{nonce}/approve` — attest / record consent for the approval.
+/// `POST /approval/{nonce}/approve`: attest / record consent for the approval.
 ///
 /// The body is `{"view_digest":"<hex>"}`, the digest the detail page
 /// rendered. A missing, malformed or stale digest refuses with `409`
@@ -515,7 +492,7 @@ async fn approve_post(
     outcome_to_response(outcome)
 }
 
-/// `POST /approval/{nonce}/reject` — write a rejection tombstone.
+/// `POST /approval/{nonce}/reject`: write a rejection tombstone.
 async fn reject_post(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -566,41 +543,29 @@ async fn session_bootstrap_js() -> Response {
         .into_response()
 }
 
-/// `GET /static/app-shared.js` — the approval rendering both approval
+/// `GET /static/app-shared.js`: the approval rendering both approval
 /// surfaces share (see [`crate::web::APP_SHARED_JS`]).
 async fn app_shared_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers) {
-        return resp;
-    }
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+    session_asset(
+        &*state.auth,
+        &headers,
+        "application/javascript; charset=utf-8",
         web::APP_SHARED_JS,
     )
-        .into_response()
 }
 
-/// `GET /static/app.js` — the same-origin browser glue.
+/// `GET /static/app.js`: the same-origin browser glue.
 async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers) {
-        return resp;
-    }
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+    session_asset(
+        &*state.auth,
+        &headers,
+        "application/javascript; charset=utf-8",
         web::APP_JS,
     )
-        .into_response()
 }
 
 /// Maps an [`Outcome`] onto the wire JSON response.
-pub(crate) fn outcome_to_response(outcome: Outcome) -> Response {
+pub fn outcome_to_response(outcome: Outcome) -> Response {
     let (status, body) = match outcome {
         Outcome::Revocation(view) => (
             StatusCode::OK,
@@ -656,8 +621,7 @@ pub(crate) fn outcome_to_response(outcome: Outcome) -> Response {
                 "message": crate::templates::INCONSISTENT_MESSAGE,
             }),
         ),
-        // The loopback inbox decides as the local operator, which needs no
-        // remote authorization; the arm keeps the mapping total.
+        // A refused revocation answers `403` `unauthorized`.
         Outcome::Unauthorized => (StatusCode::FORBIDDEN, json!({ "status": "unauthorized" })),
         Outcome::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,

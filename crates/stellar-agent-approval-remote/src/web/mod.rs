@@ -1,26 +1,26 @@
 //! Static browser-side JS assets baked into the binary.
 //!
 //! Three same-origin, no-build-step vanilla JS files owned by this crate,
-//! plus a fourth this crate serves but does not own — see [`APP_JS`]. Split by
+//! plus a fourth this crate serves but does not own (see [`APP_JS`]). Split by
 //! authentication state: [`LOGIN_JS`] runs the passkey login ceremony and is
-//! served ungated at `GET /static/login.js` — the login ceremony itself IS
-//! the authentication step, so no session exists yet for it to run behind.
-//! [`ENROLL_JS`] runs the passkey-creation ceremony and is served ungated at
-//! `GET /static/enroll.js`, for the same reason: enrollment must happen
-//! before any session exists. [`APP_JS`] covers the inbox listing, the
-//! per-approval detail rendering, and the per-action WebAuthn ceremony, and
-//! is served behind the session cookie at `GET /static/app.js`, mirroring
-//! the defence-in-depth posture of the loopback approval-inbox server's own
-//! `/static/app.js` (also session-gated there, because that flow's
-//! bootstrap step needs no client-side script to run before a session
+//! served ungated at `GET /static/login.js`, because the login ceremony is
+//! the authentication step and no session exists yet for it to run behind.
+//! A signed-origin listener serves the same script at
+//! `GET /static/signed-login.js`; there it navigates to the server-validated
+//! destination. [`ENROLL_JS`] runs the passkey-creation ceremony and is
+//! served ungated at `GET /static/enroll.js`, for the same reason: enrollment
+//! must happen before any session exists. [`APP_JS`] covers the inbox
+//! listing, the per-approval detail rendering, and the per-action WebAuthn
+//! ceremony, and is served behind the session cookie at `GET /static/app.js`,
+//! mirroring the defense-in-depth posture of the loopback approval-inbox
+//! server's own `/static/app.js` (also session-gated there, because that
+//! flow's bootstrap step needs no client-side script to run before a session
 //! exists).
 
 /// Pre-authentication login-page browser glue served ungated at
-/// `GET /static/login.js`. Source-of-truth: `src/web/login.js`.
+/// `GET /static/login.js` and `GET /static/signed-login.js`.
+/// Source-of-truth: `src/web/login.js`.
 pub(crate) const LOGIN_JS: &[u8] = include_bytes!("login.js");
-
-/// Login navigation for a server-validated signed-origin destination.
-pub(crate) const SIGNED_LOGIN_JS: &[u8] = include_bytes!("signed-login.js");
 
 /// Pre-authentication enrollment-page browser glue served ungated at
 /// `GET /static/enroll.js`. Source-of-truth: `src/web/enroll.js`.

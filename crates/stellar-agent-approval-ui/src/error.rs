@@ -95,7 +95,7 @@ impl PresenceStartRefusal {
     /// The approval failure with this refusal's stable code and fixed
     /// message.
     #[must_use]
-    pub fn failure(self) -> stellar_agent_core::ApprovalFailure {
+    pub(crate) fn failure(self) -> stellar_agent_core::ApprovalFailure {
         use stellar_agent_core::ApprovalFailure as F;
         match self {
             Self::PolicyUnavailable => F::PresencePolicyUnavailable,

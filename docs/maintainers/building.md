@@ -117,9 +117,8 @@ cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-run
 attestations to the OS user. Its Win32 FFI dependency (`windows-sys`) is gated under
 `[target.'cfg(target_os = "windows")'.dependencies]`, and `stellar-agent-core`
 depends on the crate only under the same `cfg(target_os = "windows")` gate. On
-macOS and Linux the crate compiles to a dependency-free shim whose lookup returns
-a `WindowsIdentityError::UnsupportedPlatform` error and pulls in no Win32
-dependency, so nothing extra is required to build the workspace off Windows.
+macOS and Linux the crate exposes its error types without wrapper functions or
+Win32 dependencies, so nothing extra is required to build the workspace off Windows.
 
 ## Disk use
 

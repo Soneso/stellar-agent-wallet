@@ -623,6 +623,7 @@ async fn register_post_rejects_missing_csrf() {
         .expect("POST /register/<nonce>/credential");
 
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers()["content-type"], "application/json");
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["error"], "csrf_invalid");
 
@@ -676,6 +677,7 @@ async fn register_post_records_a_verified_registration() {
 
     let resp = post_registration(local, &nonce, &csrf, &bridge_payload(&builder)).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body, serde_json::json!({"status": "recorded"}));
 

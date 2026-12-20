@@ -2,7 +2,7 @@
 //!
 //! Mirrors the standard `PublicKeyCredential` JSON shape
 //! (`navigator.credentials.get()`'s resolved value, JSON-serialised) that
-//! `stellar-agent-webauthn-bridge`'s handlers already decode — base64url
+//! `stellar-agent-webauthn-bridge`'s handlers already decode: base64url
 //! string fields for the credential id and each `AuthenticatorAssertionResponse`
 //! byte field, and a DER-encoded signature (browsers emit DER; this crate
 //! normalises it to compact + low-S before calling `pre_verify_assertion`,
@@ -12,37 +12,37 @@ use serde::Deserialize;
 
 /// The `response` object of a WebAuthn assertion JSON payload.
 #[derive(Debug, Clone, Deserialize)]
-pub struct AssertionResponseWire {
+pub(super) struct AssertionResponseWire {
     /// Base64url `authenticatorData`.
-    pub authenticator_data: String,
+    pub(super) authenticator_data: String,
     /// Base64url `clientDataJSON`.
-    pub client_data_json: String,
+    pub(super) client_data_json: String,
     /// Base64url DER-encoded ECDSA signature.
-    pub signature: String,
+    pub(super) signature: String,
 }
 
 /// A full WebAuthn assertion JSON payload, as posted by the browser.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssertionWire {
     /// Base64url credential id (`PublicKeyCredential.id`).
-    pub id: String,
+    pub(super) id: String,
     /// The assertion response byte fields.
-    pub response: AssertionResponseWire,
+    pub(super) response: AssertionResponseWire,
 }
 
 /// `POST /login/assertion` request body: just the assertion.
 #[derive(Debug, Clone, Deserialize)]
-pub struct LoginAssertionRequest {
+pub(super) struct LoginAssertionRequest {
     /// The WebAuthn assertion produced over the login challenge.
-    pub assertion: AssertionWire,
+    pub(super) assertion: AssertionWire,
 }
 
 /// `POST /approval/{nonce}/decision` request body: the assertion plus which
 /// decision it authorizes.
 #[derive(Debug, Clone, Deserialize)]
-pub struct ActionAssertionRequest {
+pub(super) struct ActionAssertionRequest {
     /// `"approve"` or `"reject"`.
-    pub decision: String,
+    pub(super) decision: String,
     /// The WebAuthn assertion produced over the per-action challenge.
-    pub assertion: AssertionWire,
+    pub(super) assertion: AssertionWire,
 }

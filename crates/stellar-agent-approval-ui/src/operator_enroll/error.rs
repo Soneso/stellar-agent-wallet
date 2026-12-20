@@ -35,13 +35,13 @@ pub enum OperatorEnrollStartError {
     LoopbackPair(PairBindError),
 }
 
-/// Error returned by [`super::OperatorEnrollHandle::await_completion`].
+/// Error returned by [`super::OperatorEnrollHandle::await_completion_until`].
 ///
 /// `#[non_exhaustive]`: future await-path refinements may add variants.
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum OperatorEnrollAwaitError {
-    /// `await_completion` was already called once on this handle.
+    /// `await_completion_until` was already called once on this handle.
     ///
     /// The completion signal is single-use by construction (a
     /// [`tokio::sync::oneshot::Receiver`] can only be awaited to conclusion

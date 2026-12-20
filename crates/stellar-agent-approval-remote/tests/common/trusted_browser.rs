@@ -40,7 +40,9 @@ use chromiumoxide::{
 };
 use futures::StreamExt as _;
 use stellar_agent_approval_remote::enroll_listener::SignedEnrollmentHandle;
-use stellar_agent_approval_ui::operator_enroll::PendingOperatorEnrollment;
+use stellar_agent_approval_ui::operator_enroll::{
+    MainnetApprovalEnrollment, PendingOperatorEnrollment,
+};
 use stellar_agent_core::approval::mainnet_fixtures::{
     ENDPOINT_HOST, MainnetConsentFixture, SIGNED_RP_ID, policy_body_with_origin,
 };
@@ -475,7 +477,7 @@ pub async fn enroll_in_browser(
     handle: &mut SignedEnrollmentHandle,
     code: &str,
     label: &str,
-) -> (PendingOperatorEnrollment, String) {
+) -> (PendingOperatorEnrollment<MainnetApprovalEnrollment>, String) {
     let Navigation::Loaded(_) = navigate(page, &handle.enroll_url()).await else {
         panic!("the signed enrollment page does not load");
     };

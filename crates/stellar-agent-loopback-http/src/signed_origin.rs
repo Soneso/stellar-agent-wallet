@@ -44,7 +44,7 @@ use tower::{Layer, Service};
 const SCHEME: &str = "https://";
 
 /// A JSON rejection with `status` and `{"error": error}`.
-fn rejection(status: StatusCode, error: &str) -> Response<Body> {
+pub(crate) fn rejection(status: StatusCode, error: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
