@@ -1,10 +1,10 @@
 //! Shared `ScVal`-encoding primitives for the DeFi protocol adapter crates.
 //!
 //! The DeFindex and DEX adapters each build Soroban `InvokeContractArgs`
-//! for their own protocol's contract calls. The two primitives below are the
-//! encoding steps that do not vary by protocol — contract-address resolution
-//! and `i128` encoding — so one implementation backs all three call sites
-//! instead of three copies that could silently drift. Protocol-specific
+//! for their own protocol's contract calls. The two primitives below cover the
+//! encoding steps that do not vary by protocol (contract-address resolution
+//! and `i128` encoding), so one implementation backs both adapters
+//! instead of separate copies. Protocol-specific
 //! argument shapes (which fields, in which order) stay in each protocol
 //! crate's own `scval` module.
 

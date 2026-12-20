@@ -12,9 +12,7 @@
 //!     --test sep45_round_trip_acceptance
 //! ```
 //!
-//! The `testnet-integration` feature is reserved for future live-anchor tests
-//! once a SEP-45 `WEB_AUTH_FOR_CONTRACTS_ENDPOINT` is confirmed on
-//! `testanchor.stellar.org`. All tests here use a `wiremock` mock server only.
+//! All tests here use a `wiremock` mock server only.
 //!
 //! # Serial execution
 //!

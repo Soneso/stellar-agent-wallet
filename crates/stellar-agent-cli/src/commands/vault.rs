@@ -62,7 +62,7 @@ use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::schema::Profile;
 
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate, require_approval_error};
+use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_defindex::{
     abi::{VaultAbiError, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet},
@@ -622,11 +622,6 @@ where
             }
         };
     let value_legs = vault_args.value_legs(&assets);
-    // Capture the gate-derived legs as audit records before the descriptor
-    // moves into the gate, so the emitted row carries exactly what the gate
-    // sized (single-derivation invariant).
-    let audit_legs: Vec<stellar_agent_core::audit_log::ValueLegRecord> =
-        value_legs.iter().map(Into::into).collect();
     // The SAME effects the gate is about to size, kept for the submission
     // record (single-derivation invariant).
     let effects = ValueEffects::new(value_legs);
@@ -650,13 +645,6 @@ where
     // ── DeFi dispatch gate (capability-witness seam) ──────────────────────────
     let witness = match dispatch_gate("vault", args.vault) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            render_json(&Envelope::<()>::err_raw(
-                "policy.approval_required",
-                require_approval_error(),
-            ));
-            return 1;
-        }
         Err(e) => {
             render_json(&Envelope::<()>::err_raw("vault.gate_error", format!("{e}")));
             return 1;
@@ -704,7 +692,6 @@ where
     );
     // No timeout: the adapter applies its default submit timeout.
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &vault_pin,
         &primary_rpc,
         Some(&signer_handle as &(dyn stellar_agent_network::Signer + Send + Sync)),
@@ -713,14 +700,11 @@ where
         secondary_rpc.as_ref(),
         None,
     );
-    // Thread the pre-flight-acquired audit writer and the gate-derived legs into
-    // the context. With a recorder attached, the adapter emits no
-    // `ValueActionSubmitted` row on success. Failure paths emit
-    // `SaRawInvocation` when an audit writer is available. The audit pre-flight
-    // fails closed.
+    // Thread the pre-flight-acquired audit writer into the context. With a
+    // recorder attached, the adapter emits no `ValueActionSubmitted` row on
+    // success. Failure paths emit `SaRawInvocation` when an audit writer is
+    // available. The audit pre-flight fails closed.
     ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-    ctx.audit_legs = Some(&audit_legs);
-    ctx.audit_tool = Some(Operation::TOOL);
 
     // Record the submission before the bytes leave: the receipt, the pending
     // audit row and the spending-window reservation. A reported success
@@ -1473,11 +1457,17 @@ mod tests {
         assert_eq!(legs[0].amount, Some(9));
         assert_eq!(legs[0].destination.as_deref(), Some(vault.as_str()));
         let preview = deposit.preview("stellar:testnet", false, roles.clone(), assets.clone());
-        assert_eq!(preview.operation.to_string(), "deposit");
+        assert!(matches!(
+            preview.operation,
+            stellar_agent_defindex::preview::VaultOperation::Deposit
+        ));
         assert_eq!(preview.amounts, vec![7]);
         let preview = withdraw.preview("stellar:testnet", false, roles, assets);
-        assert_eq!(preview.operation.to_string(), "withdraw");
-        assert_eq!(preview.withdraw_shares, Some(9));
+        assert!(matches!(
+            preview.operation,
+            stellar_agent_defindex::preview::VaultOperation::Withdraw
+        ));
+        assert_eq!(preview.withdraw_shares, 9);
     }
 
     #[tokio::test(flavor = "current_thread")]

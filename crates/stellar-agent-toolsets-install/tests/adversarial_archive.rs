@@ -958,7 +958,12 @@ fn valid_install_end_to_end() {
     std::fs::create_dir_all(&toolsets_root).unwrap();
 
     let toolset_md = minimal_toolset_md("my-toolset");
-    let pkg_bytes = make_valid_tar_gz("my-toolset", &toolset_md);
+    let pkg_bytes = gzip(&make_raw_tar(&[
+        (b"my-toolset/", b"", b'5', b""),
+        (b"my-toolset/TOOLSET.md", toolset_md.as_bytes(), b'0', b""),
+        (b"my-toolset/ab/c", b"first", b'0', b""),
+        (b"my-toolset/a/bc", b"second", b'0', b""),
+    ]));
     let (sig, shasum) = sign_package("my-toolset", "1.0.0", &pkg_bytes, &sk);
     let opts = InstallOptions::default();
 
@@ -989,6 +994,14 @@ fn valid_install_end_to_end() {
     assert_eq!(pin.package, "my-toolset");
     assert_eq!(pin.version, "1.0.0");
     assert_eq!(pin.shasum, shasum);
+    assert_eq!(
+        std::fs::read(toolsets_root.join("my-toolset/ab/c")).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        std::fs::read(toolsets_root.join("my-toolset/a/bc")).unwrap(),
+        b"second"
+    );
 
     // The pin must record the SHA-256 of the extracted TOOLSET.md so the dispatch
     // path can detect later manifest tampering.  Assert it is present and equals

@@ -184,12 +184,6 @@ impl NonceError {
     /// channel.  The detailed reason is available to operators via `tracing::debug!`
     /// (where `RedactingLayer` scrubs anything sensitive).
     ///
-    /// # Forward compatibility
-    ///
-    /// The enum is `#[non_exhaustive]`; future variants hit the `_ =>` arm and
-    /// return `"nonce.unknown_error"` (deliberately distinct from any valid wire
-    /// code so operators can detect unexpected variants in telemetry).
-    ///
     /// # Panics
     ///
     /// Never panics.
@@ -205,16 +199,6 @@ impl NonceError {
     /// assert_eq!(NonceError::InvalidEnvelope.wire_code(), "nonce.invalid_envelope");
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "The `_ =>` arm is unreachable inside the defining crate because all \
-                  current variants are explicitly matched above.  The arm is intentionally \
-                  kept for forward-compatibility: when a new variant is added it will be \
-                  caught here at runtime (or the match exhaustiveness check will force the \
-                  author to add an explicit arm). The `#[non_exhaustive]` attribute means \
-                  the compiler allows the wildcard without error, but warns on unreachability \
-                  within the crate."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             NonceError::Replayed => "nonce.replayed",
@@ -233,9 +217,6 @@ impl NonceError {
             NonceError::KeyMatchesOwnerPublicKey => "validation.key_matches_owner_public_key",
             NonceError::InputTooLong { .. } => "nonce.input_too_long",
             NonceError::SerialiseFailed { .. } => "nonce.serialise_failed",
-            // Forward-compat fallback: deliberately distinct from any valid wire
-            // code so future-variant telemetry alerts fire.
-            _ => "nonce.unknown_error",
         }
     }
 }

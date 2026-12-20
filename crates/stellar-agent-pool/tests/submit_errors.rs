@@ -151,7 +151,7 @@ fn refused_channel_index_stays_out_of_the_events_and_the_error() {
     assert!(logs.contains("channel key derivation failed"), "{logs}");
     assert!(logs.contains("channel_key_derivation"), "{logs}");
     assert_no_marker_in_text(&logs, MARKER);
-    assert_eq!(pool.free_count(), 1);
+    assert!(pool.acquire().is_ok(), "channel must be free after failure");
 }
 
 /// A channel key the builder refuses as a source account stays out of every
@@ -205,7 +205,7 @@ fn refused_channel_key_stays_out_of_the_events_and_the_error() {
         assert_no_marker(&error, marker);
         assert_no_marker_in_text(&logs, marker);
     }
-    assert_eq!(pool.free_count(), 1);
+    assert!(pool.acquire().is_ok(), "channel must be free after failure");
 }
 
 /// Mounts the endpoint-identity probe the submit path performs before every
@@ -350,12 +350,10 @@ async fn submit_pooled_tx_bad_seq_triggers_refetch_path() {
     assert!(result.is_err(), "submit_pooled must return Err on TxBadSeq");
 
     // Verify the channel was freed regardless of the re-fetch outcome.
-    assert_eq!(
-        pool.free_count(),
-        1,
+    assert!(
+        pool.acquire().is_ok(),
         "channel must be free after TxBadSeq release (even with re-fetch failure)"
     );
-    assert_eq!(pool.in_flight_count(), 0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -447,12 +445,10 @@ async fn submit_pooled_generic_failed_returns_wallet_error() {
     }
 
     // Pool must be fully free; no sequence re-fetch is performed for non-TxBadSeq.
-    assert_eq!(
-        pool.free_count(),
-        1,
+    assert!(
+        pool.acquire().is_ok(),
         "channel must be free after generic failure"
     );
-    assert_eq!(pool.in_flight_count(), 0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -496,24 +492,6 @@ async fn submit_pooled_pool_exhausted_no_rpc_call() {
 
     pool.release(lease, TerminalOutcome::Failed, None);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// submit_pooled: NotInitialised when pool has no channels
-// ─────────────────────────────────────────────────────────────────────────────
-
-// `submit_pooled` returns `NotInitialised` from `allocator::acquire` when the
-// pool was constructed without channels.
-//
-// This is the path where `allocator::acquire` calls `pool.acquire()` and the
-// pool returns `NotInitialised` because `pool_size == 0` can't be constructed
-// via public API — but `allocator::acquire` also forwards any error from
-// `pool.acquire()`, including `NotInitialised` from an exhausted acquire.
-// We test `PoolExhausted` for a fully drained pool (the public-API path to
-// trigger the acquire error) as the meaningful test here.
-//
-// The `pool_size == 0 → NotInitialised` guard in `acquire` is a fail-closed
-// defensive invariant: public constructors enforce pool_size ≥ 1 via
-// `SizeOutOfRange`, so the guard is not reachable through the current public API.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // is_tx_bad_seq: typed match and fallback substring
@@ -701,17 +679,12 @@ async fn submit_pooled_tx_bad_seq_with_successful_refetch_updates_sequence() {
     assert!(result.is_err(), "submit_pooled must return Err on TxBadSeq");
 
     // Channel must be free after the re-fetch.
-    assert_eq!(
-        pool.free_count(),
-        1,
-        "channel must be free after TxBadSeq+refetch"
-    );
-    assert_eq!(pool.in_flight_count(), 0);
+    let lease = pool.acquire().expect("channel must be free after failure");
 
     // Cached sequence must be updated to 999 from the getLedgerEntries re-fetch.
-    let snap = pool.channel_snapshot();
     assert_eq!(
-        snap[0].sequence_number, 999,
+        lease.sequence_number(),
+        999,
         "cached sequence must be updated to 999 from the getLedgerEntries re-fetch"
     );
 }
@@ -770,16 +743,11 @@ async fn submit_pooled_derive_failed_releases_channel() {
     }
 
     // Channel must be released with Failed outcome; pool is free.
-    assert_eq!(
-        pool.free_count(),
-        1,
-        "channel must be freed after derivation failure"
-    );
-    assert_eq!(pool.in_flight_count(), 0);
+    let lease = pool.acquire().expect("channel must be free after failure");
     // Sequence number must not change (no transaction was submitted).
-    let snap = pool.channel_snapshot();
     assert_eq!(
-        snap[0].sequence_number, INITIAL_SEQ,
+        lease.sequence_number(),
+        INITIAL_SEQ,
         "sequence must not change after derivation failure"
     );
 }
@@ -803,8 +771,6 @@ async fn submit_pooled_build_and_sign_failure_releases_channel() {
     let pool = make_pool_1().await;
     let seed = mock_seed();
 
-    let initial_seq = pool.channel_snapshot()[0].sequence_number;
-
     let result = submit_pooled(
         &pool,
         &client,
@@ -825,15 +791,10 @@ async fn submit_pooled_build_and_sign_failure_releases_channel() {
     }
 
     // Channel must be free; sequence must be unchanged (Failed outcome).
+    let lease = pool.acquire().expect("channel must be free after failure");
     assert_eq!(
-        pool.free_count(),
-        1,
-        "channel must be free after build failure"
-    );
-    assert_eq!(pool.in_flight_count(), 0);
-    let snap = pool.channel_snapshot();
-    assert_eq!(
-        snap[0].sequence_number, initial_seq,
+        lease.sequence_number(),
+        INITIAL_SEQ,
         "sequence must not change after build_and_sign failure (no ledger involvement)"
     );
 }

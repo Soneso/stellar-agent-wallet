@@ -32,8 +32,8 @@
 //! ```
 //!
 //! Source: the DeFindex vault `interface.rs` `withdraw` declaration (trait) and
-//! the `lib.rs` implementation (parameter name `withdraw_shares`).  The
-//! POSITIONAL order is what matters for ScVal arg vector construction — not the
+//! the `lib.rs` implementation (parameter name `withdraw_shares`). The
+//! POSITIONAL order is what matters for ScVal arg vector construction, not the
 //! parameter name difference between trait and impl.
 //!
 //! ## `AssetStrategySet` model
@@ -48,9 +48,9 @@
 //! # `min_out` required field
 //!
 //! The `min_amounts_out` field on withdraw args (and `amounts_min` on deposit)
-//! MUST be provided by the caller.  Length MUST equal the number of assets
-//! in the vault (PIN-VERIFIED on-chain count).  Absence or length mismatch is
-//! a structural pre-sign refuse — the wallet NEVER defaults to zero slippage.
+//! MUST be provided by the caller. Length MUST equal the number of assets
+//! in the vault (PIN-VERIFIED on-chain count). Absence or length mismatch is
+//! a structural pre-sign refuse; the wallet NEVER defaults to zero slippage.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -147,16 +147,11 @@ pub struct VaultWithdrawArgs {
 ///
 /// Mirrors `common::models::Strategy` from the DeFindex `common/src/models.rs`.
 /// Used in the typed preview display.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct WalletStrategy {
     /// C-strkey address of the strategy contract.
     pub address: String,
-    /// Caller-supplied name (untrusted — NEVER used for Blend-strategy detection).
-    pub name: String,
-    /// Whether the strategy is currently paused.
-    pub paused: bool,
     /// Whether this strategy was detected as a Blend strategy via WASM-hash match.
-    #[serde(default)]
     pub is_blend_strategy: bool,
 }
 
@@ -164,7 +159,7 @@ pub struct WalletStrategy {
 ///
 /// Mirrors `common::models::AssetStrategySet` from the DeFindex
 /// `common/src/models.rs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct WalletAssetStrategySet {
     /// C-strkey address of the asset contract (Stellar Asset Contract).
     pub address: String,

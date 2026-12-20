@@ -12,7 +12,7 @@
 //!
 //! ```rust,ignore
 //! #[mcp_tool_router]    // scans the impl block, emits inventory::submit!
-//! #[tool_router]        // rmcp's attribute — processes #[tool] fns
+//! #[tool_router]        // rmcp's attribute, processes #[tool] fns
 //! impl WalletServer {
 //!     #[mcp_tool_item(
 //!         name = "stellar_balances",
@@ -89,7 +89,7 @@ mod args;
 use args::McpToolItemArgs;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// #[mcp_tool_router] — impl-block level attribute
+// #[mcp_tool_router]: impl-block level attribute
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Scans an `impl` block for `#[mcp_tool_item(...)]`-annotated fns and emits
@@ -144,7 +144,7 @@ use args::McpToolItemArgs;
 ///
 /// Emits a `compile_error!` (via `syn::Error::to_compile_error`) when:
 /// - The annotated item is not a `syn::ItemImpl` (e.g., applied to a `fn`
-///   or `struct`) — the parse fails before `expand_mcp_tool_router` is called.
+///   or `struct`). The parse fails before `expand_mcp_tool_router` is called.
 /// - A `#[mcp_tool_item(...)]` attribute on a fn inside the impl is malformed:
 ///   wrong argument type, missing required field (`name`, `destructive_hint`,
 ///   `read_only_hint`, or `chain_id_required`), or non-literal value where a
@@ -189,35 +189,35 @@ pub fn mcp_tool_router(_attr: TokenStream, item: TokenStream) -> TokenStream {
 fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2> {
     let mut submit_items: Vec<TokenStream2> = Vec::new();
 
+    let last_segment_is = |attr: &syn::Attribute, name: &str| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == name)
+    };
+
     for item in &mut impl_block.items {
         if let ImplItem::Fn(fn_item) = item {
-            // Collect indices of #[mcp_tool_item] attrs on this fn.
-            let mut tool_item_indices = Vec::new();
-            let mut parsed_args: Vec<McpToolItemArgs> = Vec::new();
+            // Every #[mcp_tool_item] on the fn is parsed before the count is
+            // checked, so a malformed marker reports its parse error first.
+            let mut marker: Option<McpToolItemArgs> = None;
+            let mut more_than_one_marker = false;
             let mut has_rmcp_tool_attr = false;
 
-            for (idx, attr) in fn_item.attrs.iter().enumerate() {
-                let path = attr.path();
-                if path.segments.last().is_some_and(|seg| seg.ident == "tool") {
-                    has_rmcp_tool_attr = true;
-                }
-                let is_mcp_tool_item = path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "mcp_tool_item");
-                if is_mcp_tool_item {
-                    tool_item_indices.push(idx);
-                    // Parse the attribute arguments.
+            for attr in &fn_item.attrs {
+                has_rmcp_tool_attr |= last_segment_is(attr, "tool");
+                if last_segment_is(attr, "mcp_tool_item") {
                     let attr_args =
                         NestedMeta::parse_meta_list(attr.meta.require_list()?.tokens.clone())?;
-                    parsed_args.push(McpToolItemArgs::from_list(&attr_args)?);
+                    let args = McpToolItemArgs::from_list(&attr_args)?;
+                    more_than_one_marker |= marker.replace(args).is_some();
                 }
             }
 
             // More than one #[mcp_tool_item] on the same fn is a compile error.
             // Silently using the last annotation would allow one annotation to
             // shadow another with different values.
-            if tool_item_indices.len() > 1 {
+            if more_than_one_marker {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries more than one #[mcp_tool_item(...)] attribute; \
@@ -225,7 +225,7 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
                 ));
             }
 
-            if has_rmcp_tool_attr && tool_item_indices.is_empty() {
+            if has_rmcp_tool_attr && marker.is_none() {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries #[tool(...)] but is missing #[mcp_tool_item(...)]; \
@@ -236,7 +236,7 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
             // The reverse direction: a #[mcp_tool_item] with no sibling #[tool]
             // would emit a registry record for a tool rmcp never dispatches.
             // Reject it so the registry can never advertise a phantom tool.
-            if !has_rmcp_tool_attr && !tool_item_indices.is_empty() {
+            if !has_rmcp_tool_attr && marker.is_some() {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries #[mcp_tool_item(...)] but is missing rmcp's #[tool(...)]; \
@@ -246,13 +246,12 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
 
             // Strip the #[mcp_tool_item] attrs so the Rust compiler doesn't
             // see unknown attributes.
-            // Remove in reverse order so indices stay valid.
-            for idx in tool_item_indices.into_iter().rev() {
-                fn_item.attrs.remove(idx);
-            }
+            fn_item
+                .attrs
+                .retain(|attr| !last_segment_is(attr, "mcp_tool_item"));
 
             // Emit a submit! item for the single found annotation (if any).
-            if let Some(args) = parsed_args.into_iter().next() {
+            if let Some(args) = marker {
                 let McpToolItemArgs {
                     name,
                     destructive_hint,
@@ -311,24 +310,6 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit tests for expand_mcp_tool_router
 // ─────────────────────────────────────────────────────────────────────────────
-//
-// Design choice: the tests live in a `#[cfg(test)] mod tests` block at the
-// bottom of this file rather than in a separate `tests/` directory.
-// `expand_mcp_tool_router` is a private function; placing the tests in the
-// same file gives access via `super::expand_mcp_tool_router` without requiring
-// a `pub(crate)` re-export.  This avoids exposing the function in the
-// production API surface.
-//
-// These tests cover:
-//   (a) zero `#[mcp_tool_item]` attrs → Ok; submit_items count == 0.
-//   (b) one  `#[mcp_tool_item]` attr  → Ok; submit_items count == 1;
-//       the annotation is stripped from the impl block output.
-//   (c) two  `#[mcp_tool_item]` attrs on the same fn → Err with the
-//       expected message substring (the binding-integrity guarantee).
-//   (d) malformed `#[mcp_tool_item]` (missing required field) → Err.
-//   (e) multiple fns: two annotated fns → two submit! items.
-//   (f) `#[tool]` without `#[mcp_tool_item]` → Err (binding-integrity check).
-//   (g) emitted submit! contains the correct field values.
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -453,7 +434,7 @@ mod tests {
     fn malformed_mcp_tool_item_missing_field_returns_err() {
         let mut impl_block: ItemImpl = parse_quote! {
             impl Dummy {
-                // Missing `chain_id_required` — darling must reject this.
+                // Missing `chain_id_required`: darling must reject this.
                 #[mcp_tool_item(
                     name = "stellar_pay",
                     destructive_hint = true,
@@ -473,6 +454,26 @@ mod tests {
             err_msg.contains("Missing field") && err_msg.contains("chain_id_required"),
             "error message must name the missing field chain_id_required; got: {err_msg}"
         );
+
+        // A malformed second marker reports its parse error, not the
+        // more-than-one error: every marker is parsed before the count check.
+        let mut doubled: ItemImpl = parse_quote! {
+            impl Dummy {
+                #[mcp_tool_item(
+                    name = "stellar_pay",
+                    destructive_hint = true,
+                    read_only_hint = false,
+                    chain_id_required = true
+                )]
+                #[mcp_tool_item(name = "stellar_pay", destructive_hint = true, read_only_hint = false)]
+                #[tool(name = "stellar_pay")]
+                fn stellar_pay(&self) {}
+            }
+        };
+        let err_msg = expand_mcp_tool_router(&mut doubled)
+            .unwrap_err()
+            .to_string();
+        assert!(err_msg.contains("chain_id_required"), "got: {err_msg}");
     }
 
     /// (d2) Control for (d): the same fixture with `chain_id_required` present
@@ -737,15 +738,15 @@ mod tests {
     }
 
     /// (h) The strip removes ONLY `#[mcp_tool_item]` and preserves every other
-    /// attribute on the fn — notably rmcp's `#[tool]` (which wires the router)
-    /// and any `#[doc]`.  A regression that removed the wrong index would
-    /// silently break the rmcp wiring, so this asserts the exact surviving set.
+    /// attribute on the fn, notably rmcp's `#[tool]` (which wires the router)
+    /// and any `#[doc]`.  A strip that removed a sibling would silently break
+    /// the rmcp wiring, so this asserts the exact surviving set.
     #[test]
     fn strip_preserves_sibling_attributes() {
         let mut impl_block: ItemImpl = parse_quote! {
             impl Dummy {
-                // #[mcp_tool_item] is deliberately NOT the first attribute, so
-                // the reverse-order strip is exercised at a non-zero index.
+                // #[mcp_tool_item] sits between its siblings, so the strip
+                // must keep the attributes on both sides of it.
                 #[tool(name = "stellar_pay")]
                 #[mcp_tool_item(
                     name = "stellar_pay",

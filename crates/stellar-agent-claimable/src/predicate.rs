@@ -1,13 +1,13 @@
 //! Recursive `ClaimPredicate` evaluation against a Unix timestamp.
 //!
 //! [`evaluate`] decides whether a [`stellar_xdr::ClaimPredicate`] is
-//! satisfied at a given point in time. [`derive_window`] extracts the
+//! satisfied at a given point in time. `derive_window` extracts the
 //! claimability time window `[valid_from, valid_until]` that is exactly
 //! representable from the predicate's boolean structure, when one exists.
 //!
 //! # Fail-closed forms
 //!
-//! [`evaluate`] and [`derive_window`] both refuse (`evaluate` returns
+//! [`evaluate`] and `derive_window` both refuse (`evaluate` returns
 //! [`ClaimError::PredicateUnsupported`]; `derive_window` returns `None` for
 //! the affected bound) rather than guess at the following forms:
 //!
@@ -21,7 +21,7 @@
 //! - `And` / `Or` with fewer than 2 sub-predicates: the XDR schema allows
 //!   `VecM<ClaimPredicate, 2>` of length 0 or 1, which stellar-core never
 //!   produces; treated as malformed input.
-//! - Nesting beyond [`MAX_PREDICATE_DEPTH`]: defense in depth. XDR decode
+//! - Nesting beyond `MAX_PREDICATE_DEPTH`: defense in depth. XDR decode
 //!   in `stellar-agent-network` already bounds recursion via
 //!   `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`; this explicit bound
 //!   protects the evaluator independently of that decode-time limit.
@@ -36,7 +36,7 @@ use crate::error::ClaimError;
 ///
 /// Defense in depth alongside `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`
 /// (500), which already bounds recursion at XDR-decode time in `stellar-agent-network`.
-pub const MAX_PREDICATE_DEPTH: u32 = 64;
+const MAX_PREDICATE_DEPTH: u32 = 64;
 
 /// The verdict of evaluating a [`ClaimPredicate`] against a point in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub enum PredicateVerdict {
 impl PredicateVerdict {
     /// Returns `true` when the verdict is [`PredicateVerdict::Satisfied`].
     #[must_use]
-    pub fn is_satisfied(self) -> bool {
+    pub(super) fn is_satisfied(self) -> bool {
         matches!(self, Self::Satisfied)
     }
 }
@@ -59,7 +59,7 @@ impl PredicateVerdict {
 /// structure.
 ///
 /// Each bound is `None` when it is not exactly derivable through the
-/// predicate's structure — callers must not treat `None` as "unbounded" for
+/// predicate's structure. Callers must not treat `None` as "unbounded" for
 /// display purposes without noting the derivation was inexact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClaimabilityWindow {
@@ -160,7 +160,7 @@ fn evaluate_depth(predicate: &ClaimPredicate, now: u64, depth: u32) -> Result<bo
 /// derivable from `predicate`'s boolean structure.
 ///
 /// Returns [`ClaimabilityWindow::default`] (both bounds `None`) for any
-/// structure not covered below — most notably `Or`, whose union of windows
+/// structure not covered below, most notably `Or`, whose union of windows
 /// is generally not itself a single interval.
 ///
 /// Derivable forms:
@@ -172,7 +172,7 @@ fn evaluate_depth(predicate: &ClaimPredicate, now: u64, depth: u32) -> Result<bo
 ///   values present, `valid_until` is the minimum of the sub-windows'
 ///   `valid_until` values present.
 #[must_use]
-pub fn derive_window(predicate: &ClaimPredicate) -> ClaimabilityWindow {
+pub(super) fn derive_window(predicate: &ClaimPredicate) -> ClaimabilityWindow {
     derive_window_depth(predicate, 0)
 }
 
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn before_absolute_time_not_satisfied_at_boundary() {
-        // "closeTime < absBefore" — equal is NOT satisfied.
+        // "closeTime < absBefore", so equal is NOT satisfied.
         assert_eq!(
             evaluate(&before(1000), 1000).unwrap(),
             PredicateVerdict::NotSatisfied

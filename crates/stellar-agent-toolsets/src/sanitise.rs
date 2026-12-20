@@ -1,9 +1,8 @@
 //! Render-time sanitisation for attacker-controlled string fields.
 //!
-//! Fields like `token`, `key`, `detail`, `name`, and `dir` in
-//! [`crate::ToolsetFormatError`] variants echo content authored by a third party
-//! (the toolset author).  When these strings are rendered in a terminal,
-//! log stream, or MCP JSON error response, they may contain:
+//! The `detail` field of [`crate::ToolsetFormatError`] variants can echo content
+//! authored by a third party (the toolset author).  When such a string is
+//! rendered in a terminal, log stream, or MCP JSON error response, it may contain:
 //!
 //! - ANSI escape sequences that can overwrite terminal state (terminal spoof).
 //! - Newlines that inject false log lines (log injection).
@@ -11,15 +10,15 @@
 //!
 //! This module provides [`sanitise_display`], which:
 //!
-//! 1. Truncates the string to `cap` Unicode scalar values (not bytes), appending
-//!    `…` (U+2026 HORIZONTAL ELLIPSIS) if truncated so the reader knows the
-//!    output was cut.
-//! 2. Replaces all ASCII control characters (U+0000–U+001F, U+007F) and the
-//!    DEL character with `?`.
-//! 3. Strips ANSI CSI escape sequences of the form `ESC [ … m` (and other
-//!    common `ESC [` sequences used for cursor control / erase).
+//! 1. Strips ANSI CSI escape sequences of the form `ESC [ … m` (and other
+//!    common `ESC [` sequences used for cursor control / erase), OSC sequences
+//!    (`ESC ]` up to BEL or `ESC \`) and two-character `ESC` sequences.
+//! 2. Truncates the result to `cap` Unicode scalar values (not bytes).
+//! 3. Replaces all ASCII control characters (U+0000–U+001F, U+007F) with `?`,
+//!    and appends `…` (U+2026 HORIZONTAL ELLIPSIS) if truncated so the reader
+//!    knows the output was cut.
 //!
-//! The function is public — it is called from the `Display` impls on
+//! The function is public: it is called from the `Display` impls on
 //! `ToolsetFormatError` via the `#[error]` format strings, and is intended for
 //! reuse by the install layer for redacting I/O error paths in install errors.
 
@@ -75,14 +74,10 @@ pub fn sanitise_display(value: &str, cap: usize) -> String {
     };
 
     // Replace ASCII control characters with '?'.
-    let mut out = String::with_capacity(truncated.len() + 3);
-    for &ch in truncated {
-        if ch.is_ascii_control() {
-            out.push('?');
-        } else {
-            out.push(ch);
-        }
-    }
+    let mut out: String = truncated
+        .iter()
+        .map(|&ch| if ch.is_ascii_control() { '?' } else { ch })
+        .collect();
 
     if was_truncated {
         out.push('\u{2026}'); // U+2026 HORIZONTAL ELLIPSIS
@@ -103,7 +98,6 @@ fn strip_ansi_csi(s: &str) -> String {
 
     while let Some(ch) = chars.next() {
         if ch == '\x1B' {
-            // ESC — start of an escape sequence.
             match chars.peek() {
                 Some(&'[') => {
                     // CSI: ESC [ ... final_byte(0x40-0x7E)
@@ -113,7 +107,7 @@ fn strip_ansi_csi(s: &str) -> String {
                         if (0x40..=0x7E).contains(&b) {
                             break; // consumed the final byte; done with this CSI
                         }
-                        // parameter/intermediate bytes: 0x20-0x3F — consume and discard
+                        // parameter/intermediate bytes: 0x20-0x3F, consume and discard
                     }
                 }
                 Some(&']') => {
@@ -242,7 +236,7 @@ mod tests {
     // ── ANSI strip paths: terminal-escape defence ─────────────────────────────
     //
     // Invariant asserted by every test below: the result contains no raw ESC
-    // byte (0x1B), regardless of input.  This is a fail-closed property —
+    // byte (0x1B), regardless of input.  This is a fail-closed property:
     // escape sequences are always stripped, never passed through.
 
     /// OSC sequence ended by ESC-backslash ST (`ESC \`).

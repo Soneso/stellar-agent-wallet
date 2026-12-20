@@ -36,10 +36,11 @@
 use std::net::{IpAddr, SocketAddr};
 
 use reqwest::redirect;
-use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
+use stellar_agent_core::http_body::CappedBodyError;
 
 use crate::counterparty::CounterpartyError;
 use crate::counterparty::validation::is_valid_ldh_home_domain;
+use crate::http_body::read_capped_response;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -224,25 +225,6 @@ pub(super) fn transient_send_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect()
 }
 
-/// Lends a response to each chunk read through [`ChunkSource`].
-struct ResponseChunks(reqwest::Response);
-
-impl ChunkSource for ResponseChunks {
-    type Error = reqwest::Error;
-
-    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
-        self.0.chunk().await
-    }
-}
-
-/// Reads the body of `response` through [`read_capped`] with the limit
-/// [`MAX_BODY_BYTES`].
-pub(super) async fn read_capped_response(
-    response: reqwest::Response,
-) -> Result<Vec<u8>, CappedBodyError<reqwest::Error>> {
-    read_capped(MAX_BODY_BYTES, &mut ResponseChunks(response)).await
-}
-
 /// Builds a bounded HTTPS-only reqwest client with redirect following and
 /// transparent decompression disabled.
 ///
@@ -335,7 +317,7 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
 ///    so the actual TCP connect uses exactly the checked set (DNS rebinding
 ///    defence).
 ///
-/// The body is read through [`stellar_agent_core::http_body::read_capped`]
+/// The body is read through [`crate::http_body::read_capped_response`]
 /// with the limit [`MAX_BODY_BYTES`]; a body that would pass it is refused
 /// with a non-transient [`CounterpartyError::FetchFailed`] before more than
 /// the limit is buffered.
@@ -491,16 +473,18 @@ async fn fetch_validated_body(
 
     // Read through the capped reader; a chunk that would pass `MAX_BODY_BYTES`
     // is refused before it is buffered.
-    let body_bytes = read_capped_response(response).await.map_err(|e| match e {
-        CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
-            transient: false,
-            detail: format!("response body exceeds the limit of {MAX_BODY_BYTES} bytes"),
-        },
-        CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
-            transient: true,
-            detail: format!("body read error: {}", e.without_url()),
-        },
-    })?;
+    let body_bytes = read_capped_response(MAX_BODY_BYTES, response)
+        .await
+        .map_err(|e| match e {
+            CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
+                transient: false,
+                detail: format!("response body exceeds the limit of {MAX_BODY_BYTES} bytes"),
+            },
+            CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
+                transient: true,
+                detail: format!("body read error: {}", e.without_url()),
+            },
+        })?;
 
     String::from_utf8(body_bytes).map_err(|_| CounterpartyError::FetchFailed {
         transient: false,
@@ -543,14 +527,6 @@ mod tests {
     )]
 
     use super::*;
-
-    #[test]
-    fn response_chunks_reader_future_is_send() {
-        fn assert_send<T: Send>(_: T) {}
-        let _check = |source: &mut ResponseChunks| {
-            assert_send(read_capped(MAX_BODY_BYTES, source));
-        };
-    }
 
     fn repeated_label_domain(label_lengths: &[usize]) -> String {
         label_lengths

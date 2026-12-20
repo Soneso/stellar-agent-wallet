@@ -234,8 +234,9 @@ impl Asset {
     /// Converts to a `stellar_xdr::TrustLineAsset` for `LedgerKey::Trustline`
     /// construction.
     ///
-    /// Used by account reads and cross-checks to convert credit assets for
-    /// trustline ledger keys and response projection; account reads skip native assets.
+    /// Used by account reads, cross-checks, and `stellar-agent-claimable`
+    /// trustline reads to convert credit assets for trustline ledger keys and
+    /// response projection; account reads skip native assets.
     ///
     /// # Rationale for code-length-based discrimination
     ///
@@ -247,9 +248,7 @@ impl Asset {
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if the
     ///   issuer G-strkey cannot be decoded.
     /// - [`WalletError::Protocol`] if the asset code exceeds 12 bytes.
-    pub(crate) fn to_xdr_trust_line_asset(
-        &self,
-    ) -> Result<stellar_xdr::TrustLineAsset, WalletError> {
+    pub fn to_xdr_trust_line_asset(&self) -> Result<stellar_xdr::TrustLineAsset, WalletError> {
         use stellar_xdr::{
             AccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, PublicKey, TrustLineAsset,
             Uint256,

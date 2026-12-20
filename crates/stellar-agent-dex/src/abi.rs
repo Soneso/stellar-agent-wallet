@@ -67,13 +67,18 @@ pub const MAX_DEADLINE_OFFSET_SECS: u64 = 3_600; // 1 hour
 pub const DEFAULT_DEADLINE_OFFSET_SECS: u64 = 300;
 
 /// Minimum path length for a swap (input token + at least one output token).
-pub const MIN_PATH_LEN: usize = 2;
+pub(super) const MIN_PATH_LEN: usize = 2;
 
 /// Maximum path length.  Arbitrarily bounded to prevent abuse.
-pub const MAX_PATH_LEN: usize = 5;
+pub(super) const MAX_PATH_LEN: usize = 5;
+
+/// Soroswap router function name for `swap_exact_tokens_for_tokens`.
+///
+/// Cited from `soroswap-core contracts/router/src/lib.rs`.
+pub(crate) const SWAP_FN: &str = "swap_exact_tokens_for_tokens";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TradeArgs — typed arguments for the `trade` verb
+// TradeArgs: typed arguments for the `trade` verb
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Typed arguments for the Soroswap `trade` (swap) verb.
@@ -84,7 +89,7 @@ pub const MAX_PATH_LEN: usize = 5;
 /// # Slippage
 ///
 /// `amount_out_min` is a **required absolute** `i128`.  Passing a percent string
-/// is structurally unrepresentable — use [`TradeArgs::amount_out_min`] only.
+/// is structurally unrepresentable; use [`TradeArgs::amount_out_min`] only.
 ///
 /// # Behaviour
 ///
@@ -166,7 +171,7 @@ mod tests {
         let json = serde_json::json!({
             "from_address": "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
             "amount_in": 10_000_000_i128,
-            "amount_out_min": "50%",  // percent string — must fail
+            "amount_out_min": "50%",  // percent string, must fail
             "path": ["CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"]
         });
         let result = serde_json::from_value::<TradeArgs>(json);

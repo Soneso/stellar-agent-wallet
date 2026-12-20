@@ -47,6 +47,7 @@ pub mod cross_check;
 pub mod endpoint_identity;
 pub mod fees;
 pub mod friendbot;
+pub mod http_body;
 pub mod idempotent_submit;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod intent_view_test_helpers;

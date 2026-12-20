@@ -20,10 +20,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
-use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
+use stellar_agent_core::http_body::CappedBodyError;
 
 use crate::account::fetch_account;
 use crate::client::StellarRpcClient;
+use crate::http_body::read_capped_response;
 use crate::redact::{redact_rpc_error, redact_url_authority};
 // Structurally rejected for Friendbot calls; shared with the submit-layer
 // guards so every refusal compares against the same canonical constant.
@@ -262,17 +263,6 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// Lends a response to each chunk read through [`ChunkSource`].
-struct ResponseChunks(reqwest::Response);
-
-impl ChunkSource for ResponseChunks {
-    type Error = reqwest::Error;
-
-    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
-        self.0.chunk().await
-    }
-}
-
 /// Whether the body contains `already funded` or `createAccountAlreadyExist`,
 /// compared without regard to ASCII case.
 ///
@@ -450,7 +440,7 @@ async fn send_friendbot_request(
         }));
     }
 
-    let body = read_capped(FRIENDBOT_BODY_LIMIT, &mut ResponseChunks(response))
+    let body = read_capped_response(FRIENDBOT_BODY_LIMIT, response)
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => {
@@ -1210,6 +1200,29 @@ mod tests {
         assert_eq!(funded.tx_hash, SUCCESS_HASH);
         assert_eq!(funded.account_id, FUNDED_ACCOUNT);
         mock.verify().await;
+    }
+
+    /// A success body that breaks off before its declared length is the
+    /// transport error, not a parse or size refusal.
+    #[tokio::test]
+    async fn success_body_broken_mid_stream_returns_the_transport_error() {
+        let friendbot_url =
+            truncated_friendbot(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{\"hash\":\"0123")
+                .await;
+        let error = fund_with_friendbot_allowing_loopback(
+            &friendbot_url,
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            "http://127.0.0.1:1",
+        )
+        .await
+        .expect_err("a success body that breaks off must fail");
+        assert_eq!(error.code(), "network.rpc_unreachable");
+        let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = error else {
+            unreachable!("expected RpcUnreachable: {error:?}");
+        };
+        assert_eq!(url, redact_url_authority(&friendbot_url));
+        assert_eq!(reason, "error decoding response body");
     }
 
     /// Bounds each deadline assertion from the outside, so a request that

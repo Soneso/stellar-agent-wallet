@@ -50,13 +50,13 @@ pub struct SwapPreview {
     /// Deadline Unix timestamp (seconds).
     pub deadline: u64,
     /// Network identifier (e.g. `"stellar:testnet"`).
-    pub network: String,
+    network: String,
     /// Expected output amount from the on-chain quote, if available.
     ///
     /// `None` when the quote was not fetched at preview time (e.g. quote-only
     /// flow with no pre-sign re-verify).  The pre-sign reverify fills this for
     /// the signing flow.
-    pub expected_out: Option<i128>,
+    expected_out: Option<i128>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -72,12 +72,12 @@ pub struct SwapPreview {
 ///
 /// # Arguments
 ///
-/// - `args` — validated and deadline-resolved `TradeArgs`.
-/// - `router_address` — pinned router C-strkey for display.
-/// - `canonical_path` — canonicalised (C-strkeys) path for display.
-/// - `resolved_deadline` — final deadline Unix timestamp.
-/// - `network` — network identifier (e.g. `"stellar:testnet"`).
-/// - `expected_out` — on-chain quote output amount, if available.
+/// - `args`: validated and deadline-resolved `TradeArgs`.
+/// - `router_address`: pinned router C-strkey for display.
+/// - `canonical_path`: canonicalised (C-strkeys) path for display.
+/// - `resolved_deadline`: final deadline Unix timestamp.
+/// - `network`: network identifier (e.g. `"stellar:testnet"`).
+/// - `expected_out`: on-chain quote output amount, if available.
 #[must_use]
 pub fn build_swap_preview(
     args: &TradeArgs,
@@ -117,7 +117,7 @@ pub fn build_swap_preview(
 ///
 /// Used as the `summary` field in [`stellar_agent_defi::adapter::DefiPreview`].
 #[must_use]
-pub fn preview_summary(preview: &SwapPreview) -> String {
+fn preview_summary(preview: &SwapPreview) -> String {
     format!(
         "Swap {} (min out: {}) via Soroswap ({}-hop path) on {}",
         preview.amount_in,

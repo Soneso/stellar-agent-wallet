@@ -1,7 +1,7 @@
 //! Fetching `ClaimableBalanceEntry` and trustline state from Stellar RPC.
 //!
 //! Both fetches go through [`stellar_agent_network::StellarRpcClient::get_ledger_entries`],
-//! the wallet's single RPC read boundary — there is no dedicated
+//! the wallet's single RPC read boundary. There is no dedicated
 //! `getClaimableBalance` or `getTrustline` endpoint. The reads delegate to
 //! [`stellar_agent_network::fetch_claimable_balance_entry`] and
 //! [`stellar_agent_network::fetch_trustline_entry`]. All entry XDR returned
@@ -16,15 +16,14 @@
 //! `LedgerEntryData`, not the enclosing `LedgerEntry` (which additionally
 //! carries `last_modified_ledger_seq` and an `ext` union). Sponsorship
 //! (`LedgerEntryExtensionV1.sponsoring_id`) lives on that outer `ext`, so it
-//! is not observable through this RPC call — see the crate-level
+//! is not observable through this RPC call. See the crate-level
 //! documentation for why [`crate::preview::ClaimPreview`] carries no
 //! `sponsor` field.
 
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::StellarRpcClient;
 use stellar_xdr::{
-    AccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, ClaimableBalanceEntry,
-    ClaimableBalanceId, Hash, PublicKey, TrustLineAsset, TrustLineEntry, Uint256,
+    ClaimableBalanceEntry, ClaimableBalanceId, Hash, TrustLineAsset, TrustLineEntry,
 };
 
 use crate::error::ClaimError;
@@ -35,7 +34,7 @@ use crate::id::BalanceId;
 /// # Errors
 ///
 /// - [`ClaimError::BalanceNotFound`] when no entry exists for `id`. This is
-///   the expected outcome when the balance has already been claimed — the
+///   the expected outcome when the balance has already been claimed. The
 ///   entry is deleted from the ledger on claim, not marked claimed.
 /// - [`ClaimError::Wallet`] wrapping the network error on RPC failure, or a
 ///   `protocol.xdr_codec_failed` for malformed XDR, wrong response keys,
@@ -136,15 +135,11 @@ impl TrustlineState {
 /// Converts a `(code, issuer)` pair to a `stellar_xdr::TrustLineAsset` for
 /// `LedgerKey::Trustline` construction.
 ///
-/// Duplicates the code-length-based `AlphaNum4` / `AlphaNum12` discrimination
-/// that `stellar_agent_network::builder::Asset::to_xdr_trust_line_asset`
-/// applies; that method is `pub(crate)` to the network crate and not
-/// reusable here, so this crate constructs the XDR asset directly rather
-/// than adding a cross-crate dependency for one small conversion.
+/// Validates `issuer` and `code` with `validation.*` codes before delegating
+/// the XDR packing to [`stellar_agent_network::builder::Asset::to_xdr_trust_line_asset`].
 fn code_issuer_to_trust_line_asset(code: &str, issuer: &str) -> Result<TrustLineAsset, ClaimError> {
-    let pk = stellar_strkey::ed25519::PublicKey::from_string(issuer)
+    stellar_strkey::ed25519::PublicKey::from_string(issuer)
         .map_err(|_| WalletError::Validation(ValidationError::address_argument("issuer")))?;
-    let xdr_issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
 
     let code_bytes = code.as_bytes();
     if code_bytes.is_empty() || code_bytes.len() > 12 {
@@ -155,21 +150,11 @@ fn code_issuer_to_trust_line_asset(code: &str, issuer: &str) -> Result<TrustLine
         )));
     }
 
-    if code_bytes.len() <= 4 {
-        let mut arr = [0u8; 4];
-        arr[..code_bytes.len()].copy_from_slice(code_bytes);
-        Ok(TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(arr),
-            issuer: xdr_issuer,
-        }))
-    } else {
-        let mut arr = [0u8; 12];
-        arr[..code_bytes.len()].copy_from_slice(code_bytes);
-        Ok(TrustLineAsset::CreditAlphanum12(AlphaNum12 {
-            asset_code: AssetCode12(arr),
-            issuer: xdr_issuer,
-        }))
-    }
+    let asset = stellar_agent_network::builder::Asset::Credit {
+        code: code.to_owned(),
+        issuer: issuer.to_owned(),
+    };
+    Ok(asset.to_xdr_trust_line_asset()?)
 }
 
 #[cfg(test)]
@@ -184,7 +169,7 @@ mod tests {
     use serde_json::json;
     use stellar_agent_test_support::EchoIdResponder;
     use stellar_xdr::{
-        AccountId as XdrAccountId, Asset, ClaimPredicate,
+        AccountId as XdrAccountId, AlphaNum4, Asset, AssetCode4, ClaimPredicate,
         ClaimableBalanceEntry as XdrClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant,
         ClaimantV0, LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance, LedgerKeyTrustLine,
         Limits, PublicKey as XdrPublicKey, TrustLineEntryExt, Uint256 as XdrUint256, VecM,
@@ -383,6 +368,11 @@ mod tests {
         // The raw entry is the one the state was projected from.
         let entry = entry.expect("a present trustline returns its raw entry");
         assert_eq!(entry, tl);
+        assert!(matches!(entry.asset, TrustLineAsset::CreditAlphanum4(_)));
+        assert!(matches!(
+            code_issuer_to_trust_line_asset("LONGASSET123", ISSUER_G).unwrap(),
+            TrustLineAsset::CreditAlphanum12(_)
+        ));
         assert_eq!(TrustlineState::from_entry(&entry), state);
     }
 
@@ -463,6 +453,10 @@ mod tests {
             .await
             .expect_err("invalid account must be rejected");
         assert_eq!(err.code(), "validation.address_invalid");
+        let issuer_err = fetch_trustline_state(&client, CLAIMANT_G, "USDC", "not-an-issuer")
+            .await
+            .expect_err("invalid issuer must be rejected");
+        assert_eq!(issuer_err.code(), "validation.address_invalid");
     }
 
     #[tokio::test]

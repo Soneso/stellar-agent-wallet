@@ -2,7 +2,7 @@
 //!
 //! # What this module does
 //!
-//! Provides [`read_vault_roles`] — step 3 of the ordered trust gate — which
+//! Provides [`read_vault_roles`] (step 3 of the ordered trust gate), which
 //! reads all four role addresses from the vault's instance storage and
 //! constructs a [`VaultRolesSnapshot`].
 //!
@@ -38,14 +38,12 @@
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::StellarRpcClient;
-use stellar_agent_xdr_limits::untrusted_decode_limits;
-use stellar_strkey::Contract;
-use stellar_xdr::{
-    ContractDataDurability, Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, ReadXdr,
-    ScAddress, ScVal,
-};
+use stellar_xdr::ScVal;
 
-use crate::storage::{VaultStorageFetchError, build_unit_variant_scval_key, sc_address_to_strkey};
+use crate::storage::{
+    VaultStorageFetchError, build_unit_variant_scval_key, fetch_vault_instance_storage,
+    sc_address_to_strkey,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VaultRolesSnapshot
@@ -169,63 +167,16 @@ pub async fn read_vault_roles(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
 ) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
-    // ── 1. Build instance storage ledger key ─────────────────────────────────
-    let contract = Contract::from_string(vault_address).map_err(|e| {
-        VaultStorageFetchError::InvalidAddress {
-            reason: format!("{e}"),
-        }
-    })?;
-    let instance_key = LedgerKey::ContractData(LedgerKeyContractData {
-        contract: ScAddress::Contract(stellar_xdr::ContractId(Hash(contract.0))),
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-    });
-
-    // ── 2. Get ledger entries (single RPC call) ───────────────────────────────
-    let response = primary_rpc
-        .get_ledger_entries(&[instance_key])
-        .await
-        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
-            reason: format!("{e}"),
-        })?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Err(VaultStorageFetchError::InstanceNotFound);
-    }
-
-    // ── 3. Decode the first entry as LedgerEntryData ─────────────────────────
-    // Bound depth + length: the RPC server is untrusted; `untrusted_decode_limits`
-    // bounds depth (500) and length (input byte count), refusing a depth-bomb DoS.
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        &entries[0].xdr,
-        untrusted_decode_limits(entries[0].xdr.len()),
+    let storage_map = fetch_vault_instance_storage(
+        vault_address,
+        primary_rpc,
+        "expected ContractData",
+        "expected ScVal::ContractInstance",
     )
-    .map_err(|e| VaultStorageFetchError::XdrError {
-        reason: format!("LedgerEntryData decode: {e}"),
-    })?;
+    .await?
+    .unwrap_or_default();
 
-    let contract_data = match entry_data {
-        LedgerEntryData::ContractData(cd) => cd,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ContractData".to_owned(),
-            });
-        }
-    };
-
-    let instance = match contract_data.val {
-        ScVal::ContractInstance(ci) => ci,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ScVal::ContractInstance".to_owned(),
-            });
-        }
-    };
-
-    let storage_map = instance.storage.unwrap_or_default();
-
-    // ── 4. Extract each role from the instance storage map ──────────────────
+    // ── Extract each role from the instance storage map ──────────────────────
     let manager = extract_address_from_map(&storage_map, "Manager")?;
     let emergency_manager = extract_address_from_map(&storage_map, "EmergencyManager")?;
     let rebalance_manager = extract_address_from_map(&storage_map, "RebalanceManager")?;
@@ -291,7 +242,29 @@ mod tests {
     )]
 
     use super::*;
-    use crate::storage::tests::{assert_bounded_reason, large_string_scval};
+    use crate::storage::tests::{
+        TEST_VAULT_ADDR, assert_bounded_reason, large_string_scval, non_contract_data_entry,
+        non_instance_contract_data_entry, serve_single_ledger_entry,
+    };
+
+    #[tokio::test]
+    async fn read_vault_roles_wrong_entry_kinds_preserve_reasons() {
+        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
+            read_vault_roles(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractData entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ContractData");
+
+        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
+            read_vault_roles(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractInstance entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ScVal::ContractInstance");
+    }
 
     /// `extract_address_from_map` names the variant of an unexpected role
     /// value and never renders the value, so a large payload yields a short

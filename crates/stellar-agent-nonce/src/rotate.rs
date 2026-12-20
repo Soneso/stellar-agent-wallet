@@ -1,4 +1,4 @@
-//! Nonce-key rotation — generates a fresh 32-byte HMAC key and stores it in
+//! Nonce-key rotation: generates a fresh 32-byte HMAC key and stores it in
 //! the platform keyring entry identified by the profile's
 //! `mcp_nonce_key_alias`.
 //!
@@ -11,13 +11,13 @@
 //! # Impact on outstanding nonces
 //!
 //! Rotation changes the HMAC key.  Any nonce minted with the old key fails
-//! HMAC verification immediately after rotation — the in-memory
+//! HMAC verification immediately after rotation, so the in-memory
 //! [`crate::ReplayWindow`] does not need explicit invalidation.  Outstanding
 //! agent simulations must be re-simulated after a rotation.
 //!
 //! # Key encoding
 //!
-//! Keys are stored as URL-safe base64 (no padding) — the same encoding used
+//! Keys are stored as URL-safe base64 (no padding), the same encoding used
 //! by [`crate::NonceMint`]'s `load_key` method.  See the crate `//!` header
 //! for the encoding rationale.
 //!
@@ -76,7 +76,7 @@ use stellar_agent_network::keyring::rotate_keyring_secret_32;
 pub fn rotate_nonce_key(profile: &Profile) -> Result<(), WalletError> {
     let entry_ref = &profile.mcp_nonce_key_alias;
     // The shared helper classifies keyring failures (interactive-session,
-    // platform, not-found) — surface its error unchanged so environmental
+    // platform, not-found); surface its error unchanged so environmental
     // causes keep their typed code instead of collapsing into "not found".
     rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).inspect_err(|e| {
         tracing::debug!(error = %e, "rotate_nonce_key: shared rotation failed");

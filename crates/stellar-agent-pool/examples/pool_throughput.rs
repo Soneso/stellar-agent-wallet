@@ -2,13 +2,13 @@
 //!
 //! Measures sustainable submissions/sec for a channel pool against Stellar
 //! testnet, with support for **over-subscription** (more concurrent attempts
-//! than pool channels).  This is NOT a CI gate — it is a reproducible manual
+//! than pool channels).  This is NOT a CI gate; it is a reproducible manual
 //! benchmark.
 //!
 //! # Usage
 //!
 //! ```sh
-//! # Minimal — default pool_size=16, concurrency=100:
+//! # Minimal (default pool_size=16, concurrency=100):
 //! cargo run -p stellar-agent-pool --example pool_throughput \
 //!   --features testnet-acceptance
 //!
@@ -313,7 +313,7 @@ async fn run_benchmark() {
     }
 
     // ── Over-subscription burst ───────────────────────────────────────────────
-    // Launch total_concurrency tasks simultaneously — more than pool_size.
+    // Launch total_concurrency tasks simultaneously (more than pool_size).
     // Excess tasks receive PoolError::PoolExhausted immediately.
     let bench_start = Instant::now();
     let mut join_set: JoinSet<SubmitOutcome> = JoinSet::new();

@@ -3,16 +3,12 @@
 //! # What this module does
 //!
 //! Provides:
-//! - [`read_vault_upgradable_flag`] — reads `DataKey::Upgradable` from the
+//! - [`read_vault_upgradable_flag`]: reads `DataKey::Upgradable` from the
 //!   contract instance via `getLedgerEntries` (step 2 of the ordered gate).
-//! - [`read_vault_assets`] — reads the asset+strategy set from the contract
+//! - [`read_vault_assets`]: reads the asset+strategy set from the contract
 //!   instance via `getLedgerEntries` (step 4 of the ordered gate); shared by
 //!   MCP and CLI dispatch sites so Blend-strategy detection and asset-count
 //!   validation are NOT duplicated.
-//! - [`read_vault_share_balance`] — reads the vault share (dfToken) balance
-//!   for a given address via a read-only `simulate_transaction` of
-//!   `balance(id: Address) -> i128` (SEP-41; the DeFindex vault IS the dfToken
-//!   contract).
 //!
 //! All functions MUST be called ONLY after [`crate::pins::verify_defindex_vault_wasm`] passes.
 //!
@@ -51,15 +47,8 @@
 //! # Fail-safe: absent = upgradable:true
 //!
 //! If the `Upgradable` key is absent from instance storage, the function
-//! returns `true` — mirroring the contract's own `.unwrap_or(true)`.
+//! returns `true`, mirroring the contract's own `.unwrap_or(true)`.
 //! Absent = upgradable = fail toward refusal.
-//!
-//! # `read_vault_share_balance` simulate path
-//!
-//! [`read_vault_share_balance`] is the ONLY function in this module that uses
-//! `simulate_transaction`.  It invokes `balance(id: Address) -> i128` on the
-//! vault contract (the DeFindex vault IS its own dfToken/SEP-41 contract).
-//! All other functions in this module use `getLedgerEntries`.
 
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::StellarRpcClient;
@@ -73,7 +62,7 @@ use stellar_xdr::{
 use crate::abi::{WalletAssetStrategySet, WalletStrategy};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VaultStorageFetchError
+// Asset count safety bound
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Maximum number of assets a DeFindex vault may report.
@@ -81,7 +70,7 @@ use crate::abi::{WalletAssetStrategySet, WalletStrategy};
 /// An untrusted `TotalAssets` value of `u32::MAX` would trigger a multi-GB
 /// `Vec::with_capacity` allocation.  This constant bounds that to a realistic
 /// maximum; a vault realistically has a handful of assets.
-pub const MAX_VAULT_ASSETS: u32 = 16;
+const MAX_VAULT_ASSETS: u32 = 16;
 
 /// Checks that `total` is within the `MAX_VAULT_ASSETS` bound.
 ///
@@ -91,7 +80,7 @@ pub const MAX_VAULT_ASSETS: u32 = 16;
 /// # Errors
 ///
 /// Returns [`VaultStorageFetchError::TooManyAssets`] when `total > MAX_VAULT_ASSETS`.
-pub fn check_asset_count(total: u32) -> Result<(), VaultStorageFetchError> {
+fn check_asset_count(total: u32) -> Result<(), VaultStorageFetchError> {
     if total > MAX_VAULT_ASSETS {
         return Err(VaultStorageFetchError::TooManyAssets {
             count: total,
@@ -100,6 +89,10 @@ pub fn check_asset_count(total: u32) -> Result<(), VaultStorageFetchError> {
     }
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VaultStorageFetchError
+// ─────────────────────────────────────────────────────────────────────────────
 
 /// Error returned by vault storage read operations.
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +145,7 @@ pub enum VaultStorageFetchError {
 /// Reads the `DataKey::Upgradable` flag from the vault's instance storage.
 ///
 /// Returns `true` when the vault is upgradable (either explicitly set or
-/// absent — the contract's `.unwrap_or(true)` means "absent = upgradable").
+/// absent; the contract's `.unwrap_or(true)` means "absent = upgradable").
 ///
 /// This is **step 2** of the ordered trust gate.  The dispatch site calls
 /// this ONLY after `verify_defindex_vault_wasm` passes.
@@ -174,64 +167,23 @@ pub async fn read_vault_upgradable_flag(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
 ) -> Result<bool, VaultStorageFetchError> {
-    // ── 1. Build the instance storage ledger key ─────────────────────────────
-    let instance_key = build_instance_ledger_key(vault_address)?;
-
-    // ── 2. Call getLedgerEntries (direct StellarRpcClient call) ──────────────
-    // Uses the shared `rpc.get_ledger_entries(&[key])` pattern.
-    let response = primary_rpc
-        .get_ledger_entries(&[instance_key])
-        .await
-        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
-            reason: format!("{e}"),
-        })?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Err(VaultStorageFetchError::InstanceNotFound);
-    }
-
-    // ── 3. Decode the first entry as LedgerEntryData ─────────────────────────
-    // Bound depth + length: the RPC server is untrusted (user-configured or
-    // MITM-tampered). `untrusted_decode_limits` bounds both depth (500) and
-    // length (input byte count), refusing a depth-bomb DoS.
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        &entries[0].xdr,
-        untrusted_decode_limits(entries[0].xdr.len()),
+    let storage_map = match fetch_vault_instance_storage(
+        vault_address,
+        primary_rpc,
+        "expected ContractData entry",
+        "expected ScVal::ContractInstance in instance entry",
     )
-    .map_err(|e| VaultStorageFetchError::XdrError {
-        reason: format!("LedgerEntryData decode: {e}"),
-    })?;
-
-    // ── 4. Extract ContractInstance from the ContractData entry ──────────────
-    let contract_data = match entry_data {
-        LedgerEntryData::ContractData(cd) => cd,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ContractData entry".to_owned(),
-            });
-        }
-    };
-
-    let instance = match contract_data.val {
-        ScVal::ContractInstance(ci) => ci,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ScVal::ContractInstance in instance entry".to_owned(),
-            });
-        }
-    };
-
-    // ── 5. Find DataKey::Upgradable in the instance storage map ─────────────
-    let upgradable_key = build_upgradable_scval_key()?;
-
-    let storage_map = match instance.storage {
+    .await?
+    {
         Some(map) => map,
         None => {
             // No storage map → key is absent → upgradable:true (fail-safe).
             return Ok(true);
         }
     };
+
+    // Find DataKey::Upgradable in the instance storage map.
+    let upgradable_key = build_unit_variant_scval_key("Upgradable")?;
 
     for entry in storage_map.0.iter() {
         if entry.key == upgradable_key {
@@ -282,7 +234,7 @@ pub async fn read_vault_upgradable_flag(
 ///
 /// The `TotalAssets` count is untrusted (read from a user-configured RPC server).
 /// A forged value of `u32::MAX` would trigger a multi-GB `Vec::with_capacity`
-/// allocation.  The count is checked against [`MAX_VAULT_ASSETS`] before
+/// allocation.  The count is checked against `MAX_VAULT_ASSETS` before
 /// allocating; values above the bound return [`VaultStorageFetchError::TooManyAssets`].
 ///
 /// # `AssetStrategySet` XDR encoding
@@ -308,57 +260,16 @@ pub async fn read_vault_assets(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
 ) -> Result<Vec<WalletAssetStrategySet>, VaultStorageFetchError> {
-    // ── 1. Build instance storage ledger key ─────────────────────────────────
-    let instance_key = build_instance_ledger_key(vault_address)?;
-
-    // ── 2. Call getLedgerEntries ─────────────────────────────────────────────
-    let response = primary_rpc
-        .get_ledger_entries(&[instance_key])
-        .await
-        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
-            reason: format!("{e}"),
-        })?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Err(VaultStorageFetchError::InstanceNotFound);
-    }
-
-    // ── 3. Decode LedgerEntryData ────────────────────────────────────────────
-    // Bound depth + length: the RPC server is untrusted; `untrusted_decode_limits`
-    // bounds depth (500) and length (input byte count), refusing a depth-bomb DoS.
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        &entries[0].xdr,
-        untrusted_decode_limits(entries[0].xdr.len()),
+    let storage_map = fetch_vault_instance_storage(
+        vault_address,
+        primary_rpc,
+        "expected ContractData entry",
+        "expected ScVal::ContractInstance",
     )
-    .map_err(|e| VaultStorageFetchError::XdrError {
-        reason: format!("LedgerEntryData decode: {e}"),
-    })?;
+    .await?
+    .ok_or(VaultStorageFetchError::TotalAssetsAbsent)?;
 
-    let contract_data = match entry_data {
-        LedgerEntryData::ContractData(cd) => cd,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ContractData entry".to_owned(),
-            });
-        }
-    };
-
-    let instance = match contract_data.val {
-        ScVal::ContractInstance(ci) => ci,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ScVal::ContractInstance".to_owned(),
-            });
-        }
-    };
-
-    let storage_map = match instance.storage {
-        Some(map) => map,
-        None => return Err(VaultStorageFetchError::TotalAssetsAbsent),
-    };
-
-    // ── 4. Read TotalAssets count ────────────────────────────────────────────
+    // ── Read TotalAssets count ───────────────────────────────────────────────
     let total_assets_key = build_unit_variant_scval_key("TotalAssets")?;
     let mut total: u32 = 0;
     let mut found_total = false;
@@ -385,13 +296,13 @@ pub async fn read_vault_assets(
         return Err(VaultStorageFetchError::TotalAssetsAbsent);
     }
 
-    // ── 5. Clamp total against DoS bound, then decode each AssetStrategySet ────
+    // ── Clamp total against DoS bound, then decode each AssetStrategySet ─────
     // `total` is from an untrusted RPC response; u32::MAX would trigger a
     // multi-GB Vec::with_capacity OOM before any bounds check in the loop.
     check_asset_count(total)?;
     let mut assets: Vec<WalletAssetStrategySet> = Vec::with_capacity(total as usize);
     for i in 0..total {
-        let asset_key = build_asset_strategy_set_key(i)?;
+        let asset_key = build_asset_strategy_set_key(i);
         let mut found = false;
         for entry in storage_map.0.iter() {
             if entry.key == asset_key {
@@ -417,6 +328,61 @@ pub async fn read_vault_assets(
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Fetches and decodes a vault's contract-instance storage map from RPC.
+///
+/// The error reasons for unexpected `LedgerEntryData` and `ScVal` variants are
+/// passed by the caller so each public reader preserves its existing error text.
+pub(crate) async fn fetch_vault_instance_storage(
+    vault_address: &str,
+    primary_rpc: &StellarRpcClient,
+    expected_contract_data_reason: &'static str,
+    expected_instance_reason: &'static str,
+) -> Result<Option<stellar_xdr::ScMap>, VaultStorageFetchError> {
+    let instance_key = build_instance_ledger_key(vault_address)?;
+    let response = primary_rpc
+        .get_ledger_entries(&[instance_key])
+        .await
+        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
+            reason: format!("{e}"),
+        })?;
+
+    let entries = response.entries.unwrap_or_default();
+    if entries.is_empty() {
+        return Err(VaultStorageFetchError::InstanceNotFound);
+    }
+
+    // Bound depth + length: the RPC server is untrusted. `untrusted_decode_limits`
+    // bounds depth (`XDR_DECODE_MAX_DEPTH`) and length (input byte count),
+    // refusing a depth-bomb DoS.
+    let entry_data = LedgerEntryData::from_xdr_base64(
+        &entries[0].xdr,
+        untrusted_decode_limits(entries[0].xdr.len()),
+    )
+    .map_err(|e| VaultStorageFetchError::XdrError {
+        reason: format!("LedgerEntryData decode: {e}"),
+    })?;
+
+    let contract_data = match entry_data {
+        LedgerEntryData::ContractData(cd) => cd,
+        _ => {
+            return Err(VaultStorageFetchError::XdrError {
+                reason: expected_contract_data_reason.to_owned(),
+            });
+        }
+    };
+
+    let instance = match contract_data.val {
+        ScVal::ContractInstance(ci) => ci,
+        _ => {
+            return Err(VaultStorageFetchError::XdrError {
+                reason: expected_instance_reason.to_owned(),
+            });
+        }
+    };
+
+    Ok(instance.storage)
+}
+
 fn build_instance_ledger_key(vault_address: &str) -> Result<LedgerKey, VaultStorageFetchError> {
     let contract = Contract::from_string(vault_address).map_err(|e| {
         VaultStorageFetchError::InvalidAddress {
@@ -430,14 +396,13 @@ fn build_instance_ledger_key(vault_address: &str) -> Result<LedgerKey, VaultStor
     }))
 }
 
-/// Builds the `ScVal::Vec([Symbol("Upgradable")])` key for the `DataKey::Upgradable`
-/// unit variant of the `#[contracttype]` enum.
-///
-/// Encoding per the soroban-sdk-macros 22.0.3 enum derive:
-/// unit-variant `into_xdr` → `ScVal::Symbol(case_name)` wrapped as
-/// `(val,).try_into()` → `ScVec([Symbol("Upgradable")])` → `ScVal::Vec(...)`.
-fn build_upgradable_scval_key() -> Result<ScVal, VaultStorageFetchError> {
-    build_unit_variant_scval_key("Upgradable")
+#[allow(
+    clippy::expect_used,
+    reason = "1- or 2-element ScVal vectors fit VecM<ScVal> (max u32::MAX)"
+)]
+fn fixed_scval_vec(items: Vec<ScVal>) -> ScVal {
+    let vec_m: VecM<ScVal> = items.try_into().expect("small ScVal vector fits VecM");
+    ScVal::Vec(Some(ScVec(vec_m)))
 }
 
 /// Builds the `ScVal::Vec([Symbol(variant_name)])` key for any unit variant
@@ -448,20 +413,8 @@ fn build_upgradable_scval_key() -> Result<ScVal, VaultStorageFetchError> {
 /// Returns `VaultStorageFetchError::XdrError` if `variant_name` exceeds
 /// the `ScSymbol` 32-byte limit.
 pub fn build_unit_variant_scval_key(variant_name: &str) -> Result<ScVal, VaultStorageFetchError> {
-    let sym_str: StringM<32> =
-        variant_name
-            .try_into()
-            .map_err(|_| VaultStorageFetchError::XdrError {
-                reason: format!("variant name '{variant_name}' too long for ScSymbol"),
-            })?;
-    let sym = ScSymbol(sym_str);
-    let vec_m: VecM<ScVal> =
-        vec![ScVal::Symbol(sym)]
-            .try_into()
-            .map_err(|_| VaultStorageFetchError::XdrError {
-                reason: "VecM overflow building unit-variant key".to_owned(),
-            })?;
-    Ok(ScVal::Vec(Some(ScVec(vec_m))))
+    let sym = build_sym_scval(variant_name)?;
+    Ok(fixed_scval_vec(vec![sym]))
 }
 
 /// Builds the `ScVal::Vec([Symbol("AssetStrategySet"), U32(index)])` key for
@@ -470,25 +423,8 @@ pub fn build_unit_variant_scval_key(variant_name: &str) -> Result<ScVal, VaultSt
 /// Per the soroban-sdk-macros 22.0.3 enum derive, a 1-tuple variant encodes
 /// as `ScVec([Symbol(name), value])` → `ScVal::Vec(...)`.
 /// The `u32` field encodes as `ScVal::U32(index)`.
-///
-/// # Errors
-///
-/// Returns `VaultStorageFetchError::XdrError` on VecM overflow (unreachable
-/// in practice — 2-element vec well within limits).
-fn build_asset_strategy_set_key(index: u32) -> Result<ScVal, VaultStorageFetchError> {
-    let sym_str: StringM<32> =
-        "AssetStrategySet"
-            .try_into()
-            .map_err(|_| VaultStorageFetchError::XdrError {
-                reason: "AssetStrategySet symbol too long".to_owned(),
-            })?;
-    let sym = ScSymbol(sym_str);
-    let vec_m: VecM<ScVal> = vec![ScVal::Symbol(sym), ScVal::U32(index)]
-        .try_into()
-        .map_err(|_| VaultStorageFetchError::XdrError {
-            reason: "VecM overflow building AssetStrategySet key".to_owned(),
-        })?;
-    Ok(ScVal::Vec(Some(ScVec(vec_m))))
+fn build_asset_strategy_set_key(index: u32) -> ScVal {
+    fixed_scval_vec(vec![fixed_sym_scval("AssetStrategySet"), ScVal::U32(index)])
 }
 
 /// Decodes an `AssetStrategySet` ScMap value from instance storage into
@@ -531,7 +467,7 @@ fn decode_asset_strategy_set_scval(
     let address = find_address_in_scmap(map, "address")?;
 
     // Decode strategies: Vec<Strategy>
-    let strategies_key = build_sym_scval("strategies")?;
+    let strategies_key = fixed_sym_scval("strategies");
     let strategies_val = map.0.iter().find(|e| e.key == strategies_key);
     let strategies_val = strategies_val.ok_or_else(|| VaultStorageFetchError::XdrError {
         reason: "AssetStrategySet: 'strategies' key absent".to_owned(),
@@ -595,43 +531,38 @@ fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetc
 
     let address = find_address_in_scmap(map, "address")?;
 
-    // Decode name: Soroban String encodes as ScVal::String.
-    let name_key = build_sym_scval("name")?;
+    // Validate name type: Soroban String encodes as ScVal::String.
+    let name_key = fixed_sym_scval("name");
     let name_entry = map.0.iter().find(|e| e.key == name_key);
-    let name = match name_entry.map(|e| &e.val) {
-        Some(ScVal::String(s)) => String::from_utf8_lossy(&s.0).into_owned(),
-        Some(other) => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: format!(
-                    "Strategy: 'name' is not ScVal::String; got {}",
-                    scval_variant_name(other)
-                ),
-            });
-        }
-        None => String::new(),
-    };
+    if let Some(other) = name_entry
+        .map(|e| &e.val)
+        .filter(|v| !matches!(v, ScVal::String(_)))
+    {
+        return Err(VaultStorageFetchError::XdrError {
+            reason: format!(
+                "Strategy: 'name' is not ScVal::String; got {}",
+                scval_variant_name(other)
+            ),
+        });
+    }
 
-    // Decode paused: bool.
-    let paused_key = build_sym_scval("paused")?;
+    // Validate paused type: bool. Absent means not paused (strategy is active).
+    let paused_key = fixed_sym_scval("paused");
     let paused_entry = map.0.iter().find(|e| e.key == paused_key);
-    let paused = match paused_entry.map(|e| &e.val) {
-        Some(ScVal::Bool(b)) => *b,
-        Some(other) => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: format!(
-                    "Strategy: 'paused' is not ScVal::Bool; got {}",
-                    scval_variant_name(other)
-                ),
-            });
-        }
-        // Absent = not paused (safe default — strategy is active).
-        None => false,
-    };
+    if let Some(other) = paused_entry
+        .map(|e| &e.val)
+        .filter(|v| !matches!(v, ScVal::Bool(_)))
+    {
+        return Err(VaultStorageFetchError::XdrError {
+            reason: format!(
+                "Strategy: 'paused' is not ScVal::Bool; got {}",
+                scval_variant_name(other)
+            ),
+        });
+    }
 
     Ok(WalletStrategy {
         address,
-        name,
-        paused,
         is_blend_strategy: false,
     })
 }
@@ -643,9 +574,9 @@ fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetc
 /// Returns `XdrError` when the key is absent or the value is not an address.
 fn find_address_in_scmap(
     map: &stellar_xdr::ScMap,
-    key_name: &str,
+    key_name: &'static str,
 ) -> Result<String, VaultStorageFetchError> {
-    let key = build_sym_scval(key_name)?;
+    let key = fixed_sym_scval(key_name);
     let entry = map.0.iter().find(|e| e.key == key);
     match entry.map(|e| &e.val) {
         Some(ScVal::Address(sc_addr)) => sc_address_to_strkey(sc_addr),
@@ -671,234 +602,23 @@ fn build_sym_scval(name: &str) -> Result<ScVal, VaultStorageFetchError> {
     Ok(ScVal::Symbol(ScSymbol(sym_str)))
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "compile-time ASCII symbol names are <= 32 bytes"
+)]
+fn fixed_sym_scval(name: &'static str) -> ScVal {
+    build_sym_scval(name).expect("fixed symbol fits ScSymbol")
+}
+
 /// Converts an `ScAddress` to a Stellar strkey string.
 ///
 /// Used by both `storage.rs` (asset decoding) and `roles.rs` (role address
 /// decoding).
 pub(crate) fn sc_address_to_strkey(sc_addr: &ScAddress) -> Result<String, VaultStorageFetchError> {
-    use stellar_xdr::PublicKey;
-    match sc_addr {
-        ScAddress::Account(account_id) => {
-            let bytes = match &account_id.0 {
-                PublicKey::PublicKeyTypeEd25519(key) => key.0,
-            };
-            let pk = stellar_strkey::ed25519::PublicKey(bytes);
-            Ok(format!("{}", stellar_strkey::Strkey::PublicKeyEd25519(pk)))
+    stellar_agent_core::sc_address::scaddress_to_strkey(sc_addr).map_err(|_| {
+        VaultStorageFetchError::XdrError {
+            reason: format!("unexpected ScAddress variant: {sc_addr:?}"),
         }
-        ScAddress::Contract(contract_id) => {
-            let c = stellar_strkey::Contract(contract_id.0.0);
-            Ok(format!("{}", stellar_strkey::Strkey::Contract(c)))
-        }
-        other => Err(VaultStorageFetchError::XdrError {
-            reason: format!("unexpected ScAddress variant: {other:?}"),
-        }),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultShareBalanceFetchError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by [`read_vault_share_balance`].
-///
-/// All variants carry non-sensitive diagnostic text; no full strkeys are
-/// included in `Display` output.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum VaultShareBalanceFetchError {
-    /// The vault or holder address is not a valid Stellar C-strkey or G-strkey.
-    #[error("invalid address: {reason}")]
-    InvalidAddress {
-        /// Non-sensitive reason.
-        reason: String,
-    },
-    /// The `simulate_transaction` RPC call failed.
-    #[error("simulate_transaction failed: {reason}")]
-    SimulateFailed {
-        /// Non-sensitive reason.
-        reason: String,
-    },
-    /// The simulate returned a contract error (e.g. account not found = balance 0).
-    #[error("simulate returned error: {reason}")]
-    SimulateError {
-        /// Non-sensitive reason.
-        reason: String,
-    },
-    /// The return value could not be decoded as `i128`.
-    #[error("balance decode failed: {reason}")]
-    DecodeFailed {
-        /// Non-sensitive reason.
-        reason: String,
-    },
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// read_vault_share_balance
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads the dfToken (vault share) balance for `holder_address` from the vault
-/// contract via a read-only `simulate_transaction`.
-///
-/// The DeFindex vault contract IS the dfToken/SEP-41 share contract — it
-/// implements `token::Interface::balance(id: Address) -> i128` directly
-/// (DeFindex vault contract).
-/// Calling `balance(id)` on the vault contract address returns the share
-/// balance for `id`.
-///
-/// # ABI provenance
-///
-/// `fn balance(e: Env, id: Address) -> i128` from the DeFindex vault token
-/// contract (DeFindex vault, GPL-3.0, interface-bind only).
-///
-/// Argument encoding: single `ScVal::Address(ScAddress::Contract(...))` for
-/// C-strkey holders; `ScVal::Address(ScAddress::Account(...))` for G-strkey.
-///
-/// Return type `i128` encodes as `ScVal::I128(stellar_xdr::Int128Parts { hi, lo })`;
-/// reconstruction follows the standard `Int128Parts` `hi`/`lo` recombination.
-///
-/// An unknown holder may cause the simulate to return a "not found" /
-/// "HostStorageError" error; `classify_not_found` maps those to `Ok(0)`.
-/// The caller should treat either as "no shares held".
-///
-/// # Simulate pattern provenance
-///
-/// Delegates to [`stellar_agent_defi::simulate::simulate_invoke_returning_scval`]
-/// (dummy all-zeros G-strkey source, no auth, `build_for_simulation`) and
-/// [`stellar_agent_defi::simulate::decode_i128_scval`] for i128 reconstruction.
-///
-/// # Arguments
-///
-/// - `vault_address` — C-strkey of the DeFindex vault / dfToken contract.
-/// - `holder_address` — C-strkey (contract) or G-strkey (account) whose
-///   share balance is queried.
-/// - `rpc_url` — Soroban RPC URL.
-/// - `network_passphrase` — Stellar network passphrase.
-///
-/// # Errors
-///
-/// Returns [`VaultShareBalanceFetchError`] on address-parse, simulate, or
-/// decode failure.  A simulate error that looks like "not found" is silently
-/// mapped to `Ok(0)` (the balance for an unknown holder is zero).
-pub async fn read_vault_share_balance(
-    vault_address: &str,
-    holder_address: &str,
-    rpc_url: &str,
-    network_passphrase: &str,
-) -> Result<i128, VaultShareBalanceFetchError> {
-    // Parse holder address: try C-strkey first, then G-strkey.
-    // The DeFindex vault token contract accepts both contract and account addresses.
-    let holder_scval = parse_holder_address_to_scval(holder_address)?;
-
-    // Delegate the simulate scaffold to the shared primitive.
-    // Returns `Ok(None)` for an unknown holder (balance = 0); `Ok(Some(scval))`
-    // for a successful result; `Err` for genuine failures.
-    let maybe_scval =
-        simulate_balance_returning_option(vault_address, holder_scval, rpc_url, network_passphrase)
-            .await?;
-
-    let result_scval = match maybe_scval {
-        // Unknown holder → zero shares.
-        None => return Ok(0),
-        Some(v) => v,
-    };
-
-    stellar_agent_defi::simulate::decode_i128_scval(&result_scval).map_err(|e| {
-        VaultShareBalanceFetchError::DecodeFailed {
-            reason: format!("balance decode: {e}"),
-        }
-    })
-}
-
-/// Calls `simulate_invoke_returning_scval` for the vault `balance` entry point
-/// and maps the result to `Ok(None)` for an unknown holder (zero shares) or
-/// `Ok(Some(ScVal))` for a successful result.
-///
-/// Returns `Ok(None)` for an unknown-holder simulate error (balance = 0) or
-/// `Ok(Some(ScVal))` for a successful result.  Uses a clean `Option`-based
-/// return; the caller maps `None` to `Ok(0)` without any string comparison.
-async fn simulate_balance_returning_option(
-    vault_address: &str,
-    holder_scval: stellar_xdr::ScVal,
-    rpc_url: &str,
-    network_passphrase: &str,
-) -> Result<Option<stellar_xdr::ScVal>, VaultShareBalanceFetchError> {
-    use stellar_agent_defi::simulate::SimulateError;
-
-    stellar_agent_defi::simulate::simulate_invoke_returning_scval(
-        vault_address,
-        "balance",
-        vec![holder_scval],
-        rpc_url,
-        network_passphrase,
-    )
-    .await
-    .map(Some)
-    .or_else(|e| match e {
-        SimulateError::InvalidAddress { reason } => {
-            Err(VaultShareBalanceFetchError::InvalidAddress { reason })
-        }
-        SimulateError::SimulateError { reason } => {
-            // A "not found" / "HostStorageError" simulate error indicates the
-            // holder has no balance entry → zero shares.
-            if classify_not_found(&reason) {
-                Ok(None)
-            } else {
-                Err(VaultShareBalanceFetchError::SimulateError { reason })
-            }
-        }
-        SimulateError::SimulateFailed { reason } | SimulateError::DecodeFailed { reason } => {
-            Err(VaultShareBalanceFetchError::SimulateFailed { reason })
-        }
-        SimulateError::NoResult => Err(VaultShareBalanceFetchError::SimulateFailed {
-            reason: "simulate returned no result".to_owned(),
-        }),
-        // Forward-compat: future SimulateError variants are simulate failures.
-        _ => Err(VaultShareBalanceFetchError::SimulateFailed {
-            reason: e.to_string(),
-        }),
-    })
-}
-
-/// Returns `true` when a simulate error string indicates an unknown holder
-/// (balance = 0) rather than a genuine contract error.
-///
-/// Only the two confirmed patterns ("not found" and "hoststorageerror") are
-/// mapped to the zero-balance case.  Generic strings like "missing value" are
-/// intentionally excluded — they may indicate a value-bearing call that
-/// returned an unexpected error, which should surface as
-/// [`VaultShareBalanceFetchError::SimulateError`] rather than `Ok(0)`.
-fn classify_not_found(err: &str) -> bool {
-    let lower = err.to_lowercase();
-    lower.contains("not found") || lower.contains("hoststorageerror")
-}
-
-/// Parses a Stellar address string to a `stellar_xdr::ScVal::Address`.
-///
-/// Tries C-strkey (contract) first, then G-strkey (account).
-///
-/// # Errors
-///
-/// Returns `VaultShareBalanceFetchError::InvalidAddress` when neither parse
-/// succeeds.
-fn parse_holder_address_to_scval(
-    address: &str,
-) -> Result<stellar_xdr::ScVal, VaultShareBalanceFetchError> {
-    use stellar_xdr::{AccountId, ContractId, PublicKey, ScAddress, Uint256};
-
-    // Try C-strkey (contract address).
-    if let Ok(c) = stellar_strkey::Contract::from_string(address) {
-        let sc_addr = ScAddress::Contract(ContractId(Hash(c.0)));
-        return Ok(stellar_xdr::ScVal::Address(sc_addr));
-    }
-
-    // Try G-strkey (ed25519 public key / account address).
-    if let Ok(g) = stellar_strkey::ed25519::PublicKey::from_string(address) {
-        let sc_addr = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g.0))));
-        return Ok(stellar_xdr::ScVal::Address(sc_addr));
-    }
-
-    Err(VaultShareBalanceFetchError::InvalidAddress {
-        reason: "the address must be a C-strkey or a G-strkey".to_owned(),
     })
 }
 
@@ -938,6 +658,132 @@ pub(crate) mod tests {
         assert!(reason.len() < 256, "reason is {} bytes", reason.len());
         assert_eq!(reason, expected);
         assert!(!reason.contains("ZZZZ"));
+    }
+
+    pub(crate) const TEST_VAULT_ADDR: &str =
+        "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
+
+    pub(crate) fn non_contract_data_entry() -> LedgerEntryData {
+        LedgerEntryData::Ttl(stellar_xdr::TtlEntry {
+            key_hash: Hash([0u8; 32]),
+            live_until_ledger_seq: 100,
+        })
+    }
+
+    pub(crate) fn non_instance_contract_data_entry() -> LedgerEntryData {
+        LedgerEntryData::ContractData(stellar_xdr::ContractDataEntry {
+            ext: stellar_xdr::ExtensionPoint::V0,
+            contract: ScAddress::Contract(stellar_xdr::ContractId(Hash([0u8; 32]))),
+            key: ScVal::LedgerKeyContractInstance,
+            durability: ContractDataDurability::Persistent,
+            val: ScVal::Bool(false),
+        })
+    }
+
+    pub(crate) async fn serve_single_ledger_entry<F, Fut, T>(entry: LedgerEntryData, run: F) -> T
+    where
+        F: FnOnce(StellarRpcClient) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use stellar_xdr::{Limits, WriteXdr as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let key_b64 = build_instance_ledger_key(TEST_VAULT_ADDR)
+            .unwrap()
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+        let entry_b64 = entry.to_xdr_base64(Limits::none()).unwrap();
+
+        let serve = async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await.unwrap();
+                bytes.push(byte[0]);
+                if bytes.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = String::from_utf8(bytes).unwrap();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["method"], "getLedgerEntries");
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "entries": [{
+                        "key": key_b64,
+                        "xdr": entry_b64,
+                        "lastModifiedLedgerSeq": 100
+                    }],
+                    "latestLedger": 100
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                answer.len(),
+                answer
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+
+        let rpc = StellarRpcClient::new(&url).unwrap();
+        let (result, ()) = tokio::join!(run(rpc), serve);
+        result
+    }
+
+    #[tokio::test]
+    async fn read_vault_upgradable_flag_wrong_entry_kinds_preserve_reasons() {
+        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
+            read_vault_upgradable_flag(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractData entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ContractData entry");
+
+        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
+            read_vault_upgradable_flag(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractInstance entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ScVal::ContractInstance in instance entry");
+    }
+
+    #[tokio::test]
+    async fn read_vault_assets_wrong_entry_kinds_preserve_reasons() {
+        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
+            read_vault_assets(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractData entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ContractData entry");
+
+        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
+            read_vault_assets(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("non-ContractInstance entry must fail")
+        })
+        .await;
+        assert_bounded_reason(err, "expected ScVal::ContractInstance");
     }
 
     /// `decode_strategy_scval` names the variant of an unexpected strategy
@@ -1005,7 +851,7 @@ pub(crate) mod tests {
 
     #[test]
     fn upgradable_scval_key_is_vec_with_symbol() {
-        let key = build_upgradable_scval_key().unwrap();
+        let key = build_unit_variant_scval_key("Upgradable").unwrap();
         match &key {
             ScVal::Vec(Some(vec)) => {
                 assert_eq!(vec.0.len(), 1, "Vec must have exactly one element");
@@ -1041,44 +887,6 @@ pub(crate) mod tests {
         }
     }
 
-    // ── classify_not_found ───────────────────────────────────────────────────
-
-    #[test]
-    fn classify_not_found_matches_known_patterns() {
-        // "not found" in ledger (unknown holder path)
-        assert!(
-            classify_not_found("Error invoking contract function: not found in ledger"),
-            "should match 'not found'"
-        );
-        // "hoststorageerror" (contract storage key missing)
-        assert!(
-            classify_not_found("HostStorageError: contract storage key not initialised"),
-            "should match 'hoststorageerror'"
-        );
-        // case-insensitive
-        assert!(
-            classify_not_found("NOT FOUND"),
-            "should match upper-case 'NOT FOUND'"
-        );
-    }
-
-    #[test]
-    fn classify_not_found_rejects_missing_value() {
-        // "missing value" is too broad — must NOT route to Ok(0)
-        assert!(
-            !classify_not_found("missing value in map"),
-            "'missing value' must not be classified as not-found"
-        );
-        assert!(
-            !classify_not_found("unexpected error"),
-            "generic errors must not be classified as not-found"
-        );
-        assert!(
-            !classify_not_found(""),
-            "empty string must not be classified as not-found"
-        );
-    }
-
     // ── build_instance_ledger_key rejects invalid strkeys ────────────────────
 
     #[test]
@@ -1088,20 +896,6 @@ pub(crate) mod tests {
             result,
             Err(VaultStorageFetchError::InvalidAddress { .. })
         ));
-    }
-
-    /// A refused holder address is named by the accepted forms, with no
-    /// character of it.
-    #[test]
-    fn refused_holder_address_stays_out_of_the_error() {
-        let Err(err) = parse_holder_address_to_scval("Xcredmarker7") else {
-            panic!("the holder address must be refused");
-        };
-        assert_eq!(
-            err.to_string(),
-            "invalid address: the address must be a C-strkey or a G-strkey"
-        );
-        assert!(!format!("{err:?}").contains('X'), "{err:?}");
     }
 
     #[test]
@@ -1214,11 +1008,6 @@ pub(crate) mod tests {
             strat.address, expected_strat_addr,
             "strategy address must match fixture"
         );
-        assert_eq!(
-            strat.name, "blend_xlm_usdc",
-            "strategy name must match fixture"
-        );
-        assert!(!strat.paused, "paused must be false");
         // Blend flag is always false at this layer; set by caller after WASM-hash lookup.
         assert!(
             !strat.is_blend_strategy,
@@ -1266,11 +1055,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decode_strategy_absent_name_returns_empty_string() {
+    fn decode_strategy_absent_name_decodes() {
         use stellar_xdr::{ContractId, ScAddress, ScMapEntry, VecM};
 
-        // Build a Strategy ScMap with only 'address' and 'paused' — 'name' absent.
-        // The decoder must return name="" (the real behavior per the source comment).
+        // Build a Strategy ScMap with only 'address' and 'paused' ('name' absent).
+        // Absent 'name' must still decode cleanly.
         let addr_key = ScVal::Symbol(ScSymbol("address".try_into().unwrap()));
         let paused_key = ScVal::Symbol(ScSymbol("paused".try_into().unwrap()));
 
@@ -1291,18 +1080,15 @@ pub(crate) mod tests {
         .unwrap();
         let val = ScVal::Map(Some(stellar_xdr::ScMap(map_entries)));
 
-        let result = decode_strategy_scval(&val)
-            .expect("absent 'name' must decode to empty string, not error");
-
-        assert_eq!(result.name, "", "absent 'name' must yield empty string");
-        assert!(result.paused, "paused=true must be decoded correctly");
+        let result = decode_strategy_scval(&val).expect("absent 'name' must decode cleanly");
+        assert!(!result.is_blend_strategy);
     }
 
     #[test]
     fn decode_strategy_wrong_address_type_returns_error() {
         use stellar_xdr::{ScMapEntry, VecM};
 
-        // 'address' key present but value is Bool — must be XdrError.
+        // 'address' key present but value is Bool, so it must return XdrError.
         let addr_key = ScVal::Symbol(ScSymbol("address".try_into().unwrap()));
         let map_entries: VecM<ScMapEntry> = vec![ScMapEntry {
             key: addr_key,
@@ -1323,7 +1109,7 @@ pub(crate) mod tests {
     fn find_address_in_scmap_absent_key_returns_error() {
         use stellar_xdr::{ScMapEntry, VecM};
 
-        // Empty ScMap — 'address' key is absent.
+        // Empty ScMap ('address' key is absent).
         let map_entries: VecM<ScMapEntry> = vec![].try_into().unwrap();
         let map = stellar_xdr::ScMap(map_entries);
 
@@ -1372,12 +1158,13 @@ pub(crate) mod tests {
             LedgerEntryData, ScAddress, ScVal, ScVec, WriteXdr,
         };
 
-        // Build a 501-level nested ScVal::Vec iteratively (no recursion in the
-        // builder), wrapped in a LedgerEntryData::ContractData. The structure is
-        // valid XDR but its decode depth exceeds the 500-level bound enforced by
-        // `untrusted_decode_limits` at both decode sites in this module.
+        // Build an (XDR_DECODE_MAX_DEPTH + 1)-level nested ScVal::Vec
+        // iteratively (no recursion in the builder), wrapped in a
+        // LedgerEntryData::ContractData. The structure is valid XDR but its
+        // decode depth exceeds `XDR_DECODE_MAX_DEPTH`, which
+        // `untrusted_decode_limits` enforces in `fetch_vault_instance_storage`.
         let mut val = ScVal::Void;
-        for _ in 0..501 {
+        for _ in 0..=stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH {
             let inner: stellar_xdr::VecM<ScVal> =
                 vec![val].try_into().expect("single-element VecM");
             val = ScVal::Vec(Some(ScVec(inner)));
@@ -1389,7 +1176,7 @@ pub(crate) mod tests {
             durability: ContractDataDurability::Persistent,
             val,
         });
-        // Encode with Limits::none() on the write side — the value is valid XDR,
+        // Encode with Limits::none() on the write side. The value is valid XDR,
         // just nested past the read-side depth bound.
         let bomb_b64 = entry
             .to_xdr_base64(stellar_xdr::Limits::none())

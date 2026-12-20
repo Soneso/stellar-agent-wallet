@@ -22966,8 +22966,7 @@ pub(super) mod restricted_nonce_tests {
         use stellar_agent_core::approval::{AttestationBinding, process_uid_for_attestation};
         use stellar_agent_toolsets_runtime::{
             GatedInvokeParams, GatedResolveOutcome, GrantRecheckParams, PinKey,
-            acquire_toolset_grant_lease, record_first_invoke_grant,
-            resolve_toolset_sign_payment_gated,
+            acquire_toolset_grant_lease, record_first_invoke_grant, resolve_toolset_gated,
         };
         let pin = PinKey::from_bytes(zeroize::Zeroizing::new([0xab; 32]));
         stellar_agent_toolsets_install::write_toolset_for_test(
@@ -23008,7 +23007,7 @@ pub(super) mod restricted_nonce_tests {
         )
         .unwrap();
         let GatedResolveOutcome::Resolved { grant: checked, .. } =
-            resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+            resolve_toolset_gated(&GatedInvokeParams {
                 toolset_name: "pay-toolset",
                 action: "stellar_pay_commit",
                 toolsets_root: root,

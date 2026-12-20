@@ -1,7 +1,7 @@
-//! Sponsored-reserve pool initialisation — the CAP-33 sandwich builder + submit.
+//! Sponsored-reserve pool initialisation: the CAP-33 sandwich builder and submit.
 //!
 //! `init_pool` builds a single Stellar classic transaction containing
-//! N (Begin, CreateAccount, End) operation triples — one per channel — and
+//! N (Begin, CreateAccount, End) operation triples (one per channel) and
 //! submits it to the network.  After a successful submission all N channel
 //! accounts exist on-chain with the funder as their reserve sponsor.
 //!
@@ -22,7 +22,7 @@
 //! - **Each channel** (`pool_master`-derived key at `m/44'/148'/i'`): one
 //!   signature each covering only its own `EndSponsoringFutureReserves`.
 //!
-//! Triples are strictly sequential — NOT grouped — to comply with CAP-33:
+//! Triples are strictly sequential, NOT grouped, to comply with CAP-33:
 //! `txBAD_SPONSORSHIP` fires if any Begin is open when a second Begin appears.
 //! The invariant is `cap-0033.md`: 1:1 Begin/End within a transaction.
 //!
@@ -36,17 +36,20 @@
 use std::time::Duration;
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
+use stellar_agent_core::profile::schema::PoolChannelRecord;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::{ClassicOpBuilder, SoftwareSigningKey, submit_transaction_and_wait};
 use stellar_agent_network::{StellarRpcClient, SubmissionRecorder};
 
-use crate::config::PoolChannelRecord;
 use crate::error::PoolError;
+#[cfg(doc)]
 use crate::pool::ChannelPool;
+use crate::pool::validate_pool_size;
 use PoolChannelRecord as ChannelRecord;
 
-/// Default deadline for the initialization transaction's confirmation.
-pub const INIT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Operations per channel in a CAP-33 sponsored-reserve triple
+/// (`BeginSponsoringFutureReserves`, `CreateAccount`, `EndSponsoringFutureReserves`).
+const OPS_PER_CHANNEL: u32 = 3;
 
 /// Parameters for `init_pool`.
 ///
@@ -79,8 +82,7 @@ pub struct InitParams<'a> {
     pub recorder: &'a dyn SubmissionRecorder,
     /// Monotonic initialization attempt, carried as a memo ID for receipt identity.
     pub attempt: u64,
-    /// Deadline for confirmation after the send; [`INIT_SUBMIT_TIMEOUT`] is the
-    /// default the CLI supplies.
+    /// Deadline for confirmation after the send.
     pub timeout: Duration,
 }
 
@@ -111,10 +113,8 @@ pub struct InitResult {
 /// Returns [`PoolError::SizeOutOfRange`] for an unsupported channel count, or
 /// [`PoolError::FeeOverflow`] when the total does not fit the transaction fee field.
 pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, PoolError> {
-    if !(1..=ChannelPool::MAX_SIZE).contains(&channel_count) {
-        return Err(PoolError::SizeOutOfRange);
-    }
-    let op_count = channel_count as u32 * 3;
+    validate_pool_size(channel_count)?;
+    let op_count = channel_count as u32 * OPS_PER_CHANNEL;
     fee_per_op
         .checked_mul(op_count)
         .ok_or(PoolError::FeeOverflow { op_count })
@@ -128,7 +128,7 @@ pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, Pool
 /// # Errors
 ///
 /// Returns [`PoolError::SizeOutOfRange`] if the number of channels is `0` or
-/// `> ChannelPool::MAX_SIZE` (currently 19 — bounded by the 20-signature `VecM`
+/// `> ChannelPool::MAX_SIZE` (currently 19, bounded by the 20-signature `VecM`
 /// cap).
 ///
 /// Returns [`PoolError::FeeOverflow`] if `fee_per_op` times the operation
@@ -146,9 +146,7 @@ pub async fn init_pool(
     params: InitParams<'_>,
 ) -> Result<InitResult, PoolError> {
     let n = params.channel_strkeys.len();
-    if n == 0 || n > ChannelPool::MAX_SIZE {
-        return Err(PoolError::SizeOutOfRange);
-    }
+    validate_pool_size(n)?;
     if params.channel_signers.len() != n || params.channel_indices.len() != n {
         return Err(PoolError::InitFailed {
             detail: format!(
@@ -182,7 +180,7 @@ pub async fn init_pool(
     //
     // Byte-layout: cap-0033.md (See module-level docs).
     for channel_strkey in params.channel_strkeys.iter() {
-        // op[3i-3]: Begin — source=funder, sponsoredID=channel_i
+        // op[3i-3]: Begin (source=funder, sponsoredID=channel_i)
         builder
             .begin_sponsoring_future_reserves(params.funder_strkey, channel_strkey)
             .map_err(|e| PoolError::InitFailed {
@@ -193,7 +191,7 @@ pub async fn init_pool(
                 ),
             })?;
 
-        // op[3i-2]: CreateAccount — source=funder, dest=channel_i, balance=0
+        // op[3i-2]: CreateAccount (source=funder, dest=channel_i, balance=0)
         // cap-0033.md: startingBalance >= 0 permitted when sponsored.
         builder
             .create_account_sponsored(params.funder_strkey, channel_strkey)
@@ -205,7 +203,7 @@ pub async fn init_pool(
                 ),
             })?;
 
-        // op[3i-1]: End — source=channel_i (the newly created account)
+        // op[3i-1]: End (source=channel_i, the newly created account)
         builder
             .end_sponsoring_future_reserves(channel_strkey)
             .map_err(|e| PoolError::InitFailed {
@@ -311,7 +309,7 @@ pub fn assert_sandwich_structure(
     };
 
     let n = channel_strkeys.len();
-    let expected_op_count = n * 3;
+    let expected_op_count = n * OPS_PER_CHANNEL as usize;
     if ops.len() != expected_op_count {
         return Err(format!(
             "expected {} ops ({}×3), got {}",
@@ -345,7 +343,7 @@ pub fn assert_sandwich_structure(
     };
 
     for (i, channel_strkey) in channel_strkeys.iter().enumerate() {
-        let base = i * 3;
+        let base = i * OPS_PER_CHANNEL as usize;
 
         // op[base+0]: BeginSponsoringFutureReserves
         // source=funder, sponsoredID=channel_i

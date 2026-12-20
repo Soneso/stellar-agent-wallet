@@ -11,8 +11,8 @@
 //! [`validate_toolset_tool_args`], which must be called at BOTH toolset dispatch
 //! sites before `serde_json::from_value::<TypedArgs>`.  The guard and its
 //! constants ([`TOOLSET_ARGS_MAX_DEPTH`], [`TOOLSET_ARGS_MAX_NODES`],
-//! [`ARGS_KEY_DENYLIST`]) are defined here so both the MCP dispatcher and the
-//! CLI execution path can consume them without an MCP dependency.
+//! [`ARGS_KEY_DENYLIST`]) are defined here; the MCP dispatcher and the MCP
+//! dispatch gate call the guard, and the CLI does not.
 //!
 //! This crate is the FORMAT + PARSE/VALIDATE substrate only.  It performs no
 //! install, no signing, no runtime enforcement, no MCP/CLI registration, and no
@@ -43,7 +43,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod args_error;
+mod args_error;
 pub mod capability;
 pub mod error;
 pub mod parse;

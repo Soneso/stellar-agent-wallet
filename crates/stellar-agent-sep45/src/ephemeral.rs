@@ -560,7 +560,8 @@ pub fn sign_authorization_entries(
 /// Thin `pub` wrapper over the internal `sign_client_entry` helper for use in
 /// integration test binaries that cannot access `pub(crate)` items.
 ///
-/// Only available under `--features test-helpers` or `--features testnet-integration`.
+/// Available in this crate's unit tests and in other targets with the
+/// `test-helpers` feature enabled.
 ///
 /// # Errors
 ///

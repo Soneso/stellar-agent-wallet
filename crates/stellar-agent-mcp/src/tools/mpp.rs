@@ -929,9 +929,9 @@ mod tests {
         assert!(status.read_only_hint);
         assert!(!status.destructive_hint);
         assert!(
-            stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES
+            stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES
                 .iter()
-                .all(|name| !name.starts_with("stellar_mpp_"))
+                .all(|(name, _)| !name.starts_with("stellar_mpp_"))
         );
     }
 

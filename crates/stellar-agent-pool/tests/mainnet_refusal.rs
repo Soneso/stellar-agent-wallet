@@ -95,8 +95,10 @@ async fn submit_pooled_refuses_mainnet_before_the_seed_copy() {
         "got: {result:?}"
     );
     assert_eq!(copies, 0, "no seed copy before the refusal");
-    assert_eq!(pool.free_count(), 1);
-    assert_eq!(pool.in_flight_count(), 0);
+    assert!(
+        pool.acquire().is_ok(),
+        "refusal must leave the channel free"
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 

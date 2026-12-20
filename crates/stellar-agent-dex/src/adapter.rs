@@ -41,7 +41,7 @@
 //!
 //! ```text
 //! 1. check_venue_allowed(router, network)?         // venue allowlist
-//! 2. verify_soroswap_router_wasm(router, ...)?     // pin-verify FIRST
+//! 2. verify_soroswap_router_wasm(network, ...)?    // pin-verify FIRST
 //! 3. reverify_slippage(...)?                       // on-chain re-fetch
 //! 4. submit_signed_invoke(router, fn, args)        // swap execution (ROUTER-DIRECT)
 //! ```
@@ -63,6 +63,7 @@ use tracing::info;
 
 use stellar_agent_core::ContextRuleId;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
+use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
 
 use stellar_agent_defi::dispatch::SubmitWitness;
@@ -72,7 +73,8 @@ use stellar_agent_smart_account::submit::{
 };
 
 use crate::abi::{
-    DEFAULT_DEADLINE_OFFSET_SECS, MAX_DEADLINE_OFFSET_SECS, MAX_PATH_LEN, MIN_PATH_LEN, TradeArgs,
+    DEFAULT_DEADLINE_OFFSET_SECS, MAX_DEADLINE_OFFSET_SECS, MAX_PATH_LEN, MIN_PATH_LEN, SWAP_FN,
+    TradeArgs,
 };
 use crate::auth_guard::count_wallet_auth_entries;
 use crate::pins::{passphrase_for_network, pinned_router_for_network, verify_soroswap_router_wasm};
@@ -86,16 +88,8 @@ use crate::venue::check_venue_allowed;
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Soroswap router function name for `swap_exact_tokens_for_tokens`.
-///
-/// Cited from `soroswap-core contracts/router/src/lib.rs`.
-const SWAP_FN: &str = "swap_exact_tokens_for_tokens";
-
 /// Operation label for `submit_signed_invoke` observability logs.
 const DEX_SUBMIT_OP_LABEL: &str = "dex_swap";
-
-/// Default submit timeout when none is provided in the context.
-const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DexSwapAdapter
@@ -132,25 +126,6 @@ impl Default for DexSwapAdapter {
 impl DefiAdapter for DexSwapAdapter {
     fn verb(&self) -> &'static str {
         "trade"
-    }
-
-    /// Returns the criterion `kind` strings this adapter contributes.
-    ///
-    /// `"dex_slippage_reverify"` is the kind for the pre-sign on-chain quote
-    /// re-verify guard.
-    ///
-    /// # Informational — not a handler registration
-    ///
-    /// The current dispatch seam (`dispatch_gate`) does NOT resolve criterion
-    /// handlers by kind; it only checks verb registration in
-    /// `live_verb_registry`.  `criterion_kinds()` is a declaration for external
-    /// enumeration and documentation tooling only.  The reverify guard is
-    /// enforced imperatively in `submit()` via `reverify_slippage(...)`.
-    /// There is no runtime criterion-handler lookup that would leave this
-    /// declaration unhandled (the declared-but-unhandled fail-open class
-    /// does not apply here).
-    fn criterion_kinds(&self) -> &'static [&'static str] {
-        &["dex_slippage_reverify"]
     }
 
     /// Produces a typed [`DefiPreview`] for a Soroswap swap.
@@ -223,7 +198,7 @@ impl DefiAdapter for DexSwapAdapter {
         })?;
 
         // ── Resolve deadline ─────────────────────────────────────────────────
-        let resolved_deadline = resolve_deadline(&trade_args)?;
+        let resolved_deadline = resolve_deadline(&trade_args);
 
         // ── Fetch on-chain quote for expected-output disclosure ──────────────
         // Non-fatal at preview time: a quote failure is surfaced as
@@ -267,7 +242,7 @@ impl DefiAdapter for DexSwapAdapter {
     /// 6. Resolve deadline.
     /// 7. Encode `ScVal` args for `swap_exact_tokens_for_tokens`.
     /// 8. **Multi-auth-entry guard**: simulate and
-    ///    count wallet-credentialled root auth entries — must be exactly 1.
+    ///    count wallet-credentialled root auth entries (must be exactly 1).
     /// 9. Build `HostFunction::InvokeContract(router, fn, args)` (ROUTER-DIRECT).
     /// 10. Call `submit_signed_invoke` with `.target_contract(router)`,
     ///     `.auth_address(wallet)`, and `.auth_rule_ids(&[ContextRuleId::new(0)])`.
@@ -278,17 +253,17 @@ impl DefiAdapter for DexSwapAdapter {
     /// The router calls `to.require_auth()` at
     /// `soroswap-core contracts/router/src/lib.rs`.
     /// The SAC `transfer(from=wallet, to=pair, amount_in)` is
-    /// a sub-invocation COVERED by that single root auth entry — confirmed
+    /// a sub-invocation COVERED by that single root auth entry (confirmed
     /// empirically: exactly 1 wallet-credentialled root auth
-    /// context is produced in simulate.
+    /// context is produced in simulate).
     ///
     /// The `submit_signed_invoke` call convention for external contracts:
-    /// - `.target_contract(router)` — the contract to invoke; the auth digest
+    /// - `.target_contract(router)`: the contract to invoke; the auth digest
     ///   is computed over `router.swap_exact_tokens_for_tokens(...)`, matching
     ///   what on-chain `__check_auth` expects.
-    /// - `.auth_address(wallet)` — the credential address; used by
+    /// - `.auth_address(wallet)`: the credential address; used by
     ///   `locate_smart_account_auth_entry` to find the wallet's auth entry.
-    /// - `.auth_rule_ids(&[ContextRuleId::new(0)])` — the OZ bootstrap rule
+    /// - `.auth_rule_ids(&[ContextRuleId::new(0)])`: the OZ bootstrap rule
     ///   (installed at deploy) that authorises all operations.
     /// - `.sub_invocations(TokenTransfers(..))`: transfers of the input token
     ///   (`path[0]`) from the wallet, totaling at most `amount_in`, to
@@ -310,13 +285,11 @@ impl DefiAdapter for DexSwapAdapter {
     /// bounded deadline, checks the venue allowlist before pin-verify, and
     /// pin-verifies the router WASM FIRST before any state read.
     ///
-    /// # Note — tx `timeBounds.maxTime`
+    /// # Note on `timeBounds.maxTime`
     ///
-    /// `submit_signed_invoke` does NOT currently set `timeBounds.maxTime`.
-    /// For Soroswap, the on-chain `ensure_deadline` in
+    /// `submit_signed_invoke` does not set `timeBounds.maxTime`. For Soroswap,
+    /// the on-chain `ensure_deadline` check in
     /// `soroswap-core contracts/router/src/lib.rs` enforces the deadline.
-    /// The tx-`timeBounds` backstop is deferred until a
-    /// no-contract-deadline venue (Aquarius) is wired.
     async fn submit(
         &self,
         args: &(dyn Any + Send + Sync),
@@ -385,14 +358,14 @@ impl DefiAdapter for DexSwapAdapter {
 
         // ── Pin-verify router WASM FIRST (ordered trust gate) ───────────
         // `?`-early-return: nothing is read from the router until pin passes.
-        verify_soroswap_router_wasm(router_address, chain_id, ctx.primary_rpc, ctx.secondary_rpc)
+        verify_soroswap_router_wasm(chain_id, ctx.primary_rpc, ctx.secondary_rpc)
             .await
             .map_err(|e| DefiAdapterError::PinFailed {
                 reason: format!("router WASM pin-verify failed: {e}"),
             })?;
 
         // ── Slippage re-verify (pre-sign on-chain quote re-fetch) ─────────
-        let quote = reverify_slippage(
+        let expected_out = reverify_slippage(
             router_address,
             trade_args.amount_in,
             trade_args.amount_out_min,
@@ -406,17 +379,11 @@ impl DefiAdapter for DexSwapAdapter {
         })?;
 
         // ── Resolve deadline ──────────────────────────────────────────────
-        let resolved_deadline = resolve_deadline(&trade_args)?;
+        let resolved_deadline = resolve_deadline(&trade_args);
 
         // ── Encode ScVal args for swap_exact_tokens_for_tokens ────────────
         // Arg order: [amount_in, amount_out_min, path, to, deadline].
         // Cited: soroswap-core contracts/router/src/lib.rs.
-        //
-        // NOTE: tx `timeBounds.maxTime` is NOT
-        // set by `submit_signed_invoke`.  For Soroswap, the on-chain
-        // `ensure_deadline` in `soroswap-core contracts/router/src/lib.rs` is the
-        // enforcement point.  The tx-`timeBounds` backstop is deferred until
-        // a no-contract-deadline venue (Aquarius) is wired.
         let scval_args = encode_swap_args(
             trade_args.amount_in,
             trade_args.amount_out_min,
@@ -452,7 +419,7 @@ impl DefiAdapter for DexSwapAdapter {
             from_redacted = redact_strkey_first5_last5(&trade_args.from_address),
             amount_in = trade_args.amount_in,
             amount_out_min = trade_args.amount_out_min,
-            expected_out = quote.expected_out().unwrap_or(0),
+            expected_out,
             request_id = witness.request_id(),
             "Soroswap trade: submitting ROUTER-DIRECT via submit_signed_invoke"
         );
@@ -467,31 +434,27 @@ impl DefiAdapter for DexSwapAdapter {
         // pattern exactly.
         //
         // Cited: soroswap-core contracts/router/src/lib.rs.
-        use stellar_xdr::{
-            ContractId, Hash, HostFunction, InvokeContractArgs, ScAddress, ScSymbol, StringM, VecM,
-        };
+        use stellar_xdr::{HostFunction, InvokeContractArgs, ScSymbol, StringM, VecM};
 
-        let router_sc_addr =
-            stellar_strkey::Contract::from_string(router_address).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("router address invalid: {e}"),
-                }
-            })?;
-        let router_xdr_addr = ScAddress::Contract(ContractId(Hash(router_sc_addr.0)));
+        #[allow(
+            clippy::expect_used,
+            reason = "pinned_router_for_network returns a static verified C-strkey"
+        )]
+        let router_xdr_addr = contract_strkey_to_sc_address(router_address)
+            .expect("pinned Soroswap router address is a valid C-strkey");
 
-        let swap_fn_sym: StringM<32> =
-            SWAP_FN
-                .try_into()
-                .map_err(|_| DefiAdapterError::InvalidArguments {
-                    reason: "SWAP_FN symbol too long (should never happen)".to_owned(),
-                })?;
+        #[allow(
+            clippy::expect_used,
+            reason = "SWAP_FN is a 28-byte ASCII constant within StringM<32>"
+        )]
+        let swap_fn_sym: StringM<32> = SWAP_FN.try_into().expect("SWAP_FN fits within StringM<32>");
 
+        #[allow(
+            clippy::expect_used,
+            reason = "encode_swap_args returns a fixed 5-element Vec within VecM bounds"
+        )]
         let swap_args_vecm: VecM<stellar_xdr::ScVal> =
-            scval_args
-                .try_into()
-                .map_err(|_| DefiAdapterError::InvalidArguments {
-                    reason: "swap args VecM overflow (too many args)".to_owned(),
-                })?;
+            scval_args.try_into().expect("5 swap args fit within VecM");
 
         let host_function = HostFunction::InvokeContract(InvokeContractArgs {
             contract_address: router_xdr_addr,
@@ -502,7 +465,16 @@ impl DefiAdapter for DexSwapAdapter {
         // ── Declared sub-invocation ───────────────────────────────────────
         // Any simulated subtree other than the router's transfer of the input
         // token is refused before signing.
-        let declared_transfers = declared_input_transfer(&canonical_path, trade_args.amount_in)?;
+        #[allow(
+            clippy::expect_used,
+            reason = "validate_trade_args checks path.len() >= MIN_PATH_LEN and canonicalise_path yields valid C-strkeys"
+        )]
+        let input_token = canonical_path
+            .first()
+            .map(|token| contract_strkey_to_sc_address(token))
+            .expect("validated swap path has at least MIN_PATH_LEN entries")
+            .expect("canonicalise_path yields valid C-strkeys");
+        let declared_transfers = declared_input_transfer(input_token, trade_args.amount_in);
 
         // ── Determine secondary RPC URL ────────────────────────────────────
         let secondary_rpc_url = ctx
@@ -522,9 +494,9 @@ impl DefiAdapter for DexSwapAdapter {
         // by scanning for `SorobanCredentials::Address` matching the wallet.
         //
         // CALLER CONVENTION for external-contract calls:
-        // - `smart_account = router_address` — the contract being invoked;
+        // - `target_contract = router_address`: the contract being invoked;
         //   used for re-simulate + envelope build (invoke.contract_address).
-        // - `auth_address = wallet_address` — the credential address that
+        // - `auth_address = wallet_address`: the credential address that
         //   needs to sign; used by `locate_smart_account_auth_entry` to find
         //   the auth entry.
         //
@@ -561,7 +533,7 @@ impl DefiAdapter for DexSwapAdapter {
 
         // ── Consume witness AFTER submit completes ────────────────────────
         let request_id = witness.request_id().to_owned();
-        drop(witness); // consumed here — gate ran before this point
+        drop(witness); // consumed here; gate ran before this point
 
         if let Err(e) = submit_result {
             // Caller-side Err-arm discipline: record the failure as a
@@ -576,7 +548,7 @@ impl DefiAdapter for DexSwapAdapter {
                     writer,
                     &smart_account_redacted,
                     &e,
-                    ctx.auth_rule_ids.map_or(1, |ids| ids.len() as u32),
+                    1,
                     ctx.chain_id,
                     &request_id,
                 );
@@ -651,30 +623,15 @@ fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> Defi
 /// amount_in)`. The pair is the router's choice, so the recipient stays open;
 /// the token is `canonical_path[0]`, and the transfers of it total at most the
 /// trade's `amount_in`.
-///
-/// # Errors
-///
-/// [`DefiAdapterError::InvalidArguments`] when the path is empty or its first
-/// entry is not a C-strkey.
 fn declared_input_transfer(
-    canonical_path: &[String],
+    token: stellar_xdr::ScAddress,
     amount_in: i128,
-) -> Result<[DeclaredTransfer; 1], DefiAdapterError> {
-    let input_token = canonical_path
-        .first()
-        .ok_or_else(|| DefiAdapterError::InvalidArguments {
-            reason: "swap path is empty".to_owned(),
-        })?;
-    let token = contract_strkey_to_sc_address(input_token).map_err(|e| {
-        DefiAdapterError::InvalidArguments {
-            reason: format!("input token address invalid: {e}"),
-        }
-    })?;
-    Ok([DeclaredTransfer {
+) -> [DeclaredTransfer; 1] {
+    [DeclaredTransfer {
         token,
         to: None,
         max_amount: amount_in,
-    }])
+    }]
 }
 
 /// Validates [`TradeArgs`] fields.
@@ -743,15 +700,15 @@ fn validate_trade_args(args: &TradeArgs) -> Result<(), DefiAdapterError> {
 /// Resolves the deadline from [`TradeArgs`].
 ///
 /// Returns the caller-supplied deadline if present, or `now + DEFAULT_DEADLINE_OFFSET_SECS`.
-fn resolve_deadline(args: &TradeArgs) -> Result<u64, DefiAdapterError> {
+fn resolve_deadline(args: &TradeArgs) -> u64 {
     if let Some(deadline) = args.deadline {
-        Ok(deadline)
+        deadline
     } else {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Ok(now + DEFAULT_DEADLINE_OFFSET_SECS)
+        now + DEFAULT_DEADLINE_OFFSET_SECS
     }
 }
 
@@ -803,10 +760,8 @@ mod tests {
             "fixture",
         );
         let rpc = stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let ctx = DefiAdapterCtx::new("default", &pin, &rpc);
-        let GateOutcome::Allow(witness) = dispatch_gate("trade", "no-recorder").unwrap() else {
-            panic!("registered trade");
-        };
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
+        let GateOutcome::Allow(witness) = dispatch_gate("trade", "no-recorder").unwrap();
         let error = adapter.submit(&(), &ctx, witness).await.unwrap_err();
         assert!(matches!(
             error,
@@ -934,27 +889,17 @@ mod tests {
 
     #[test]
     fn the_swap_declares_the_input_token_transfer_bounded_by_amount_in() {
-        let path = vec![
-            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_owned(),
-            "CB3TLW74NBIOT3BUWOZ3TUM6RFDF6A4GVIRUQRQZABG5KPOUL4JJOV2F".to_owned(),
-        ];
-        let [declared] = declared_input_transfer(&path, 1_234).unwrap();
+        let input_token = contract_strkey_to_sc_address(
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        )
+        .unwrap();
+        let [declared] = declared_input_transfer(input_token.clone(), 1_234);
         assert_eq!(
-            declared.token,
-            contract_strkey_to_sc_address(&path[0]).unwrap(),
+            declared.token, input_token,
             "the input token is the path's first entry"
         );
         assert_eq!(declared.to, None, "the router chooses the pair");
         assert_eq!(declared.max_amount, 1_234);
-
-        assert!(matches!(
-            declared_input_transfer(&[], 1),
-            Err(DefiAdapterError::InvalidArguments { .. })
-        ));
-        assert!(matches!(
-            declared_input_transfer(&["native".to_owned()], 1),
-            Err(DefiAdapterError::InvalidArguments { .. })
-        ));
     }
 
     #[test]
@@ -1082,7 +1027,7 @@ mod tests {
     fn resolve_deadline_some_passthrough() {
         let mut args = make_valid_trade_args();
         args.deadline = Some(4_102_444_800); // explicit far-future value, passed through verbatim
-        assert_eq!(resolve_deadline(&args).unwrap(), 4_102_444_800);
+        assert_eq!(resolve_deadline(&args), 4_102_444_800);
     }
 
     #[test]
@@ -1093,7 +1038,7 @@ mod tests {
             .as_secs();
         let mut args = make_valid_trade_args();
         args.deadline = None;
-        let resolved = resolve_deadline(&args).unwrap();
+        let resolved = resolve_deadline(&args);
         let after = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1111,19 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn dex_swap_adapter_criterion_kinds_contains_reverify() {
-        let kinds = DexSwapAdapter::new().criterion_kinds();
-        assert!(
-            kinds.contains(&"dex_slippage_reverify"),
-            "criterion_kinds must include dex_slippage_reverify"
-        );
-        assert!(
-            !kinds.contains(&"dex_oracle_sanity"),
-            "dex_oracle_sanity must NOT be in criterion_kinds (oracle-sanity criterion deferred)"
-        );
-    }
-
-    #[test]
     fn from_address_must_be_c_strkey() {
         let mut args = make_valid_trade_args();
         // A G-strkey should fail validation.
@@ -1135,5 +1067,29 @@ mod tests {
             ),
             "G-strkey from_address must be refused"
         );
+    }
+
+    #[tokio::test]
+    async fn preview_checks_venue_allowlist_and_builds_swap_preview() {
+        let adapter = DexSwapAdapter::new();
+        let pin = stellar_agent_defi::pins::DefiContractPin::new(
+            "soroswap",
+            "v1",
+            "default",
+            "stellar:testnet",
+            crate::pins::SOROSWAP_ROUTER_ADDRESS_TESTNET,
+            crate::pins::SOROSWAP_ROUTER_WASM_HASH_TESTNET,
+            "soroswap-router",
+        );
+        let rpc = stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
+        let args = make_valid_trade_args();
+
+        let preview = adapter
+            .preview(&args as &(dyn Any + Send + Sync), &ctx)
+            .await
+            .expect("preview on allowlisted testnet Soroswap router must succeed");
+        assert_eq!(preview.protocol, "soroswap");
+        assert_eq!(preview.verb, "trade");
     }
 }

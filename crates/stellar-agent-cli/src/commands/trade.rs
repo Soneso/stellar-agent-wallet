@@ -43,7 +43,7 @@ use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::schema::Profile;
 
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate, require_approval_error};
+use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_dex::{
     abi::TradeArgs as DexTradeArgs,
@@ -314,13 +314,6 @@ where
     // ── DeFi dispatch gate (capability-witness seam) ──────────────────────────
     let witness = match dispatch_gate("trade", router_address) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            render_json(&Envelope::<()>::err_raw(
-                "policy.approval_required",
-                require_approval_error(),
-            ));
-            return 1;
-        }
         Err(e) => {
             render_json(&Envelope::<()>::err_raw("dex.gate_error", format!("{e}")));
             return 1;
@@ -378,7 +371,6 @@ where
 
     // No timeout: the adapter applies its default submit timeout.
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &router_pin,
         &primary_rpc,
         Some(&signer_handle as &(dyn stellar_agent_network::Signer + Send + Sync)),

@@ -29,8 +29,8 @@ const ALLOWED_NONE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/stellar-agent-defi/src/adapter.rs",
-        2,
-        "Context constructors leave recorder attachment to the submitting caller.",
+        1,
+        "Context constructor leaves recorder attachment to the submitting caller.",
     ),
     (
         "crates/stellar-agent-smart-account/src/timelock.rs",

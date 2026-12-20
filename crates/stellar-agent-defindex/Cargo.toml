@@ -37,7 +37,6 @@ thiserror             = { workspace = true }
 serde                 = { workspace = true }
 tracing               = { workspace = true }
 async-trait           = { workspace = true }
-tokio                 = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

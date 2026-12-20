@@ -40,7 +40,6 @@ tracing = { workspace = true }
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 serial_test = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
 stellar-agent-nonce = { path = ".", features = ["test-helpers", "test-hooks"] }
 
 [lints]

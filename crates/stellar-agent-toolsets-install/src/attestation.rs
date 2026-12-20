@@ -12,10 +12,9 @@
 //! ```
 //!
 //! This layout is CONSTRUCTED by the verifier from a fixed compile-time constant
-//! plus the identity tuple and the capability tokens in `Capability` `Ord` order
-//! — it is NEVER PARSED.
-//! A signer using `:v2` as the tag would produce a different, non-validating
-//! preimage (the tag is the discriminant; there is no silent absorption).
+//! plus the identity tuple and the capability tokens in `Capability` `Ord` order;
+//! it is NEVER PARSED.  The tag is a fixed constant of the preimage, so a
+//! signature over any other tag does not verify.
 //!
 //! The domain tag (`stellar-agent-toolset-attestation:v1`, 36 bytes) differs from
 //! the publisher signature tag (`stellar-agent-toolset-sig:v1`, 28 bytes) in both
@@ -29,14 +28,14 @@
 //! ## Algorithm
 //!
 //! ed25519 (`ed25519-dalek 3.0.0`, `verify_strict`).  `verify_strict` is
-//! mandatory — it rejects small-order / malleable signatures.
+//! mandatory: it rejects small-order / malleable signatures.
 //!
 //! ## Auditor trust set
 //!
 //! The auditor trust set is a local file of G-strkeys at
 //! `<toolsets_dir>/auditor-trust.txt` (DISTINCT from the publisher `trust.txt`).
 //! Parsed by the same ALL-OR-NOTHING parser as the publisher trust set but
-//! loaded from a SEPARATE file via a SEPARATE argument — no implicit
+//! loaded from a SEPARATE file via a SEPARATE argument, with no implicit
 //! publisher→auditor bridge.
 //!
 //! An absent or empty auditor trust set → `TrustSetEmpty` → for a key-touching
@@ -61,40 +60,37 @@ use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 use stellar_agent_toolsets::CapabilitySet;
 
 use crate::ToolsetInstallError;
+use crate::signature::push_len_prefixed;
 
 // ── Hex serde helpers for fixed-size byte arrays ──────────────────────────────
 //
 // serde 1.x does not implement Serialize/Deserialize for [u8; 64].
 // We use hex-encoded strings for CLI/file transport (human-readable, auditable).
 
-/// Serialises a 32-byte array as a lowercase hex string.
-fn serialize_bytes32<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+/// Serialises a byte array as a lowercase hex string.
+fn serialize_hex<S: Serializer, const N: usize>(bytes: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&hex::encode(bytes))
 }
 
-/// Deserialises a lowercase hex string into a 32-byte array.
-fn deserialize_bytes32<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
-    let hex_str = String::deserialize(d)?;
-    let bytes = hex::decode(&hex_str)
-        .map_err(|_| D::Error::custom("auditor_pubkey must be a 32-byte hex string"))?;
+/// Deserialises a hex string into an `N`-byte array; `field` names
+/// the attestation field in the error.
+fn deserialize_hex<'de, D: Deserializer<'de>, const N: usize>(
+    d: D,
+    field: &str,
+) -> Result<[u8; N], D::Error> {
+    let bytes = hex::decode(String::deserialize(d)?)
+        .map_err(|_| D::Error::custom(format!("{field} must be a {N}-byte hex string")))?;
     bytes
         .try_into()
-        .map_err(|_| D::Error::custom("expected 32-byte hex string for auditor_pubkey"))
+        .map_err(|_| D::Error::custom(format!("expected {N}-byte hex string for {field}")))
 }
 
-/// Serialises a 64-byte array as a lowercase hex string.
-fn serialize_bytes64<S: Serializer>(bytes: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&hex::encode(bytes))
+fn deserialize_auditor_pubkey<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+    deserialize_hex(d, "auditor_pubkey")
 }
 
-/// Deserialises a lowercase hex string into a 64-byte array.
-fn deserialize_bytes64<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-    let hex_str = String::deserialize(d)?;
-    let bytes = hex::decode(&hex_str)
-        .map_err(|_| D::Error::custom("signature must be a 64-byte hex string"))?;
-    bytes
-        .try_into()
-        .map_err(|_| D::Error::custom("expected 64-byte hex string for signature"))
+fn deserialize_signature<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+    deserialize_hex(d, "signature")
 }
 
 /// Domain tag for the attestation preimage (exact 36-byte constant).
@@ -133,15 +129,14 @@ pub const ATTESTATION_DOMAIN_TAG: &[u8] = b"stellar-agent-toolset-attestation:v1
 ///
 /// ## No `Default`
 ///
-/// `Default` is intentionally NOT derived.  An all-zero attestation is
+/// `ToolsetAttestation` has no `Default`.  An all-zero attestation is
 /// structurally invalid (all-zero pubkey is a degenerate curve point; all-zero
-/// signature would never verify against a real preimage).  Allowing it silently
-/// via `Default` would create a footgun in test code.
+/// signature never verifies against a real preimage).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ToolsetAttestation {
     /// Package name this attestation covers.
     ///
-    /// Must equal the install-time `package` argument after the Step-9 identity
+    /// Must equal the install-time `package` argument after the identity
     /// cross-check.
     pub package: String,
 
@@ -165,13 +160,13 @@ pub struct ToolsetAttestation {
 
     /// Auditor ed25519 public key (raw 32 bytes; serialised as 64-char hex).
     ///
-    /// This is the SINGLE authoritative auditor key — the gate checks trust-set
+    /// This is the SINGLE authoritative auditor key: the gate checks trust-set
     /// membership AND verifies the signature against THESE SAME bytes.
     /// The CLI `--auditor` flag is used only to populate this field when
     /// constructing the struct; it does NOT introduce a second key path.
     #[serde(
-        serialize_with = "serialize_bytes32",
-        deserialize_with = "deserialize_bytes32"
+        serialize_with = "serialize_hex",
+        deserialize_with = "deserialize_auditor_pubkey"
     )]
     pub auditor_pubkey: [u8; 32],
 
@@ -181,8 +176,8 @@ pub struct ToolsetAttestation {
     /// [`build_attestation_preimage`]; verified by
     /// [`verify_attestation_signature`] via `verify_strict`.
     #[serde(
-        serialize_with = "serialize_bytes64",
-        deserialize_with = "deserialize_bytes64"
+        serialize_with = "serialize_hex",
+        deserialize_with = "deserialize_signature"
     )]
     pub signature: [u8; 64],
 }
@@ -194,13 +189,7 @@ pub struct ToolsetAttestation {
 /// and `[REDACTED]` for the signature bytes.
 impl fmt::Debug for ToolsetAttestation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key_str = StrPublicKey::from_payload(&self.auditor_pubkey)
-            .map(|pk| {
-                stellar_agent_core::observability::redact::redact_strkey_first5_last5(
-                    &pk.to_string(),
-                )
-            })
-            .unwrap_or_else(|_| "G...?".to_owned());
+        let key_str = redacted_strkey(&self.auditor_pubkey);
 
         f.debug_struct("ToolsetAttestation")
             .field("package", &self.package)
@@ -214,6 +203,14 @@ impl fmt::Debug for ToolsetAttestation {
             .field("signature", &"[REDACTED]")
             .finish()
     }
+}
+
+/// The ed25519 public key `bytes` as a G-strkey redacted to its first 5 and
+/// last 5 characters.
+pub(crate) fn redacted_strkey(bytes: &[u8; 32]) -> String {
+    stellar_agent_core::observability::redact::redact_strkey_first5_last5(
+        &StrPublicKey(*bytes).to_string(),
+    )
 }
 
 /// Builds the canonical attestation preimage for the given identity tuple.
@@ -238,7 +235,7 @@ impl fmt::Debug for ToolsetAttestation {
 ///
 /// `shasum` MUST be the locally-recomputed hex digest from `crate::hash`.
 /// `caps_joined` is built from the **signature-verified** capability set in the
-/// pin record — never from a re-parse of the on-disk `TOOLSET.md`
+/// pin record, never from a re-parse of the on-disk `TOOLSET.md`
 /// (capability-source invariant).
 ///
 /// Capability tokens are emitted in `Capability` `Ord` order (enum declaration
@@ -250,63 +247,22 @@ pub fn build_attestation_preimage(
     shasum_hex: &str,
     capabilities: &CapabilitySet,
 ) -> Vec<u8> {
-    let package_bytes = package.as_bytes();
-    let version_bytes = version.as_bytes();
-    let shasum_bytes = shasum_hex.as_bytes();
-
     // Emit tokens in Capability Ord order (enum declaration order), comma-joined.
     // `CapabilitySet::iter()` is backed by BTreeSet, yielding the derived Ord order.
     let caps_tokens: Vec<String> = capabilities.iter().map(|c| c.to_string()).collect();
     let caps_joined = caps_tokens.join(",");
-    let caps_bytes = caps_joined.as_bytes();
 
-    let capacity = ATTESTATION_DOMAIN_TAG.len()
-        + 4
-        + package_bytes.len()
-        + 4
-        + version_bytes.len()
-        + 4
-        + shasum_bytes.len()
-        + 4
-        + caps_bytes.len();
-
-    let mut preimage = Vec::with_capacity(capacity);
-
-    preimage.extend_from_slice(ATTESTATION_DOMAIN_TAG);
-
-    // Package name is validated to ≤ 64 ASCII bytes; fits in u32.
-    // Version is validated to ≤ 64 bytes; fits in u32.
-    // Shasum is always 64 ASCII hex chars; fits in u32.
-    // Capability tokens are bounded by the known taxonomy; fits in u32.
-    // Using `as u32` is safe because all lengths are bounded well below u32::MAX
-    // by the validation steps that precede this call.
-    #[allow(clippy::cast_possible_truncation)]
-    let pkg_len = package_bytes.len() as u32;
-    preimage.extend_from_slice(&pkg_len.to_be_bytes());
-    preimage.extend_from_slice(package_bytes);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let ver_len = version_bytes.len() as u32;
-    preimage.extend_from_slice(&ver_len.to_be_bytes());
-    preimage.extend_from_slice(version_bytes);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let sum_len = shasum_bytes.len() as u32;
-    preimage.extend_from_slice(&sum_len.to_be_bytes());
-    preimage.extend_from_slice(shasum_bytes);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let caps_len = caps_bytes.len() as u32;
-    preimage.extend_from_slice(&caps_len.to_be_bytes());
-    preimage.extend_from_slice(caps_bytes);
-
+    let mut preimage = ATTESTATION_DOMAIN_TAG.to_vec();
+    for field in [package, version, shasum_hex, &caps_joined] {
+        push_len_prefixed(&mut preimage, field.as_bytes());
+    }
     preimage
 }
 
 /// Verifies the ed25519 attestation signature inside `attestation`.
 ///
 /// Uses `ed25519_dalek::VerifyingKey::verify_strict` (cofactor-checked,
-/// no small-subgroup / malleable acceptance).  `verify_strict` is mandatory —
+/// no small-subgroup / malleable acceptance).  `verify_strict` is mandatory:
 /// it rejects small-order / malleable signatures.
 ///
 /// Both the membership check and the signature verify use `attestation.auditor_pubkey`
@@ -314,7 +270,7 @@ pub fn build_attestation_preimage(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::AttestationInvalid`] — `auditor_pubkey` is not a valid
+/// - [`ToolsetInstallError::AttestationInvalid`]: `auditor_pubkey` is not a valid
 ///   compressed ed25519 point, or `verify_strict` fails.  The error is opaque
 ///   (no key/sig bytes).
 pub fn verify_attestation_signature(
@@ -349,7 +305,7 @@ pub fn verify_attestation_signature(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::AuditorUntrusted`] — key not in the auditor trust set.
+/// - [`ToolsetInstallError::AuditorUntrusted`]: key not in the auditor trust set.
 pub fn check_auditor_trusted(
     auditor_pubkey_bytes: &[u8; 32],
     auditor_trust_set: &BTreeSet<[u8; 32]>,
@@ -365,17 +321,18 @@ pub fn check_auditor_trusted(
 ///
 /// Uses the same shared file-read prelude as the publisher trust set
 /// (`crate::signature::load_trust_set_file`) but is called with a DISTINCT
-/// path — no fall-back to the publisher `trust.txt` exists.
+/// path; no fall-back to the publisher `trust.txt` exists.
 /// An absent or empty auditor trust set fails closed (`TrustSetEmpty`).
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`] — trust-set file cannot be opened or read.
-/// - [`ToolsetInstallError::TrustSetEmpty`] — file absent or has no entries.
-/// - [`ToolsetInstallError::TrustSetMalformed`] — any entry is malformed or duplicate.
+/// - [`ToolsetInstallError::Io`]: trust-set file cannot be opened or read.
+/// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
+/// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or duplicate.
 pub fn load_auditor_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     // Delegates to the shared file-read helper in signature.rs; the "auditor"
-    // label is used only in the size-cap error message — it never selects a file.
+    // label names the file kind in every `TrustSetMalformed` detail (size cap,
+    // malformed line, duplicate key); it never selects a file.
     crate::signature::load_trust_set_file(path, "auditor")
 }
 
@@ -493,7 +450,7 @@ mod tests {
 
     #[test]
     fn attestation_domain_tag_ne_publisher_domain_tag() {
-        // Direct constant comparison — belts-and-suspenders alongside the preimage test.
+        // Direct constant comparison, belts-and-suspenders alongside the preimage test.
         assert_ne!(
             ATTESTATION_DOMAIN_TAG, DOMAIN_TAG,
             "attestation and publisher domain tags must differ"
@@ -523,7 +480,7 @@ mod tests {
         let caps = parse_capability_value_pub("sign-payment").unwrap();
         let shasum = "a".repeat(64);
         let mut att = make_attestation(&sk, _pk, "my-toolset", "1.0.0", &shasum, &caps);
-        // Swap the pubkey — membership check passes but verify fails.
+        // Swap the pubkey: the signature no longer verifies under it.
         att.auditor_pubkey = pk2;
         let err = verify_attestation_signature(&att, &caps).unwrap_err();
         assert!(
@@ -583,7 +540,7 @@ mod tests {
         let caps_different = CapabilitySet::empty();
         let shasum = "a".repeat(64);
         let att = make_attestation(&sk, pk, "my-toolset", "1.0.0", &shasum, &caps_signed);
-        // Verify with a different cap set — preimage differs → sig invalid.
+        // Verify with a different cap set: preimage differs → sig invalid.
         let err = verify_attestation_signature(&att, &caps_different).unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::AttestationInvalid { .. }),
@@ -704,6 +661,15 @@ mod tests {
         assert!(
             debug_str.contains("[REDACTED]"),
             "Debug must contain [REDACTED] for signature; got: {debug_str}"
+        );
+
+        // The auditor key appears as its first-5-last-5 redacted G-strkey.
+        let strkey = StrPublicKey(pk).to_string();
+        let redacted =
+            stellar_agent_core::observability::redact::redact_strkey_first5_last5(&strkey);
+        assert!(
+            debug_str.contains(&format!("auditor_pubkey: \"{redacted}\"")),
+            "Debug must name the redacted auditor key; got: {debug_str}"
         );
     }
 

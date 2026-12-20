@@ -1,6 +1,6 @@
 //! Attribute argument parsers for the `#[mcp_tool_item(...)]` annotation.
 //!
-//! This module is compile-time only — it lives entirely inside the proc-macro
+//! This module is compile-time only: it lives entirely inside the proc-macro
 //! crate and is not exported.  The runtime registry struct (`McpToolRegistration`)
 //! lives in `stellar_agent_core::policy` so that non-proc-macro crates can
 //! reference it without depending on this proc-macro crate.
@@ -27,20 +27,20 @@ use darling::FromMeta;
 ///
 /// | Field | Type | Description |
 /// |-------|------|-------------|
-/// | `name` | `String` | The registered MCP tool name — must match the sibling `#[tool(name = "...")]`. |
+/// | `name` | `String` | The registered MCP tool name. Must match the sibling `#[tool(name = "...")]`. |
 /// | `destructive_hint` | `bool` | Whether the tool modifies chain state. Must match `#[tool(annotations(destructive_hint = ...))]`. |
 /// | `read_only_hint` | `bool` | Whether the tool is purely read-only. Must match `#[tool(annotations(read_only_hint = ...))]`. |
 /// | `chain_id_required` | `bool` | Whether the tool requires a CAIP-2 `chain_id` argument. |
 #[derive(Debug, FromMeta)]
 pub(crate) struct McpToolItemArgs {
     /// The registered MCP tool name.
-    pub name: String,
+    pub(super) name: String,
     /// Whether the tool carries `destructiveHint: true`.
-    pub destructive_hint: bool,
+    pub(super) destructive_hint: bool,
     /// Whether the tool carries `readOnlyHint: true`.
-    pub read_only_hint: bool,
+    pub(super) read_only_hint: bool,
     /// Whether the tool requires a CAIP-2 `chain_id` argument.
-    pub chain_id_required: bool,
+    pub(super) chain_id_required: bool,
     /// The tool's declared static value shape.
     ///
     /// Optional and back-compatible: when omitted, the tool is classified as
@@ -48,5 +48,5 @@ pub(crate) struct McpToolItemArgs {
     /// values are `"read_only"`, `"moves_value"`, and `"opaque_sign"`; any
     /// other value is a compile-time error raised by `expand_mcp_tool_router`.
     #[darling(default)]
-    pub value_kind: Option<String>,
+    pub(super) value_kind: Option<String>,
 }

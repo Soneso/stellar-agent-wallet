@@ -3,30 +3,30 @@
 //! This is the core security surface for install.  The entry-by-entry safe
 //! extraction wrapper implements all seven controls in order:
 //!
-//! 1. **Type check FIRST** — accept only `Regular` and `Directory`; reject
+//! 1. **Type check FIRST**: accept only `Regular` and `Directory`; reject
 //!    `Symlink`, `Link` (hardlink), `Char`, `Block`, `Fifo`, `Continuous`,
 //!    GNU-sparse, and unknown types BEFORE reading any path or body.
-//! 2. **Path from raw bytes** — `entry.path_bytes()` (PAX/GNU long-name
+//! 2. **Path from raw bytes**: `entry.path_bytes()` (PAX/GNU long-name
 //!    resolved), explicitly UTF-8 decoded; reject non-UTF-8, NUL, control
 //!    bytes, over-long names, or too-many-components.
-//! 3. **Lexical containment** — normalise `.`/`..` in memory; reject absolute,
+//! 3. **Lexical containment**: normalise `.`/`..` in memory; reject absolute,
 //!    any `..` component, root/drive/prefix components, empty, or `.`-only
 //!    paths. NEVER `std::fs::canonicalize` (TOCTOU).
-//! 4. **ASCII-only entry-name gate** — rejects ALL non-ASCII entry names
+//! 4. **ASCII-only entry-name gate**: rejects ALL non-ASCII entry names
 //!    (over-reject, the safe direction).  Additionally, a `BTreeSet` of seen
 //!    entry names normalised to ASCII-lowercase is maintained; any collision →
 //!    `ArchiveDuplicateEntry`.
-//! 5. **No-follow writes** — toolsets root and per-package final dir checked via
+//! 5. **No-follow writes**: toolsets root and per-package final dir checked via
 //!    `symlink_metadata` (no-follow); staging dir is FRESH via
 //!    `TempDir::new_in(toolsets_root)`; extractor creates ONLY directory
 //!    components it creates itself; files created with `create_new`.
-//! 6. **Size bounds** — gzip decoder OUTPUT wrapped in `Read::take(TOTAL_CAP+1)`;
+//! 6. **Size bounds**: gzip decoder OUTPUT wrapped in `Read::take(TOTAL_CAP+1)`;
 //!    per-entry cap on ACTUAL bytes read; entry-count cap.
 //!    Single-member gzip is enforced by using `flate2::bufread::GzDecoder`
 //!    over a `Cursor<&[u8]>` so the cursor position after first-member decode
-//!    is observable; ANY byte remaining after the first member (after stripping
-//!    tar end-of-archive zero padding) → `ArchiveTrailingData`.
-//! 7. **Top-level shape** — exactly one top-level DIRECTORY == `package`; a
+//!    is observable; ANY non-zero byte remaining after the first member
+//!    (trailing zero bytes are tolerated) → `ArchiveTrailingData`.
+//! 7. **Top-level shape**: exactly one top-level DIRECTORY == `package`; a
 //!    top-level regular file or zero entries → `ArchiveBadTopLevel`.
 //!
 //! On full success: atomic `rename` staging→final.
@@ -41,32 +41,31 @@ use tar::EntryType;
 use tempfile::TempDir;
 
 use crate::{
-    MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_NAME_COMPONENTS, MAX_NAME_LEN, MAX_TOTAL_DECOMPRESSED,
-    ToolsetInstallError,
+    INITIAL_READ_BUF_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_NAME_COMPONENTS, MAX_NAME_LEN,
+    MAX_TOTAL_DECOMPRESSED, ToolsetInstallError,
 };
 
 /// Extracts `package_bytes` (a `.tar.gz` buffer) into `staging_dir`.
 ///
 /// The staging directory has been created by the caller inside the toolsets
-/// root.  On success, returns the path to the extracted package directory
-/// inside `staging_dir`.  On failure, the caller is responsible for removing
-/// `staging_dir`.
+/// root.  On success, the package directory is `staging_dir/<package_name>`.
+/// On failure, the caller is responsible for removing `staging_dir`.
 ///
 /// All seven extraction controls are applied in order for each entry.
 ///
 /// # Errors
 ///
 /// Returns any [`ToolsetInstallError`] variant for archive violations.
-pub(crate) fn extract_to_staging(
+fn extract_to_staging(
     package_bytes: &[u8],
     package_name: &str,
     staging_dir: &Path,
-) -> Result<PathBuf, ToolsetInstallError> {
+) -> Result<(), ToolsetInstallError> {
     // Use `flate2::bufread::GzDecoder` over a `Cursor<&[u8]>`.
     // `Cursor<&[u8]>` implements `BufRead`, which is required by the
     // `bufread::` variant.  After decoding the first member, `into_inner()`
     // on the `bufread::GzDecoder` returns the cursor positioned immediately
-    // after the gzip footer — no internal BufReader over-read.  This is the
+    // after the gzip footer, with no internal BufReader over-read.  This is the
     // critical property that makes the trailing-data check functional.
     //
     // `Read::take(TOTAL_CAP + 1)` is applied to the GzDecoder OUTPUT so a
@@ -77,12 +76,6 @@ pub(crate) fn extract_to_staging(
 
     let mut archive = tar::Archive::new(limited_decoder);
 
-    // Disable unsafe path handling from the tar crate — we do our own.
-    archive.set_unpack_xattrs(false);
-    archive.set_preserve_permissions(false);
-    archive.set_preserve_mtime(false);
-    archive.set_overwrite(false);
-
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
     let mut entry_count: usize = 0;
     let mut total_bytes_read: usize = 0;
@@ -91,8 +84,7 @@ pub(crate) fn extract_to_staging(
     let entries = archive.entries().map_err(|_| invalid_tar_header())?;
 
     for entry_result in entries {
-        #[allow(unused_mut)]
-        let mut entry = entry_result.map_err(|_| invalid_tar_header())?;
+        let entry = entry_result.map_err(|_| invalid_tar_header())?;
 
         // ── Step 1: Type check FIRST ─────────────────────────────────────────
         let entry_type = entry.header().entry_type();
@@ -120,14 +112,14 @@ pub(crate) fn extract_to_staging(
 
         // Validate raw bytes for NUL and control characters BEFORE UTF-8 decode.
         for &b in path_bytes.as_ref() {
-            if b == 0 || (b < 0x20 && b != b'/') {
+            if b < 0x20 {
                 return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
                     detail: "entry name contains NUL or control byte".to_owned(),
                 });
             }
         }
 
-        // Explicitly UTF-8 decode (NOT lossy — a lossy decode could mangle a
+        // Explicitly UTF-8 decode (NOT lossy: a lossy decode could mangle a
         // `..` sequence after the traversal check).
         let path_str = std::str::from_utf8(path_bytes.as_ref()).map_err(|_| {
             ToolsetInstallError::ArchiveEntryNameInvalid {
@@ -143,26 +135,19 @@ pub(crate) fn extract_to_staging(
         }
 
         // ── Step 3: Lexical containment ──────────────────────────────────────
-        let normalised = lexical_normalise_and_check(path_str)?;
+        let components = lexical_normalise_and_check(path_str)?;
 
         // Component count cap.
-        let component_count = normalised.components().count();
+        let component_count = components.len();
         if component_count > MAX_NAME_COMPONENTS {
             return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
                 detail: format!("entry has more than {MAX_NAME_COMPONENTS} path components"),
             });
         }
 
-        // Extract the top-level component (first component of the path).
-        let top_component = normalised.components().next().and_then(|c| match c {
-            Component::Normal(s) => s.to_str().map(str::to_owned),
-            _ => None,
-        });
-
-        let top_component =
-            top_component.ok_or_else(|| ToolsetInstallError::ArchiveBadTopLevel {
-                detail: "entry has no valid top-level component".to_owned(),
-            })?;
+        // The top-level component; `lexical_normalise_and_check` never returns
+        // an empty list.
+        let top_component = &components[0];
 
         // Validate / track the top-level directory.
         match &top_level_dir {
@@ -174,22 +159,19 @@ pub(crate) fn extract_to_staging(
                 top_level_dir = Some(top_component.clone());
             }
             Some(expected) => {
-                if &top_component != expected {
+                if top_component != expected {
                     return Err(bad_top_level());
                 }
             }
         }
 
+        let normalised: PathBuf = components.iter().collect();
+
         // ── Step 4: ASCII-only gate + case-collision check ───────────────────
         // Rejects ALL non-ASCII entry names (over-reject; safe direction).
-        let normalised_str =
-            normalised
-                .to_str()
-                .ok_or_else(|| ToolsetInstallError::ArchiveEntryNameInvalid {
-                    detail: "normalised path is not valid UTF-8".to_owned(),
-                })?;
+        let normalised_str = components.join("/");
 
-        if !is_ascii_only_entry_name(normalised_str) {
+        if !normalised_str.is_ascii() {
             return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
                 detail: "entry names must contain only ASCII characters".to_owned(),
             });
@@ -201,20 +183,18 @@ pub(crate) fn extract_to_staging(
             return Err(ToolsetInstallError::ArchiveDuplicateEntry);
         }
 
-        // ── Step 5: Entry count cap ───────────────────────────────────────────
+        // ── Step 6 (size bounds): entry count cap ────────────────────────────
         entry_count += 1;
         if entry_count > MAX_ENTRIES {
             return Err(ToolsetInstallError::ArchiveTooManyEntries { cap: MAX_ENTRIES });
         }
 
-        // ── Step 6: No-follow writes ──────────────────────────────────────────
-        // Check top-level shape: the top-level entry must be a Directory.
-        // A regular file at the top level is rejected immediately.
-        let component_count_check = normalised.components().count();
-        if component_count_check == 1 && entry_type == EntryType::Regular {
+        // ── Step 7 (top-level shape): no regular file at the top level ───────
+        if component_count == 1 && entry_type == EntryType::Regular {
             return Err(bad_top_level());
         }
 
+        // ── Step 5: No-follow writes ──────────────────────────────────────────
         let dest_path = staging_dir.join(&normalised);
 
         match entry_type {
@@ -228,9 +208,9 @@ pub(crate) fn extract_to_staging(
                     std::fs::create_dir_all(parent).map_err(ToolsetInstallError::from_io)?;
                 }
 
-                // ── Per-entry size cap ────────────────────────────────────────
+                // ── Step 6 (size bounds): per-entry size cap ─────────────────
                 // Read up to MAX_ENTRY_BYTES + 1 to detect over-size entries.
-                let mut entry_buf = Vec::with_capacity(64 * 1024);
+                let mut entry_buf = Vec::with_capacity(INITIAL_READ_BUF_BYTES);
                 let bytes_read = entry
                     .take((MAX_ENTRY_BYTES as u64) + 1)
                     .read_to_end(&mut entry_buf)
@@ -265,7 +245,7 @@ pub(crate) fn extract_to_staging(
         }
     }
 
-    // ── Step 7: Top-level shape check (zero-entry) ───────────────────────────
+    // ── Step 7 (top-level shape): zero entries ───────────────────────────────
     if top_level_dir.is_none() {
         return Err(ToolsetInstallError::ArchiveBadTopLevel {
             detail: "archive is empty (zero entries)".to_owned(),
@@ -279,21 +259,18 @@ pub(crate) fn extract_to_staging(
     // We accomplish this with a SECOND, independent decode pass using
     // `flate2::bufread::GzDecoder` over a fresh `Cursor<&[u8]>`.  The
     // `bufread::` variant exposes `into_inner()` which returns the `Cursor`
-    // at its EXACT position after the gzip footer — no internal BufReader
+    // at its EXACT position after the gzip footer, with no internal BufReader
     // over-read (unlike `read::GzDecoder` which wraps an internal
     // `crate::bufreader::BufReader<R>` and can pre-fill 8 KiB, making
     // `into_inner()` return an empty slice regardless of trailing bytes).
     //
-    // After decoding, the cursor remainder (minus any trailing zero-padding
-    // from the tar end-of-archive blocks) must be empty.  Any non-zero byte
+    // After decoding, the cursor remainder (minus any trailing zero bytes,
+    // which are tolerated) must be empty.  Any non-zero byte
     // → `ArchiveTrailingData`.
     //
     // The decompression-bomb limit is re-applied here to avoid re-expanding
     // a bomb during the verification pass.
-    check_no_trailing_gzip_data(package_bytes)?;
-
-    let extracted_pkg_dir = staging_dir.join(package_name);
-    Ok(extracted_pkg_dir)
+    check_no_trailing_gzip_data(package_bytes)
 }
 
 /// Performs the full extract-to-staging-then-rename flow atomically.
@@ -308,7 +285,7 @@ pub(crate) fn extract_to_staging(
 /// # Errors
 ///
 /// Returns any [`ToolsetInstallError`] from extraction or filesystem operations.
-pub(crate) fn extract_and_move(
+pub(crate) fn extract_to_new_staging(
     package_bytes: &[u8],
     package_name: &str,
     toolsets_root: &Path,
@@ -324,7 +301,7 @@ pub(crate) fn extract_and_move(
     let result = extract_to_staging(package_bytes, package_name, staging.path());
 
     match result {
-        Ok(_) => Ok(staging),
+        Ok(()) => Ok(staging),
         Err(e) => {
             // Remove staging on any failure (no partial install).
             // Best-effort; ignore cleanup error.
@@ -371,46 +348,28 @@ fn bad_top_level() -> ToolsetInstallError {
     }
 }
 
-/// Normalises a path string lexically, rejecting traversal attempts.
+/// Normalises a path string lexically into its non-empty list of components,
+/// rejecting traversal attempts.
 ///
-/// - Strips leading `./` prefix if present.
+/// - Drops `.` components (a leading `./` prefix included).
 /// - Rejects: absolute paths, any `..` component, root/drive/prefix
 ///   components, empty, or `.`-only paths.
 /// - NEVER calls `std::fs::canonicalize` (TOCTOU).
-fn lexical_normalise_and_check(path_str: &str) -> Result<PathBuf, ToolsetInstallError> {
+fn lexical_normalise_and_check(path_str: &str) -> Result<Vec<String>, ToolsetInstallError> {
     if path_str.is_empty() {
         return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
             detail: "empty entry name".to_owned(),
         });
     }
 
-    let path = Path::new(path_str);
-    let mut components: Vec<&str> = Vec::new();
+    let mut components = Vec::new();
 
-    for component in path.components() {
+    for component in Path::new(path_str).components() {
         match component {
-            Component::Normal(s) => {
-                let s_str =
-                    s.to_str()
-                        .ok_or_else(|| ToolsetInstallError::ArchiveEntryNameInvalid {
-                            detail: "entry name component is not valid UTF-8".to_owned(),
-                        })?;
-
-                if s_str.is_empty() {
-                    return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
-                        detail: "empty path component".to_owned(),
-                    });
-                }
-
-                components.push(s_str);
-            }
-            Component::CurDir => {
-                // Skip `.` components (equivalent to empty).
-                if components.is_empty() {
-                    // Leading `./` — skip.
-                    continue;
-                }
-            }
+            // `path_str` is valid UTF-8, so the conversion is exact, and
+            // `Path::components` never yields an empty `Normal` component.
+            Component::Normal(s) => components.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
             Component::ParentDir => {
                 return Err(ToolsetInstallError::ArchivePathTraversal);
             }
@@ -426,12 +385,7 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<PathBuf, ToolsetInstall
         });
     }
 
-    // Rebuild as a clean relative PathBuf.
-    let mut result = PathBuf::new();
-    for c in &components {
-        result.push(c);
-    }
-    Ok(result)
+    Ok(components)
 }
 
 /// Verifies that `data` contains exactly one gzip member with no trailing
@@ -442,7 +396,7 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<PathBuf, ToolsetInstall
 /// `flate2::read::GzDecoder` wraps an internal `crate::bufreader::BufReader<R>`
 /// which pre-fills up to 8 KiB on the first `fill_buf()` call.  After
 /// `into_inner()` the over-read bytes are silently discarded, so the returned
-/// `&[u8]` slice is empty even when trailing bytes remain — making multi-member
+/// `&[u8]` slice is empty even when trailing bytes remain, making multi-member
 /// detection impossible via the `read::` variant.
 ///
 /// `flate2::bufread::GzDecoder<BufRead>` has no such pre-fill: `into_inner()`
@@ -453,10 +407,10 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<PathBuf, ToolsetInstall
 ///
 /// ## What is rejected
 ///
-/// After the first member, the cursor remainder (minus tar end-of-archive
-/// zero-padding) must be empty.  ANY remaining non-zero byte — whether it
-/// starts with the gzip magic `1f 8b` (multi-member) or is arbitrary
-/// garbage — triggers `ArchiveTrailingData`.
+/// After the first member, the cursor remainder (minus trailing zero bytes,
+/// which are tolerated) must be empty.  ANY remaining non-zero byte, whether
+/// it starts with the gzip magic `1f 8b` (multi-member) or is arbitrary
+/// garbage, triggers `ArchiveTrailingData`.
 ///
 /// ## Decompression-bomb guard
 ///
@@ -469,7 +423,7 @@ fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
 
     // `bufread::GzDecoder` stops at the end of the FIRST gzip member.
     // `into_inner()` returns the cursor at the position immediately after
-    // the gzip footer — no over-read, no internal buffer to drain.
+    // the gzip footer, with no over-read and no internal buffer to drain.
     let mut decoder = GzDecoder::new(cursor);
 
     // Consume decompressed output up to the bomb limit (discard; we only
@@ -482,9 +436,8 @@ fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
     let cursor_after = decoder.into_inner();
     let remaining = &cursor_after.get_ref()[cursor_after.position() as usize..];
 
-    // Strip tar end-of-archive padding: trim trailing zero bytes.
-    // A well-formed tar appends two 512-byte zero blocks; any zero padding
-    // here is benign.  We strip from the right to find the last non-zero byte.
+    // Trailing zero bytes after the gzip member are tolerated: strip them
+    // from the right to find the last non-zero byte.
     let remaining_non_zero = remaining
         .iter()
         .rposition(|&b| b != 0)
@@ -495,16 +448,6 @@ fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
     }
 
     Ok(())
-}
-
-/// Returns `true` if `s` contains only ASCII characters.
-///
-/// An ASCII-only gate is used for entry-name validation (over-reject,
-/// the safe direction).  Full Unicode NFC + case-fold normalisation is
-/// not yet implemented; `str::is_ascii()` from the standard library covers
-/// the over-reject requirement without new dependencies.
-fn is_ascii_only_entry_name(s: &str) -> bool {
-    s.is_ascii()
 }
 
 #[cfg(test)]
@@ -574,7 +517,7 @@ mod tests {
         // Add the entry with the requested type.
         let mut entry_header = tar::Header::new_gnu();
         entry_header.set_entry_type(entry_type);
-        // Hardlinks need a symlink name to be set; for others just set size=0.
+        // Every requested type gets size 0 and no link name.
         entry_header.set_size(0);
         entry_header.set_mode(0o644);
         if entry_name.len() < 100 {
@@ -592,7 +535,7 @@ mod tests {
 
     fn extract_to_temp(bytes: &[u8], package_name: &str) -> Result<(), ToolsetInstallError> {
         let staging = tempfile::TempDir::new().unwrap();
-        extract_to_staging(bytes, package_name, staging.path()).map(|_| ())
+        extract_to_staging(bytes, package_name, staging.path())
     }
 
     #[test]
@@ -702,7 +645,7 @@ mod tests {
         dir_header.set_cksum();
         ar.append(&dir_header, &[][..]).unwrap();
 
-        // tar::Builder::append_file with a long path generates PAX headers automatically.
+        // tar::Builder::append_data with a long path generates PAX headers automatically.
         let mut fh = tar::Header::new_gnu();
         fh.set_entry_type(tar::EntryType::Regular);
         fh.set_size(0);
@@ -774,39 +717,40 @@ mod tests {
 
     #[test]
     fn non_ascii_entry_name_in_archive_rejected() {
-        // Entry name contains a non-ASCII character via PAX long-name extension.
-        use std::io::Write as _;
-        let package_name = "my-toolset";
-        // PAX headers allow arbitrary UTF-8; "café" contains non-ASCII.
-        let entry_name = format!("{package_name}/caf\u{00E9}.txt");
-
-        let mut ar = tar::Builder::new(Vec::new());
-
-        let mut dir_header = tar::Header::new_gnu();
-        dir_header.set_entry_type(tar::EntryType::Directory);
-        dir_header.set_path(format!("{package_name}/")).unwrap();
-        dir_header.set_size(0);
-        dir_header.set_mode(0o755);
-        dir_header.set_cksum();
-        ar.append(&dir_header, &[][..]).unwrap();
-
-        let mut fh = tar::Header::new_gnu();
-        fh.set_entry_type(tar::EntryType::Regular);
-        fh.set_size(0);
-        fh.set_mode(0o644);
-        fh.set_cksum();
-        ar.append_data(&mut fh, &entry_name, &[][..]).unwrap();
-
-        let tar_bytes = ar.into_inner().unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(&tar_bytes).unwrap();
-        let gz_bytes = gz.finish().unwrap();
-
-        let err = extract_to_temp(&gz_bytes, package_name).unwrap_err();
-        assert!(
-            matches!(err, ToolsetInstallError::ArchiveEntryNameInvalid { .. }),
-            "expected ArchiveEntryNameInvalid for non-ASCII name, got: {err:?}"
-        );
+        for (package, path) in [
+            ("my-toolset", "my-toolset/TOOLSET.md"),
+            ("a-b-c", "a-b-c"),
+            ("toolset123", "toolset123/references/file.txt"),
+        ] {
+            let kind = if package == path {
+                tar::EntryType::Directory
+            } else {
+                tar::EntryType::Regular
+            };
+            // The helper already emits the package directory.
+            let bytes = build_tar_gz_with_entry_type(package, path, kind);
+            let result = extract_to_temp(&bytes, package);
+            if package == path {
+                assert!(matches!(
+                    result,
+                    Err(ToolsetInstallError::ArchiveDuplicateEntry)
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+        for path in [
+            "my-toolset/caf\u{00E9}",
+            "my-toolset/caf\u{0065}\u{0301}",
+            "my-toolset/\u{4e2d}\u{6587}.txt",
+        ] {
+            let bytes = build_tar_gz_with_entry_type("my-toolset", path, tar::EntryType::Regular);
+            let err = extract_to_temp(&bytes, "my-toolset").unwrap_err();
+            assert!(
+                matches!(err, ToolsetInstallError::ArchiveEntryNameInvalid { .. }),
+                "{path}: {err:?}"
+            );
+        }
     }
 
     // ── archive: per-entry size cap ───────────────────────────────────────────
@@ -856,13 +800,13 @@ mod tests {
     #[test]
     fn normal_path_accepted() {
         let p = lexical_normalise_and_check("my-toolset/TOOLSET.md").unwrap();
-        assert_eq!(p, PathBuf::from("my-toolset/TOOLSET.md"));
+        assert_eq!(p, ["my-toolset", "TOOLSET.md"]);
     }
 
     #[test]
     fn leading_dotslash_stripped() {
         let p = lexical_normalise_and_check("./my-toolset/TOOLSET.md").unwrap();
-        assert_eq!(p, PathBuf::from("my-toolset/TOOLSET.md"));
+        assert_eq!(p, ["my-toolset", "TOOLSET.md"]);
     }
 
     #[test]
@@ -901,23 +845,6 @@ mod tests {
             matches!(err, ToolsetInstallError::ArchiveEntryNameInvalid { .. }),
             "expected ArchiveEntryNameInvalid, got: {err:?}"
         );
-    }
-
-    // ── is_ascii_only_entry_name ──────────────────────────────────────────────
-
-    #[test]
-    fn ascii_entry_names_pass() {
-        assert!(is_ascii_only_entry_name("my-toolset/TOOLSET.md"));
-        assert!(is_ascii_only_entry_name("a-b-c"));
-        assert!(is_ascii_only_entry_name("toolset123/references/file.txt"));
-    }
-
-    #[test]
-    fn non_ascii_entry_names_rejected() {
-        // Non-ASCII characters are rejected (over-reject, safe direction).
-        assert!(!is_ascii_only_entry_name("caf\u{00E9}")); // café with precomposed é
-        assert!(!is_ascii_only_entry_name("caf\u{0065}\u{0301}")); // café with combining accent
-        assert!(!is_ascii_only_entry_name("my-toolset/\u{4e2d}\u{6587}.txt")); // Chinese chars
     }
 
     // ── check_no_trailing_gzip_data ───────────────────────────────────────────

@@ -3,25 +3,24 @@
 //! # What this module does
 //!
 //! Provides the registration and routing types by which a DeFi adapter exposes
-//! a verb (`lend`, `trade`, `vault`, `bridge`) to the existing MCP/CLI
+//! a verb (`vault`, `trade`) to the existing MCP/CLI
 //! dispatch, and enforces that the submit hand-off is reachable ONLY through a
 //! capability witness.
 //!
-//! # Authorisation invariant (structural, not convention)
+//! # Authorization invariant (structural, not convention)
 //!
 //! The [`SubmitWitness`] type is constructible ONLY by [`dispatch_gate`] from a
-//! `GateOutcome::Allow` result.  An adapter that did not call `dispatch_gate`
-//! has no `SubmitWitness` to hand to `submit` — the code does not compile.
+//! `GateOutcome::Allow` result. An adapter that did not call `dispatch_gate`
+//! has no `SubmitWitness` to hand to `submit`; the code does not compile.
 //! Skip-the-gate is **unrepresentable**, not merely discouraged.
 //!
-//! This structural guarantee is the substrate foundation that five adapter
-//! crates inherit; it is verified end-to-end by the test-only mock adapter
-//! including the negative branch (a `RequireApproval` verdict does NOT produce
-//! a witness and therefore cannot reach `submit`).
+//! This structural guarantee is the substrate foundation that DeFi adapter
+//! crates inherit, and it is exercised end-to-end by the test-only mock
+//! adapter.
 //!
 //! # Live verbs
 //!
-//! The registry contains exactly `{"lend", "vault", "trade", "bridge"}`.
+//! The registry contains exactly `{"vault", "trade"}`.
 //!
 //! # `#[must_use]` discipline
 //!
@@ -29,23 +28,23 @@
 //! `#[must_use]` capability-witness discipline used at the MCP commit handler.
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SubmitWitness — capability witness
+// SubmitWitness (capability witness)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Capability witness for the DeFi submit hand-off.
 ///
 /// A `SubmitWitness` is constructible **only** by [`dispatch_gate`] from a
-/// `GateOutcome::Allow` result.  Holding a `SubmitWitness` proves that
+/// `GateOutcome::Allow` result. Holding a `SubmitWitness` proves that
 /// `dispatch_gate` ran and returned `Allow` for the current request.
 ///
 /// An adapter that did not call `dispatch_gate` has no `SubmitWitness` to pass
-/// to [`crate::adapter::DefiAdapter::submit`] — the code does not compile.
-/// Skip-the-gate is structurally unrepresentable.
+/// to [`crate::adapter::DefiAdapter::submit`], because the code does not
+/// compile. Skip-the-gate is structurally unrepresentable.
 ///
 /// # Security
 ///
 /// This type is the DeFi analogue of the capability witness that must be
-/// passed through the MCP commit handler before signing.  The `#[must_use]`
+/// passed through the MCP commit handler before signing. The `#[must_use]`
 /// attribute mirrors the capability-witness discipline used at the MCP commit
 /// handler so that a dropped witness becomes a compile-time warning.
 ///
@@ -60,9 +59,7 @@
 #[derive(Debug)]
 pub struct SubmitWitness {
     /// Request ID that matches the originating gate call, for tracing.
-    pub(crate) request_id: String,
-    /// Verb that was gated, for logging.
-    pub(crate) verb: &'static str,
+    request_id: String,
 }
 
 impl SubmitWitness {
@@ -71,36 +68,20 @@ impl SubmitWitness {
     pub fn request_id(&self) -> &str {
         &self.request_id
     }
-
-    /// Returns the verb this witness was issued for.
-    #[must_use]
-    pub fn verb(&self) -> &'static str {
-        self.verb
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GateOutcome — output of dispatch_gate
+// GateOutcome (output of dispatch_gate)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Outcome returned by [`dispatch_gate`].
 ///
 /// `Allow` carries a [`SubmitWitness`] that proves the gate ran.
-/// `RequireApproval` yields no witness; single-shot verbs must fail-closed via
-/// [`require_approval_error`].
-///
-/// `#[non_exhaustive]`: the `RequireApproval` variant and any future variants
-/// are the reserved seam for policy wiring that lands with the first concrete
-/// adapter.  `dispatch_gate` itself currently returns only `Allow` or
-/// `Err(GateError::UnknownVerb)`.
 #[must_use]
 #[derive(Debug)]
 pub enum GateOutcome {
     /// The gate passed; the witness is ready to hand to `submit`.
     Allow(SubmitWitness),
-    /// Policy engine returned `RequireApproval`; the adapter must NOT proceed
-    /// to submit.  Single-shot verbs fail-closed via [`require_approval_error`].
-    RequireApproval,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -110,26 +91,17 @@ pub enum GateOutcome {
 /// The DeFi dispatch gate: validates a verb request and produces a
 /// [`GateOutcome`].
 ///
-/// Performs a verb-registry check only.  When the verb is registered, returns
-/// `GateOutcome::Allow(SubmitWitness { … })`.  Policy evaluation and the
-/// `RequireApproval` / `PolicyError` paths are the reserved seam for the first
-/// concrete adapter that wires the policy engine.
-///
-/// Callers MUST handle `RequireApproval` by returning [`require_approval_error`]
-/// (the fail-closed rule for single-shot DeFi verbs).
+/// Performs a verb-registry check. When the verb is registered, returns
+/// `GateOutcome::Allow(SubmitWitness { … })`.
 ///
 /// # Errors
 ///
-/// - [`GateError::UnknownVerb`] — `verb` is not in the live-verb registry.
-///
-/// `GateError::PolicyError` is reserved for the policy-engine wiring that
-/// lands with the first concrete adapter; this function does not currently
-/// construct it.
+/// - [`GateError::UnknownVerb`]: `verb` is not in the live-verb registry.
 ///
 /// # Security
 ///
 /// The `SubmitWitness` inside `GateOutcome::Allow` can only be constructed
-/// here.  An adapter that skips this call has no witness to pass to
+/// here. An adapter that skips this call has no witness to pass to
 /// `DefiAdapter::submit`.
 pub fn dispatch_gate(
     verb: &'static str,
@@ -144,7 +116,6 @@ pub fn dispatch_gate(
 
     Ok(GateOutcome::Allow(SubmitWitness {
         request_id: request_id.into(),
-        verb,
     }))
 }
 
@@ -159,42 +130,9 @@ pub enum GateError {
     /// No adapter registered for the requested verb.
     #[error("no DeFi adapter registered for verb '{verb}'")]
     UnknownVerb {
-        /// The unrecognised verb string.
+        /// The unrecognized verb string.
         verb: String,
     },
-    /// The policy evaluation step returned an error.
-    ///
-    /// Reserved for the policy-engine wiring that lands with the first concrete
-    /// adapter.  `dispatch_gate` does not currently construct this variant.
-    #[error("DeFi dispatch gate error: {reason}")]
-    PolicyError {
-        /// Non-sensitive reason string.
-        reason: String,
-    },
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// require_approval_error — fail-closed error for RequireApproval
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns a non-sensitive error string for a `GateOutcome::RequireApproval`
-/// verdict on a DeFi verb.
-///
-/// DeFi adapters are single-shot sign tools and therefore cannot honour the
-/// two-phase approval flow.  When the gate returns `RequireApproval`, the
-/// adapter MUST return this error rather than silently proceeding to sign.
-/// This mirrors the single-shot `RequireApproval` fail-closed rule used at
-/// the MCP commit handler.
-///
-/// # Panics
-///
-/// Never panics.
-#[must_use]
-pub fn require_approval_error() -> String {
-    "policy.approval_required: DeFi verb requires approval before signing; \
-     configure a policy that allows this operation without approval or use \
-     a two-phase tool"
-        .to_owned()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -203,12 +141,11 @@ pub fn require_approval_error() -> String {
 
 /// Returns the set of live verb identifiers registered by `stellar-agent-defi`.
 ///
-/// The registry contains exactly `{"lend", "vault", "trade", "bridge"}`,
-/// representing the DeFindex vault adapter, the
-/// Soroswap DEX swap adapter, and the Axelar ITS bridge adapter respectively.
+/// The registry contains exactly `{"vault", "trade"}`, representing the
+/// DeFindex vault adapter and the Soroswap DEX swap adapter.
 #[must_use]
-pub fn live_verb_registry() -> &'static [&'static str] {
-    &["lend", "vault", "trade", "bridge"]
+fn live_verb_registry() -> &'static [&'static str] {
+    &["vault", "trade"]
 }
 
 /// Asserts that the live-verb set equals `expected`.
@@ -248,37 +185,21 @@ pub mod mock {
     //! and is NEVER compiled into release binaries unless the `test-helpers`
     //! feature is explicitly enabled (which the production dep edges never do).
     //!
-    //! The mock adapter covers:
-    //! - The happy path: a verb that gates and reaches submit with a witness.
-    //! - The negative path: a `RequireApproval` verdict does NOT route to submit.
+    //! The mock adapter covers the happy path: a verb that gates and reaches
+    //! submit with a witness.
 
     use crate::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
-    use crate::dispatch::{GateOutcome, SubmitWitness, dispatch_gate, require_approval_error};
+    use crate::dispatch::SubmitWitness;
 
     /// A minimal mock adapter for testing the dispatch seam.
-    ///
-    /// `should_require_approval = true` simulates a RequireApproval verdict.
     #[derive(Debug)]
-    pub struct MockDefiAdapter {
-        /// Whether this mock should simulate a RequireApproval verdict.
-        pub should_require_approval: bool,
-    }
+    pub struct MockDefiAdapter;
 
     impl MockDefiAdapter {
-        /// Constructs a mock adapter that returns Allow.
+        /// Constructs a mock adapter.
         #[must_use]
         pub fn new_allow() -> Self {
-            Self {
-                should_require_approval: false,
-            }
-        }
-
-        /// Constructs a mock adapter that returns RequireApproval.
-        #[must_use]
-        pub fn new_require_approval() -> Self {
-            Self {
-                should_require_approval: true,
-            }
+            Self
         }
     }
 
@@ -286,10 +207,6 @@ pub mod mock {
     impl DefiAdapter for MockDefiAdapter {
         fn verb(&self) -> &'static str {
             "mock_verb"
-        }
-
-        fn criterion_kinds(&self) -> &'static [&'static str] {
-            &[]
         }
 
         async fn preview(
@@ -331,52 +248,17 @@ pub mod mock {
         request_id: &str,
     ) -> Result<(), String> {
         // Direct `SubmitWitness` construction is the test-helpers escape hatch
-        // that allows exercising the dispatch seam end-to-end before any live
-        // verb exists in the registry for this verb name.  Production code
-        // cannot reach this path because (a) `SubmitWitness.request_id` / `verb`
-        // are `pub(crate)` fields, so external crates cannot construct this struct
-        // except through this `test-helpers`-gated module, and (b) the
+        // that allows exercising the dispatch seam end-to-end without a live
+        // verb in the registry for this verb name. Production code cannot reach
+        // this path because `SubmitWitness.request_id` is `pub(crate)` and the
         // `test-helpers` feature is never enabled on a non-dev dep edge.
         let witness = SubmitWitness {
             request_id: request_id.to_owned(),
-            verb: adapter.verb(),
         };
         adapter
             .submit(&(), ctx, witness)
             .await
             .map_err(|e| e.to_string())
-    }
-
-    /// Exercises the negative branch: a RequireApproval adapter must NOT submit.
-    ///
-    /// Returns the fail-closed error string that `require_approval_error` produces.
-    pub async fn exercise_seam_require_approval(
-        adapter: &MockDefiAdapter,
-        ctx: &DefiAdapterCtx<'_>,
-        request_id: &'static str,
-    ) -> String {
-        // Simulate the gate returning RequireApproval.
-        let outcome: GateOutcome = if adapter.should_require_approval {
-            GateOutcome::RequireApproval
-        } else {
-            // Should not happen in the negative test, but handle gracefully.
-            dispatch_gate(adapter.verb(), request_id).unwrap_or(GateOutcome::RequireApproval)
-        };
-
-        match outcome {
-            GateOutcome::Allow(witness) => {
-                // This branch MUST NOT be reached in the negative test.
-                // Submit anyway so the test can detect the invariant violation.
-                let _ = adapter.submit(&(), ctx, witness).await;
-                "ERROR: reached submit on RequireApproval path".to_owned()
-            }
-            GateOutcome::RequireApproval => {
-                // Correct path: return the fail-closed error string.
-                // The adapter has NO witness to pass to submit — it cannot call submit.
-                let _ = ctx; // not used; no submit happens
-                require_approval_error()
-            }
-        }
     }
 }
 
@@ -414,20 +296,11 @@ mod tests {
         StellarRpcClient::new("https://soroban-testnet.stellar.org").expect("valid URL")
     }
 
-    // ── Live-verb registry contains exactly {"lend","vault","trade","bridge"} ──
+    // ── Live-verb registry contains exactly {"vault","trade"} ─────────────
 
     #[test]
-    fn live_verbs_registered_are_lend_vault_trade_bridge() {
-        assert_live_verbs_eq(&["lend", "vault", "trade", "bridge"]);
-    }
-
-    #[test]
-    fn live_verb_registry_contains_lend() {
-        assert!(
-            live_verb_registry().contains(&"lend"),
-            "expected 'lend' in live_verb_registry; got {:?}",
-            live_verb_registry()
-        );
+    fn live_verbs_registered_are_vault_trade() {
+        assert_live_verbs_eq(&["vault", "trade"]);
     }
 
     #[test]
@@ -443,32 +316,23 @@ mod tests {
 
     #[test]
     fn dispatch_gate_unknown_verb_returns_error() {
-        let result = dispatch_gate("unknown_verb_xyz", "req-1");
-        assert!(
-            matches!(result, Err(GateError::UnknownVerb { .. })),
-            "expected UnknownVerb for unregistered verb; got {result:?}"
-        );
-    }
-
-    // ── bridge verb returns Allow ─────────────────────────────────────────
-
-    #[test]
-    fn dispatch_gate_bridge_returns_allow() {
-        let result = dispatch_gate("bridge", "req-bridge-1");
-        assert!(
-            matches!(result, Ok(GateOutcome::Allow(_))),
-            "expected Allow for 'bridge'; got {result:?}"
-        );
+        for verb in ["unknown_verb_xyz", "lend", "bridge"] {
+            let result = dispatch_gate(verb, "req-1");
+            assert!(
+                matches!(result, Err(GateError::UnknownVerb { .. })),
+                "expected UnknownVerb for unregistered verb '{verb}'; got {result:?}"
+            );
+        }
     }
 
     // ── Known verbs return Allow ──────────────────────────────────────────
 
     #[test]
-    fn dispatch_gate_lend_returns_allow() {
-        let result = dispatch_gate("lend", "req-lend-1");
+    fn dispatch_gate_vault_returns_allow() {
+        let result = dispatch_gate("vault", "req-vault-1");
         assert!(
             matches!(result, Ok(GateOutcome::Allow(_))),
-            "expected Allow for 'lend'; got {result:?}"
+            "expected Allow for 'vault'; got {result:?}"
         );
     }
 
@@ -488,7 +352,7 @@ mod tests {
     /// (or by the test-helpers mock shim).
     ///
     /// In production code (non-test, non-test-helpers), there is no public
-    /// constructor for `SubmitWitness` outside this module.  The `pub(crate)`
+    /// constructor for `SubmitWitness` outside this module. The `pub(crate)`
     /// field access pattern ensures this.
     ///
     /// This test verifies the type-level intent by confirming that a witness
@@ -498,10 +362,8 @@ mod tests {
         // Directly construct for test purposes (test-helpers gate).
         let witness = SubmitWitness {
             request_id: "test-request-42".to_owned(),
-            verb: "mock_supply",
         };
         assert_eq!(witness.request_id(), "test-request-42");
-        assert_eq!(witness.verb(), "mock_supply");
     }
 
     // ── Mock adapter end-to-end: happy path ──────────────────────────────
@@ -511,38 +373,10 @@ mod tests {
         let adapter = mock::MockDefiAdapter::new_allow();
         let pin = test_pin();
         let rpc = test_rpc();
-        let ctx = crate::adapter::DefiAdapterCtx::new("default", &pin, &rpc);
+        let ctx = crate::adapter::DefiAdapterCtx::new_with_submit_ctx(
+            &pin, &rpc, None, None, None, None, None,
+        );
         let result = mock::exercise_seam_allow(&adapter, &ctx, "req-allow-1").await;
         assert!(result.is_ok(), "allow path must succeed; got {result:?}");
-    }
-
-    // ── Mock adapter end-to-end: negative branch ──────────────────────────
-
-    /// The negative branch: a verb evaluating to RequireApproval does NOT route
-    /// to submit.  This is the load-bearing fail-closed test.
-    #[tokio::test]
-    async fn mock_adapter_require_approval_does_not_submit() {
-        let adapter = mock::MockDefiAdapter::new_require_approval();
-        let pin = test_pin();
-        let rpc = test_rpc();
-        let ctx = crate::adapter::DefiAdapterCtx::new("default", &pin, &rpc);
-        let result = mock::exercise_seam_require_approval(&adapter, &ctx, "req-deny-1").await;
-        // Must return the fail-closed error string, not the submit-success result.
-        assert!(
-            result.contains("approval_required"),
-            "RequireApproval must produce fail-closed error; got '{result}'"
-        );
-        assert!(
-            !result.starts_with("ERROR:"),
-            "submit must NOT be called on RequireApproval path; got '{result}'"
-        );
-    }
-
-    // ── require_approval_error contains policy.approval_required ─────────
-
-    #[test]
-    fn require_approval_error_is_non_empty_and_typed() {
-        let err = require_approval_error();
-        assert!(err.contains("policy.approval_required"));
     }
 }

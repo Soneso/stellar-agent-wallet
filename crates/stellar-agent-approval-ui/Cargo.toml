@@ -51,9 +51,6 @@ hex = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 
-# P-256 point validation of the credential key an enrollment registers.
-p256 = { workspace = true }
-
 # JSON response bodies and the pending.json shape. The redacted view types are
 # serialised through their own `Serialize` impls in `stellar-agent-core`; this
 # crate only needs the `serde_json` value/serialiser surface.
@@ -83,6 +80,8 @@ uuid = { workspace = true }
 rustls = { workspace = true, optional = true, features = ["ring", "std", "tls12"] }
 tokio-rustls = { workspace = true, optional = true, features = ["ring", "tls12"] }
 rustls-pki-types = { workspace = true, optional = true, features = ["std"] }
+# The software registrar's P-256 key in `operator_enroll::test_support`.
+p256 = { workspace = true, optional = true }
 
 [features]
 # Exposes `operator_enroll::test_support`: a software registrar producing real
@@ -97,10 +96,13 @@ test-helpers = [
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:rustls-pki-types",
+    "dep:p256",
 ]
 
 [dev-dependencies]
 stellar-agent-loopback-http = { workspace = true, features = ["test-helpers"] }
+# The software registrar's P-256 key in the unit tests.
+p256 = { workspace = true }
 # ServiceExt::oneshot for in-process router tests.
 tower = { workspace = true }
 # Temporary directories for store/keyring test isolation.

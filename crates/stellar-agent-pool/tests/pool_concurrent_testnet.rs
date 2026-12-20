@@ -439,11 +439,12 @@ mod live {
         }
 
         // Pool must be fully free after all submissions.
-        assert_eq!(
-            pool.free_count(),
-            POOL_SIZE,
-            "pool must be fully free after all submissions"
-        );
+        let _leases: Vec<_> = (0..POOL_SIZE)
+            .map(|_| {
+                pool.acquire()
+                    .expect("channel must be free after all submissions")
+            })
+            .collect();
 
         eprintln!(
             "CONCURRENT TESTNET PASSED: {total_success} successful pooled submissions, \

@@ -27,14 +27,12 @@
 //! # Override semantics
 //!
 //! When `override_upgradable = true` (and the vault is NOT self-managed), the
-//! criterion emits the `vault.upgradable_override` audit event
-//! (EMIT-THEN-RETURN, mirroring the `oracle.staleness_overridden` pattern at
-//! `stellar-agent-defi::oracle_staleness`) and returns `Ok(())`.
+//! criterion emits the `vault.upgradable_override` audit event and returns `Ok(())`.
 //!
 //! # Fail-closed
 //!
 //! Absent flag = upgradable:true (the contract defaults the missing flag to
-//! `true` via `.unwrap_or(true)`) — this criterion aligns: absent = REFUSE
+//! `true` via `.unwrap_or(true)`). This criterion aligns: absent = REFUSE
 //! (unless self-managed or override is set).
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -61,29 +59,6 @@ impl std::fmt::Display for UpgradableDenialReason {
             }
         }
     }
-}
-
-/// Token proving that [`proceed_with_upgradable_override`] was called and the
-/// audit event was emitted.
-///
-/// Constructing this type outside this module is impossible (the `_private`
-/// field is not `pub`).
-#[derive(Debug)]
-pub struct UpgradableOverrideToken {
-    _private: (),
-}
-
-/// Emits the `vault.upgradable_override` audit event and returns an override token.
-///
-/// The proceed path on upgradable override is reachable ONLY through this
-/// function — it ALWAYS emits the audit event before returning (EMIT-THEN-RETURN
-/// pattern, mirroring `proceed_with_staleness_override`).
-pub fn proceed_with_upgradable_override() -> UpgradableOverrideToken {
-    tracing::warn!(
-        event = "vault.upgradable_override",
-        "vault upgradable override: proceeding with upgradable=true vault (operator override)"
-    );
-    UpgradableOverrideToken { _private: () }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -130,8 +105,8 @@ impl UpgradableEvalExt {
             return Ok(());
         }
 
-        // Self-managed vaults: the depositor controls all fund-affecting roles;
-        // an upgrade requires their own key — the upgradable refusal does not apply.
+        // Self-managed vaults: the depositor controls all fund-affecting roles,
+        // so an upgrade requires their own key and the upgradable refusal does not apply.
         if matches!(
             management_mode,
             crate::roles::VaultManagementMode::SelfManaged
@@ -141,7 +116,10 @@ impl UpgradableEvalExt {
 
         if override_upgradable {
             // EMIT-THEN-RETURN: unconditionally emit before proceeding.
-            let _token = proceed_with_upgradable_override();
+            tracing::warn!(
+                event = "vault.upgradable_override",
+                "vault upgradable override: proceeding with upgradable=true vault (operator override)"
+            );
             Ok(())
         } else {
             Err(UpgradableDenialReason::VaultUpgradable)

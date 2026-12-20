@@ -43,7 +43,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, PinKey, list_pinned_toolsets,
-    resolve_toolset_and_check, resolve_toolset_sign_payment_gated,
+    resolve_toolset_and_check, resolve_toolset_gated,
 };
 
 use crate::server::WalletServer;
@@ -527,7 +527,7 @@ impl WalletServer {
         // The tool_name is a &'static str compile-time constant from the matrix.
         // A toolset-supplied String CANNOT reach here as a &'static str.
         // The closed match below is the anti-aliasing anchor: only exact names
-        // from ALL_MATRIX_TOOL_NAMES can appear here.
+        // from ALL_MATRIX_ENTRIES can appear here.
         //
         // The routed handler evaluates its tool-specific arguments and live
         // account views, and evaluates the outer rule strictly in the same
@@ -790,7 +790,7 @@ impl WalletServer {
     ///    refuses before the envelope decode and before any gate creates an
     ///    approval.
     /// 3. Four-part check via the gated matrix.
-    /// 4. First-invoke gate check (via `resolve_toolset_sign_payment_gated`).
+    /// 4. First-invoke gate check (via `resolve_toolset_gated`).
     /// 5. On `GatedResolveOutcome::Resolved`, move the verified grant and outer
     ///    outcome to the shared payment handler for policy composition.
     /// 6. On `GatedResolveOutcome::FirstInvokeApprovalRequired` → return
@@ -1021,7 +1021,7 @@ impl WalletServer {
             grant_store_path_override: self.grant_store_path_override.clone(),
         };
 
-        match resolve_toolset_sign_payment_gated(&gated_params) {
+        match resolve_toolset_gated(&gated_params) {
             Err(ToolsetRuntimeError::CoordinationBusy) => Ok(GatedResolution::Refusal(
                 super::common::business_error_result(
                     "toolset.coordination_busy",
@@ -1140,8 +1140,7 @@ impl WalletServer {
     /// `approval_nonce`, which `stellar_rule_create` always mints) is the
     /// SOLE source of the authoritative smart-account.
     ///
-    /// `resolve_toolset_sign_payment_gated` is reused as-is (it is generic
-    /// over the GATED matrix / `Capability`, despite its name) with the
+    /// `resolve_toolset_gated` checks the GATED matrix / `Capability` with the
     /// smart-account C-strkey as `authoritative_destination` and the fixed
     /// `matrix::SIGN_RULE_CREATE_ASSET_SENTINEL` /
     /// `matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL` for the asset/amount
@@ -1364,7 +1363,7 @@ impl WalletServer {
     /// Route to a matrix-listed tool by its `&'static str` name constant.
     ///
     /// This is the CLOSED routing mechanism: only names from
-    /// [`stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES`]
+    /// [`stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES`]
     /// can appear here.  A toolset-supplied `String` cannot become a `&'static str`,
     /// so no toolset-controlled value can reach a handler here.
     ///
@@ -1578,7 +1577,7 @@ mod tests {
 
     use stellar_agent_core::profile::Profile;
     use stellar_agent_toolsets_runtime::PinKey;
-    use stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES;
+    use stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES;
 
     use super::StellarToolsetInvokeArgs;
     use crate::server::WalletServer;
@@ -1940,7 +1939,7 @@ mod tests {
         server.set_toolsets_root_for_test(toolsets.path().to_path_buf());
         server.set_toolset_pin_key_for_test(pin_key(0x5a));
 
-        for action in ALL_MATRIX_TOOL_NAMES {
+        for (action, _) in ALL_MATRIX_ENTRIES {
             let mut invoke = balances_invoke("balance-reporter");
             invoke.chain_id = Some("stellar:testnet".to_owned());
             invoke.action = (*action).to_owned();
@@ -1981,7 +1980,7 @@ mod tests {
         assert_no_marker_in_text(&capture.captured_str(), "CREDMARKER7");
     }
 
-    /// Verify that ALL_MATRIX_TOOL_NAMES lists only names that have a routing arm
+    /// Verify that ALL_MATRIX_ENTRIES lists only names that have a routing arm
     /// in route_to_matrix_tool (i.e. no name exists in the matrix that is missing
     /// from the match — catches the case where a matrix tool is added but the
     /// routing arm is forgotten).
@@ -1989,7 +1988,7 @@ mod tests {
     /// This does NOT exercise the `other =>` arm itself (that would require calling
     /// route_to_matrix_tool directly with a synthetic static str, which requires
     /// unsafe transmute).  Instead it asserts the POSITIVE invariant:
-    /// every ALL_MATRIX_TOOL_NAMES entry has an arm.
+    /// every ALL_MATRIX_ENTRIES tool has an arm.
     ///
     /// The `other =>` arm itself is verified by the CHANGELOG and by code review;
     /// the negative path (unknown name → route_missing refusal, no panic) is proven
@@ -2007,18 +2006,18 @@ mod tests {
             "stellar_rules_list",
             "stellar_rules_get",
         ];
-        for name in ALL_MATRIX_TOOL_NAMES {
+        for (name, _) in ALL_MATRIX_ENTRIES {
             assert!(
                 known_arms.contains(name),
-                "matrix tool '{name}' is in ALL_MATRIX_TOOL_NAMES but has no routing arm \
-                 in route_to_matrix_tool — add an arm or update this test"
+                "matrix tool '{name}' is in ALL_MATRIX_ENTRIES but has no routing arm \
+                 in route_to_matrix_tool: add an arm or update this test"
             );
         }
-        // Also check the inverse: every known arm is in ALL_MATRIX_TOOL_NAMES.
+        // Also check the inverse: every known arm is in ALL_MATRIX_ENTRIES.
         for arm in &known_arms {
             assert!(
-                ALL_MATRIX_TOOL_NAMES.contains(arm),
-                "routing arm '{arm}' is present but not in ALL_MATRIX_TOOL_NAMES — \
+                ALL_MATRIX_ENTRIES.iter().any(|(name, _)| name == arm),
+                "routing arm '{arm}' is present but not in ALL_MATRIX_ENTRIES: \
                  the matrix and the router are out of sync"
             );
         }

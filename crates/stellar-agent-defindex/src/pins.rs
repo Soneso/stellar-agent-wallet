@@ -1,21 +1,17 @@
 //! DeFindex contract WASM hash pins and factory addresses.
 //!
-//! # Pin provenance (re-verified on-chain 2026-06-04)
+//! # Pin provenance
 //!
 //! ## Authoritative source for vault WASM hash
 //!
 //! The canonical DeFindex vault WASM hash is `f345228d…016be`, confirmed by:
 //! 1. `public/testnet.contracts.json` `hashes.defindex_vault` (root-level file in
-//!    the DeFindex contracts repository) — this is the hash deployed on testnet.
+//!    the DeFindex contracts repository), which is the hash deployed on testnet.
 //! 2. On-chain verification: `stellar contract invoke --id CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32 \
 //!    --network testnet -- vault_wasm_hash` returns
 //!    `"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be"` (factory-blessed).
 //! 3. `stellar contract fetch --id CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN \
 //!    --network testnet` confirms the vault binary matches.
-//!
-//! The `apps/contracts/public/testnet.contracts.json` (subdirectory) contained an OLDER
-//! pre-deployment hash `0f3073…f3a` that does NOT match the live vault.  The root-level
-//! `public/testnet.contracts.json` is the correct source for live testnet pins.
 //!
 //! ## Testnet
 //!
@@ -27,7 +23,6 @@
 //! | Contract         | WASM hash (hex)                                                          |
 //! |------------------|--------------------------------------------------------------------------|
 //! | `defindex_vault` | `f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be` |
-//! | `defindex_factory` | `baba1e5e12e7f83b49f6f2b6b17f7bc672e38c08dca74f77d66d569c522cfec8` |
 //! | `blend_strategy` | `0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1` |
 //!
 //! Testnet vault addresses (for acceptance tests):
@@ -37,7 +32,7 @@
 //! ## Pubnet
 //!
 //! Pubnet pins are TBD (not yet verified on-chain; set conservatively to
-//! the same hash as testnet — re-verify at pubnet launch).
+//! the same hash as testnet, to be re-verified at pubnet launch).
 //!
 //! ## ABI note: GPL-3.0
 //!
@@ -45,28 +40,23 @@
 //! This crate binds the interface only (no source vendored), which keeps the
 //! GPL boundary clear.
 
+use stellar_agent_core::hex::decode_hex32_const;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_network::{StellarRpcClient, WasmHashFetch, fetch_contract_wasm_hash};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Vault WASM hash constants (same hash on both networks as of 2026-06-04)
+// Vault WASM hash constant
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// DeFindex vault WASM hash — factory-blessed, on-chain verified 2026-06-04.
+/// DeFindex vault WASM hash (factory-blessed).
 ///
 /// Source: `public/testnet.contracts.json` `hashes.defindex_vault` in
-/// the DeFindex contracts repository (root-level; NOT `apps/contracts/public/`).
+/// the DeFindex contracts repository (root-level).
 /// Confirmed by `stellar contract invoke -- vault_wasm_hash` against the
 /// testnet factory `CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32`.
 /// On-chain result: `"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be"`.
 pub const DEFINDEX_VAULT_WASM_HASH: [u8; 32] =
-    hex_to_bytes(b"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be");
-
-/// DeFindex factory WASM hash — testnet, verified 2026-06-04.
-///
-/// Source: `public/testnet.contracts.json` `hashes.defindex_factory`.
-pub const DEFINDEX_FACTORY_WASM_HASH: [u8; 32] =
-    hex_to_bytes(b"baba1e5e12e7f83b49f6f2b6b17f7bc672e38c08dca74f77d66d569c522cfec8");
+    decode_hex32_const(b"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Blend strategy WASM hash constants (network-specific)
@@ -75,23 +65,22 @@ pub const DEFINDEX_FACTORY_WASM_HASH: [u8; 32] =
 /// DeFindex Blend strategy WASM hash on testnet.
 ///
 /// Source: `public/testnet.contracts.json` `hashes.blend_strategy`
-/// (root-level in the DeFindex contracts repository). Verified 2026-06-04.
+/// (root-level in the DeFindex contracts repository).
 ///
 /// Used for Blend-strategy detection via WASM-hash match.
 /// The strategy `name` field is caller-supplied/untrusted and MUST NOT be
 /// used for detection.  Only WASM-hash match is authoritative.
-pub const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
-    hex_to_bytes(b"0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1");
+const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
+    decode_hex32_const(b"0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1");
 
 /// DeFindex Blend strategy WASM hash on pubnet.
 ///
 /// Source: `apps/contracts/public/mainnet.contracts.json`
 /// `hashes.blend_strategy` (the DeFindex contracts repository).
-/// Verified 2026-06-04 against `apps/contracts/public/mainnet.contracts.json`.
 ///
 /// Used for Blend-strategy detection via WASM-hash match.
-pub const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
-    hex_to_bytes(b"11329c2469455f5a3815af1383c0cdddb69215b1668a17ef097516cde85da988");
+const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
+    decode_hex32_const(b"11329c2469455f5a3815af1383c0cdddb69215b1668a17ef097516cde85da988");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // verify_defindex_vault_wasm
@@ -134,16 +123,11 @@ pub async fn verify_defindex_vault_wasm(
             if on_chain_hash == DEFINDEX_VAULT_WASM_HASH {
                 Ok(())
             } else {
-                Err(DefindexPinError::HashMismatch {
-                    on_chain_first8: stellar_agent_core::hex::wasm_hash_first8_hex(&on_chain_hash),
-                })
+                Err(DefindexPinError::HashMismatch)
             }
         }
         WasmHashFetch::Sac => Err(DefindexPinError::SacNotVault),
-        WasmHashFetch::ExternalRef(external) => Err(DefindexPinError::ExternalRef {
-            owner_redacted: external.owner_redacted(),
-            tag: external.tag_display(),
-        }),
+        WasmHashFetch::ExternalRef(_) => Err(DefindexPinError::ExternalRef),
         WasmHashFetch::Absent => Err(DefindexPinError::Absent),
         // #[non_exhaustive]: any future WasmHashFetch variants are also refused.
         _ => Err(DefindexPinError::FetchFailed {
@@ -186,10 +170,7 @@ pub enum DefindexPinError {
         "vault_address must identify a DeFindex vault with the supported WASM hash; choose a \
          supported vault on the selected network."
     )]
-    HashMismatch {
-        /// First-8 hex of the on-chain hash.
-        on_chain_first8: String,
-    },
+    HashMismatch,
 
     /// The contract is a Stellar Asset Contract, not a DeFindex vault.
     #[error(
@@ -200,19 +181,11 @@ pub enum DefindexPinError {
 
     /// The vault's executable is a CAP-85 external reference: the owner named
     /// in the instance decides, and can change at any time, which Wasm runs.
-    ///
-    /// `owner_redacted` is first-5-last-5 (or `<unsupported address>`); `tag`
-    /// is the owner-chosen tag rendered escaped and bounded.
     #[error(
         "vault_address must identify a DeFindex vault with immutable supported code; choose a \
          vault without an external executable reference."
     )]
-    ExternalRef {
-        /// First-5-last-5 redacted executable owner.
-        owner_redacted: String,
-        /// Escaped, bounded rendering of the owner-chosen tag.
-        tag: String,
-    },
+    ExternalRef,
 
     /// The contract address is absent from the ledger.
     #[error("vault_address must identify a deployed DeFindex vault on the selected network.")]
@@ -225,33 +198,6 @@ pub enum DefindexPinError {
         /// Non-sensitive reason string.
         reason: String,
     },
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Const hex decoder (internal copy; no shared-crate home warrants extracting it)
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[allow(clippy::panic)]
-// SAFETY: This const fn is only called with compile-time hex string literals;
-// the panic can never trigger at runtime.
-const fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => panic!("invalid hex nibble — only called with compile-time literals"),
-    }
-}
-
-const fn hex_to_bytes(hex: &[u8]) -> [u8; 32] {
-    assert!(hex.len() == 64, "expected 64 hex chars for 32 bytes");
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        out[i] = (hex_nibble(hex[i * 2]) << 4) | hex_nibble(hex[i * 2 + 1]);
-        i += 1;
-    }
-    out
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -285,19 +231,6 @@ mod tests {
             *b = (hi << 4) | lo;
         }
         assert_eq!(DEFINDEX_VAULT_WASM_HASH, expected);
-    }
-
-    #[test]
-    fn factory_wasm_hash_matches_expected_hex() {
-        // Source: public/testnet.contracts.json hashes.defindex_factory (root-level).
-        let expected_hex = "baba1e5e12e7f83b49f6f2b6b17f7bc672e38c08dca74f77d66d569c522cfec8";
-        let mut expected = [0u8; 32];
-        for (i, b) in expected.iter_mut().enumerate() {
-            let hi = u8::from_str_radix(&expected_hex[i * 2..i * 2 + 1], 16).unwrap();
-            let lo = u8::from_str_radix(&expected_hex[i * 2 + 1..i * 2 + 2], 16).unwrap();
-            *b = (hi << 4) | lo;
-        }
-        assert_eq!(DEFINDEX_FACTORY_WASM_HASH, expected);
     }
 
     // ── Blend-strategy detection ─────────────────────────────────────────────
@@ -432,34 +365,14 @@ mod tests {
         let Err(err) = result else {
             panic!("external-reference vault must be refused");
         };
-        let display = err.to_string();
-        let DefindexPinError::ExternalRef {
-            owner_redacted,
-            tag,
-        } = err
-        else {
-            panic!("expected DefindexPinError::ExternalRef; got {err:?}");
-        };
-        assert_eq!(owner_redacted, "GAAAA...AAWHF");
-        assert_eq!(tag, "vault");
-        assert_eq!(
-            display,
-            "vault_address must identify a DeFindex vault with immutable supported code; choose \
-             a vault without an external executable reference."
+        assert!(
+            matches!(err, DefindexPinError::ExternalRef),
+            "expected DefindexPinError::ExternalRef; got {err:?}"
         );
-    }
-
-    // ── DefindexPinError Display states the rule ──────────────────────────────
-
-    #[test]
-    fn hash_mismatch_display_states_the_rule() {
-        let err = DefindexPinError::HashMismatch {
-            on_chain_first8: "f345228dca59c660".to_owned(),
-        };
         assert_eq!(
             err.to_string(),
-            "vault_address must identify a DeFindex vault with the supported WASM hash; choose a \
-             supported vault on the selected network."
+            "vault_address must identify a DeFindex vault with immutable supported code; choose \
+             a vault without an external executable reference."
         );
     }
 }

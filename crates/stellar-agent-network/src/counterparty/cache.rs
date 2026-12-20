@@ -611,7 +611,7 @@ impl StellarTomlResolver {
 /// Fetches `stellar.toml` from a custom base URL (test/test-helpers only).
 ///
 /// Builds the URL as `<base_url>/.well-known/stellar.toml` and reads the body
-/// through `stellar_agent_core::http_body::read_capped` with `MAX_BODY_BYTES`,
+/// through `crate::http_body::read_capped_response` with `MAX_BODY_BYTES`,
 /// as `fetch_stellar_toml` does. It skips the HTTPS enforcement, the domain
 /// validation and the content-type check; the caller already validated the
 /// domain.
@@ -631,9 +631,8 @@ async fn fetch_with_base_url(
 ) -> Result<String, CounterpartyError> {
     use stellar_agent_core::http_body::CappedBodyError;
 
-    use crate::counterparty::fetch::{
-        MAX_BODY_BYTES, read_capped_response, transient_send_error, transient_status,
-    };
+    use crate::counterparty::fetch::{MAX_BODY_BYTES, transient_send_error, transient_status};
+    use crate::http_body::read_capped_response;
 
     let url = format!(
         "{}/.well-known/stellar.toml",
@@ -659,16 +658,18 @@ async fn fetch_with_base_url(
         });
     }
 
-    let bytes = read_capped_response(response).await.map_err(|e| match e {
-        CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
-            transient: false,
-            detail: format!("body too large (limit is {MAX_BODY_BYTES} bytes)"),
-        },
-        CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
-            transient: true,
-            detail: format!("body read error: {}", e.without_url()),
-        },
-    })?;
+    let bytes = read_capped_response(MAX_BODY_BYTES, response)
+        .await
+        .map_err(|e| match e {
+            CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
+                transient: false,
+                detail: format!("body too large (limit is {MAX_BODY_BYTES} bytes)"),
+            },
+            CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
+                transient: true,
+                detail: format!("body read error: {}", e.without_url()),
+            },
+        })?;
 
     String::from_utf8(bytes).map_err(|_| CounterpartyError::FetchFailed {
         transient: false,

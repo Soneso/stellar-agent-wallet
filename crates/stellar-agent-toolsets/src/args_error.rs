@@ -12,7 +12,7 @@
 //! ## Redaction discipline
 //!
 //! No variant echoes any attacker-controlled input KEY (the input key string is
-//! not included — only the matched `&'static str` denylist constant is referenced),
+//! not included; only the matched `&'static str` denylist constant is referenced),
 //! and no variant echoes any VALUE byte from the argument payload.  This ensures
 //! that a carefully-crafted argument payload containing secret-shaped content (e.g.
 //! a key that looks like a mnemonic) can never leak through the error Display or
@@ -20,7 +20,7 @@
 
 /// All distinct reasons [`crate::validate_toolset_tool_args`] can reject a payload.
 ///
-/// The set is `#[non_exhaustive]` — the validator may grow new check classes in
+/// The set is `#[non_exhaustive]`: the validator may grow new check classes in
 /// future versions and callers should match with a `_ =>` fallback.
 /// (Unlike [`crate::ToolsetFormatError`], which is exhaustive by design, this type
 /// intentionally carries the `#[non_exhaustive]` attribute.)
@@ -49,13 +49,13 @@ pub enum ToolsetArgsError {
     /// When the wallet's JSON output is consumed by a downstream JavaScript agent
     /// runtime, certain property names have special semantics that can be exploited:
     ///
-    /// - `toJSON` — custom serialisation hook; overrides `JSON.stringify`.
-    /// - `then` — presence makes an object "thenable", hijacking `await`/`Promise.resolve`.
-    /// - `__proto__` — prototype pollution via `Object.assign` or spread.
-    /// - `constructor` / `prototype` — class-hierarchy tampering.
-    /// - `toString` / `valueOf` — coercion hooks invoked in string + number contexts.
+    /// - `toJSON`: custom serialisation hook; overrides `JSON.stringify`.
+    /// - `then`: presence makes an object "thenable", hijacking `await`/`Promise.resolve`.
+    /// - `__proto__`: prototype pollution via `Object.assign` or spread.
+    /// - `constructor` / `prototype`: class-hierarchy tampering.
+    /// - `toString` / `valueOf`: coercion hooks invoked in string + number contexts.
     /// - `__defineGetter__` / `__defineSetter__` / `__lookupGetter__` /
-    ///   `__lookupSetter__` — `Object.prototype` accessor-injection vectors.
+    ///   `__lookupSetter__`: `Object.prototype` accessor-injection vectors.
     ///
     /// These keys have NO legitimate use in any matrix-tool argument struct
     /// (`StellarPayArgs`, `StellarPayCommitArgs`, `StellarBalancesArgs`, SEP
@@ -67,7 +67,7 @@ pub enum ToolsetArgsError {
     DangerousKey {
         /// The matched `&'static str` constant from [`crate::ARGS_KEY_DENYLIST`].
         ///
-        /// This is NOT the input key string — it is the constant from the denylist
+        /// This is NOT the input key string; it is the constant from the denylist
         /// that the input key matched.  The Display output is therefore
         /// attacker-controlled-bytes-free.
         matched_key: &'static str,
@@ -105,13 +105,14 @@ pub enum ToolsetArgsError {
     /// The depth bound (`TOOLSET_ARGS_MAX_DEPTH`) prevents stack-like traversal cost
     /// but does not bound WIDTH: a flat object or array with N million elements
     /// pushes N million references onto the work-stack in a single iteration.  The
-    /// node-count cap closes this O(payload-width) unbounded case.
+    /// node-count cap bounds the number of nodes the walk visits; it does not bound
+    /// those pushes.
     ///
-    /// The MCP transport bounds message size via the frame-size limit, but the
-    /// CLI `--args` consumer does NOT have that guard.  This cap ensures the walk
-    /// is bounded on both transports.
+    /// The validator runs on MCP surfaces only, where the transport frame-size
+    /// limit also bounds the message size; this cap bounds the walk independently
+    /// of that limit.
     ///
-    /// `count_limit` is the only field — no attacker-controlled value is echoed.
+    /// `count_limit` is the only field, so no attacker-controlled value is echoed.
     #[error(
         "toolset args payload node count exceeds the maximum of {count_limit}; \
          payload rejected"

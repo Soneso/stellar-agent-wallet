@@ -10,22 +10,20 @@
 //! ```
 //!
 //! This layout is CONSTRUCTED by the verifier from a fixed compile-time
-//! constant plus the identity tuple — it is NEVER PARSED.  A signer using
-//! `:v2` as the tag would produce a different, non-validating preimage
-//! (the tag is the discriminant; there is no silent absorption).
+//! constant plus the identity tuple; it is NEVER PARSED.  The tag is a fixed
+//! constant of the preimage, so a signature over any other tag does not verify.
 //!
 //! The `shasum` in the preimage is the LOCALLY-RECOMPUTED SHA-256 from
-//! `crate::hash`, not a caller-supplied value — this closes the substitution
+//! `crate::hash`, not a caller-supplied value; this closes the substitution
 //! attack where a crafted package has a valid signature but a mismatched hash.
 //!
 //! Length-prefixing the three fields makes the concatenation injective on the
-//! 3-tuple (a newline-delimited alternative permits `version="b\nc"` colliding
-//! with `package="a\nb"` — that design is rejected).
+//! 3-tuple.
 //!
 //! ## Algorithm
 //!
 //! ed25519 (`ed25519-dalek 3.0.0`, `verify_strict`).  `verify_strict` is
-//! mandatory — it rejects small-order / malleable signatures.
+//! mandatory: it rejects small-order / malleable signatures.
 //!
 //! ## Trust set
 //!
@@ -54,9 +52,8 @@ use crate::{MAX_TRUST_SET_BYTES, MAX_TRUST_SET_ENTRIES, ToolsetInstallError};
 ///
 /// This constant is the canonical layout source for the preimage specification.
 /// It is referenced by the test vector at `tests/vectors/toolset-sig-v1.json`.
-/// The verifier builds the preimage from scratch; nothing is parsed from the
-/// input — a `:v2` tag would be a different constant → different preimage →
-/// non-validating signature.
+/// The verifier builds the preimage from scratch with this constant; nothing
+/// is parsed from the input.
 ///
 /// ## Byte layout
 ///
@@ -87,43 +84,24 @@ pub const DOMAIN_TAG: &[u8] = b"stellar-agent-toolset-sig:v1";
 /// `shasum` MUST be the locally-recomputed hex digest from `crate::hash`,
 /// not a caller-supplied string.
 pub fn build_preimage(package: &str, version: &str, shasum_hex: &str) -> Vec<u8> {
-    let package_bytes = package.as_bytes();
-    let version_bytes = version.as_bytes();
-    let shasum_bytes = shasum_hex.as_bytes();
-
-    let capacity = DOMAIN_TAG.len()
-        + 4
-        + package_bytes.len()
-        + 4
-        + version_bytes.len()
-        + 4
-        + shasum_bytes.len();
-
-    let mut preimage = Vec::with_capacity(capacity);
-
-    preimage.extend_from_slice(DOMAIN_TAG);
-
-    // Package name is validated to ≤ 64 ASCII bytes; fits in u32.
-    // Version is validated to ≤ 64 bytes; fits in u32.
-    // Shasum is always 64 ASCII hex chars; fits in u32.
-    // Using `as u32` is safe because all lengths are bounded well below u32::MAX
-    // by the validation steps that precede this call.
-    #[allow(clippy::cast_possible_truncation)]
-    let pkg_len = package_bytes.len() as u32;
-    preimage.extend_from_slice(&pkg_len.to_be_bytes());
-    preimage.extend_from_slice(package_bytes);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let ver_len = version_bytes.len() as u32;
-    preimage.extend_from_slice(&ver_len.to_be_bytes());
-    preimage.extend_from_slice(version_bytes);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let sum_len = shasum_bytes.len() as u32;
-    preimage.extend_from_slice(&sum_len.to_be_bytes());
-    preimage.extend_from_slice(shasum_bytes);
-
+    let mut preimage = DOMAIN_TAG.to_vec();
+    for field in [package, version, shasum_hex] {
+        push_len_prefixed(&mut preimage, field.as_bytes());
+    }
     preimage
+}
+
+/// Appends `u32_be(len(field)) || field` to `preimage`.
+///
+/// The package name and the version are validated to at most 64 bytes, the
+/// shasum is 64 hex chars, and the capability tokens come from a fixed
+/// taxonomy, so every field the preimage builders pass is far below
+/// `u32::MAX` and the cast cannot truncate.
+pub(crate) fn push_len_prefixed(preimage: &mut Vec<u8>, field: &[u8]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let len = field.len() as u32;
+    preimage.extend_from_slice(&len.to_be_bytes());
+    preimage.extend_from_slice(field);
 }
 
 /// Verifies the ed25519 signature over the canonical preimage built from
@@ -137,7 +115,7 @@ pub fn build_preimage(package: &str, version: &str, shasum_hex: &str) -> Vec<u8>
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::SignatureInvalid`] — signature fails `verify_strict`,
+/// - [`ToolsetInstallError::SignatureInvalid`]: signature fails `verify_strict`,
 ///   or `publisher_pubkey_bytes` is not a valid compressed ed25519 point.
 pub fn verify_signature(
     package: &str,
@@ -204,8 +182,8 @@ pub(crate) fn load_trust_set_file(
 ///
 /// ## Parse contract (ALL-OR-NOTHING)
 ///
-/// - File size is capped at [`MAX_TRUST_SET_BYTES`] before reading.
-/// - Entry count is capped at [`MAX_TRUST_SET_ENTRIES`].
+/// - File size is capped at `MAX_TRUST_SET_BYTES` before reading.
+/// - Entry count is capped at `MAX_TRUST_SET_ENTRIES`.
 /// - Each non-blank, non-comment line must be a valid Stellar `G...` strkey
 ///   encoding an ed25519 public key.
 /// - Duplicate keys (same 32 raw bytes, regardless of encoding) → error.
@@ -214,23 +192,12 @@ pub(crate) fn load_trust_set_file(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`] — trust-set file cannot be opened or read.
-/// - [`ToolsetInstallError::TrustSetEmpty`] — file absent or has no entries.
-/// - [`ToolsetInstallError::TrustSetMalformed`] — any entry is malformed or
+/// - [`ToolsetInstallError::Io`]: trust-set file cannot be opened or read.
+/// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
+/// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or
 ///   duplicate.
 pub fn load_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     load_trust_set_file(path, "publisher")
-}
-
-/// Parses publisher trust-set content from a string.
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::TrustSetEmpty`] — content has no valid key entries.
-/// - [`ToolsetInstallError::TrustSetMalformed`] — any entry is malformed,
-///   duplicated, or the entry count exceeds the cap.
-pub fn parse_trust_set_content(content: &str) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
-    parse_trust_set_content_with_label(content, "publisher")
 }
 
 fn parse_trust_set_content_with_label(
@@ -238,7 +205,6 @@ fn parse_trust_set_content_with_label(
     label: &str,
 ) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     let mut keys: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut count = 0usize;
 
     for (index, raw_line) in content.lines().enumerate() {
         let n = index + 1;
@@ -250,7 +216,7 @@ fn parse_trust_set_content_with_label(
         }
 
         // Entry count cap.
-        if count >= MAX_TRUST_SET_ENTRIES {
+        if keys.len() >= MAX_TRUST_SET_ENTRIES {
             return Err(ToolsetInstallError::TrustSetMalformed {
                 detail: format!("trust-set exceeds {MAX_TRUST_SET_ENTRIES}-entry cap"),
             });
@@ -274,7 +240,6 @@ fn parse_trust_set_content_with_label(
         }
 
         keys.insert(raw_bytes);
-        count += 1;
     }
 
     if keys.is_empty() {
@@ -290,8 +255,8 @@ fn parse_trust_set_content_with_label(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::UntrustedPublisher`] — key not in trust set.
-pub fn check_signer_trusted(
+/// - [`ToolsetInstallError::UntrustedPublisher`]: key not in trust set.
+pub(super) fn check_signer_trusted(
     signer_pubkey_bytes: &[u8; 32],
     trust_set: &BTreeSet<[u8; 32]>,
 ) -> Result<(), ToolsetInstallError> {
@@ -418,14 +383,14 @@ mod tests {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("{strkey}\n");
-        let set = parse_trust_set_content(&content).unwrap();
+        let set = parse_trust_set_content_with_label(&content, "publisher").unwrap();
         assert_eq!(set.len(), 1);
         assert!(set.contains(&pk));
     }
 
     #[test]
     fn empty_content_returns_trust_set_empty() {
-        let err = parse_trust_set_content("").unwrap_err();
+        let err = parse_trust_set_content_with_label("", "publisher").unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::TrustSetEmpty),
             "expected TrustSetEmpty, got: {err:?}"
@@ -437,16 +402,35 @@ mod tests {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("# This is a comment\n\n{strkey}\n\n");
-        let set = parse_trust_set_content(&content).unwrap();
+        let set = parse_trust_set_content_with_label(&content, "publisher").unwrap();
         assert_eq!(set.len(), 1);
     }
 
     #[test]
     fn malformed_entry_rejects_whole_file() {
-        let err = parse_trust_set_content("not-a-g-strkey").unwrap_err();
+        let err = parse_trust_set_content_with_label("not-a-g-strkey", "publisher").unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::TrustSetMalformed { .. }),
             "expected TrustSetMalformed, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn entries_past_the_cap_reject_whole_file() {
+        let keys: Vec<String> = (0..=MAX_TRUST_SET_ENTRIES)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                make_g_strkey(&bytes)
+            })
+            .collect();
+        let at_cap = keys[..MAX_TRUST_SET_ENTRIES].join("\n");
+        let set = parse_trust_set_content_with_label(&at_cap, "publisher").unwrap();
+        assert_eq!(set.len(), MAX_TRUST_SET_ENTRIES);
+        let err = parse_trust_set_content_with_label(&keys.join("\n"), "publisher").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "trust set malformed: trust-set exceeds 1024-entry cap"
         );
     }
 
@@ -455,7 +439,7 @@ mod tests {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("{strkey}\n{strkey}\n");
-        let err = parse_trust_set_content(&content).unwrap_err();
+        let err = parse_trust_set_content_with_label(&content, "publisher").unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::TrustSetMalformed { .. }),
             "expected TrustSetMalformed for duplicate, got: {err:?}"
@@ -502,7 +486,8 @@ mod tests {
     #[test]
     fn a_duplicate_trust_line_is_reported_by_number() {
         let key = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
-        let err = parse_trust_set_content(&format!("{key}\n{key}\n")).unwrap_err();
+        let err = parse_trust_set_content_with_label(&format!("{key}\n{key}\n"), "publisher")
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("publisher trust set line 2: duplicate key")
