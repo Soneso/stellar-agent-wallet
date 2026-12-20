@@ -27,7 +27,7 @@ RUST_JOBS = {
     "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",
 }
 WINDOWS_JOBS = ("windows-storage", "windows-libraries", "windows-console")
-WINDOWS_GATES_JOBS = ("windows-gates", "windows-gates-extra", "windows-gates-consolidate", "windows-gates-invariants")
+WINDOWS_GATES_JOBS = ("windows-gates",)
 CLASSIFIER = SCRIPT.with_name("classify-docs-only.py")
 # Each control replaces one needle, found once in ci-result.py, and pins the
 # named case. The mutant must exit 0, so the case's refusal assertion fails.
@@ -87,9 +87,10 @@ def build_cases():
         "feature-on-doc", "feature-on-test", "feature-on-test-extra", "docs-tests",
         "feature-discipline", "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
         "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
-        "windows-gates", "windows-gates-extra", "windows-gates-consolidate", "windows-gates-invariants",
+        "windows-gates",
         "platform-keyring", "deploy-scripts", "machete", "deny",
     }, "final jobs differ from aggregate"
+    assert module.WINDOWS_GATES_JOBS == set(WINDOWS_GATES_JOBS), "Windows gate jobs differ from aggregate"
     full = {job: {"result": "skipped" if job == "docs-tests" else "success"}
             for job in module.EXPECTED_JOBS}
     docs = {job: {"result": "success" if job in DOCS_REQUIRED else "skipped"}

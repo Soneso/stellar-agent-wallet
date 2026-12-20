@@ -2258,8 +2258,7 @@ CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }}
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
                    "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
                    "sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, "
-                   "platform-keyring, deploy-scripts, machete, windows-gates, windows-gates-extra, "
-                   "windows-gates-consolidate, windows-gates-invariants, deny]\n")
+                   "platform-keyring, deploy-scripts, machete, windows-gates, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
 CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
@@ -2298,18 +2297,11 @@ CASES.extend([
         (CI, "  windows-gates:\n    name: windows-gates\n    needs: changes\n"
              "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
          "  windows-gates:\n    name: windows-gates\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
-    ("Windows gates extra condition differs", "ci-result", "windows-gates-extra must gate Windows inputs", [
-        (CI, "  windows-gates-extra:\n    name: windows-gates-extra\n    needs: changes\n"
-             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
-         "  windows-gates-extra:\n    name: windows-gates-extra\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
-    ("Windows gates consolidation condition differs", "ci-result", "windows-gates-consolidate must gate Windows inputs", [
-        (CI, "  windows-gates-consolidate:\n    name: windows-gates-consolidate\n    needs: changes\n"
-             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
-         "  windows-gates-consolidate:\n    name: windows-gates-consolidate\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
-    ("Windows gates invariants condition differs", "ci-result", "windows-gates-invariants must gate Windows inputs", [
-        (CI, "  windows-gates-invariants:\n    name: windows-gates-invariants\n    needs: changes\n"
-             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
-         "  windows-gates-invariants:\n    name: windows-gates-invariants\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
+    ("Windows gates stale job", "ci-result", "WINDOWS_GATES_JOBS must match", [
+        (CI_RESULT_SCRIPT, 'WINDOWS_GATES_JOBS = {\n',
+         'WINDOWS_GATES_JOBS = {\n    "stale-windows-gate",\n', 1)]),
+    ("Windows gates job missing", "ci-result", "WINDOWS_GATES_JOBS must contain only expected CI jobs", [
+        (CI, "  windows-gates:\n", "  renamed-windows-gates:\n", 1)]),
     ("ci-result missing need", "ci-result", "needs must include every other", [
         (CI, CI_RESULT_NEEDS, CI_RESULT_NEEDS.replace(", deny]", "]"), 1)]),
     ("ci-result wrong name", "ci-result", "name must identify the base", [
@@ -2830,6 +2822,13 @@ MUTATIONS = {
         'self.unwrap_expression(str(step.get("if", ""))) != condition\n                    or "continue-on-error" in step',
         'self.unwrap_expression(str(step.get("if", ""))) != condition',
         ["ci-result final cancellation can continue"]),
+    "ci-result-windows-gates": (
+        '                ("WINDOWS_GATES_JOBS", WINDOWS_GATES_JOBS, "WINDOWS_GATES_JOBS must match CI Windows input conditions"),\n',
+        '', ["Windows gates stale job"]),
+    "ci-result-windows-gates-expected": ('if not WINDOWS_GATES_JOBS <= expected:', 'if False:',
+                                      ["Windows gates job missing"]),
+    "ci-result-windows-gates-condition": ('if condition != WINDOWS_GATES_CONDITION:', 'if False:',
+                                       ["Windows gates condition differs"]),
     "ci-result-docs-required": ('if actual != wanted:', 'if constant == "EXPECTED_JOBS" and actual != wanted:',
         [f"ci-result docs-required omits {name}" for name in
          ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests")] +

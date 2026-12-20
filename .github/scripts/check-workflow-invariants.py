@@ -1184,7 +1184,7 @@ DOCS_TESTS_JOB = "docs-tests"
 DOCS_TESTS_CONDITION = ("!cancelled() && (needs.changes.outputs.docs_only == 'true'"
                         " || needs.changes.outputs.rust_inputs == 'false')")
 WINDOWS_GATES_JOBS = frozenset({
-    "windows-gates", "windows-gates-extra", "windows-gates-consolidate", "windows-gates-invariants",
+    "windows-gates",
 })
 WINDOWS_GATES_CONDITION = "!cancelled() && needs.changes.outputs.windows_gates != 'false'"
 DOCS_TESTS_COMMANDS = (
@@ -3466,6 +3466,8 @@ class Checker:
         needs = job.get("needs")
         if not isinstance(needs, list) or set(needs) != expected:
             self.report(workflow, rule, "needs must include every other CI job")
+        if not WINDOWS_GATES_JOBS <= expected:
+            self.report(workflow, rule, "WINDOWS_GATES_JOBS must contain only expected CI jobs")
         for name, dependent in jobs.items():
             dependencies = dependent.get("needs")
             if ("needs.changes.outputs." in str(dependent.get("if", ""))
@@ -3501,6 +3503,7 @@ class Checker:
         for constant, wanted, message in (
                 ("EXPECTED_JOBS", expected, "job set must equal every other CI job"),
                 ("RUST_JOBS", RUST_JOBS, "RUST_JOBS must match CI Rust input conditions"),
+                ("WINDOWS_GATES_JOBS", WINDOWS_GATES_JOBS, "WINDOWS_GATES_JOBS must match CI Windows input conditions"),
                 ("DOCS_REQUIRED", docs_required, "DOCS_REQUIRED must match CI docs-only job conditions")):
             try:
                 assignments = [node for node in ast.parse(script or "").body
