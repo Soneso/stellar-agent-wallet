@@ -153,8 +153,8 @@ pub fn message_digest(message: &[u8]) -> [u8; 32] {
 ///
 /// - [`Sep53Error::MainnetSigningForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase.
-/// - [`Sep53Error::MessageTooLarge`] — `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
-/// - [`Sep53Error::SigningFailed`] — the signer returned an error.
+/// - [`Sep53Error::MessageTooLarge`]: `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
+/// - [`Sep53Error::SigningFailed`]: the signer returned an error.
 ///
 /// # Panics
 ///
@@ -224,13 +224,11 @@ pub async fn sign_message(
 ///
 /// # Errors
 ///
-/// - [`Sep53Error::MessageTooLarge`] — `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
-/// - [`Sep53Error::InvalidPublicKey`] — `public_key.0` is not a valid ed25519
+/// - [`Sep53Error::MessageTooLarge`]: `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
+/// - [`Sep53Error::InvalidPublicKey`]: `public_key.0` is not a valid ed25519
 ///   public key (point decompression failed).
-/// - [`Sep53Error::InvalidSignature`] — `signature` bytes do not represent a
-///   structurally valid ed25519 signature (e.g. non-canonical encoding).
-/// - [`Sep53Error::VerificationFailed`] — the signature is structurally valid
-///   but does not verify against the given public key and message.
+/// - [`Sep53Error::VerificationFailed`]: the signature does not verify
+///   against the given public key and message.
 ///
 /// # Panics
 ///
@@ -359,7 +357,7 @@ mod tests {
         );
     }
 
-    /// Oracle B — spec vector 1: verify the spec's published signature against
+    /// Oracle B, spec vector 1: verify the spec's published signature against
     /// the spec's published PUBLIC address.
     ///
     /// The spec test vector for "Hello, World!" (sep-0053.md "Test cases"):
@@ -367,7 +365,7 @@ mod tests {
     /// - Signature (base64):
     ///   `fO5dbYhXUhBMhe6kId/cuVq/AfEnHRHEvsP8vXh03M1uLpi5e46yO2Q8rEBzu3feXQewcQE5GArp88u6ePK6BA==`
     ///
-    /// Only the public key (G-strkey) is used here — no seed. ed25519 is
+    /// Only the public key (G-strkey) is used here, no seed. ed25519 is
     /// deterministic: if `verify_message(msg, spec_sig, spec_pubkey)` returns
     /// `Ok`, the sign path produced the spec-identical digest AND the signing
     /// primitive is correct. Combined with Oracle A's digest assertion, this
@@ -392,7 +390,7 @@ mod tests {
         );
     }
 
-    /// Oracle B — spec vector 2: Japanese message verify.
+    /// Oracle B, spec vector 2: Japanese message verify.
     ///
     /// Spec test vector (sep-0053.md test case 2):
     /// - Message: `こんにちは、世界！`
@@ -400,7 +398,7 @@ mod tests {
     /// - Signature (base64):
     ///   `CDU265Xs8y3OWbB/56H9jPgUss5G9A0qFuTqH2zs2YDgTm+++dIfmAEceFqB7bhfN3am59lCtDXrCtwH2k1GBA==`
     ///
-    /// Only the public key (G-strkey) is used — no seed.
+    /// Only the public key (G-strkey) is used, no seed.
     #[test]
     fn spec_vector_verify_japanese_message() {
         let addr_strkey = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
@@ -420,7 +418,7 @@ mod tests {
             .expect("spec test vector signature must verify (sep-0053.md test case 2 Japanese)");
     }
 
-    /// Oracle B — spec vector 3: binary message verify.
+    /// Oracle B, spec vector 3: binary message verify.
     ///
     /// Spec test vector (sep-0053.md test case 3):
     /// - Message (base64): `2zZDP1sa1BVBfLP7TeeMk3sUbaxAkUhBhDiNdrksaFo=`
@@ -428,7 +426,7 @@ mod tests {
     /// - Signature (base64):
     ///   `VA1+7hefNwv2NKScH6n+Sljj15kLAge+M2wE7fzFOf+L0MMbssA1mwfJZRyyrhBORQRle10X1Dxpx+UOI4EbDQ==`
     ///
-    /// Only the public key (G-strkey) is used — no seed.
+    /// Only the public key (G-strkey) is used, no seed.
     #[test]
     fn spec_vector_verify_binary_message() {
         let addr_strkey = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
@@ -474,7 +472,7 @@ mod tests {
 
     /// Verifies that a signature produced by sign_message verifies correctly.
     ///
-    /// Uses a locally-generated ephemeral keypair (fixed seed — no spec key committed).
+    /// Uses a locally-generated ephemeral keypair (fixed seed, no spec key committed).
     #[test]
     fn verify_roundtrip_produced_signature_verifies() {
         let key = SoftwareSigningKey::new_from_bytes([42u8; 32]);

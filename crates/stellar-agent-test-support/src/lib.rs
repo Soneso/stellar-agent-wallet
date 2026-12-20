@@ -10,17 +10,17 @@
 //! - [`WarningCapture`] records the fields of each warning a test emits.
 //! - [`keyring_mock`] — redirect `keyring_core` calls to an in-memory store
 //!   during unit tests, so no OS keychain dialog appears in `cargo test`.
-//! - [`xdr_fixtures`], [`testnet_strkeys`], `verifier_registry`,
-//!   [`echo_id_responder`] — Stellar XDR / strkey fixtures and HTTP/contract
+//! - `xdr_fixtures`, [`testnet_strkeys`], `verifier_registry`,
+//!   `echo_id_responder` — Stellar XDR / strkey fixtures and HTTP/contract
 //!   test doubles for consumer crates' tests.
-//! - [`rpc_request_count`] counts a mock server's requests for one RPC method.
-//! - [`second_loopback_host`] names a loopback mock server under a second
+//! - `rpc_request_count` counts a mock server's requests for one RPC method.
+//! - `second_loopback_host` names a loopback mock server under a second
 //!   host, reached through a forwarder on both loopback families, for the
 //!   secondary endpoint of a smart-account signing path.
-//! - [`signed_envelope`] — envelopes whose signatures are real and whose
+//! - `signed_envelope` — envelopes whose signatures are real and whose
 //!   source accounts are answerable by a mocked `getLedgerEntries`, for tests
 //!   that exercise a submit path.
-//! - [`auth_tree_rpc`]: a mocked RPC endpoint whose simulation hands an
+//! - `auth_tree_rpc`: a mocked RPC endpoint whose simulation hands an
 //!   authorizing address an invocation tree the test chooses, for tests that
 //!   drive a whole adapter submit flow.
 //! - `testnet_helpers`: live-network helpers (Friendbot funding, RPC) for
@@ -40,14 +40,14 @@
 //! - [`connection_counter::ConnectionCounter`] counts the connections a
 //!   loopback TCP listener accepts, for tests that assert no contact with an
 //!   `https://` endpoint.
-//! - [`webauthn::TestAuthenticator`] signs real ES256 WebAuthn assertions
+//! - `webauthn::TestAuthenticator` signs real ES256 WebAuthn assertions
 //!   with a fixed P-256 key, for tests of the assertion verifiers.
 //! - [`source_order`] asserts that one call sits between two others inside a
 //!   production function, for tests that pin the order of a read, an
 //!   acquisition, and a signer load.
 //! - [`rejected_value`] asserts that an error and its source chain never
 //!   repeat a value the wallet rejected.
-//! - [`rule_install_fixture`]: independent `add_context_rule` install-argument
+//! - `rule_install_fixture`: independent `add_context_rule` install-argument
 //!   oracle shared by CLI and MCP production-builder parity tests.
 //!
 //! This crate is consumed only as a `[dev-dependencies]` entry

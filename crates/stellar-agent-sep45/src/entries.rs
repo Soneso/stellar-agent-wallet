@@ -23,7 +23,7 @@
 //! 7. Extract and validate args from first entry's `args` map (5-7 keys).
 //!    Validate `account`, `home_domain`, `web_auth_domain`,
 //!    `web_auth_domain_account`, optional `client_domain[_account]`, `nonce`.
-//! 8. Verify nonce is non-empty (per the SEP-45 nonce definition — spec
+//! 8. Verify nonce is non-empty (per the SEP-45 nonce definition, the spec
 //!    places no length constraint; non-emptiness is the only invariant
 //!    asserted here).
 //! 9. Verify nonce is consistent across all entries. Step 9b additionally
@@ -42,10 +42,13 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use stellar_agent_soroban_auth::{
+    AuthCredentialsVersion, AuthPreimageError, auth_signature_payload, build_auth_preimage,
+};
 use stellar_xdr::{
-    Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, Limits, ReadXdr, ScAddress, ScVal,
+    InvokeContractArgs, ReadXdr, ScAddress, ScVal, SorobanAddressCredentials,
     SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanCredentials, WriteXdr,
+    SorobanAuthorizedInvocation, SorobanCredentials,
 };
 
 use crate::error::Sep45Error;
@@ -53,11 +56,20 @@ use crate::error::Sep45Error;
 /// Expected function name for SEP-45 web auth (per the SEP-45 challenge-validation steps).
 const WEB_AUTH_VERIFY_FN: &str = "web_auth_verify";
 
+/// Minimum number of args in a challenge entry's args map: `account`,
+/// `home_domain`, `web_auth_domain`, `web_auth_domain_account` and `nonce`
+/// (the SEP-45 challenge args schema).
+const MIN_ARGS: usize = 5;
+
+/// Minimum number of entries of a challenge that carries a `client_domain`
+/// arg: the server, client and client-domain entries.
+const MIN_ENTRIES_WITH_CLIENT_DOMAIN: usize = 3;
+
 /// A fully-validated SEP-45 v0.1.1 challenge response.
 ///
 /// Constructed exclusively via [`AuthorizationEntries::parse_and_validate`],
 /// which performs all 13 validation steps before returning. Every field
-/// reflects the validated, canonical state — callers do not need to
+/// reflects the validated, canonical state; callers do not need to
 /// re-validate.
 ///
 #[derive(Debug, Clone)]
@@ -66,7 +78,7 @@ pub struct AuthorizationEntries {
     ///
     /// The signing flow in `ephemeral.rs` signs only the entry whose
     /// `credentials.address.address` matches the `client_account`.
-    pub entries: Vec<SorobanAuthorizationEntry>,
+    pub(super) entries: Vec<SorobanAuthorizationEntry>,
 
     /// The server signing key (G-strkey) that issued the challenge.
     ///
@@ -117,26 +129,17 @@ pub struct AuthorizationEntries {
     /// `Some` when the challenge includes a client domain signing entry.
     pub client_domain_account: Option<stellar_strkey::ed25519::PublicKey>,
 
-    /// Zero-based index of the server-signed entry in `entries`.
+    /// Zero-based index of the server-signed entry in the challenge's
+    /// authorization entries.
     pub server_entry_index: usize,
 
-    /// Zero-based index of the client (unsigned) entry in `entries`.
+    /// Zero-based index of the client (unsigned) entry in the challenge's
+    /// authorization entries.
     pub client_entry_index: usize,
 
-    /// Zero-based index of the client-domain entry in `entries`, if present.
+    /// Zero-based index of the client-domain entry in the challenge's
+    /// authorization entries, if present.
     pub client_domain_entry_index: Option<usize>,
-}
-
-impl AuthorizationEntries {
-    /// Returns the UTF-8 bytes of the nonce string.
-    ///
-    /// Equivalent to `self.nonce.as_bytes()`. Provided as a convenience accessor
-    /// for callers that need the byte representation directly. The returned slice
-    /// is guaranteed non-empty because step 8 rejects empty nonces.
-    #[must_use]
-    pub fn nonce_bytes(&self) -> &[u8] {
-        self.nonce.as_bytes()
-    }
 }
 
 impl AuthorizationEntries {
@@ -149,77 +152,78 @@ impl AuthorizationEntries {
     ///
     /// # Parameters
     ///
-    /// - `xdr_b64` — the base64-encoded `SorobanAuthorizationEntries` XDR
+    /// - `xdr_b64`: the base64-encoded `SorobanAuthorizationEntries` XDR
     ///   from the server's GET response `authorization_entries` field.
-    /// - `network_passphrase` — Stellar network passphrase (used to compute
+    /// - `network_passphrase`: Stellar network passphrase (used to compute
     ///   the `network_id` hash for server-signature preimage).
-    /// - `expected_web_auth_contract` — the `WEB_AUTH_CONTRACT_ID` C-strkey
+    /// - `expected_web_auth_contract`: the `WEB_AUTH_CONTRACT_ID` C-strkey
     ///   from the server's `stellar.toml`.
-    /// - `expected_home_domain` — the home domain submitted in the challenge
+    /// - `expected_home_domain`: the home domain submitted in the challenge
     ///   request (must match the `home_domain` arg).
-    /// - `expected_web_auth_domain` — the server's own domain (must match the
+    /// - `expected_web_auth_domain`: the server's own domain (must match the
     ///   `web_auth_domain` arg).
-    /// - `expected_server_signing_key` — the `SIGNING_KEY` G-strkey from the
+    /// - `expected_server_signing_key`: the `SIGNING_KEY` G-strkey from the
     ///   server's `stellar.toml`.
-    /// - `expected_client_domain` — when `Some`, the challenge MUST carry a
+    /// - `expected_client_domain`: when `Some`, the challenge MUST carry a
     ///   matching `client_domain` arg; when `None`, the challenge MUST NOT
     ///   carry a `client_domain` arg.
-    /// - `expected_account` — the C-strkey of the contract account the client
-    ///   requested authentication for. Per SEP-45 step 7.1
-    ///   (per SEP-45 challenge-validation step 7.1), the `account` arg in the
-    ///   challenge MUST equal this value. Pass the same value as the `account=`
-    ///   GET query parameter sent to the server.
+    /// - `expected_account`: the C-strkey of the contract account the client
+    ///   requested authentication for. Per SEP-45 challenge-validation step
+    ///   7.1, the `account` arg in the challenge MUST equal this value. Pass
+    ///   the same value as the `account=` GET query parameter sent to the
+    ///   server.
     ///
     /// # Errors
     ///
-    /// - [`Sep45Error::XdrDecodeError`] — base64 or XDR decode failure.
-    /// - [`Sep45Error::InvalidExpectedContractArg`] — `expected_web_auth_contract`
-    ///   is not a valid C-strkey (caller argument is malformed).
-    /// - [`Sep45Error::InvalidExpectedServerKeyArg`] — `expected_server_signing_key`
-    ///   is not a valid G-strkey (caller argument is malformed).
-    /// - [`Sep45Error::InvalidEntryCount`] — zero entries (step 2), or fewer
+    /// - [`Sep45Error::XdrDecodeError`]: base64 or XDR decode failure.
+    /// - [`Sep45Error::InvalidExpectedContractArg`]: the caller argument
+    ///   `expected_web_auth_contract` is not a valid C-strkey.
+    /// - [`Sep45Error::InvalidExpectedServerKeyArg`]: the caller argument
+    ///   `expected_server_signing_key` is not a valid G-strkey.
+    /// - [`Sep45Error::InvalidEntryCount`]: zero entries (step 2), or fewer
     ///   than 3 entries when `client_domain` arg is present.
     ///   Note: the SEP-45 challenge-validation steps permit a server-only entry
     ///   for contracts that do not require client signatures; client-entry
     ///   enforcement is conservatively applied via
     ///   [`Sep45Error::MissingClientEntry`] (step 10).
-    /// - [`Sep45Error::UnsupportedCredentialType`] — any entry carries a
+    /// - [`Sep45Error::UnsupportedCredentialType`]: any entry carries a
     ///   credential type other than `SorobanCredentials::Address`.
-    /// - [`Sep45Error::UnexpectedSubInvocations`] — any entry has
+    /// - [`Sep45Error::UnexpectedSubInvocations`]: any entry has
     ///   `sub_invocations` (forbidden per the SEP-45 challenge-validation steps).
-    /// - [`Sep45Error::InvalidContractAddress`] — entry's contract address does
+    /// - [`Sep45Error::InvalidContractAddress`]: entry's contract address does
     ///   not match `expected_web_auth_contract`.
-    /// - [`Sep45Error::InvalidFunctionName`] — entry's function name is not
+    /// - [`Sep45Error::InvalidFunctionName`]: entry's function name is not
     ///   `"web_auth_verify"`.
-    /// - [`Sep45Error::InvalidArgsCount`] — fewer than 5 args in the first
+    /// - [`Sep45Error::InvalidArgsCount`]: fewer than 5 args in the first
     ///   entry's args map.
-    /// - [`Sep45Error::InvalidArgsFormat`] — args map is structurally invalid
+    /// - [`Sep45Error::InvalidArgsFormat`]: args map is structurally invalid
     ///   (e.g. duplicate Symbol key, or a Symbol key or String value with
     ///   invalid UTF-8 bytes).
-    /// - [`Sep45Error::InvalidAccountArg`] — `account` arg absent, malformed,
+    /// - [`Sep45Error::InvalidAccountArg`]: `account` arg absent, malformed,
     ///   not a C-strkey, or does not match `expected_account` (SEP-45 step 7.1).
-    /// - [`Sep45Error::HomeDomainMismatch`] — `home_domain` arg mismatch.
-    /// - [`Sep45Error::WebAuthDomainMismatch`] — `web_auth_domain` arg
+    /// - [`Sep45Error::HomeDomainMismatch`]: `home_domain` arg mismatch.
+    /// - [`Sep45Error::WebAuthDomainMismatch`]: `web_auth_domain` arg
     ///   mismatch (including cross-entry divergence detected at step 9b).
-    /// - [`Sep45Error::WebAuthDomainAccountMismatch`] — `web_auth_domain_account`
-    ///   arg mismatch.
-    /// - [`Sep45Error::ClientDomainMismatch`] — `client_domain` arg present
+    /// - [`Sep45Error::WebAuthDomainAccountMismatch`]: mismatch of the
+    ///   `web_auth_domain_account` arg.
+    /// - [`Sep45Error::ClientDomainMismatch`]: `client_domain` arg present
     ///   when `expected_client_domain` is `None`, absent when it is `Some`,
     ///   or its value differs from the expected value.
-    /// - [`Sep45Error::InvalidClientDomainAccount`] — `client_domain_account`
-    ///   is present but not a valid G-strkey, or differs across entries.
-    /// - [`Sep45Error::MissingNonce`] — `nonce` arg absent from any entry, or
+    /// - [`Sep45Error::InvalidClientDomainAccount`]: a present
+    ///   `client_domain_account` arg is not a valid G-strkey, or it differs
+    ///   across entries.
+    /// - [`Sep45Error::MissingNonce`]: `nonce` arg absent from any entry, or
     ///   the nonce string is empty (step 8).
-    /// - [`Sep45Error::NonceMismatch`] — nonce inconsistent across entries.
-    /// - [`Sep45Error::MissingClientDomainOp`] — `client_domain` arg present
+    /// - [`Sep45Error::NonceMismatch`]: nonce inconsistent across entries.
+    /// - [`Sep45Error::MissingClientDomainOp`]: `client_domain` arg present
     ///   but no client-domain-account credential entry found.
-    /// - [`Sep45Error::MissingServerEntry`] — no entry with server signing key
+    /// - [`Sep45Error::MissingServerEntry`]: no entry with server signing key
     ///   credentials found.
-    /// - [`Sep45Error::MissingClientEntry`] — no entry with client account
+    /// - [`Sep45Error::MissingClientEntry`]: no entry with client account
     ///   credentials found.
-    /// - [`Sep45Error::MissingServerSignature`] — server entry has no
+    /// - [`Sep45Error::MissingServerSignature`]: server entry has no
     ///   signature in its credentials.
-    /// - [`Sep45Error::InvalidServerSignature`] — server signature fails
+    /// - [`Sep45Error::InvalidServerSignature`]: server signature fails
     ///   `ed25519_dalek::VerifyingKey::verify_strict`.
     ///
     /// # Security
@@ -320,7 +324,7 @@ impl AuthorizationEntries {
 
         // ── Parse expected server signing key (validate G-strkey input) ──────
         // A malformed caller-supplied key is a different error class from a
-        // cryptographic verification failure — map it to InvalidExpectedServerKeyArg
+        // cryptographic verification failure; map it to InvalidExpectedServerKeyArg
         // rather than InvalidServerSignature so callers can distinguish "bad
         // argument" from "bad signature".
         let expected_server_key = stellar_strkey::ed25519::PublicKey::from_string(
@@ -331,6 +335,8 @@ impl AuthorizationEntries {
         })?;
 
         // ── Step 3-6: per-entry structural checks ────────────────────────────
+        // Collects each entry's validated `InvokeContractArgs` for steps 7-9b.
+        let mut invocations: Vec<&InvokeContractArgs> = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             // Step 3: No sub-invocations (sep-0045.md line 86).
             if !entry.root_invocation.sub_invocations.is_empty() {
@@ -338,14 +344,13 @@ impl AuthorizationEntries {
             }
 
             // Step 4: Function must be ContractFn variant.
-            let contract_fn = match &entry.root_invocation.function {
-                SorobanAuthorizedFunction::ContractFn(fn_args) => fn_args,
-                _ => {
-                    return Err(Sep45Error::InvalidFunctionName {
-                        found: "<non-contract function>".to_owned(),
-                        expected: WEB_AUTH_VERIFY_FN,
-                    });
-                }
+            let SorobanAuthorizedFunction::ContractFn(contract_fn) =
+                &entry.root_invocation.function
+            else {
+                return Err(Sep45Error::InvalidFunctionName {
+                    found: "<non-contract function>".to_owned(),
+                    expected: WEB_AUTH_VERIFY_FN,
+                });
             };
 
             // Step 5: Contract address = expected web auth contract
@@ -367,25 +372,16 @@ impl AuthorizationEntries {
                     expected: WEB_AUTH_VERIFY_FN,
                 });
             }
+
+            invocations.push(contract_fn);
         }
 
         // ── Step 7: Extract and validate args from first entry ───────────────
         // Per the SEP-45 challenge args schema, args is a Map<Symbol, String>
         // with keys: account, home_domain, web_auth_domain,
         // web_auth_domain_account, nonce, [client_domain, client_domain_account].
-        let first_fn = match &entries[0].root_invocation.function {
-            SorobanAuthorizedFunction::ContractFn(fn_args) => fn_args,
-            // SAFETY: Step 3-6 already verified every entry is ContractFn.
-            // If this arm is reached it is an internal logic error; we return
-            // a typed error rather than panic so the "Never panics" rustdoc
-            // contract holds and `#![deny(clippy::panic)]` is satisfied.
-            _ => {
-                return Err(Sep45Error::InvalidFunctionName {
-                    found: "<non-contract function>".to_owned(),
-                    expected: WEB_AUTH_VERIFY_FN,
-                });
-            }
-        };
+        // Step 2 refused an empty entry list, so the first invocation exists.
+        let first_fn = invocations[0];
 
         // The args is a VecM<ScVal>; first element must be a ScMap.
         // Per the SEP-45 challenge args schema, the args field is a single
@@ -400,9 +396,7 @@ impl AuthorizationEntries {
 
         let args_map = extract_args_map(&first_fn.args[0])?;
 
-        // Validate minimum arg count: account, home_domain, web_auth_domain,
-        // web_auth_domain_account, nonce = 5 required.
-        const MIN_ARGS: usize = 5;
+        // Validate minimum arg count.
         if args_map.len() < MIN_ARGS {
             return Err(Sep45Error::InvalidArgsCount {
                 found: args_map.len(),
@@ -410,7 +404,7 @@ impl AuthorizationEntries {
             });
         }
 
-        // Extract `account` arg — must be a C-strkey.
+        // Extract `account` arg; it must be a C-strkey.
         let account_str = args_map
             .get("account")
             .ok_or_else(|| Sep45Error::InvalidAccountArg {
@@ -468,7 +462,9 @@ impl AuthorizationEntries {
             });
         }
 
-        // Extract `web_auth_domain_account` arg — must be the server signing key.
+        // Extract `web_auth_domain_account` arg; it must be the server signing
+        // key. On a match it equals `expected_server_signing_key`, which
+        // already parsed into `expected_server_key`.
         let wada_found = args_map
             .get("web_auth_domain_account")
             .ok_or_else(|| Sep45Error::WebAuthDomainAccountMismatch {
@@ -483,18 +479,6 @@ impl AuthorizationEntries {
                 expected: expected_server_signing_key.to_owned(),
             });
         }
-
-        let web_auth_domain_account = stellar_strkey::ed25519::PublicKey::from_string(&wada_found)
-            .map_err(|_e| {
-                // `_e` is the strkey parse error; we return a typed variant
-                // that names the found vs expected value. The raw parse error
-                // is intentionally dropped — `wada_found` already carries the
-                // diagnostic string for the mismatch context.
-                Sep45Error::WebAuthDomainAccountMismatch {
-                    found: wada_found.clone(),
-                    expected: expected_server_signing_key.to_owned(),
-                }
-            })?;
 
         // Extract optional `client_domain` and `client_domain_account` args.
         let client_domain = args_map.get("client_domain").cloned();
@@ -556,28 +540,19 @@ impl AuthorizationEntries {
             return Err(Sep45Error::MissingNonce { entry_index: 0 });
         }
 
-        // ── Re-check entry count if client_domain present (≥ 3) ─────────────
-        if client_domain.is_some() && entries.len() < 3 {
+        // ── Re-check entry count if client_domain present ───────────────────
+        if client_domain.is_some() && entries.len() < MIN_ENTRIES_WITH_CLIENT_DOMAIN {
             return Err(Sep45Error::InvalidEntryCount {
                 found: entries.len(),
-                expected_min: 3,
+                expected_min: MIN_ENTRIES_WITH_CLIENT_DOMAIN,
             });
         }
 
         // ── Step 9: Verify nonce consistent across all entries ───────────────
-        for (idx, entry) in entries.iter().enumerate().skip(1) {
-            let fn_args = match &entry.root_invocation.function {
-                SorobanAuthorizedFunction::ContractFn(a) => a,
-                // SAFETY: Step 3-6 already verified every entry is ContractFn.
-                // Return typed error to preserve the "Never panics" rustdoc
-                // contract and satisfy `#![deny(clippy::panic)]`.
-                _ => {
-                    return Err(Sep45Error::InvalidFunctionName {
-                        found: "<non-contract function>".to_owned(),
-                        expected: WEB_AUTH_VERIFY_FN,
-                    });
-                }
-            };
+        // Keeps each further entry's args map for step 9b, which runs only
+        // after every entry passed step 9.
+        let mut other_args = Vec::with_capacity(invocations.len().saturating_sub(1));
+        for (idx, fn_args) in invocations.iter().enumerate().skip(1) {
             if fn_args.args.is_empty() {
                 return Err(Sep45Error::MissingNonce { entry_index: idx });
             }
@@ -588,6 +563,7 @@ impl AuthorizationEntries {
             if *entry_nonce != nonce_str {
                 return Err(Sep45Error::NonceMismatch { entry_index: idx });
             }
+            other_args.push((idx, entry_args));
         }
 
         // ── Step 9b: Cross-entry args consistency ────────────────────────────
@@ -596,24 +572,7 @@ impl AuthorizationEntries {
         // values as the reference extracted in step 7. A server that injects
         // different args into the client entry would cause the client to sign a
         // different invocation context than the server entry references.
-        for (idx, entry) in entries.iter().enumerate().skip(1) {
-            let fn_args = match &entry.root_invocation.function {
-                SorobanAuthorizedFunction::ContractFn(a) => a,
-                _ => {
-                    // Steps 3-6 already verified ContractFn; this branch is
-                    // an internal logic error — return typed error to satisfy
-                    // the "Never panics" contract and #![deny(clippy::panic)].
-                    return Err(Sep45Error::InvalidFunctionName {
-                        found: "<non-contract function>".to_owned(),
-                        expected: WEB_AUTH_VERIFY_FN,
-                    });
-                }
-            };
-            if fn_args.args.is_empty() {
-                return Err(Sep45Error::MissingNonce { entry_index: idx });
-            }
-            let entry_args = extract_args_map(&fn_args.args[0])?;
-
+        for (idx, entry_args) in &other_args {
             // Validate web_auth_domain.
             let entry_wad = entry_args
                 .get("web_auth_domain")
@@ -765,7 +724,7 @@ impl AuthorizationEntries {
             server_account: expected_server_key,
             client_account,
             web_auth_domain: web_auth_domain_found,
-            web_auth_domain_account,
+            web_auth_domain_account: expected_server_key,
             nonce: nonce_str,
             expected_home_domain: home_domain_found,
             web_auth_contract: expected_contract,
@@ -802,7 +761,7 @@ fn sc_address_to_string(address: &ScAddress) -> Result<String, Sep45Error> {
             Ok(format!("{contract}"))
         }
         // MuxedAccount, ClaimableBalance, LiquidityPool are not valid
-        // SEP-45 credential addresses — return an error.
+        // SEP-45 credential addresses; return an error.
         _ => Err(Sep45Error::InvalidContractAddress {
             found: "non-account non-contract ScAddress variant".to_owned(),
             expected: "C-strkey contract address".to_owned(),
@@ -816,7 +775,7 @@ fn sc_address_to_string(address: &ScAddress) -> Result<String, Sep45Error> {
 /// The spec stores args as `Map<Symbol, String>` per `sep-0045.md` lines
 /// 203-276.
 ///
-/// Non-Symbol keys and non-String values are silently skipped — SEP-45 args
+/// Non-Symbol keys and non-String values are silently skipped: SEP-45 args
 /// MUST be Symbol→String pairs; other types are irrelevant to the validation
 /// contract and are ignored rather than hard-errored so that forward-compatible
 /// server extensions do not break existing clients.
@@ -828,20 +787,11 @@ fn sc_address_to_string(address: &ScAddress) -> Result<String, Sep45Error> {
 fn extract_args_map(
     arg_val: &ScVal,
 ) -> Result<std::collections::HashMap<String, String>, Sep45Error> {
-    let map = match arg_val {
-        ScVal::Map(Some(m)) => m,
-        ScVal::Map(None) => {
-            return Err(Sep45Error::InvalidArgsCount {
-                found: 0,
-                expected_min: 5,
-            });
-        }
-        _ => {
-            return Err(Sep45Error::InvalidArgsCount {
-                found: 0,
-                expected_min: 5,
-            });
-        }
+    let ScVal::Map(Some(map)) = arg_val else {
+        return Err(Sep45Error::InvalidArgsCount {
+            found: 0,
+            expected_min: MIN_ARGS,
+        });
     };
 
     let mut result = std::collections::HashMap::with_capacity(map.len());
@@ -861,7 +811,7 @@ fn extract_args_map(
             _ => continue,
         };
 
-        // Reject duplicate Symbol keys before checking the value type —
+        // Reject duplicate Symbol keys before checking the value type,
         // fail-closed against ambiguous server input regardless of value kind.
         if !seen_symbol_keys.insert(key_str.clone()) {
             return Err(Sep45Error::InvalidArgsFormat {
@@ -917,14 +867,8 @@ fn verify_server_signature(
     // Shape: Vec<Map{public_key: Bytes(32), signature: Bytes(64)}>.
     // The outer Vec holds one Map per signer; each Map carries a
     // public_key and a signature per the SEP-45 signing convention.
-    let sig_vec = match &addr_creds.signature {
-        ScVal::Vec(Some(v)) => v,
-        ScVal::Vec(None) | ScVal::Void => {
-            return Err(Sep45Error::MissingServerSignature);
-        }
-        _ => {
-            return Err(Sep45Error::MissingServerSignature);
-        }
+    let ScVal::Vec(Some(sig_vec)) = &addr_creds.signature else {
+        return Err(Sep45Error::MissingServerSignature);
     };
 
     if sig_vec.is_empty() {
@@ -975,50 +919,22 @@ fn verify_server_signature(
         });
     }
 
-    // Build the authorization preimage.
-    // HashIdPreimageSorobanAuthorization: { network_id: Hash, nonce: i64,
-    //   signature_expiration_ledger: u32, invocation: SorobanAuthorizedInvocation }
-    let network_id = {
-        let mut hasher = Sha256::new();
-        hasher.update(network_passphrase.as_bytes());
-        Hash(hasher.finalize().into())
-    };
+    let payload = auth_payload_hash(
+        network_passphrase,
+        addr_creds,
+        &entry.root_invocation,
+        |detail| Sep45Error::InvalidServerSignature {
+            detail: format!("failed to encode authorization preimage: {detail}"),
+        },
+    )?;
 
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id,
-        nonce: addr_creds.nonce,
-        signature_expiration_ledger: addr_creds.signature_expiration_ledger,
-        invocation: entry.root_invocation.clone(),
-    });
-
-    // XDR-encode the preimage and SHA-256 hash it.
-    let mut preimage_bytes = Vec::new();
-    preimage
-        .write_xdr(&mut stellar_xdr::Limited::new(
-            &mut preimage_bytes,
-            Limits::none(),
-        ))
-        .map_err(|e| Sep45Error::InvalidServerSignature {
-            detail: format!("failed to encode authorization preimage: {e}"),
-        })?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(&preimage_bytes);
-    let payload = hasher.finalize();
-
-    // Verify with ed25519_dalek VerifyingKey::verify_strict.
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| Sep45Error::InvalidServerSignature {
-            detail: format!(
-                "public_key has wrong length: expected 32 bytes, got {}",
-                pk_bytes.len()
-            ),
-        })?;
-    let verifying_key =
-        VerifyingKey::from_bytes(&pk_arr).map_err(|e| Sep45Error::InvalidServerSignature {
+    // Verify with ed25519_dalek VerifyingKey::verify_strict. The public_key
+    // bytes equal the expected key (checked above), so its 32 bytes are used.
+    let verifying_key = VerifyingKey::from_bytes(&expected_key.0).map_err(|e| {
+        Sep45Error::InvalidServerSignature {
             detail: format!("invalid ed25519 public key bytes: {e}"),
-        })?;
+        }
+    })?;
 
     let sig_arr: [u8; 64] =
         sig_bytes
@@ -1040,6 +956,35 @@ fn verify_server_signature(
     Ok(())
 }
 
+/// Returns the signature payload of an address credential: the SHA-256 hash
+/// of the XDR-encoded `HashIdPreimageSorobanAuthorization` over the network id
+/// of `network_passphrase`, the credential's nonce and expiration ledger, and
+/// `invocation`.
+///
+/// When the preimage cannot be encoded, returns the error `to_error` builds
+/// from the encoder's text.
+pub(super) fn auth_payload_hash(
+    network_passphrase: &str,
+    addr_creds: &SorobanAddressCredentials,
+    invocation: &SorobanAuthorizedInvocation,
+    to_error: impl FnOnce(String) -> Sep45Error,
+) -> Result<[u8; 32], Sep45Error> {
+    let preimage = build_auth_preimage(
+        AuthCredentialsVersion::V1,
+        Sha256::digest(network_passphrase.as_bytes()).into(),
+        addr_creds.nonce,
+        addr_creds.signature_expiration_ledger,
+        &addr_creds.address,
+        invocation.clone(),
+    );
+    auth_signature_payload(&preimage).map_err(|e| {
+        to_error(match e {
+            AuthPreimageError::Encode { detail } => detail,
+            _ => e.to_string(),
+        })
+    })
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1052,7 +997,7 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_xdr::ScMapEntry;
+    use stellar_xdr::{Hash, Limits, ScMapEntry};
 
     // ── Test helpers ──────────────────────────────────────────────────────────
 
@@ -1103,7 +1048,7 @@ mod tests {
 
         // Always use server key for web_auth_domain_account in this fixture.
         // The client_domain_account_str is only used when building the args map
-        // if client_domain is present — see the map_entries push below.
+        // if client_domain is present; see the map_entries push below.
         let web_auth_domain_account_str = server_g_str.clone();
 
         // Build args map ScVal.
@@ -1224,7 +1169,7 @@ mod tests {
             root_invocation: invocation.clone(),
         };
 
-        // Build client entry — unsigned (Void signature).
+        // Build client entry, unsigned (Void signature).
         let client_contract_bytes = stellar_strkey::Contract::from_string(client_account)
             .unwrap()
             .0;
@@ -1242,7 +1187,7 @@ mod tests {
 
         let mut all_entries = vec![server_entry, client_entry];
 
-        // Optionally add client domain entry — collapsed per clippy::collapsible_if.
+        // Optionally add client domain entry.
         if with_client_domain
             && let (Some(_cda_str), Some(cda_seed)) =
                 (client_domain_account_str, client_domain_signing_key_seed)
@@ -1352,11 +1297,37 @@ mod tests {
         let parsed = result.unwrap();
         assert_eq!(parsed.expected_home_domain, home);
         assert_eq!(parsed.web_auth_domain, web_auth);
+        assert_eq!(format!("{}", parsed.web_auth_domain_account), server_key);
         assert_eq!(parsed.nonce, nonce);
-        assert_eq!(parsed.nonce_bytes(), nonce.as_bytes());
         assert_eq!(parsed.entries.len(), 2);
         assert!(parsed.client_domain.is_none());
         assert!(parsed.client_domain_account.is_none());
+
+        // A server signature that is not a non-empty `Vec` is missing.
+        for signature in [ScVal::Void, ScVal::Vec(None), ScVal::Bool(true)] {
+            let mut server_entry = parsed.entries[parsed.server_entry_index].clone();
+            if let SorobanCredentials::Address(creds) = &mut server_entry.credentials {
+                creds.signature = signature;
+            }
+            assert!(matches!(
+                verify_server_signature(&server_entry, network, &parsed.server_account),
+                Err(Sep45Error::MissingServerSignature)
+            ));
+        }
+    }
+
+    /// An args value that is not a `Map` is refused as an args count of 0.
+    #[test]
+    fn extract_args_map_refuses_a_value_that_is_not_a_map() {
+        for value in [ScVal::Map(None), ScVal::Void] {
+            assert!(matches!(
+                extract_args_map(&value),
+                Err(Sep45Error::InvalidArgsCount {
+                    found: 0,
+                    expected_min: 5
+                })
+            ));
+        }
     }
 
     #[test]
@@ -1970,7 +1941,7 @@ mod tests {
             root_invocation: server_invocation,
         };
 
-        // Client entry uses a DIFFERENT nonce — should trigger NonceMismatch.
+        // Client entry uses a DIFFERENT nonce, which should trigger NonceMismatch.
         let client_invocation = make_invocation_with_nonce(&other_nonce);
         let client_bytes = stellar_strkey::Contract::from_string(client).unwrap().0;
         let client_entry = SorobanAuthorizationEntry {
@@ -2161,7 +2132,7 @@ mod tests {
         let actual_pubkey = actual_server_key.verifying_key().to_bytes();
         let actual_g_str = stellar_strkey::ed25519::PublicKey(actual_pubkey).to_string();
 
-        // Different signing key — credentials won't match expected key.
+        // Different signing key: credentials won't match expected key.
         let different_seed = [9u8; 32];
         let different_key = SigningKey::from_bytes(&different_seed);
         let different_pubkey = different_key.verifying_key().to_bytes();
@@ -2247,7 +2218,7 @@ mod tests {
         )
         .unwrap_err();
         // Should fail because server entry has no signature and won't have
-        // verified sig — the MissingServerEntry is from the identify phase.
+        // verified sig; the MissingServerEntry is from the identify phase.
         // The sig check would come first IF server_idx is found, but here it
         // can't be found because credential address ≠ expected server key.
         assert!(
@@ -2435,7 +2406,7 @@ mod tests {
         // The SEP-45 canonical example uses a 10-byte nonce ("2318448561").
         // The spec places no length constraint on nonces.
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let short_nonce = "2318448561"; // 10 bytes — spec canonical example
+        let short_nonce = "2318448561"; // 10 bytes, the spec canonical example
         let network = test_network();
         let server_key = server_signing_key_str(&server_seed);
 
@@ -2470,7 +2441,6 @@ mod tests {
         );
         let parsed = result.unwrap();
         assert_eq!(parsed.nonce, short_nonce);
-        assert_eq!(parsed.nonce_bytes(), short_nonce.as_bytes());
     }
 
     #[test]
@@ -2660,7 +2630,7 @@ mod tests {
             root_invocation: invocation,
         };
 
-        // Only 2 entries — no client_domain_account entry.
+        // Only 2 entries: no client_domain_account entry.
         let entries_xdr =
             SorobanAuthorizationEntries(vec![server_entry, client_entry].try_into().unwrap());
         let mut out = Vec::new();
@@ -2754,7 +2724,7 @@ mod tests {
         let network = test_network();
         let server_key_str = server_signing_key_str(&server_seed);
 
-        // G-strkey for a dummy client_domain_account — needed so build_test_entries_xdr
+        // G-strkey for a dummy client_domain_account, needed so build_test_entries_xdr
         // inserts the client_domain/client_domain_account args into the map.
         let cd_seed = [9u8; 32];
         let cd_key_str = server_signing_key_str(&cd_seed);
@@ -2776,7 +2746,7 @@ mod tests {
             Some(cd_key_str.as_str()),  // client_domain_account present in args map
         );
 
-        // The caller passes None — they do not expect any client_domain.
+        // The caller passes None: they do not expect any client_domain.
         // The check at step 3b fires before the "≥ 3 entries" re-check.
         let err = AuthorizationEntries::parse_and_validate(
             &xdr_b64,
@@ -3043,7 +3013,7 @@ mod tests {
         };
         assert!(
             matches!(cd_creds.signature, stellar_xdr::ScVal::Void),
-            "client-domain entry must remain Void — only the client entry is signed by ephemeral key"
+            "client-domain entry must remain Void; only the client entry is signed by ephemeral key"
         );
     }
 
@@ -3166,7 +3136,7 @@ mod tests {
         )
         .unwrap();
 
-        // Deterministic ephemeral seed — use the same value to derive expected pubkey.
+        // Deterministic ephemeral seed; use the same value to derive expected pubkey.
         let ephemeral_seed = [0xC0u8; 32];
         let ephemeral_key = SigningKey::from_bytes(&ephemeral_seed);
         let expected_verifying_key = ephemeral_key.verifying_key();
@@ -3332,7 +3302,7 @@ mod tests {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
                     val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
                 },
-                // Duplicate "nonce" key — same symbol, different value.
+                // Duplicate "nonce" key: same symbol, different value.
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
                     val: ScVal::String(ScString(
@@ -3508,7 +3478,7 @@ mod tests {
         let entries_xdr =
             SorobanAuthorizationEntries(vec![entry].try_into().expect("single-entry VecM"));
 
-        // ENCODE with Limits::none() — write-side; does not invoke the bounded
+        // ENCODE with Limits::none() (write side); does not invoke the bounded
         // read path. Writing 600 levels of nesting fits the test stack.
         let mut raw_bytes = Vec::new();
         entries_xdr
@@ -3519,7 +3489,7 @@ mod tests {
             .expect("encoding a deep structure must succeed");
         let deep_b64 = BASE64_STANDARD.encode(&raw_bytes);
 
-        // Dummy params — execution never reaches validation of these values
+        // Dummy params; execution never reaches validation of these values
         // because the XDR decode at step 1 fails first.
         let err = AuthorizationEntries::parse_and_validate(
             &deep_b64,
@@ -3567,7 +3537,7 @@ mod tests {
             None,
         );
 
-        // Pass a DIFFERENT expected_account — distinct valid C-strkey.
+        // Pass a DIFFERENT expected_account, a distinct valid C-strkey.
         let different_account = "CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3";
         let err = AuthorizationEntries::parse_and_validate(
             &xdr_b64,
@@ -3709,7 +3679,7 @@ mod tests {
 
         // Build an args map where "nonce" appears twice:
         //   first occurrence  → ScVal::String (valid)
-        //   second occurrence → ScVal::I32    (non-String — evaded the old dup check)
+        //   second occurrence → ScVal::I32    (non-String)
         let dup_nonstring_map_val = ScVal::Map(Some(ScMap(
             vec![
                 ScMapEntry {
@@ -3724,7 +3694,7 @@ mod tests {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
                     val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
                 },
-                // Duplicate "nonce" key — non-String value (ScVal::I32).
+                // Duplicate "nonce" key with a non-String value (ScVal::I32).
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
                     val: ScVal::I32(42),
@@ -4533,7 +4503,7 @@ mod tests {
             root_invocation: server_invocation,
         };
 
-        // Client entry uses a DIFFERENT client_domain — should trigger ClientDomainMismatch.
+        // Client entry uses a DIFFERENT client_domain, which should trigger ClientDomainMismatch.
         let client_invocation = make_invocation_with_client_domain(alt_client_domain);
         let client_bytes = stellar_strkey::Contract::from_string(client).unwrap().0;
         let client_entry = SorobanAuthorizationEntry {

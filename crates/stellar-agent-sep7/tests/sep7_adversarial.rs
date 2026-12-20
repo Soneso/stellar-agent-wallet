@@ -124,7 +124,7 @@ fn toml_without_signing_key() -> &'static str {
 async fn verify_with_injected_body(
     uri: &str,
     origin_domain: &str,
-    signature_b64: Option<&str>,
+    signature_b64: &str,
     toml_body: &str,
 ) -> Result<SignatureStatus, Sep7Error> {
     // Delegate entirely to the production post-fetch path.
@@ -725,7 +725,7 @@ async fn c2_tampered_uri_signature_fails() {
     let (_, sig_part) = tampered.split_once("&signature=").unwrap();
     let sig_decoded = urlencoding_decode(sig_part);
 
-    let status = verify_with_injected_body(&tampered, "example.com", Some(&sig_decoded), &toml)
+    let status = verify_with_injected_body(&tampered, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(
@@ -796,10 +796,9 @@ async fn c3_signature_for_different_uri_fails() {
     // Append the URL-encoded sig from A to uri_b.
     let uri_b_with_sig = format!("{uri_b}&signature={sig_part_a_urlenc}");
 
-    let status =
-        verify_with_injected_body(&uri_b_with_sig, "example.com", Some(&sig_decoded_a), &toml)
-            .await
-            .unwrap();
+    let status = verify_with_injected_body(&uri_b_with_sig, "example.com", &sig_decoded_a, &toml)
+        .await
+        .unwrap();
     assert_eq!(
         status,
         SignatureStatus::Failed,
@@ -819,14 +818,10 @@ async fn c4_toml_without_signing_key_returns_signing_key_not_in_toml() {
     let (_, sig_part) = uri.split_once("&signature=").unwrap();
     let sig_decoded = urlencoding_decode(sig_part);
 
-    let err = verify_with_injected_body(
-        uri,
-        "example.com",
-        Some(&sig_decoded),
-        toml_without_signing_key(),
-    )
-    .await
-    .unwrap_err();
+    let err =
+        verify_with_injected_body(uri, "example.com", &sig_decoded, toml_without_signing_key())
+            .await
+            .unwrap_err();
     assert!(
         matches!(err, Sep7Error::SigningKeyNotInToml),
         "toml without URI_REQUEST_SIGNING_KEY must return SigningKeyNotInToml, got: {err:?}"
@@ -851,7 +846,7 @@ async fn c5_key_mismatch_signature_fails() {
     let (_, sig_part) = signed.split_once("&signature=").unwrap();
     let sig_decoded = urlencoding_decode(sig_part);
 
-    let status = verify_with_injected_body(&signed, "example.com", Some(&sig_decoded), &toml)
+    let status = verify_with_injected_body(&signed, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(
@@ -917,7 +912,7 @@ async fn c9_valid_signed_uri_verifies() {
     let (_, sig_part) = signed.split_once("&signature=").unwrap();
     let sig_decoded = urlencoding_decode(sig_part);
 
-    let status = verify_with_injected_body(&signed, "example.com", Some(&sig_decoded), &toml)
+    let status = verify_with_injected_body(&signed, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(
@@ -947,7 +942,7 @@ async fn c10_parameters_appended_after_a_valid_signature_are_refused() {
             if detail == "signature must be the last parameter"),
         "unexpected parse refusal: {err:?}"
     );
-    let err = verify_with_injected_body(&appended, "example.com", Some(&signature), &toml)
+    let err = verify_with_injected_body(&appended, "example.com", &signature, &toml)
         .await
         .unwrap_err();
     assert!(
@@ -983,7 +978,7 @@ async fn d1_same_signed_uri_verifies_twice_demonstrating_no_replay_protection() 
     let sig_decoded = urlencoding_decode(sig_part);
 
     // First verification — real path.
-    let status1 = verify_with_injected_body(&signed, "example.com", Some(&sig_decoded), &toml)
+    let status1 = verify_with_injected_body(&signed, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(
@@ -994,7 +989,7 @@ async fn d1_same_signed_uri_verifies_twice_demonstrating_no_replay_protection() 
 
     // Second verification — same URI, same result.
     // Demonstrates there is no built-in replay protection.
-    let status2 = verify_with_injected_body(&signed, "example.com", Some(&sig_decoded), &toml)
+    let status2 = verify_with_injected_body(&signed, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(
@@ -1032,7 +1027,7 @@ async fn d2_uri_with_network_passphrase_mutated_fails() {
     let (_, sig_part) = signed_testnet.split_once("&signature=").unwrap();
     let sig_decoded = urlencoding_decode(sig_part);
 
-    let status = verify_with_injected_body(&mutated, "example.com", Some(&sig_decoded), &toml)
+    let status = verify_with_injected_body(&mutated, "example.com", &sig_decoded, &toml)
         .await
         .unwrap();
     assert_eq!(

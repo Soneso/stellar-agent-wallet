@@ -60,30 +60,6 @@ pub enum Sep53Error {
         detail: String,
     },
 
-    /// The signature bytes do not represent a structurally valid ed25519
-    /// signature (e.g. non-canonical or malformed encoding).
-    ///
-    /// Distinct from [`Sep53Error::VerificationFailed`]: this variant indicates
-    /// that the 64 bytes cannot be parsed as a signature structure at all.
-    /// In practice, `Signature::from_bytes` of ed25519 3.0.0 (re-exported by
-    /// ed25519-dalek 3.0.0) is infallible (it always produces a `Signature`
-    /// from 64 bytes), so this variant is
-    /// reserved for future stricter validation or library changes.
-    ///
-    /// # Errors
-    ///
-    /// Reserved for structural signature parse failure.
-    ///
-    /// # Redaction invariant
-    ///
-    /// `detail` MUST NOT contain raw signature bytes or other secret material.
-    /// It is surfaced verbatim at Display sites.
-    #[error("invalid signature encoding: {detail}")]
-    InvalidSignature {
-        /// Non-secret description of the signature encoding failure.
-        detail: String,
-    },
-
     /// The signature did not verify against the given message and public key.
     ///
     /// The signature is structurally valid but does not authenticate the

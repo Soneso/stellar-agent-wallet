@@ -15,9 +15,9 @@
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::resolve_and_check_signer;
 use crate::error::Sep43Error;
-use crate::signing::{refuse_mainnet, sign_message_bytes};
+use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_bytes};
 
 /// Dispatches the SEP-43 `signMessage` method.
 ///
@@ -40,14 +40,14 @@ use crate::signing::{refuse_mainnet, sign_message_bytes};
 ///
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — provided passphrase does not
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: provided passphrase does not
 ///   match the profile's.
-/// - [`Sep43Error::InvalidAddress`] — provided `address` is not a valid strkey
+/// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
 ///   or does not match the signing key.
-/// - [`Sep43Error::InvalidMessage`] — `message` is empty or exceeds the
+/// - [`Sep43Error::InvalidMessage`]: `message` is empty or exceeds the
 ///   SEP-53 maximum length.
-/// - [`Sep43Error::UserRejected`] — signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`] — signer wallet-state error.
+/// - [`Sep43Error::UserRejected`]: signer user-rejection.
+/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
 ///
 /// # Panics
 ///
@@ -61,39 +61,14 @@ pub async fn dispatch(
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
 
-    // Network-passphrase guard: fail-closed if the client supplies a mismatched
-    // passphrase. The passphrase is not mixed into the signed bytes; this is a
-    // caller-intent validation gate only.
-    if let Some(provided) = network_passphrase
-        && provided != profile.network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            &profile.network_passphrase,
-        ));
-    }
+    // Network-passphrase guard. The passphrase is not mixed into the signed
+    // bytes; this is a caller-intent validation gate only.
+    check_network_passphrase(network_passphrase, &profile.network_passphrase)?;
 
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-        let signer_pubkey =
-            signer
-                .public_key()
-                .await
-                .map_err(|e| Sep43Error::SignerUnavailable {
-                    detail: format!("public_key fetch failed: {e}"),
-                })?;
-        let signer_g = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-            .to_string()
-            .to_string();
-        if addr != signer_g {
-            return Err(Sep43Error::InvalidAddress {
-                detail: format!(
-                    "provided address does not match the signing key (expected {signer_g:?})"
-                ),
-                expected_type: "G-strkey matching the signing key",
-            });
-        }
+    // The optional address must name the key that will actually sign; the key
+    // is fetched only when an address is supplied.
+    if address.is_some() {
+        resolve_and_check_signer(signer, address).await?;
     }
 
     let (signature_b64, signer_address) =

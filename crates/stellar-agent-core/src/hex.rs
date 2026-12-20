@@ -118,9 +118,22 @@ fn decode_hex32_with(
     Ok(out)
 }
 
-/// Returns `true` when `s` has byte length `len` and contains only lowercase ASCII hex digits.
+/// Returns `true` when `s` has byte length `len` and contains only lowercase
+/// ASCII hex digits (`0-9`, `a-f`).
+///
+/// Uppercase digits, non-ASCII input and any other length return `false`.
+/// The function never panics.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::hex::{is_lower_hex, SHA256_HEX_LEN};
+///
+/// assert!(is_lower_hex(&"ab".repeat(32), SHA256_HEX_LEN));
+/// assert!(!is_lower_hex(&"AB".repeat(32), SHA256_HEX_LEN));
+/// ```
 #[must_use]
-pub(crate) fn is_lower_hex(s: &str, len: usize) -> bool {
+pub fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

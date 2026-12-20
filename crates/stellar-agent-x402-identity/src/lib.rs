@@ -9,7 +9,7 @@
 //!
 //! # Primary consumer
 //!
-//! `stellar-agent-mcp` — the `stellar_x402_authenticated_payment` MCP tool
+//! `stellar-agent-mcp`, where the `stellar_x402_authenticated_payment` MCP tool
 //! calls [`gate::resolve_and_verify_counterparty`] and then calls
 //! `stellar_agent_x402::exact::create_payment`.
 //!
@@ -17,7 +17,7 @@
 //!
 //! x402 has **no native identity wire field**.  `PaymentRequirements` =
 //! `{ scheme, network, asset, amount, payTo, maxTimeoutSeconds, extra }` and
-//! `ExactStellarPayloadV2 = { transaction }` — there is no identity slot.
+//! `ExactStellarPayloadV2 = { transaction }`, so there is no identity slot.
 //!
 //! The SEP-10 identity is bound as an **HTTP-layer companion**:
 //!
@@ -30,17 +30,17 @@
 //!
 //! # Non-goals
 //!
-//! - SEP-45 (C-account Soroban web auth) — out of scope for this crate.
-//! - x402 payee / facilitator logic — this crate is payer-side only.
-//! - Caching or session reuse — every call generates a fresh ephemeral key.
-//! - On-chain submission — this crate produces a JWT; the payment payload is
+//! - SEP-45 (C-account Soroban web auth): out of scope for this crate.
+//! - x402 payee / facilitator logic: this crate is payer-side only.
+//! - Caching or session reuse: every call generates a fresh ephemeral key.
+//! - On-chain submission: this crate produces a JWT; the payment payload is
 //!   produced by `stellar_agent_x402::exact::create_payment`.
 //!
 //! # Sibling crates
 //!
-//! - `stellar_agent_x402` — x402 Exact Stellar payment construction.
-//! - [`stellar_agent_sep10`] — SEP-10 challenge/response client + ephemeral flow.
-//! - [`stellar_agent_network`] — `stellar.toml` fetch + `MinimalSep1` parser.
+//! - `stellar_agent_x402`: x402 Exact Stellar payment construction.
+//! - [`stellar_agent_sep10`]: SEP-10 challenge/response client + ephemeral flow.
+//! - [`stellar_agent_network`]: `stellar.toml` fetch + `MinimalSep1` parser.
 //!
 //! # Feature `mainnet-write`
 //!

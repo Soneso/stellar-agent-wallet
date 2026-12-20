@@ -54,8 +54,8 @@ use crate::error::Sep48Error;
 ///
 /// # Arguments
 ///
-/// * `rpc_url` — the Stellar RPC endpoint to query.
-/// * `contract_strkey` — the C-strkey of the contract.
+/// * `rpc_url`: the Stellar RPC endpoint to query.
+/// * `contract_strkey`: the C-strkey of the contract.
 ///
 /// # Returns
 ///
@@ -89,11 +89,9 @@ pub async fn discover_claimed_seps(
 /// section of a WASM file.
 ///
 /// Uses `wasmparser` to iterate WASM payloads and find the `contractmetav0`
-/// custom section. This replaces any byte-search approach which is vulnerable
-/// to data-section collision: a malicious WASM could plant the section name
-/// marker in a data section or function body, producing false positives.
-/// `wasmparser::Parser::parse_all` correctly identifies only actual custom
-/// sections.
+/// custom section. `wasmparser::Parser::parse_all` identifies only actual
+/// custom sections, so a section name marker planted in a data section or
+/// function body is not read.
 ///
 /// # SEP-47 parsing logic
 ///
@@ -116,7 +114,7 @@ pub async fn discover_claimed_seps(
 ///
 /// `soroban_spec_tools::contract::Spec::new` is intentionally not reused for
 /// the meta section because it decodes with `Limits::none()` (unbounded
-/// depth/length — the untrusted-XDR DoS vector this crate guards against) and
+/// depth/length, the untrusted-XDR DoS vector this crate guards against) and
 /// fails hard on a malformed tail, whereas this function applies
 /// `untrusted_decode_limits` and tolerates a malformed tail.
 ///
@@ -125,7 +123,7 @@ pub async fn discover_claimed_seps(
 /// KMP Stellar SDK `SorobanContractParser.kt`: iterates `SCMetaEntryXdr`
 /// from the `contractmetav0` section; `SorobanContractInfo.supportedSeps`
 /// splits and trims the `"sep"` value.
-pub fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
+fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     use stellar_agent_xdr_limits::untrusted_decode_limits;
     use stellar_xdr::{ReadXdr, ScMetaEntry, ScMetaV0};
     use wasmparser::{Parser, Payload};
@@ -138,7 +136,7 @@ pub fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     for payload in parser.parse_all(wasm_bytes) {
         let payload = match payload {
             Ok(p) => p,
-            Err(_) => break, // malformed WASM — stop iteration, return empty
+            Err(_) => break, // malformed WASM: stop iteration, return empty
         };
         if let Payload::CustomSection(section) = payload
             && section.name() == "contractmetav0"
@@ -155,7 +153,7 @@ pub fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
 
     // ── 2. Decode SCMetaEntry XDR stream ─────────────────────────────────────
     // The section is a stream of XDR-encoded `SCMetaEntry` values appended
-    // with no frame — identical to the contractspecv0 section encoding per the
+    // with no frame, identical to the contractspecv0 section encoding per the
     // SEP-48 specification §"XDR Encoding".
     // The meta section bytes originate from the network (untrusted on-chain
     // source); bounded depth+len limits prevent stack exhaustion and oversized
@@ -194,7 +192,7 @@ pub fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
         .collect();
 
     seps.sort_by(|a, b| {
-        // Numeric sort: "41" < "10" if both parse, else lexicographic fallback.
+        // Numeric sort: "10" < "41" if both parse, else lexicographic fallback.
         match (a.parse::<u32>(), b.parse::<u32>()) {
             (Ok(an), Ok(bn)) => an.cmp(&bn),
             _ => a.cmp(b),
@@ -468,7 +466,7 @@ mod tests {
     #[test]
     fn extract_seps_wrong_section_name_is_ignored() {
         let data = encode_meta_entries(&[("sep", "41")]);
-        // Use "contractmetav1" (a hypothetical future name) — must NOT be read.
+        // A section named "contractmetav1" must NOT be read.
         let wasm = build_wasm_with_custom_section("contractmetav1", &data);
         let seps = extract_seps_from_wasm(&wasm);
         assert!(
@@ -500,13 +498,8 @@ mod tests {
     }
 
     /// Verifies that a WASM with a code section containing the bytes
-    /// "contractmetav0" does NOT return false SEP entries — the wasmparser
-    /// approach correctly identifies custom sections only.
-    ///
-    /// A prior byte-search approach was vulnerable to data-section collision:
-    /// a malicious WASM planting the marker in a function body would have
-    /// produced false SEP entries. `wasmparser` only yields
-    /// `Payload::CustomSection` for actual custom sections.
+    /// "contractmetav0" does NOT return false SEP entries: `wasmparser` only
+    /// yields `Payload::CustomSection` for actual custom sections.
     #[test]
     fn code_section_contractmetav0_marker_not_confused_as_custom_section() {
         // Minimal valid WASM with a code section that contains the
@@ -518,7 +511,7 @@ mod tests {
         //     ... "\x0econtractmetav0" bytes embedded in code body ...
         //
         // We embed the exact bytes that would trip a byte-search:
-        // 0x0e (LEB128 14) + "contractmetav0" (14 bytes) = the old pattern.
+        // 0x0e (LEB128 14) + "contractmetav0" (14 bytes).
         // wasmparser parses this as a code section body, NOT a custom section.
         let marker = b"\x0econtractmetav0";
         // A minimal code section: 1 function, body = [0x0b (end)] with marker prepended.

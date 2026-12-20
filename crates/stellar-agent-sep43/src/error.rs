@@ -337,12 +337,10 @@ impl Sep43Error {
     /// filtering alongside `sep45.*`, `sep10.*`, `nonce.*`, and `keyring.*`
     /// codes.
     ///
-    /// # Forward compatibility
+    /// # Exhaustiveness
     ///
-    /// The enum is `#[non_exhaustive]`; future variants return
-    /// `"sep43.unknown_error"` via the `_` arm. This is intentionally distinct
-    /// from any valid code so operators can detect unexpected variants in
-    /// telemetry.
+    /// The match names every variant with no wildcard arm, so a new variant
+    /// does not compile until it is given its own code.
     ///
     /// # Panics
     ///
@@ -366,13 +364,6 @@ impl Sep43Error {
     /// );
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "The `_ =>` arm is intentionally kept for forward-compatibility: \
-                  when a new variant is added without an explicit wire_code arm the \
-                  `#[non_exhaustive]` attribute allows the wildcard without error, \
-                  but telemetry will fire on `sep43.unknown_error`."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::WalletUnlockFailed { .. } => "sep43.wallet_unlock_failed",
@@ -390,7 +381,6 @@ impl Sep43Error {
             Self::MainnetSigningForbidden { .. } => "sep43.mainnet_signing_forbidden",
             Self::MainnetAuthorizationRefused => "sep43.mainnet_authorization_refused",
             Self::UserRejected { .. } => "sep43.user_rejected",
-            _ => "sep43.unknown_error",
         }
     }
 
@@ -398,10 +388,10 @@ impl Sep43Error {
     ///
     /// Maps variant groups to the spec-defined integer codes per SEP-43 v1.2.1:
     ///
-    /// - `-1` — internal wallet error
-    /// - `-2` — external service error
-    /// - `-3` — client-invalid request
-    /// - `-4` — user rejected
+    /// - `-1`: internal wallet error
+    /// - `-2`: external service error
+    /// - `-3`: client-invalid request
+    /// - `-4`: user rejected
     ///
     /// # Panics
     ///
@@ -419,10 +409,6 @@ impl Sep43Error {
     /// );
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "Forward-compatibility wildcard; falls back to -1 for unknown variants."
-    )]
     pub fn sep43_code(&self) -> i32 {
         match self {
             // Code -1: internal wallet error
@@ -443,8 +429,6 @@ impl Sep43Error {
             | Self::MainnetAuthorizationRefused => -3,
             // Code -4: user rejected
             Self::UserRejected { .. } => -4,
-            // Forward-compat: new variants default to -1 (internal error)
-            _ => -1,
         }
     }
 
@@ -797,10 +781,10 @@ mod tests {
     //
     // The invariant on `detail: String` fields is: callers MUST NOT place
     // secret material in `detail`; the Display impl surfaces `detail` verbatim.
-    // This test verifies the positive half of that contract — that the variant
+    // This test verifies the positive half of that contract: the variant
     // does NOT artificially wrap or redact `detail` (which would break the
     // audit-log contract that `detail` text appears as written). The negative
-    // half — that callers are disciplined — is enforced by code-review and
+    // half (that callers are disciplined) is enforced by code-review and
     // the rustdoc invariant on every `detail` field.
 
     #[test]

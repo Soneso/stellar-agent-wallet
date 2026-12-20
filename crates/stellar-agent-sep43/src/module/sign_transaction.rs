@@ -16,13 +16,13 @@
 //!
 //! # `TransactionEnvelope` byte layout
 //!
-//! stellar-xdr `TransactionEnvelope` — Tx variant (`TransactionV1Envelope`)
+//! stellar-xdr `TransactionEnvelope`: the Tx variant (`TransactionV1Envelope`)
 //! contains `VecM<DecoratedSignature, 20>` for the signatures list.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::resolve_and_check_signer;
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_classic_transaction};
 
@@ -44,18 +44,18 @@ use crate::signing::{refuse_mainnet, sign_classic_transaction};
 ///
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — passphrase mismatch.
-/// - [`Sep43Error::InvalidAddress`] — provided `address` is not a valid strkey
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase mismatch.
+/// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
 ///   or does not match the signing key.
-/// - [`Sep43Error::InvalidXdr`] — `transaction_xdr` is not a valid base64
+/// - [`Sep43Error::InvalidXdr`]: `transaction_xdr` is not a valid base64
 ///   `TransactionEnvelope`, or is a legacy `TxV0` envelope.
-/// - [`Sep43Error::UserRejected`] — the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`] — the signer is in an unusable state.
+/// - [`Sep43Error::UserRejected`]: the signer returned a user-rejection error.
+/// - [`Sep43Error::SignerUnavailable`]: the signer is in an unusable state.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
     transaction_xdr: &str,
@@ -64,35 +64,9 @@ pub async fn dispatch(
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
 
-    // Validate the optional address argument shape first (no signer I/O).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-    }
-
     // The signing key is always an ed25519 G-key; resolve its G-strkey once for
     // both the optional-address guard and the response.
-    let signer_pubkey = signer
-        .public_key()
-        .await
-        .map_err(|e| Sep43Error::SignerUnavailable {
-            detail: format!("public_key fetch failed: {e}"),
-        })?;
-    let signer_address = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-        .to_string()
-        .to_string();
-
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address
-        && addr != signer_address
-    {
-        return Err(Sep43Error::InvalidAddress {
-            detail: format!(
-                "provided address does not match the signing key (expected {signer_address:?})"
-            ),
-            expected_type: "G-strkey matching the signing key",
-        });
-    }
+    let (_, signer_address) = resolve_and_check_signer(signer, address).await?;
 
     let signed_xdr = sign_classic_transaction(
         transaction_xdr,
@@ -203,8 +177,15 @@ mod tests {
         let err = dispatch(&profile, &key, "AAAA", None, Some("not-a-strkey"))
             .await
             .unwrap_err();
+        // The strkey shape is refused before the signing-key comparison.
         assert!(
-            matches!(err, Sep43Error::InvalidAddress { .. }),
+            matches!(
+                err,
+                Sep43Error::InvalidAddress {
+                    expected_type: "G-strkey, C-strkey, or M-strkey",
+                    ..
+                }
+            ),
             "got: {err:?}"
         );
     }
@@ -324,7 +305,7 @@ mod tests {
         // The address-mismatch guard fires when the `address` arg is a valid
         // G-strkey that does not equal the signer's own key. Using a valid
         // envelope (not garbage XDR) ensures the only reachable error is
-        // InvalidAddress — the XDR decode cannot fail, so no InvalidXdr fallback
+        // InvalidAddress: the XDR decode cannot fail, so no InvalidXdr fallback
         // is possible.
         //
         // Signer seed [0x72u8; 32] produces a G-key that differs from the

@@ -21,31 +21,31 @@
 ///
 /// # Variant groups
 ///
-/// - **HTTP/transport** (`HttpError`, `JwtParseError`, `JwtExpired`) —
+/// - **HTTP/transport** (`HttpError`, `JwtParseError`, `JwtExpired`):
 ///   populated by `Sep45Client`.
 /// - **XDR parsing** (`XdrDecodeError`, `InvalidEntryCount`,
 ///   `MissingServerEntry`, `MissingClientEntry`,
-///   `UnsupportedCredentialType`) — base64/XDR decode and structural
+///   `UnsupportedCredentialType`): base64/XDR decode and structural
 ///   entry-count failures.
-/// - **Caller argument** (`InvalidExpectedContractArg`) — a caller-supplied
+/// - **Caller argument** (`InvalidExpectedContractArg`): a caller-supplied
 ///   `expected_*` parameter to `parse_and_validate` was malformed.
 /// - **Contract structure** (`InvalidContractAddress`,
 ///   `InvalidFunctionName`, `MissingNonce`, `NonceMismatch`,
-///   `InvalidArgsCount`) — per-entry function/contract/args shape failures.
+///   `InvalidArgsCount`): per-entry function/contract/args shape failures.
 /// - **Args validation** (`InvalidAccountArg`, `HomeDomainMismatch`,
-///   `WebAuthDomainMismatch`, `WebAuthDomainAccountMismatch`) —
-///   individual arg value comparison failures.
+///   `WebAuthDomainMismatch`, `WebAuthDomainAccountMismatch`): individual
+///   arg value comparison failures.
 /// - **Client domain** (`MissingClientDomainOp`, `ClientDomainMismatch`,
-///   `InvalidClientDomainAccount`) — optional client_domain handling per
+///   `InvalidClientDomainAccount`): optional client_domain handling per
 ///   the SEP-45 challenge-validation steps.
-/// - **Sub-invocation rejection** (`UnexpectedSubInvocations`) — spec
-///   line 86: no sub-invocations allowed.
+/// - **Sub-invocation rejection** (`UnexpectedSubInvocations`): spec
+///   line 86, no sub-invocations allowed.
 /// - **Signature validation** (`MissingServerSignature`,
-///   `InvalidServerSignature`, `InvalidSignatureExpirationLedger`) —
+///   `InvalidServerSignature`, `InvalidSignatureExpirationLedger`):
 ///   signature presence, cryptographic validity, and client expiration ledger.
-/// - **Network identity** (`NetworkPassphraseMismatch`) — server responded
+/// - **Network identity** (`NetworkPassphraseMismatch`): server responded
 ///   with a different network passphrase than the client is configured for.
-/// - **HTTP client** (`InvalidWebAuthEndpoint`, `SessionAccountMismatch`) —
+/// - **HTTP client** (`InvalidWebAuthEndpoint`, `SessionAccountMismatch`):
 ///   endpoint URL parsing and session integrity.
 /// - **Mainnet** (`MainnetSigningForbidden`): a client or a signing on
 ///   mainnet.
@@ -433,7 +433,7 @@ pub enum Sep45Error {
     /// An entry's `root_invocation` contains sub-invocations, which are
     /// forbidden by the SEP-45 spec.
     ///
-    /// The spec at line 86 requires: "No sub-invocations" — every entry's
+    /// The spec at line 86 requires "No sub-invocations": every entry's
     /// `root_invocation.sub_invocations` MUST be empty.
     ///
     /// # Errors
@@ -577,12 +577,10 @@ impl Sep45Error {
     /// All codes are in the `sep45.` namespace for unambiguous audit-log
     /// filtering alongside `sep10.*`, `nonce.*`, and `keyring.*` codes.
     ///
-    /// # Forward compatibility
+    /// # Exhaustiveness
     ///
-    /// The enum is `#[non_exhaustive]`; future variants return
-    /// `"sep45.unknown_error"` via the `_` arm. This is deliberately distinct
-    /// from any valid code so operators can detect unexpected variants in
-    /// telemetry.
+    /// The match names every variant with no wildcard arm, so a new variant
+    /// does not compile until it is given its own code.
     ///
     /// # Panics
     ///
@@ -611,14 +609,6 @@ impl Sep45Error {
     /// );
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "The `_ =>` arm is unreachable inside the defining crate because all \
-                  current variants are explicitly matched above. The arm is intentionally \
-                  kept for forward-compatibility: when a new variant is added without an \
-                  explicit wire_code arm the `#[non_exhaustive]` attribute allows the \
-                  wildcard without error, but telemetry will fire on `sep45.unknown_error`."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::HttpError { .. } => "sep45.http_error",
@@ -654,7 +644,6 @@ impl Sep45Error {
             Self::InvalidWebAuthEndpoint { .. } => "sep45.invalid_web_auth_endpoint",
             Self::SessionAccountMismatch { .. } => "sep45.session_account_mismatch",
             Self::MainnetSigningForbidden { .. } => "sep45.mainnet_signing_forbidden",
-            _ => "sep45.unknown_error",
         }
     }
 }

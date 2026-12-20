@@ -90,6 +90,7 @@ pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
     redact_url_authority,
 };
+pub use stellar_agent_core::classic_address::MUXED_ISSUER_REASON;
 
 pub use account::{
     AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,

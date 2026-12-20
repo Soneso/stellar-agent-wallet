@@ -48,11 +48,6 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// SDK's bytes and hash.
 fn assert_fixture(json: &str, version: AuthCredentialsVersion) {
     let fixture: serde_json::Value = serde_json::from_str(json).expect("fixture is JSON");
-    assert_eq!(
-        field(&fixture, "envelopeType").as_u64(),
-        Some(u64::from(version.envelope_type_number())),
-        "fixture envelope type"
-    );
 
     let network_id: [u8; 32] = Sha256::digest(text(&fixture, "networkPassphrase")).into();
     let nonce = field(&fixture, "nonce").as_i64().expect("nonce is an i64");
@@ -90,6 +85,11 @@ fn assert_fixture(json: &str, version: AuthCredentialsVersion) {
     };
 
     let built = build_auth_preimage(version, network_id, nonce, expiration, &address, invocation);
+    assert_eq!(
+        field(&fixture, "envelopeType").as_i64(),
+        Some(i64::from(i32::from(built.discriminant()))),
+        "fixture envelope type"
+    );
 
     let sdk_preimage = text(&fixture, "preimageXdr");
     assert_eq!(

@@ -47,12 +47,41 @@ pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
 /// Maximum operations in a classic transaction, from Stellar-transaction.x `Transaction.operations<100>`.
 pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;
 
+/// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
+/// report for a sponsored payment (1 XLM = 10,000,000 stroops).
+///
+/// Shared by x402 and MPP sponsored Soroban payments as a local sanity bound
+/// on the simulated resource fee.
+pub const MAX_RESOURCE_FEE_STROOPS: u32 = 10_000_000;
+
+/// Estimated Stellar ledger close interval in seconds (5 seconds).
+///
+/// The @x402/stellar reference implementation falls back to 5 seconds when
+/// deriving Soroban authorization entry expiration ledgers.
+pub const ESTIMATED_LEDGER_CLOSE_SECONDS: u32 = 5;
+
+/// All-zero placeholder G-strkey used as the outer transaction source account
+/// when building and simulating sponsored Soroban payments.
+///
+/// Using a source distinct from the payer forces the payer's transfer
+/// authorization to surface as a signable `Address` entry rather than a
+/// `SourceAccount` credential; the settling facilitator or server rebuilds the
+/// outer transaction with its own source account before submission.
+pub const SPONSORED_PLACEHOLDER_SOURCE: &str =
+    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
 #[cfg(test)]
 mod tests {
-    /// The one test that pins the literal default classic fee; every other
-    /// test and command reads the constant.
+    /// The one test that pins the literal protocol constants; every other test
+    /// and command reads the constants.
     #[test]
     fn default_classic_fee_is_the_protocol_minimum() {
         assert_eq!(super::DEFAULT_CLASSIC_FEE_STROOPS, 100);
+        assert_eq!(super::MAX_RESOURCE_FEE_STROOPS, 10_000_000);
+        assert_eq!(super::ESTIMATED_LEDGER_CLOSE_SECONDS, 5);
+        assert_eq!(
+            super::SPONSORED_PLACEHOLDER_SOURCE,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+        );
     }
 }

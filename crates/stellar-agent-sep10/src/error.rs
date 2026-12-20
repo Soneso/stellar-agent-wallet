@@ -15,15 +15,14 @@
 /// - **Challenge structure** (`InvalidSequenceNumber`, `InvalidTimeBounds`,
 ///   `ChallengeExpired`, `ChallengeNotYetValid`, `InvalidSourceAccount`,
 ///   `MissingOperations`, `InvalidFirstOperation`, `InvalidNonceLength`,
-///   `InvalidNonceFormat`, `InvalidManageDataKey`) — cover SEP-10 v3.4.1
+///   `InvalidNonceFormat`, `InvalidManageDataKey`), covering SEP-10 v3.4.1
 ///   validation steps.
 /// - **web_auth_domain** (`MissingWebAuthDomainOp`, `WebAuthDomainMismatch`).
 /// - **Subsequent operations** (`InvalidClientDomainOp`,
 ///   `UnexpectedOperationSource`).
 /// - **Signatures** (`MissingServerSignature`, `InvalidServerSignature`).
 /// - **Decode** (`XdrDecodeError`).
-/// - **HTTP and JWT** (`HttpError`, `JwtParseError`, `JwtExpired`,
-///   `ReplayDetected`).
+/// - **HTTP and JWT** (`HttpError`, `JwtParseError`, `JwtExpired`).
 /// - **Session integrity** (`SessionAccountMismatch`).
 /// - **Configuration** (`InvalidWebAuthEndpoint`).
 /// - **Mainnet** (`MainnetSigningForbidden`, `MainnetAuthorizationRefused`).
@@ -221,13 +220,6 @@ pub enum Sep10Error {
         now_unix: u64,
     },
 
-    /// A SEP-10 challenge or JWT was replayed.
-    #[error("replay detected: {detail}")]
-    ReplayDetected {
-        /// Non-secret description of the replay (challenge hash or JWT `jti`).
-        detail: String,
-    },
-
     // ── Session integrity ────────────────────────────────────────────────────
     /// The `sub` claim in the returned JWT does not match the account that
     /// signed the challenge.
@@ -287,14 +279,9 @@ impl Sep10Error {
     ///
     /// # Wire-code namespace
     ///
-    /// All codes are in the `sep10.` namespace.
-    ///
-    /// # Forward compatibility
-    ///
-    /// The enum is `#[non_exhaustive]`; future variants return
-    /// `"sep10.unknown_error"` via the `_` arm. This is deliberately distinct
-    /// from any valid code so operators can detect unexpected variants in
-    /// telemetry.
+    /// All codes are in the `sep10.` namespace. Every variant of `Sep10Error`
+    /// has an explicit arm in this method so new variants cannot compile
+    /// without a wire code.
     ///
     /// # Panics
     ///
@@ -319,11 +306,6 @@ impl Sep10Error {
     /// );
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "Kept for forward-compatibility: new variants without an explicit arm \
-                  return `sep10.unknown_error` so telemetry can detect unhandled cases."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::InvalidSequenceNumber { .. } => "sep10.invalid_sequence_number",
@@ -346,12 +328,10 @@ impl Sep10Error {
             Self::HttpError { .. } => "sep10.http_error",
             Self::JwtParseError { .. } => "sep10.jwt_parse_error",
             Self::JwtExpired { .. } => "sep10.jwt_expired",
-            Self::ReplayDetected { .. } => "sep10.replay_detected",
             Self::SessionAccountMismatch { .. } => "sep10.session_account_mismatch",
             Self::InvalidWebAuthEndpoint { .. } => "sep10.invalid_web_auth_endpoint",
             Self::MainnetSigningForbidden { .. } => "sep10.mainnet_signing_forbidden",
             Self::MainnetAuthorizationRefused => "sep10.mainnet_authorization_refused",
-            _ => "sep10.unknown_error",
         }
     }
 }
@@ -507,13 +487,6 @@ mod tests {
                     now_unix: 200,
                 },
                 "sep10.jwt_expired",
-            ),
-            (
-                "replay_detected",
-                Sep10Error::ReplayDetected {
-                    detail: "duplicate challenge XDR".to_owned(),
-                },
-                "sep10.replay_detected",
             ),
             (
                 "session_account_mismatch",

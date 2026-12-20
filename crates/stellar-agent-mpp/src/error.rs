@@ -172,6 +172,20 @@ impl MppError {
     }
 }
 
+pub(crate) const fn input_too_large() -> MppError {
+    MppError::new(
+        MppErrorCode::InputTooLarge,
+        "MPP input exceeds a named limit",
+    )
+}
+
+pub(crate) const fn replay_error() -> MppError {
+    MppError::new(
+        MppErrorCode::AuthorizationReplayed,
+        "MPP authorization has already been consumed",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

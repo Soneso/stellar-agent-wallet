@@ -18,7 +18,7 @@
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::resolve_and_check_signer;
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 
@@ -66,30 +66,9 @@ pub async fn dispatch(
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
 
-    // Validate the optional address argument shape first (no signer I/O).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-    }
-
     // The signing key is always an ed25519 G-key; resolve its G-strkey once for
     // both the optional-address guard and the response.
-    let signer_pubkey = signer
-        .public_key()
-        .await
-        .map_err(|e| Sep43Error::SignerUnavailable {
-            detail: format!("public_key fetch failed: {e}"),
-        })?;
-    let signer_address = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-        .to_string()
-        .to_string();
-
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address
-        && addr != signer_address
-    {
-        return Err(Sep43Error::signing_key_mismatch(&signer_address));
-    }
+    let (signer_pubkey, signer_address) = resolve_and_check_signer(signer, address).await?;
 
     let signature_b64 = sign_soroban_auth_entry(
         preimage_xdr,

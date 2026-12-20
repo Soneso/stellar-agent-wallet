@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 /// HMAC-SHA512 salt for the SLIP-0010 ed25519 master-key step.
 ///
-/// Source: SLIP-0010 §"Master key generation", ed25519 row — the curve key
+/// Source: SLIP-0010 §"Master key generation", ed25519 row. The curve key
 /// is the UTF-8 string `"ed25519 seed"`.
 const SLIP10_ED25519_SEED_KEY: &[u8] = b"ed25519 seed";
 
@@ -44,7 +44,7 @@ const SLIP10_ED25519_SEED_KEY: &[u8] = b"ed25519 seed";
 ///
 /// Source: SLIP-0010 §"Private parent key → private child key";
 /// BIP-32 §"Child key derivation (CKD) functions".
-const BIP32_HARDENED_OFFSET: u32 = 0x8000_0000;
+pub(crate) const BIP32_HARDENED_OFFSET: u32 = 0x8000_0000;
 
 /// A SLIP-0010 extended private key: 32-byte secret + 32-byte chain code.
 ///
@@ -55,7 +55,7 @@ pub(crate) struct ExtendedKey {
     /// The 32-byte ed25519 secret seed (left half of the HMAC output).
     pub(crate) key: Zeroizing<[u8; 32]>,
     /// The 32-byte chain code (right half of the HMAC output).
-    pub(crate) chain_code: Zeroizing<[u8; 32]>,
+    chain_code: Zeroizing<[u8; 32]>,
 }
 
 /// Derive the SLIP-0010 master extended key from a 64-byte BIP-39 seed.
@@ -130,7 +130,7 @@ pub(crate) fn master_key(seed: Zeroizing<[u8; 64]>) -> ExtendedKey {
 /// `Hmac::<Sha512>::new_from_slice`'s non-empty key precondition.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn hardened_child(parent: ExtendedKey, index: u32) -> ExtendedKey {
-    // Preimage: 0x00 || 32-byte key || 4-byte ser32(i)  — 37 bytes total.
+    // Preimage: 0x00 || 32-byte key || 4-byte ser32(i), 37 bytes total.
     // Source: SLIP-0010 §"Private parent key → private child key".
     let mut data = Zeroizing::new([0u8; 37]);
     // data[0] = 0x00 (already zero-initialised)

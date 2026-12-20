@@ -6,17 +6,17 @@
 //!
 //! ## What this crate does
 //!
-//! - [`Challenge`] — parsed and fully-validated SEP-10 challenge transaction.
+//! - [`Challenge`]: parsed and fully-validated SEP-10 challenge transaction.
 //!   [`Challenge::parse_and_validate`] performs the complete 13-point validation.
 //!   Fail-closed on every check.
-//! - [`Sep10Session`] — JWT session holder with decoded claims (`sub`, `iss`,
+//! - [`Sep10Session`]: JWT session holder with decoded claims (`sub`, `iss`,
 //!   `iat`, `exp`, `client_domain`). [`Sep10Session::parse`] hand-rolls JWT
 //!   segment splitting + base64-url decode + `serde_json` claim extraction.
-//!   The JWT signature is NOT verified — the server-issued JWT is trusted via TLS;
-//!   see [`Sep10Session::parse`] for the rationale.
-//! - [`Sep10Client`] + [`ChallengeRequest`] — async HTTP client:
+//!   The JWT signature is NOT verified because the server-issued JWT is trusted
+//!   via TLS; see [`Sep10Session::parse`] for the rationale.
+//! - [`Sep10Client`] + [`ChallengeRequest`]: async HTTP client:
 //!   [`Sep10Client::fetch_challenge`] GET + [`Sep10Client::submit_signed_challenge`] POST.
-//! - [`ephemeral::auth_with_ephemeral_key`] — per-request ephemeral ed25519
+//! - [`ephemeral::auth_with_ephemeral_key`]: per-request ephemeral ed25519
 //!   keypair flow. Generates a fresh `ed25519_dalek::SigningKey` per call via
 //!   `rand_core::OsRng`; the key is zeroized on drop.
 //!

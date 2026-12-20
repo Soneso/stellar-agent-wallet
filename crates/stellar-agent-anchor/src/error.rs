@@ -2,7 +2,7 @@
 //!
 //! # What this module does
 //!
-//! Provides [`AnchorError`] — the single typed error for all anchor discovery
+//! Provides [`AnchorError`], the single typed error for all anchor discovery
 //! and SEP-24 / SEP-6 client failures.  Every variant carries enough context
 //! for the operator to diagnose the problem without leaking sensitive material.
 //! URLs are redacted to authority-only (`scheme://host[:port]`) in all Display

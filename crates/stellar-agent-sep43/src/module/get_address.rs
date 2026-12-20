@@ -1,6 +1,6 @@
 //! SEP-43 `getAddress` method dispatch.
 //!
-//! Returns the active wallet address (G-key from `profile.mcp_signer_default.account`).
+//! Returns the active wallet address from `profile.mcp_signer_default.account`.
 //!
 //! Reference: SEP-43 v1.2.1 `getAddress`. Wallets-Kit canonical response shape:
 //! `{ address: string }`.
@@ -13,13 +13,12 @@ use crate::{address::resolve_active_address, error::Sep43Error};
 ///
 /// Returns `{ "address": "G..." }` per SEP-43 v1.2.1 `getAddress`.
 ///
-/// Uses `profile.mcp_signer_default.account` as the active address (G-key).
-/// Smart-account C-key routing is not handled by this path.
+/// Uses `profile.mcp_signer_default.account` as the active G, C, or M address.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MissingAddress`] — `mcp_signer_default.account` is empty.
-/// - [`Sep43Error::InvalidAddress`] — `mcp_signer_default.account` is not a
+/// - [`Sep43Error::MissingAddress`]: `mcp_signer_default.account` is empty.
+/// - [`Sep43Error::InvalidAddress`]: `mcp_signer_default.account` is not a
 ///   valid G/C/M strkey.
 ///
 /// # Panics

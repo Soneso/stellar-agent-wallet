@@ -5,8 +5,8 @@
 //! implementation that dispatches each call to the corresponding per-method
 //! submodule.
 //!
-//! Reference: Stellar-Wallets-Kit `types/mod.ts` — canonical `ModuleInterface`
-//! TypeScript definition.
+//! Reference: Stellar-Wallets-Kit `types/mod.ts`, the canonical
+//! `ModuleInterface` TypeScript definition.
 
 pub mod get_address;
 pub mod get_network;
@@ -20,7 +20,42 @@ use async_trait::async_trait;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
+use crate::address::validate_strkey;
 use crate::error::Sep43Error;
+
+/// Validates the optional caller `address`, then fetches the signing key and
+/// returns it with its G-strkey.
+///
+/// A supplied address must be a valid strkey and must name the key that will
+/// actually sign. This refuses C/M addresses on the G-only signing paths (they
+/// cannot equal a G-strkey).
+///
+/// # Errors
+///
+/// - [`Sep43Error::InvalidAddress`]: `address` is not a valid strkey (checked
+///   before any signer call) or does not match the signing key.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot return its key.
+pub(super) async fn resolve_and_check_signer(
+    signer: &(dyn Signer + Send + Sync),
+    address: Option<&str>,
+) -> Result<(stellar_strkey::ed25519::PublicKey, String), Sep43Error> {
+    if let Some(addr) = address {
+        validate_strkey(addr)?;
+    }
+    let signer_pubkey = signer
+        .public_key()
+        .await
+        .map_err(|e| Sep43Error::SignerUnavailable {
+            detail: format!("public_key fetch failed: {e}"),
+        })?;
+    let signer_address = signer_pubkey.to_string().to_string();
+    if let Some(addr) = address
+        && addr != signer_address
+    {
+        return Err(Sep43Error::signing_key_mismatch(&signer_address));
+    }
+    Ok((signer_pubkey, signer_address))
+}
 
 /// The 5-method SEP-43 `ModuleInterface` as a Rust async trait.
 ///
@@ -47,9 +82,9 @@ pub trait ModuleAdapter: Send + Sync {
     ///
     /// # Arguments
     ///
-    /// - `transaction_xdr` — base64-encoded `TransactionEnvelope`.
-    /// - `network_passphrase` — optional; must match profile if provided.
-    /// - `address` — optional; validated against the active address if provided.
+    /// - `transaction_xdr`: base64-encoded `TransactionEnvelope`.
+    /// - `network_passphrase`: optional; must match profile if provided.
+    /// - `address`: optional; validated against the active address if provided.
     ///
     /// # Errors
     ///
@@ -102,13 +137,13 @@ pub trait ModuleAdapter: Send + Sync {
     ///
     /// # Arguments
     ///
-    /// - `message` — the UTF-8 string to sign. Signed using the SEP-53 scheme:
+    /// - `message`: the UTF-8 string to sign. Signed using the SEP-53 scheme:
     ///   `SHA256("Stellar Signed Message:\n" || message)`.
-    /// - `network_passphrase` — optional per SEP-43 v1.2.1; if provided, must
-    ///   match the active profile's passphrase (validation gate only — the
-    ///   passphrase is not mixed into the signed bytes; message signing is
+    /// - `network_passphrase`: optional per SEP-43 v1.2.1; if provided, must
+    ///   match the active profile's passphrase (validation gate only; the
+    ///   passphrase is not mixed into the signed bytes, and message signing is
     ///   network-independent).
-    /// - `address` — optional; validated against the active address if provided.
+    /// - `address`: optional; validated against the active address if provided.
     ///
     /// # Errors
     ///
@@ -149,8 +184,8 @@ pub trait ModuleAdapter: Send + Sync {
 /// Each of the five [`ModuleAdapter`] methods delegates to the corresponding
 /// submodule (`module::get_address`, `module::sign_transaction`, etc.).
 pub struct StellarAgentModule {
-    pub(crate) profile: Arc<Profile>,
-    pub(crate) signer: Arc<dyn Signer + Send + Sync>,
+    profile: Arc<Profile>,
+    signer: Arc<dyn Signer + Send + Sync>,
 }
 
 impl StellarAgentModule {
@@ -158,8 +193,8 @@ impl StellarAgentModule {
     ///
     /// # Arguments
     ///
-    /// - `profile` — the active wallet profile.
-    /// - `signer` — the signing key; must implement [`Signer`] and be `Send + Sync`.
+    /// - `profile`: the active wallet profile.
+    /// - `signer`: the signing key; must implement [`Signer`] and be `Send + Sync`.
     ///
     /// # Panics
     ///
@@ -325,6 +360,82 @@ mod tests {
         assert!(
             matches!(result, Err(Sep43Error::InvalidMessage { .. })),
             "got: {result:?}"
+        );
+    }
+
+    /// A signer whose every call fails, standing in for a key that cannot be
+    /// read.
+    struct KeylessSigner;
+
+    fn key_unavailable() -> stellar_agent_core::error::WalletError {
+        stellar_agent_core::error::WalletError::WalletState(
+            stellar_agent_core::error::WalletStateError::HardwareNotFound,
+        )
+    }
+
+    #[async_trait]
+    impl Signer for KeylessSigner {
+        async fn sign_tx_payload(
+            &self,
+            _: &stellar_agent_network::signing::TxSigningPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            Err(key_unavailable())
+        }
+
+        async fn sign_auth_digest(
+            &self,
+            _: &stellar_agent_network::signing::SmartAccountAuthDigest,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            Err(key_unavailable())
+        }
+
+        async fn sign_soroban_address_auth_payload(
+            &self,
+            _: &stellar_agent_network::signing::SorobanAuthPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            Err(key_unavailable())
+        }
+
+        async fn sign_message(
+            &self,
+            _: &stellar_agent_network::signing::MessagePayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            Err(key_unavailable())
+        }
+
+        async fn sign_webauthn_assertion(
+            &self,
+            _: &stellar_agent_network::signing::SmartAccountAuthDigest,
+            _: &[u8],
+        ) -> Result<
+            stellar_agent_network::signing::WebAuthnAssertion,
+            stellar_agent_core::error::WalletError,
+        > {
+            Err(key_unavailable())
+        }
+
+        async fn public_key(
+            &self,
+        ) -> Result<stellar_strkey::ed25519::PublicKey, stellar_agent_core::error::WalletError>
+        {
+            Err(key_unavailable())
+        }
+    }
+
+    /// A signer that cannot return its key is refused as `SignerUnavailable`
+    /// by the address and key check every signing method runs.
+    #[tokio::test]
+    async fn resolve_and_check_signer_refuses_an_unreadable_key_as_signer_unavailable() {
+        let err = resolve_and_check_signer(&KeylessSigner, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Sep43Error::SignerUnavailable { detail }
+                    if detail.starts_with("public_key fetch failed: ")
+            ),
+            "got: {err:?}"
         );
     }
 

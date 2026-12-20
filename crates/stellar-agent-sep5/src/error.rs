@@ -14,13 +14,6 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DeriveError {
-    /// The BIP-39 mnemonic phrase could not be parsed.
-    ///
-    /// This covers bad checksums, unknown words, and invalid word counts.
-    /// No phrase bytes are included in the error message.
-    #[error("invalid BIP-39 mnemonic phrase")]
-    InvalidMnemonic(#[from] bip39::Error),
-
     /// The account index is `>= 2^31` and cannot be hardened.
     ///
     /// The BIP-44 / SEP-5 derivation path `m/44'/148'/index'` requires

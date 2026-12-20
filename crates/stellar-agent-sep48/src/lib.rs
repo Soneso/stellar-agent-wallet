@@ -53,7 +53,7 @@ pub mod render;
 pub mod spec;
 
 pub use decode::{DecodedInvocation, decode_invoke_host_function};
-pub use discovery::{discover_claimed_seps, extract_seps_from_wasm};
+pub use discovery::discover_claimed_seps;
 pub use error::Sep48Error;
 pub use render::{TypedPreview, render_typed_args};
 pub use spec::fetch_contract_spec;

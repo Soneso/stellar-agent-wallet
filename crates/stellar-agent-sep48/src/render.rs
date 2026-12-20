@@ -29,7 +29,7 @@
 //!
 //! # SEP-48 specification
 //!
-//! The SEP-48 specification: `ScSpecFunctionV0` carries a `params` list of
+//! The SEP-48 specification: `ScSpecFunctionV0` carries an `inputs` list of
 //! `ScSpecFunctionInputV0 { name: String, type_: SCSpecTypeDef }`. Each param
 //! name and type is used to label and coerce the corresponding positional
 //! `ScVal` arg.
@@ -67,12 +67,12 @@ pub struct TypedPreview {
 ///
 /// # Arguments
 ///
-/// * `entries` — the parsed `ScSpecEntry` list from the contract's
+/// * `entries`: the parsed `ScSpecEntry` list from the contract's
 ///   `contractspecv0` custom section.
-/// * `contract_strkey` — the C-strkey of the invoked contract (for the output
+/// * `contract_strkey`: the C-strkey of the invoked contract (for the output
 ///   `contract` field).
-/// * `function_name` — the name of the invoked function.
-/// * `args` — the positional `ScVal` arguments from `InvokeContractArgs.args`.
+/// * `function_name`: the name of the invoked function.
+/// * `args`: the positional `ScVal` arguments from `InvokeContractArgs.args`.
 ///
 /// # Output
 ///
@@ -82,12 +82,12 @@ pub struct TypedPreview {
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::FunctionNotFound`] — the function is not in the spec.
-/// - [`Sep48Error::ArgCountMismatch`] — the number of supplied args does not
+/// - [`Sep48Error::FunctionNotFound`]: the function is not in the spec.
+/// - [`Sep48Error::ArgCountMismatch`]: the number of supplied args does not
 ///   match the number of parameters declared in the spec. Fail-closed: a
-///   surplus arg avoids panics in `soroban_spec_tools::to_json` for exotic
-///   `ScAddress` variants; a deficit arg avoids a misleadingly partial preview.
-/// - [`Sep48Error::UnsupportedArgType`] — an argument's `ScType` cannot be
+///   surplus arg is refused instead of dropped, and a missing arg is refused
+///   instead of leaving its parameter out of a partial preview.
+/// - [`Sep48Error::UnsupportedArgType`]: an argument's `ScType` cannot be
 ///   rendered to JSON by `soroban_spec_tools::Spec::xdr_to_json`.
 pub fn render_typed_args(
     entries: &[ScSpecEntry],
@@ -104,13 +104,10 @@ pub fn render_typed_args(
     // ── Fail-closed arity check ───────────────────────────────────────────────
     //
     // A Soroban contract function has fixed arity defined by its SEP-48 spec.
-    // Mismatch → hard error BEFORE rendering:
-    //   - Surplus args: `soroban_spec_tools::to_json` has `todo!()` for certain
-    //     exotic `ScAddress` variants (ClaimableBalance, LiquidityPool). The
-    //     arity check eliminates the free-function overflow path by ensuring we
-    //     never call `to_json` outside the zip loop.
-    //   - Deficit args: zip-truncation would silently drop un-rendered params,
-    //     producing a misleading partial preview.
+    // Mismatch → hard error BEFORE rendering. The render loop zips the args
+    // with the parameters, so without this check a surplus arg would be
+    // dropped and a missing arg would leave its parameter out, both producing
+    // a misleading partial preview.
     let expected = func.inputs.len();
     let actual = args.len();
     if actual != expected {
@@ -122,40 +119,26 @@ pub fn render_typed_args(
         if s.is_empty() { None } else { Some(s) }
     };
 
-    let param_names: Vec<String> = func
-        .inputs
-        .iter()
-        .map(|p| p.name.to_utf8_string_lossy())
-        .collect();
-    let param_types: Vec<stellar_xdr::ScSpecTypeDef> =
-        func.inputs.iter().map(|p| p.type_.clone()).collect();
-
-    // Build ordered args map (declaration order = deterministic output).
+    // Build the args map; `serde_json::Map` is a `BTreeMap`, so the keys are
+    // in alphabetical order (deterministic output).
     //
     // `soroban_spec_tools::Spec::xdr_to_json` uses `todo!()` for unimplemented
     // type combinations (e.g. `ScVal::Error` vs `ScType::Error`, exotic map
     // keys, UDT/ContractInstance variants, ClaimableBalance/LiquidityPool
-    // ScAddress). We retain the `catch_unwind` boundary for IN-SPEC arg
-    // combinations that can still hit the remaining `todo!()` paths after the
-    // arity check guards the free-function overflow:
+    // ScAddress). The `catch_unwind` boundary turns an argument that reaches
+    // one of these `todo!()` paths into a refusal:
     //   - `(ScVal::Error(_), ScType::Error) => todo!()`
     //   - `(v, typed) => todo!("{v:#?} doesn't have a matching {typed:#?}")`
     //   - exotic map/bytes/ContractInstance paths
     let mut args_map = Map::new();
-    for (i, (val, param_type)) in args.iter().zip(param_types.iter()).enumerate() {
-        // The arity check above guarantees `i < param_names.len()`, so `.get(i)`
-        // always yields `Some`. The `arg{i}` branch is a non-panicking fallback
-        // per the no-indexing-panic policy and is never reached in correct usage.
-        let param_name = param_names
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| format!("arg{i}"));
+    for (i, (val, param)) in args.iter().zip(func.inputs.iter()).enumerate() {
+        let param_type = &param.type_;
         let val_clone = val.clone();
         let type_clone = param_type.clone();
         let spec_clone = spec.clone();
         // `soroban_spec_tools::Spec` is not `UnwindSafe` because it contains `Vec<ScSpecEntry>`.
         // `AssertUnwindSafe` is sound here: on Err(_panic) we return an error immediately
-        // without touching any partially-updated state — the args_map is still coherent.
+        // without touching any partially-updated state, so the args_map is still coherent.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             spec_clone.xdr_to_json(&val_clone, &type_clone)
         }));
@@ -178,7 +161,7 @@ pub fn render_typed_args(
                 });
             }
         };
-        args_map.insert(param_name, json_val);
+        args_map.insert(param.name.to_utf8_string_lossy(), json_val);
     }
 
     Ok(TypedPreview {
@@ -289,15 +272,13 @@ mod tests {
     }
 
     /// Verifies that supplying MORE args than spec params returns `ArgCountMismatch`
-    /// rather than panicking via the `todo!()` path in `soroban_spec_tools::to_json`
-    /// for exotic `ScAddress` variants.
+    /// instead of dropping the surplus arg from the preview.
     #[test]
     fn surplus_claimable_balance_arg_returns_arg_count_mismatch_not_panic() {
         use stellar_xdr::{ClaimableBalanceId, Hash, ScAddress, ScVal};
         let entries = make_approve_spec();
         // The spec has 2 params (from: Address, amount: i128).
-        // Construct a surplus ScVal::Address(ScAddress::ClaimableBalance(...)) which
-        // would trigger a `todo!()` in soroban_spec_tools if it reached `to_json`.
+        // Construct a surplus ScVal::Address(ScAddress::ClaimableBalance(...)).
         // The arity check must fire BEFORE any rendering attempt.
         let fake_address = ScVal::Address(ScAddress::ClaimableBalance(
             ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0u8; 32])),
@@ -308,7 +289,7 @@ mod tests {
         )));
         let amount = ScVal::I128(stellar_xdr::Int128Parts { hi: 0, lo: 100 });
         let args = vec![from, amount, fake_address];
-        // Must return ArgCountMismatch, NOT panic with "ClaimableBalance is not supported".
+        // Must return ArgCountMismatch, not a preview of the first two args.
         let result = render_typed_args(&entries, "CTEST...", "approve", &args);
         assert!(
             matches!(
@@ -334,7 +315,7 @@ mod tests {
         use stellar_xdr::{Int128Parts, ScVal};
         let entries = make_approve_spec();
         // Spec: approve(from: Address, amount: i128).
-        // Pass (I128, I128) — xdr_to_json(I128, Address) hits todo!() (panic arm).
+        // Pass (I128, I128): xdr_to_json(I128, Address) hits todo!() (panic arm).
         let mismatch_val = ScVal::I128(Int128Parts {
             hi: 0,
             lo: 1_000_000,
@@ -440,7 +421,7 @@ mod tests {
     ///
     /// `xdr_to_json(ScVal::Vec(Some(_)), ScType::Address)` routes through
     /// `sc_object_to_json` which returns `Err(Error::InvalidPair(...))` at the
-    /// catch-all arm — no `todo!()` is hit. `catch_unwind` returns `Ok(Err(e))`
+    /// catch-all arm; no `todo!()` is hit. `catch_unwind` returns `Ok(Err(e))`
     /// which is processed by the `Ok(Err(e))` arm.
     #[test]
     fn vec_for_address_param_returns_unsupported_via_err_arm() {
@@ -448,7 +429,7 @@ mod tests {
         let entries = make_approve_spec();
         // Spec: approve(from: Address, amount: i128). Arity = 2.
         // ScVal::Vec(Some(empty)) for the Address param: routes to sc_object_to_json
-        // which returns Err(InvalidPair) — no panic.
+        // which returns Err(InvalidPair), with no panic.
         let vec_val = ScVal::Vec(Some(ScVec(VecM::default())));
         let amount_val = ScVal::I128(Int128Parts { hi: 0, lo: 500 });
         let args = vec![vec_val, amount_val];
@@ -533,13 +514,13 @@ mod tests {
         let preview = result.expect("valid approve call must render successfully");
         assert_eq!(preview.function, "approve");
         assert_eq!(preview.contract, "CTEST...");
-        // Amount is an I128 — soroban_spec_tools renders it as a string.
+        // Amount is an I128; soroban_spec_tools renders it as a string.
         assert_eq!(
             preview.args.get("amount").and_then(|v| v.as_str()),
             Some("1000000"),
             "amount I128 must render as string '1000000'"
         );
-        // From is an Address — rendered as the strkey string.
+        // From is an Address, rendered as the strkey string.
         assert!(
             preview.args.contains_key("from"),
             "from parameter must be present in args map"

@@ -28,18 +28,19 @@
 //! the URL itself.
 //!
 //! This deliberately diverges from SEP-24 §5.4 ("wallet should open a popup
-//! browser window or embedded webview") — for an autonomous self-custodial
+//! browser window or embedded webview"); for an autonomous self-custodial
 //! wallet the operator/host owns the browser context.
 //!
 //! # Spec references
 //!
-//! - SEP-24 §4.3 — request encoding and parameters.
-//! - SEP-24 §5.4 — `interactive_customer_info_needed` response.
+//! - SEP-24 §4.3: request encoding and parameters.
+//! - SEP-24 §5.4: `interactive_customer_info_needed` response.
 
 use serde::Deserialize;
 use serde_json::{Map, Value as JsonValue};
+use stellar_agent_network::redact_url_authority;
 
-use crate::client::{AnchorClient, authority_hint};
+use crate::client::AnchorClient;
 use crate::error::AnchorError;
 use crate::ssrf::assert_same_domain_or_https_fqdn;
 
@@ -206,7 +207,7 @@ pub struct Sep24InteractiveResult {
 /// URL but does NOT auto-open, scrape, or follow it.  This deliberately
 /// diverges from SEP-24 §5.4 popup guidance because the operator owns the
 /// browser context in an autonomous self-custodial wallet.
-pub(crate) const HANDOFF_NOTE: &str = "Open this URL in a secure browser context. \
+const HANDOFF_NOTE: &str = "Open this URL in a secure browser context. \
      The wallet does NOT auto-open, scrape, or follow this URL; \
      this deliberately diverges from the SEP-24 §5.4 popup guidance \
      because the operator owns the browser context.";
@@ -241,12 +242,12 @@ struct InteractiveResponse {
 /// Performs the `serde` decode and verifies the `type` field equals
 /// `"interactive_customer_info_needed"`.  The bearer JWT is deliberately NOT a
 /// parameter of this function, so the token is structurally out of scope during
-/// result assembly — any leak into a result field is impossible here.
+/// result assembly, so any leak into a result field is impossible here.
 ///
 /// # Errors
 ///
-/// - [`AnchorError::AnchorResponseDecodeFailed`] — JSON parse error.
-/// - [`AnchorError::Sep24UnexpectedResponseType`] — `type` field is not
+/// - [`AnchorError::AnchorResponseDecodeFailed`]: JSON parse error.
+/// - [`AnchorError::Sep24UnexpectedResponseType`]: `type` field is not
 ///   `"interactive_customer_info_needed"`.
 fn decode_interactive_response(
     body: &str,
@@ -294,13 +295,13 @@ fn decode_interactive_response(
 ///
 /// # Errors
 ///
-/// - [`AnchorError::AnchorFetchFailed`] — transport error.
-/// - [`AnchorError::HttpStatusError`] — non-200 HTTP status.
-/// - [`AnchorError::AnchorResponseDecodeFailed`] — body exceeds cap, is not
+/// - [`AnchorError::AnchorFetchFailed`]: transport error.
+/// - [`AnchorError::HttpStatusError`]: non-200 HTTP status.
+/// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap, is not
 ///   valid UTF-8, or JSON decode fails.
-/// - [`AnchorError::Sep24UnexpectedResponseType`] — response `type` is not
+/// - [`AnchorError::Sep24UnexpectedResponseType`]: response `type` is not
 ///   `"interactive_customer_info_needed"`.
-pub(crate) async fn post_and_decode_interactive(
+async fn post_and_decode_interactive(
     url: &str,
     authority_hint: &str,
     operation: Sep24Operation,
@@ -308,7 +309,7 @@ pub(crate) async fn post_and_decode_interactive(
     jwt: &str,
     client: &AnchorClient,
 ) -> Result<Sep24InteractiveResult, AnchorError> {
-    // Build JSON object — ONLY non-PII fields (no SEP-9 KYC fields).
+    // Build JSON object with ONLY non-PII fields (no SEP-9 KYC fields).
     // All values are JSON strings per the Anchor Platform wire contract.
     let mut body: Map<String, JsonValue> = Map::with_capacity(6);
     body.insert(
@@ -371,8 +372,8 @@ pub(crate) async fn post_and_decode_interactive(
 ///
 /// # Errors
 ///
-/// - [`AnchorError::AnchorResponseDecodeFailed`] — JSON parse error.
-/// - [`AnchorError::Sep24UnexpectedResponseType`] — `type` field is not
+/// - [`AnchorError::AnchorResponseDecodeFailed`]: JSON parse error.
+/// - [`AnchorError::Sep24UnexpectedResponseType`]: `type` field is not
 ///   `"interactive_customer_info_needed"`.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn parse_interactive_response(json_body: &str) -> Result<Sep24InteractiveResult, AnchorError> {
@@ -420,30 +421,30 @@ fn build_interactive_url(transfer_server_sep0024: &str, operation: Sep24Operatio
 ///
 /// # Arguments
 ///
-/// - `transfer_server_sep0024` — the validated `TRANSFER_SERVER_SEP0024` URL.
-/// - `anchor_domain` — the operator-typed anchor domain for same-domain SSRF
+/// - `transfer_server_sep0024`: the validated `TRANSFER_SERVER_SEP0024` URL.
+/// - `anchor_domain`: the operator-typed anchor domain for same-domain SSRF
 ///   validation.  Supply `None` if the caller has already validated a
 ///   direct-input URL.
-/// - `operation` — `Deposit` or `Withdraw`.
-/// - `params` — non-PII transaction parameters.
-/// - `jwt` — the SEP-10 or SEP-45 JWT bearer token.  Never logged.
+/// - `operation`: `Deposit` or `Withdraw`.
+/// - `params`: non-PII transaction parameters.
+/// - `jwt`: the SEP-10 or SEP-45 JWT bearer token.  Never logged.
 ///
 /// # Errors
 ///
-/// - [`AnchorError::InvalidAnchorDomain`] — `anchor_domain` is supplied but
+/// - [`AnchorError::InvalidAnchorDomain`]: `anchor_domain` is supplied but
 ///   is not a valid public FQDN (empty, single-label, IP address, or invalid
 ///   LDH syntax).  Validated before any URL comparison to prevent degenerate
 ///   suffix matches.
-/// - [`AnchorError::TransferServerHostMismatch`] — `transfer_server_sep0024`
+/// - [`AnchorError::TransferServerHostMismatch`]: the `transfer_server_sep0024`
 ///   host does not equal `anchor_domain` or a subdomain of it (same-domain
 ///   SSRF bind).
-/// - [`AnchorError::InvalidDirectUrl`] — direct `transfer_server_sep0024` URL
+/// - [`AnchorError::InvalidDirectUrl`]: direct `transfer_server_sep0024` URL
 ///   (no `anchor_domain`) is non-HTTPS, an IP address, or a single-label name.
-/// - [`AnchorError::AnchorFetchFailed`] — transport failure.
-/// - [`AnchorError::HttpStatusError`] — anchor returned non-200 HTTP status.
-/// - [`AnchorError::AnchorResponseDecodeFailed`] — body exceeds cap or JSON
+/// - [`AnchorError::AnchorFetchFailed`]: transport failure.
+/// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
+/// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or JSON
 ///   decode failed.
-/// - [`AnchorError::Sep24UnexpectedResponseType`] — response `type` is not
+/// - [`AnchorError::Sep24UnexpectedResponseType`]: response `type` is not
 ///   `"interactive_customer_info_needed"`.
 pub async fn start_sep24_interactive(
     transfer_server_sep0024: &str,
@@ -452,17 +453,13 @@ pub async fn start_sep24_interactive(
     params: &Sep24Params,
     jwt: &str,
 ) -> Result<Sep24InteractiveResult, AnchorError> {
-    // Same-domain SSRF bind — must run before any network call.
-    if let Some(domain) = anchor_domain {
-        assert_same_domain_or_https_fqdn(transfer_server_sep0024, Some(domain))?;
-    } else {
-        assert_same_domain_or_https_fqdn(transfer_server_sep0024, None)?;
-    }
+    // Same-domain SSRF bind (must run before any network call).
+    assert_same_domain_or_https_fqdn(transfer_server_sep0024, anchor_domain)?;
 
     // Build the POST URL.
     // Per SEP-24 §4.3: POST TRANSFER_SERVER_SEP0024/transactions/{op}/interactive.
     let url = build_interactive_url(transfer_server_sep0024, operation);
-    let hint = authority_hint(&url);
+    let hint = redact_url_authority(&url);
 
     tracing::debug!(
         authority = %hint,
@@ -824,8 +821,8 @@ mod tests {
     /// (per SEP-24 §4.2).  The anchor's response URL, transaction ID, and
     /// hand-off note are all constructed from the anchor's JSON body, which is
     /// independent of the wallet's bearer token.  This test exercises
-    /// `post_and_decode_interactive` — the form-build → POST-with-jwt → decode →
-    /// assembly path — confirming the bearer token does not leak into any result
+    /// `post_and_decode_interactive` (the form-build → POST-with-jwt → decode →
+    /// assembly path), confirming the bearer token does not leak into any result
     /// field.  `start_sep24_interactive` is not used here because it constructs
     /// an HTTPS-only `AnchorClient` and enforces the SSRF bind, both of which
     /// reject a plain-HTTP wiremock URL.
@@ -835,7 +832,7 @@ mod tests {
         let server_base = server.uri();
 
         // The mock returns a URL that contains only an anchor-supplied session
-        // token — entirely independent of the wallet bearer JWT.
+        // token, entirely independent of the wallet bearer JWT.
         let response_body = format!(
             r#"{{"type":"interactive_customer_info_needed","url":"{server_base}/kycflow?token=anchor-session-token","id":"txid123"}}"#
         );
@@ -935,7 +932,7 @@ mod tests {
 
         let response_body = r#"{"type":"interactive_customer_info_needed","url":"https://anchor.example.com/kyc","id":"tx-abc"}"#;
 
-        // The mock requires Content-Type: application/json — the test FAILS if
+        // The mock requires Content-Type: application/json; the test FAILS if
         // the client sends any other encoding (e.g. form-encoded).
         Mock::given(method("POST"))
             .and(path("/transactions/deposit/interactive"))
@@ -1184,7 +1181,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Offline fixture decode tests (migrated from anchor_testnet_acceptance.rs)
+    // Offline fixture decode tests
     // ─────────────────────────────────────────────────────────────────────────
 
     /// Decodes a captured SEP-24 interactive response fixture using the REAL

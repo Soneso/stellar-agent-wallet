@@ -2,10 +2,10 @@
 //!
 //! [`Sep10Client`] wraps `reqwest::Client` and exposes two async operations:
 //!
-//! - [`Sep10Client::fetch_challenge`] — GET the challenge XDR from the server's
+//! - [`Sep10Client::fetch_challenge`]: GET the challenge XDR from the server's
 //!   `WEB_AUTH_ENDPOINT`, parse the JSON response, verify the server signing
 //!   key, and validate via [`Challenge::parse_and_validate`].
-//! - [`Sep10Client::submit_signed_challenge`] — POST the signed XDR to the same
+//! - [`Sep10Client::submit_signed_challenge`]: POST the signed XDR to the same
 //!   endpoint, parse the `{"token": "<jwt>"}` response, and extract a
 //!   [`Sep10Session`] via [`Sep10Session::parse`].
 //!
@@ -45,8 +45,8 @@
 //! # Security model
 //!
 //! All connections must use HTTPS (TLS-authenticated). The JWT returned by the
-//! server is trusted based on the TLS channel integrity — see
-//! [`Sep10Session::parse`] for the no-signature-verification rationale.
+//! server is trusted based on the TLS channel integrity (see
+//! [`Sep10Session::parse`] for the no-signature-verification rationale).
 //!
 //! [`Sep10Client::new`] enforces HTTPS-only at the `reqwest` layer via
 //! `.https_only(true)`. Any `http://` URL will be rejected by `reqwest` at
@@ -56,8 +56,8 @@
 //!
 //! # Timeouts
 //!
-//! - **Connect timeout: 10 seconds** — limits initial TCP+TLS handshake.
-//! - **Request timeout: 30 seconds** — total request budget (defence against
+//! - **Connect timeout: 10 seconds**: limits initial TCP+TLS handshake.
+//! - **Request timeout: 30 seconds**: total request budget (defense against
 //!   slowloris-style stall attacks).
 //!
 //! # Body limits
@@ -68,15 +68,23 @@
 //!   bound the bytes a server can stream without `Content-Length`.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, MAX_ANSWER_BYTES, read_capped};
 use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+use stellar_agent_core::timefmt::now_unix_ms;
+use stellar_agent_core::wallet::WalletLifecycleError;
 
 use crate::challenge::Challenge;
 use crate::error::Sep10Error;
 use crate::session::Sep10Session;
+
+/// Connect timeout for SEP-10 HTTP requests (limits TCP+TLS handshake).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total request timeout for SEP-10 HTTP requests (defense against slowloris stalls).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // JSON response shape helpers
@@ -114,7 +122,7 @@ struct TokenResponse {
 /// derived from the host component of `web_auth_endpoint` (e.g.
 /// `"anchor.example.com"`). If the endpoint URL cannot be parsed or has no
 /// host, `fetch_challenge` returns
-/// [`Sep10Error::InvalidWebAuthEndpoint`] — fail-closed; no fallback.
+/// [`Sep10Error::InvalidWebAuthEndpoint`] (fail-closed; no fallback).
 ///
 /// # Examples
 ///
@@ -195,8 +203,8 @@ impl Sep10Client {
     ///   authenticates the server and the JWT is trusted via TLS integrity.
     /// - **No redirects** (`Policy::none()`): any 3xx web-auth response is
     ///   returned as a non-success HTTP status rather than followed.
-    /// - **Connect timeout: 10 seconds** — limits TCP+TLS handshake duration.
-    /// - **Request timeout: 30 seconds** — total request budget; defence against
+    /// - **Connect timeout: 10 seconds**: limits TCP+TLS handshake duration.
+    /// - **Request timeout: 30 seconds**: total request budget; defense against
     ///   slowloris-style stall attacks.
     ///
     /// # Errors
@@ -224,10 +232,10 @@ impl Sep10Client {
             // Do not move a SEP-10 web-auth request to a different origin.
             .redirect(reqwest::redirect::Policy::none())
             // Connect timeout limits TCP+TLS handshake to 10 s.
-            .connect_timeout(Duration::from_secs(10))
-            // Request timeout: total round-trip budget of 30 s; defence against
+            .connect_timeout(CONNECT_TIMEOUT)
+            // Request timeout: total round-trip budget of 30 s; defense against
             // slowloris-style stall on challenge or submit.
-            .timeout(Duration::from_secs(30))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| Sep10Error::HttpError {
                 detail: format!("reqwest client construction failed: {e}"),
@@ -240,7 +248,7 @@ impl Sep10Client {
 
     /// Returns the network passphrase this client was constructed with.
     #[must_use]
-    pub fn network_passphrase(&self) -> &str {
+    pub(super) fn network_passphrase(&self) -> &str {
         &self.network_passphrase
     }
 
@@ -267,8 +275,8 @@ impl Sep10Client {
     pub fn new_for_unit_test(network_passphrase: impl Into<String>) -> Result<Self, Sep10Error> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| Sep10Error::HttpError {
                 detail: format!("reqwest client construction failed: {e}"),
@@ -566,7 +574,7 @@ async fn read_capped_answer(
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => Sep10Error::JwtParseError {
-                detail: format!("{phase} answer exceeds 65536 bytes"),
+                detail: format!("{phase} answer exceeds {MAX_ANSWER_BYTES} bytes"),
             },
             CappedBodyError::Read(err) => transport_failure(method, err),
         })
@@ -602,12 +610,17 @@ fn parse_answer<T: serde::de::DeserializeOwned>(
 /// - [`Sep10Error::HttpError`] if `SystemTime::now()` predates the Unix epoch
 ///   (impossible on any real OS; included for type completeness).
 fn system_time_unix_secs() -> Result<u64, Sep10Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|e| Sep10Error::HttpError {
-            detail: format!("system clock is before UNIX epoch: {e}"),
-        })
+    now_unix_ms().map(|ms| ms / 1_000).map_err(|err| match err {
+        WalletLifecycleError::ClockError {
+            source: Some(source),
+            ..
+        } => Sep10Error::HttpError {
+            detail: format!("system clock is before UNIX epoch: {source}"),
+        },
+        other => Sep10Error::HttpError {
+            detail: format!("system clock is before UNIX epoch: {other}"),
+        },
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1243,8 +1256,8 @@ mod tests {
         let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
         let endpoint = format!("{}/auth", mock_server.uri());
         // This will fail at challenge validation (bad XDR), but we only need
-        // to verify the HTTP request was formed correctly — the mock server
-        // will only match if all four query params are present.
+        // to verify the HTTP request was formed correctly, since the mock
+        // server only matches if all four query params are present.
         let result = client
             .fetch_challenge(ChallengeRequest {
                 web_auth_endpoint: &endpoint,
@@ -1256,7 +1269,7 @@ mod tests {
                 web_auth_domain: Some("example.com"),
             })
             .await;
-        // The mock matched (no 404/500) — that proves query params were correct.
+        // The mock matched (no 404/500), which proves query params were correct.
         // The result is an error because "bad_xdr" fails XDR decode, which is fine.
         assert!(result.is_err());
         assert!(
@@ -1347,7 +1360,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_challenge_refuses_an_answer_over_the_body_limit() {
-        for len in [65_537, 4 * 1024 * 1024] {
+        assert_eq!(MAX_ANSWER_BYTES, 65_536);
+        for len in [MAX_ANSWER_BYTES + 1, 4 * 1024 * 1024] {
             let body = padded(MISMATCH_WITH_NOTE, len);
             assert_eq!(body.len(), len);
 
@@ -1379,8 +1393,8 @@ mod tests {
 
     #[tokio::test]
     async fn submit_signed_challenge_refuses_an_answer_over_the_body_limit() {
-        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_537);
-        assert_eq!(body.len(), 65_537);
+        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES + 1);
+        assert_eq!(body.len(), MAX_ANSWER_BYTES + 1);
 
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1409,8 +1423,8 @@ mod tests {
 
     #[tokio::test]
     async fn answers_at_the_body_limit_reach_the_parser() {
-        let get_body = padded(MISMATCH_WITH_NOTE, 65_536);
-        assert_eq!(get_body.len(), 65_536);
+        let get_body = padded(MISMATCH_WITH_NOTE, MAX_ANSWER_BYTES);
+        assert_eq!(get_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/auth"))
@@ -1428,8 +1442,8 @@ mod tests {
             "expected the passphrase mismatch, got {err:?}"
         );
 
-        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_536);
-        assert_eq!(post_body.len(), 65_536);
+        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES);
+        assert_eq!(post_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth"))

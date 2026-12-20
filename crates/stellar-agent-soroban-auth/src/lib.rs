@@ -22,7 +22,7 @@
 
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    EnvelopeType, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
+    Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
     HashIdPreimageSorobanAuthorizationWithAddress, Limits, ScAddress, SorobanAddressCredentials,
     SorobanAuthorizedInvocation, SorobanCredentials, WriteXdr,
 };
@@ -41,28 +41,6 @@ pub enum AuthCredentialsVersion {
     /// `HashIdPreimage::SorobanAuthorizationWithAddress` preimage, which binds
     /// the credential's address.
     V2,
-}
-
-impl AuthCredentialsVersion {
-    /// Returns the XDR envelope type of the preimage this version is signed
-    /// over.
-    #[must_use]
-    pub const fn envelope_type(self) -> EnvelopeType {
-        match self {
-            Self::V1 => EnvelopeType::SorobanAuthorization,
-            Self::V2 => EnvelopeType::SorobanAuthorizationWithAddress,
-        }
-    }
-
-    /// Returns the numeric envelope type (9 for V1, 10 for V2) for trace and
-    /// log records.
-    #[must_use]
-    pub const fn envelope_type_number(self) -> u32 {
-        match self {
-            Self::V1 => 9,
-            Self::V2 => 10,
-        }
-    }
 }
 
 /// Error returned when a preimage cannot be turned into a signature payload.
@@ -89,20 +67,6 @@ pub enum AuthPreimageError {
 pub fn credentials_version(
     credentials: &SorobanCredentials,
 ) -> Option<(AuthCredentialsVersion, &SorobanAddressCredentials)> {
-    match credentials {
-        SorobanCredentials::Address(address) => Some((AuthCredentialsVersion::V1, address)),
-        SorobanCredentials::AddressV2(address) => Some((AuthCredentialsVersion::V2, address)),
-        SorobanCredentials::SourceAccount | SorobanCredentials::AddressWithDelegates(_) => None,
-    }
-}
-
-/// Mutable form of [`credentials_version`], for embedding a signature or
-/// updating the expiration ledger in place while the credential arm stays
-/// unchanged.
-#[must_use]
-pub fn credentials_version_mut(
-    credentials: &mut SorobanCredentials,
-) -> Option<(AuthCredentialsVersion, &mut SorobanAddressCredentials)> {
     match credentials {
         SorobanCredentials::Address(address) => Some((AuthCredentialsVersion::V1, address)),
         SorobanCredentials::AddressV2(address) => Some((AuthCredentialsVersion::V2, address)),
@@ -249,7 +213,7 @@ mod tests {
     )]
 
     use stellar_xdr::{
-        AccountId, ContractId, ContractIdPreimage, ContractIdPreimageFromAddress,
+        AccountId, ContractId, ContractIdPreimage, ContractIdPreimageFromAddress, EnvelopeType,
         HashIdPreimageContractId, HashIdPreimageOperationId, HashIdPreimageRevokeId,
         InvokeContractArgs, PoolId, PublicKey, ScVal, SequenceNumber,
         SorobanAddressCredentialsWithDelegates, SorobanAuthorizedFunction, Uint256,
@@ -325,27 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn envelope_type_maps_each_version() {
-        assert_eq!(
-            AuthCredentialsVersion::V1.envelope_type(),
-            EnvelopeType::SorobanAuthorization
-        );
-        assert_eq!(
-            AuthCredentialsVersion::V2.envelope_type(),
-            EnvelopeType::SorobanAuthorizationWithAddress
-        );
-        assert_eq!(AuthCredentialsVersion::V1.envelope_type_number(), 9);
-        assert_eq!(AuthCredentialsVersion::V2.envelope_type_number(), 10);
-        for version in [AuthCredentialsVersion::V1, AuthCredentialsVersion::V2] {
-            assert_eq!(
-                i64::from(i32::from(version.envelope_type())),
-                i64::from(version.envelope_type_number()),
-                "the number must be the XDR discriminant of the envelope type"
-            );
-        }
-    }
-
-    #[test]
     fn credentials_version_maps_all_four_arms() {
         let v1 = SorobanCredentials::Address(address_credentials(0x11));
         let (version, creds) = credentials_version(&v1).unwrap();
@@ -359,30 +302,6 @@ mod tests {
 
         assert!(credentials_version(&SorobanCredentials::SourceAccount).is_none());
         assert!(credentials_version(&with_delegates()).is_none());
-    }
-
-    #[test]
-    fn credentials_version_mut_maps_all_four_arms_and_keeps_the_arm() {
-        let mut v1 = SorobanCredentials::Address(address_credentials(0x11));
-        let (version, creds) = credentials_version_mut(&mut v1).unwrap();
-        assert_eq!(version, AuthCredentialsVersion::V1);
-        creds.signature_expiration_ledger = 42;
-        let SorobanCredentials::Address(after) = &v1 else {
-            panic!("the V1 arm must be kept, got {v1:?}");
-        };
-        assert_eq!(after.signature_expiration_ledger, 42);
-
-        let mut v2 = SorobanCredentials::AddressV2(address_credentials(0x22));
-        let (version, creds) = credentials_version_mut(&mut v2).unwrap();
-        assert_eq!(version, AuthCredentialsVersion::V2);
-        creds.signature_expiration_ledger = 43;
-        let SorobanCredentials::AddressV2(after) = &v2 else {
-            panic!("the V2 arm must be kept, got {v2:?}");
-        };
-        assert_eq!(after.signature_expiration_ledger, 43);
-
-        assert!(credentials_version_mut(&mut SorobanCredentials::SourceAccount).is_none());
-        assert!(credentials_version_mut(&mut with_delegates()).is_none());
     }
 
     #[test]

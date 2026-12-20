@@ -11,6 +11,8 @@ keywords = ["stellar", "sep-45", "authentication", "soroban", "jwt"]
 categories = ["cryptography::cryptocurrencies", "authentication"]
 
 [dependencies]
+# Soroban authorization preimage and signature payload, shared with the other signing crates.
+stellar-agent-soroban-auth = { workspace = true }
 stellar-xdr = { workspace = true }
 # XDR decode limits: depth + length bounds for untrusted authorization entries.
 stellar-agent-xdr-limits = { workspace = true }
