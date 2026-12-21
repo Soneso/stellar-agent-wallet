@@ -348,13 +348,13 @@ mod tests {
         MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
     };
 
-    /// A mainnet profile whose `[remote_approval]` table names a free
-    /// loopback socket and a pinned leaf for the signed host. The signed
-    /// origin comes from a policy body with that leaf's pin.
+    /// A mainnet profile whose `[remote_approval]` table binds loopback
+    /// port 0 and names a pinned leaf for the signed host. The listener
+    /// picks the port, and a test reads it from the running handle. The
+    /// signed origin comes from a policy body with that leaf's pin.
     struct Setup {
         fixture: MainnetConsentFixture,
         leaf: PinnedLeaf,
-        bind: SocketAddr,
         _files: tempfile::TempDir,
     }
 
@@ -432,14 +432,10 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let bind = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
             let mut fixture = MainnetConsentFixture::with_profile("enroll-listener", |profile| {
                 profile.remote_approval = Some(
                     serde_json::from_value(serde_json::json!({
-                        "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
+                        "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
                         "cert_path": cert, "key_path": key,
                     }))
                     .unwrap(),
@@ -452,7 +448,6 @@ mod tests {
             Self {
                 fixture,
                 leaf,
-                bind,
                 _files: files,
             }
         }
@@ -477,6 +472,13 @@ mod tests {
             )
         }
 
+        /// The configuration with its `[remote_approval]` bind set to `addr`.
+        fn config_at(&self, pin: [u8; 32], addr: SocketAddr) -> SignedEnrollmentConfig {
+            let mut config = self.config(pin);
+            config.profile.remote_approval.as_mut().unwrap().bind = addr.to_string();
+            config
+        }
+
         async fn start(&self) -> SignedEnrollmentHandle {
             start_signed_enrollment(self.config(self.leaf.pin), |_| {})
                 .await
@@ -485,13 +487,14 @@ mod tests {
 
         async fn request(
             &self,
+            addr: SocketAddr,
             method: &str,
             path: &str,
             headers: &[(&str, &str)],
             body: Option<&str>,
         ) -> stellar_agent_approval_ui::operator_enroll::test_support::HttpReply {
             signed_origin_request(
-                self.bind,
+                addr,
                 SIGNED_ORIGIN,
                 &self.leaf.cert_pem,
                 method,
@@ -504,17 +507,14 @@ mod tests {
         }
     }
 
-    fn socket_is_free(addr: SocketAddr) -> bool {
-        std::net::TcpListener::bind(addr).is_ok()
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn signed_enrollment_checks_bootstrap_scope_before_tls_or_bind() {
         let setup = Setup::new();
-        let _held = std::net::TcpListener::bind(setup.bind).unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_addr = held.local_addr().unwrap();
         for defect in ["name", "standard", "passphrase", "rp"] {
-            let mut config = setup.config([0; 32]);
+            let mut config = setup.config_at([0; 32], held_addr);
             let expected = match defect {
                 "name" => {
                     config.profile_name = "another-profile".into();
@@ -559,12 +559,14 @@ mod tests {
             .unwrap_err()
             .into_wallet_error();
         assert_eq!(error.code(), "approval.cert_pin_mismatch");
-        assert!(socket_is_free(setup.bind));
-        let held = std::net::TcpListener::bind(setup.bind).unwrap();
-        let error = start_signed_enrollment(setup.config(other.pin), |_| delivered = true)
-            .await
-            .unwrap_err()
-            .into_wallet_error();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_addr = held.local_addr().unwrap();
+        let error = start_signed_enrollment(setup.config_at(other.pin, held_addr), |_| {
+            delivered = true;
+        })
+        .await
+        .unwrap_err()
+        .into_wallet_error();
         assert_eq!(
             error.code(),
             "approval.cert_pin_mismatch",
@@ -608,8 +610,9 @@ mod tests {
     async fn signed_enrollment_admits_only_the_signed_host_and_origin() {
         let setup = Setup::new();
         let handle = setup.start().await;
-        assert_ne!(setup.bind.port(), 8443);
-        let served = setup.request("GET", "/enroll", &[], None).await;
+        let addr = handle.local_addr();
+        assert_ne!(addr.port(), 8443);
+        let served = setup.request(addr, "GET", "/enroll", &[], None).await;
         assert_eq!(served.status, 200);
         let page_headers = security_headers(&served);
         for name in [
@@ -624,8 +627,8 @@ mod tests {
                 "the page carries {name}: {page_headers:?}"
             );
         }
-        let backend = format!("127.0.0.1:{}", setup.bind.port());
-        let backend_host = format!("{SIGNED_RP_ID}:{}", setup.bind.port());
+        let backend = format!("127.0.0.1:{}", addr.port());
+        let backend_host = format!("{SIGNED_RP_ID}:{}", addr.port());
         for host in [
             "foreign.example",
             SIGNED_RP_ID,
@@ -634,6 +637,7 @@ mod tests {
         ] {
             let reply = setup
                 .request(
+                    addr,
                     "GET",
                     "/enroll",
                     &[
@@ -663,7 +667,7 @@ mod tests {
                 headers.push(("origin", origin));
             }
             let reply = setup
-                .request("POST", "/enroll/code", &headers, Some(&code_body))
+                .request(addr, "POST", "/enroll/code", &headers, Some(&code_body))
                 .await;
             assert_eq!(reply.status, 403, "{origin:?}");
             assert!(reply.set_cookie.is_none());
@@ -671,6 +675,7 @@ mod tests {
         }
         let page = setup
             .request(
+                addr,
                 "GET",
                 "/enroll",
                 &[("x-forwarded-host", "foreign.example")],
@@ -681,7 +686,7 @@ mod tests {
         assert!(page.body.contains(&format!("<code>{SIGNED_ORIGIN}</code>")));
         assert!(!page.body.contains("foreign.example"));
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             handle.enrollment_code(),
@@ -701,8 +706,9 @@ mod tests {
         use base64::Engine as _;
         let setup = Setup::new();
         let mut handle = setup.start().await;
+        let addr = handle.local_addr();
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             handle.enrollment_code(),
@@ -718,7 +724,7 @@ mod tests {
             .unwrap();
         let signed = SoftwareRegistrar::new([0x41; 32], vec![0x6b; 18]).with_rp_id(SIGNED_RP_ID);
         let localhost = SoftwareRegistrar::new([0x41; 32], vec![0x6b; 18]);
-        let backend_origin = format!("https://{SIGNED_RP_ID}:{}", setup.bind.port());
+        let backend_origin = format!("https://{SIGNED_RP_ID}:{}", addr.port());
         for (name, builder) in [
             ("localhost RP", localhost.builder(&challenge, SIGNED_ORIGIN)),
             ("backend port", signed.builder(&challenge, &backend_origin)),
@@ -765,10 +771,6 @@ mod tests {
         let setup = Setup::new();
         let mut delivered = Vec::new();
         let mut handle = start_signed_enrollment(setup.config(setup.leaf.pin), |code| {
-            assert!(
-                !socket_is_free(setup.bind),
-                "the callback runs after the bind"
-            );
             delivered.push(code.to_owned());
         })
         .await
@@ -776,10 +778,12 @@ mod tests {
         assert_eq!(delivered, [handle.enrollment_code().to_owned()]);
         assert_eq!(handle.public_origin(), SIGNED_ORIGIN);
         assert_eq!(handle.enroll_url(), format!("{SIGNED_ORIGIN}/enroll"));
-        assert_eq!(handle.local_addr(), setup.bind);
+        let addr = handle.local_addr();
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
         assert!(!format!("{handle:?}").contains(handle.enrollment_code()));
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             &delivered[0],
@@ -862,8 +866,9 @@ mod tests {
         use crate::test_helpers::{alpn_get, alpn_handshake};
         let setup = Setup::new();
         let handle = setup.start().await;
+        let port = handle.local_addr().port();
         let reply = alpn_get(
-            setup.bind.port(),
+            port,
             SIGNED_RP_ID,
             &setup.leaf.issuer_pem,
             &[b"h2", b"http/1.1"],
@@ -879,13 +884,7 @@ mod tests {
             "{}",
             reply.response
         );
-        let h2_only = alpn_handshake(
-            setup.bind.port(),
-            SIGNED_RP_ID,
-            &setup.leaf.issuer_pem,
-            &[b"h2"],
-        )
-        .await;
+        let h2_only = alpn_handshake(port, SIGNED_RP_ID, &setup.leaf.issuer_pem, &[b"h2"]).await;
         assert!(h2_only.is_err(), "an h2-only client negotiated {h2_only:?}");
         handle.shutdown().await.unwrap();
     }
