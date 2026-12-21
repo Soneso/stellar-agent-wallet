@@ -1,0 +1,1 @@
+- Keep the comments and spacing on a policy's `version` line, and the header above it, when `stellar-agent profile enable-mainnet` binds the policy for the first time or repairs an incomplete binding during rotation. Version 2 keeps its line byte for byte, and version 1 changes only its number to 2. Thanks to @ADAMAMZAR.

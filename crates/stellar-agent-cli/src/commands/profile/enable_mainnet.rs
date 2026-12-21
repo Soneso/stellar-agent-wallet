@@ -1308,8 +1308,15 @@ fn rewrite_policy(
         body["contract_transfer_max_fee_stroops"] =
             toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
     }
-    if full_binding {
-        body["version"] = toml_edit::value(2);
+    if full_binding
+        && let Some(version) = body
+            .get_mut("version")
+            .and_then(toml_edit::Item::as_value_mut)
+        && version.as_integer() != Some(2)
+    {
+        let decor = version.decor().clone();
+        *version = toml_edit::Value::from(2);
+        *version.decor_mut() = decor;
     }
     if let Some(table) = new_table {
         body[LEGACY_PROTECTIONS_TABLE] = toml_edit::Item::Table(table);
@@ -3694,6 +3701,56 @@ mod tests {
             "{detail}"
         );
     }
+    fn version_policy(
+        header_and_version: &str,
+        table: &str,
+        bound: &str,
+    ) -> toml_edit::DocumentMut {
+        format!(
+            "{header_and_version}scope = 'profile:operator' # scope\n\n[{table}]\n{bound}\n[[rules]] # rule\n\
+             match = {{ tool = 'stellar_balances', chain = 'stellar:mainnet' }}\n\
+             criteria = [] # criteria\ndecision = 'allow' # decision\n"
+        )
+        .parse()
+        .unwrap()
+    }
+
+    const INCOMPLETE_BINDING: &str = "profile = 'operator'\n";
+    const COMPLETE_BINDING: &str = "profile = 'operator'\nendpoint_host = 'rpc.example.invalid'\n\
+        oracle_host = 'oracle.example.invalid'\n";
+
+    #[test]
+    fn policy_rewrite_preserves_version_2_comments() {
+        let head = "# Operator policy\n# reviewed 2026-01\n\nversion  =  2  # reviewed\n";
+        for table in [
+            LEGACY_PROTECTIONS_TABLE,
+            stellar_agent_core::policy::v1::schema::PROTECTIONS_TABLE,
+        ] {
+            for (case, bound, rotate) in [
+                ("first binding", "", false),
+                ("incomplete rotation", INCOMPLETE_BINDING, true),
+                ("complete rotation", COMPLETE_BINDING, true),
+            ] {
+                let rewritten = rewrite_policy(
+                    &version_policy(head, table, bound),
+                    "operator",
+                    "rpc.example.invalid",
+                    ORACLE,
+                    &"0".repeat(64),
+                    rotate,
+                )
+                .unwrap();
+                assert!(rewritten.starts_with(head), "{table} {case}: {rewritten}");
+                let parsed = rewritten.parse::<toml_edit::DocumentMut>().unwrap();
+                assert_eq!(
+                    parsed.get("version").and_then(toml_edit::Item::as_integer),
+                    Some(2),
+                    "{table} {case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn policy_rewrite_preserves_other_keys_byte_for_byte() {
         let raw = "# header\nversion = 1 # version\nscope = 'profile:operator' # scope\n\n\
@@ -3723,6 +3780,38 @@ mod tests {
         parsed.remove("contract_transfer_max_fee_stroops");
         let unchanged = raw.split_once("scope").unwrap().1;
         assert!(parsed.to_string().contains(&format!("scope{unchanged}")));
+        assert!(
+            rewritten.starts_with("# header\nversion = 2 # version\nscope"),
+            "{rewritten}"
+        );
+
+        let spaced = "# header\nversion  =   1   # spaced\n";
+        let promoted = "# header\nversion  =   2   # spaced\n";
+        for table in [
+            LEGACY_PROTECTIONS_TABLE,
+            stellar_agent_core::policy::v1::schema::PROTECTIONS_TABLE,
+        ] {
+            for (case, bound, rotate, expected) in [
+                ("first binding", "", false, promoted),
+                ("incomplete rotation", INCOMPLETE_BINDING, true, promoted),
+                ("complete rotation", COMPLETE_BINDING, true, spaced),
+            ] {
+                let rewritten = rewrite_policy(
+                    &version_policy(spaced, table, bound),
+                    "operator",
+                    "rpc.example.invalid",
+                    ORACLE,
+                    &"0".repeat(64),
+                    rotate,
+                )
+                .unwrap();
+                assert!(
+                    rewritten
+                        .starts_with(&format!("{expected}scope = 'profile:operator' # scope\n")),
+                    "{table} {case}: {rewritten}"
+                );
+            }
+        }
     }
 
     /// Enablement refuses a reserved window-key service before opening keys.
