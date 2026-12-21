@@ -1792,9 +1792,9 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             {
                 return emit_error(
                     &WalletError::Validation(ValidationError::address_check(
-                        "--threshold / --weighted-signer-delegated / \
-                                --weighted-signer-webauthn are only valid with \
-                                --kind simple-threshold or --kind weighted-threshold",
+                        "--threshold is only valid with --kind simple-threshold or \
+                                --kind weighted-threshold; --weighted-signer-delegated / \
+                                --weighted-signer-webauthn are only valid with --kind weighted-threshold",
                     )),
                     &request_id,
                 );
@@ -1878,9 +1878,9 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             {
                 return emit_error(
                     &WalletError::Validation(ValidationError::address_check(
-                        "--threshold / --weighted-signer-delegated / \
-                                --weighted-signer-webauthn are only valid with \
-                                --kind simple-threshold or --kind weighted-threshold",
+                        "--threshold is only valid with --kind simple-threshold or \
+                                --kind weighted-threshold; --weighted-signer-delegated / \
+                                --weighted-signer-webauthn are only valid with --kind weighted-threshold",
                     )),
                     &request_id,
                 );
@@ -5252,143 +5252,6 @@ mod tests {
         );
     }
 
-    // ── add-policy unused threshold and weighted-signer flags ─────────────────
-
-    /// `--kind raw` with --threshold is refused before any network call.
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn add_policy_raw_rejects_threshold() {
-        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
-        let mut args = add_policy_args(PolicyKind::Raw);
-        args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
-        args.install_param = Some("AAAAAA==".to_owned());
-        args.threshold = Some(2);
-        args.profile = None;
-        args.rpc_url = Some(fixture.rpc.https_uri());
-        args.account = stellar_strkey::Contract([7; 32]).to_string().to_string();
-        let code = add_policy_run(&args).await;
-        assert_eq!(code, 1, "raw mode must reject --threshold");
-        fixture.assert_refusal(
-            Some("validation.address_invalid"),
-            &[
-                "--threshold",
-                "--weighted-signer-delegated",
-                "--weighted-signer-webauthn",
-                "--kind simple-threshold",
-                "--kind weighted-threshold",
-            ],
-        );
-    }
-
-    /// `--kind spending-limit` with --threshold is refused before any network
-    /// call.
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn add_policy_spending_limit_rejects_threshold() {
-        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
-        let mut args = add_policy_args(PolicyKind::SpendingLimit);
-        args.limit = Some(10_000_000);
-        args.period = Some(17_280);
-        args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
-        args.threshold = Some(2);
-        args.profile = None;
-        args.rpc_url = Some(fixture.rpc.https_uri());
-        args.account = stellar_strkey::Contract([7; 32]).to_string().to_string();
-        let code = add_policy_run(&args).await;
-        assert_eq!(code, 1, "spending-limit mode must reject --threshold");
-        fixture.assert_refusal(
-            Some("validation.address_invalid"),
-            &[
-                "--threshold",
-                "--weighted-signer-delegated",
-                "--weighted-signer-webauthn",
-                "--kind simple-threshold",
-                "--kind weighted-threshold",
-            ],
-        );
-    }
-
-    /// `--kind raw` with a weighted signer flag is refused before any network
-    /// call, exercising each flag independently.
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn add_policy_raw_rejects_weighted_signer_flags() {
-        for (flag, delegated) in [
-            ("--weighted-signer-delegated", true),
-            ("--weighted-signer-webauthn", false),
-        ] {
-            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
-            let mut args = add_policy_args(PolicyKind::Raw);
-            args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
-            args.install_param = Some("AAAAAA==".to_owned());
-            args.profile = None;
-            args.rpc_url = Some(fixture.rpc.https_uri());
-            args.account = stellar_strkey::Contract([7; 32]).to_string().to_string();
-            if delegated {
-                args.weighted_signer_delegated =
-                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
-            } else {
-                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
-            }
-            let code = add_policy_run(&args).await;
-            assert_eq!(
-                code, 1,
-                "raw mode must reject the {flag} weighted-signer flag"
-            );
-            fixture.assert_refusal(
-                Some("validation.address_invalid"),
-                &[
-                    "--threshold",
-                    "--weighted-signer-delegated",
-                    "--weighted-signer-webauthn",
-                    "--kind simple-threshold",
-                    "--kind weighted-threshold",
-                ],
-            );
-        }
-    }
-
-    /// `--kind spending-limit` with a weighted signer flag is refused before any
-    /// network call, exercising each flag independently.
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn add_policy_spending_limit_rejects_weighted_signer_flags() {
-        for (flag, delegated) in [
-            ("--weighted-signer-delegated", true),
-            ("--weighted-signer-webauthn", false),
-        ] {
-            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
-            let mut args = add_policy_args(PolicyKind::SpendingLimit);
-            args.limit = Some(10_000_000);
-            args.period = Some(17_280);
-            args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
-            args.profile = None;
-            args.rpc_url = Some(fixture.rpc.https_uri());
-            args.account = stellar_strkey::Contract([7; 32]).to_string().to_string();
-            if delegated {
-                args.weighted_signer_delegated =
-                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
-            } else {
-                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
-            }
-            let code = add_policy_run(&args).await;
-            assert_eq!(
-                code, 1,
-                "spending-limit mode must reject the {flag} weighted-signer flag"
-            );
-            fixture.assert_refusal(
-                Some("validation.address_invalid"),
-                &[
-                    "--threshold",
-                    "--weighted-signer-delegated",
-                    "--weighted-signer-webauthn",
-                    "--kind simple-threshold",
-                    "--kind weighted-threshold",
-                ],
-            );
-        }
-    }
-
     /// `--kind simple-threshold` with no `--policy` override and no
     /// registered policy for the network fails closed before any network call.
     #[tokio::test(flavor = "current_thread")]
@@ -5419,6 +5282,127 @@ mod tests {
                 "smart-account deploy-policy --kind simple-threshold",
             ],
         );
+    }
+
+    // ── add-policy unused threshold and weighted-signer flags ─────────────────
+
+    /// `--kind raw` with --threshold is refused before any network call.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_raw_rejects_threshold() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut args = add_policy_args(PolicyKind::Raw);
+        args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+        args.install_param = Some("AAAAAA==".to_owned());
+        args.threshold = Some(2);
+        args.rpc_url = Some(fixture.rpc.https_uri());
+        args.account = contract_strkey(7);
+        let code = add_policy_run(&args).await;
+        assert_eq!(code, 1, "raw mode must reject --threshold");
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &[
+                "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+            ],
+        );
+    }
+
+    /// `--kind spending-limit` with --threshold is refused before any network
+    /// call.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_spending_limit_rejects_threshold() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut args = add_policy_args(PolicyKind::SpendingLimit);
+        args.limit = Some(10_000_000);
+        args.period = Some(17_280);
+        args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+        args.threshold = Some(2);
+        args.rpc_url = Some(fixture.rpc.https_uri());
+        args.account = contract_strkey(7);
+        let code = add_policy_run(&args).await;
+        assert_eq!(code, 1, "spending-limit mode must reject --threshold");
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &[
+                "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+            ],
+        );
+    }
+
+    /// `--kind raw` with a weighted signer flag is refused before any network
+    /// call, exercising each flag independently.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_raw_rejects_weighted_signer_flags() {
+        for (flag, delegated) in [
+            ("--weighted-signer-delegated", true),
+            ("--weighted-signer-webauthn", false),
+        ] {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            let mut args = add_policy_args(PolicyKind::Raw);
+            args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+            args.install_param = Some("AAAAAA==".to_owned());
+            args.rpc_url = Some(fixture.rpc.https_uri());
+            args.account = contract_strkey(7);
+            if delegated {
+                args.weighted_signer_delegated =
+                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
+            } else {
+                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
+            }
+            let code = add_policy_run(&args).await;
+            assert_eq!(
+                code, 1,
+                "raw mode must reject the {flag} weighted-signer flag"
+            );
+            fixture.assert_refusal(
+                Some("validation.address_invalid"),
+                &[
+                    "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                    "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                ],
+            );
+        }
+    }
+
+    /// `--kind spending-limit` with a weighted signer flag is refused before any
+    /// network call, exercising each flag independently.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_spending_limit_rejects_weighted_signer_flags() {
+        for (flag, delegated) in [
+            ("--weighted-signer-delegated", true),
+            ("--weighted-signer-webauthn", false),
+        ] {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            let mut args = add_policy_args(PolicyKind::SpendingLimit);
+            args.limit = Some(10_000_000);
+            args.period = Some(17_280);
+            args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+            args.rpc_url = Some(fixture.rpc.https_uri());
+            args.account = contract_strkey(7);
+            if delegated {
+                args.weighted_signer_delegated =
+                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
+            } else {
+                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
+            }
+            let code = add_policy_run(&args).await;
+            assert_eq!(
+                code, 1,
+                "spending-limit mode must reject the {flag} weighted-signer flag"
+            );
+            fixture.assert_refusal(
+                Some("validation.address_invalid"),
+                &[
+                    "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                    "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                ],
+            );
+        }
     }
 
     // ── add-policy --kind weighted-threshold pre-flight tests ─────────────────
