@@ -352,7 +352,7 @@ async fn balances_table_error_sanitizes_returned_control_characters() {
 /// holds a read end. A pipe without one gains one only through a `/proc`
 /// reopen, which no test does. After a failed probe write every later write
 /// fails, and a pipe whose probe write succeeds is replaced.
-fn readerless_pipe() -> std::io::PipeWriter {
+pub(super) fn readerless_pipe() -> std::io::PipeWriter {
     use std::io::Write as _;
     for _ in 0..100 {
         let (reader, mut writer) = std::io::pipe().unwrap();

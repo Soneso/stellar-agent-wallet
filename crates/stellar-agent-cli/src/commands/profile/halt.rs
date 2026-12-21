@@ -95,7 +95,7 @@ use uuid::Uuid;
 use super::{key_ops::validate_nonblank_reason, profile_target};
 use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 
 /// Arguments for `stellar-agent profile halt`.
 #[derive(Debug, Args)]
@@ -513,10 +513,7 @@ fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
             if let Some(err) = &envelope.error {
-                #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-                {
-                    println!("Error: {}: {}", err.code, sanitize_for_table(&err.message));
-                }
+                print_table_error(&err.code, ": ", &sanitize_for_table(&err.message));
             }
         }
         _ => render_json(envelope),

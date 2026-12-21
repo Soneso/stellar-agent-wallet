@@ -275,7 +275,13 @@ fn balance_fee_composition_keeps_output_boundaries() {
         "CLI write_table_error",
         include_str!("../../../stellar-agent-cli/src/common/render.rs"),
         "fn write_table_error(",
-        &["sanitize_for_table(", "out.flush()"],
+        &["write_table_error_line(", "sanitize_for_table("],
+    );
+    assert_calls_in_order(
+        "CLI write_table_error_line",
+        include_str!("../../../stellar-agent-cli/src/common/render.rs"),
+        "fn write_table_error_line(",
+        &["writeln!(", "out.flush()"],
     );
     assert_calls_in_order(
         "MCP balances",

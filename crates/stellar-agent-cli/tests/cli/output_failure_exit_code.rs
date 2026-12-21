@@ -17,22 +17,20 @@ use std::process::{Output, Stdio};
 
 use serde_json::Value;
 
+use super::balances_validation::readerless_pipe;
+
 /// A throwaway 32-byte URL-safe base64 key for the headless keyring backend.
 const HEADLESS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
-/// Runs `stellar-agent profile list` against an isolated home with `stdout`
-/// as its standard output. `profile list` renders through the shared JSON
-/// renderer and needs no network.
-fn profile_list(stdout: Stdio) -> Output {
+/// Runs `stellar-agent` against an isolated home with the supplied stdout.
+fn run(args: &[&str], stdout: Stdio) -> Output {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
     stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home.path(),
     )
     .expect("isolated CLI child")
-    .args(["profile", "list"])
-    .env("STELLAR_AGENT_HOME", home.path())
-    .env_remove("STELLAR_AGENT_PROFILE")
+    .args(args)
     .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
     .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
     .stdout(stdout)
@@ -43,9 +41,7 @@ fn profile_list(stdout: Stdio) -> Output {
 
 #[test]
 fn an_envelope_that_cannot_be_written_exits_one_and_names_the_failure() {
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
-    let output = profile_list(Stdio::from(writer));
+    let output = run(&["profile", "list"], Stdio::from(readerless_pipe()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
     assert!(
@@ -98,8 +94,6 @@ fn draft_output_failure_exits_1() {
     );
     std::fs::write(&path, &draft).expect("draft written");
 
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
     let output = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home.path(),
@@ -114,11 +108,9 @@ fn draft_output_failure_exits_1() {
         "--recipient",
         RECIPIENT,
     ])
-    .env("STELLAR_AGENT_HOME", home.path())
-    .env_remove("STELLAR_AGENT_PROFILE")
     .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
     .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
-    .stdout(Stdio::from(writer))
+    .stdout(Stdio::from(readerless_pipe()))
     .stderr(Stdio::piped())
     .output()
     .expect("binary runs");
@@ -145,7 +137,7 @@ fn draft_output_failure_exits_1() {
 
 #[test]
 fn a_delivered_envelope_exits_zero() {
-    let output = profile_list(Stdio::piped());
+    let output = run(&["profile", "list"], Stdio::piped());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
@@ -164,4 +156,83 @@ fn a_delivered_envelope_exits_zero() {
     );
     assert_eq!(envelope["ok"], true, "{envelope}");
     assert!(stderr.is_empty(), "{stderr}");
+}
+
+/// A valid account that lets funding commands reach their refusal checks.
+const FRIENDBOT_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+/// Checks the table refusal of `args` against its JSON refusal, then checks
+/// that the same table refusal to a closed pipe exits `1` with the output
+/// failure on stderr and no panic.
+///
+/// The table line must be `Error: {code}{separator}{message}`, with the code
+/// and message of the JSON envelope.
+fn assert_table_refusal(args: &[&str], separator: &str) {
+    let mut table_args = args.to_vec();
+    table_args.extend(["--output", "table"]);
+    let mut json_args = args.to_vec();
+    json_args.extend(["--output", "json"]);
+
+    let json = run(&json_args, Stdio::piped());
+    assert_eq!(json.status.code(), Some(1), "JSON refusal exits 1");
+    let envelope: Value =
+        serde_json::from_slice(&json.stdout).expect("stdout holds one JSON envelope");
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let code = envelope["error"]["code"].as_str().expect("error code");
+    let message = envelope["error"]["message"]
+        .as_str()
+        .expect("error message");
+
+    let table = run(&table_args, Stdio::piped());
+    assert_eq!(table.status.code(), Some(1), "table refusal exits 1");
+    assert_eq!(
+        String::from_utf8_lossy(&table.stdout),
+        format!("Error: {code}{separator}{message}\n"),
+        "one table error line with the JSON code and message"
+    );
+
+    let closed = run(&table_args, Stdio::from(readerless_pipe()));
+    let stderr = String::from_utf8_lossy(&closed.stderr);
+    assert_eq!(closed.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("stellar-agent: writing the command output failed: ")),
+        "stderr must name the output failure: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "no panic: {stderr}");
+}
+
+#[test]
+fn shared_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(
+        &[
+            "accounts",
+            "create",
+            FRIENDBOT_ACCOUNT,
+            "--fund-with-friendbot",
+            "--profile",
+            "missing",
+        ],
+        " — ",
+    );
+}
+
+#[test]
+fn friendbot_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(
+        &[
+            "friendbot",
+            "--account",
+            FRIENDBOT_ACCOUNT,
+            "--network",
+            "mainnet",
+        ],
+        " — ",
+    );
+}
+
+#[test]
+fn profile_halt_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(&["profile", "halt", "missing"], ": ");
 }

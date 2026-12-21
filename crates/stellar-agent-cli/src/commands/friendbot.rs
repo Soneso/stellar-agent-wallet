@@ -39,6 +39,7 @@ use stellar_agent_network::{
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
+use crate::common::render::print_table_error;
 
 /// Stellar Futurenet network passphrase.
 const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
@@ -252,12 +253,7 @@ fn print_success(result: FriendbotResult, format: OutputFormat) {
 /// Writes `err` to stdout in the requested format.
 fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
-        OutputFormat::Table => {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            {
-                println!("Error: {} — {}", err.code(), err.message());
-            }
-        }
+        OutputFormat::Table => print_table_error(err.code(), " — ", &err.message()),
         // `OutputFormat` is `#[non_exhaustive]`; every other format is JSON.
         _ => print_json(&Envelope::<()>::err(err)),
     }

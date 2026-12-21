@@ -255,42 +255,47 @@ pub(crate) fn write_table_error(
     message: &str,
     separator: &str,
 ) -> std::io::Result<()> {
-    writeln!(
-        out,
-        "Error: {code}{separator}{}",
-        sanitize_for_table(message)
-    )
-    .and_then(|()| out.flush())
+    write_table_error_line(out, code, separator, &sanitize_for_table(message))
+}
+
+/// Writes `Error: {code}{separator}{message}` with `message` as given, then
+/// flushes `out`.
+fn write_table_error_line(
+    out: &mut dyn Write,
+    code: &str,
+    separator: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    writeln!(out, "Error: {code}{separator}{message}").and_then(|()| out.flush())
+}
+
+/// Prints the `--output table` error line `Error: {code}{separator}{message}`
+/// to stdout and flushes it.
+///
+/// `message` is printed as given, so the caller applies its own treatment
+/// first: [`sanitize_for_table`], [`escape_for_terminal`], or none. When the
+/// line cannot be written or flushed, [`exit_on_output_failure`] reports the
+/// failure on stderr and ends the process with exit code `1`.
+pub(crate) fn print_table_error(code: &str, separator: &str, message: &str) {
+    let result = write_table_error_line(&mut std::io::stdout().lock(), code, separator, message);
+    if let Err(e) = result {
+        exit_on_output_failure(&e);
+    }
 }
 
 /// Prints a failure envelope: the [`write_table_error`] line with the ` — `
 /// separator for `--output table`, the JSON envelope for every other format.
 /// A table envelope without an error prints nothing.
 ///
-/// # Panics
-///
-/// When the table line cannot be written to stdout, with the message
-/// `println!` panics with.
+/// When the table line cannot be written or flushed, the process exits with
+/// code `1` through [`exit_on_output_failure`].
 pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
             let Some(err) = &envelope.error else {
                 return;
             };
-            if let Err(e) = write_table_error(
-                &mut std::io::stdout().lock(),
-                &err.code,
-                &err.message,
-                " — ",
-            ) {
-                #[allow(
-                    clippy::panic,
-                    reason = "an unwritable stdout panics as the `println!` this line replaced"
-                )]
-                {
-                    panic!("failed printing to stdout: {e}");
-                }
-            }
+            print_table_error(&err.code, " — ", &sanitize_for_table(&err.message));
         }
         _ => render_json(envelope),
     }

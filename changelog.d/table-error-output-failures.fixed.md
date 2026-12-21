@@ -1,0 +1,1 @@
+- Exit with code 1 and name the output failure on stderr, instead of panicking, when a `--output table` refusal cannot be written to stdout. This covers the shared table error printer and the refusals of `stellar-agent pay`, `smart-account execute`, `friendbot`, `approve list`, and `profile halt` and `resume`. Thanks to @ADAMAMZAR.
