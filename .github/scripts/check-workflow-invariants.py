@@ -1382,7 +1382,19 @@ RELEASE_SHAPE_CACHE = {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af
  'with': {'prefix-key': 'release-shape',
           'shared-key': 'release-shape',
           'save-if': "${{ github.event_name == 'push' && github.ref == 'refs/heads/next' }}"}}
-EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 'Headless keyring and Windows identity suites',
+EXECUTED_TEST_STEPS = {'Profile delete regressions, feature off': {
+     'name': 'Profile delete regressions, feature off',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log\n'
+            "grep -q 'test result: ok. 31 passed' windows-profile-delete-off.log\n"},
+ 'Profile ownership regressions (stellar-agent-core)': {
+     'name': 'Profile ownership regressions (stellar-agent-core)',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- profile::ownership:: 2>&1 | tee windows-profile-ownership.log\n'
+            "grep -q 'test result: ok. 9 passed' windows-profile-ownership.log\n"},
+ 'Headless keyring and Windows identity suites': {'name': 'Headless keyring and Windows identity suites',
                                                   'shell': 'bash',
                                                   'run': 'set -euo pipefail\n'
                                                          'timeout 600 cargo test -p '
@@ -1603,7 +1615,15 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
             'tools::business_entry::tests::canonical_prepare_crashes_and_races_converge '
             '2>&1 | tee windows-mcp-lib-on.log\n'
             "grep -q 'test result: ok. 1 passed' windows-mcp-lib-on.log\n"}}
-EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name': 'Build headless keyring and Windows identity tests '
+EXECUTED_TEST_BUILDS = {'Profile delete regressions, feature off': {
+     'name': 'MCP binary and console-event tests, feature off (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --no-run\n'},
+ 'Profile ownership regressions (stellar-agent-core)': {
+     'name': 'Build core tests (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-core --no-default-features --lib --no-run'},
+ 'Headless keyring and Windows identity suites': {'name': 'Build headless keyring and Windows identity tests '
                                                           '(unbounded compile phase)',
                                                   'shell': 'bash',
                                                   'run': 'cargo test -p stellar-agent-headless-keyring -p '
@@ -1691,6 +1711,7 @@ WINDOWS_LANES = {
                         "Network portable unit regressions (stellar-agent-network)",
                         "Network portable integration regressions (stellar-agent-network)",
                         "Build core tests (unbounded compile phase)",
+                        "Profile ownership regressions (stellar-agent-core)",
                         "Audit-log regression (stellar-agent-core)",
                         "Approval + toolset-grant store persist regression (stellar-agent-core)",
                         "Build MPP tests (unbounded compile phase)",
@@ -1705,14 +1726,15 @@ WINDOWS_LANES = {
     "windows-console": ("MCP binary and console-event tests, feature off (unbounded compile phase)",
                         "MCP console-event shutdown tests, feature off",
                         "Portable CLI unit regressions, feature off",
+                        "Profile delete regressions, feature off",
                         "Portable CLI integration regressions, feature off",
                         "MCP binary and console-event tests, feature on (unbounded compile phase)",
                         "MCP console-event shutdown tests, feature on",
                         "Portable CLI and MCP regressions, feature on"),
 }
-# The union of the Windows jobs: nine compile steps and nineteen timed cargo commands.
+# The union of the Windows jobs: nine compile steps and twenty-one timed cargo commands.
 WINDOWS_BUILDS = 9
-WINDOWS_TIMED_COMMANDS = 19
+WINDOWS_TIMED_COMMANDS = 21
 WINDOWS_RUNNER = "windows-2025"
 WINDOWS_TIMEOUT = 90
 WINDOWS_ENV = {"CARGO_PROFILE_TEST_DEBUG": "0"}

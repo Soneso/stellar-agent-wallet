@@ -33,6 +33,7 @@ mod add_counterparty;
 mod apply_fragment;
 pub(super) mod audit_emit;
 pub(crate) mod bind_signer;
+mod delete;
 pub(crate) mod enable_mainnet;
 pub(crate) mod enroll_owner_key;
 mod enroll_rpc_credential;
@@ -94,6 +95,8 @@ pub(crate) struct ProfileArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 pub(crate) enum ProfileSubcommand {
+    /// Permanently remove a named profile after typed terminal confirmation.
+    Delete(delete::DeleteArgs),
     /// Validate a policy body from standard input without checking its signature.
     PolicyCheck(policy_check::PolicyCheckArgs),
     /// Author the policy of a profile.
@@ -271,6 +274,7 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
         ProfileSubcommand::EnableProtections(a) => enable_mainnet::run(a),
         ProfileSubcommand::Init(a) => init::run(a).await,
+        ProfileSubcommand::Delete(a) => delete::run(&a.name, a.protected).await,
         ProfileSubcommand::List(a) => list::run(a),
         ProfileSubcommand::Show(a) => show::run(a),
         ProfileSubcommand::Migrate(a) => migrate::run(a),
@@ -317,7 +321,7 @@ impl ProfileArgs {
             ProfileSubcommand::EnrollOwnerKey(a) => a.profile.as_deref(),
             ProfileSubcommand::EnrollRpcCredential(a) => a.profile.as_deref(),
             ProfileSubcommand::SignPolicy(a) => a.profile.as_deref(),
-            ProfileSubcommand::List(_) => None,
+            ProfileSubcommand::List(_) | ProfileSubcommand::Delete(_) => None,
             ProfileSubcommand::Show(a) => Some(a.profile_name()),
             ProfileSubcommand::Migrate(a) => Some(a.profile_name()),
             ProfileSubcommand::RotateNonceKey(a) => Some(a.profile_name()),

@@ -868,6 +868,7 @@ pub(in crate::commands) fn open_audit_writer(
 /// breaks the endpoint rule and for a `protections` setting or `version` that
 /// does not fit the chain keep their own wire codes.
 /// Invalid provider attestations keep `validation.provider_attestation_invalid`.
+/// A pending deletion keeps `profile.deletion_pending`.
 /// Other load failures map to an audit-writer I/O error.
 pub(super) fn map_access_error(
     err: &crate::common::profile_access::ProfileAccessError,
@@ -878,7 +879,8 @@ pub(super) fn map_access_error(
         ProfileAccessError::NameMismatch(_)
         | ProfileAccessError::KeyScopeConflict(_)
         | ProfileAccessError::Load(
-            ProfileLoadError::NonOverlayableField { .. }
+            ProfileLoadError::DeletionPending { .. }
+            | ProfileLoadError::NonOverlayableField { .. }
             | ProfileLoadError::OverlayMayOnlyTighten { .. }
             | ProfileLoadError::MainnetRequiresExplicitProfile { .. }
             | ProfileLoadError::MainnetRpcUrlRequired { .. }

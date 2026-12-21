@@ -842,3 +842,96 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
         "a refused write sends no RPC request"
     );
 }
+
+#[test]
+fn delete_help_docs_and_skill_require_a_positional_name_and_protected_flag() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let help = run_in(home.path(), &["profile", "delete", "--help"]);
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    assert!(help.stdout.contains("<NAME>"));
+    assert!(help.stdout.contains("--protected"));
+    assert!(!help.stdout.contains("--profile"));
+    for document in [
+        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
+        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
+    ] {
+        assert!(document.contains("profile delete <NAME> [--protected]"));
+        if document.contains("## profile\n") {
+            let section = document.split("## profile\n").nth(1).unwrap();
+            assert!(
+                section
+                    .trim_start()
+                    .starts_with("Creates, lists, shows, migrates, and deletes profiles.")
+            );
+            assert!(section.contains("`delete` requires a positional name"));
+            assert!(section.contains("| `delete <NAME>` |"));
+        } else {
+            assert!(document.contains("2. `profile.deletion_pending`"));
+            assert!(document.contains("signer address or `unenrolled` label"));
+        }
+        assert!(
+            document.contains("typed-name confirmation")
+                || document.contains("Type the exact profile name")
+        );
+    }
+    for args in [
+        vec!["profile", "delete"],
+        vec!["profile", "delete", "--profile", "default"],
+    ] {
+        assert_ne!(run_in(home.path(), &args).code, 0);
+    }
+}
+
+#[test]
+fn deletion_record_refuses_fresh_payment_init_and_mcp_loads() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let profiles = home.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("default.delete.json"), "{}").unwrap();
+    for args in [
+        vec!["profile", "show", "default"],
+        vec![
+            "profile",
+            "init",
+            "--profile",
+            "default",
+            "--network",
+            "testnet",
+        ],
+        vec![
+            "profile",
+            "init",
+            "--profile",
+            "default",
+            "--network",
+            "mainnet",
+            "--rpc-url",
+            "https://rpc.example",
+            "--unlisted-budget",
+            "no",
+        ],
+        vec!["profile", "migrate", "default"],
+        vec![
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--source",
+            ACCOUNT_G,
+            "--build-only",
+        ],
+    ] {
+        let result = run_in(home.path(), &args);
+        assert_eq!(
+            result.error_code(),
+            Some("profile.deletion_pending"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+    }
+    assert!(
+        stellar_agent_core::profile::loader::load_default_or_testnet_fallback_from_dir(&profiles)
+            .is_err()
+    );
+    assert!(!home.path().join("policies").exists());
+}

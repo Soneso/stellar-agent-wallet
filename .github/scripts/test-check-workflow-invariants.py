@@ -5064,7 +5064,8 @@ for defect, removed in (
                   [(CI, block, block.replace(removed, "", 1), 1)]))
 # The grep-guarded Windows steps: each pins errexit beside pipefail, so a
 # failing pipeline stops the step before the later grep or count check.
-for name in ("DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
+for name in ("Profile ownership regressions (stellar-agent-core)", "Profile delete regressions, feature off",
+             "DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
              "Portable CLI unit regressions, feature off",
              "MCP console-event shutdown tests, feature on",
              "Portable CLI and MCP regressions, feature on"):
@@ -5073,7 +5074,7 @@ for name in ("DPAPI protect failure regression", "MCP console-event shutdown tes
             ("pipefail", block.replace("set -euo pipefail", "set -o pipefail")),
             ("masked status", re.sub(r"(2>&1 \| tee [^\n]+)", r"\1 || true", block)),
             ("timeout", block.replace("timeout 600 ", "")),
-            ("count", re.sub(r"ok\. (\d) passed", lambda match: f"ok. {int(match[1]) + 1} passed", block)),
+            ("count", re.sub(r"ok\. (\d+) passed", lambda match: f"ok. {int(match[1]) + 1} passed", block)),
             ("stale log", re.sub(r"(grep -q '[^']*' )", r"\1stale-", block))):
         CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs", [(CI, block, changed, 1)]))
 
@@ -5222,7 +5223,7 @@ CASES.extend([
         (CI, "  windows-console:\n    name: windows-console\n", "  windows-terminal:\n    name: windows-console\n", 1),
         (CI, " windows-console, platform-keyring,", " windows-terminal, platform-keyring,", 1),
         (CI_RESULT_SCRIPT, '"windows-console"', '"windows-terminal"', 2)]),
-    ("windows command union", "windows-command-union", "expected 9 and 19", [
+    ("windows command union", "windows-command-union", "expected 9 and 21", [
         (CI, WINDOWS_LANE_BLOCKS["windows-console"], WINDOWS_LANE_BLOCKS["windows-console"].replace(
             WINDOWS_LAST_TESTS["windows-console"], WINDOWS_LAST_TESTS["windows-console"].replace(
                 "Portable CLI and MCP regressions, feature on", "Repeated portable CLI and MCP regressions")

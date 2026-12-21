@@ -840,7 +840,7 @@ fn initialization_refuses_a_counter_that_appears() {
     stellar_agent_test_support::keyring_mock::install().expect("keyring");
     let directory = TempDir::new().expect("directory");
     let key_ref = state_key_coordinates("initialization-compare");
-    let anchor = generation_entry_ref(&key_ref);
+    let anchor = mpp_generation_entry(&key_ref);
     let entry = anchor.clone();
     arm(&BEFORE_GENERATION_WRITE, move || {
         put_raw(&entry, "0");

@@ -684,9 +684,8 @@ fn run_profile_startup_advisory(
 /// Whether `command` skips the startup advisory.
 ///
 /// `profile init`, `profile enable-protections` (alias `enable-mainnet`), and policy verbs
-/// write their spending preview to stderr before their first write. An
-/// advisory scan ahead of them could write an audit row and stderr text
-/// first, so they skip it.
+/// show a spending preview before writing. `profile delete` confirms before any write.
+/// These commands defer the advisory because it can write audit rows and stderr text.
 fn defers_startup_advisory(command: &Commands) -> bool {
     matches!(
         command,
@@ -694,6 +693,7 @@ fn defers_startup_advisory(command: &Commands) -> bool {
             if matches!(
                 args.subcommand,
                 commands::profile::ProfileSubcommand::Init(_)
+                    | commands::profile::ProfileSubcommand::Delete(_)
                     | commands::profile::ProfileSubcommand::EnableProtections(_)
                     | commands::profile::ProfileSubcommand::Policy(_)
             )

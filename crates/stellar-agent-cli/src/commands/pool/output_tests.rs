@@ -86,7 +86,7 @@ fn channels() -> Vec<PoolChannelRecord> {
     ]
 }
 
-fn pending(submission: Option<PoolInitSubmission>) -> PoolInitialization {
+pub(super) fn pending(submission: Option<PoolInitSubmission>) -> PoolInitialization {
     PoolInitialization {
         id: "init-1".to_owned(),
         network_passphrase: "Test SDF Network ; September 2015".to_owned(),

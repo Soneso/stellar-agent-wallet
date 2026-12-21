@@ -93,6 +93,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use stellar_agent_core::profile::ownership::{outbox_generation_entry, outbox_owner_entry};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -1104,23 +1105,6 @@ fn anchor_store_error(op: &str, e: &WalletError) -> TipAnchorStoreError {
     }
 }
 
-impl KeyringTipAnchorStore {
-    fn generation_entry(&self, generation: u64) -> KeyringEntryRef {
-        if generation == 0 {
-            return self.outbox_ref.clone();
-        }
-        KeyringEntryRef::new(
-            &self.outbox_ref.service,
-            format!("{}-g{generation}", self.outbox_ref.account),
-        )
-    }
-
-    fn owner_entry(&self, carrier_generation: u64) -> KeyringEntryRef {
-        let entry = self.generation_entry(carrier_generation);
-        KeyringEntryRef::new(&entry.service, format!("{}-owner", entry.account))
-    }
-}
-
 impl TipAnchorStore for KeyringTipAnchorStore {
     /// Reads the audit key at the coordinate this store was derived from.
     ///
@@ -1134,7 +1118,7 @@ impl TipAnchorStore for KeyringTipAnchorStore {
     /// Hashes the generation-zero outbox coordinate, which carries the log
     /// path digest. It reads no secret and survives carrier and key changes.
     fn outbox_evidence_scope(&self) -> Result<[u8; 32], TipAnchorStoreError> {
-        let entry = self.generation_entry(0);
+        let entry = outbox_generation_entry(&self.outbox_ref, 0);
         Ok(stellar_agent_core::audit_log::evidence_scope(
             &entry.service,
             &entry.account,
@@ -1145,7 +1129,7 @@ impl TipAnchorStore for KeyringTipAnchorStore {
         &self,
         carrier_generation: u64,
     ) -> Result<Option<String>, TipAnchorStoreError> {
-        read_keyring_string(&self.owner_entry(carrier_generation))
+        read_keyring_string(&outbox_owner_entry(&self.outbox_ref, carrier_generation))
             .map_err(|e| anchor_store_error("outbox owner state read failed", &e))
     }
 
@@ -1154,8 +1138,11 @@ impl TipAnchorStore for KeyringTipAnchorStore {
         carrier_generation: u64,
         value: &str,
     ) -> Result<(), TipAnchorStoreError> {
-        write_keyring_string(&self.owner_entry(carrier_generation), value)
-            .map_err(|e| anchor_store_error("outbox owner state write failed", &e))
+        write_keyring_string(
+            &outbox_owner_entry(&self.outbox_ref, carrier_generation),
+            value,
+        )
+        .map_err(|e| anchor_store_error("outbox owner state write failed", &e))
     }
 
     fn load_carrier_record(
@@ -1179,7 +1166,7 @@ impl TipAnchorStore for KeyringTipAnchorStore {
         &self,
         generation: u64,
     ) -> Result<Option<stellar_agent_core::audit_log::OutboxState>, TipAnchorStoreError> {
-        read_keyring_string(&self.generation_entry(generation))
+        read_keyring_string(&outbox_generation_entry(&self.outbox_ref, generation))
             .map_err(|e| anchor_store_error("outbox state read failed", &e))?
             .map(|raw| stellar_agent_core::audit_log::OutboxState::parse(&raw))
             .transpose()
@@ -1191,7 +1178,7 @@ impl TipAnchorStore for KeyringTipAnchorStore {
         state: &stellar_agent_core::audit_log::OutboxState,
     ) -> Result<(), TipAnchorStoreError> {
         write_keyring_string(
-            &self.generation_entry(generation),
+            &outbox_generation_entry(&self.outbox_ref, generation),
             &state.to_keyring_value(),
         )
         .map_err(|e| anchor_store_error("outbox state write failed", &e))
@@ -2291,6 +2278,48 @@ pub static DROP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Probes or reads deletion metadata without a legacy headless rebind.
+/// Secret bytes are zeroized when the returned value drops.
+///
+/// # Errors
+/// Classifies construction and read failures separately; absence returns `None`.
+pub fn read_for_deletion(
+    reference: &KeyringEntryRef,
+) -> Result<Option<Zeroizing<Vec<u8>>>, WalletError> {
+    let entry = KeyringEntry::new(&reference.service, &reference.account).map_err(|e| {
+        map_keyring_operation_error(&e, KeyringOperation::Construct, &reference.service)
+    })?;
+    match stellar_agent_headless_keyring::store::read_secret_without_rebind(&entry) {
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(e) => Err(map_keyring_operation_error(
+            &e,
+            KeyringOperation::Read,
+            &reference.service,
+        )),
+    }
+}
+
+/// Removes a credential, treating an absent entry as already removed.
+///
+/// # Errors
+/// Classifies construction and deletion failures by the operation that failed.
+pub fn delete_profile_entry(reference: &KeyringEntryRef) -> Result<(), WalletError> {
+    let entry = KeyringEntry::new(&reference.service, &reference.account).map_err(|e| {
+        map_keyring_operation_error(&e, KeyringOperation::Construct, &reference.service)
+    })?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+        Err(e) => Err(map_keyring_operation_error(
+            &e,
+            KeyringOperation::Delete,
+            &reference.service,
+        )),
+    }
+}
+
+pub use stellar_agent_headless_keyring::store::registered_storage_directory as deletion_storage_directory;
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -2306,6 +2335,30 @@ mod tests {
         CaptureWriter,
         keyring_mock::{self, gstrkey_for_seed, sstrkey_for_seed, store_sstrkey},
     };
+
+    #[test]
+    #[serial_test::serial]
+    fn deletion_read_keeps_legacy_headless_store_bytes() {
+        use stellar_agent_headless_keyring::{
+            crypto::{ProtectionMode, with_legacy_dpapi_open},
+            store::HeadlessStore,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let bytes = br#"{"version":1,"backend":"headless-dpapi","entries":{"service\u0000account":{"ciphertext_b64":"bGVnYWN5"}}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let _restore = keyring_mock::DefaultStoreGuard::install(std::sync::Arc::new(
+            HeadlessStore::new(path.clone(), ProtectionMode::Dpapi),
+        ));
+        let value = with_legacy_dpapi_open(b"fixture".to_vec(), || {
+            read_for_deletion(&KeyringEntryRef::new("service", "account"))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(&*value, b"fixture");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     #[serial_test::serial]
@@ -3448,7 +3501,7 @@ mod tests {
             } else {
                 format!("-g{g}-owner")
             };
-            let entry = store.owner_entry(g);
+            let entry = outbox_owner_entry(&store.outbox_ref, g);
             assert_eq!(entry.service, store.outbox_ref.service);
             assert_eq!(
                 entry.account,
@@ -3468,11 +3521,11 @@ mod tests {
                 Some(format!("raw owner {g}"))
             );
             assert_eq!(
-                read_keyring_string(&store.generation_entry(g)).unwrap(),
+                read_keyring_string(&outbox_generation_entry(&store.outbox_ref, g)).unwrap(),
                 Some(OutboxState::default().to_keyring_value())
             );
         }
-        let entry = store.owner_entry(2);
+        let entry = outbox_owner_entry(&store.outbox_ref, 2);
         keyring_mock::inject_error(
             &entry.service,
             &entry.account,
@@ -3523,7 +3576,7 @@ mod tests {
         let secret = [0x5a_u8; 32];
         write_keyring_string(&key, &URL_SAFE_NO_PAD.encode(secret)).unwrap();
         for (g, store) in stores.iter().enumerate() {
-            let owner = store.owner_entry(g as u64);
+            let owner = outbox_owner_entry(&store.outbox_ref, g as u64);
             write_keyring_string(&owner, &URL_SAFE_NO_PAD.encode([0xa5_u8; 32])).unwrap();
             write_keyring_string(&store.outbox_ref, &URL_SAFE_NO_PAD.encode([0x33_u8; 32]))
                 .unwrap();
@@ -3564,7 +3617,7 @@ mod tests {
         let path = Path::new("evidence-scope.jsonl");
         let store = KeyringTipAnchorStore::new(&key, path);
         let scope = store.outbox_evidence_scope().unwrap();
-        let outbox = store.generation_entry(0);
+        let outbox = outbox_generation_entry(&store.outbox_ref, 0);
         assert_eq!(scope, evidence_scope(&outbox.service, &outbox.account));
         assert_eq!(
             KeyringTipAnchorStore::for_path_digest(&key, &log_path_sha256(path))
@@ -3573,7 +3626,11 @@ mod tests {
             scope,
             "the recorded path digest yields the same scope"
         );
-        assert!(store.owner_entry(3).account.starts_with(&outbox.account));
+        assert!(
+            outbox_owner_entry(&store.outbox_ref, 3)
+                .account
+                .starts_with(&outbox.account)
+        );
         assert_ne!(
             KeyringTipAnchorStore::new(&key, Path::new("other-evidence.jsonl"))
                 .outbox_evidence_scope()
@@ -3600,8 +3657,11 @@ mod tests {
             key.account,
             &stellar_agent_core::hex::encode(&digest)[..16]
         );
-        assert_eq!(by_path.owner_entry(3).account, expected);
-        assert_eq!(by_digest.owner_entry(3).account, expected);
+        assert_eq!(outbox_owner_entry(&by_path.outbox_ref, 3).account, expected);
+        assert_eq!(
+            outbox_owner_entry(&by_digest.outbox_ref, 3).account,
+            expected
+        );
         by_path.store_outbox_owner_state(3, raw).unwrap();
         assert_eq!(
             by_digest.load_outbox_owner_state(3).unwrap().as_deref(),
@@ -3675,7 +3735,7 @@ mod tests {
             );
         }
         assert_eq!(
-            store.generation_entry(2).account,
+            outbox_generation_entry(&store.outbox_ref, 2).account,
             format!("{}-g2", store.outbox_ref.account)
         );
     }

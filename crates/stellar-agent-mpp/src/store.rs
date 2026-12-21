@@ -7,6 +7,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
 };
+use stellar_agent_core::profile::ownership::{mpp_generation_entry, mpp_intent_entry};
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,7 @@ use stellar_agent_core::{
     error::{ValidationError, WalletError},
     file_lock::HeldFileLock,
     profile::owner_key::{self, OwnerKeyContext},
-    profile::schema::{
-        KeyringEntryRef, Profile, canonical_data_root, generation_account, intent_account,
-    },
+    profile::schema::{KeyringEntryRef, Profile, canonical_data_root},
 };
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -254,7 +253,7 @@ impl MppAuthorizationStore {
         Self {
             path,
             key: Zeroizing::new(key),
-            generation_intent_entry: generation_intent_entry_ref(&generation_entry),
+            generation_intent_entry: mpp_intent_entry(&generation_entry),
             generation_entry,
             state_key_entry: None,
             owner: None,
@@ -271,7 +270,7 @@ impl MppAuthorizationStore {
         Ok(Self::at_path(
             profile_state_path(profile_name)?,
             key,
-            generation_entry_ref(&KeyringEntryRef::default_mpp_state_key(profile_name)),
+            mpp_generation_entry(&KeyringEntryRef::default_mpp_state_key(profile_name)),
         ))
     }
 
@@ -316,7 +315,7 @@ impl MppAuthorizationStore {
         use stellar_agent_network::keyring::{load_hmac_key_32, rotate_keyring_secret_32};
 
         refuse_owner_coordinate(entry_ref)?;
-        let mut store = Self::at_path(path, [0; 32], generation_entry_ref(entry_ref));
+        let mut store = Self::at_path(path, [0; 32], mpp_generation_entry(entry_ref));
         let lock = store.acquire_lock()?;
         let generation = load_generation(&store.generation_entry)?;
         if generation.is_some_and(|value| value > 0) && provably_absent(&store.path) {
@@ -395,7 +394,7 @@ impl MppAuthorizationStore {
         use stellar_agent_network::keyring::load_hmac_key_32;
 
         refuse_owner_coordinate(entry_ref)?;
-        let mut store = Self::at_path(path, [0; 32], generation_entry_ref(entry_ref));
+        let mut store = Self::at_path(path, [0; 32], mpp_generation_entry(entry_ref));
         // The lock also serializes first-read adoption and prepare/reset.
         let lock = store.acquire_lock()?;
         let generation = load_generation(&store.generation_entry)?;
@@ -546,7 +545,7 @@ impl MppAuthorizationStore {
         audit: impl FnOnce(&MppStateReset) -> Result<(), MppError>,
     ) -> Result<MppStateReset, MppError> {
         refuse_owner_coordinate(key_ref)?;
-        let mut store = Self::at_path(path, [0; 32], generation_entry_ref(key_ref));
+        let mut store = Self::at_path(path, [0; 32], mpp_generation_entry(key_ref));
         let lock = store.acquire_lock()?;
         let observed = Observed {
             committed: Counter::read(&store.generation_entry)?,
@@ -1495,22 +1494,11 @@ fn emit_state_audit(
 }
 
 fn profile_state_path(profile_name: &str) -> Result<PathBuf, MppError> {
-    let stem = hex::encode(Sha256::digest(profile_name.as_bytes()));
     let root = canonical_data_root().map_err(|_error| MppError::state_unavailable())?;
-    Ok(root.join("mpp").join(format!("{stem}.state")))
-}
-
-/// The counter shares the state key's service and uses a distinct account.
-fn generation_entry_ref(key: &KeyringEntryRef) -> KeyringEntryRef {
-    KeyringEntryRef::new(key.service.clone(), generation_account(&key.account))
-}
-
-/// The intent counter shares the committed counter's service.
-fn generation_intent_entry_ref(generation: &KeyringEntryRef) -> KeyringEntryRef {
-    KeyringEntryRef::new(
-        generation.service.clone(),
-        intent_account(&generation.account),
-    )
+    Ok(stellar_agent_core::profile::ownership::mpp_state_path(
+        &root,
+        profile_name,
+    ))
 }
 
 fn load_intent(entry_ref: &KeyringEntryRef) -> Result<Option<u64>, MppError> {
@@ -2054,7 +2042,7 @@ pub(crate) mod tests {
         let path = directory.path().join("state");
         let entry_ref = state_key_coordinates("mpp-owner");
         put_raw(&entry_ref, &older_form(&OWNER_KEY));
-        write_generation(&generation_entry_ref(&entry_ref), 0).expect("initial counter");
+        write_generation(&mpp_generation_entry(&entry_ref), 0).expect("initial counter");
 
         let handle = MppAuthorizationStore::open_for_prepare_at(path.clone(), &entry_ref)
             .expect("no owner entry: the planted key opens");
@@ -2118,7 +2106,7 @@ pub(crate) mod tests {
             assert_eq!(error.message(), owner_key_error().message());
         }
         assert_eq!(
-            load_generation(&generation_entry_ref(&entry_ref)).expect("counter"),
+            load_generation(&mpp_generation_entry(&entry_ref)).expect("counter"),
             None,
             "nothing is adopted"
         );
@@ -2135,7 +2123,7 @@ pub(crate) mod tests {
         let entry_ref = state_key_coordinates("mpp-owner-strkey");
         let strkey = stellar_agent_core::profile::owner_key::encode_owner_public_key(&OWNER_KEY);
         put_raw(&entry_ref, &strkey);
-        write_generation(&generation_entry_ref(&entry_ref), 0).expect("initial counter");
+        write_generation(&mpp_generation_entry(&entry_ref), 0).expect("initial counter");
         assert_eq!(
             MppAuthorizationStore::open_for_prepare_at(path.clone(), &entry_ref)
                 .expect_err("prepare refuses")
@@ -2228,7 +2216,7 @@ pub(crate) mod tests {
         );
         assert!(!path.exists(), "a read must not create the state file");
         assert_eq!(
-            load_generation(&generation_entry_ref(&entry_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&entry_ref)).expect("test value"),
             Some(0)
         );
         let reopened =
@@ -2249,7 +2237,7 @@ pub(crate) mod tests {
         assert_eq!(body["version"], 2);
         assert_eq!(body["generation"], 1);
         assert_eq!(
-            load_generation(&generation_entry_ref(&entry_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&entry_ref)).expect("test value"),
             Some(1)
         );
     }
@@ -2299,7 +2287,7 @@ pub(crate) mod tests {
         );
         assert!(!path.exists());
         assert_eq!(
-            load_generation(&generation_entry_ref(&key_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&key_ref)).expect("test value"),
             Some(1)
         );
     }
@@ -2327,7 +2315,7 @@ pub(crate) mod tests {
             .expect("test value");
         store.insert_prepared(second, now).expect("test value");
         assert_eq!(
-            load_generation(&generation_entry_ref(&key_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&key_ref)).expect("test value"),
             Some(2)
         );
         fs::write(&path, &old).expect("test value");
@@ -2343,7 +2331,7 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read(&path).expect("test value"), old);
         assert_eq!(
-            load_generation(&generation_entry_ref(&key_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&key_ref)).expect("test value"),
             Some(2)
         );
     }
@@ -3066,7 +3054,7 @@ pub(crate) mod tests {
         );
         assert!(key_is_absent(&key_ref).expect("test value"));
         assert_eq!(
-            load_generation(&generation_entry_ref(&key_ref)).expect("test value"),
+            load_generation(&mpp_generation_entry(&key_ref)).expect("test value"),
             None
         );
         assert!(!path.exists());
@@ -3092,8 +3080,8 @@ pub(crate) mod tests {
         let record = AuthorizationRecord::new("quadrant", TESTNET_PASSPHRASE, &prepared, now)
             .expect("record");
         let id = record.authorization_id().to_owned();
-        write_generation(&generation_entry_ref(&entry_ref), 0).expect("initial anchor");
-        MppAuthorizationStore::at_path(path.clone(), *key, generation_entry_ref(&entry_ref))
+        write_generation(&mpp_generation_entry(&entry_ref), 0).expect("initial anchor");
+        MppAuthorizationStore::at_path(path.clone(), *key, mpp_generation_entry(&entry_ref))
             .insert_prepared(record, now)
             .expect("seed one prepared record");
         assert!(path.exists(), "the fixture must have written the file");
@@ -3684,7 +3672,7 @@ pub(crate) mod tests {
     fn generation_account_matches_the_shared_profile_derivation() {
         let key = KeyringEntryRef::new("sample", "account");
         assert_eq!(
-            generation_entry_ref(&key).account,
+            mpp_generation_entry(&key).account,
             stellar_agent_core::profile::schema::generation_account(&key.account)
         );
     }
@@ -3694,7 +3682,7 @@ pub(crate) mod tests {
     #[test]
     fn intent_account_matches_the_reserved_profile_coordinate() {
         let key = KeyringEntryRef::default_mpp_state_key("sample");
-        let intent = generation_intent_entry_ref(&generation_entry_ref(&key));
+        let intent = mpp_intent_entry(&mpp_generation_entry(&key));
         assert_eq!(intent.service, key.service);
         assert_eq!(
             intent.account,

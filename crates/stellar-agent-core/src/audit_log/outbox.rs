@@ -2555,7 +2555,7 @@ impl OutboxBatch {
     ///
     /// - Every error of [`Self::read_locked`].
     /// - Every error of [`Self::checked`].
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn take(
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -13791,6 +13791,7 @@ mod tests {
 
     /// Fails the owner store of a first initialization after both slots hold
     /// the initial image, and returns those slots.
+    #[cfg(unix)]
     fn interrupt_first_initialization(
         path: &Path,
         store: &InMemoryTipAnchorStore,

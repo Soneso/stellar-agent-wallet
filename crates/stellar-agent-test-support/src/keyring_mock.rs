@@ -759,6 +759,124 @@ pub fn store_sstrkey(service: &str, account: &str, sstrkey: &str) {
         .expect("mock store set_password must succeed");
 }
 
+/// Fails only the next deletion at a coordinate, preserving the installed store.
+/// Install before [`record_mutations`] so failed attempts remain recorded.
+///
+/// # Errors
+/// Returns `NoDefaultStore` if no test store is installed.
+pub fn inject_delete_error(
+    service: &str,
+    account: &str,
+    error: keyring_core::Error,
+) -> Result<(), keyring_core::Error> {
+    install_delete_hook(service, account, Some(error), None)
+}
+
+/// Runs a callback after each successful deletion at a coordinate.
+/// A captured entry constructed before this hook can recreate state between operations.
+///
+/// # Errors
+/// Returns an error if no test store is installed.
+pub fn after_delete(
+    service: &str,
+    account: &str,
+    hook: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), keyring_core::Error> {
+    install_delete_hook(service, account, None, Some(hook))
+}
+
+fn install_delete_hook(
+    service: &str,
+    account: &str,
+    error: Option<keyring_core::Error>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), keyring_core::Error> {
+    let inner = keyring_core::get_default_store().ok_or_else(|| {
+        keyring_core::Error::NotSupportedByStore("install the mock first".to_owned())
+    })?;
+    keyring_core::set_default_store(Arc::new(DeleteHookStore {
+        inner,
+        service: service.to_owned(),
+        account: account.to_owned(),
+        error: Arc::new(std::sync::Mutex::new(error)),
+        hook,
+    }));
+    Ok(())
+}
+
+struct DeleteHookStore {
+    inner: Arc<keyring_core::CredentialStore>,
+    service: String,
+    account: String,
+    error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl keyring_core::api::CredentialStoreApi for DeleteHookStore {
+    fn vendor(&self) -> String {
+        self.inner.vendor()
+    }
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&std::collections::HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        let entry = self.inner.build(service, user, modifiers)?;
+        if service != self.service || user != self.account {
+            return Ok(entry);
+        }
+        Ok(keyring_core::Entry::new_with_credential(Arc::new(
+            DeleteHookCred {
+                entry,
+                error: self.error.clone(),
+                hook: self.hook.clone(),
+            },
+        )))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+struct DeleteHookCred {
+    entry: keyring_core::Entry,
+    error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl keyring_core::api::CredentialApi for DeleteHookCred {
+    fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+        self.entry.set_secret(secret)
+    }
+    fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+        self.entry.get_secret()
+    }
+    fn delete_credential(&self) -> keyring_core::Result<()> {
+        let error = match self.error.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        self.entry.delete_credential()?;
+        if let Some(hook) = &self.hook {
+            hook();
+        }
+        Ok(())
+    }
+    fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+        Ok(None)
+    }
+    fn get_specifiers(&self) -> Option<(String, String)> {
+        self.entry.get_specifiers()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(

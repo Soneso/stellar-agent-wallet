@@ -247,7 +247,7 @@ class TestResults(unittest.TestCase):
 
     def test_windows_lane_inventory(self):
         """Each Windows job times its own commands after prebuilding their configuration."""
-        lanes = {"windows-storage": (4, 7), "windows-libraries": (3, 4), "windows-console": (2, 8)}
+        lanes = {"windows-storage": (4, 8), "windows-libraries": (3, 4), "windows-console": (2, 9)}
         jobs = self.windows_jobs()
         self.assertEqual(set(jobs), set(lanes))
         owners = {}
@@ -266,7 +266,7 @@ class TestResults(unittest.TestCase):
                     timed.append(command)
                     owners.setdefault(command, []).append(lane)
             self.assertEqual((len(builds), len(timed)), (build_count, timed_count), lane)
-        self.assertEqual(len(owners), 19)
+        self.assertEqual(len(owners), 21)
         self.assertTrue(all(len(lanes) == 1 for lanes in owners.values()), owners)
 
     def test_windows_grep_guards_stop_on_failure(self):
@@ -282,10 +282,10 @@ class TestResults(unittest.TestCase):
                             break
                         lines.append(line)
                     steps.append((name, textwrap.dedent("\n".join(lines))))
-        self.assertEqual(len(steps), 5)
+        self.assertEqual(len(steps), 7)
         log = "".join(f"test common::child_process::{family}::case{n} ... ok\n"
                       for family, count in (("windows_tests", 1), ("pseudo_console::tests", 3)) for n in range(count))
-        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4, 7))
+        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4, 7, 9, 31))
         for name, block in steps:
             for status in (0, 7):
                 with self.subTest(step=name, status=status), tempfile.TemporaryDirectory() as temporary:

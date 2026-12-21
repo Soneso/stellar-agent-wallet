@@ -1660,6 +1660,85 @@ pub enum ValidationError {
         detail: String,
     },
 
+    /// A deletion record blocks profile use and recreation until deletion finishes.
+    /// The record basename contains a validated profile name, never document text.
+    /// Resume with `profile delete <NAME>`; this keeps `profile.deletion_pending`.
+    #[error("deletion record {record} blocks this profile; resume with profile delete")]
+    ProfileDeletionPending {
+        /// Basename of the deletion record.
+        record: String,
+    },
+
+    /// Repair ownership metadata before retrying.
+    /// Wire code: `profile.ownership_undetermined`.
+    #[error("profile ownership is undetermined: {detail}")]
+    ProfileOwnershipUndetermined {
+        /// Fixed diagnostic text without document contents or secret values.
+        detail: String,
+    },
+
+    /// A protected deletion requires explicit acknowledgment.
+    /// Wire code: `profile.delete_requires_protected`.
+    #[error("this profile carries mainnet protections; pass --protected to delete it")]
+    ProfileDeleteRequiresProtected,
+
+    /// Remove the unused flag for standard testnet.
+    /// Wire code: `profile.delete_unused_protected`.
+    #[error("--protected is unused for this standard profile")]
+    ProfileDeleteUnusedProtected,
+
+    /// Use terminals for typed-name confirmation.
+    /// Wire code: `profile.delete_interactive_required`.
+    #[error("profile delete requires a terminal on stdin and stderr")]
+    ProfileDeleteInteractiveRequired,
+
+    /// Confirmation was declined, interrupted, or unreadable.
+    /// Wire code: `profile.delete_canceled`.
+    #[error("profile deletion was not confirmed; nothing changed")]
+    ProfileDeleteCanceled,
+
+    /// Inspect the changed document before retrying.
+    /// Wire code: `profile.delete_changed`.
+    #[error("the profile document changed; deletion refuses without removing it")]
+    ProfileDeleteChanged,
+
+    /// Recover the record before resuming deletion.
+    /// Wire code: `profile.delete_record_invalid`.
+    #[error("deletion record is invalid: {detail}")]
+    ProfileDeleteRecordInvalid {
+        /// Fixed diagnostic text without document contents or secret values.
+        detail: String,
+    },
+
+    /// Restore the recorded backend and scope.
+    /// Wire code: `profile.delete_backend_mismatch`.
+    #[error("resume requires the recorded keyring backend and storage scope")]
+    ProfileDeleteBackendMismatch,
+
+    /// Stop the process using the profile before retrying.
+    /// Wire code: `profile.delete_locked`.
+    #[error("a profile lock is held; stop its user before deleting")]
+    ProfileDeleteLocked,
+
+    /// An access failure before recording deletion leaves no resume record.
+    /// Wire code: `profile.delete_io`.
+    #[error("profile deletion could not access a file; correct access and retry profile delete")]
+    ProfileDeleteIo,
+
+    /// An access failure after recording deletion keeps the resume record.
+    /// Wire code: `profile.delete_io`.
+    #[error(
+        "profile deletion could not access a recorded file; correct access and resume with profile delete"
+    )]
+    ProfileDeleteRecordedIo,
+
+    /// A resource survived verification; retain the deletion record.
+    /// Wire code: `profile.delete_incomplete`.
+    #[error(
+        "recorded resources remain; stop writers and review shared references before resuming with profile delete"
+    )]
+    ProfileDeleteIncomplete,
+
     /// The profile's keyring references conflict with its host-local scope.
     #[error("{detail}")]
     ProfileKeyScopeConflict {
@@ -2625,6 +2704,20 @@ impl ValidationError {
             // names the subsystem (profile.*) while the category stays
             // Validation, as `AuditLogNotFound` does for audit.*.
             Self::ProfileNameMismatch { .. } => "profile.name_mismatch",
+            Self::ProfileDeletionPending { .. } => "profile.deletion_pending",
+            Self::ProfileOwnershipUndetermined { .. } => "profile.ownership_undetermined",
+            Self::ProfileDeleteRequiresProtected => "profile.delete_requires_protected",
+            Self::ProfileDeleteUnusedProtected => "profile.delete_unused_protected",
+            Self::ProfileDeleteInteractiveRequired => "profile.delete_interactive_required",
+            Self::ProfileDeleteCanceled => "profile.delete_canceled",
+            Self::ProfileDeleteChanged => "profile.delete_changed",
+            Self::ProfileDeleteRecordInvalid { .. } => "profile.delete_record_invalid",
+            Self::ProfileDeleteBackendMismatch => "profile.delete_backend_mismatch",
+            Self::ProfileDeleteLocked => "profile.delete_locked",
+            Self::ProfileDeleteIo => "profile.delete_io",
+            Self::ProfileDeleteRecordedIo => "profile.delete_io",
+            Self::ProfileDeleteIncomplete => "profile.delete_incomplete",
+
             Self::ProfileKeyScopeConflict { .. } => "profile.key_scope_conflict",
             Self::NetworkFlagMismatch { .. } => "profile.network_flag_mismatch",
             Self::ProfileNonOverlayableField { .. } | Self::ProfileOverlayMayOnlyTighten { .. } => {

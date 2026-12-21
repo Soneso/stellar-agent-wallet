@@ -208,7 +208,7 @@ which returns underlying assets and burns the wallet's shares, reserves no
 amount against them.
 
 `profile list` lists all profile names and takes no profile selector.
-Every other `profile` subcommand accepts `--profile <NAME>`.
+`profile delete <NAME>` requires its positional name and accepts no `--profile`. Every other `profile` subcommand accepts `--profile <NAME>`.
 [The `profile` command group](cli-reference/profile-and-governance.md#profile)
 states which subcommands also accept a positional `<NAME>`.
 
@@ -1680,3 +1680,26 @@ Only the endpoints stored in the profile authorize charge closure. Endpoint over
 Environment variables and programmatic overlays do not change which endpoints authorize charge closure.
 
 See [Retained smart-account charges](concepts.md#retained-smart-account-charges) for charge closure and the reset rules.
+
+## Deleting a profile
+
+Use `stellar-agent profile delete <NAME>` to remove a profile's owned keys and files.
+Add `--protected` for mainnet or protected testnet, then type the profile name at the terminal prompt.
+The command accepts no `--profile` and resolves no default profile.
+Stop every MCP server and command using the profile first; deletion cannot stop a running server.
+Keep a signer backup if you need the seed again.
+
+Shared resources, installation state, external files, and unlocatable temporary files stay in place.
+An empty audit path, a `.` or `..` segment, or a custom audit path inside the data root refuses deletion.
+Relative audit paths delete only when they resolve to the default path.
+Custom external audit paths refuse if their location is unresolved or they use a Windows verbatim, device, or drive-relative prefix.
+Custom audit paths equal to or inside either root spelling refuse, even through outward links; external paths resolving into the canonical root also refuse.
+Document paths drop repeated and trailing separators before resolution; dangling links still refuse with a trailing separator.
+On Windows, document paths refuse rooted paths without a drive or share, reserved `?` or `.` UNC servers, and components ending in a period or space or containing a colon.
+Explicit TLS paths stay; references to locations deletion removes, writes, locks, or creates refuse, including absent targets and headless keyring files.
+Empty TLS paths, dot segments, unsupported Windows prefixes, dangling links, loops, and undetermined locations or identities refuse before confirmation, after confirmation, and on resume.
+Absent external audit and TLS paths below absent directories stay named. Recorded TLS paths are absolute before canonicalization and resolve again on resume.
+An interrupted deletion leaves `profiles/<NAME>.delete.json`, blocking loads, synthesis, and saves until you resume deletion.
+A process that already loaded the profile and holds no lock can still write during deletion.
+Final verification removes what reappears once; later writes remain possible.
+See [profile delete](cli-reference/profile-and-governance.md#profile-delete-name---protected) for the preview, resume rules, and error codes.

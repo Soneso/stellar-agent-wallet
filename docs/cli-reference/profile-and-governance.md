@@ -30,15 +30,101 @@ To recover from `profile.non_overlayable_field`, remove the variable or overlay 
 
 ## `profile`
 
-The `profile` group creates, lists, shows, and migrates profiles. It also enrolls and rotates the keyring-backed keys a profile names, signs and checks policies, enables protections, resets window and MPP state, and halts and resumes a profile's agent actions. A profile is a per-environment TOML config (schema version 2 for standard testnet and mainnet, or version 3 for protected testnet) binding a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. Wallet secrets are stored in the keyring, and profiles reference their entries. An endpoint URL can still embed a credential.
+The `profile` group creates, lists, shows, migrates, and deletes profiles. It also enrolls and rotates the keyring-backed keys a profile names, signs and checks policies, enables protections, resets window and MPP state, and halts and resumes a profile's agent actions. A profile is a per-environment TOML config (schema version 2 for standard testnet and mainnet, or version 3 for protected testnet) binding a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. Wallet secrets are stored in the keyring, and profiles reference their entries. An endpoint URL can still embed a credential.
 
 The eight key-writing commands (`enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and the five key-rotation subcommands) each write a `keyring_key_written` audit row recording the key purpose and, where applicable, the redacted public address, when the profile's audit key exists. Without the audit key the command keeps the key it wrote, logs a warning, and writes no row. `enroll-signer` also writes a `signer_identity_enrolled` row, with the record's keyring coordinate, the redacted public address, and the role, after it writes the signer identity record; `enroll-signer --repair-identity` writes that row alone. `bind-signer` writes it with tool `profile_bind_signer` when the owner signs a binding. `reset-window-state` writes the `keyring_key_written` row when the reset mints the window-state key on first use. `init` mints no key material and emits no audit row.
 
-`profile list` lists all profile names and takes no profile selector. Every other `profile` subcommand accepts `--profile <NAME>`. `enable-protections` (visible alias `enable-mainnet`) requires an explicit nondefault protected profile. `bind-signer`, `policy-check`, `policy add-counterparty`, and `apply-fragment` require `--profile <NAME>`. For `init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and `sign-policy` it is the only form and resolves in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `show`, `migrate`, the `rotate-*` subcommands, `reset-window-state`, `reset-mpp-state`, `halt`, and `resume`, supply exactly one positional `<NAME>` or `--profile <NAME>`. These commands require an explicit selection. `reset-mpp-state` requires `--acknowledge`; the other profile verbs have no confirmation flag.
+`profile list` lists all profile names and takes no profile selector. `profile delete <NAME>` requires its positional name and accepts no `--profile`. Every other `profile` subcommand accepts `--profile <NAME>`. `enable-protections` (visible alias `enable-mainnet`) requires an explicit nondefault protected profile. `bind-signer`, `policy-check`, `policy add-counterparty`, and `apply-fragment` require `--profile <NAME>`. For `init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and `sign-policy` it is the only form and resolves in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `show`, `migrate`, the `rotate-*` subcommands, `reset-window-state`, `reset-mpp-state`, `halt`, and `resume`, supply exactly one positional `<NAME>` or `--profile <NAME>`. These commands require an explicit selection. `reset-mpp-state` requires `--acknowledge`; `profile delete` requires typed-name confirmation and `--protected` for protected profiles.
 
 The name itself becomes a path component and is validated before any path is built: charset, length, no leading `-`, and no Windows reserved device name. The rules and the recovery path for a file that already carries a refused name are in [Profile names](../profiles.md#profile-names).
 
-Every subcommand except `init`, `list`, `migrate`, and `show` also reconciles the selected name against the one the loaded file carries, refusing with `profile.name_mismatch` when the two disagree (see the [index](index.md#profile)). The key-writing commands are not exempt: `sign-policy` writes `<policy_dir>/<derived>.toml` and `enroll-owner-key` writes the `stellar-agent-owner-<derived>` keyring entry, so running either against a copied profile file would replace a different profile's root of trust. Neither is needed to repair a mismatch: the refusal names the recovery path, and `profile show <name>` still displays the file so the offending field can be read. `init` and `list` load no profile at all. `migrate` builds the v2 profile from the v1 file and the requested name, deriving the security-substrate key references from the name, not from the file's contents.
+Every subcommand except `init`, `list`, `migrate`, `show`, and `delete` also reconciles the selected name against the one the loaded file carries, refusing with `profile.name_mismatch` when the two disagree (see the [index](index.md#profile)). The key-writing commands are not exempt: `sign-policy` writes `<policy_dir>/<derived>.toml` and `enroll-owner-key` writes the `stellar-agent-owner-<derived>` keyring entry, so running either against a copied profile file would replace a different profile's root of trust. Neither is needed to repair a mismatch: the refusal names the recovery path, and `profile show <name>` still displays the file so the offending field can be read. `init` and `list` load no profile at all. `migrate` builds the v2 profile from the v1 file and the requested name, deriving the security-substrate key references from the name, not from the file's contents. `delete` refuses mismatched ownership with `profile.ownership_undetermined`.
+
+### `profile delete <NAME> [--protected]`
+
+Remove a profile's keys and owned files after confirming its name at a terminal.
+This command requires a positional name, resolves no default, and accepts no `--profile` or environment overlays.
+It has no MCP tool and writes no audit entry.
+Its ownership reader accepts schema 2 and 3 without operational-readiness checks, so a broken RPC URL or policy does not prevent deletion.
+
+Mainnet and protected testnet require `--protected`; standard testnet refuses that unused flag.
+Both stdin and stderr must be terminals.
+The preview and prompt appear on stderr; stdout contains the JSON envelope.
+Type the exact profile name to confirm.
+A different answer, end of input, read failure, or interrupt leaves state unchanged.
+
+Stop every MCP server and command using the profile first.
+The command cannot stop a running MCP server.
+Deletion removes the signer seed unless you hold a backup.
+The preview shows the network, protections, signer address or `unenrolled` label, halt state, resources to delete, shared resources and their users, external files, and unlocatable files.
+An unreadable halt marker is displayed and can be deleted.
+
+Deletion preserves sibling references, both first-run default profiles, and installation state.
+It compares case-folded keyring aliases and outbox families, resolved parent directories, and existing file identities.
+The preview shows configured paths. Deletion records store absolute removal locations under the resolved data root and absolute explicit TLS references.
+Deletion refuses links below the data root in the profile's files or directories, including dangling links and Windows junctions.
+Deletion removes only code-built paths under the canonical data root, including the default audit path and its sidecars.
+An empty audit path or any raw `.` or `..` segment refuses with `profile.ownership_undetermined`, including external audit paths.
+A relative audit path is deleted only when it resolves to the default path from the current directory.
+Custom audit paths equal to or inside the configured or canonical data root refuse, even when a link points outside.
+External paths resolving into the canonical root also refuse.
+Other custom audit paths stay external, including absent files below absent directories; the output names them.
+Dangling links, loops, unresolved locations, and Windows verbatim, device, or drive-relative prefixes refuse.
+Document paths drop repeated and trailing separators before resolution; dangling links still refuse with a trailing separator.
+On Windows, document paths refuse rooted paths without a drive or share, reserved `?` or `.` UNC servers, and components ending in a period or space or containing a colon.
+Explicit TLS paths stay in place, including elsewhere inside the data root.
+TLS paths refuse empty paths, dot segments, unsupported Windows prefixes, dangling links, loops, and undetermined locations or identities.
+A TLS reference to any location deletion removes, writes, locks, or creates refuses, even before that item exists.
+This includes the profile document, deletion record, state, cache, audit files, directories, halt marker, and headless keyring files, including its lock and temporary file.
+Absent TLS paths outside those targets stay external and named. Equal certificate and key paths appear once.
+TLS references become absolute before canonicalization; confirmation and resume resolve these recorded paths again without consulting the current directory.
+The data root itself may be a link. Sibling links still protect shared files.
+The check repeats after confirmation and on resume; a link keeps the deletion record until you remove the link.
+Unavailable file identities keep possible shared resources as undetermined.
+An unreadable sibling audit binding keeps possible shared entries as undetermined; only the sibling's current paths protect files.
+External audit logs and explicit TLS certificate and key paths stay in place.
+A prior audit binding names only a path digest; its old files cannot be located.
+Anonymous temporary files in shared store directories also stay; the output names those directories.
+Unattributable audit names and unreadable directory inventories stay and are reported as undetermined or unlocatable.
+
+After confirmation, deletion verifies the document digest and checks sharing again, then tries each existing lock once.
+A held lock refuses without changing state.
+It atomically records the deletion in `profiles/<NAME>.delete.json`, removes the profile document, then removes entries, files, locks, and empty directories.
+Dependent entries precede their root keys; audit bindings go last.
+The record contains ownership metadata and the document digest, never the document or credential-bearing URLs.
+
+While the record exists, loading, synthesizing, initializing, and saving that profile refuse with `profile.deletion_pending`.
+Run the same `profile delete <NAME>` command to resume, using the recorded backend, storage directory, and protection flag.
+A matching document may remain after interruption; a different document refuses.
+Resume checks current sharing and requires typed confirmation again.
+The record disappears only after verification finds no remaining owned resources.
+A referenced profile document keeps the deletion record until that reference is removed.
+
+A command or MCP server that loaded the profile before its document was removed and holds no lock can still write during deletion.
+The final verification deletes resources that reappear once, including writes observed until that verification.
+Later writes remain possible; stop every user of the profile first.
+
+The JSON data contains `profile`, `removed`, `kept_as_shared`, `left_external`, `unlocatable`, and `still_present`.
+Shared items include their user.
+Errors keep this data and exit `1`; successful deletion exits `0`.
+
+| Code | Recovery |
+|---|---|
+| `profile.deletion_pending` | Resume with `profile delete`; the message names the record. |
+| `profile.ownership_undetermined` | Repair unreadable ownership metadata, sibling documents, audit bindings, or carrier records before retrying. |
+| `profile.delete_requires_protected` | Add `--protected` for mainnet or protected testnet. |
+| `profile.delete_unused_protected` | Remove `--protected` for standard testnet. |
+| `profile.delete_interactive_required` | Use terminals for stdin and stderr. |
+| `profile.delete_canceled` | Nothing changed; run again when ready to confirm. |
+| `profile.delete_changed` | Inspect the changed profile document before starting another deletion. |
+| `profile.delete_record_invalid` | Repair or recover the deletion record; deletion cannot infer its missing ownership. |
+| `profile.delete_backend_mismatch` | Restore the recorded backend selection and headless storage scope. |
+| `profile.delete_locked` | Stop the process holding the lock, then retry. |
+| `profile.delete_io` | Correct file access and retry; resume when a deletion record exists. |
+| `profile.delete_incomplete` | Stop writers and resume; the output lists resources still present. |
+
+Missing profiles use `validation.profile_not_found`; invalid names use `validation.config_invalid`.
+Keyring construction, read, and deletion failures retain their classified `auth.*` codes.
 
 ### `profile init`
 
@@ -102,18 +188,19 @@ The signer and nonce keyring coordinates are named `stellar-agent-signer-<name>`
 The flag parser refuses a malformed `--rpc-url`, or one that carries credentials, before the command runs: exit `1` with a `validation.usage_error` envelope whose message never repeats the rejected value. After the arguments parse, the refusals apply in this order:
 
 1. `validation.config_invalid` if `--profile` is not a safe path component (see [Profile names](../profiles.md#profile-names)).
-2. `validation.config_invalid` if `--network mainnet` is combined with `--protections standard`.
-3. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
-4. `validation.profile_already_exists` if the named profile already exists.
-5. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
-6. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
-7. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
-8. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
-9. `internal.unexpected_state` if the generated policy body does not load.
-10. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
-11. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
+2. `profile.deletion_pending` if a deletion record exists; resume with `profile delete`.
+3. `validation.config_invalid` if `--network mainnet` is combined with `--protections standard`.
+4. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
+5. `validation.profile_already_exists` if the named profile already exists.
+6. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
+7. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
+8. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
+9. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
+10. `internal.unexpected_state` if the generated policy body does not load.
+11. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
+12. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 10 write nothing, and refusal 11 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written.
+Each exits `1`. Refusals 1 to 11 write nothing, and refusal 12 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written.
 
 For protected V1 profiles, `init` lists a review step for the generated policy file in place of the create step. It reads:
 

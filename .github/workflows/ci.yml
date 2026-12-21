@@ -848,6 +848,12 @@ jobs:
       - name: Build core tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-core --no-default-features --lib --no-run
+      - name: Profile ownership regressions (stellar-agent-core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- profile::ownership:: 2>&1 | tee windows-profile-ownership.log
+          grep -q 'test result: ok. 9 passed' windows-profile-ownership.log
       - name: Audit-log regression (stellar-agent-core)
         shell: bash
         run: |
@@ -1004,6 +1010,12 @@ jobs:
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
           grep -q 'test result: ok. 7 passed' windows-cli-bin-off.log
+      - name: Profile delete regressions, feature off
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log
+          grep -q 'test result: ok. 31 passed' windows-profile-delete-off.log
       - name: Portable CLI integration regressions, feature off
         shell: bash
         run: |

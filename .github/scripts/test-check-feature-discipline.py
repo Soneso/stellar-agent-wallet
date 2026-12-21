@@ -693,12 +693,12 @@ def windows_prebuilds(m, tmp, checker):
         return len(built), timed
 
     # Each Windows job prebuilds what it times; a job never reuses another job's build.
-    lanes = {'windows-storage': (4, 7), 'windows-libraries': (3, 4), 'windows-console': (2, 8)}
+    lanes = {'windows-storage': (4, 8), 'windows-libraries': (3, 4), 'windows-console': (2, 9)}
 
     def validate_lanes(jobs):
         counts = {lane: validate(jobs[lane]['steps']) for lane in lanes}
         assert counts == lanes, 'Windows per-job configuration or timed command count differs'
-        assert tuple(map(sum, zip(*counts.values()))) == (9, 19), 'Windows configuration or timed command count differs'
+        assert tuple(map(sum, zip(*counts.values()))) == (9, 21), 'Windows configuration or timed command count differs'
 
     workflows, _ = m.workflow_inputs(ROOT)
     jobs = workflows['ci.yml']['jobs']
@@ -737,7 +737,7 @@ def windows_prebuilds(m, tmp, checker):
         assert str(exc) == 'Windows timed configuration lacks an earlier prebuild', str(exc)
     else:
         raise AssertionError('Windows cross-job prebuild reuse survived')
-    # The single-job layout keeps the 9/19 union but fails the per-job counts.
+    # The single-job layout keeps the 9/21 union but fails the per-job counts.
     single = copy.deepcopy(jobs)
     single['windows-storage']['steps'] += single['windows-libraries']['steps'] + single['windows-console']['steps']
     single['windows-libraries']['steps'] = single['windows-console']['steps'] = []

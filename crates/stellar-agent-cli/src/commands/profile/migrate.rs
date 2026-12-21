@@ -146,21 +146,26 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
             render::render_json(&Envelope::ok(MigrateResult::NoOp { version: 1 }));
             0
         }
-        // A load refusal is the operator's to repair, never a wallet defect:
-        // it renders under the validation code the loader assigns it.
-        Err(MigrateError::Load { ref source, .. }) => {
-            let wallet_err = WalletError::Validation(source.to_validation_error());
-            render::render_json(&Envelope::err(&wallet_err));
-            1
-        }
-        Err(err) => {
-            let wallet_err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("migration failed: {err}"),
-            });
-            render::render_json(&Envelope::err(&wallet_err));
+        Err(error) => {
+            render::render_json(&Envelope::err(&migration_error(error)));
             1
         }
     }
+}
+
+fn migration_error(error: MigrateError) -> WalletError {
+    let source = match error {
+        MigrateError::Load { source } => *source,
+        MigrateError::Save {
+            source: stellar_agent_core::profile::loader::ProfileSaveError::DeletionPending(source),
+        } => source,
+        error => {
+            return WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!("migration failed: {error}"),
+            });
+        }
+    };
+    WalletError::Validation(source.to_validation_error())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -179,6 +184,26 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn pending_deletion_during_migration_save_keeps_its_code() {
+        let error = MigrateError::Save {
+            source: stellar_agent_core::profile::loader::ProfileSaveError::DeletionPending(
+                stellar_agent_core::profile::loader::ProfileLoadError::DeletionPending {
+                    record: "pending.delete.json".into(),
+                },
+            ),
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            render::write_envelope(&mut out, &Envelope::<()>::err(&migration_error(error)), 1),
+            1
+        );
+        assert_eq!(
+            render::single_json_document(&out)["error"]["code"],
+            "profile.deletion_pending"
+        );
+    }
 
     /// Local flatten wrapper so the `MigrateArgs` clap contract can be parsed
     /// in isolation from the full command tree.

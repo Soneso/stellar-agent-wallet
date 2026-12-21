@@ -173,6 +173,25 @@ struct HeadlessCredential {
 }
 
 impl HeadlessCredential {
+    fn read_secret(&self, rebind: bool) -> KcResult<Vec<u8>> {
+        let file = read_wire_file(&self.path)?;
+        let key = coord_key(&self.service, &self.account);
+        let Some(entry) = file.entries.get(&key) else {
+            return Err(KcError::NoEntry);
+        };
+        let sealed = sealed_from_wire_entry(entry)?;
+        let aad = aad_bytes(&self.service, &self.account);
+        let opened = crypto::open(&self.mode, &aad, &sealed).map_err(map_crypto_error)?;
+        if rebind && opened.binding == EntryBinding::Unbound {
+            #[cfg(all(test, windows))]
+            if let Some(before) = BEFORE_REBIND.with(|hook| hook.borrow_mut().take()) {
+                before();
+            }
+            self.rebind_entry(&key, entry, &aad, &opened.plaintext)?;
+        }
+        Ok(opened.plaintext.to_vec())
+    }
+
     /// Rewrites the unbound entry at `key`, which held `opened`, sealed bound
     /// to its coordinate.
     ///
@@ -238,25 +257,17 @@ impl CredentialApi for HeadlessCredential {
     /// is rewritten bound before its value is returned; a failed rewrite fails
     /// the read.
     fn get_secret(&self) -> KcResult<Vec<u8>> {
-        let file = read_wire_file(&self.path)?;
-        let key = coord_key(&self.service, &self.account);
-        let Some(entry) = file.entries.get(&key) else {
-            return Err(KcError::NoEntry);
-        };
-        let sealed = sealed_from_wire_entry(entry)?;
-        let aad = aad_bytes(&self.service, &self.account);
-        let opened = crypto::open(&self.mode, &aad, &sealed).map_err(map_crypto_error)?;
-        if opened.binding == EntryBinding::Unbound {
-            #[cfg(all(test, windows))]
-            if let Some(before) = BEFORE_REBIND.with(|hook| hook.borrow_mut().take()) {
-                before();
-            }
-            self.rebind_entry(&key, entry, &aad, &opened.plaintext)?;
-        }
-        Ok(opened.plaintext.to_vec())
+        self.read_secret(true)
     }
 
     fn delete_credential(&self) -> KcResult<()> {
+        if !self
+            .path
+            .try_exists()
+            .map_err(|e| KcError::PlatformFailure(Box::new(e)))?
+        {
+            return Err(KcError::NoEntry);
+        }
         let _lock = acquire_store_lock(&self.path)?;
         let mut file = read_wire_file(&self.path)?;
         let key = coord_key(&self.service, &self.account);
@@ -474,6 +485,30 @@ fn map_crypto_error(e: CryptoError) -> KcError {
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Reads a credential without upgrading a legacy Windows entry during inspection.
+/// Other backends use their ordinary read operation.
+///
+/// # Errors
+/// Returns the backend read error unchanged, including `NoEntry`.
+pub fn read_secret_without_rebind(entry: &Entry) -> KcResult<Vec<u8>> {
+    match entry.as_any().downcast_ref::<HeadlessCredential>() {
+        Some(credential) => credential.read_secret(false),
+        None => entry.get_secret(),
+    }
+}
+
+/// The directory of the registered headless store, when selected.
+#[must_use]
+pub fn registered_storage_directory() -> Option<PathBuf> {
+    let store = keyring_core::get_default_store()?;
+    store
+        .as_any()
+        .downcast_ref::<HeadlessStore>()?
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -669,6 +704,22 @@ mod tests {
         };
         write_wire_file(path, &file).unwrap();
         HeadlessStore::new(path.to_owned(), ProtectionMode::Dpapi)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn deletion_inspection_does_not_rebind_a_legacy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let store = legacy_dpapi_store(&path);
+        let before = fs::read(&path).unwrap();
+        let entry = store.build("service", "account", None).unwrap();
+        assert_eq!(
+            read_secret_without_rebind(&entry).unwrap(),
+            b"legacy-secret"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -482,6 +482,9 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
         }
         let snapshot = load_from_dir_without_overlays(&resolved.name, profiles_dir, None).map_err(
             |error| match error {
+                error @ ProfileLoadError::DeletionPending { .. } => {
+                    WalletError::Validation(error.to_validation_error())
+                }
                 ProfileLoadError::NotFound => {
                     WalletError::Validation(ValidationError::ProfileNotFound)
                 }
@@ -1718,6 +1721,11 @@ mod tests {
                 )
                 .unwrap_err(),
                 "endpoint_flag_refused",
+            );
+            std::fs::write(dir.join("context.delete.json"), "{}").unwrap();
+            assert_eq!(
+                checked_testnet(&profile, dir).unwrap_err().code(),
+                "profile.deletion_pending"
             );
             #[cfg(feature = "test-hooks")]
             assert_eq!(crate::client::constructions_on_this_thread(), clients);
