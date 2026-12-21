@@ -3721,7 +3721,7 @@ mod tests {
 
     #[test]
     fn policy_rewrite_preserves_version_2_comments() {
-        let head = "# Operator policy\n# reviewed 2026-01\n\nversion = 2 # reviewed\n";
+        let head = "# Operator policy\n# reviewed 2026-01\n\nversion  =  2  # reviewed\n";
         for table in [
             LEGACY_PROTECTIONS_TABLE,
             stellar_agent_core::policy::v1::schema::PROTECTIONS_TABLE,
