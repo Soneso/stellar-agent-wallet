@@ -55,7 +55,8 @@ root reaches it through routes that are not test-gated.
 
 Tree rules: both files exist and hold exactly their known keys with the
 right types; change and landed keys are unique, landed and depends keys are
-known; counts per crate and class equal the measured counts; the literal
+known, dependencies of landed changes have landed; counts per crate and class
+equal the measured counts; the literal
 #[cfg(feature = "mainnet-write")] counts under src/ at the baseline commit
 equal BASELINE_LITERALS; each owner span lies in its baseline file and
 covers a baseline site; unassigned counts the production sites whose
@@ -830,6 +831,9 @@ def check_tree(tree, errors, baselines={}):
                 errors.append(f'{DONORS}: change {row["key"]}: doctests_removed names unknown member {member}')
             elif not I(count) or count < 1:
                 errors.append(f'{DONORS}: change {row["key"]}: doctests_removed for {member} must be a positive integer')
+    for key, depends in sorted((row['key'], row['depends']) for row in donors['change'] if row['key'] in landed):
+        for dep in sorted(dep for dep in depends if dep in known and dep not in landed):
+            errors.append(f'{DONORS}: landed {key} depends on unlanded {dep}')
     sites, free = tree.sites()
     errors.extend(free)
     unresolved, declared, row_errors = tree.routes()[1:4]

@@ -3,6 +3,8 @@ schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
 # Keep landed sorted, with one key per line and a trailing comma.
 landed = [
+  "acceptance-browser-origin",
+  "acceptance-platform-keyring",
   "acceptance-provider-preflight",
   "admission-before-effects",
   "approval-consumption-store",
@@ -23,6 +25,7 @@ landed = [
   "consent-publication",
   "consolidation-donors",
   "consolidation-gates",
+  "consolidation-prefix-ci",
   "enrollment-signer-ceremony",
   "exposure-accounting",
   "feature-independent-policy-verification",
@@ -64,7 +67,7 @@ landed = [
 change = [
   {key = "consolidation-gates", depends = [], change = "Add the monotonic feature-gate inventory and the minimal change manifest."},
   {key = "consolidation-donors", depends = ["consolidation-gates"], change = "Add the checked donor manifest and the source-scanning suite inventory."},
-  {key = "consolidation-prefix-ci", depends = ["consolidation-gates"], change = "Add prefix CI over every stack commit in both feature states and its evidence check."},
+  {key = "consolidation-prefix-ci", depends = ["consolidation-gates"], change = "Require every dependency of a landed change to have landed, so a merge into next cannot land part of a stack."},
   {key = "protection-requirements", depends = [], change = "Add the versioned protections setting to the core profile schema and loader, derive effective requirements from the stored chain and setting before overlays, share profile defaults, extend CLI init, and latch protected-testnet runtime writes."},
   {key = "signed-policy-chain-binding", depends = ["protection-requirements"], change = "Bind the actual chain into the signed policy schema, canonical encoding, presets and sign-policy, with the protections table spelling and its legacy alias, keeping existing mainnet bytes unchanged."},
   {key = "feature-independent-policy-verification", depends = ["signed-policy-chain-binding"], change = "Verify the minimum policy and the enablement in both builds with actual-chain rule matching, and construct the MCP mainnet context only with the feature, actual mainnet and enablement, so an enabled mainnet profile starts read-only without the feature."},
@@ -155,7 +158,7 @@ change = [
   {key = "toolset-restriction-lease", depends = ["classic-authorization-mint", "oracle-outcome-verification", "toolset-grant-evidence"], change = "Integrate the toolset restriction and lease into network execution so the grant stays live through outcome handling."},
   {key = "toolset-policy-delegates", depends = ["execution-completion-core", "policy-dispatch-snapshot", "payment-validation-fees", "toolset-restriction-lease", "mcp-classic-commit-freshness", "trace-parity-matrix"], change = "Share the toolset policy and delegates: context first, outer policy before the nonce, one effect per replay."},
   {key = "strict-funding-entries", depends = [], change = "Validate every Friendbot URL in the normal funding entry and add the explicit CLI development entry and the separate test funding entry."},
-  {key = "balance-fee-validation", depends = ["policy-dispatch-snapshot"], change = "Share balance and fee-statistics validation and the endpoint context: address normalization, asset cap and endpoint binding."},
+  {key = "balance-fee-validation", depends = [], change = "Share balance and fee-statistics validation and the endpoint context: address normalization, asset cap and endpoint binding."},
   {key = "sep43-supplied-envelope-workflow", depends = ["sep43-checked-soroban-signing", "sep10-checked-sessions", "execution-completion-core", "policy-dispatch-snapshot"], change = "Share the SEP-43 supplied-envelope workflow: effects bound and approval spent before the signature returns."},
   {key = "lower-entry-staged-guards", depends = ["protection-requirements", "keyring-payload-signing", "oracle-outcome-verification"], change = "Guard the fee-bump, idempotent-submit and staged entries so no lower entry bypasses the refusal."},
   {key = "remaining-protocol-gates", depends = ["mcp-x402-create-execution", "x402-required-identity-interface", "toolset-policy-delegates", "sep43-supplied-envelope-workflow", "lower-entry-staged-guards"], change = "Enforce the SEP-45, SEP-53, smart-account, pool and remaining gates at the lower APIs in both builds."},

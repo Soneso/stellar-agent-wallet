@@ -583,9 +583,25 @@ def case_manifest_tree(m, tmp):
                            (head.replace('schema = 1', 'schema = 2') + f'landed = ["g"]\nchange = [{row}]\n',
                             'schema must be 1'),
                            (head + 'landed = ["g"]\nchange = [{key = "g", depends = ["z"], change = "c"}]\n',
-                            'change g: unknown depends key z')):
+                            'change g: unknown depends key z'),
+                           (head + 'landed = ["h", "g"]\nchange = ['
+                            '{key = "h", depends = ["z", "k"], change = "c"},'
+                            '{key = "g", depends = ["z", "k"], change = "c"},'
+                            '{key = "z", depends = [], change = "c"},'
+                            '{key = "k", depends = [], change = "c"}]\n',
+                            [f'{m.DONORS}: landed {key} depends on unlanded {dep}'
+                             for key in ('g', 'h') for dep in ('k', 'z')])):
         fixture.data(manifest=manifest)
-        expect(fixture.tree_errors(), text, f'manifest-tree {text}')
+        errors = fixture.tree_errors()
+        if isinstance(text, list):
+            assert errors == text, f'manifest-tree landed dependencies: {errors}'
+        elif text == 'change g: unknown depends key z':
+            assert errors == [f'{m.DONORS}: {text}'], f'manifest-tree {text}: {errors}'
+        else:
+            expect(errors, text, f'manifest-tree {text}')
+    fixture.landed = []
+    fixture.data(changes=[('g', ['h']), ('h', [])])
+    clean(fixture.tree_errors(), 'manifest-tree unlanded dependencies')
     fixture.write({'.github/scripts/feature-gates.toml': None})
     expect(fixture.tree_errors(), 'feature-gates.toml: missing', 'manifest-tree missing')
 
@@ -2199,6 +2215,13 @@ MUTATIONS = {
                         'if False:', 'unassigned-rose:'),
     'manifest-depends': ('manifest-tree', 'if key not in known:\n                errors.append', 'if False:\n                errors.append',
                          'manifest-tree change g: unknown depends key z:'),
+    'manifest-landed-depends': ('manifest-tree',
+                               "errors.append(f'{DONORS}: landed {key} depends on unlanded {dep}')", 'pass',
+                               'manifest-tree landed dependencies:'),
+    'manifest-unlanded-depends': ('manifest-tree', "for row in donors['change'] if row['key'] in landed)",
+                                 "for row in donors['change'])", 'manifest-tree unlanded dependencies:'),
+    'manifest-unknown-depends': ('manifest-tree', 'dep in known and dep not in landed',
+                                'dep not in landed', 'manifest-tree change g: unknown depends key z:'),
     'manifest-landed': ('manifest-pair', "if key not in donors['landed']:", 'if False:', 'manifest-pair landed:'),
     'base-pairs': ('base-pairs', "for a, b in first_parent(base, 'HEAD')]", 'for a, b in []]', 'base-pairs:'),
     'base-dirty': ('base-dirty', "pairs.append((Tree('HEAD'), Tree()))", 'pass', 'base-dirty:'),
