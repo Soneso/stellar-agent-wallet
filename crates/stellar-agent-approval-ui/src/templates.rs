@@ -318,7 +318,9 @@ pub fn render_inbox_shell(
 }
 
 /// Render a clean "not found in queue" page (HTTP 200, authenticated UX case)
-/// ending in the serving surface's `trust_line`.
+/// with `trust_line` inserted unescaped; callers must pass trusted HTML markup,
+/// such as `TRUST_LINE_LOOPBACK` and `TRUST_LINE_SELF_HOSTED` from
+/// `crates/stellar-agent-loopback-http/src/brand.rs`.
 ///
 /// The page holds no form of the requested nonce: the lookup refused it.
 #[must_use]
