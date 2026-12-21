@@ -156,7 +156,7 @@ At a terminal, where stdin and stderr are both terminals, `init` asks for each m
 
 - `Tolerated loss in XLM: ` and `Typical payment in XLM: ` for an XLM preset without the amount flags.
 - `Allow payments to unlisted recipients up to <U> <asset> per rolling day, shared by all payment tools, at most <P/2> <asset> per payment? [yes/no]: ` for an api preset without `--unlisted-budget`. Only `yes` or `no` is accepted, in any case.
-- `Limit total spending to <L> <asset> for this policy? Signing identical version 1 bytes keeps the allocation; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation. [Y/n]: ` without `--total-budget`. An empty answer, `y`, or `yes` means yes; `n` or `no` means no.
+- `Limit total spending to <L> <asset> for this policy? Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation. [Y/n]: ` without `--total-budget`. An empty answer, `y`, or `yes` means yes; `n` or `no` means no.
 
 Without a terminal, the total budget is chosen, and a missing XLM amount or a missing api answer refuses with `profile.preset_input_required`. The message names the flag that supplies the answer.
 

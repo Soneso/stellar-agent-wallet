@@ -421,8 +421,7 @@ decision = "allow"
 ```
 
 `profile sign-policy` gives a version 2 body the next sequence, so each
-signing starts a new total allocation. Signing identical version 1 bytes
-keeps the digest and its usage.
+signing starts a new total allocation. Version 1 policies refuse `total_budget`, so a version 1 policy has no `total_budget` allocation.
 
 A `HOME_DOMAIN` binding is evidence for one hour from its fetch. An entry
 whose fetch time lies more than five minutes in the future counts as expired.

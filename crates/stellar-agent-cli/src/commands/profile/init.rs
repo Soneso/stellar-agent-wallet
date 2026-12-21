@@ -2260,9 +2260,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let question = "Limit total spending to 2 USDC for this policy? Signing identical \
-                        version 1 bytes keeps the allocation; every signing of a version 2 body \
-                        gives it a new sequence, a new digest, and a new allocation. [Y/n]: ";
+        let question = "Limit total spending to 2 USDC for this policy? Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation. [Y/n]: ";
         let v2_note = "Every signing of a version 2 body gives it a new sequence, a new digest, \
                        and a new total_budget allocation.";
         let dir = tempfile::tempdir().unwrap();
@@ -2998,7 +2996,7 @@ mod tests {
     }
 
     /// The user-facing spending preview for a version 1 policy states that
-    /// signing identical version 1 bytes keeps its allocation.
+    /// version 1 policies refuse total_budget, so this policy has no total_budget allocation.
     #[test]
     fn spending_summary_allocation_note_version_1() {
         let doc: toml_edit::DocumentMut = "version = 1\nscope = \"profile:v1-alloc\"\n"
@@ -3011,7 +3009,7 @@ mod tests {
             .show(Some(&summary), None, OutputFormat::Table)
             .unwrap();
         let table = String::from_utf8(out).unwrap();
-        let expected = "Signing identical version 1 bytes keeps its total_budget allocation.";
+        let expected = "Version 1 policies refuse total_budget, so this policy has no total_budget allocation.";
         assert!(
             summary.notes.iter().any(|n| n == expected),
             "v1 summary notes: {:#?}",
@@ -3068,9 +3066,7 @@ mod tests {
             .show(Some(&summary), None, OutputFormat::Table)
             .unwrap();
         let table = String::from_utf8(out).unwrap();
-        let expected = "Signing identical version 1 bytes keeps the allocation; every signing of \
-                        a version 2 body gives it a new sequence, a new digest, and a new \
-                        allocation.";
+        let expected = "Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation.";
         assert!(
             summary.notes.iter().any(|n| n == expected),
             "unknown-version summary notes: {:#?}",

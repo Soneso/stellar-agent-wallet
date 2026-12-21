@@ -689,8 +689,7 @@ Review it before you sign it with `profile sign-policy`:
   per-payment cap, 1d and 1w caps, and rate limits. A chosen
   `total_budget` bounds all spending under the signed policy's digest.
   `profile sign-policy` gives the version 2 body the next sequence, so each
-  signing starts another allocation. Signing identical version 1 bytes keeps
-  the allocation.
+  signing starts another allocation. Version 1 policies refuse `total_budget`, so a version 1 policy has no `total_budget` allocation.
 - Floor: `stellar_pay` and `stellar_pay_commit` carry a native balance floor.
   Mainnet `stellar-agent pay` reads the operating account for it.
   See [balance-floor coverage](concepts.md#balance-floor-coverage) for the

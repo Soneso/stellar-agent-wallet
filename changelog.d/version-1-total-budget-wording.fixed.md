@@ -1,0 +1,1 @@
+- The `stellar-agent profile init` prompt and the spending preview's version 1 note state that version 1 policies refuse `total_budget`. Every signing of a version 2 body starts a new allocation. Thanks to @KBVKarthik.
