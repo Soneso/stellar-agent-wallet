@@ -1,1 +1,1 @@
-- State that version 1 policies refuse `total_budget`: the `profile init` prompt and spending preview no longer claim identical version 1 bytes keep the allocation; version 1 policies refuse `total_budget`, while every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation. Thanks to @KBVKarthik.
+- The `stellar-agent profile init` prompt and the spending preview's version 1 note state that version 1 policies refuse `total_budget`. Every signing of a version 2 body starts a new allocation. Thanks to @KBVKarthik.
