@@ -82,14 +82,14 @@ const NATIVE_RESERVE_STROOPS: i128 = 10_000_000;
 pub const DEFAULT_PRESET: &str = PRESETS[0].name;
 
 /// Allocation rule for `total_budget` across policy versions.
-pub const TOTAL_BUDGET_ALLOCATION_RULE: &str = "Signing identical version 1 bytes keeps the \
-    allocation; every signing of a version 2 body gives it a new sequence, a new digest, and a \
-    new allocation.";
+pub const TOTAL_BUDGET_ALLOCATION_RULE: &str = "Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation.";
 
 /// States the `total_budget` allocation rule for `policy_version`.
 fn total_budget_allocation_note(policy_version: Option<i64>) -> &'static str {
     match policy_version {
-        Some(1) => "Signing identical version 1 bytes keeps its total_budget allocation.",
+        Some(1) => {
+            "Version 1 policies refuse total_budget, so this policy has no total_budget allocation."
+        }
         Some(2) => {
             "Every signing of a version 2 body gives it a new sequence, a new digest, and a new \
              total_budget allocation."
