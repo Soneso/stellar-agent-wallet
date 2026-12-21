@@ -60,7 +60,7 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
-use crate::common::render::{escape_for_terminal, render_json};
+use crate::common::render::{escape_for_terminal, print_table_error, render_json};
 
 /// Arguments for `stellar-agent approve list`.
 #[derive(Debug, Args)]
@@ -214,10 +214,8 @@ thread_local! {
 
 fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
-        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
         OutputFormat::Table => {
-            let safe_msg = escape_for_terminal(&err.message());
-            println!("Error: {} — {}", err.code(), safe_msg);
+            print_table_error(err.code(), " — ", &escape_for_terminal(&err.message()));
         }
         _ => render_json(&Envelope::<()>::err(err)),
     }

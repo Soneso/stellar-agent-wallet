@@ -165,3 +165,107 @@ fn a_delivered_envelope_exits_zero() {
     assert_eq!(envelope["ok"], true, "{envelope}");
     assert!(stderr.is_empty(), "{stderr}");
 }
+
+/// The account in the opening command of issue 1143.
+const FRIENDBOT_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+/// Runs `stellar-agent` with `args` against a fresh marked sandbox, in which
+/// the profile `missing` is absent, with `stdout` as its standard output.
+fn refusal(args: &[&str], stdout: Stdio) -> Output {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+    assert!(
+        !home.path().join("profiles").join("missing.toml").exists(),
+        "the profile `missing` is absent"
+    );
+    stellar_agent_test_support::cli_child::cli_command(
+        env!("CARGO_BIN_EXE_stellar-agent"),
+        home.path(),
+    )
+    .expect("isolated CLI child")
+    .args(args)
+    .env_remove("STELLAR_AGENT_PROFILE")
+    .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+    .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
+    .stdout(stdout)
+    .stderr(Stdio::piped())
+    .output()
+    .expect("binary runs")
+}
+
+/// Checks the table refusal of `args` against its JSON refusal, then checks
+/// that the same table refusal to a closed pipe exits `1` with the output
+/// failure on stderr and no panic.
+///
+/// The table line must be `Error: {code}{separator}{message}`, with the code
+/// and message of the JSON envelope.
+fn assert_table_refusal(args: &[&str], separator: &str) {
+    let mut table_args = args.to_vec();
+    table_args.extend(["--output", "table"]);
+    let mut json_args = args.to_vec();
+    json_args.extend(["--output", "json"]);
+
+    let json = refusal(&json_args, Stdio::piped());
+    assert_eq!(json.status.code(), Some(1), "JSON refusal exits 1");
+    let envelope: Value =
+        serde_json::from_slice(&json.stdout).expect("stdout holds one JSON envelope");
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let code = envelope["error"]["code"].as_str().expect("error code");
+    let message = envelope["error"]["message"]
+        .as_str()
+        .expect("error message");
+
+    let table = refusal(&table_args, Stdio::piped());
+    assert_eq!(table.status.code(), Some(1), "table refusal exits 1");
+    assert_eq!(
+        String::from_utf8_lossy(&table.stdout),
+        format!("Error: {code}{separator}{message}\n"),
+        "one table error line with the JSON code and message"
+    );
+
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let closed = refusal(&table_args, Stdio::from(writer));
+    let stderr = String::from_utf8_lossy(&closed.stderr);
+    assert_eq!(closed.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("stellar-agent: writing the command output failed: ")),
+        "stderr must name the output failure: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "no panic: {stderr}");
+}
+
+#[test]
+fn shared_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(
+        &[
+            "accounts",
+            "create",
+            FRIENDBOT_ACCOUNT,
+            "--fund-with-friendbot",
+            "--profile",
+            "missing",
+        ],
+        " — ",
+    );
+}
+
+#[test]
+fn friendbot_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(
+        &[
+            "friendbot",
+            "--account",
+            FRIENDBOT_ACCOUNT,
+            "--network",
+            "mainnet",
+        ],
+        " — ",
+    );
+}
+
+#[test]
+fn profile_halt_table_error_closed_pipe_exits_one() {
+    assert_table_refusal(&["profile", "halt", "missing"], ": ");
+}

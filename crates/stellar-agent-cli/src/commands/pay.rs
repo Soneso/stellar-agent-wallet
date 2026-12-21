@@ -183,7 +183,7 @@ use crate::common::network::{
 use crate::common::profile_access::{
     ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
     MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
     require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
@@ -2318,11 +2318,8 @@ fn destination_lines(destinations: &DestinationFields) -> Vec<String> {
 fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
             if let Some(err) = &envelope.error {
-                // Sanitize to strip terminal-escape sequences from the message.
-                let safe_msg = sanitize_for_table(&err.message);
-                println!("Error: {} — {}", err.code, safe_msg);
+                print_table_error(&err.code, " — ", &sanitize_for_table(&err.message));
             }
         }
         // Json and all unknown formats: delegate to shared render_json.

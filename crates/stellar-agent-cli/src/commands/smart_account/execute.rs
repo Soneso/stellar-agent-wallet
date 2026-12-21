@@ -131,7 +131,7 @@ use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
@@ -859,12 +859,9 @@ fn check_expected_rule_signer(
 fn emit_error(err: &WalletError, output: OutputFormat, request_id: &str) -> i32 {
     let envelope = Envelope::<()>::err_with_request_id(err, request_id.to_owned());
     match output {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
+        OutputFormat::Table => {
             if let Some(e) = &envelope.error {
-                let safe_msg = sanitize_for_table(&e.message);
-                println!("Error: {} — {}", e.code, safe_msg);
+                print_table_error(&e.code, " — ", &sanitize_for_table(&e.message));
             }
         }
         _ => render_json(&envelope),
