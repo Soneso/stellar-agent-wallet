@@ -1,0 +1,1 @@
+- `--kind raw` and `--kind spending-limit` now refuse `--threshold`, `--weighted-signer-delegated`, and `--weighted-signer-webauthn` with `validation.address_invalid` before any registry lookup or network call. Those flags stay valid only for `--kind simple-threshold` and `--kind weighted-threshold`. Thanks to @KBVKarthik.
