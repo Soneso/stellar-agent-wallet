@@ -342,7 +342,7 @@ where
         }
     };
     #[cfg(test)]
-    signed_tests::record_listener_tasks(handle.listener_tasks());
+    signed_tests::record_listener_tasks(handle.listener_tasks(), handle.local_addr());
     let end = enroll_until_done(
         handle,
         crate::common::mainnet_presence::OpenMode::Operator,

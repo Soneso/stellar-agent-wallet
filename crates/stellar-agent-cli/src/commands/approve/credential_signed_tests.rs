@@ -29,10 +29,15 @@ use crate::common::test_support::tree;
 
 thread_local! {
     static LISTENER_TASKS: std::cell::Cell<Option<[tokio::task::AbortHandle; 1]>> = const { std::cell::Cell::new(None) };
+    static LISTENER_ADDR: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn record_listener_tasks(tasks: [tokio::task::AbortHandle; 1]) {
+pub(super) fn record_listener_tasks(
+    tasks: [tokio::task::AbortHandle; 1],
+    addr: std::net::SocketAddr,
+) {
     LISTENER_TASKS.set(Some(tasks));
+    LISTENER_ADDR.set(Some(addr));
 }
 
 /// A signed origin with a nondefault public port.
@@ -41,13 +46,13 @@ const SIGNED_NONDEFAULT: &str = "https://approve.example.invalid:8443";
 const SIGNED_DEFAULT: &str = "https://approve.example.invalid";
 
 /// A mainnet profile `main` with an enabled `[remote_approval]` table on
-/// a free loopback socket and a pinned leaf for the signed host. Its
-/// installed signed policy carries an origin pin that conflicts with the leaf.
+/// loopback port 0 and a pinned leaf for the signed host. The listener
+/// picks the port, and the hook of `run_signed` records it. Its installed
+/// signed policy carries an origin pin that conflicts with the leaf.
 struct SignedSetup {
     fixture: MainnetConsentFixture,
     leaf: PinnedLeaf,
     files: tempfile::TempDir,
-    bind: std::net::SocketAddr,
     origin: String,
 }
 
@@ -68,10 +73,6 @@ impl SignedSetup {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let bind = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
         let mut fixture = MainnetConsentFixture::with_profile("main", |profile| {
             let mut value = serde_json::to_value(&*profile).unwrap();
             value["chain_id"] = chain.caip2_str().into();
@@ -81,7 +82,7 @@ impl SignedSetup {
             *profile = serde_json::from_value(value).unwrap();
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
-                    "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
+                    "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
                     "cert_path": cert, "key_path": key,
                 }))
                 .unwrap(),
@@ -95,7 +96,6 @@ impl SignedSetup {
             fixture,
             leaf,
             files,
-            bind,
             origin: origin.to_owned(),
         }
     }
@@ -157,13 +157,14 @@ impl SignedSetup {
 
     async fn request(
         &self,
+        addr: std::net::SocketAddr,
         method: &str,
         path: &str,
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> stellar_agent_approval_ui::operator_enroll::test_support::HttpReply {
         signed_origin_request(
-            self.bind,
+            addr,
             &self.origin,
             &self.leaf.cert_pem,
             method,
@@ -200,6 +201,8 @@ struct SignedRun {
     code: Option<String>,
     page_code: Option<String>,
     registrar: SoftwareRegistrar,
+    /// The address the listener bound, `None` when no listener started.
+    listener_addr: Option<std::net::SocketAddr>,
 }
 
 /// Runs `run` under a debug-level tracing capture on this thread and
@@ -232,6 +235,7 @@ async fn signed_run(
     browser: Browser,
 ) -> SignedRun {
     LISTENER_TASKS.take();
+    LISTENER_ADDR.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let (typed_tx, typed_rx) = tokio::sync::oneshot::channel::<io::Result<Option<String>>>();
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel::<()>();
@@ -257,6 +261,9 @@ async fn signed_run(
         let registrar = &registrar;
         async move {
             let code = code_rx.await.ok()?;
+            let addr = LISTENER_ADDR
+                .get()
+                .expect("run_signed records the bound address before the code");
             let page_code = match browser {
                 Browser::Idle => None,
                 Browser::Exhaust => {
@@ -268,6 +275,7 @@ async fn signed_run(
                     {
                         let reply = setup
                             .request(
+                                addr,
                                 "POST",
                                 "/enroll/code",
                                 &[
@@ -285,7 +293,7 @@ async fn signed_run(
                 Browser::Register(_) | Browser::Interrupt | Browser::Substitute => {
                     let substitute = matches!(browser, Browser::Substitute);
                     if substitute {
-                        substitute_headers(setup).await;
+                        substitute_headers(setup, addr).await;
                     }
                     // Forwarded headers name a foreign authority and
                     // scheme on every request of the registration.
@@ -299,7 +307,7 @@ async fn signed_run(
                         &[]
                     };
                     let client = EnrollmentClient::connect_signed_with_headers(
-                        setup.bind,
+                        addr,
                         &setup.origin,
                         &setup.leaf.cert_pem,
                         &code,
@@ -354,6 +362,7 @@ async fn signed_run(
     .await
     .expect("the signed run ends");
     let tasks = LISTENER_TASKS.take();
+    let listener_addr = LISTENER_ADDR.take();
     if driven.is_some() {
         crate::common::test_support::assert_listeners_stopped(&tasks.unwrap(), 1);
     } else {
@@ -367,19 +376,21 @@ async fn signed_run(
         code,
         page_code,
         registrar,
+        listener_addr,
     }
 }
 
 /// A foreign `Host` answers 421, a foreign `Origin` 403, and forwarded
 /// headers leave the page at the body's origin.
-async fn substitute_headers(setup: &SignedSetup) {
-    let host = format!("{SIGNED_RP_ID}:{}", setup.bind.port());
+async fn substitute_headers(setup: &SignedSetup, addr: std::net::SocketAddr) {
+    let host = format!("{SIGNED_RP_ID}:{}", addr.port());
     let foreign = setup
-        .request("GET", "/enroll", &[("host", &host)], None)
+        .request(addr, "GET", "/enroll", &[("host", &host)], None)
         .await;
     assert_eq!(foreign.status, 421);
     let posted = setup
         .request(
+            addr,
             "POST",
             "/enroll/code",
             &[
@@ -392,6 +403,7 @@ async fn substitute_headers(setup: &SignedSetup) {
     assert_eq!(posted.status, 403);
     let page = setup
         .request(
+            addr,
             "GET",
             "/enroll",
             &[
@@ -441,10 +453,13 @@ async fn origin_from_takes_rp_and_origin_from_the_body() {
     let _tty = crate::common::tty::tests::test_tty(true, true);
     for origin in [SIGNED_NONDEFAULT, SIGNED_DEFAULT] {
         let setup = SignedSetup::new(origin);
-        assert_ne!(setup.bind.port(), 8443);
-        assert_ne!(setup.bind.port(), 443);
         let path = setup.write_body(&setup.body());
         let run = signed_run(&setup, setup.args(&path, &[]), Browser::Substitute).await;
+        let addr = run
+            .listener_addr
+            .expect("the run records the bound address");
+        assert_ne!(addr.port(), 8443);
+        assert_ne!(addr.port(), 443);
         assert_eq!(run.exit, 0, "{:?}", run.rendered);
         let data = &run.rendered[0]["data"];
         assert_eq!(data["rp_id"], SIGNED_RP_ID);
@@ -576,7 +591,12 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
                 }
             });
             for held in [false, true] {
-                let socket = held.then(|| std::net::TcpListener::bind(setup.bind).unwrap());
+                let socket = held.then(|| {
+                    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let addr = socket.local_addr().unwrap();
+                    setup.edit_remote(|remote| remote["bind"] = serde_json::json!(addr));
+                    socket
+                });
                 let run = signed_run_held(&setup, setup.args(&path, &[])).await;
                 assert_eq!(run.exit, 1);
                 let error = &run.rendered[0]["error"];
@@ -603,6 +623,7 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
 /// [`signed_run`] for a refusal while the test may hold the configured socket.
 async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs) -> SignedRun {
     LISTENER_TASKS.take();
+    LISTENER_ADDR.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let on_code = move |code: &str| {
         let _ = code_tx.send(code.to_owned());
@@ -631,6 +652,7 @@ async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs
         code,
         page_code: None,
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
+        listener_addr: LISTENER_ADDR.take(),
     }
 }
 
@@ -650,16 +672,24 @@ async fn origin_from_enrollment_url_carries_no_secret() {
         Duration::from_secs(300),
     );
     let handle = start_signed_enrollment(config, |_| {}).await.unwrap();
+    let addr = handle.local_addr();
     let url = EnrollCeremony::enroll_url(&handle);
     assert_eq!(url, format!("{SIGNED_NONDEFAULT}/enroll"));
     assert!(!url.contains(handle.enrollment_code()));
     assert!(!url.contains("bootstrap") && !url.contains('?') && !url.contains('#'));
     let bootstrap = setup
-        .request("GET", &format!("/bootstrap/{}", "ab".repeat(32)), &[], None)
+        .request(
+            addr,
+            "GET",
+            &format!("/bootstrap/{}", "ab".repeat(32)),
+            &[],
+            None,
+        )
         .await;
     assert_eq!(bootstrap.status, 404);
     let posted = setup
         .request(
+            addr,
             "POST",
             &format!("/bootstrap/{}", "ab".repeat(32)),
             &[("origin", SIGNED_NONDEFAULT)],
@@ -884,11 +914,14 @@ async fn origin_from_refuses_before_bind_with_existing_codes() {
     .await;
     setup.edit_remote(|remote| remote["rp_id"] = serde_json::json!(SIGNED_RP_ID));
 
-    let held = std::net::TcpListener::bind(setup.bind).unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr = held.local_addr().unwrap();
+    setup.edit_remote(|remote| remote["bind"] = serde_json::json!(held_addr));
     let run = signed_run_held(&setup, setup.args(&path, &[])).await;
     assert_eq!(run.rendered[0]["error"]["code"], "approval.listener_busy");
     assert!(run.code.is_none());
     drop(held);
+    setup.edit_remote(|remote| remote["bind"] = serde_json::json!("127.0.0.1:0"));
 
     setup.edit_remote(|remote| remote["enabled"] = serde_json::json!(false));
     let envelope = refused(&setup, setup.args(&path, &[]), "internal.unexpected_state").await;
@@ -1246,7 +1279,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         Duration::from_secs(30),
     );
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
-    let ((exit, code), rendered, logs) = capture_enroll_output(async {
+    let ((exit, (code, addr)), rendered, logs) = capture_enroll_output(async {
         let handle = start_signed_enrollment(config, |code| {
             print_enrollment_code(code);
             let _ = code_tx.send(code.to_owned());
@@ -1255,17 +1288,13 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         .unwrap();
         assert!(!format!("{handle:?}").contains(handle.enrollment_code()));
         let tasks = handle.listener_tasks();
+        let addr = handle.local_addr();
         let stop = handle.stop_trigger();
         let code = code_rx.await.unwrap();
         let driver = async {
-            EnrollmentClient::connect_signed(
-                setup.bind,
-                &setup.origin,
-                &setup.leaf.cert_pem,
-                &code,
-            )
-            .await
-            .unwrap();
+            EnrollmentClient::connect_signed(addr, &setup.origin, &setup.leaf.cert_pem, &code)
+                .await
+                .unwrap();
             stop();
         };
         let (end, ()) = tokio::join!(
@@ -1281,7 +1310,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         );
         assert!(matches!(end, EnrollmentEnd::Unavailable), "{end:?}");
         crate::common::test_support::assert_listeners_stopped(&tasks, 1);
-        (report(end, "main", SIGNED_RP_ID, None), code)
+        (report(end, "main", SIGNED_RP_ID, None), (code, addr))
     })
     .await;
     assert_eq!(exit, 1);
@@ -1292,6 +1321,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         code: Some(code),
         page_code: None,
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
+        listener_addr: Some(addr),
     }
 }
 
