@@ -108,7 +108,8 @@
 //! userinfo, before the command runs: exit code `1` with one
 //! `validation.usage_error` envelope on stdout, whose message never repeats
 //! the rejected value. After the arguments parse, `init` refuses in this
-//! order: an unsafe profile name, `--network mainnet --protections standard`,
+//! order: an unsafe profile name, a pending deletion record,
+//! `--network mainnet --protections standard`,
 //! mainnet without `--rpc-url`, an existing destination file, and an endpoint
 //! that breaks the endpoint rule. Then come a spending flag outside protected
 //! V1, a refused preset input, a generated body that does not load, an
@@ -404,6 +405,7 @@ enum ValidatedInitNetwork<'a> {
 ///
 /// Pinned by unit tests via the wire codes, in this order:
 /// `validation.config_invalid` (unsafe profile name),
+/// `profile.deletion_pending` (deletion record present),
 /// `validation.config_invalid` (`--network mainnet --protections standard`),
 /// `validation.mainnet_rpc_url_required` (mainnet without `--rpc-url`), and
 /// `validation.profile_already_exists` (destination file present; the
@@ -424,6 +426,9 @@ fn validate_init<'a>(
             reason: format!("the profile name is not a valid profile name: {reason}"),
         }));
     }
+
+    loader::ensure_no_deletion_record(profile_name, profile_dir)
+        .map_err(|error| WalletError::Validation(error.to_validation_error()))?;
 
     if let Err(err) = ProtectionRequirements::derive(args.network.caip2(), args.protections) {
         return Err(WalletError::Validation(ValidationError::ConfigInvalid {
@@ -897,6 +902,11 @@ where
                 Envelope::<()>::err(&err),
                 preview.shown(),
             ));
+            return 1;
+        }
+        Err(loader::ProfileSaveError::DeletionPending(error)) => {
+            let refusal = Envelope::err(&WalletError::Validation(error.to_validation_error()));
+            render::render_json(&with_shown_preview(refusal, preview.shown()));
             return 1;
         }
         Err(e) => {
@@ -1927,22 +1937,36 @@ mod tests {
                 "different policy"
             );
             assert!(!profile_path(dir.path(), "failure").exists());
-            let dir = tempfile::tempdir().unwrap();
-            let mut writer = RacingWriter(profile_path(dir.path(), "failure"));
-            let (code, _) = init_into(
-                &a,
-                (&dir.path().join("profiles"), &dir.path().join("policies")),
-                false,
-                &mut writer,
-                queue(&[]),
-            )
-            .await;
-            assert_eq!(code, 1);
-            assert_eq!(
-                std::fs::read_to_string(&writer.0).unwrap(),
-                "concurrent profile"
-            );
-            assert!(policy_path(dir.path(), "failure").exists());
+            for deleting in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut writer = RacingWriter(if deleting {
+                    profile_path(dir.path(), "failure").with_extension("delete.json")
+                } else {
+                    profile_path(dir.path(), "failure")
+                });
+                let (code, envelope) = init_into(
+                    &a,
+                    (&dir.path().join("profiles"), &dir.path().join("policies")),
+                    false,
+                    &mut writer,
+                    queue(&[]),
+                )
+                .await;
+                assert_eq!(code, 1);
+                assert_eq!(
+                    envelope["error"]["code"],
+                    if deleting {
+                        "profile.deletion_pending"
+                    } else {
+                        "validation.profile_already_exists"
+                    }
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&writer.0).unwrap(),
+                    "concurrent profile"
+                );
+                assert!(policy_path(dir.path(), "failure").exists());
+            }
             for mut writer in [render::FailingWriter::Write, render::FailingWriter::Flush] {
                 let dir = tempfile::tempdir().unwrap();
                 let (code, envelope) = init_into(

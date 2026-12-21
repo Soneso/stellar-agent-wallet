@@ -33,7 +33,7 @@
 
 use crate::cross_check::CrossCheckThresholds;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -3557,11 +3557,12 @@ fn production_data_root() -> Result<PathBuf, StateDirError> {
     Ok(dirs.data_local_dir().to_path_buf())
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
-fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+/// Identifies symbolic links and Windows reparse points, including junctions.
+/// Pass metadata obtained without following the path's leaf.
+#[must_use]
+pub fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
-        return None;
+        return true;
     }
     #[cfg(windows)]
     {
@@ -3569,10 +3570,16 @@ fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
         // Windows File Attribute Constants: FILE_ATTRIBUTE_REPARSE_POINT.
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
+            return true;
         }
     }
-    Some(meta)
+    false
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (!is_link(&meta)).then_some(meta)
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -3662,16 +3669,22 @@ pub fn default_policy_window_state_path_for(profile_name: &str) -> PathBuf {
     reason = "isolated wallet paths require a marked sandbox"
 )]
 fn default_profile_state_path(subdir: &str, profile_name: &str, ext: &str) -> PathBuf {
-    let file_name = format!("{}.{ext}", audit_log_file_stem(profile_name));
     canonical_data_root()
         .ok()
-        .map(|root| root.join(subdir).join(&file_name))
+        .map(|root| profile_state_path(&root, subdir, profile_name, ext))
         .unwrap_or_else(|| {
             #[cfg(any(test, feature = "test-helpers"))]
             panic!("STELLAR_AGENT_TEST_STORAGE_ISOLATED: wallet state requires a marked STELLAR_AGENT_HOME");
             #[cfg(not(any(test, feature = "test-helpers")))]
-            PathBuf::from(format!("stellar-agent/{subdir}")).join(file_name)
+            PathBuf::from(format!("stellar-agent/{subdir}")).join(format!("{}.{ext}", audit_log_file_stem(profile_name)))
         })
+}
+
+/// Derives a profile state path beneath the supplied root using the shared file stem.
+#[must_use]
+pub fn profile_state_path(root: &Path, subdir: &str, profile_name: &str, ext: &str) -> PathBuf {
+    root.join(subdir)
+        .join(format!("{}.{ext}", audit_log_file_stem(profile_name)))
 }
 
 /// Reduces `profile_name` to a file stem that is safe on every platform.

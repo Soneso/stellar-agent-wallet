@@ -269,27 +269,55 @@ fn dpapi_seal(_aad: &[u8], _plaintext: &[u8]) -> Result<Sealed, CryptoError> {
     Err(CryptoError::DpapiUnsupportedPlatform)
 }
 
-#[cfg(target_os = "windows")]
-fn dpapi_open(aad: &[u8], ciphertext: &[u8]) -> Result<Opened, CryptoError> {
-    if let Ok(plaintext) =
-        stellar_agent_windows_identity::dpapi_unprotect_with_entropy(ciphertext, aad)
-    {
-        return Ok(Opened {
-            plaintext: Zeroizing::new(plaintext),
-            binding: EntryBinding::Bound,
-        });
-    }
-    stellar_agent_windows_identity::dpapi_unprotect(ciphertext)
-        .map(|plaintext| Opened {
-            plaintext: Zeroizing::new(plaintext),
-            binding: EntryBinding::Unbound,
-        })
-        .map_err(|_| CryptoError::SealFailed)
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static LEGACY_OPEN: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(not(target_os = "windows"))]
-fn dpapi_open(_aad: &[u8], _ciphertext: &[u8]) -> Result<Opened, CryptoError> {
-    Err(CryptoError::DpapiUnsupportedPlatform)
+/// Runs a store read with a one-shot legacy DPAPI open result on this thread.
+/// The result is restored on unwind; sealing and rebinding retain their real behavior.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn with_legacy_dpapi_open<T>(plaintext: Vec<u8>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<u8>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEGACY_OPEN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(LEGACY_OPEN.with(|slot| slot.replace(Some(plaintext))));
+    f()
+}
+
+fn dpapi_open(aad: &[u8], ciphertext: &[u8]) -> Result<Opened, CryptoError> {
+    #[cfg(any(test, feature = "test-helpers"))]
+    if let Some(plaintext) = LEGACY_OPEN.with(|slot| slot.borrow_mut().take()) {
+        return Ok(Opened {
+            plaintext: Zeroizing::new(plaintext),
+            binding: EntryBinding::Unbound,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(plaintext) =
+            stellar_agent_windows_identity::dpapi_unprotect_with_entropy(ciphertext, aad)
+        {
+            return Ok(Opened {
+                plaintext: Zeroizing::new(plaintext),
+                binding: EntryBinding::Bound,
+            });
+        }
+        stellar_agent_windows_identity::dpapi_unprotect(ciphertext)
+            .map(|plaintext| Opened {
+                plaintext: Zeroizing::new(plaintext),
+                binding: EntryBinding::Unbound,
+            })
+            .map_err(|_| CryptoError::SealFailed)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (aad, ciphertext);
+        Err(CryptoError::DpapiUnsupportedPlatform)
+    }
 }
 
 /// Parses the `env-key` protection mode's 32-byte key from `raw` (expected:

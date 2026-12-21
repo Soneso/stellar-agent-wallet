@@ -31,6 +31,7 @@ pub mod loader;
 pub mod migrate;
 pub mod name;
 pub mod owner_key;
+pub mod ownership;
 pub mod protections;
 pub mod receipt;
 pub mod schema;

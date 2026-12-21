@@ -321,7 +321,7 @@ impl ApprovalProducer {
     /// Returns `approval.writer_locked` when the selected wait policy exhausts,
     /// or the typed inbox I/O refusal for file or locking errors.
     pub fn acquire(inbox: &Path, wait: ProducerWait) -> Result<Self, WalletError> {
-        let path = inbox.with_extension("producer.lock");
+        let path = stellar_agent_core::profile::ownership::approval_producer_lock_path(inbox);
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]

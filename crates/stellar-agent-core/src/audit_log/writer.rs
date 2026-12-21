@@ -5269,7 +5269,7 @@ impl AuditWriter {
 /// `audit.jsonl.20260428T123456789-000001` (counter) match.
 /// `audit.jsonl.lock`, `audit.jsonl.root_hmac`, `other.jsonl.20260428T123456`,
 /// and any suffix with the wrong digit count do not.
-pub(super) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
+pub(crate) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
     // Must start with exactly "<stem>."
     let prefix = format!("{stem}.");
     let Some(suffix) = name.strip_prefix(&prefix) else {
@@ -5449,7 +5449,7 @@ pub(super) fn utf8_log_file_name(log_path: &Path) -> Result<&str, &'static str> 
 ///
 /// For `audit.jsonl` and `.lock` -> `audit.jsonl.lock`. The log's own
 /// extension is kept: `suffix` is appended, never substituted.
-pub(super) fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
+pub fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = log_path.to_path_buf();
     let mut name = sidecar
         .file_name()

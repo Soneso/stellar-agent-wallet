@@ -18,6 +18,7 @@ pub(crate) fn assert_listeners_stopped(tasks: &[tokio::task::AbortHandle], expec
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TreeEntry {
     Directory,
+    Link(std::path::PathBuf),
     File(Vec<u8>),
     Lock { len: u64 },
 }
@@ -37,10 +38,14 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
     ) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let value = if path.is_file() {
+            let metadata = path.symlink_metadata().unwrap();
+            let link = stellar_agent_core::profile::schema::is_link(&metadata);
+            let value = if link {
+                TreeEntry::Link(std::fs::read_link(&path).unwrap())
+            } else if metadata.is_file() {
                 if is_lock_file(&path) {
                     TreeEntry::Lock {
-                        len: std::fs::metadata(&path).unwrap().len(),
+                        len: metadata.len(),
                     }
                 } else {
                     TreeEntry::File(std::fs::read(&path).unwrap())
@@ -49,7 +54,7 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
                 TreeEntry::Directory
             };
             out.push((path.strip_prefix(root).unwrap().to_owned(), value));
-            if path.is_dir() {
+            if !link && metadata.is_dir() {
                 walk(root, &path, out);
             }
         }

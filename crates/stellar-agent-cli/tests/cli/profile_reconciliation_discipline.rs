@@ -25,7 +25,7 @@
 //! This is a textual rule, not a type-level one, and the gaps are named here so
 //! a reader does not mistake it for a proof:
 //!
-//! - **Import-form evasion.** `BARE_IMPORT_MARKERS` rejects common direct
+//! - **Loader import-form evasion.** `BARE_IMPORT_MARKERS` rejects common direct
 //!   `load` import strings outright rather than scanning for bare `load(`
 //!   calls. Differently formatted or multi-line imports, reordered brace
 //!   lists, glob imports, and rename imports (`use ...::load as fetch;`) still
@@ -62,7 +62,7 @@
 struct AllowEntry {
     file: &'static str,
     anchor: &'static str,
-    /// Lines either side of the occurrence in which `anchor` must appear.
+    /// Lines either side of the occurrence in which one `|`-separated anchor must appear.
     ///
     /// Structural entries use `0` (the anchor is on the call's own line), so
     /// two exemptions in the same file cannot absorb each other's occurrences.
@@ -82,10 +82,10 @@ const ALLOW_SET: &[AllowEntry] = &[
     // here, so this is where the loader is called.
     AllowEntry {
         file: "stellar-agent-cli/src/common/profile_access.rs",
-        anchor: "profile_loader::load(",
+        anchor: "profile_loader::|profile_ownership::",
         window: 0,
-        // The reconciled load, and the raw load `injected_profile_load` wraps.
-        occurrences: 2,
+        // The reconciled load, the injected raw load, and the ownership reader.
+        occurrences: 3,
         invariant: "the choke point implements the reconciliation; the loader has to be \
                     called somewhere and this module is that somewhere",
     },
@@ -131,13 +131,14 @@ const ALLOW_SET: &[AllowEntry] = &[
 /// times and make the per-occurrence budget meaningless.
 const LOADER_NEEDLES: &[&str] = &[
     "loader::load(",
+    "::read_ownership_document(",
     // The blessed unreconciled loader is watched too: without it, a command
     // body could call the one function whose contract is "the caller must
     // reconcile" and scan clean.
     "injected_profile_load(",
 ];
 
-/// Literal import markers rejected outright to catch bare `load` imports.
+/// Import markers that reject unqualified profile readers and ownership globs.
 ///
 /// The scan rejects these imports directly rather than matching bare `load(`
 /// calls, which would match unrelated helpers named `load` across the tree.
@@ -146,6 +147,9 @@ const BARE_IMPORT_MARKERS: &[&str] = &[
     "profile::loader::{load",
     "loader::{self, load",
     "loader::{load",
+    "ownership::read_ownership_document",
+    "ownership::*",
+    "ownership::{*",
 ];
 
 /// The window an entry justified by a comment block uses.
@@ -196,67 +200,14 @@ fn no_production_call_site_loads_a_profile_outside_the_choke_point() {
 
     for path in &rs_files {
         let source = std::fs::read_to_string(path).expect("read source");
-        let production = strip_test_modules(&clean_source(&source));
-        let lines: Vec<&str> = production.lines().collect();
-        // Both passes preserve newlines, so line N of `production` is line N of
-        // `source`. Occurrences are found in the cleaned text (no comment or
-        // string false positives); allow-set anchors are matched against the
-        // ORIGINAL, because an in-source justification is a comment and the
-        // cleaned text has none.
-        let original_lines: Vec<&str> = source.lines().collect();
-        assert_eq!(
-            lines.len(),
-            original_lines.len(),
-            "the cleaning passes must preserve line numbering in {}",
-            path.display()
-        );
         let rel = relative_path(path, crates_root);
-
-        // The bare-call import form is refused outright: routing a command
-        // through it would defeat the module-qualified needles below.
-        for marker in BARE_IMPORT_MARKERS {
-            if production.contains(marker) {
-                violations.push(format!(
-                    "{rel} imports the profile loader in bare-call form (`{marker}`), which \
-                     the module-qualified needles cannot see. Use \
-                     `crate::common::profile_access` instead."
-                ));
-            }
-        }
-
-        for (idx, line) in lines.iter().enumerate() {
-            // Count MATCHES, not lines: two calls on one line are two
-            // occurrences, and a line-granular count would let the second hide
-            // behind the first's exemption.
-            let matches: usize = LOADER_NEEDLES.iter().map(|n| line.matches(n).count()).sum();
-            if matches == 0 {
-                continue;
-            }
-            total_occurrences += matches;
-
-            let exempt = ALLOW_SET.iter().position(|a| {
-                if !rel.ends_with(a.file) {
-                    return false;
-                }
-                let start = idx.saturating_sub(a.window);
-                let end = (idx + a.window).min(original_lines.len().saturating_sub(1));
-                original_lines[start..=end].join("\n").contains(a.anchor)
-            });
-            if let Some(entry) = exempt {
-                exempt_counts[entry] += matches;
-                continue;
-            }
-            violations.push(format!(
-                "{rel}:{}, a production profile load bypasses the reconciliation choke \
-                 point; route it through `crate::common::profile_access` \
-                 (`load_profile_reconciled`, \
-                 `load_profile_or_synthesize_testnet`, `reconcile_loaded_profile`, or \
-                 `injected_profile_load` for a dependency-injection seam whose CALLER \
-                 reconciles). Adding an allow-set entry instead bypasses reconciliation for this \
-                 command and requires the invariant that makes it safe.",
-                idx + 1
-            ));
-        }
+        scan_source(
+            &source,
+            &rel,
+            &mut total_occurrences,
+            &mut exempt_counts,
+            &mut violations,
+        );
     }
 
     assert!(
@@ -588,4 +539,142 @@ fn matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn scan_source(
+    source: &str,
+    rel: &str,
+    total_occurrences: &mut usize,
+    exempt_counts: &mut [usize],
+    violations: &mut Vec<String>,
+) {
+    let production = strip_test_modules(&clean_source(source));
+    let lines: Vec<&str> = production.lines().collect();
+    // Both passes preserve newlines, so line N of `production` is line N of
+    // `source`. Occurrences are found in the cleaned text (no comment or
+    // string false positives); allow-set anchors are matched against the
+    // ORIGINAL, because an in-source justification is a comment and the
+    // cleaned text has none.
+    let original_lines: Vec<&str> = source.lines().collect();
+    assert_eq!(
+        lines.len(),
+        original_lines.len(),
+        "the cleaning passes must preserve line numbering in {}",
+        rel
+    );
+
+    // The bare-call import form is refused outright: routing a command
+    // through it would defeat the module-qualified needles below.
+    for statement in production.split(';') {
+        let Some(import) = statement
+            .rmatch_indices("use")
+            .find_map(|(start, keyword)| {
+                let import = &statement[start + keyword.len()..];
+                (is_ident_boundary(statement.as_bytes(), start)
+                    && import.starts_with(char::is_whitespace))
+                .then_some(import)
+            })
+        else {
+            continue;
+        };
+        let compact: String = format!("use {import};")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let bare_ownership =
+            compact.contains("ownership::{") && compact.contains("read_ownership_document");
+        if bare_ownership
+            || BARE_IMPORT_MARKERS.iter().any(|marker| {
+                let marker: String = marker.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains(&marker)
+            })
+        {
+            violations.push(format!("{rel} imports a profile reader in bare or glob form; use crate::common::profile_access"));
+        }
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        // Count MATCHES, not lines: two calls on one line are two
+        // occurrences, and a line-granular count would let the second hide
+        // behind the first's exemption.
+        let matches: usize = LOADER_NEEDLES.iter().map(|n| line.matches(n).count()).sum();
+        if matches == 0 {
+            continue;
+        }
+        *total_occurrences += matches;
+
+        let exempt = ALLOW_SET.iter().position(|a| {
+            if !rel.ends_with(a.file) {
+                return false;
+            }
+            let start = idx.saturating_sub(a.window);
+            let end = (idx + a.window).min(original_lines.len().saturating_sub(1));
+            a.anchor
+                .split('|')
+                .any(|anchor| original_lines[start..=end].join("\n").contains(anchor))
+        });
+        if let Some(entry) = exempt {
+            exempt_counts[entry] += matches;
+            continue;
+        }
+        violations.push(format!(
+            "{rel}:{}, a production profile load bypasses the reconciliation choke \
+                 point; route it through `crate::common::profile_access` \
+                 (`load_profile_reconciled`, \
+                 `load_profile_or_synthesize_testnet`, `reconcile_loaded_profile`, or \
+                 `injected_profile_load` for a dependency-injection seam whose CALLER \
+                 reconciles). Adding an allow-set entry instead bypasses reconciliation for this \
+                 command and requires the invariant that makes it safe.",
+            idx + 1
+        ));
+    }
+}
+
+#[test]
+fn loader_and_ownership_reader_outside_accessor_are_rejected() {
+    for call in [
+        "profile_loader::load(name, None)",
+        "ownership::read_ownership_document(name, dir)",
+    ] {
+        let source = format!("fn command() {{ {call}; }}");
+        let mut count = 0;
+        let mut exemptions = vec![0; ALLOW_SET.len()];
+        let mut violations = Vec::new();
+        scan_source(
+            &source,
+            "command.rs",
+            &mut count,
+            &mut exemptions,
+            &mut violations,
+        );
+        assert_eq!(violations.len(), 1, "{call}");
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn bare_and_glob_ownership_imports_cannot_bypass_the_accessor() {
+    for import in [
+        "use stellar_agent_core::profile::ownership::read_ownership_document;",
+        "use\nstellar_agent_core::profile::ownership::read_ownership_document;",
+        "use\tstellar_agent_core::profile::loader::load;",
+        "use stellar_agent_core::profile::{ownership::read_ownership_document, Profile};",
+        "use\tstellar_agent_core::profile::{ownership::read_ownership_document, self as reuse};",
+        "use stellar_agent_core::profile::ownership::{read_ownership_document, ProfileInventory};",
+        "use stellar_agent_core::profile::{ownership::*, schema::*};",
+        "use stellar_agent_core::profile::ownership::{ProfileInventory, read_ownership_document as read};",
+        "use stellar_agent_core::profile::ownership :: {\n *\n };",
+    ] {
+        let mut count = 0;
+        let mut exemptions = vec![0; ALLOW_SET.len()];
+        let mut violations = Vec::new();
+        scan_source(
+            import,
+            "command.rs",
+            &mut count,
+            &mut exemptions,
+            &mut violations,
+        );
+        assert_eq!(violations.len(), 1, "{import}");
+    }
 }

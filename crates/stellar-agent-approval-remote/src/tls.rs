@@ -229,10 +229,9 @@ impl std::fmt::Debug for ProvisionedTls {
 pub fn tls_file_paths(profile_name: &str) -> Result<(PathBuf, PathBuf), TlsProvisionError> {
     let root = stellar_agent_core::profile::schema::canonical_data_root()
         .map_err(|_| TlsProvisionError::StateDirUnavailable)?;
-    let dir = root.join("remote-approval-tls");
-    Ok((
-        dir.join(format!("{profile_name}-cert.pem")),
-        dir.join(format!("{profile_name}-key.pem")),
+    Ok(stellar_agent_core::profile::ownership::generated_tls_paths(
+        &root,
+        profile_name,
     ))
 }
 

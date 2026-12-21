@@ -193,6 +193,7 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 ///   profile's current version (can only happen when the profile is at a
 ///   version the wallet does not know how to migrate from).
 pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, MigrateError> {
+    super::loader::ensure_no_deletion_record(name, profile_dir).map_err(load_refusal)?;
     let path = profile_dir.join(format!("{name}.toml"));
 
     // A missing file is a NotFound refusal, distinct from an unreadable one.
@@ -456,6 +457,26 @@ account = "{name}"
     }
 
     // ── migrate_v2_is_noop ────────────────────────────────────────────────────
+
+    #[test]
+    fn pending_deletion_refuses_every_migration_version_without_writes() {
+        for version in [1, 2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pending.toml");
+            let body = format!("version = {version}\n");
+            std::fs::write(&path, &body).unwrap();
+            std::fs::write(dir.path().join("pending.delete.json"), "{}").unwrap();
+            let MigrateError::Load { source } = migrate("pending", dir.path()).unwrap_err() else {
+                panic!("expected pending deletion")
+            };
+            assert_eq!(
+                source.to_validation_error().code(),
+                "profile.deletion_pending"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
 
     /// A profile already at version 2 returns NoOp without touching the file.
     #[test]

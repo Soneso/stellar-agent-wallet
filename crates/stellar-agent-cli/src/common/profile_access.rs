@@ -185,7 +185,8 @@ impl ProfileAccessError {
             Self::NameMismatch(_)
                 | Self::KeyScopeConflict(_)
                 | Self::Load(
-                    profile_loader::ProfileLoadError::NonOverlayableField { .. }
+                    profile_loader::ProfileLoadError::DeletionPending { .. }
+                        | profile_loader::ProfileLoadError::NonOverlayableField { .. }
                         | profile_loader::ProfileLoadError::OverlayMayOnlyTighten { .. }
                         | profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile { .. }
                         | profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }
@@ -422,27 +423,20 @@ where
     Load: FnOnce(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
 {
     let name = resolved.name.as_str();
+    profile_loader::ensure_no_deletion_record(
+        name,
+        &stellar_agent_core::profile::schema::default_profile_dir().map_err(|e| {
+            ProfileAccessError::Load(profile_loader::ProfileLoadError::NoStateDir(e))
+        })?,
+    )
+    .map_err(ProfileAccessError::Load)?;
     match load(name) {
         // A file that exists and names another profile is refused, never
         // treated as absent: the synthesis fallback below answers only for a
         // profile that was neither named nor authored.
         Ok(profile) => reconcile(profile, resolved).map(|p| (p, ProfileOrigin::Persisted)),
         Err(profile_loader::ProfileLoadError::NotFound) if !resolved.source.is_explicit() => {
-            let profile = Profile::builder_testnet_named(
-                name,
-                "stellar-agent-signer",
-                name,
-                "stellar-agent-nonce",
-                name,
-            )
-            .policy_engine(PolicyEngineKind::Noop)
-            .wallet({
-                let mut wallet = stellar_agent_core::profile::schema::WalletConfig::default();
-                wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-                wallet.unlock_ttl_seconds = stellar_agent_core::wallet::DEFAULT_TTL_SECONDS;
-                wallet
-            })
-            .build();
+            let profile = cli_first_run_profile(name);
             key_scope::enforce_key_scope(&profile, name)
                 .map_err(ProfileAccessError::KeyScopeConflict)?;
             Ok((profile, ProfileOrigin::Synthesized))
@@ -451,9 +445,39 @@ where
     }
 }
 
-/// One value per load refusal that keeps its typed code and that an optional
-/// profile read must preserve.
+/// Reads stored ownership for deletion and sibling sharing checks, without overlays.
+pub(crate) fn read_profile_ownership(
+    name: &str,
+    dir: &std::path::Path,
+) -> Result<
+    stellar_agent_core::profile::ownership::OwnershipDocument,
+    stellar_agent_core::profile::ownership::OwnershipError,
+> {
+    use stellar_agent_core::profile::ownership as profile_ownership;
+    profile_ownership::read_ownership_document(name, dir)
+}
+
+/// The exact CLI first-run configuration, shared with the ownership inventory.
+pub(crate) fn cli_first_run_profile(name: &str) -> Profile {
+    Profile::builder_testnet_named(
+        name,
+        "stellar-agent-signer",
+        name,
+        "stellar-agent-nonce",
+        name,
+    )
+    .policy_engine(PolicyEngineKind::Noop)
+    .wallet({
+        let mut wallet = stellar_agent_core::profile::schema::WalletConfig::default();
+        wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+        wallet.unlock_ttl_seconds = stellar_agent_core::wallet::DEFAULT_TTL_SECONDS;
+        wallet
+    })
+    .build()
+}
+
 #[cfg(test)]
+/// One value per refusal that optional profile reads must preserve.
 pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
     use stellar_agent_core::profile::schema::{
         EndpointUrlError, EndpointUrlRejection, ProviderAttestationError,
@@ -461,6 +485,9 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
     };
 
     vec![
+        ProfileAccessError::Load(profile_loader::ProfileLoadError::DeletionPending {
+            record: "default.delete.json".to_owned(),
+        }),
         ProfileAccessError::KeyScopeConflict(KeyScopeConflict {
             profile: "mainnet".to_owned(),
             kind: "shared_with_sibling",

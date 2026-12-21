@@ -384,6 +384,10 @@ where
     // enrollment persists into the trust root.
     let signer_ref = match read_raw_signer_ref(&profile_name) {
         Ok(r) => r,
+        Err(error @ loader::ProfileLoadError::DeletionPending { .. }) => {
+            let error = WalletError::Validation(error.to_validation_error());
+            return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
+        }
         Err(loader::ProfileLoadError::NotFound) => {
             let err = WalletError::Validation(ValidationError::ProfileNotFound);
             return render::write_envelope(out, &Envelope::<()>::err(&err), 1);
@@ -660,6 +664,13 @@ where
     // deletion, seed write, or identity write) leave the pin in place.
     // Only `mcp_signer_default.account` changes in the stored document.
     if account_populated && let Err(e) = pin_signer(&profile_name, &derived_g) {
+        if let loader::ProfileSaveError::DeletionPending(error) = &e {
+            return render::write_envelope(
+                out,
+                &Envelope::<()>::err(&WalletError::Validation(error.to_validation_error())),
+                1,
+            );
+        }
         return render::write_envelope(
             out,
             &Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
@@ -1029,6 +1040,51 @@ mod tests {
 
     fn unique_var(tag: &str) -> String {
         format!("ENROLL_SIGNER_TEST_{tag}_{}", std::process::id())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn pending_deletion_during_signer_pin_keeps_its_code() {
+        for during_read in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            keyring_mock::install().unwrap();
+            let (secret, _) = seed_material([0x71; 32]);
+            let profile = profile_with_signer_account("default");
+            let mutations = keyring_mock::record_mutations().unwrap();
+            let mut out = Vec::new();
+            let status = run_with_dependencies(
+                &args("UNUSED", None, false),
+                |_| Ok(profile.clone()),
+                |_| {
+                    if during_read {
+                        Err(loader::ProfileLoadError::DeletionPending {
+                            record: "enroll-signer-test.delete.json".into(),
+                        })
+                    } else {
+                        Ok(profile.mcp_signer_default.clone())
+                    }
+                },
+                |_, _| {
+                    Err(loader::ProfileSaveError::DeletionPending(
+                        loader::ProfileLoadError::DeletionPending {
+                            record: "enroll-signer-test.delete.json".into(),
+                        },
+                    ))
+                },
+                || Ok(()),
+                |_| Ok(secret.clone()),
+                write_keyring_string,
+                &mut out,
+            )
+            .await;
+            assert_eq!(status, 1);
+            assert_eq!(
+                render::single_json_document(&out)["error"]["code"],
+                "profile.deletion_pending"
+            );
+            assert!(mutations.mutations().is_empty());
+        }
     }
 
     #[tokio::test]

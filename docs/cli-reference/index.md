@@ -49,7 +49,7 @@ A mainnet profile or a protected testnet profile loads only through `--profile <
 
 Some commands take the profile as a positional argument instead of a flag (the `profile` group itself); those cases are noted on their page.
 
-The selected name must also be the name the profile file carries. Every command that loads a profile compares the selected name against the one derived from the file's `policy_owner_key_id.service`, and refuses with `profile.name_mismatch` when the two disagree, as they do for a `<name>.toml` copied or renamed from another profile. The refusal names the offending field without its value or either profile name; recover with `stellar-agent profile init --profile <name>`, or by correcting that field to `stellar-agent-owner-<name>`. `stellar-agent profile show <name>` is the one command that still displays a mismatched profile, so the field can be read.
+The selected name must also be the name the profile file carries. Every command that loads a profile compares the selected name against the one derived from the file's `policy_owner_key_id.service`, and refuses with `profile.name_mismatch` when the two disagree, as they do for a `<name>.toml` copied or renamed from another profile. The refusal names the offending field without its value or either profile name; recover with `stellar-agent profile init --profile <name>`, or by correcting that field to `stellar-agent-owner-<name>`. `stellar-agent profile show <name>` is the one command that still displays a mismatched profile, so the field can be read. The separate ownership reader for `profile delete` refuses a mismatch with `profile.ownership_undetermined`.
 
 ### Network
 
@@ -324,11 +324,11 @@ The same pre-flight proves the audit log still contains the chain tip its keyrin
 
 ## Startup advisory
 
-Before dispatching any command except `profile init`, `profile enable-mainnet`,
+Before dispatching any command except `profile delete`, `profile init`, `profile enable-mainnet`,
 and the `profile policy` verbs, the CLI scans the profile's audit log for
 context rules that reference revoked or retired verifier WASM hashes. The scan
 reads without a writer and issues no network calls. These profile commands skip
-it. No startup advisory precedes the spending preview.
+it. No startup advisory precedes the spending preview or deletion confirmation.
 
 A finding prints a stderr advisory and opens a writer to append a
 `sa_verifier_allowlist_advisory` row with the profile's audit key. The writer
@@ -364,7 +364,7 @@ Signing under a rule pinned to a revoked or retired verifier refuses with `sa.ve
 | `vault` | Deposit into or withdraw from a DeFindex vault via the smart-account (signing). | [defi-and-pool](defi-and-pool.md) |
 | `trade` | Swap tokens via the Soroswap router-direct path via the smart-account (signing). | [defi-and-pool](defi-and-pool.md) |
 | `pool` | Initialize and inspect a channel-account pool for parallel transaction submission. | [defi-and-pool](defi-and-pool.md) |
-| `profile` | Create, list, show, and migrate profiles; enroll and rotate their keys; sign and check policies; enable mainnet; reset window and MPP state; halt and resume agent actions. | [profile-and-governance](profile-and-governance.md) |
+| `profile` | Create, list, show, migrate, and delete profiles; enroll and rotate their keys; sign and check policies; enable mainnet; reset window and MPP state; halt and resume agent actions. | [profile-and-governance](profile-and-governance.md) |
 | `credentials` | Register, list, show, and delete WebAuthn passkeys in the per-profile registry. | [profile-and-governance](profile-and-governance.md) |
 | `approve` | Approve a pending request by terminal prompt on standard testnet or by passkey ceremony on a protected profile. Subcommands list, inspect, revoke, serve, and collect approvals and manage approval credentials. | [profile-and-governance](profile-and-governance.md) |
 | `audit` | Verify a hash-chained audit log, repair its tip anchor, acknowledge outbox loss, and bind the audit carriers. | [profile-and-governance](profile-and-governance.md) |

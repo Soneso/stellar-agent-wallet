@@ -752,7 +752,7 @@ stellar-agent pool init --size 5 --profile default
 
 ## profile
 
-Creates, lists, shows, and migrates profiles. It also enrolls and rotates the
+Creates, lists, shows, migrates, and deletes profiles. It also enrolls and rotates the
 keyring-backed keys a profile names, signs and checks policies, enables protections,
 resets window and MPP state, and halts and resumes a profile's agent actions.
 A profile is a per-environment TOML config with schema version 2 (or version 3
@@ -766,6 +766,7 @@ Mainnet and protected testnet selection require an explicit flag.
 `show`, `migrate`, rotation, `reset-window-state`, `reset-mpp-state`, `halt`, and
 `resume` accept exactly one selector:
 a positional name or `--profile`, without a default.
+`delete` requires a positional name, takes no `--profile`, and resolves no default.
 `list` takes none. `enable-mainnet` requires an explicit nondefault profile.
 `bind-signer`, `policy-check`, `apply-fragment`, and `policy add-counterparty`
 require `--profile <NAME>`, without a default.
@@ -774,6 +775,7 @@ require `--profile <NAME>`, without a default.
 
 | Verb | Form | Notes |
 |---|---|---|
+| `delete <NAME>` | `profile delete default` | Removes owned keys and files after typed-name confirmation. See below. |
 | `init` | `profile init --profile default --network testnet` | Writes a profile, and on protected V1 the policy draft of a spending preset after a stderr preview; see below. |
 | `list` | `profile list` | Read-only. Returns known profile names sorted as a JSON array. Takes no profile selector. |
 | `show <NAME>` | `profile show default` | Read-only. URL fields (`rpc_url`, `secondary_rpc_url`, `oracle_provider_url`) show scheme, host, and port only. Resolved config (including effective `protections`); keyring refs appear as opaque `{service, account}`, secrets never read. Exits `1` with `validation.profile_not_found` when the profile does not exist. A mainnet file without `rpc_url` exits with `validation.mainnet_rpc_url_required`. An invalid provider attestation exits with `validation.provider_attestation_invalid`; correct the named field in the profile file. An endpoint URL that breaks the endpoint rule, an unsupported schema version, or another unreadable file exits with `validation.config_invalid`. Also reports `halted`, `halted_at`, and `halt_reason`; an unreadable halt marker shows `halted: true` and `halt_marker_error`. |
@@ -786,6 +788,25 @@ require `--profile <NAME>`, without a default.
 | `reset-mpp-state <NAME>` | `profile reset-mpp-state default --acknowledge --reason "MPP state recovery"` | State-changing (MPP authorization state). Recovers MPP state after rollback or a generation mismatch. Takes `<NAME>` or `--profile <NAME>`, and requires `--reason <REASON>` and `--acknowledge`. A blank reason refuses with `validation.reason_empty` before anything changes. It keeps the records of a state file that authenticates and closes charges not yet committed; when no snapshot authenticates, it discards every replay marker. The result reports `discarded_generation`, `carried_records`, `carried_generation`, `stale_carry`, and `warnings`. |
 | `sign-policy` | `profile sign-policy --profile default --secret-env WALLET_OWNER_SK` | State-changing (advances an existing policy pin, then writes the policy file atomically). Signs `<state_dir>/policies/<profile>.toml` (or `--file`) with the owner seed and writes the `[signature]` table. The authoring guard holds `<policy_path>.authoring.lock` from read through replacement and binds no earlier preview. Lock refusals use `sign_policy.authoring_lock_busy` or `sign_policy.authoring_lock_io`. Older base64 entries refuse with `sign_policy.owner_key_older_form`; enroll the owner public key again. Mismatch errors identify enrolled bytes by fingerprint. Requires the enrolled seed, or `--previous-owner-secret-env VAR` to authorize the new owner with the previous seed. That seed must match the pinned owner, or the enrolled owner when no pin exists or the pin already names the new owner. A `--file` signature advances the live pin too, so the installed policy refuses until that file replaces it. A pin entry in the keyring recreates a missing window-state directory and lock file. A version 1 body over a present pin refuses with `policy.sequence_rollback`. A replace that fails after the advance refuses with `sign_policy.policy_file_write_failed`; run the same command again with the same seeds. |
 | `policy add-counterparty` | `profile policy add-counterparty --profile <NAME> --recipient <ADDRESS>` | State-changing (writes the policy file, atomic). Adds one G, M, C, or W recipient to every address list of the target payment rules, after a stderr preview. Edits a draft without a seed; a signed policy is signed again after a hidden seed prompt, and an existing pin advances to it. See [`profile policy add-counterparty`](#profile-policy-add-counterparty). |
+
+`profile delete <NAME> [--protected]` removes owned keys and files after typed-name confirmation.
+It requires terminals on stdin and stderr, accepts no `--profile`, and resolves no default.
+Mainnet and protected testnet require `--protected`; standard testnet refuses that unused flag.
+Stop every MCP server and command using the profile first; deletion cannot stop a running server.
+Keep a signer backup if you need the seed again.
+Shared resources, installation state, external files, and unlocatable temporary files stay.
+Audit paths that are empty, contain dot segments, or name custom locations inside the data root refuse deletion.
+Relative audit paths delete only when they resolve to the default path.
+Custom external audit paths refuse unresolved locations and Windows verbatim, device, or drive-relative prefixes.
+Custom audit paths equal to or inside either root spelling refuse, even through outward links; external paths resolving into the canonical root also refuse.
+Document paths drop repeated and trailing separators before resolution; dangling links still refuse with a trailing separator.
+On Windows, document paths refuse rooted paths without a drive or share, reserved `?` or `.` UNC servers, and components ending in a period or space or containing a colon.
+Explicit TLS paths stay; references to locations deletion removes, writes, locks, or creates refuse, including absent targets and headless keyring files.
+Empty TLS paths, dot segments, unsupported Windows prefixes, dangling links, loops, and undetermined locations or identities refuse before confirmation, after confirmation, and on resume.
+Absent external audit and TLS paths below absent directories stay named. Recorded TLS paths are absolute before canonicalization and resolve again on resume.
+An interrupted deletion leaves a record blocking loads and saves; repeat the command to resume with the same backend.
+A process that already loaded the profile and holds no lock can still write; final verification deletes what reappears once.
+The preview uses stderr, the result uses a JSON envelope on stdout, and deletion writes no audit entry.
 
 With an enrolled owner, the profile's `[policy] engine` must match the verified
 signed policy's top-level `engine`. An omitted signed selector means `v1`.

@@ -157,7 +157,18 @@ fn persist(
 ) -> Result<(), WalletError> {
     loader::set_pool_initialization(name, master, Some(pending))
         .map(|_| ())
-        .map_err(|error| unavailable(format!("pool recovery state could not be saved: {error}")))
+        .map_err(map_pool_save_error)
+}
+
+fn map_pool_save_error(error: loader::ProfileSaveError) -> WalletError {
+    match error {
+        loader::ProfileSaveError::DeletionPending(error) => {
+            WalletError::Validation(error.to_validation_error())
+        }
+        error => unavailable(format!(
+            "pool state could not be saved; resume initialization: {error}"
+        )),
+    }
 }
 
 /// Serializes seed replacement, recovery and completion across processes.
@@ -831,11 +842,7 @@ fn complete(
         master,
         &PoolConfig::new(pending.channels.len(), pending.channels.clone()),
     )
-    .map_err(|error| {
-        unavailable(format!(
-            "pool config could not be saved; resume initialization: {error}"
-        ))
-    })?;
+    .map_err(map_pool_save_error)?;
     let key = crate::commands::profile::audit_emit::load_audit_hmac_key(profile, name)?;
     let reader = AuditReader::new(audit.clone(), Some(*key));
     let tx_hash_redacted = pending
@@ -863,8 +870,7 @@ fn complete(
                 unavailable(format!("pool completion audit could not be saved: {error}"))
             })?;
     }
-    loader::set_pool_initialization(name, master, None)
-        .map_err(|error| unavailable(error.to_string()))?;
+    loader::set_pool_initialization(name, master, None).map_err(map_pool_save_error)?;
     serde_json::to_value(PoolInitResult {
         profile: name.to_owned(),
         channel_count: pending.channels.len(),
@@ -974,6 +980,77 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use stellar_agent_core::profile::schema::Profile;
+
+    #[test]
+    #[serial]
+    fn pending_deletion_during_pool_persist_keeps_its_code() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dir = home.path().join("profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pending.delete.json"), "{}").unwrap();
+        let before = crate::common::test_support::tree(home.path());
+        let pending = super::super::output_tests::pending(None);
+        let error = persist(
+            "pending",
+            &KeyringEntryRef::default_pool_master_key("pending"),
+            &pending,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile.deletion_pending");
+        assert_eq!(crate::common::test_support::tree(home.path()), before);
+    }
+
+    #[test]
+    #[serial]
+    fn pending_deletion_during_pool_completion_keeps_its_code() {
+        use base64::Engine as _;
+        use std::sync::{Arc, Mutex};
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+        for during_completion in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let dir = home.path().join("profiles");
+            let profile = Profile::builder_testnet_named("pending", "s", "a", "n", "a").build();
+            loader::save_to_dir("pending", &profile, &dir).unwrap();
+            let pending = super::super::output_tests::pending(None);
+            let master = KeyringEntryRef::default_pool_master_key("pending");
+            persist("pending", &master, &pending).unwrap();
+            let record = dir.join("pending.delete.json");
+            let key = &profile.audit_log_hash_chain_key_id;
+            if during_completion {
+                keyring_mock::install_with_read_hooks(vec![ReadHook::new(
+                    &key.service,
+                    &key.account,
+                    Arc::new(move || {
+                        std::fs::write(&record, "{}").unwrap();
+                    }),
+                )])
+                .unwrap();
+            } else {
+                keyring_mock::install().unwrap();
+                std::fs::write(record, "{}").unwrap();
+            }
+            keyring_core::Entry::new(&key.service, &key.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]))
+                .unwrap();
+            let audit = Arc::new(Mutex::new(
+                stellar_agent_core::audit_log::AuditWriter::open(
+                    home.path().join("audit.jsonl"),
+                    None,
+                )
+                .unwrap(),
+            ));
+            let error =
+                complete(&profile, "pending", &master, &pending, 42, &audit, None).unwrap_err();
+            assert_eq!(error.code(), "profile.deletion_pending");
+            let stored: toml::Value =
+                toml::from_str(&std::fs::read_to_string(dir.join("pending.toml")).unwrap())
+                    .unwrap();
+            assert!(stored.get("pool_initialization").is_some());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

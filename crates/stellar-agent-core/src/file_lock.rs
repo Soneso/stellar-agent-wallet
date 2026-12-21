@@ -7,6 +7,28 @@
 
 use std::fs::{File, Metadata, TryLockError};
 
+/// Tries once to lock an existing file without creating or changing it.
+///
+/// Windows omits delete sharing, as the audit carriers require.
+///
+/// # Errors
+/// Returns contention or an I/O error; a missing file returns `None`.
+pub fn try_lock_existing(path: &std::path::Path) -> Result<Option<HeldFileLock>, TryLockError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(1 | 2);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(TryLockError::Error(error)),
+    };
+    HeldFileLock::try_lock(file).map(Some)
+}
+
 /// POSIX owner-only read/write file creation mode (`rw-------`, `0o600`).
 pub const OWNER_READ_WRITE_MODE: u32 = 0o600;
 

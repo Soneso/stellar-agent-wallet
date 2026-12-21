@@ -16,9 +16,9 @@ use super::loader::{guard_name_for_load, list_profiles_in_dir};
 use super::protections::ProtectionSetting;
 use super::schema::{
     KeyringEntryRef, Profile, ProviderRole, TOOLSET_PIN_KEY_SERVICE, WALLET_KEY_REFERENCE_FIELDS,
-    default_audit_log_path_for, default_profile_dir, generation_account, generation_intent_account,
-    keyring_entry_alias, mainnet_enablement_entry_ref, policy_pin_entry_ref,
-    rule_approval_spent_entry_ref, signer_identity_entry_ref,
+    default_audit_log_path_for, default_profile_dir, generation_account, keyring_entry_alias,
+    mainnet_enablement_entry_ref, policy_pin_entry_ref, rule_approval_spent_entry_ref,
+    signer_identity_entry_ref,
 };
 
 /// A bounded, path-redacted keyring coordinate carried by a finding.
@@ -260,11 +260,11 @@ enum ProtectionDeclaration {
 }
 
 #[derive(Default)]
-struct ExplicitFields {
+pub(super) struct ExplicitFields {
     chain_id: Option<Caip2>,
     protections: ProtectionDeclaration,
     wallet: BTreeMap<String, KeyringEntryRef>,
-    audit_log_path: Option<PathBuf>,
+    pub(super) audit_log_path: Option<PathBuf>,
     credentials: Vec<(&'static str, KeyringEntryRef)>,
 }
 
@@ -284,12 +284,12 @@ const ROLES: [ProviderRole; 3] = [
 
 // Positions in `WALLET_KEY_REFERENCE_FIELDS`, which orders the first eight
 // enumeration entries; a test pins each name.
-const SIGNER_FIELD: usize = 0;
-const AUDIT_FIELD: usize = 2;
-const OWNER_FIELD: usize = 3;
+pub(super) const SIGNER_FIELD: usize = 0;
+pub(super) const AUDIT_FIELD: usize = 2;
+pub(super) const OWNER_FIELD: usize = 3;
 const ATTESTATION_FIELD: usize = 4;
 const POOL_FIELD: usize = 6;
-const WINDOW_FIELD: usize = 7;
+pub(super) const WINDOW_FIELD: usize = 7;
 
 // Labels of the entries the enumeration adds to the eight reference fields.
 const POOL_DEFAULT: &str = "pool_master_key_id (default)";
@@ -312,6 +312,10 @@ fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
     let fields: toml::Table = toml::from_str(text).map_err(|_| ())?;
+    parse_document(&fields).map(Some)
+}
+
+pub(super) fn parse_document(fields: &toml::Table) -> Result<ExplicitFields, ()> {
     // An unparsed `chain_id` or invalid `protections` leaves coordinates
     // comparable under ordinary scope; message signing treats invalid
     // protections as unreadable.
@@ -350,7 +354,7 @@ fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
             }
         }
     }
-    Ok(Some(document))
+    Ok(document)
 }
 
 fn defaults(name: &str) -> [KeyringEntryRef; 8] {
@@ -366,7 +370,7 @@ fn defaults(name: &str) -> [KeyringEntryRef; 8] {
     ]
 }
 
-fn effective_coordinates(
+pub(super) fn effective_coordinates(
     name: &str,
     document: Option<&ExplicitFields>,
     merged: Option<&Profile>,
@@ -428,17 +432,12 @@ fn effective_coordinates(
     );
     entries.push((AUDIT_BINDING, KeyringEntryRef::default_audit_binding(name)));
     let mpp = KeyringEntryRef::default_mpp_state_key(name);
-    entries.push((MPP_STATE, mpp.clone()));
-    entries.push((
-        MPP_GENERATION,
-        KeyringEntryRef {
-            service: mpp.service.clone(),
-            account: generation_account(&mpp.account),
-        },
-    ));
+    let generation = super::ownership::mpp_generation_entry(&mpp);
+    entries.push((MPP_STATE, mpp));
+    entries.push((MPP_GENERATION, generation.clone()));
     entries.push((
         MPP_GENERATION_INTENT,
-        KeyringEntryRef::new(mpp.service, generation_intent_account(&mpp.account)),
+        super::ownership::mpp_intent_entry(&generation),
     ));
     entries
 }
@@ -1196,9 +1195,10 @@ mod tests {
             }
             MPP_STATE => mpp,
             MPP_GENERATION => KeyringEntryRef::new(&mpp.service, generation_account(&mpp.account)),
-            MPP_GENERATION_INTENT => {
-                KeyringEntryRef::new(&mpp.service, generation_intent_account(&mpp.account))
-            }
+            MPP_GENERATION_INTENT => KeyringEntryRef::new(
+                &mpp.service,
+                crate::profile::schema::generation_intent_account(&mpp.account),
+            ),
             other => panic!("no derived fixture for {other}"),
         }
     }

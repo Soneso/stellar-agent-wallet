@@ -369,6 +369,13 @@ where
 
     // 7. The record gains the reference before the keyring write.
     if record_patched && let Err(e) = patch_record(&name, role, &entry, &placement) {
+        if let ProfileSaveError::DeletionPending(error) = &e {
+            return render::write_envelope(
+                out,
+                &Envelope::<()>::err(&WalletError::Validation(error.to_validation_error())),
+                1,
+            );
+        }
         let error = WalletError::Internal(InternalError::UnexpectedState {
             detail: format!(
                 "failed to add the credential reference to [{}] of profile '{name}': {e}",
@@ -600,6 +607,48 @@ mod tests {
         read_rpc_credential(&default_entry())
             .ok()
             .map(|value| value.as_str().to_owned())
+    }
+
+    #[test]
+    #[serial]
+    fn pending_deletion_during_credential_patch_keeps_its_code() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        save_profile(dir.path(), "https://rpc.example", |_| {});
+        let mutations = keyring_mock::record_mutations().unwrap();
+        let mut out = Vec::new();
+        let status = run_with_dependencies(
+            &args(RoleArg::Primary, Some(header("X-API-Key"))),
+            |name| loader::load_from_dir(name, dir.path(), None),
+            |name, profile, role, entry, placement| {
+                loader::check_provider_credential_for_write_in_dir(
+                    name,
+                    dir.path(),
+                    profile,
+                    role,
+                    entry,
+                    placement,
+                )
+            },
+            |_, _, _, _| {
+                Err(ProfileSaveError::DeletionPending(
+                    ProfileLoadError::DeletionPending {
+                        record: "p.delete.json".into(),
+                    },
+                ))
+            },
+            || Ok(()),
+            ValueSource::Stdin(&mut Cursor::new(b"fixture")),
+            &mut out,
+        );
+        assert_eq!(status, 1);
+        assert_eq!(
+            error_code(&String::from_utf8(out).unwrap()),
+            "profile.deletion_pending"
+        );
+        assert!(mutations.mutations().is_empty());
     }
 
     #[test]

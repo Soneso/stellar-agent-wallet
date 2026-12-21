@@ -161,7 +161,7 @@ impl Fixture {
     }
 
     fn intent_entry(&self) -> KeyringEntryRef {
-        generation_intent_entry_ref(&generation_entry_ref(&self.key_ref))
+        mpp_intent_entry(&mpp_generation_entry(&self.key_ref))
     }
 
     fn intent(&self) -> Option<u64> {
@@ -194,7 +194,7 @@ impl Fixture {
 
     /// A store anchored at generation 1, ready for prepares.
     fn anchored(&self) -> MppAuthorizationStore {
-        write_generation(&generation_entry_ref(&self.key_ref), 1).expect("anchor");
+        write_generation(&mpp_generation_entry(&self.key_ref), 1).expect("anchor");
         self.open().expect("anchored store")
     }
 
@@ -235,7 +235,7 @@ impl Fixture {
     }
 
     fn generation(&self) -> Option<u64> {
-        load_generation(&generation_entry_ref(&self.key_ref)).expect("counter")
+        load_generation(&mpp_generation_entry(&self.key_ref)).expect("counter")
     }
 
     /// The operator step a carry refusal names: the state file leaves the
@@ -340,7 +340,7 @@ async fn adoption_refuses_bad_hmac_invalid_records_and_anchor_access_failure() {
             fs::write(&fx.path, [tag.as_slice(), body.as_slice()].concat())
                 .expect("duplicate snapshot");
         } else {
-            let entry = generation_entry_ref(&fx.key_ref);
+            let entry = mpp_generation_entry(&fx.key_ref);
             keyring_mock::inject_no_logon_session(&entry.service, &entry.account)
                 .expect("access error");
         }
@@ -376,7 +376,7 @@ async fn adoption_and_reset_require_a_durable_audit_row() {
             .message()
             .contains("audit")
     );
-    Fixture::put(&generation_entry_ref(&fx.key_ref), "0");
+    Fixture::put(&mpp_generation_entry(&fx.key_ref), "0");
     assert!(
         fx.reset()
             .expect_err("audit required for reset")
@@ -400,7 +400,7 @@ async fn adoption_and_reset_share_the_prepare_lock() {
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-maintenance-lock", 1, 0).await;
     let handle =
-        MppAuthorizationStore::at_path(fx.path.clone(), [0; 32], generation_entry_ref(&fx.key_ref));
+        MppAuthorizationStore::at_path(fx.path.clone(), [0; 32], mpp_generation_entry(&fx.key_ref));
     let lock = handle.acquire_lock().expect("prepare lock");
     assert!(fx.open().is_err());
     assert!(fx.reset().is_err());
@@ -508,7 +508,7 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     let stale_handle = fx.open().expect("adopt");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     let snapshot = fs::read(&fx.path).expect("pre-reset snapshot");
-    write_generation(&generation_entry_ref(&fx.key_ref), 2).expect("counter-only commit");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 2).expect("counter-only commit");
     assert!(
         fx.open()
             .expect_err("counter gap")
@@ -583,7 +583,7 @@ async fn reset_reports_a_stale_carry_and_refuses_challenges_it_may_have_lost() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-stale", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let store = fx.open().expect("anchored store");
     store.prune(NOW).expect("generation 2");
     store.prune(NOW).expect("generation 3");
@@ -757,7 +757,7 @@ async fn check_malformed_counter_recovery(
     discarded: Option<u64>,
 ) {
     let fx = Fixture::new(&format!("mpp-reset-{label}"), STORE_VERSION, 3).await;
-    let anchor = generation_entry_ref(&fx.key_ref);
+    let anchor = mpp_generation_entry(&fx.key_ref);
     Fixture::put_bytes(&anchor, counter);
     Fixture::put_bytes(&fx.intent_entry(), intent);
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
@@ -828,7 +828,7 @@ async fn reset_publishes_above_a_burned_intent() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-floor-intent", STORE_VERSION, 3).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 3).expect("counter");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 3).expect("counter");
     write_intent(&fx.intent_entry(), 6).expect("burned intent");
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(3));
@@ -849,7 +849,7 @@ async fn reset_discards_history_under_an_owner_state_key() {
     use base64::Engine as _;
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-owner-key", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     Fixture::put(
         &KeyringEntryRef::default_owner_key(&fx.name),
@@ -880,7 +880,7 @@ async fn reset_discards_a_file_that_does_not_authenticate() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-tampered", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     let mut tampered = fx.snapshot.clone();
     tampered[HMAC_TAG_BYTES] ^= 1;
@@ -917,7 +917,7 @@ async fn reset_refuses_read_errors_without_changing_state() {
     keyring_mock::install().expect("keyring");
     for fault in ["directory", "directory-without-key", "keyring"] {
         let fx = Fixture::new(&format!("mpp-reset-read-error-{fault}"), STORE_VERSION, 1).await;
-        write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+        write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
         let key = load_hmac_key_32(&fx.key_ref).expect("key");
         if fault != "keyring" {
             fs::remove_file(&fx.path).expect("remove file");
@@ -974,7 +974,7 @@ async fn reset_closes_a_ready_record() {
         })
         .expect("one record");
     store.mark_ready(id, NOW + 10).expect("ready");
-    write_generation(&generation_entry_ref(&fx.key_ref), 4).expect("counter-only commit");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 4).expect("counter-only commit");
     assert_eq!(fx.reset().expect("reset").carried_records, 1);
     assert_eq!(
         store
@@ -1080,7 +1080,7 @@ async fn reset_discards_under_a_malformed_anchor_and_missing_state_key() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-malformed", 1, 0).await;
-    let anchor = generation_entry_ref(&fx.key_ref);
+    let anchor = mpp_generation_entry(&fx.key_ref);
     Fixture::put(&anchor, "bad-counter");
     Fixture::put(&fx.intent_entry(), "9");
     keyring_core::Entry::new(&fx.key_ref.service, &fx.key_ref.account)
@@ -1144,7 +1144,7 @@ async fn discard_crash_boundaries_have_documented_recovery() {
         ] {
             let fx =
                 Fixture::new(&format!("discard-crash-{label}-{phase}"), STORE_VERSION, 3).await;
-            let anchor = generation_entry_ref(&fx.key_ref);
+            let anchor = mpp_generation_entry(&fx.key_ref);
             if let Some(bytes) = committed {
                 Fixture::put_bytes(&anchor, bytes);
             }

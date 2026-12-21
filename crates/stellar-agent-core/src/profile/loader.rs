@@ -321,6 +321,12 @@ fn check_overlay_keys(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileLoadError {
+    /// An interrupted deletion blocks loads and synthesis.
+    #[error("deletion record {record} blocks this profile; resume with profile delete")]
+    DeletionPending {
+        /// Validated record basename; no document text.
+        record: String,
+    },
     /// A cross-check threshold has an invalid identity, value, or duplicate SAC.
     #[error("profile '{name}': [cross_check_thresholds] {entry} {reason}")]
     InvalidCrossCheckThreshold {
@@ -651,6 +657,9 @@ impl ProfileLoadError {
                 }
             }
             Self::NotFound => ValidationError::ProfileNotFound,
+            Self::DeletionPending { record } => ValidationError::ProfileDeletionPending {
+                record: record.clone(),
+            },
             Self::MainnetRpcUrlRequired { .. } => ValidationError::MainnetRpcUrlRequired,
             Self::InvalidProviderAttestation { name, source } => {
                 ValidationError::ProviderAttestationInvalid {
@@ -684,7 +693,8 @@ impl ProfileLoadError {
             Self::NotFound => ProfileLoadDisposition::NotFound,
             // Operator-authored input: the name, the file's syntax, its
             // version, or a field whose value is out of bounds.
-            Self::NonOverlayableField { .. }
+            Self::DeletionPending { .. }
+            | Self::NonOverlayableField { .. }
             | Self::OverlayMayOnlyTighten { .. }
             | Self::MainnetRequiresExplicitProfile { .. }
             | Self::InvalidName { .. }
@@ -821,6 +831,7 @@ pub fn load_from_dir(
 /// guard, refusing a file that does not exist.
 fn stored_profile_path(name: &str, profile_dir: &Path) -> Result<PathBuf, ProfileLoadError> {
     guard_name_for_load(name)?;
+    ensure_no_deletion_record(name, profile_dir)?;
     let path = profile_dir.join(format!("{name}.toml"));
     if !path.exists() {
         return Err(ProfileLoadError::NotFound);
@@ -1006,6 +1017,7 @@ fn load_from_path_with_overlays(
     overlays: impl figment::Provider,
     multicall_hook: Option<&dyn MulticallRegistryHook>,
 ) -> Result<Profile, ProfileLoadError> {
+    ensure_no_deletion_record(name, path.parent().unwrap_or_else(|| Path::new(".")))?;
     // ── Step 1: validate stored version, chain, and protections before any overlay is read.
     let body = read_profile_toml(path)?;
     let (on_disk, requirements) = stored_identity(name, &body)?;
@@ -1290,6 +1302,7 @@ fn prepare_profile_save(
     dir: &Path,
 ) -> Result<(PathBuf, tempfile::NamedTempFile), ProfileSaveError> {
     guard_name_for_save(name)?;
+    ensure_no_deletion_record(name, dir).map_err(ProfileSaveError::DeletionPending)?;
     std::fs::create_dir_all(dir).map_err(ProfileSaveError::Io)?;
     let dest = dir.join(format!("{name}.toml"));
 
@@ -1418,6 +1431,7 @@ pub fn set_pool_initialization(
 ) -> Result<PathBuf, ProfileSaveError> {
     guard_name_for_save(name)?;
     let dir = default_profile_dir().map_err(ProfileSaveError::NoStateDir)?;
+    ensure_no_deletion_record(name, &dir).map_err(ProfileSaveError::DeletionPending)?;
     let dest = dir.join(format!("{name}.toml"));
     let mut doc = read_toml_value_for_save(&dest)?;
     let table = doc.as_table_mut().ok_or_else(|| {
@@ -1582,6 +1596,7 @@ pub fn read_protections_on_disk(
     dir: &Path,
 ) -> Result<ProtectionRequirements, ProfileLoadError> {
     guard_name_for_load(name)?;
+    ensure_no_deletion_record(name, dir)?;
     let path = dir.join(format!("{name}.toml"));
     let unreadable = || ProfileLoadError::Extraction {
         class: "the profile file cannot be read",
@@ -1621,6 +1636,7 @@ pub fn read_rpc_endpoints_on_disk(
     dir: &Path,
 ) -> Result<OnDiskRpcEndpoints, ProfileLoadError> {
     guard_name_for_load(name)?;
+    ensure_no_deletion_record(name, dir)?;
     let path = dir.join(format!("{name}.toml"));
     let failure = || ProfileLoadError::MainnetViewUnreadable {
         detail: "the stored RPC endpoint configuration is unreadable".into(),
@@ -1682,6 +1698,7 @@ pub fn pin_signer_account_on_disk(
     account: &str,
 ) -> Result<PathBuf, ProfileSaveError> {
     guard_name_for_save(name)?;
+    ensure_no_deletion_record(name, dir).map_err(ProfileSaveError::DeletionPending)?;
     let dest = dir.join(format!("{name}.toml"));
     let mut doc = read_toml_value_for_save(&dest)?;
     let table = doc
@@ -1736,6 +1753,7 @@ pub fn set_pool_state_on_disk(
     pool_config: &super::schema::PoolConfig,
 ) -> Result<PathBuf, ProfileSaveError> {
     guard_name_for_save(name)?;
+    ensure_no_deletion_record(name, dir).map_err(ProfileSaveError::DeletionPending)?;
     let dest = dir.join(format!("{name}.toml"));
     let mut doc = read_toml_value_for_save(&dest)?;
     let table = doc.as_table_mut().ok_or_else(|| {
@@ -1821,6 +1839,7 @@ pub fn set_provider_credential_on_disk(
     placement: &RpcCredentialPlacement,
 ) -> Result<PathBuf, ProfileSaveError> {
     guard_name_for_save(name)?;
+    ensure_no_deletion_record(name, dir).map_err(ProfileSaveError::DeletionPending)?;
     let dest = dir.join(format!("{name}.toml"));
     let invalid = |detail: String| {
         ProfileSaveError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, detail))
@@ -2038,6 +2057,9 @@ fn place_fragment_tables(item: &mut toml_edit::Item, trailing: &mut Option<Strin
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileSaveError {
+    /// A deletion record prevents recreating or changing this profile.
+    #[error(transparent)]
+    DeletionPending(ProfileLoadError),
     /// The profile name is not safe to use as a filesystem path component.
     ///
     /// The write half enforces the same rule as the read half
@@ -2222,7 +2244,7 @@ impl ProfileOrigin {
 /// an explicit `default.toml` via `stellar-agent profile init` (which writes
 /// `engine = "v1"` by default, or `engine = "noop"` with `--engine noop`);
 /// from that point the fallback arm is no longer taken.
-fn synthesise_default_first_run_profile() -> Profile {
+pub(super) fn synthesise_default_first_run_profile() -> Profile {
     let signer = super::schema::KeyringEntryRef::default_signer("default");
     let nonce = super::schema::KeyringEntryRef::default_nonce("default");
     Profile::builder_testnet(
@@ -2342,6 +2364,7 @@ pub fn check_provider_credential_for_write_in_dir(
     placement: &RpcCredentialPlacement,
 ) -> Result<(), ProfileLoadError> {
     guard_name_for_load(name)?;
+    ensure_no_deletion_record(name, dir)?;
     let file_refs = file_wallet_key_references(&dir.join(format!("{name}.toml")))?;
     let invalid = |source| ProfileLoadError::InvalidProviderAttestation {
         name: name.to_owned(),
@@ -2740,6 +2763,31 @@ struct PartialProfile {
     /// The loader derives the conventional per-profile coordinate when `None`.
     #[serde(default)]
     policy_window_state_key_id: Option<super::schema::KeyringEntryRef>,
+}
+
+/// Refuses any present deletion record, including unreadable or corrupt records.
+///
+/// # Errors
+/// Returns the refusal before a load, synthesis, or save can touch profile state.
+pub fn ensure_no_deletion_record(name: &str, dir: &Path) -> Result<(), ProfileLoadError> {
+    guard_name_for_load(name)?;
+    let record = format!("{name}.delete.json");
+    match std::fs::symlink_metadata(dir.join(&record)) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(ProfileLoadError::DeletionPending { record }),
+        Err(_) => Err(ProfileLoadError::Extraction {
+            class: "the deletion record cannot be inspected",
+            key: None,
+            count: 1,
+        }),
+    }
 }
 
 /// Lists every field of [`PartialProfile`] once.
@@ -3207,6 +3255,9 @@ mod tests {
     /// match already forces the classification decision at compile time.
     fn one_of_every_variant() -> Vec<ProfileLoadError> {
         vec![
+            ProfileLoadError::DeletionPending {
+                record: "p.delete.json".to_owned(),
+            },
             ProfileLoadError::InvalidCrossCheckThreshold {
                 name: "p".to_owned(),
                 entry: Entry::Position(1),
@@ -4379,6 +4430,7 @@ mod tests {
                     "profile.mainnet_requires_explicit_profile"
                 }
                 ProfileLoadError::NotFound => "validation.profile_not_found",
+                ProfileLoadError::DeletionPending { .. } => "profile.deletion_pending",
                 ProfileLoadError::MainnetRpcUrlRequired { .. } => {
                     "validation.mainnet_rpc_url_required"
                 }

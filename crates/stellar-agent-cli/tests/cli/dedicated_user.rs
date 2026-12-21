@@ -100,6 +100,10 @@ fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
         hash.update(path);
         match entry {
             support::TreeEntry::Directory => hash.update([0_u8]),
+            support::TreeEntry::Link(target) => {
+                hash.update([3_u8]);
+                hash.update(target.as_os_str().as_encoded_bytes());
+            }
             support::TreeEntry::File(bytes) => {
                 hash.update([1_u8]);
                 hash.update(bytes.len().to_le_bytes());
