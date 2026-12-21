@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use stellar_agent_core::hex::is_lower_hex;
 use stellar_agent_toolsets::CapabilitySet;
 use zeroize::Zeroizing;
 
@@ -301,11 +302,6 @@ fn tag_mac(record: &ToolsetPinRecord, key: &PinKey) -> Option<HmacSha256> {
     put_bytes(&mut mac, record.toolset_md_shasum.as_bytes())?;
     put_bytes(&mut mac, record.install_id.as_bytes())?;
     Some(mac)
-}
-
-/// Whether `s` is exactly `len` lowercase hex characters.
-fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Serialises `record` in its stored form, tagged under `key`.

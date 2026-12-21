@@ -77,6 +77,8 @@ On standard testnet, two independent layers must hold for an approve or reject t
   moment, and still enrolled. Either layer refuses alone even if the other
   were somehow mis-wired.
 
+The assertion's `clientDataJSON` must name the expected origin and must not mark a cross-origin ceremony or include a `topOrigin` member.
+
 TLS is mandatory; there is no plaintext remote path. Session cookies are
 `HttpOnly`, `Secure`, and short-lived (see [Operational notes](#operational-notes)).
 

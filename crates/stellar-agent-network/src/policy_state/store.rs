@@ -3,7 +3,7 @@
 //! [`super`] for the wire format, integrity, and concurrency design.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -5312,23 +5312,7 @@ impl PersistedWindowStore {
             .to_owned();
         tmp.set_file_name(format!("{name}.tmp"));
         {
-            #[cfg(unix)]
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .map_err(|e| WindowStoreError::Io { kind: e.kind() })?
-            };
-            #[cfg(not(unix))]
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
+            let mut f = stellar_agent_core::audit_log::outbox::create_truncated_0600(&tmp)
                 .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
             f.write_all(tag)
                 .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
@@ -5338,12 +5322,8 @@ impl PersistedWindowStore {
                 .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
         }
         fs::rename(&tmp, &self.path).map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
-        #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
-        }
+        stellar_agent_core::audit_log::outbox::sync_parent_dir(&self.path)
+            .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
         Ok(())
     }
 }

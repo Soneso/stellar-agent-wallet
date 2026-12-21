@@ -2614,6 +2614,64 @@ mod tests {
 
     #[test]
     #[serial]
+    fn cross_origin_true_is_refused() {
+        assert_origin_member_refused("crossOrigin", serde_json::json!(true));
+    }
+
+    #[test]
+    #[serial]
+    fn cross_origin_null_is_refused() {
+        assert_origin_member_refused("crossOrigin", serde_json::Value::Null);
+    }
+
+    #[test]
+    #[serial]
+    fn top_origin_string_is_refused() {
+        assert_origin_member_refused("topOrigin", serde_json::json!(ORIGIN));
+    }
+
+    #[test]
+    #[serial]
+    fn top_origin_null_is_refused() {
+        assert_origin_member_refused("topOrigin", serde_json::Value::Null);
+    }
+
+    fn assert_origin_member_refused(name: &str, value: serde_json::Value) {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let fx = fixture("origin-member");
+            let nonce = insert_payment_entry(&fx.state.ctx.store_path);
+            let router = build_router(fx.state.ctx.decision.clone().unwrap());
+            let cookie = login(&router, &fx.state, &fx.authenticator).await;
+            let csrf = get_csrf(&router, &fx.state, &cookie, &nonce).await;
+            let challenge = mint_action_challenge(&router, &fx.state, &cookie, &csrf, &nonce).await;
+            let assertion = fx.authenticator.sign_assertion(
+                &challenge,
+                RP_ID,
+                ORIGIN,
+                crate::test_helpers::FLAG_UP | crate::test_helpers::FLAG_UV,
+                2,
+                &[(name, value)],
+            );
+            let resp = post_decision(
+                &router,
+                &fx.state,
+                &cookie,
+                &csrf,
+                &nonce,
+                decision_body("approve", &assertion),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_entry_untouched(&fx.state.ctx.store_path, &nonce);
+        });
+    }
+
+    #[test]
+    #[serial]
     fn origin_port_mismatch_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -2852,6 +2910,7 @@ mod tests {
                 ORIGIN,
                 crate::test_helpers::FLAG_UP,
                 2,
+                &[],
             );
 
             let resp = router

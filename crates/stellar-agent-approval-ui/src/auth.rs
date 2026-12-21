@@ -111,9 +111,7 @@ impl OpaqueToken {
     /// Returns `None` when the input is not exactly 64 hex characters.
     #[must_use]
     pub fn from_hex(s: &str) -> Option<Self> {
-        let mut arr = [0u8; 32];
-        hex::decode_to_slice(s, &mut arr).ok()?;
-        Some(Self(arr))
+        stellar_agent_core::hex::decode_hex32(s).ok().map(Self)
     }
 
     /// Constant-time equality comparison via [`subtle::ConstantTimeEq`].

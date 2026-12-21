@@ -1359,9 +1359,7 @@ impl MppAuthorizationStore {
         temporary
             .persist(&self.path)
             .map_err(|_error| MppError::state_unavailable())?;
-        #[cfg(unix)]
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        stellar_agent_core::audit_log::outbox::sync_parent_dir(&self.path)
             .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_PUBLICATION)?;

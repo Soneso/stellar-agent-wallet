@@ -20,7 +20,7 @@ use std::io::Read;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::{INITIAL_READ_BUF_BYTES, MAX_PACKAGE_BYTES, ToolsetInstallError};
+use crate::{MAX_PACKAGE_BYTES, ToolsetInstallError};
 
 /// Computes SHA-256 of `data` and returns the lowercase hex digest (64 chars).
 ///
@@ -54,21 +54,11 @@ pub fn sha256_hex_of(data: &[u8]) -> String {
 ///   [`MAX_PACKAGE_BYTES`].
 /// - [`ToolsetInstallError::Io`]: underlying read error.
 pub(crate) fn read_capped(reader: impl Read) -> Result<Vec<u8>, ToolsetInstallError> {
-    // Cap reading at MAX_PACKAGE_BYTES + 1 so that a source of exactly
-    // MAX_PACKAGE_BYTES succeeds while MAX_PACKAGE_BYTES + 1 triggers the
-    // too-large path.
-    let cap = MAX_PACKAGE_BYTES;
-    let mut limited = reader.take((cap as u64) + 1);
-
-    let mut buf: Vec<u8> = Vec::with_capacity(cap.min(INITIAL_READ_BUF_BYTES));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(ToolsetInstallError::from_io)?;
-
-    if buf.len() > cap {
-        return Err(ToolsetInstallError::PackageTooLarge { cap });
-    }
-    Ok(buf)
+    stellar_agent_core::audit_log::verify::read_bounded(reader, MAX_PACKAGE_BYTES as u64)
+        .map_err(ToolsetInstallError::from_io)?
+        .ok_or(ToolsetInstallError::PackageTooLarge {
+            cap: MAX_PACKAGE_BYTES,
+        })
 }
 
 /// Reads `reader` into a buffer (capped at [`MAX_PACKAGE_BYTES`]), computes

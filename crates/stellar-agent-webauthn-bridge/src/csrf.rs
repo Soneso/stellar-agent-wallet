@@ -20,9 +20,6 @@ use subtle::ConstantTimeEq as _;
 /// `stellar_agent_core::approval::generate_csrf_token` mints.
 pub(crate) const CSRF_TOKEN_BYTES: usize = 32;
 
-/// Length of a hex-encoded CSRF token: two hex characters per byte.
-pub(crate) const CSRF_TOKEN_HEX_LEN: usize = CSRF_TOKEN_BYTES * 2;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CsrfToken
 // ─────────────────────────────────────────────────────────────────────────────
@@ -61,25 +58,15 @@ impl CsrfToken {
     /// [`CsrfTokenParseError::NonHexChar`] when `s` contains a character
     /// outside `[0-9a-fA-F]`.
     pub(super) fn from_hex(s: &str) -> Result<Self, CsrfTokenParseError> {
-        let actual = s.len();
-        if actual != CSRF_TOKEN_HEX_LEN {
-            return Err(CsrfTokenParseError::WrongLength { actual });
-        }
-        // Find the first non-hex character and report its byte offset.
-        if let Some(offset) = s.bytes().position(|b| !b.is_ascii_hexdigit()) {
-            return Err(CsrfTokenParseError::NonHexChar { offset });
-        }
-        let decoded = hex::decode(s).map_err(|_| {
-            // hex::decode failing here would be a logic error (already validated
-            // each character above), but we must handle the Result.
-            CsrfTokenParseError::NonHexChar { offset: 0 }
-        })?;
-        // Invariant: decoded has exactly 32 bytes because s passed the
-        // 64-hex-char length + charset checks above, so copy_from_slice cannot
-        // panic.
-        let mut arr = [0u8; CSRF_TOKEN_BYTES];
-        arr.copy_from_slice(&decoded);
-        Ok(Self(arr))
+        use stellar_agent_core::hex::{HexDecodeError, decode_hex32};
+
+        decode_hex32(s).map(Self).map_err(|error| match error {
+            HexDecodeError::InvalidLength { actual, .. } => {
+                CsrfTokenParseError::WrongLength { actual }
+            }
+            HexDecodeError::InvalidChar { offset } => CsrfTokenParseError::NonHexChar { offset },
+            _ => CsrfTokenParseError::NonHexChar { offset: 0 },
+        })
     }
 
     /// Constant-time equality comparison via [`subtle::ConstantTimeEq`].
@@ -166,20 +153,20 @@ mod tests {
 
     #[test]
     fn from_hex_rejects_short_63() {
-        let short = "a".repeat(CSRF_TOKEN_HEX_LEN - 1);
+        let short = "a".repeat(stellar_agent_core::hex::SHA256_HEX_LEN - 1);
         let err = CsrfToken::from_hex(&short).unwrap_err();
         assert!(
-            matches!(err, CsrfTokenParseError::WrongLength { actual } if actual == CSRF_TOKEN_HEX_LEN - 1),
+            matches!(err, CsrfTokenParseError::WrongLength { actual } if actual == stellar_agent_core::hex::SHA256_HEX_LEN - 1),
             "expected WrongLength(63), got: {err}"
         );
     }
 
     #[test]
     fn from_hex_rejects_long_65() {
-        let long = "a".repeat(CSRF_TOKEN_HEX_LEN + 1);
+        let long = "a".repeat(stellar_agent_core::hex::SHA256_HEX_LEN + 1);
         let err = CsrfToken::from_hex(&long).unwrap_err();
         assert!(
-            matches!(err, CsrfTokenParseError::WrongLength { actual } if actual == CSRF_TOKEN_HEX_LEN + 1),
+            matches!(err, CsrfTokenParseError::WrongLength { actual } if actual == stellar_agent_core::hex::SHA256_HEX_LEN + 1),
             "expected WrongLength(65), got: {err}"
         );
     }

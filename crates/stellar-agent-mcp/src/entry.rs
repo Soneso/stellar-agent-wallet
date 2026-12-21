@@ -58,6 +58,40 @@ pub const INVOKED_NAME_ROUTE: &str = "stellar-agent-mcp";
 /// Usage name for the CLI's server subcommand.
 pub const SUBCOMMAND_ROUTE: &str = "stellar-agent mcp serve";
 
+/// Linux process-isolation flags used before starting runtime threads.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub enum ProcessFlag {
+    /// Blocks unprivileged ptrace attachment and core dumps.
+    NonDumpable,
+    /// Prevents gaining privileges through exec.
+    NoNewPrivileges,
+}
+
+/// Sets one Linux process-isolation flag on the calling thread or process.
+///
+/// # Errors
+///
+/// Returns the syscall's errno on failure, or zero if none is available.
+#[cfg(target_os = "linux")]
+pub fn set_process_flag(flag: ProcessFlag) -> Result<(), i32> {
+    let (option, value): (_, libc::c_ulong) = match flag {
+        ProcessFlag::NonDumpable => (libc::PR_SET_DUMPABLE, 0),
+        ProcessFlag::NoNewPrivileges => (libc::PR_SET_NO_NEW_PRIVS, 1),
+    };
+    let unused: libc::c_ulong = 0;
+    // SAFETY: these prctl options change only kernel process attributes.
+    // The value and three unused zero arguments have the kernel ABI width.
+    // No pointers are passed, and the return value is checked.
+    #[allow(unsafe_code, reason = "raw prctl syscall; see SAFETY comment")]
+    let rc = unsafe { libc::prctl(option, value, unused, unused, unused) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
 /// Linux-only process-isolation hardening for the MCP server role.
 ///
 /// Sets `PR_SET_DUMPABLE 0` to block `ptrace`-attach by non-root processes and
@@ -75,37 +109,23 @@ pub const SUBCOMMAND_ROUTE: &str = "stellar-agent mcp serve";
 #[cfg(target_os = "linux")]
 pub fn harden_process() {
     stellar_agent_core::test_trace::record("hardening");
-    // SAFETY: prctl is a pure syscall that modifies only process-level kernel
-    // attributes.  The three trailing `0` arguments are unused for the flags
-    // we use (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS) per the Linux kernel ABI.
-    // No pointer aliasing; no memory is read or written through these arguments.
-    // Return value is checked; a non-zero return (errno-set failure) is logged
-    // to stderr and the process continues; the hardening is belt-and-braces,
-    // not a correctness invariant of the wallet logic.
-    #[allow(unsafe_code, reason = "raw prctl syscall; see SAFETY comment")]
-    unsafe {
-        let rc = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        if rc != 0 {
-            // Subscriber not yet installed; eprintln is the pre-subscriber path.
-            #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
-            {
-                eprintln!(
-                    "stellar-agent-mcp: PR_SET_DUMPABLE failed (errno {}); \
-                     ptrace-hardening not active",
-                    *libc::__errno_location()
-                );
-            }
+    if let Err(errno) = set_process_flag(ProcessFlag::NonDumpable) {
+        // Subscriber not yet installed; eprintln is the pre-subscriber path.
+        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
+        {
+            eprintln!(
+                "stellar-agent-mcp: PR_SET_DUMPABLE failed (errno {errno}); \
+                 ptrace-hardening not active"
+            );
         }
-        let rc = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        if rc != 0 {
-            #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
-            {
-                eprintln!(
-                    "stellar-agent-mcp: PR_SET_NO_NEW_PRIVS failed (errno {}); \
-                     setuid-escalation hardening not active",
-                    *libc::__errno_location()
-                );
-            }
+    }
+    if let Err(errno) = set_process_flag(ProcessFlag::NoNewPrivileges) {
+        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
+        {
+            eprintln!(
+                "stellar-agent-mcp: PR_SET_NO_NEW_PRIVS failed (errno {errno}); \
+                 setuid-escalation hardening not active"
+            );
         }
     }
 }
