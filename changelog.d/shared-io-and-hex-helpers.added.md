@@ -1,0 +1,1 @@
+- `stellar-agent-core` exposes its capped reader, its owner-only file open, its parent-directory sync and its client-data origin match, and `stellar-agent-mcp` exposes its process flag setter, so the other wallet crates reuse them.

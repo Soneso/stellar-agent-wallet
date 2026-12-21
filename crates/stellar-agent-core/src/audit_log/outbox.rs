@@ -2157,7 +2157,13 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Syncs the directory holding `path`, so the creation of `path` is durable.
-pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+///
+/// On non-Unix platforms, no directory sync is performed.
+///
+/// # Errors
+///
+/// Returns an error if opening or syncing the directory fails.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Directory)?;
     #[cfg(unix)]
@@ -3969,7 +3975,11 @@ fn replacement_path(outbox: &Path) -> PathBuf {
 }
 
 /// Creates or opens `path` for writing, truncated, with mode `0600` on Unix.
-pub(super) fn create_truncated_0600(path: &Path) -> io::Result<File> {
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or truncated.
+pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]

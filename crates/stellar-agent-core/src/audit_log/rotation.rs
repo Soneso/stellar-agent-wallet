@@ -409,12 +409,7 @@ pub(super) fn write_sidecar_atomic(sidecar: &Path, bytes: &[u8]) -> Result<(), S
     // Sync the parent directory so the rename itself is durable; without it a
     // crash can lose the replacement on some filesystems. A lost rename is
     // recoverable (re-run converges); this narrows the window.
-    #[cfg(unix)]
-    if let Some(parent) = sidecar.parent() {
-        fs::File::open(parent)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("sync sidecar directory: {e}"))?;
-    }
+    super::outbox::sync_parent_dir(sidecar).map_err(|e| format!("sync sidecar directory: {e}"))?;
     Ok(())
 }
 

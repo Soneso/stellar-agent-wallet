@@ -17,6 +17,7 @@ landed = [
   "authorization-claim-consume-checks",
   "balance-fee-composition",
   "balance-fee-validation",
+  "capped-read-shared",
   "chain-aware-endpoint-probes",
   "checked-write-context",
   "classic-authorization-mint",
@@ -30,6 +31,7 @@ landed = [
   "exposure-accounting",
   "feature-independent-policy-verification",
   "generic-authorization-representation",
+  "hex-parsing-shared",
   "integrity-notices-reset",
   "key-scope-signer-binding",
   "local-consent-admission",
@@ -39,10 +41,13 @@ landed = [
   "passkey-chain-verification",
   "policy-views-floors",
   "pre-send-recorder-core",
+  "private-io-leaves-shared",
+  "process-hardening-shared",
   "protection-provisioning-ceremonies",
   "protection-requirements",
   "refusal-classification-core",
   "remote-consent-origin",
+  "remote-origin-context",
   "requirement-selected-bounds",
   "resolver-endpoint-policy-witness-admission",
   "resolver-endpoint-policy-witness-checks",
@@ -186,6 +191,11 @@ change = [
   {key = "canonical-commit-helper-removal", depends = ["pay-mcp-commit-adapter", "create-account-mcp-composition", "claim-mcp-composition", "trustline-mcp-commit-composition"], change = "Delete the classic canonical commit helper once its four callers have migrated."},
   {key = "execution-approval-wrapper-removal", depends = ["x402-authenticated-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "canonical-commit-helper-removal"], change = "Delete the execution and approval wrappers that have no caller left."},
   {key = "adapter-removal-donor-closure", depends = ["classic-execution-core", "pay-cli-staged-composition", "pay-mcp-prepare-composition", "pay-mcp-commit-adapter", "receipt-status-projection", "create-account-cli-composition", "create-account-mcp-composition", "claim-cli-full-composition", "claim-cli-staged-composition", "claim-mcp-composition", "trustline-cli-composition", "trustline-mcp-prepare-composition", "trustline-mcp-commit-composition", "x402-authenticated-composition", "vault-deposit-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "balance-fee-composition", "intent-status-read-adapters", "canonical-commit-helper-removal", "execution-approval-wrapper-removal"], change = "Remove the remaining unused adapters and close every donor row."},
+  {key = "process-hardening-shared", depends = [], change = "Share the process flag syscall through the MCP entry owner."},
+  {key = "hex-parsing-shared", depends = [], change = "Reuse core hex decoding and lowercase validation in the token and pin consumers."},
+  {key = "capped-read-shared", depends = [], change = "Expose the core bounded reader for the installation adapter."},
+  {key = "private-io-leaves-shared", depends = [], change = "Reuse the outbox private file open and directory sync in publication transactions."},
+  {key = "remote-origin-context", depends = [], change = "Share the core client-data origin check and refuse cross-origin ceremonies and top origins remotely."},
 ]
 
 # Suites that read Rust source through include_str! or path literals, with their allowlists.
@@ -254,6 +264,147 @@ module_form = [
 ]
 
 # Donor rows. Spans are at the baseline commit; deletes is the last deleting change in merge order.
+
+[[donor]]
+key = "process-flag-syscall"
+summary = "MCP owns the process flag syscall."
+owner = "process-hardening-shared"
+deletes = "process-hardening-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/entry.rs", "crates/stellar-agent-cli/src/process_hardening.rs"]
+single = "set_process_flag"
+sequences = [["libc :: prctl"]]
+
+[[donor]]
+key = "opaque-token-hex"
+summary = "UI tokens use the core hex decoder."
+owner = "hex-parsing-shared"
+deletes = "hex-parsing-shared"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-approval-ui/src/auth.rs"]
+retain = ["fn from_hex"]
+delegates_to = "decode_hex32"
+reason = "The token adapter preserves its Option result."
+
+[[donor]]
+key = "csrf-token-hex"
+summary = "Bridge tokens use the core hex decoder."
+owner = "hex-parsing-shared"
+deletes = "hex-parsing-shared"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-webauthn-bridge/src/csrf.rs"]
+retain = ["fn from_hex"]
+delegates_to = "decode_hex32"
+reason = "The bridge adapter preserves its parse error vocabulary."
+
+[[donor]]
+key = "csrf-hex-length"
+summary = "Core owns the encoded token length."
+owner = "hex-parsing-shared"
+deletes = "hex-parsing-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-webauthn-bridge/src/csrf.rs"]
+absent = ["const CSRF_TOKEN_HEX_LEN"]
+
+[[donor]]
+key = "pin-lower-hex"
+summary = "Core owns lowercase hex validation."
+owner = "hex-parsing-shared"
+deletes = "hex-parsing-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/hex.rs", "crates/stellar-agent-toolsets-install/src/pin.rs"]
+single = "is_lower_hex"
+
+[[donor]]
+key = "package-capped-reader"
+summary = "Core owns the bounded read."
+owner = "capped-read-shared"
+deletes = "capped-read-shared"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-toolsets-install/src/hash.rs"]
+retain = ["fn read_capped"]
+delegates_to = "read_bounded"
+sequences = [["reader . take"]]
+reason = "Installation callers require package size and I/O errors."
+
+[[donor]]
+key = "policy-private-open"
+summary = "Outbox owns truncated private file opens."
+owner = "private-io-leaves-shared"
+deletes = "private-io-leaves-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/policy_state/store.rs"]
+sequences = [["OpenOptions :: new", ". truncate"]]
+
+[[donor]]
+key = "policy-parent-sync"
+summary = "Policy publication uses the outbox directory sync."
+owner = "private-io-leaves-shared"
+deletes = "private-io-leaves-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/policy_state/store.rs"]
+sequences = [[". sync_all ("]]
+
+[[donor]]
+key = "grant-parent-sync"
+summary = "Grant publication uses the outbox directory sync."
+owner = "private-io-leaves-shared"
+deletes = "private-io-leaves-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/toolset_grant.rs"]
+sequences = [[". sync_all ("]]
+
+[[donor]]
+key = "mpp-parent-sync"
+summary = "MPP publication uses the outbox directory sync."
+owner = "private-io-leaves-shared"
+deletes = "private-io-leaves-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mpp/src/store.rs"]
+sequences = [[". sync_all ("]]
+
+[[donor]]
+key = "sidecar-parent-sync"
+summary = "Sidecar publication uses the outbox directory sync."
+owner = "private-io-leaves-shared"
+deletes = "private-io-leaves-shared"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/audit_log/rotation.rs"]
+sequences = [[". sync_all ("]]
+
+[[donor]]
+key = "client-data-origin"
+summary = "Core owns client-data origin context matching."
+owner = "remote-origin-context"
+deletes = "remote-origin-context"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/webauthn.rs", "crates/stellar-agent-approval-remote/src/verify.rs"]
+single = "ClientDataOrigin"
+
 [[donor]]
 key = "authorization-representation"
 summary = "Sealed chain and use authorization storage and observations."

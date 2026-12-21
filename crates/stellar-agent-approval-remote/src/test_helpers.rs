@@ -96,6 +96,7 @@ impl SoftwareAuthenticator {
     /// `flags` is the raw `authenticatorData` flags byte — pass
     /// `FLAG_UP | FLAG_UV` for a normal assertion, or omit `FLAG_UV` to
     /// produce a UV-absent adversarial assertion.
+    /// `client_data_members` replaces or adds members before signing.
     ///
     /// # Panics
     ///
@@ -110,12 +111,19 @@ impl SoftwareAuthenticator {
         origin: &str,
         flags: u8,
         sign_count: u32,
+        client_data_members: &[(&str, serde_json::Value)],
     ) -> AssertionWire {
         let challenge_b64 = URL_SAFE_NO_PAD.encode(challenge);
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}","crossOrigin":false}}"#
-        )
-        .into_bytes();
+        let mut client_data = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": origin,
+            "crossOrigin": false,
+        });
+        for (name, value) in client_data_members {
+            client_data[*name] = value.clone();
+        }
+        let client_data_json = client_data.to_string().into_bytes();
 
         let mut authenticator_data =
             vec![0u8; stellar_agent_core::approval::webauthn::AUTH_DATA_MIN_BYTES];
@@ -161,7 +169,7 @@ impl SoftwareAuthenticator {
         origin: &str,
         sign_count: u32,
     ) -> AssertionWire {
-        self.sign_assertion(challenge, rp_id, origin, FLAG_UP | FLAG_UV, sign_count)
+        self.sign_assertion(challenge, rp_id, origin, FLAG_UP | FLAG_UV, sign_count, &[])
     }
 }
 

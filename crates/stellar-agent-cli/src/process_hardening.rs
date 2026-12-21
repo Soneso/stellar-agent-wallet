@@ -54,23 +54,8 @@ pub(crate) struct HardeningError {
 #[cfg(target_os = "linux")]
 pub(crate) fn harden_process() -> Result<(), HardeningError> {
     stellar_agent_core::test_trace::record("hardening");
-    let disabled: libc::c_ulong = 0;
-    let unused: libc::c_ulong = 0;
-    // SAFETY: prctl(2) with PR_SET_DUMPABLE changes only the process's own
-    // dumpable attribute in the kernel. The second argument is the new value
-    // (0, non-dumpable); the remaining three are unused by this option and
-    // passed as zero, as the kernel ABI requires. No pointer is passed, so no
-    // memory is read or written through the arguments. The return value is
-    // checked and a failure stops the command.
-    #[allow(unsafe_code, reason = "raw prctl syscall; see the SAFETY comment")]
-    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, disabled, unused, unused, unused) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(HardeningError {
-            errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-        })
-    }
+    stellar_agent_mcp::entry::set_process_flag(stellar_agent_mcp::entry::ProcessFlag::NonDumpable)
+        .map_err(|errno| HardeningError { errno })
 }
 
 /// Marks the process non-dumpable on Linux; on this target there is no such

@@ -14,7 +14,7 @@
 //! therefore checks `clientDataJSON.origin` itself, against the exact expected
 //! origin string the caller supplies (constructed once at server startup by
 //! `crate::remote_origin::expected_https_origin`, never derived from a request
-//! header).
+//! header). A cross-origin ceremony and any top origin are refused.
 //!
 //! # Error indistinguishability
 //!
@@ -32,7 +32,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::approval::webauthn::{
-    SIGN_COUNT_RANGE, normalize_der_to_compact_low_s, pre_verify_assertion,
+    ClientDataOrigin, SIGN_COUNT_RANGE, normalize_der_to_compact_low_s, pre_verify_assertion,
 };
 
 use crate::wire::AssertionWire;
@@ -50,15 +50,6 @@ pub(super) struct VerifiedAssertion {
 #[derive(Debug, thiserror::Error)]
 #[error("webauthn assertion invalid")]
 pub(super) struct VerifyAssertionError;
-
-/// The `origin` field of a `clientDataJSON` object, the only field this
-/// module reads out of it beyond what `pre_verify_assertion` already parses.
-#[derive(serde::Deserialize)]
-struct ClientDataOrigin {
-    /// The origin the browser embedded in `clientDataJSON` when producing
-    /// this assertion.
-    origin: String,
-}
 
 /// Decodes, normalises, and verifies `wire` against `challenge`, `rp_id`,
 /// `pubkey_uncompressed`, and `expected_origin`.
@@ -91,7 +82,7 @@ pub(super) fn verify_wire_assertion(
 
     let client_data: ClientDataOrigin =
         serde_json::from_slice(&client_data_json).map_err(|_| VerifyAssertionError)?;
-    if client_data.origin != expected_origin {
+    if !client_data.matches(expected_origin) {
         return Err(VerifyAssertionError);
     }
 

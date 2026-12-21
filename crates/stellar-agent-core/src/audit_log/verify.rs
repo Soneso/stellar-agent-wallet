@@ -1735,7 +1735,11 @@ pub(super) fn read_small_regular_file(
 
 /// Reads `reader` to its end when it yields at most `cap` bytes, and returns
 /// `None` after reading `cap + 1` bytes otherwise.
-fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+///
+/// # Errors
+///
+/// Returns an error from the underlying reader.
+pub fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= cap).then_some(bytes))

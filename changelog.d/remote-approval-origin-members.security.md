@@ -1,0 +1,1 @@
+- Remote approval refuses a passkey assertion whose client data marks a cross-origin ceremony or names a top origin, as local approval does.

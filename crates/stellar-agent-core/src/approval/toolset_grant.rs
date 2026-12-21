@@ -708,17 +708,7 @@ impl ToolsetGrantStore {
         tmp.persist(&self.path)
             .map_err(|e| ApprovalError::from_io(e.error))?;
 
-        // fsync parent directory to commit the directory entry. Opening a
-        // directory path via `std::fs::File::open` requires
-        // `FILE_FLAG_BACKUP_SEMANTICS` on Windows (which the stable API does
-        // not set) and fails with `ERROR_ACCESS_DENIED`; POSIX has no such
-        // restriction. Skip on non-Unix: NTFS journals directory-entry
-        // metadata itself, and a crash losing the last grant write only means
-        // the operator re-approves the first-invoke gate once more.
-        #[cfg(unix)]
-        fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(ApprovalError::from_io)?;
+        crate::audit_log::outbox::sync_parent_dir(&self.path).map_err(ApprovalError::from_io)?;
 
         Ok(())
     }
