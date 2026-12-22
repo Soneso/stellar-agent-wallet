@@ -28,9 +28,10 @@
 //!    confirms the caller's amounts vectors match.
 //!
 //! The dispatch site (MCP/CLI) builds the RICH `VaultOperationPreview` (role
-//! disclosure, Blend-strategy detection) from its own gate run, which may
-//! happen before `submit` is called. The REFUSALS (upgradable, pin, counts)
-//! are enforced here in submit, not delegated to the dispatch site.
+//! disclosure, Blend-strategy detection) from its own gate run before it calls
+//! `submit`. `submit` runs the gate again, because the vault can change between
+//! that preview and the signature. The REFUSALS (upgradable,
+//! pin, counts) are enforced here in submit, not delegated to the dispatch site.
 //!
 //! # Signed invocation tree
 //!
@@ -62,12 +63,16 @@ use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
 use stellar_agent_defi::dispatch::SubmitWitness;
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
+use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_smart_account::submit::{
     DeclaredSubInvocations, DeclaredTransfer, SubmitInvokeArgs, submit_signed_invoke,
 };
 
 use crate::abi::{VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet};
-use crate::scval::{args_to_vecm, encode_vault_deposit_args, encode_vault_withdraw_args};
+use crate::scval::{
+    VaultScValError, args_to_vecm, encode_c_strkey_address, encode_vault_deposit_args,
+    encode_vault_withdraw_args,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -120,8 +125,8 @@ impl DefiAdapter for DefindexVaultAdapter {
 
     /// Produces a minimal [`DefiPreview`] from `VaultDepositArgs` or `VaultWithdrawArgs`.
     ///
-    /// This is a structural-validation-only preview; it does NOT fetch on-chain
-    /// data (roles, assets, Blend detection).  The rich `VaultOperationPreview`
+    /// This preview checks the arguments, the source address and the mainnet
+    /// refusal. It does NOT fetch on-chain data (roles, assets, Blend detection).  The rich `VaultOperationPreview`
     /// with roles, Blend-strategy disclosure, and management mode is built at
     /// the dispatch site (MCP/CLI) and its `summary()` is included in the submit
     /// response.  The REFUSALS (pin, upgradable, asset-count) are enforced
@@ -132,6 +137,10 @@ impl DefiAdapter for DefindexVaultAdapter {
     /// Returns [`DefiAdapterError::InvalidArguments`] when:
     /// - `args` cannot be downcast to `VaultDepositArgs` or `VaultWithdrawArgs`.
     /// - Structural validation of the args fails.
+    /// - `from_address` is not a C-strkey.
+    ///
+    /// Returns [`DefiAdapterError::MainnetWriteForbidden`] for a mainnet
+    /// passphrase or a mainnet-pattern endpoint.
     async fn preview(
         &self,
         args: &(dyn Any + Send + Sync),
@@ -157,7 +166,10 @@ impl DefiAdapter for DefindexVaultAdapter {
     /// # Submit flow
     ///
     /// 1. Downcast `args` to `VaultDepositArgs` or `VaultWithdrawArgs`.
-    /// 2. Validate structural constraints.
+    /// 2. Refuse a context without a submission recorder, validate structural
+    ///    constraints, and refuse a context without a signer, a passphrase or a
+    ///    chain id. Then refuse an invalid source address, and a mainnet passphrase
+    ///    or endpoint. No request is sent before step 3.
     /// 3. Run the ordered trust gate (fail-closed, in order):
     ///    a. PIN-VERIFY vault WASM hash.
     ///    b. Read `DataKey::Upgradable` flag.
@@ -174,7 +186,10 @@ impl DefiAdapter for DefindexVaultAdapter {
     ///
     /// Returns [`DefiAdapterError`] when:
     /// - Downcast fails.
-    /// - Submit context fields absent.
+    /// - Submit context fields absent, including the recorder.
+    /// - `from_address` is not a C-strkey.
+    /// - The passphrase or the endpoint is mainnet
+    ///   ([`DefiAdapterError::MainnetWriteForbidden`]).
     /// - Any ordered-gate step fails (pin, upgradable refusal, asset count mismatch).
     /// - ScVal encoding fails.
     /// - `submit_signed_invoke` returns an error.
@@ -218,6 +233,7 @@ impl DefindexVaultAdapter {
             .map_err(|e| DefiAdapterError::InvalidArguments {
                 reason: format!("deposit args invalid: {e}"),
             })?;
+        refuse_target(&deposit_args.from_address, ctx)?;
 
         // Built from the caller arguments and contract pin alone.
         let network = ctx.pin.network.clone();
@@ -246,6 +262,7 @@ impl DefindexVaultAdapter {
             .map_err(|e| DefiAdapterError::InvalidArguments {
                 reason: format!("withdraw args invalid: {e}"),
             })?;
+        refuse_target(&withdraw_args.from_address, ctx)?;
 
         let network = ctx.pin.network.clone();
         let vault_redacted = ctx.pin.redacted_address();
@@ -403,7 +420,7 @@ impl DefindexVaultAdapter {
                         &request_id,
                     );
                 }
-                Err(map_submit_invoke_error(&e))
+                Err(DefiAdapterError::from(&e))
             }
         }
     }
@@ -425,6 +442,7 @@ impl DefindexVaultAdapter {
 
         // ── Step 2: Extract submit context ───────────────────────────────────
         let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
+        refuse_target(&deposit_args.from_address, ctx)?;
 
         // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
         let vault_assets = Self::run_ordered_trust_gate(
@@ -455,11 +473,8 @@ impl DefindexVaultAdapter {
                 }
             })?;
 
-        let deposit_scvals = encode_vault_deposit_args(deposit_args).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("ScVal encoding failed: {e}"),
-            }
-        })?;
+        let deposit_scvals =
+            encode_vault_deposit_args(deposit_args).map_err(|e| encoding_failed(&e))?;
 
         let invoke_args =
             build_invoke_contract_args(&vault_sc_addr, DEFINDEX_DEPOSIT_FN, deposit_scvals)?;
@@ -512,6 +527,7 @@ impl DefindexVaultAdapter {
 
         // ── Step 2: Extract submit context ───────────────────────────────────
         let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
+        refuse_target(&withdraw_args.from_address, ctx)?;
 
         // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
         let vault_assets = Self::run_ordered_trust_gate(
@@ -542,11 +558,8 @@ impl DefindexVaultAdapter {
                 }
             })?;
 
-        let withdraw_scvals = encode_vault_withdraw_args(withdraw_args).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("ScVal encoding failed: {e}"),
-            }
-        })?;
+        let withdraw_scvals =
+            encode_vault_withdraw_args(withdraw_args).map_err(|e| encoding_failed(&e))?;
 
         let invoke_args =
             build_invoke_contract_args(&vault_sc_addr, DEFINDEX_WITHDRAW_FN, withdraw_scvals)?;
@@ -583,7 +596,7 @@ fn require_recorder<'a>(
     ctx: &'a DefiAdapterCtx<'_>,
 ) -> Result<&'a dyn stellar_agent_network::SubmissionRecorder, DefiAdapterError> {
     ctx.submission_recorder.ok_or_else(|| {
-        map_submit_invoke_error(
+        DefiAdapterError::from(
             &stellar_agent_smart_account::SaError::IntentRecordUnavailable {
                 class: "missing_recorder",
             },
@@ -622,6 +635,24 @@ fn extract_submit_ctx<'a>(
         .timeout
         .unwrap_or_else(|| std::time::Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS));
     Ok((signer, network_passphrase, chain_id, timeout))
+}
+
+/// Refuses an invalid source address, then a mainnet passphrase or endpoint.
+///
+/// The function sends no request.
+fn refuse_target(from_address: &str, ctx: &DefiAdapterCtx<'_>) -> Result<(), DefiAdapterError> {
+    encode_c_strkey_address(from_address).map_err(|e| encoding_failed(&e))?;
+    refuse_mainnet_write(
+        ctx.network_passphrase.unwrap_or_default(),
+        ctx.primary_rpc.url(),
+    )
+    .map_err(|_| DefiAdapterError::MainnetWriteForbidden)
+}
+
+fn encoding_failed(error: &VaultScValError) -> DefiAdapterError {
+    DefiAdapterError::InvalidArguments {
+        reason: format!("ScVal encoding failed: {error}"),
+    }
 }
 
 /// The sub-invocations a deposit authorizes under the vault call.
@@ -674,57 +705,6 @@ fn build_invoke_contract_args(
     })
 }
 
-/// Maps a `submit_signed_invoke` failure into the adapter error surface.
-///
-/// A submission whose outcome is unknown keeps its own wire code and its
-/// identifiers, so the caller reconciles a transaction hash instead of
-/// rebuilding and re-submitting. A policy refusal keeps the criterion's own
-/// code, so the caller reads a refused cap rather than an endpoint failure.
-/// A mainnet refusal keeps the canonical `network.mainnet_write_forbidden`
-/// code. Total-budget epoch, intent, and ledger witness refusals keep their
-/// own wire codes and carry no transaction, because nothing was signed. Every
-/// other failure is reported as a network failure, which moved nothing.
-fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> DefiAdapterError {
-    match error {
-        stellar_agent_smart_account::SaError::MainnetWriteForbidden => {
-            DefiAdapterError::MainnetWriteForbidden
-        }
-        stellar_agent_smart_account::SaError::PolicyDenied { reason } => {
-            DefiAdapterError::PolicyDenied {
-                reason: reason.clone(),
-            }
-        }
-        stellar_agent_smart_account::SaError::SubmissionUnresolved {
-            kind,
-            message,
-            tx_hash,
-            envelope_hash,
-            timeout_seconds,
-        } => DefiAdapterError::SubmissionUnresolved {
-            wire_code: kind.wire_code(),
-            message: message.clone(),
-            tx_hash: tx_hash.clone(),
-            envelope_hash: envelope_hash.clone(),
-            timeout_seconds: *timeout_seconds,
-        },
-        refusal @ (stellar_agent_smart_account::SaError::TotalEpochUnavailable { .. }
-        | stellar_agent_smart_account::SaError::TotalEpochStale
-        | stellar_agent_smart_account::SaError::TotalEpochRetired
-        | stellar_agent_smart_account::SaError::IntentRecordUnavailable { .. }
-        | stellar_agent_smart_account::SaError::IntentBindingMismatch { .. }
-        | stellar_agent_smart_account::SaError::LedgerWitnessUnavailable { .. }
-        | stellar_agent_smart_account::SaError::LedgerWitnessMismatch { .. }) => {
-            DefiAdapterError::SigningRefusal {
-                wire_code: refusal.wire_code(),
-                message: refusal.to_string(),
-            }
-        }
-        other => DefiAdapterError::Network {
-            reason: format!("submit_signed_invoke failed: {other}"),
-        },
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -773,103 +753,6 @@ mod tests {
         }
     }
 
-    /// A refusal the spending window decided reaches the adapter surface as a
-    /// policy denial, not as a network failure that moved nothing.
-    #[test]
-    fn a_policy_refusal_keeps_its_code_through_the_adapter_mapping() {
-        let error = stellar_agent_smart_account::SaError::PolicyDenied {
-            reason: Box::new(
-                stellar_agent_core::policy::DenyReason::PerPeriodCapExceeded {
-                    asset: "native".to_owned(),
-                    window: "1d".to_owned(),
-                    max_stroops: 1_000,
-                    attempted_stroops: 600,
-                    period_used_stroops: 600,
-                },
-            ),
-        };
-        match map_submit_invoke_error(&error) {
-            DefiAdapterError::PolicyDenied { reason } => {
-                assert_eq!(reason.wire_code(), "policy.deny.per_period_cap_exceeded");
-            }
-            other => panic!("expected a typed policy denial, got {other:?}"),
-        }
-    }
-
-    /// Every other submit failure is still reported as a network failure.
-    #[test]
-    fn every_other_submit_failure_is_still_a_network_failure() {
-        let error = stellar_agent_smart_account::SaError::DeploymentFailed {
-            phase: "submit",
-            redacted_reason: "endpoint refused the bytes".to_owned(),
-        };
-        assert!(
-            matches!(
-                map_submit_invoke_error(&error),
-                DefiAdapterError::Network { .. }
-            ),
-            "a failure that moved nothing is a network failure"
-        );
-    }
-
-    /// A witness refusal keeps its wire code and reads as no network failure.
-    #[test]
-    fn a_witness_refusal_keeps_its_wire_code_through_the_adapter_mapping() {
-        for (error, code) in [
-            (
-                stellar_agent_smart_account::SaError::IntentBindingMismatch { field: "signers" },
-                "submission.intent_binding_mismatch",
-            ),
-            (
-                stellar_agent_smart_account::SaError::IntentRecordUnavailable {
-                    class: "missing_recorder",
-                },
-                "submission.intent_record_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::LedgerWitnessUnavailable { reason: "fixed" },
-                "smart_account.ledger_witness_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::LedgerWitnessMismatch { reason: "fixed" },
-                "simulation.divergence.ledger_skew",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochUnavailable {
-                    detail: "missing state".to_owned(),
-                },
-                "policy.total_epoch_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochStale,
-                "policy.total_epoch_stale",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochRetired,
-                "policy.total_epoch_retired",
-            ),
-        ] {
-            match map_submit_invoke_error(&error) {
-                DefiAdapterError::SigningRefusal { wire_code, message } => {
-                    assert_eq!(wire_code, code);
-                    assert_eq!(message, error.to_string());
-                }
-                other => panic!("expected a signing refusal, got {other:?}"),
-            }
-        }
-    }
-
-    /// A mainnet refusal keeps its own variant through the adapter mapping.
-    #[test]
-    fn a_mainnet_refusal_keeps_its_variant_through_the_adapter_mapping() {
-        let error = stellar_agent_smart_account::SaError::MainnetWriteForbidden;
-        let mapped = map_submit_invoke_error(&error);
-        assert!(
-            matches!(mapped, DefiAdapterError::MainnetWriteForbidden),
-            "a mainnet refusal must not read as a network failure; got {mapped:?}"
-        );
-    }
-
     fn test_pin() -> DefiContractPin {
         DefiContractPin::new(
             "defindex",
@@ -904,6 +787,130 @@ mod tests {
             min_amounts_out: vec![4_500_000i128],
             from_address: "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD".to_owned(),
             override_upgradable: false,
+        }
+    }
+
+    /// Every refusal the wallet can decide alone leaves the endpoint untouched,
+    /// in the preview and in the submission. Each case names both texts.
+    #[tokio::test]
+    async fn a_refusal_the_wallet_decides_alone_precedes_the_first_request() {
+        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+
+        const TESTNET: Option<&str> = Some(TESTNET_PASSPHRASE);
+        const MAINNET: [&str; 2] = ["this mainnet write is structurally refused"; 2];
+        const SOURCE: [&str; 2] = ["invalid adapter arguments: ScVal encoding failed: invalid \
+                                    address (not a C-strkey): ";
+            2];
+        const DEPOSIT: [&str; 2] = ["invalid adapter arguments: deposit args invalid"; 2];
+        const WITHDRAW: [&str; 2] = ["invalid adapter arguments: withdraw args invalid"; 2];
+        const G_STRKEY: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        type Case = (
+            Box<dyn Any + Send + Sync>,
+            Option<&'static str>,
+            &'static str,
+            [&'static str; 2],
+        );
+        let deposit = |edit: fn(&mut VaultDepositArgs)| {
+            let mut args = deposit_args();
+            edit(&mut args);
+            Box::new(args) as Box<dyn Any + Send + Sync>
+        };
+        let withdraw = |edit: fn(&mut VaultWithdrawArgs)| {
+            let mut args = withdraw_args();
+            edit(&mut args);
+            Box::new(args) as Box<dyn Any + Send + Sync>
+        };
+        let cases: [Case; 12] = [
+            (deposit(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
+            (withdraw(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
+            (deposit(|_| {}), TESTNET, "/pubnet", MAINNET),
+            (withdraw(|_| {}), TESTNET, "/pubnet", MAINNET),
+            (
+                deposit(|_| {}),
+                None,
+                "/pubnet",
+                [
+                    MAINNET[0],
+                    "invalid adapter arguments: submit ctx missing network_passphrase",
+                ],
+            ),
+            (
+                deposit(|args| args.from_address = G_STRKEY.to_owned()),
+                TESTNET,
+                "",
+                SOURCE,
+            ),
+            (
+                withdraw(|args| args.from_address = G_STRKEY.to_owned()),
+                TESTNET,
+                "",
+                SOURCE,
+            ),
+            // With both faults, the source address is reported.
+            (
+                deposit(|args| args.from_address = G_STRKEY.to_owned()),
+                Some(MAINNET_PASSPHRASE),
+                "",
+                SOURCE,
+            ),
+            (
+                deposit(|args| args.amounts_desired.clear()),
+                TESTNET,
+                "",
+                DEPOSIT,
+            ),
+            (
+                deposit(|args| args.amounts_min.clear()),
+                TESTNET,
+                "",
+                DEPOSIT,
+            ),
+            (
+                withdraw(|args| args.withdraw_shares = 0),
+                TESTNET,
+                "",
+                WITHDRAW,
+            ),
+            (
+                withdraw(|args| args.min_amounts_out.clear()),
+                TESTNET,
+                "",
+                WITHDRAW,
+            ),
+        ];
+
+        let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
+        let pin = test_pin();
+        for (args, passphrase, url_suffix, texts) in cases {
+            let url = format!("{}{url_suffix}", endpoint.https_uri());
+            let rpc = StellarRpcClient::new(&url).unwrap();
+            let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+                &pin,
+                &rpc,
+                Some(&signer),
+                passphrase,
+                Some("stellar:testnet"),
+                None,
+                None,
+            );
+            ctx.submission_recorder =
+                Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
+
+            let adapter = DefindexVaultAdapter::new();
+            let Ok(GateOutcome::Allow(witness)) = dispatch_gate("vault", "early-refusal") else {
+                panic!("the vault verb is registered")
+            };
+            let refusals = [
+                adapter.preview(args.as_ref(), &ctx).await.map(drop),
+                adapter.submit(args.as_ref(), &ctx, witness).await,
+            ];
+            for (refused, text) in refusals.into_iter().zip(texts) {
+                let refusal = refused.unwrap_err().to_string();
+                assert!(refusal.starts_with(text), "{refusal}");
+            }
+            assert_eq!(endpoint.accepted().unwrap(), 0, "no request: {texts:?}");
         }
     }
 

@@ -5,23 +5,23 @@
 //! Implements `stellar_agent_defi::adapter::DefiAdapter` for the Soroswap
 //! ROUTER-DIRECT swap path, exposing the `trade` verb through the dispatch seam.
 //!
-//! The adapter:
+//! Preview and submit both start with these steps, which send no request:
 //!
-//! 1. Validates [`TradeArgs`] (fail-closed percent-string, deadline, path-length,
-//!    amount-positive checks).
-//! 2. Canonicalises token addresses to SEP-41/SAC C-strkeys (BEFORE all policy
-//!    checks).
-//! 3. Checks the venue allowlist (Soroswap-only; fail-closed).
-//! 4. Pin-verifies the router WASM FIRST, before any on-chain state read
-//!    (ordered trust gate).
-//! 5. Fetches the on-chain quote via `router_get_amounts_out` and builds a typed
-//!    [`SwapPreview`](crate::preview::SwapPreview).
-//! 6. On submit, re-verifies the slippage immediately before signing,
-//!    then executes the swap via
-//!    `submit_signed_invoke` (ROUTER-DIRECT, single-auth-context path).
-//! 7. Applies the multi-auth-entry guard: after simulate and before
-//!    signing, counts wallet-credentialled root auth entries; refuses unless
-//!    count == 1.
+//! 1. Validate [`TradeArgs`] (source, amounts, path length, deadline).
+//! 2. Canonicalise token addresses to SEP-41/SAC C-strkeys.
+//! 3. Check the venue allowlist (Soroswap only), then refuse a mainnet
+//!    passphrase or endpoint.
+//!
+//! Preview then fetches the on-chain quote and builds a typed
+//! [`SwapPreview`](crate::preview::SwapPreview). It does not verify the router pin.
+//!
+//! Submit continues with the ordered trust gate:
+//!
+//! 4. Refuse a missing signer, passphrase or chain id, without a request.
+//! 5. Pin-verify the router WASM, before any other on-chain read.
+//! 6. Re-verify the slippage against a new quote.
+//! 7. Simulate the swap and refuse unless exactly 1 root auth entry is the wallet's.
+//! 8. Sign and send via `submit_signed_invoke` (ROUTER-DIRECT).
 //!
 //! # ROUTER-DIRECT submit pattern
 //!
@@ -37,13 +37,14 @@
 //! `.auth_rule_ids(&[ContextRuleId::new(0)])`, where `0` is the OZ bootstrap
 //! rule installed at deploy time.
 //!
-//! # Ordered trust gate (load-bearing invariant)
+//! # Ordered trust gate of submit (load-bearing invariant)
 //!
 //! ```text
 //! 1. check_venue_allowed(router, network)?         // venue allowlist
-//! 2. verify_soroswap_router_wasm(network, ...)?    // pin-verify FIRST
-//! 3. reverify_slippage(...)?                       // on-chain re-fetch
-//! 4. submit_signed_invoke(router, fn, args)        // swap execution (ROUTER-DIRECT)
+//! 2. refuse_mainnet_write(passphrase, url)?        // before the first request
+//! 3. verify_soroswap_router_wasm(network, ...)?    // pin-verify FIRST
+//! 4. reverify_slippage(...)?                       // on-chain re-fetch
+//! 5. submit_signed_invoke(router, fn, args)        // swap execution (ROUTER-DIRECT)
 //! ```
 //!
 //! Enforced by `?`-early-return sequencing.
@@ -68,6 +69,7 @@ use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError,
 
 use stellar_agent_defi::dispatch::SubmitWitness;
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
+use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_smart_account::submit::{
     DeclaredSubInvocations, DeclaredTransfer, SubmitInvokeArgs, submit_signed_invoke,
 };
@@ -133,9 +135,11 @@ impl DefiAdapter for DexSwapAdapter {
     /// # Preview flow
     ///
     /// 1. Fail-closed downcast to [`TradeArgs`].
-    /// 2. Validate `amount_in > 0`, `amount_out_min >= 0`, path length, deadline.
+    /// 2. Validate the source, `amount_in > 0`, `amount_out_min >= 0`, the path
+    ///    length and the deadline.
     /// 3. Canonicalise token path to SEP-41/SAC addresses.
-    /// 4. Check venue allowlist (Soroswap router for network).
+    /// 4. Refuse an unsupported network, a router outside the venue allowlist,
+    ///    and a mainnet passphrase or endpoint.
     /// 5. Resolve deadline (default `now + DEFAULT_DEADLINE_OFFSET_SECS`).
     /// 6. Fetch on-chain quote via `router_get_amounts_out` to populate
     ///    `expected_out` in the preview (route + expected-output disclosure).
@@ -143,7 +147,9 @@ impl DefiAdapter for DexSwapAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] on validation or canonicalisation failure.
+    /// Returns [`DefiAdapterError`] when one of the steps 1 to 5 refuses. No
+    /// request has been sent at that point. `submit` runs steps 2 to 5 as well
+    /// and refuses with the same error.
     /// A quote-fetch failure is non-fatal at preview time (the preview is
     /// returned with `expected_out: None`); the pre-sign re-verify gate in
     /// `submit` is the fail-closed enforcement point.
@@ -159,46 +165,7 @@ impl DefiAdapter for DexSwapAdapter {
             })?
             .clone();
 
-        // ── Validate args ───────────────────────────────────────────────────
-        validate_trade_args(&trade_args)?;
-
-        // ── Resolve network + passphrase ─────────────────────────────────────
-        // SAC canonicalisation derives contract ids from the network PASSPHRASE
-        // (not the CAIP-2 id); prefer the submit-context passphrase and otherwise
-        // map the CAIP-2 chain id to its canonical passphrase.  Using the CAIP-2
-        // id here would derive a different SAC than submit() does.
-        let chain_id = ctx.chain_id.unwrap_or(&ctx.pin.network);
-        let network_passphrase = match ctx.network_passphrase {
-            Some(p) => p,
-            None => passphrase_for_network(chain_id).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("network not recognised for Soroswap: {e}"),
-                }
-            })?,
-        };
-
-        // ── Canonicalise path (runs BEFORE any policy/allowlist/path-build) ─
-        let canonical_path =
-            canonicalise_path(&trade_args.path, network_passphrase).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("token canonicalisation failed: {e}"),
-                }
-            })?;
-
-        // ── Venue allowlist check ────────────────────────────────────────────
-        let (router_address, _) = pinned_router_for_network(chain_id).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("network not recognised for Soroswap: {e}"),
-            }
-        })?;
-        check_venue_allowed(router_address, chain_id).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("venue allowlist check failed: {e}"),
-            }
-        })?;
-
-        // ── Resolve deadline ─────────────────────────────────────────────────
-        let resolved_deadline = resolve_deadline(&trade_args);
+        let trade = prepare_trade(&trade_args, ctx)?;
 
         // ── Fetch on-chain quote for expected-output disclosure ──────────────
         // Non-fatal at preview time: a quote failure is surfaced as
@@ -206,11 +173,11 @@ impl DefiAdapter for DexSwapAdapter {
         // re-verify gate in `submit` is the enforcement point.
         // Pin-verify is intentionally skipped at preview time (submit-only).
         let expected_out = fetch_quote(
-            router_address,
+            trade.router_address,
             trade_args.amount_in,
-            &canonical_path,
+            &trade.canonical_path,
             ctx.primary_rpc.url(),
-            network_passphrase,
+            trade.network_passphrase,
         )
         .await
         .ok()
@@ -219,10 +186,10 @@ impl DefiAdapter for DexSwapAdapter {
         // ── Build preview ────────────────────────────────────────────────────
         let (_, defi_preview) = build_swap_preview(
             &trade_args,
-            router_address,
-            &canonical_path,
-            resolved_deadline,
-            chain_id,
+            trade.router_address,
+            &trade.canonical_path,
+            trade.deadline,
+            trade.chain_id,
             expected_out,
         );
 
@@ -234,12 +201,16 @@ impl DefiAdapter for DexSwapAdapter {
     ///
     /// # Submit flow
     ///
-    /// 1. Fail-closed downcast to [`TradeArgs`].
-    /// 2. Validate args + canonicalise path.
-    /// 3. Venue-allowlist check.
-    /// 4. **Pin-verify router WASM FIRST** (ordered trust gate).
-    /// 5. **Slippage re-verify**: re-fetch on-chain quote.
-    /// 6. Resolve deadline.
+    /// 1. Refuse a context without a submission recorder, then downcast to
+    ///    [`TradeArgs`] (fail-closed).
+    /// 2. Validate the arguments and canonicalise the path.
+    /// 3. Refuse an unsupported network, a router outside the venue allowlist,
+    ///    and a mainnet passphrase or endpoint.
+    /// 4. Resolve the deadline, then refuse a context without a signer, a
+    ///    passphrase or a chain id. No request is sent before step 5. `preview`
+    ///    runs steps 2 to 4 as well, without the context check.
+    /// 5. **Pin-verify router WASM FIRST** (ordered trust gate).
+    /// 6. **Slippage re-verify**: re-fetch on-chain quote.
     /// 7. Encode `ScVal` args for `swap_exact_tokens_for_tokens`.
     /// 8. **Multi-auth-entry guard**: simulate and
     ///    count wallet-credentialled root auth entries (must be exactly 1).
@@ -276,14 +247,17 @@ impl DefiAdapter for DexSwapAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] on any failure.
+    /// Returns [`DefiAdapterError`] on any failure. A mainnet passphrase or
+    /// endpoint returns [`DefiAdapterError::MainnetWriteForbidden`] before the
+    /// first request.
     ///
     /// # Behavior summary
     ///
     /// Encodes an absolute `amount_out_min` (explicit slippage), re-fetches the
     /// on-chain quote before signing, uses a canonicalised path, encodes a
-    /// bounded deadline, checks the venue allowlist before pin-verify, and
-    /// pin-verifies the router WASM FIRST before any state read.
+    /// bounded deadline, checks the venue allowlist and refuses a mainnet target
+    /// before pin-verify, and pin-verifies the router WASM FIRST before any state
+    /// read.
     ///
     /// # Note on `timeBounds.maxTime`
     ///
@@ -297,7 +271,7 @@ impl DefiAdapter for DexSwapAdapter {
         witness: SubmitWitness,
     ) -> Result<(), DefiAdapterError> {
         let recorder = ctx.submission_recorder.ok_or_else(|| {
-            map_submit_invoke_error(
+            DefiAdapterError::from(
                 &stellar_agent_smart_account::SaError::IntentRecordUnavailable {
                     class: "missing_recorder",
                 },
@@ -312,8 +286,12 @@ impl DefiAdapter for DexSwapAdapter {
             })?
             .clone();
 
-        // ── Validate args ─────────────────────────────────────────────────
-        validate_trade_args(&trade_args)?;
+        let PreparedTrade {
+            canonical_path,
+            router_address,
+            deadline,
+            ..
+        } = prepare_trade(&trade_args, ctx)?;
 
         // ── Extract required submit-context fields ────────────────────────
         let signer = ctx
@@ -335,26 +313,6 @@ impl DefiAdapter for DexSwapAdapter {
         let timeout = ctx
             .timeout
             .unwrap_or_else(|| std::time::Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS));
-
-        // ── Canonicalise path (BEFORE allowlist / pin / state read) ──────
-        let canonical_path =
-            canonicalise_path(&trade_args.path, network_passphrase).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("token canonicalisation failed: {e}"),
-                }
-            })?;
-
-        // ── Venue allowlist ───────────────────────────────────────────────
-        let (router_address, _) = pinned_router_for_network(chain_id).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("network not recognised for Soroswap: {e}"),
-            }
-        })?;
-        check_venue_allowed(router_address, chain_id).map_err(|e| {
-            DefiAdapterError::InvalidArguments {
-                reason: format!("venue allowlist check failed: {e}"),
-            }
-        })?;
 
         // ── Pin-verify router WASM FIRST (ordered trust gate) ───────────
         // `?`-early-return: nothing is read from the router until pin passes.
@@ -378,9 +336,6 @@ impl DefiAdapter for DexSwapAdapter {
             reason: format!("slippage re-verify failed: {e}"),
         })?;
 
-        // ── Resolve deadline ──────────────────────────────────────────────
-        let resolved_deadline = resolve_deadline(&trade_args);
-
         // ── Encode ScVal args for swap_exact_tokens_for_tokens ────────────
         // Arg order: [amount_in, amount_out_min, path, to, deadline].
         // Cited: soroswap-core contracts/router/src/lib.rs.
@@ -389,7 +344,7 @@ impl DefiAdapter for DexSwapAdapter {
             trade_args.amount_out_min,
             &canonical_path,
             &trade_args.from_address, // to = from_address (wallet smart-account)
-            resolved_deadline,
+            deadline,
         )
         .map_err(|e| DefiAdapterError::InvalidArguments {
             reason: format!("ScVal encoding failed: {e}"),
@@ -553,63 +508,12 @@ impl DefiAdapter for DexSwapAdapter {
                     &request_id,
                 );
             }
-            return Err(map_submit_invoke_error(&e));
+            return Err(DefiAdapterError::from(&e));
         }
 
         // The recorder wrote the pending row before the send; a reported
         // success writes no further row.
         Ok(())
-    }
-}
-
-/// Maps a `submit_signed_invoke` failure into the adapter error surface.
-///
-/// A submission whose outcome is unknown keeps its own wire code and its
-/// identifiers, so the caller reconciles a transaction hash instead of
-/// rebuilding and re-submitting. A policy refusal keeps the criterion's own
-/// code, so the caller reads a refused cap rather than an endpoint failure.
-/// A mainnet refusal keeps the canonical `network.mainnet_write_forbidden`
-/// code. Total-budget epoch, intent, and ledger witness refusals keep their
-/// own wire codes and carry no transaction, because nothing was signed. Every
-/// other failure is reported as a network failure, which moved nothing.
-fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> DefiAdapterError {
-    match error {
-        stellar_agent_smart_account::SaError::MainnetWriteForbidden => {
-            DefiAdapterError::MainnetWriteForbidden
-        }
-        stellar_agent_smart_account::SaError::PolicyDenied { reason } => {
-            DefiAdapterError::PolicyDenied {
-                reason: reason.clone(),
-            }
-        }
-        stellar_agent_smart_account::SaError::SubmissionUnresolved {
-            kind,
-            message,
-            tx_hash,
-            envelope_hash,
-            timeout_seconds,
-        } => DefiAdapterError::SubmissionUnresolved {
-            wire_code: kind.wire_code(),
-            message: message.clone(),
-            tx_hash: tx_hash.clone(),
-            envelope_hash: envelope_hash.clone(),
-            timeout_seconds: *timeout_seconds,
-        },
-        refusal @ (stellar_agent_smart_account::SaError::TotalEpochUnavailable { .. }
-        | stellar_agent_smart_account::SaError::TotalEpochStale
-        | stellar_agent_smart_account::SaError::TotalEpochRetired
-        | stellar_agent_smart_account::SaError::IntentRecordUnavailable { .. }
-        | stellar_agent_smart_account::SaError::IntentBindingMismatch { .. }
-        | stellar_agent_smart_account::SaError::LedgerWitnessUnavailable { .. }
-        | stellar_agent_smart_account::SaError::LedgerWitnessMismatch { .. }) => {
-            DefiAdapterError::SigningRefusal {
-                wire_code: refusal.wire_code(),
-                message: refusal.to_string(),
-            }
-        }
-        other => DefiAdapterError::Network {
-            reason: format!("submit_signed_invoke failed: {other}"),
-        },
     }
 }
 
@@ -697,19 +601,65 @@ fn validate_trade_args(args: &TradeArgs) -> Result<(), DefiAdapterError> {
     Ok(())
 }
 
-/// Resolves the deadline from [`TradeArgs`].
+/// The values that `preview` and `submit` resolve before the first request.
+struct PreparedTrade<'a> {
+    chain_id: &'a str,
+    network_passphrase: &'a str,
+    canonical_path: Vec<String>,
+    router_address: &'static str,
+    deadline: u64,
+}
+
+/// Validates a trade and resolves its canonical path, router and deadline.
 ///
-/// Returns the caller-supplied deadline if present, or `now + DEFAULT_DEADLINE_OFFSET_SECS`.
-fn resolve_deadline(args: &TradeArgs) -> u64 {
-    if let Some(deadline) = args.deadline {
-        deadline
-    } else {
-        let now = SystemTime::now()
+/// The function sends no request. The chain id and the passphrase come from the
+/// submit context. If the context has none, the pin supplies the chain id and
+/// the chain id determines the passphrase. SAC canonicalisation derives contract
+/// ids from the passphrase, not from the CAIP-2 id, and runs before the venue
+/// check. An omitted deadline becomes `now + DEFAULT_DEADLINE_OFFSET_SECS`.
+fn prepare_trade<'a>(
+    args: &TradeArgs,
+    ctx: &DefiAdapterCtx<'a>,
+) -> Result<PreparedTrade<'a>, DefiAdapterError> {
+    validate_trade_args(args)?;
+
+    let chain_id = ctx.chain_id.unwrap_or(&ctx.pin.network);
+    let unrecognised = |e| DefiAdapterError::InvalidArguments {
+        reason: format!("network not recognised for Soroswap: {e}"),
+    };
+    let network_passphrase = match ctx.network_passphrase {
+        Some(passphrase) => passphrase,
+        None => passphrase_for_network(chain_id).map_err(unrecognised)?,
+    };
+    let canonical_path = canonicalise_path(&args.path, network_passphrase).map_err(|e| {
+        DefiAdapterError::InvalidArguments {
+            reason: format!("token canonicalisation failed: {e}"),
+        }
+    })?;
+
+    let (router_address, _) = pinned_router_for_network(chain_id).map_err(unrecognised)?;
+    check_venue_allowed(router_address, chain_id).map_err(|e| {
+        DefiAdapterError::InvalidArguments {
+            reason: format!("venue allowlist check failed: {e}"),
+        }
+    })?;
+    refuse_mainnet_write(network_passphrase, ctx.primary_rpc.url())
+        .map_err(|_| DefiAdapterError::MainnetWriteForbidden)?;
+
+    let deadline = args.deadline.unwrap_or_else(|| {
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs();
-        now + DEFAULT_DEADLINE_OFFSET_SECS
-    }
+            .as_secs()
+            + DEFAULT_DEADLINE_OFFSET_SECS
+    });
+    Ok(PreparedTrade {
+        chain_id,
+        network_passphrase,
+        canonical_path,
+        router_address,
+        deadline,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -772,102 +722,16 @@ mod tests {
         ));
     }
 
-    /// A refusal the spending window decided reaches the adapter surface as a
-    /// policy denial, not as a network failure that moved nothing.
-    #[test]
-    fn a_policy_refusal_keeps_its_code_through_the_adapter_mapping() {
-        let error = stellar_agent_smart_account::SaError::PolicyDenied {
-            reason: Box::new(
-                stellar_agent_core::policy::DenyReason::PerPeriodCapExceeded {
-                    asset: "native".to_owned(),
-                    window: "1d".to_owned(),
-                    max_stroops: 1_000,
-                    attempted_stroops: 600,
-                    period_used_stroops: 600,
-                },
-            ),
-        };
-        let mapped = map_submit_invoke_error(&error);
-        match mapped {
-            DefiAdapterError::PolicyDenied { reason } => {
-                assert_eq!(reason.wire_code(), "policy.deny.per_period_cap_exceeded");
-            }
-            other => panic!("expected a typed policy denial, got {other:?}"),
-        }
-    }
-
-    /// Every other submit failure is still reported as a network failure.
-    #[test]
-    fn every_other_submit_failure_is_still_a_network_failure() {
-        let error = stellar_agent_smart_account::SaError::DeploymentFailed {
-            phase: "submit",
-            redacted_reason: "endpoint refused the bytes".to_owned(),
-        };
-        assert!(
-            matches!(
-                map_submit_invoke_error(&error),
-                DefiAdapterError::Network { .. }
-            ),
-            "a failure that moved nothing is a network failure"
-        );
-    }
-
-    /// A witness refusal keeps its wire code and reads as no network failure.
-    #[test]
-    fn a_witness_refusal_keeps_its_wire_code_through_the_adapter_mapping() {
-        for (error, code) in [
-            (
-                stellar_agent_smart_account::SaError::IntentBindingMismatch { field: "signers" },
-                "submission.intent_binding_mismatch",
-            ),
-            (
-                stellar_agent_smart_account::SaError::IntentRecordUnavailable {
-                    class: "missing_recorder",
-                },
-                "submission.intent_record_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::LedgerWitnessUnavailable { reason: "fixed" },
-                "smart_account.ledger_witness_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::LedgerWitnessMismatch { reason: "fixed" },
-                "simulation.divergence.ledger_skew",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochUnavailable {
-                    detail: "missing state".to_owned(),
-                },
-                "policy.total_epoch_unavailable",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochStale,
-                "policy.total_epoch_stale",
-            ),
-            (
-                stellar_agent_smart_account::SaError::TotalEpochRetired,
-                "policy.total_epoch_retired",
-            ),
-        ] {
-            match map_submit_invoke_error(&error) {
-                DefiAdapterError::SigningRefusal { wire_code, message } => {
-                    assert_eq!(wire_code, code);
-                    assert_eq!(message, error.to_string());
-                }
-                other => panic!("expected a signing refusal, got {other:?}"),
-            }
-        }
-    }
-
-    /// A mainnet refusal keeps its own variant through the adapter mapping.
-    #[test]
-    fn a_mainnet_refusal_keeps_its_variant_through_the_adapter_mapping() {
-        let error = stellar_agent_smart_account::SaError::MainnetWriteForbidden;
-        let mapped = map_submit_invoke_error(&error);
-        assert!(
-            matches!(mapped, DefiAdapterError::MainnetWriteForbidden),
-            "a mainnet refusal must not read as a network failure; got {mapped:?}"
-        );
+    fn test_pin(chain_id: &str) -> stellar_agent_defi::pins::DefiContractPin {
+        stellar_agent_defi::pins::DefiContractPin::new(
+            "soroswap",
+            "v1",
+            "default",
+            chain_id,
+            crate::pins::SOROSWAP_ROUTER_ADDRESS_TESTNET,
+            crate::pins::SOROSWAP_ROUTER_WASM_HASH_TESTNET,
+            "soroswap-router",
+        )
     }
 
     fn make_valid_trade_args() -> TradeArgs {
@@ -909,144 +773,145 @@ mod tests {
     }
 
     #[test]
-    fn validate_trade_args_zero_amount_in_refused() {
-        let mut args = make_valid_trade_args();
-        args.amount_in = 0;
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
-            ),
-            "zero amount_in must be refused"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_negative_amount_in_refused() {
-        let mut args = make_valid_trade_args();
-        args.amount_in = -1;
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
-            ),
-            "negative amount_in must be refused"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_negative_amount_out_min_refused() {
-        let mut args = make_valid_trade_args();
-        args.amount_out_min = -1;
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
-            ),
-            "negative amount_out_min must be refused"
-        );
-    }
-
-    #[test]
     fn validate_trade_args_zero_amount_out_min_allowed() {
         let mut args = make_valid_trade_args();
         args.amount_out_min = 0; // zero is allowed (accept any output)
         assert!(validate_trade_args(&args).is_ok());
     }
 
-    #[test]
-    fn validate_trade_args_path_too_short_refused() {
-        let mut args = make_valid_trade_args();
-        args.path = vec!["CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_owned()];
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
+    /// Every refusal the wallet can decide alone leaves the endpoint untouched,
+    /// with one text for the preview and the submission.
+    #[tokio::test]
+    async fn a_refusal_the_wallet_decides_alone_precedes_the_first_request() {
+        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+
+        type Target = (&'static str, Option<&'static str>, &'static str);
+        const TESTNET: Target = ("stellar:testnet", Some(TESTNET_PASSPHRASE), "");
+        const MAINNET_REFUSAL: &str = "this mainnet write is structurally refused";
+        const PATH_REFUSAL: &str = "invalid adapter arguments: path length";
+        const AMOUNT_IN_REFUSAL: &str = "invalid adapter arguments: amount_in must be positive";
+        type Case = (Target, fn(&mut TradeArgs), &'static str);
+        let cases: [Case; 14] = [
+            (
+                ("stellar:futurenet", Some(TESTNET_PASSPHRASE), ""),
+                |_| {},
+                "invalid adapter arguments: network not recognised for Soroswap: unrecognised \
+                 network for Soroswap pin selection: stellar:futurenet",
             ),
-            "path with < 2 elements must be refused"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_past_deadline_refused() {
-        let mut args = make_valid_trade_args();
-        args.deadline = Some(1_000_000); // far in the past
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
+            (
+                ("stellar:pubnet", Some(MAINNET_PASSPHRASE), ""),
+                |_| {},
+                MAINNET_REFUSAL,
             ),
-            "past deadline must be refused"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_none_deadline_allowed() {
-        let mut args = make_valid_trade_args();
-        args.deadline = None;
-        assert!(
-            validate_trade_args(&args).is_ok(),
-            "None deadline must be allowed"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_deadline_too_far_refused() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mut args = make_valid_trade_args();
-        args.deadline = Some(now + MAX_DEADLINE_OFFSET_SECS + 1_000);
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
+            // Without a passphrase in the context, the chain id determines it.
+            (("stellar:pubnet", None, ""), |_| {}, MAINNET_REFUSAL),
+            (
+                ("stellar:testnet", Some(MAINNET_PASSPHRASE), ""),
+                |_| {},
+                MAINNET_REFUSAL,
             ),
-            "deadline beyond MAX_DEADLINE_OFFSET_SECS must be refused"
-        );
-    }
-
-    #[test]
-    fn validate_trade_args_path_too_long_refused() {
-        let mut args = make_valid_trade_args();
-        args.path = vec![
-            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_owned();
-            MAX_PATH_LEN + 1
+            (
+                ("stellar:testnet", Some(TESTNET_PASSPHRASE), "/pubnet"),
+                |_| {},
+                MAINNET_REFUSAL,
+            ),
+            (
+                TESTNET,
+                |args| {
+                    args.from_address =
+                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned()
+                },
+                "invalid adapter arguments: from_address must be a C-strkey (contract address); \
+                 G-strkeys are not supported",
+            ),
+            (TESTNET, |args| args.amount_in = 0, AMOUNT_IN_REFUSAL),
+            (TESTNET, |args| args.amount_in = -1, AMOUNT_IN_REFUSAL),
+            (
+                TESTNET,
+                |args| args.amount_out_min = -1,
+                "invalid adapter arguments: amount_out_min must be >= 0",
+            ),
+            (TESTNET, |args| args.path.truncate(1), PATH_REFUSAL),
+            (
+                TESTNET,
+                |args| args.path = vec![args.path[0].clone(); MAX_PATH_LEN + 1],
+                PATH_REFUSAL,
+            ),
+            (
+                TESTNET,
+                |args| args.path[0] = "USDC".to_owned(),
+                "invalid adapter arguments: token canonicalisation failed: ",
+            ),
+            (
+                TESTNET,
+                |args| args.deadline = Some(1_000_000),
+                "invalid adapter arguments: deadline is in the past or at current time",
+            ),
+            (
+                TESTNET,
+                |args| args.deadline = args.deadline.map(|at| at + MAX_DEADLINE_OFFSET_SECS),
+                "invalid adapter arguments: deadline is too far in the future (max +3600s)",
+            ),
         ];
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
-            ),
-            "path longer than MAX_PATH_LEN must be refused"
-        );
+
+        let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
+        for ((chain_id, passphrase, url_suffix), edit, text) in cases {
+            let pin = test_pin(chain_id);
+            let url = format!("{}{url_suffix}", endpoint.https_uri());
+            let rpc = stellar_agent_network::StellarRpcClient::new(&url).unwrap();
+            let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+                &pin,
+                &rpc,
+                Some(&signer),
+                passphrase,
+                Some(chain_id),
+                None,
+                None,
+            );
+            ctx.submission_recorder =
+                Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
+            let mut args = make_valid_trade_args();
+            edit(&mut args);
+
+            let adapter = DexSwapAdapter::new();
+            let GateOutcome::Allow(witness) = dispatch_gate("trade", "early-refusal").unwrap();
+            let previewed = adapter.preview(&args, &ctx).await.unwrap_err().to_string();
+            let submitted = adapter
+                .submit(&args, &ctx, witness)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(submitted.starts_with(text), "{submitted}");
+            assert_eq!(previewed, submitted);
+            assert_eq!(endpoint.accepted().unwrap(), 0, "no request: {text}");
+        }
     }
 
+    /// The supplied deadline passes through; an omitted one is 300 seconds from
+    /// now.
     #[test]
-    fn resolve_deadline_some_passthrough() {
+    fn a_prepared_trade_carries_its_deadline() {
+        let pin = test_pin("stellar:testnet");
+        let rpc = stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         let mut args = make_valid_trade_args();
-        args.deadline = Some(4_102_444_800); // explicit far-future value, passed through verbatim
-        assert_eq!(resolve_deadline(&args), 4_102_444_800);
-    }
+        let supplied = args.deadline.unwrap();
+        assert_eq!(prepare_trade(&args, &ctx).unwrap().deadline, supplied);
 
-    #[test]
-    fn resolve_deadline_none_defaults_to_now_plus_offset() {
-        let before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mut args = make_valid_trade_args();
         args.deadline = None;
-        let resolved = resolve_deadline(&args);
-        let after = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        let before = now();
+        let resolved = prepare_trade(&args, &ctx).unwrap().deadline;
         assert!(
-            resolved >= before + DEFAULT_DEADLINE_OFFSET_SECS
-                && resolved <= after + DEFAULT_DEADLINE_OFFSET_SECS,
-            "None deadline must default to now + DEFAULT_DEADLINE_OFFSET_SECS"
+            (before + 300..=now() + 300).contains(&resolved),
+            "{resolved}"
         );
     }
 
@@ -1055,32 +920,10 @@ mod tests {
         assert_eq!(DexSwapAdapter::new().verb(), "trade");
     }
 
-    #[test]
-    fn from_address_must_be_c_strkey() {
-        let mut args = make_valid_trade_args();
-        // A G-strkey should fail validation.
-        args.from_address = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned();
-        assert!(
-            matches!(
-                validate_trade_args(&args),
-                Err(DefiAdapterError::InvalidArguments { .. })
-            ),
-            "G-strkey from_address must be refused"
-        );
-    }
-
     #[tokio::test]
     async fn preview_checks_venue_allowlist_and_builds_swap_preview() {
         let adapter = DexSwapAdapter::new();
-        let pin = stellar_agent_defi::pins::DefiContractPin::new(
-            "soroswap",
-            "v1",
-            "default",
-            "stellar:testnet",
-            crate::pins::SOROSWAP_ROUTER_ADDRESS_TESTNET,
-            crate::pins::SOROSWAP_ROUTER_WASM_HASH_TESTNET,
-            "soroswap-router",
-        );
+        let pin = test_pin("stellar:testnet");
         let rpc = stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
         let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
         let args = make_valid_trade_args();

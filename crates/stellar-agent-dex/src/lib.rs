@@ -18,9 +18,10 @@
 //!   oracle.
 //! - **Token canonicalisation** — SEP-41/SAC canonicalisation; ambiguous
 //!   inputs (bare code, non-canonicalising code+issuer) refused pre-sign.
-//! - **Bounded deadline** — bounded Unix deadline, default now+300s; missing/
-//!   zero/excessively-far refused; enforced on-chain by Soroswap router
-//!   `ensure_deadline` (`soroswap-core contracts/router/src/lib.rs`).
+//! - **Bounded deadline** — an omitted Unix deadline defaults to 300 seconds
+//!   from now. A deadline that is not in the future, or is more than 3600
+//!   seconds away, is refused. The Soroswap router enforces the deadline
+//!   on-chain in `ensure_deadline` (`soroswap-core contracts/router/src/lib.rs`).
 //! - **Explicit path** — explicit `Vec<Address>` path in preview and
 //!   signed call; never auto-routed.
 //! - **Venue allowlist** — Soroswap is the only wired venue; a route

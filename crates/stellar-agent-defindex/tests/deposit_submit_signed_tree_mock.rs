@@ -81,27 +81,31 @@ fn map_entry(key: ScVal, val: ScVal) -> ScMapEntry {
     ScMapEntry { key, val }
 }
 
+/// The storage entry of the vault asset at `index`, with no strategies.
+fn asset_entry(index: u32, asset: ScAddress) -> ScMapEntry {
+    map_entry(
+        vec_val(vec![symbol("AssetStrategySet"), ScVal::U32(index)]),
+        ScVal::Map(Some(ScMap(
+            vec![
+                map_entry(symbol("address"), ScVal::Address(asset)),
+                map_entry(symbol("strategies"), vec_val(vec![])),
+            ]
+            .try_into()
+            .unwrap(),
+        ))),
+    )
+}
+
 /// The vault instance: the pinned WASM, not upgradable, one asset with no
 /// strategies.
 fn vault_instance() -> ScContractInstance {
-    let asset_strategy_set = ScVal::Map(Some(ScMap(
-        vec![
-            map_entry(symbol("address"), ScVal::Address(asset())),
-            map_entry(symbol("strategies"), vec_val(vec![])),
-        ]
-        .try_into()
-        .unwrap(),
-    )));
     ScContractInstance {
         executable: ContractExecutable::Wasm(Hash(DEFINDEX_VAULT_WASM_HASH)),
         storage: Some(ScMap(
             vec![
                 map_entry(vec_val(vec![symbol("Upgradable")]), ScVal::Bool(false)),
                 map_entry(vec_val(vec![symbol("TotalAssets")]), ScVal::U32(1)),
-                map_entry(
-                    vec_val(vec![symbol("AssetStrategySet"), ScVal::U32(0)]),
-                    asset_strategy_set,
-                ),
+                asset_entry(0, asset()),
             ]
             .try_into()
             .unwrap(),
@@ -199,16 +203,18 @@ impl Outcome {
     }
 }
 
-/// Runs the vault adapter's deposit submit against an endpoint whose
-/// authorized simulation of the deposit carries `transfer` under it.
+/// Runs the vault adapter's deposit submit against an endpoint that reports
+/// `instance` for the vault and whose authorized simulation of the deposit
+/// carries `transfer` under it.
 async fn deposit(
+    instance: ScContractInstance,
     transfer: impl Fn() -> SorobanAuthorizedInvocation + Send + Sync + 'static,
 ) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
     KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
     let endpoint = AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
         .account(&account_id_for_seed(SEED))
-        .instance(vault(), vault_instance())
+        .instance(vault(), instance)
         .tree(move |invoke| {
             (invoke.function_name.0.as_slice() == b"deposit")
                 .then(|| deposit_tree(invoke, transfer()))
@@ -268,7 +274,7 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let outcome = deposit(|| transfer(vault(), DESIRED)).await;
+    let outcome = deposit(vault_instance(), || transfer(vault(), DESIRED)).await;
 
     assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     assert!(outcome.signs > 0, "the wallet signs");
@@ -288,7 +294,7 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
 
 #[tokio::test]
 async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
-    let outcome = deposit(|| transfer(vault(), DESIRED + 1)).await;
+    let outcome = deposit(vault_instance(), || transfer(vault(), DESIRED + 1)).await;
 
     let reason = outcome.refused_before_signing();
     assert!(reason.contains("exceed the declared bound"), "{reason}");
@@ -296,18 +302,80 @@ async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
 
 #[tokio::test]
 async fn a_transfer_to_another_recipient_is_refused_before_signing() {
-    let outcome = deposit(|| transfer(attacker(), DESIRED)).await;
+    let outcome = deposit(vault_instance(), || transfer(attacker(), DESIRED)).await;
 
     let reason = outcome.refused_before_signing();
     assert!(reason.contains("to an undeclared recipient"), "{reason}");
 }
 
-async fn withdraw() -> Outcome {
+/// Each submission reads the vault again: one that changed its code, became
+/// upgradable or gained an asset after the caller's preview is refused before
+/// anything is simulated or signed.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mut replaced = vault_instance();
+    replaced.executable = ContractExecutable::Wasm(Hash([0xEE; 32]));
+    let with_storage = |edit: fn(&mut Vec<ScMapEntry>)| {
+        let mut instance = vault_instance();
+        instance.storage = instance.storage.map(|ScMap(entries)| {
+            let mut entries = entries.into_vec();
+            edit(&mut entries);
+            ScMap(entries.try_into().unwrap())
+        });
+        instance
+    };
+    let upgradable = with_storage(|entries| entries[0].val = ScVal::Bool(true));
+    let two_assets = with_storage(|entries| {
+        entries[1].val = ScVal::U32(2);
+        entries.push(asset_entry(1, contract(0x71)));
+    });
+    for (instance, text) in [
+        (
+            replaced,
+            "adapter pin verification failed: vault WASM pin-verify failed: ",
+        ),
+        (
+            upgradable,
+            "invalid adapter arguments: vault.upgradable_refused: ",
+        ),
+        (
+            two_assets,
+            "invalid adapter arguments: amounts length mismatch: ",
+        ),
+    ] {
+        for (verb, outcome) in [
+            (
+                "deposit",
+                deposit(instance.clone(), || transfer(vault(), DESIRED)).await,
+            ),
+            ("withdraw", withdraw(instance).await),
+        ] {
+            let Err(refusal) = outcome.result.map_err(|e| e.to_string()) else {
+                panic!("a changed vault must refuse the {verb}: {text}")
+            };
+            assert!(refusal.starts_with(text), "{verb}: {refusal}");
+            assert_eq!(outcome.signs, 0, "{verb}: nothing is signed");
+            assert_eq!(
+                outcome.endpoint.simulations(),
+                0,
+                "{verb}: nothing is simulated"
+            );
+        }
+    }
+}
+
+/// Runs the vault adapter's withdraw submit against an endpoint that reports
+/// `instance` for the vault.
+async fn withdraw(instance: ScContractInstance) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
     KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
     let endpoint = AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
         .account(&account_id_for_seed(SEED))
-        .instance(vault(), vault_instance())
+        .instance(vault(), instance)
         .tree(|invoke| {
             (invoke.function_name.0.as_slice() == b"withdraw").then(|| {
                 SorobanAuthorizedInvocation {
@@ -376,7 +444,7 @@ fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
         .unwrap();
 
     let deposit_logs = stellar_agent_test_support::with_captured_logs(|| {
-        let outcome = rt.block_on(deposit(|| transfer(vault(), DESIRED)));
+        let outcome = rt.block_on(deposit(vault_instance(), || transfer(vault(), DESIRED)));
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     });
     assert!(
@@ -393,7 +461,7 @@ fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
     );
 
     let withdraw_logs = stellar_agent_test_support::with_captured_logs(|| {
-        let outcome = rt.block_on(withdraw());
+        let outcome = rt.block_on(withdraw(vault_instance()));
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     });
     assert!(

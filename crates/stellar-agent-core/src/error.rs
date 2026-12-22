@@ -14,6 +14,10 @@
 //! [`WalletError`] and [`ErrorCategory`] for the full set of variants and
 //! category slugs.
 //!
+//! [`crate::error::DefiAdapterError`] is a separate type, outside this taxonomy.
+//! The DeFi adapters return it, and the CLI and the MCP server map it to a wire
+//! code.
+//!
 //! # Wire format
 //!
 //! Machine-readable output uses [`WalletError::code`] to emit a stable
@@ -56,6 +60,10 @@
 //! boundary.  Callers that log a [`WalletError`] must apply the redaction
 //! before emitting the structured log event; they must not rely on the error's
 //! `Display` being pre-redacted.
+//!
+//! [`crate::error::DefiAdapterError`] differs: its messages show account and
+//! contract addresses shortened to first-5-last-5, because the code that builds
+//! the error shortens them.
 //!
 //! # Secret-material discipline
 //!
@@ -4605,6 +4613,103 @@ impl InternalError {
             Self::SerialisationFailed { .. } => "internal.serialisation_failed",
         }
     }
+}
+
+/// Error returned by the `DefiAdapter` methods of `stellar-agent-defi`.
+///
+/// The type is in this crate so that `stellar-agent-smart-account` can convert
+/// a failed submission into it without a dependency on the DeFi crates.
+///
+/// An adapter is the code that connects the wallet to one DeFi protocol, such as
+/// a vault or a swap router. Its preview describes the operation for approval and
+/// signs nothing. Its submit checks the operation again, signs it for the smart
+/// account, and sends it.
+///
+/// All variants carry non-sensitive strings; secret material (keys, hashes,
+/// addresses) must be redacted by the caller before constructing this error
+/// per the redaction rules (strkeys to first-5-last-5, WASM hashes to
+/// first-8 hex).
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DefiAdapterError {
+    /// The supplied arguments are invalid or malformed.
+    #[error("invalid adapter arguments: {reason}")]
+    InvalidArguments {
+        /// Non-sensitive reason string.
+        reason: String,
+    },
+    /// A network or RPC error occurred during preview or submit.
+    #[error("adapter network error: {reason}")]
+    Network {
+        /// Non-sensitive reason string; URLs must be redacted to authority-only.
+        reason: String,
+    },
+    /// The contract-pin verification failed, and nothing was signed.
+    ///
+    /// This verification compares the WASM hash of the deployed contract with the
+    /// hash that the wallet expects.
+    #[error("adapter pin verification failed: {reason}")]
+    PinFailed {
+        /// Non-sensitive reason string; hashes and addresses must be redacted
+        /// (first-8 hex and first-5-last-5 respectively).
+        reason: String,
+    },
+    /// The submission was sent and its outcome is not known, or it was refused
+    /// before the send because the wallet could not record it.
+    ///
+    /// Distinct from [`Self::Network`], which reports a failure that moved
+    /// nothing: this one may have. The caller reconciles `tx_hash` against the
+    /// chain and reports `wire_code` unchanged, so an agent reads the same
+    /// `submission.*` vocabulary a classic verb would give it. A classic verb is a
+    /// wallet command that sends a classic Stellar operation, such as a payment.
+    #[error("{message}")]
+    SubmissionUnresolved {
+        /// The stable `submission.*` wire code for this condition.
+        wire_code: &'static str,
+        /// Redacted operator-facing message from the submission layer.
+        message: String,
+        /// Full transaction hash to reconcile against, when one exists.
+        tx_hash: Option<String>,
+        /// Full envelope hash naming the submission record, when one exists.
+        envelope_hash: Option<String>,
+        /// The submission timeout in seconds, on the one condition that has
+        /// one: a confirmation that did not arrive in time.
+        timeout_seconds: Option<u64>,
+    },
+    /// Operator policy refused the operation.
+    ///
+    /// Distinct from [`Self::Network`] and [`Self::SubmissionUnresolved`]: the
+    /// refusal is a decision, not a failure, and nothing was sent. The surface
+    /// reports the criterion's own `policy.deny.*` code so an agent reads a
+    /// refused cap as a refused cap.
+    #[error("this operation was denied by operator policy ({})", reason.wire_code())]
+    PolicyDenied {
+        /// The typed denial, as the governing criterion produced it.
+        reason: Box<crate::policy::DenyReason>,
+    },
+    /// The signing or binding path refuses without sending a transaction.
+    ///
+    /// The surface preserves its stable `wire_code`. An authorization signature
+    /// can already exist, so an exposed intent keeps its charge. An exposed intent
+    /// is an admitted signing request whose signatures may already be usable
+    /// outside the wallet, so its amount still counts against the policy limits.
+    #[error("{message}")]
+    SigningRefusal {
+        /// The stable wire code of the refusal.
+        wire_code: &'static str,
+        /// Operator-facing message; it carries no endpoint input.
+        message: String,
+    },
+    /// A write declared for mainnet, aimed at a mainnet-pattern endpoint, or
+    /// sent to an endpoint that reports the mainnet passphrase was refused. No
+    /// transaction was sent. The adapters refuse the first two cases before they
+    /// send a request or call the signer.
+    ///
+    /// Distinct from [`Self::Network`]: the refusal is structural, not a
+    /// failure. The surface reports `network.mainnet_write_forbidden`, the one
+    /// code every mainnet refusal carries.
+    #[error("this mainnet write is structurally refused")]
+    MainnetWriteForbidden,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

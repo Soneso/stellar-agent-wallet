@@ -33,6 +33,7 @@
 
 use crate::dispatch::SubmitWitness;
 use crate::pins::DefiContractPin;
+pub use stellar_agent_core::error::DefiAdapterError;
 use stellar_agent_network::{Signer, StellarRpcClient};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -145,7 +146,9 @@ impl DefiPreview {
 ///
 /// Preview calls can omit submission fields. A missing recorder refuses with
 /// [`DefiAdapterError::SigningRefusal`] before network access. Other missing
-/// required fields return [`DefiAdapterError::InvalidArguments`].
+/// required fields return [`DefiAdapterError::InvalidArguments`]. If the call has
+/// a second fault, in its arguments, its network or its mainnet target, `submit`
+/// can report that fault instead.
 #[non_exhaustive]
 pub struct DefiAdapterCtx<'a> {
     /// Resolved contract pin for the verb being previewed or submitted.
@@ -155,7 +158,8 @@ pub struct DefiAdapterCtx<'a> {
     /// Signer for the smart-account auth-digest and source-account envelope.
     ///
     /// `None` during preview-only calls where signing is not performed.
-    /// `submit` requires `Some`; returns `InvalidArguments` otherwise.
+    /// `submit` requires `Some`. It returns `InvalidArguments` otherwise, or the
+    /// error of a second fault in the call.
     pub signer: Option<&'a (dyn Signer + Send + Sync)>,
     /// Stellar network passphrase (e.g. `"Test SDF Network ; September 2015"`).
     ///
@@ -311,93 +315,6 @@ pub trait DefiAdapter: Send + Sync + std::fmt::Debug {
         ctx: &DefiAdapterCtx<'_>,
         witness: SubmitWitness,
     ) -> Result<(), DefiAdapterError>;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// DefiAdapterError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by [`DefiAdapter`] methods.
-///
-/// All variants carry non-sensitive strings; secret material (keys, hashes,
-/// addresses) must be redacted by the caller before constructing this error
-/// per the redaction rules (strkeys to first-5-last-5, WASM hashes to
-/// first-8 hex).
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum DefiAdapterError {
-    /// The supplied arguments are invalid or malformed.
-    #[error("invalid adapter arguments: {reason}")]
-    InvalidArguments {
-        /// Non-sensitive reason string.
-        reason: String,
-    },
-    /// A network or RPC error occurred during preview or submit.
-    #[error("adapter network error: {reason}")]
-    Network {
-        /// Non-sensitive reason string; URLs must be redacted to authority-only.
-        reason: String,
-    },
-    /// The contract-pin verification failed before submit.
-    #[error("adapter pin verification failed: {reason}")]
-    PinFailed {
-        /// Non-sensitive reason string; hashes and addresses must be redacted
-        /// (first-8 hex and first-5-last-5 respectively).
-        reason: String,
-    },
-    /// The submission was sent and its outcome is not known, or it was refused
-    /// before the send because the wallet could not record it.
-    ///
-    /// Distinct from [`Self::Network`], which reports a failure that moved
-    /// nothing: this one may have. The caller reconciles `tx_hash` against the
-    /// chain and reports `wire_code` unchanged, so an agent reads the same
-    /// `submission.*` vocabulary a classic verb would give it.
-    #[error("{message}")]
-    SubmissionUnresolved {
-        /// The stable `submission.*` wire code for this condition.
-        wire_code: &'static str,
-        /// Redacted operator-facing message from the submission layer.
-        message: String,
-        /// Full transaction hash to reconcile against, when one exists.
-        tx_hash: Option<String>,
-        /// Full envelope hash naming the submission record, when one exists.
-        envelope_hash: Option<String>,
-        /// The submission timeout in seconds, on the one condition that has
-        /// one: a confirmation that did not arrive in time.
-        timeout_seconds: Option<u64>,
-    },
-    /// Operator policy refused the operation.
-    ///
-    /// Distinct from [`Self::Network`] and [`Self::SubmissionUnresolved`]: the
-    /// refusal is a decision, not a failure, and nothing was sent. The surface
-    /// reports the criterion's own `policy.deny.*` code so an agent reads a
-    /// refused cap as a refused cap.
-    #[error("this operation was denied by operator policy ({})", reason.wire_code())]
-    PolicyDenied {
-        /// The typed denial, as the governing criterion produced it.
-        reason: Box<stellar_agent_core::policy::DenyReason>,
-    },
-    /// The signing or binding path refuses without sending a transaction.
-    ///
-    /// The surface preserves its stable `wire_code`. An authorization signature
-    /// can already exist, so an exposed intent keeps its charge.
-    #[error("{message}")]
-    SigningRefusal {
-        /// The stable wire code of the refusal.
-        wire_code: &'static str,
-        /// Operator-facing message; it carries no endpoint input.
-        message: String,
-    },
-    /// A write declared for mainnet, aimed at a mainnet-pattern endpoint, or
-    /// sent to an endpoint that reports the mainnet passphrase was refused. No
-    /// transaction was sent. The first two are refused before any signing call;
-    /// the adapter may read state first.
-    ///
-    /// Distinct from [`Self::Network`]: the refusal is structural, not a
-    /// failure. The surface reports `network.mainnet_write_forbidden`, the one
-    /// code every mainnet refusal carries.
-    #[error("this mainnet write is structurally refused")]
-    MainnetWriteForbidden,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
