@@ -34,12 +34,11 @@
 //! Every ed25519 method of [`Signer`] takes a payload type of the
 //! [`payload`] module, never raw bytes. The public raw constructors refuse
 //! mainnet. Authorized transaction and Soroban payload construction binds the
-//! checked chain of an authorization; [`AuthorizedSorobanAuthPayload::sign`]
-//! signs checked Soroban payloads for testnet in both builds and for mainnet
-//! with `mainnet-write`, while public authorized transaction signing remains
-//! specialized to mainnet and public protected-testnet execution remains
-//! latched. See the [`payload`] module for the domains and the compile-time
-//! contract.
+//! checked chain of an authorization. `attach_signature_authorized` and
+//! [`AuthorizedSorobanAuthPayload::sign`] sign for testnet in both builds and
+//! for mainnet with `mainnet-write`; the write latch keeps protected-testnet
+//! execution unavailable to the CLI and the MCP server. See the [`payload`]
+//! module for the domains and the compile-time contract.
 
 pub mod envelope_signing;
 pub mod hardware;
@@ -119,8 +118,8 @@ pub trait Signer: Send + Sync {
     ///   signing, reached from `ClassicOpBuilder::build_and_sign`,
     ///   `ClassicOpBuilder::build_and_sign_multi`, and SEP-43
     ///   `signTransaction` (`stellar_agent_sep43::signing::sign_classic_transaction`).
-    ///   Its mainnet sibling `envelope_signing::attach_signature_authorized`
-    ///   signs under a mainnet transaction authorization after the
+    ///   Its checked sibling `envelope_signing::attach_signature_authorized`
+    ///   signs under a transaction authorization of either chain after the
     ///   authorization's checks.
     ///
     /// A hardware signer in blind-signing mode signs the 32 bytes it receives;

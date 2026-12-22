@@ -304,7 +304,7 @@ impl WalletServer {
                 Ok(guard) => guard,
                 Err(result) => return Ok(result),
             };
-            return match guard.context {
+            return match guard.context() {
                 WriteContext::Mainnet(context) => {
                     self.protected_x402_payment(args, guard, context).await
                 }

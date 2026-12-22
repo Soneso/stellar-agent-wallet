@@ -12,7 +12,7 @@ use stellar_agent_network::policy_state::{
 #[cfg(test)]
 pub(crate) fn staged(
     fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
     limit: i64,
@@ -23,7 +23,7 @@ pub(crate) fn staged(
 /// [`staged`] under `business_id`, paying `amount` for a payment.
 fn staged_as(
     fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
     limit: i64,
@@ -122,7 +122,7 @@ fn staged_as(
 #[cfg(test)]
 async fn confirm_staged(
     fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    context: &stellar_agent_network::MainnetWriteContext,
     summary: &MainnetWriteSummary,
     handle: &OperationHandle,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -141,7 +141,7 @@ async fn confirm_staged(
 
 pub(crate) fn park_staged(
     fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    context: &stellar_agent_network::MainnetWriteContext,
     intent: &ClassicIntent,
     summary: &MainnetWriteSummary,
     handle: &OperationHandle,

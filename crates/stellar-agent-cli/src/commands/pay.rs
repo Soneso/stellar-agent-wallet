@@ -17,12 +17,14 @@
 //! mutually exclusive via a `clap` argument group. Passing more than one
 //! is a parse error before `run` is called.
 //!
-//! # Mainnet
+//! # Protected profiles
 //!
-//! On a mainnet profile only the full pipeline runs: `--build-only`,
-//! `--sign-only` and `--submit-only` refuse with
-//! `network.mainnet_write_forbidden` before the write context, the keyring
-//! and any request; the profile and the selection variable are read earlier.
+//! On a protected profile only the full pipeline runs: `--build-only`,
+//! `--sign-only` and `--submit-only` refuse before the write context, the
+//! halt check, the keyring and any request; the profile and the selection
+//! variable are read earlier. Mainnet refuses with
+//! `network.mainnet_write_forbidden`, and testnet with mainnet protections
+//! with `profile.protected_writes_unavailable`.
 //! A build without the `mainnet-write` feature refuses every mainnet run with
 //! that code. With the feature, the run takes the stored profile of an
 //! explicit `--profile` selection, a verified signed policy with a
@@ -145,6 +147,7 @@ use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, StellarAmount};
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use stellar_xdr::Memo;
 
+use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
 use stellar_agent_network::counterparty::{CounterpartyCacheSnapshot, resolver_for_profile};
@@ -179,7 +182,7 @@ use crate::common::mainnet_write::{
 };
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, check_endpoint_identity, check_endpoint_ready,
-    mainnet_mode_refusal, network_context_for_command, submit_timeout,
+    network_context_for_command, submit_timeout,
 };
 use crate::common::profile_access::{
     ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
@@ -342,8 +345,8 @@ pub(crate) struct PayArgs {
 
     /// Destination G account or M address. An M address keeps its mux ID in
     /// the payment. The full payment and `--build-only` refuse a canonical C
-    /// contract or W muxed contract destination after the mainnet mode and
-    /// feature refusals:
+    /// contract or W muxed contract destination after the protected mode and
+    /// mainnet feature refusals:
     /// `validation.contract_payment_memo_unsupported`
     /// with a memo flag, otherwise `validation.contract_payment_unavailable`.
     /// `--sign-only` and `--submit-only` skip this check, and the supplied
@@ -407,14 +410,17 @@ pub(crate) struct PayArgs {
     account_index: u32,
 
     /// Build only: emit unsigned envelope XDR and exit.
+    /// Protected profiles refuse this flag.
     #[arg(long, group = "stage")]
     build_only: bool,
 
     /// Sign only: sign the given base64 XDR envelope and emit signed XDR.
+    /// Protected profiles refuse this flag.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
     sign_only: Option<String>,
 
     /// Submit only: submit the given signed base64 XDR envelope.
+    /// Protected profiles refuse this flag.
     #[arg(long, value_name = "BASE64_XDR", group = "stage")]
     submit_only: Option<String>,
 
@@ -510,8 +516,9 @@ where
     run_loaded(args, &resolved, &profile, origin, init_keyring).await
 }
 
-/// Checks mode and build on the loaded chain, resolves endpoint flags and the
-/// network context, then checks write halt admission before stage dispatch.
+/// Refuses a staged mode by the loaded protections and a build without mainnet
+/// writes by the loaded chain, resolves endpoint flags and the network context,
+/// then checks write halt admission before stage dispatch.
 async fn run_loaded<InitKeyring>(
     args: &PayArgs,
     resolved: &ResolvedProfileName,
@@ -523,9 +530,12 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     let full_mode = !args.build_only && args.sign_only.is_none() && args.submit_only.is_none();
-    if let Some(e) = mainnet_mode_refusal(profile.chain_id, full_mode)
-        .or_else(|| mainnet_write_build_refusal(profile.chain_id))
-    {
+    // A protected write runs build, confirmation, signing and submission in
+    // one invocation, so no stage of it runs alone.
+    let staged = (!full_mode)
+        .then(|| refuse_unsupported_write(&resolved.name, profile.protection_requirements()).err())
+        .flatten();
+    if let Some(e) = staged.or_else(|| mainnet_write_build_refusal(profile.chain_id)) {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -545,7 +555,7 @@ where
             return 1;
         }
     };
-    // Testnet build-only keeps its halt exemption after endpoint validation.
+    // Standard testnet build-only keeps its halt exemption after endpoint validation.
     if !args.build_only
         && let Err(e) =
             crate::common::profile_access::ensure_cli_write_admitted(profile, &resolved.name)
@@ -2720,7 +2730,11 @@ pub(crate) mod tests {
             "halted",
             "unreadable",
         ] {
-            for stage in 0..3 {
+            for stage in 0..4 {
+                // Build-only signs nothing, so the loaded profile alone decides it.
+                if state == "disk-protected" && stage == 3 {
+                    continue;
+                }
                 let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
                 let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
                 let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
@@ -2757,7 +2771,7 @@ pub(crate) mod tests {
                 args.destination = DEST_G.into();
                 args.network = None;
                 args.rpc_url = None;
-                args.build_only = false;
+                args.build_only = stage == 3;
                 args.sign_only = (stage == 1).then(|| pay_envelope_b64(10_000_000));
                 args.submit_only = (stage == 2).then(|| pay_envelope_b64(10_000_000));
                 let init = std::cell::Cell::new(0);
@@ -2774,9 +2788,10 @@ pub(crate) mod tests {
                 .await;
                 let result = crate::test_rpc::last_rendered();
                 assert_eq!(exit, 1);
+                // The staged refusal precedes the halt check, so it needs no latch.
                 let expected = match state {
-                    "halted" => "profile.halted",
-                    "unreadable" => "profile.halt_unreadable",
+                    "halted" if stage == 0 => "profile.halted",
+                    "unreadable" if stage == 0 => "profile.halt_unreadable",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -2868,46 +2883,35 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn testnet_build_only_keeps_halt_exemption() {
-        use stellar_agent_core::profile::{ProtectionSetting, halt};
-        for protected in [false, true] {
-            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-            let profile = Profile::builder_testnet_named("entry", "s", SOURCE_G, "n", "a")
-                .rpc_url("https://rpc.example.invalid")
-                .protections(if protected {
-                    ProtectionSetting::MainnetEquivalent
-                } else {
-                    ProtectionSetting::Standard
-                })
-                .build();
-            halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
-            let mut args = minimal_args();
-            args.profile = Some("entry".into());
-            args.business_id = Some("build-only-control".into());
-            args.network = None;
-            args.rpc_url = None;
-            args.build_only = true;
-            args.source = Some(SOURCE_G.into());
-            args.destination = DEST_G.into();
-            let init = std::cell::Cell::new(0);
-            run_with_dependencies(
-                &args,
-                |_| Ok(profile.clone()),
-                || {
-                    init.set(init.get() + 1);
-                    Err(WalletError::Network(
-                        stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
-                    ))
-                },
-            )
-            .await;
-            assert_eq!(
-                init.get(),
-                1,
-                "testnet build-only must pass halt and loaded latch"
-            );
-        }
+    async fn standard_testnet_build_only_keeps_halt_exemption() {
+        use stellar_agent_core::profile::halt;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet_named("entry", "s", SOURCE_G, "n", "a")
+            .rpc_url("https://rpc.example.invalid")
+            .build();
+        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        let mut args = minimal_args();
+        args.profile = Some("entry".into());
+        args.business_id = Some("build-only-control".into());
+        args.network = None;
+        args.rpc_url = None;
+        args.build_only = true;
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        let init = std::cell::Cell::new(0);
+        run_with_dependencies(
+            &args,
+            |_| Ok(profile.clone()),
+            || {
+                init.set(init.get() + 1);
+                Err(WalletError::Network(
+                    stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                ))
+            },
+        )
+        .await;
+        assert_eq!(init.get(), 1, "standard testnet build-only must pass halt");
     }
 
     use crate::common::signer_ceremony::test_fixtures::{
@@ -2922,7 +2926,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn protected_build_only_pay_rejects_unsupported_endpoint_protocol() {
+    async fn protected_pay_rejects_unsupported_endpoint_protocol() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         for version in [29, 30, 31] {
@@ -2938,41 +2942,14 @@ pub(crate) mod tests {
                 .build();
             let context = NetworkContext::from_profile(&profile)
                 .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
-            let mut args = minimal_args();
-            args.source = Some(SOURCE_G.into());
-            args.destination = DEST_G.into();
-            args.amount = "1 XLM".into();
-            crate::common::render::take_rendered_for_test();
-            let result = run_build_only(
-                &context,
-                &args,
-                &ResolvedProfileName::from_flag("probe"),
-                &profile,
-                || panic!("Noop build must not initialize a keyring"),
-            )
-            .await;
-            assert_eq!(result, 1);
-            let requests = rpc.received_requests().await.unwrap();
-            let methods: Vec<_> = requests
-                .iter()
-                .map(|request| {
-                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
+            let result = checked_client(&context, profile.protection_requirements()).await;
+            let methods = crate::test_rpc::methods(&rpc).await;
             if version == 31 {
                 assert_eq!(
-                    crate::test_rpc::last_rendered()["error"]["code"],
+                    result.err().unwrap().code(),
                     "network.unsupported_protocol_version"
                 );
-                assert_eq!(methods, vec!["getNetwork"]);
-                let error = checked_client(&context, profile.protection_requirements())
-                    .await
-                    .err()
-                    .unwrap();
-                assert_eq!(error.code(), "network.unsupported_protocol_version");
+                assert_eq!(methods, ["getNetwork"]);
             } else {
                 assert!(methods.iter().any(|method| method == "getHealth"));
             }
@@ -3347,26 +3324,6 @@ pub(crate) mod tests {
                 bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
             }
         }
-        args.build_only = true;
-        args.profile = Some("bounds".into());
-        args.network = None;
-        args.rpc_url = None;
-        args.business_id = Some("bounds-pay".into());
-        let _routes = crate::common::mainnet_write::set_test_routes(&[("rpc.example", &rpc.uri())]);
-        crate::common::render::take_rendered_for_test();
-        let build_profile = bounds::build_profile(profile.clone(), Some(DEST_G));
-        let signer_before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
-        let code = run_with_dependencies(&args, |_| Ok(build_profile.clone()), || Ok(())).await;
-        let rendered = crate::test_rpc::last_rendered();
-        assert_eq!(code, 0, "{rendered}");
-        bounds::bounds(
-            rendered["data"]["envelope_xdr"].as_str().unwrap(),
-            bounds::NOW / 1000 + 120,
-        );
-        assert_eq!(
-            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
-            signer_before
-        );
         drop(clock);
         let _failure = stellar_agent_network::clock::set_clock_error_for_test();
         let error = build_unsigned_envelope(

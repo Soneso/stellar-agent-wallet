@@ -29,7 +29,7 @@ use stellar_agent_network::submission_flow::{
     checked_sizing, open_receipts, submission_details,
 };
 use stellar_agent_network::{
-    ApprovalTombstone, MainnetWriteContext, NetworkContext, StellarRpcClient,
+    ApprovalTombstone, CheckedChain, CheckedWriteContext, NetworkContext, StellarRpcClient,
     WalletSubmissionRecorder,
 };
 
@@ -242,7 +242,7 @@ pub(super) fn no_value_admission(
         .map(Arc::new)
 }
 
-/// Prepares the recorder of a mainnet write under `context`.
+/// Prepares the recorder of a checked write under `context`.
 ///
 /// The legs are the evaluation's `effects`; the window entries come from the
 /// authorization at [`PreparedRecorder::bind_authorized`], never from
@@ -260,7 +260,7 @@ pub(super) fn no_value_admission(
     reason = "the recorder binds the governing decision and submission proofs"
 )]
 pub(crate) fn prepare_mainnet_recorder<'a>(
-    context: &'a MainnetWriteContext,
+    context: &'a CheckedWriteContext<impl CheckedChain>,
     tool: &'static str,
     decision: stellar_agent_core::audit_log::PolicyDecision,
     provenance: MainnetProvenance,

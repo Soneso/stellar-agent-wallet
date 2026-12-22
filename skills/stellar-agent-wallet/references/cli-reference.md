@@ -5,12 +5,14 @@ for build configuration, admitted operations, and exclusions.
 
 The four classic CLI writes reconcile the profile, check structural/build
 refusal, validate endpoint flags, then check disk halt and the loaded latch.
-Mainnet staged pay/claim refuses in both builds. Mainnet Friendbot creation returns
+Mainnet staged pay/claim refuses in both builds. Protected testnet staged pay refuses
+with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation returns
 `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
 Without `mainnet-write`, full classic writes return `network.mainnet_write_forbidden`
 with `this mainnet write is structurally refused` before flags or halt.
-Network mismatch precedes protected endpoint-override refusal, including testnet build-only.
-Trustline has no endpoint flags. Testnet build-only keeps its halt exemption.
+Network mismatch precedes protected endpoint-override refusal, including testnet claim build-only.
+Trustline has no endpoint flags. Standard testnet pay build-only and testnet claim build-only
+keep their halt exemption.
 
 Use MCP tools for agent payments, account creation, trustlines, and claims.
 Their paired commit tools carry the pending-store approval loop; see
@@ -266,6 +268,7 @@ before policy evaluation. `accounts create` reads the sponsoring account.
 Testnet `pay` and `claim` check floors in full and build-only mode under
 `stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
 envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
+The stages of `pay` check floors only on standard testnet.
 The additional trustline floor read includes the requested trustline.
 Typed classic floor denials retain their code and use
 `<verb> operation denied by operator policy` as the CLI message.
@@ -376,7 +379,7 @@ unset DEPLOYER_SK
 
 ## pay
 
-`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits atomically. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on mainnet. `--use-oz-relayer` is not implemented and declines.
+`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits atomically. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on protected profiles. `--use-oz-relayer` is not implemented and declines.
 
 Staged pipeline (mutually exclusive): `--build-only` emits unsigned envelope XDR and exits; `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope.
 
@@ -402,7 +405,7 @@ Memo flags are a mutually exclusive group (at most one).
 
 Under `policy.engine = "v1"` `pay` evaluates operator policy before signing. The staged `--sign-only` / `--submit-only` stages gate too: they decode the supplied envelope and match rules under the `stellar_pay_commit` tool name, and deny `policy.deny.unsizable_value_effect` on an envelope the decoder cannot size unless the matched rule sets `allow_opaque_signing = true`. A staged envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an unsizable envelope: it refuses before the keyring and any request, also under `allow_opaque_signing = true`. Without a valid `ASSET` the code is `validation.contract_payment_invalid`. Otherwise it is `validation.contract_payment_memo_unsupported` when the envelope carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET`, and `validation.contract_payment_invalid` when not proven.
 
-A C contract or W muxed contract destination refuses in the full pipeline and `--build-only` with `validation.contract_payment_unavailable` ("Contract payments are not available on this payment surface."), or with `validation.contract_payment_memo_unsupported` when any memo flag is set. On mainnet the mode refusal of `--build-only`, `--sign-only` and `--submit-only` and the mainnet-write feature refusal come first; the contract refusal follows them and precedes the keyring and any request.
+A C contract or W muxed contract destination refuses in the full pipeline and `--build-only` with `validation.contract_payment_unavailable` ("Contract payments are not available on this payment surface."), or with `validation.contract_payment_memo_unsupported` when any memo flag is set. On a protected profile the mode refusal of `--build-only`, `--sign-only` and `--submit-only`, and on mainnet the mainnet-write feature refusal, come first; the contract refusal follows them and precedes the keyring and any request.
 
 `--submit-only` runs the endpoint identity check before the policy gate and before the audit-key pre-flight, on the client that later reconciles, reads the gate's account views, and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused early. The check reads the endpoint's protocol version too and applies the same protocol rule as the submit layer, under its own pre-send budget; the submission then starts a fresh one. It also requires an already-signed envelope: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent. `claim --submit-only` behaves the same way.
 
@@ -410,10 +413,11 @@ After the policy gate every `pay` stage checks the per-operation fee against the
 effective signed/profile `classic_max_fee_per_op_stroops`: the selected fee in the full
 pipeline and `--build-only`, the decoded envelope fee in `--sign-only` and
 `--submit-only`. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`,
-and the message names the fee's source and the remedy. A protected action without
+and the message names the fee's source and the remedy. A protected profile reaches
+this check only in the full pipeline of `pay`. A protected action without
 its required cap refuses with `validation.mainnet_fee_cap_required`.
 Protected signed checks require a signed cap even when the profile sets one.
-Unsigned build checks require the stored cap on protected profiles.
+An unsigned `claim --build-only` check requires the stored cap on protected testnet.
 
 The full pipeline, `--sign-only`, and `--submit-only` then obtain the
 cross-check witness before the audit pre-flight, the signer, and the send. The
@@ -1344,7 +1348,7 @@ Missing pin uses `enroll_signer.repair_unpinned`; conflicts use
 
 `profile halt <NAME> [--reason <REASON>]` is the operator's emergency stop. It loads the profile, then writes `profiles/<name>.halt` in the data directory with `halted_at` and the reason, and records a `profile_halted` audit row. A profile that does not load is refused with the profile's load or reconciliation code and gets no marker; the reason is examined only after the profile loads. The marker is written before the row, so the halt holds even when the row cannot be written; `audit_row` in the result reports `written`, `queued`, or `not_written`. Halting again rewrites the marker. A blank `--reason` refuses with `validation.reason_empty`; one over 128 characters or with a control character refuses with `validation.reason_invalid`. A marker write or removal failure refuses with `io.halt_marker`.
 
-After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools after the halt check with `profile.protected_writes_unavailable`.
+After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools, except the staged `pay` modes, after the halt check with `profile.protected_writes_unavailable`. The staged `pay` modes, `--build-only` included, refuse with that code before the endpoint flags and the halt check.
 
 `profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state, and exit `1` means the profile is still halted. Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`.
 

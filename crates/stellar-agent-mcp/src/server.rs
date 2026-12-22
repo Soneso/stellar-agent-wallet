@@ -1882,25 +1882,42 @@ impl WriteContext {
     }
 }
 
-/// Admission evidence tied to the selected write context.
+/// The checked context and startup evidence of an admitted protected write.
 pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
-    pub(crate) context: &'a T,
+    context: &'a T,
     profile: &'a Profile,
     pub(crate) policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     pub(crate) enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
     profiles_dir: &'a Path,
 }
 
+impl<'a, T> MainnetWriteGuard<'a, T> {
+    /// Read-only outside this module, so the context stays with its evidence.
+    pub(crate) fn context(&self) -> &'a T {
+        self.context
+    }
+}
+
 pub(crate) type ClassicWriteGuard<'a> = MainnetWriteGuard<'a, WriteContext>;
 
 impl<'a> ClassicWriteGuard<'a> {
-    /// Checked submission currently accepts only a mainnet context.
+    /// The classic payment routes execute only a mainnet context.
     pub(crate) fn execution(&self) -> Result<MainnetWriteGuard<'a>, rmcp::model::CallToolResult> {
-        let WriteContext::Mainnet(context) = self.context else {
-            return Err(crate::tools::common::mainnet_write_forbidden_result());
-        };
-        Ok(MainnetWriteGuard {
-            context,
+        self.for_chain(|context| match context {
+            WriteContext::Mainnet(context) => Some(context),
+            WriteContext::Testnet(_) => None,
+        })
+        .ok_or_else(crate::tools::common::mainnet_write_forbidden_result)
+    }
+
+    /// The same evidence with the context of the chain that `select` picks.
+    /// The higher-ranked lifetime admits no context of another guard.
+    pub(crate) fn for_chain<T>(
+        &self,
+        select: impl for<'b> FnOnce(&'b WriteContext) -> Option<&'b T>,
+    ) -> Option<MainnetWriteGuard<'a, T>> {
+        Some(MainnetWriteGuard {
+            context: select(self.context)?,
             profile: self.profile,
             policy: self.policy,
             enablement: self.enablement,

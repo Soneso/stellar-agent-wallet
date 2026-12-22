@@ -883,7 +883,7 @@ protected. On macOS and Windows the CLI sets no such flag.
 
 ### Staged pipeline
 
-You can run the stages independently. The flags are mutually exclusive:
+On standard testnet you can run the stages independently. The flags are mutually exclusive:
 
 - `--build-only`: emit the unsigned envelope XDR and exit (no signing).
 - `--sign-only <BASE64_XDR>`: sign a built envelope and emit signed

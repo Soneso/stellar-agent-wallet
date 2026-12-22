@@ -29,7 +29,7 @@ use stellar_agent_core::wallet::WalletLifecycleError;
 
 use crate::cross_check::CrossCheckWitness;
 use crate::mainnet::MainnetConsumer;
-use crate::mainnet::authorization::{Authorization, MainnetTxSignAuthorization, Transaction};
+use crate::mainnet::authorization::{Authorization, Transaction};
 use crate::mainnet::consumed::AuthorizationConsumed;
 use crate::mainnet::resolve::{InvalidationStage, invalidate_unconsumed};
 use crate::policy_state::{
@@ -40,11 +40,11 @@ use crate::policy_state::{
 use crate::signing::envelope_signing::attach_signature_authorized;
 use crate::submission_record::repair_approval_consumption;
 use crate::{
-    ApprovalTombstone, AuditWriterHandle, CheckedChain, IntentBinding, IntentProof,
-    MainnetSubmitGrant, MainnetWriteContext, NetworkContext, SequenceFloorHook, SignedIntentPlan,
+    ApprovalTombstone, AuditWriterHandle, CheckedChain, CheckedWriteContext, IntentBinding,
+    IntentProof, Mainnet, NetworkContext, RecorderSubmitGrant, SequenceFloorHook, SignedIntentPlan,
     Signer, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
-    SubmissionResult, SubmissionSignerKind, WalletSubmissionRecorder, envelope_hash_hex,
-    submit_authorized_transaction_and_wait,
+    SubmissionResult, SubmissionSignerKind, SubmitGrant, WalletSubmissionRecorder,
+    envelope_hash_hex, submit_authorized_transaction_and_wait,
 };
 
 /// Opens the submission receipt store for a profile.
@@ -336,9 +336,9 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
 }
 
 /// Inputs for [`sign_and_submit_authorized`].
-pub struct AuthorizedSubmissionRequest<'a, 'r> {
-    /// The checked mainnet write context.
-    pub context: &'a MainnetWriteContext,
+pub struct AuthorizedSubmissionRequest<'a, 'r, C: CheckedChain = Mainnet> {
+    /// The checked write context of the authorization's chain.
+    pub context: &'a CheckedWriteContext<C>,
     /// The primary RPC client bound to the authorization.
     pub client: &'a StellarRpcClient,
     /// The optional bound oracle client for failure verification.
@@ -361,7 +361,7 @@ pub struct AuthorizedSubmissionRequest<'a, 'r> {
     pub reconcile_with: &'a str,
 }
 
-impl std::fmt::Debug for AuthorizedSubmissionRequest<'_, '_> {
+impl<C: CheckedChain> std::fmt::Debug for AuthorizedSubmissionRequest<'_, '_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthorizedSubmissionRequest")
             .field("consumer", &self.consumer)
@@ -400,18 +400,21 @@ pub struct AuthorizedSubmissionError {
 /// Neither observes the ledger before signing, renders a surface error, nor
 /// completes an owed approval.
 ///
-/// Compiled in every build; without mainnet writes no authorization value
-/// exists, so the function cannot be called.
+/// Without mainnet writes no mainnet authorization value exists, so only
+/// protected testnet can call it.
 ///
 /// # Errors
 ///
 /// [`AuthorizedSubmissionError`]. The signed envelope leaves only with a
 /// success, because the spend of a failed call can be released.
-pub async fn sign_and_submit_authorized(
-    request: AuthorizedSubmissionRequest<'_, '_>,
-    authorization: MainnetTxSignAuthorization,
+pub async fn sign_and_submit_authorized<C: CheckedChain>(
+    request: AuthorizedSubmissionRequest<'_, '_, C>,
+    authorization: Authorization<C, Transaction>,
     sign_stage: impl FnOnce(&WalletError) -> InvalidationStage,
-) -> Result<(String, SubmissionResult), Box<AuthorizedSubmissionError>> {
+) -> Result<(String, SubmissionResult), Box<AuthorizedSubmissionError>>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
     let failed = |error: WalletError, signed_xdr: Option<&str>| {
         Box::new(AuthorizedSubmissionError {
             envelope: submission_error_envelope(
@@ -454,7 +457,7 @@ pub async fn sign_and_submit_authorized(
         Some(request.signer_kind),
         request.recorder,
         request.consumer,
-        MainnetSubmitGrant::Tx(authorization),
+        SubmitGrant::Tx(authorization),
     )
     .await
     {

@@ -1214,7 +1214,7 @@ marker or the new one.
   `crates/stellar-agent-cli/tests/cli/halt_check_discipline.rs` holds the rule for new code: every
   production file that calls a signer constructor also calls the check, and
   every write verb of `smart-account rules` and `smart-account signers` calls
-  it. `pay --build-only`, `claim --build-only` and
+  it. Standard testnet `pay --build-only`, `claim --build-only` and
   `smart-account migrate-verifier --dry-run` build no signer and skip the
   check. `accounts create` checks before it splits into its sponsored and its
   Friendbot mode. The `accounts deploy-c` and `deploy-*` dry runs
@@ -1245,6 +1245,7 @@ Missing or downgraded files therefore cannot weaken either loaded snapshot.
 Independently of the latch, `refuse_unsupported_write` returns
 `network.mainnet_write_forbidden` on mainnet and
 `profile.protected_writes_unavailable` on protected testnet.
+The staged modes of `pay` call it at their entry, before the endpoint flags and the halt check.
 For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
 `ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
 checks route support before network flags or signer access.
@@ -2051,7 +2052,8 @@ Reconciliation of an ordinary testnet reservation reads the primary alone. The l
 The covered stages check the per-operation fee against
 `classic_max_fee_per_op_stroops` before obtaining a witness.
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. MCP pay, create-account, trustline, and
+`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
 Opaque, fee-bump, and multi-operation staged envelopes remain outside this
@@ -3902,7 +3904,7 @@ Locked mint admission uses the same reducer against its authenticated successor.
 
 `PolicyEngine::evaluate_provisional` defers `minimum_reserve` and `balance_floor`, applies every other criterion and marks the evaluation provisional. Strict evaluation before signing requires the observed facts. For matched classic floors on testnet and mainnet, `FloorSource::read_requesting` checks readiness, reads the operating account under the readiness deadline, and projects `floor_reserved_stroops` at that read.
 The CLI `pay`, `claim`, `trustline`, and sponsored `accounts create` verbs evaluate on that source.
-Testnet pay and claim include full, build-only, sign-only, and submit-only routes.
+Standard testnet pay and claim include full, build-only, sign-only, and submit-only routes.
 Full and build-only routes use the preparation tool name; sign-only and submit-only use the commit tool name.
 Trustline floor reads include the requested trustline for reserve accounting.
 The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requesting` call `read_floor_source`.

@@ -668,21 +668,40 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
         ]
     };
 
-    for args in [
-        pay_args("prot").as_slice(),
-        trustline_args("prot").as_slice(),
-        &mpp::fresh_args("prot"),
-        &mpp::resume_args("prot"),
+    let staged = |stage: &[&'static str]| [pay_args("prot").as_slice(), stage].concat();
+    let mut runs = vec![
+        pay_args("prot").to_vec(),
+        trustline_args("prot").to_vec(),
+        mpp::fresh_args("prot").to_vec(),
+        mpp::resume_args("prot"),
+    ];
+    for stage in [
+        &["--build-only"][..],
+        &["--sign-only", "invalid"],
+        &["--submit-only", "invalid"],
     ] {
-        let run = run_in(home.path(), args);
-        assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
+        // Behind `network_context_for_command` each flag refuses with its own code.
+        for endpoint in [
+            &[][..],
+            &["--network", "mainnet"],
+            &["--rpc-url", rpc_url.as_str()],
+        ] {
+            runs.push([staged(stage).as_slice(), endpoint].concat());
+        }
+    }
+    for args in runs {
+        let run = run_in(home.path(), &args);
+        assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
         assert_eq!(
             run.error_code(),
             Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-            "stdout={} stderr={}",
+            "{args:?}: {} {}",
             run.stdout,
             run.stderr
         );
+    }
+    for directory in ["headless-keyring", "policies", "approvals", "operations"] {
+        assert!(!home.path().join(directory).exists(), "{directory}");
     }
     let rotate = run_in(home.path(), &["profile", "rotate-audit-key", "prot"]);
     assert_eq!(rotate.code, 0, "{}", rotate.stdout);

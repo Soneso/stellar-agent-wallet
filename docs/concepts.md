@@ -326,7 +326,7 @@ Provisional evaluation skips the floor; the strict evaluation before signing
 runs it. The criterion is enforceable only where a caller supplies an observed
 read with its reservation sum. On testnet and mainnet, CLI `pay`, `claim`,
 `trustline`, and sponsored `accounts create` supply both for a matched floor.
-Testnet `pay` and `claim` include build-only, sign-only, and submit-only
+On standard testnet, `pay` and `claim` include build-only, sign-only, and submit-only
 routes; the staged signing and submission routes use their commit tool's rule.
 The MCP pay, claim, create-account, and trustline preparations and commits
 also supply both. Off mainnet, a direct commit reads floor facts only for its own
@@ -482,7 +482,7 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched; the existing unsigned CLI pay and claim build-only paths remain available with their prerequisite checks.
+Protected-testnet runtime writes remain latched, and staged `pay` modes, `--build-only` included, refuse at their entry. The unsigned `claim --build-only` path remains available with its prerequisite checks.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
@@ -734,8 +734,10 @@ every tool that is not read-only:
 After applicable structural, build, and CLI endpoint refusals, both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
 `profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
-(`protections = "mainnet-equivalent"`), the same check sites refuse after the
-halt check with `profile.protected_writes_unavailable`.
+(`protections = "mainnet-equivalent"`), the same check sites, except those of the
+staged `pay` modes, refuse after the halt check with
+`profile.protected_writes_unavailable`. The staged `pay` modes
+refuse with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A
 SEP-43 sign-only signature, an x402 payment payload, or an MPP credential

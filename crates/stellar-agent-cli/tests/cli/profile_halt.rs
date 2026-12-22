@@ -196,7 +196,6 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
         .build();
     save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
     for mut args in [
-        vec!["pay", NEW_ACCOUNT_G, "1 XLM", "--build-only"],
         vec!["claim", HEX32, "--source", ACCOUNT_G, "--build-only"],
         vec![
             "accounts",

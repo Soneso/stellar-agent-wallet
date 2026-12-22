@@ -18,7 +18,6 @@ use stellar_agent_core::error::{FeeSource, InternalError, WalletError};
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::receipt::PaymentDestinations;
-use stellar_agent_network::MainnetWriteContext;
 use stellar_agent_network::cross_check::ClassicInputs;
 use stellar_agent_network::fees::ClassicFeeChoice;
 use stellar_agent_network::operation_entry::{
@@ -29,6 +28,7 @@ use stellar_agent_network::policy_state::{
     OperationRecorder, OperationState, OperationTool, OperationView, PersistedWindowStore,
     SlotKind,
 };
+use stellar_agent_network::{CheckedChain, CheckedWriteContext, MainnetWriteContext};
 
 use crate::commands::policy_engine::MainnetVerdict;
 use crate::commands::submission_record::accounting_audit_writer;
@@ -309,7 +309,7 @@ fn operation_step<T>(
 /// The caller holds no inbox store across the step, so the window commit
 /// never waits on the inbox while it holds the window lock.
 pub(super) fn approval_step<T>(
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
 ) -> Result<T, WalletError> {
     with_accounting_audit(context, |store, audit, request_id| {
@@ -323,7 +323,7 @@ pub(super) fn approval_step<T>(
 }
 
 fn with_accounting_audit<T>(
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     step: impl FnOnce(&PersistedWindowStore, &mut dyn OperationAudit, String) -> Result<T, WalletError>,
 ) -> Result<T, WalletError> {
     let profile = context.profile();

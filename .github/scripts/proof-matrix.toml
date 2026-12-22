@@ -441,7 +441,7 @@
 # stellar-agent-cli / bin:stellar-agent / commands::claim::tests::protected_claim_build_uses_profile_bounds
 # stellar-agent-cli / bin:stellar-agent / commands::trustline::tests::protected_trustline_build_uses_profile_bounds
 # These compare standard/protected testnet assembly, errors, terms and hashes.
-# Pay/claim include the public build-only dispatch with stored caps and endpoint validation.
+# Claim includes the public build-only dispatch with stored caps and endpoint validation.
 # stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::protected_pay_prepare_uses_profile_bounds
 # stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::protected_create_prepare_uses_profile_bounds
 # stellar-agent-mcp / lib / tools::claim::tests::protection_bounds::protected_claim_prepare_uses_profile_bounds
@@ -2885,7 +2885,7 @@ rows = ["cli.pay"]
 tests = [
   { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_build_only_pay_rejects_unsupported_endpoint_protocol" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_pay_rejects_unsupported_endpoint_protocol" },
 ]
 
 [[cell]]

@@ -5201,7 +5201,7 @@ impl WalletServer {
             return Ok(None);
         }
         self.write_evidence()
-            .map(|guard| Some(guard.context))
+            .map(|guard| Some(guard.context()))
             .map_err(|_| stellar_agent_core::error::NetworkError::MainnetWriteForbidden)
     }
 
@@ -6990,13 +6990,27 @@ pub(crate) mod tests {
         const BELOW_FLOOR_BALANCE_STROOPS: i64 = 40_000_000;
 
         #[derive(Clone)]
-        struct FloorRpc {
+        pub(crate) struct FloorRpc {
             source: String,
             source_key: String,
             source_balance: Arc<AtomicI64>,
             static_entries: Arc<Vec<(String, String)>>,
             unhealthy_after_reads: Arc<AtomicBool>,
             ledger_reads: Arc<AtomicUsize>,
+        }
+
+        impl FloorRpc {
+            /// A healthy endpoint that funds `source` and holds `entries`.
+            pub(crate) fn healthy(source: &str, entries: Vec<(String, String)>) -> Self {
+                Self {
+                    source: source.to_owned(),
+                    source_key: account_ledger_key_xdr(source),
+                    source_balance: Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS)),
+                    static_entries: Arc::new(entries),
+                    unhealthy_after_reads: Arc::default(),
+                    ledger_reads: Arc::default(),
+                }
+            }
         }
 
         impl Respond for FloorRpc {
@@ -7182,19 +7196,13 @@ pub(crate) mod tests {
                 }
                 static_entries.extend(extra_entries);
 
-                let source_balance = Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS));
-                let unhealthy_after_reads = Arc::new(AtomicBool::new(false));
-                let ledger_reads = Arc::new(AtomicUsize::new(0));
+                let responder = FloorRpc::healthy(&source, static_entries);
+                let source_balance = Arc::clone(&responder.source_balance);
+                let unhealthy_after_reads = Arc::clone(&responder.unhealthy_after_reads);
+                let ledger_reads = Arc::clone(&responder.ledger_reads);
                 let rpc = MockServer::start().await;
                 Mock::given(method("POST"))
-                    .respond_with(FloorRpc {
-                        source: source.clone(),
-                        source_key: account_ledger_key_xdr(&source),
-                        source_balance: Arc::clone(&source_balance),
-                        static_entries: Arc::new(static_entries),
-                        unhealthy_after_reads: Arc::clone(&unhealthy_after_reads),
-                        ledger_reads: Arc::clone(&ledger_reads),
-                    })
+                    .respond_with(responder)
                     .mount(&rpc)
                     .await;
 
@@ -11497,8 +11505,8 @@ pub(crate) mod tests {
                 .server
                 .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
                 .unwrap();
-            assert_eq!(guard.context.profile_name(), "operator");
-            assert_eq!(guard.context.authority(), "https://rpc.example.invalid");
+            assert_eq!(guard.context().profile_name(), "operator");
+            assert_eq!(guard.context().authority(), "https://rpc.example.invalid");
             assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
             assert!(
                 f.server
@@ -21747,7 +21755,7 @@ pub(crate) mod tests {
             /// A one-use audit readiness lease of the guard's profile.
             fn audit(&self) -> stellar_agent_network::mainnet::audit_readiness::AuditReadiness {
                 stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                    self.guard.context.profile(),
+                    self.guard.context().profile(),
                     "operator",
                 )
                 .unwrap()
@@ -21765,14 +21773,14 @@ pub(crate) mod tests {
                 use stellar_agent_network::mainnet::resolve::{
                     SorobanIntent, SorobanIntentRequest, resolve_soroban_intent,
                 };
-                let client = self.guard.context.primary_client().unwrap();
+                let client = self.guard.context().primary_client().unwrap();
                 let intent = SorobanIntent {
                     consumer: stellar_agent_network::mainnet::MainnetConsumer::X402Create,
                     root_invocation: &self.root,
                     network_id: self.network_id,
                 };
                 resolve_soroban_intent(SorobanIntentRequest {
-                    context: self.guard.context,
+                    context: self.guard.context(),
                     intent: &intent,
                     nonce,
                     signature_expiration_ledger,
@@ -22137,7 +22145,7 @@ pub(crate) mod tests {
                 &requirements,
                 MainnetConsumer::X402Create,
                 X402MainnetProofs::new(
-                    approved.guard.context,
+                    approved.guard.context(),
                     approved.guard.policy,
                     approved.guard.enablement,
                     &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
@@ -22601,9 +22609,9 @@ pub(crate) mod tests {
                 .mainnet_write_admission(MainnetConsumer::McpPay)
                 .unwrap();
             let signer = server.mainnet_enrolled_signer(&guard).unwrap();
-            let client = guard.context.primary_client().unwrap();
+            let client = guard.context().primary_client().unwrap();
             let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                guard.context.profile(),
+                guard.context().profile(),
                 "operator",
             )
             .unwrap();
@@ -22611,7 +22619,7 @@ pub(crate) mod tests {
             let authority =
                 MainnetAuthority::from_decision(outcome.mainnet_decision().unwrap(), None).unwrap();
             let resolved = resolve_tx_sign(TxSignRequest {
-                context: guard.context,
+                context: guard.context(),
                 consumer: MainnetConsumer::McpPay,
                 unsigned_envelope_xdr: f.envelope.envelope_xdr(),
                 client: &client,
@@ -22680,16 +22688,16 @@ pub(crate) mod tests {
                 .mainnet_write_admission(MainnetConsumer::McpPay)
                 .unwrap();
             let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
-            let client = guard.context.primary_client().unwrap();
+            let client = guard.context().primary_client().unwrap();
             let store = f.server.window_store.clone();
             let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                guard.context.profile(),
+                guard.context().profile(),
                 "operator",
             )
             .unwrap();
             let witness = bound_payment_witness(f, &client, xdr).await;
             let failure = resolve_tx_sign(TxSignRequest {
-                context: guard.context,
+                context: guard.context(),
                 consumer: MainnetConsumer::McpPay,
                 unsigned_envelope_xdr: xdr,
                 client: &client,
@@ -22729,7 +22737,7 @@ pub(crate) mod tests {
             assert!(
                 store
                     .open_authorizations(
-                        guard.context.profile(),
+                        guard.context().profile(),
                         stellar_agent_core::timefmt::now_unix_ms().unwrap()
                     )
                     .unwrap()

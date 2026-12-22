@@ -1107,21 +1107,21 @@ impl WalletServer {
         use stellar_agent_x402_identity::MainnetIdentityInputs;
 
         const TOOL: &str = "stellar_x402_authenticated_payment";
-        let profile = guard.context.profile();
-        let name = guard.context.profile_name();
+        let profile = guard.context().profile();
+        let name = guard.context().profile_name();
         let requirements = match decode_payment_required_input(&args.payment_required) {
             Ok(requirements) => requirements,
             Err(error) => return Ok(x402_error_to_tool_result(&error)),
         };
         let amount = match validate_requirements_for_payment(
             &requirements,
-            guard.context.network_passphrase(),
+            guard.context().network_passphrase(),
         ) {
             Ok(amount) => amount,
             Err(error) => return Ok(x402_error_to_tool_result(&error)),
         };
         let mut primary =
-            crate::tools::common::LazyPrimaryClient::new(|| guard.context.primary_client());
+            crate::tools::common::LazyPrimaryClient::new(|| guard.context().primary_client());
         let mut early_deadline = crate::tools::common::LazyReadinessDeadline::new();
         if let Err(result) = crate::tools::common::check_x402_payee_protocol(
             &requirements.pay_to,
@@ -1324,7 +1324,7 @@ impl WalletServer {
             root_invocation: &root,
             network_id: {
                 use sha2::{Digest, Sha256};
-                Sha256::digest(guard.context.network_passphrase().as_bytes()).into()
+                Sha256::digest(guard.context().network_passphrase().as_bytes()).into()
             },
         };
         let identity_audit = match audit_readiness(profile, name) {
@@ -1333,7 +1333,7 @@ impl WalletServer {
         };
         let inputs = MainnetIdentityInputs {
             approval_operation: Some(entry.id()),
-            context: guard.context,
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
@@ -1382,7 +1382,7 @@ impl WalletServer {
             .with_dispatch(&dispatch);
         let steps = crate::tools::business_entry::X402Steps::new(self, entry);
         let proofs = X402MainnetProofs::new(
-            guard.context,
+            guard.context(),
             guard.policy,
             guard.enablement,
             &authority,
@@ -1417,7 +1417,7 @@ impl WalletServer {
             }
         };
         Ok(self.finalize_x402_release(
-            guard.context,
+            guard.context(),
             &store,
             &authority,
             &steps,

@@ -2156,13 +2156,13 @@ impl Boundary {
         let store = self.store();
         let intent = self.intent();
         let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-            guard.context.profile(),
+            guard.context().profile(),
             "operator",
         )
         .unwrap();
         let authorization = resolve_message_sign(MessageSignRequest {
             approval_operation: self.approval_operation(authority),
-            context: guard.context,
+            context: guard.context(),
             consumer: MainnetConsumer::X402Authenticated,
             intent: &intent,
             message: facts,
@@ -2173,7 +2173,7 @@ impl Boundary {
             store: &store,
         })
         .unwrap();
-        consume_message_sign(guard.context, authorization, &store).unwrap()
+        consume_message_sign(guard.context(), authorization, &store).unwrap()
     }
 
     /// The operation of `authority`'s durable approval record, read from the
@@ -2454,7 +2454,7 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
     let store = b.store();
     let intent = b.intent();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
@@ -2465,7 +2465,7 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
         Some(&b.double.endpoint()),
         stellar_agent_x402_identity::MainnetIdentityInputs {
             approval_operation: None,
-            context: guard.context,
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
@@ -2511,7 +2511,7 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
     let store = b.store();
     let intent = b.intent();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
@@ -2522,7 +2522,7 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
         Some(&b.double.endpoint()),
         stellar_agent_x402_identity::MainnetIdentityInputs {
             approval_operation: None,
-            context: guard.context,
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
@@ -2555,13 +2555,13 @@ async fn the_identity_inputs_print_the_profile_only() {
     let store = b.store();
     let intent = b.intent();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
     let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
         approval_operation: None,
-        context: guard.context,
+        context: guard.context(),
         intent: &intent,
         policy: guard.policy,
         enablement: guard.enablement,
@@ -2578,7 +2578,7 @@ async fn the_identity_inputs_print_the_profile_only() {
         printed,
         format!(
             "MainnetIdentityInputs {{ profile: {:?}, .. }}",
-            guard.context.profile_name()
+            guard.context().profile_name()
         )
     );
     assert!(!printed.contains(&entry.approval_nonce), "{printed}");
@@ -2604,13 +2604,13 @@ async fn the_identity_inputs_print_the_profile_only() {
         stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(&decision, None)
             .unwrap();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
     let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
         approval_operation: None,
-        context: guard.context,
+        context: guard.context(),
         intent: &intent,
         policy: guard.policy,
         enablement: guard.enablement,
@@ -2623,7 +2623,7 @@ async fn the_identity_inputs_print_the_profile_only() {
         printed,
         format!(
             "MainnetIdentityInputs {{ profile: {:?}, .. }}",
-            guard.context.profile_name()
+            guard.context().profile_name()
         )
     );
     assert!(
@@ -2648,7 +2648,7 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
     let store = b.store();
     let intent = b.intent();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
@@ -2664,7 +2664,7 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
         Some(&b.double.endpoint()),
         stellar_agent_x402_identity::MainnetIdentityInputs {
             approval_operation: b.approval_operation(&authority),
-            context: guard.context,
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
@@ -2717,7 +2717,7 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
     let store = b.store();
     let intent = b.intent();
     let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-        guard.context.profile(),
+        guard.context().profile(),
         "operator",
     )
     .unwrap();
@@ -2728,7 +2728,7 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
         Some(&b.double.endpoint()),
         stellar_agent_x402_identity::MainnetIdentityInputs {
             approval_operation: None,
-            context: guard.context,
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,

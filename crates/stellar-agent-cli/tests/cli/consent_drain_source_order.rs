@@ -21,7 +21,7 @@ fn mainnet_write_pipeline() -> &'static str {
     let wrapper = function_body(
         "common/mainnet_write.rs",
         production,
-        "pub(crate) async fn authorize_and_submit(",
+        "pub(crate) async fn authorize_and_submit<",
     );
     let parsed: syn::ItemFn = syn::parse_str(wrapper).unwrap();
     let [syn::Stmt::Expr(syn::Expr::Await(awaited), None)] = parsed.block.stmts.as_slice() else {
@@ -60,7 +60,7 @@ fn mainnet_write_pipeline() -> &'static str {
     function_body(
         "common/mainnet_write.rs",
         production,
-        "async fn authorize_and_submit_inner(",
+        "async fn authorize_and_submit_inner<",
     )
 }
 
@@ -291,7 +291,7 @@ fn the_mainnet_confirmation_follows_the_enrolled_proof() {
     assert_called_between(
         "common/mainnet_write.rs",
         mainnet_write_pipeline(),
-        "async fn authorize_and_submit_inner(",
+        "async fn authorize_and_submit_inner<",
         "enrolled_signer(",
         "cli_mainnet_authority(",
         "drain_consent_rows_before_signing(",
@@ -311,7 +311,7 @@ fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
     assert_called_between(
         "common/mainnet_write.rs",
         mainnet_write_pipeline(),
-        "async fn authorize_and_submit_inner(",
+        "async fn authorize_and_submit_inner<",
         "cli_mainnet_authority(",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
@@ -319,7 +319,7 @@ fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
     assert_called_between(
         "common/mainnet_write.rs",
         mainnet_write_pipeline(),
-        "async fn authorize_and_submit_inner(",
+        "async fn authorize_and_submit_inner<",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
         "audit_readiness(",
@@ -369,7 +369,7 @@ fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
         assert_called_between(
             "common/mainnet_write.rs",
             mainnet_write_pipeline(),
-            "async fn authorize_and_submit_inner(",
+            "async fn authorize_and_submit_inner<",
             "audit_readiness(",
             "prepare_mainnet_recorder(",
             resolver,
@@ -383,7 +383,7 @@ fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
         assert_called_between(
             "common/mainnet_write.rs",
             mainnet_write_pipeline(),
-            "async fn authorize_and_submit_inner(",
+            "async fn authorize_and_submit_inner<",
             mint,
             "mainnet_signer(",
             "sign_and_submit_authorized(",

@@ -324,7 +324,8 @@ secret.
 | `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. MCP pay, create-account, trustline, and
+`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
 Opaque, fee-bump, and multi-operation staged envelopes are outside this
@@ -849,14 +850,15 @@ read, parsed, or validated refuses the same actions with
 `profile.halt_unreadable`, and so does `stellar-agent profile resume <name>`:
 repair the file or remove the marker path by hand.
 
-Every CLI command that signs or submits checks the loaded protections after disk halt.
+Every CLI command that signs or submits, except the staged pay modes, checks the loaded protections after disk halt.
 Removing or downgrading the profile file cannot weaken that loaded latch.
-Testnet pay/claim build-only skips halt and latch, but protected RPC overrides still refuse.
+Testnet claim build-only and standard testnet pay build-only skip halt and latch, but protected RPC overrides still refuse.
+A protected profile refuses every staged pay mode before the endpoint and halt checks.
 `profile halt` writes the marker through a temporary file and a rename,
 `profile resume` removes it, and neither holds it open, so a reader on any
 platform sees the old marker, the new one, or none. On a protected testnet
-profile (`protections = "mainnet-equivalent"`), the same actions refuse after
-the halt check with `profile.protected_writes_unavailable`. `profile show`
+profile (`protections = "mainnet-equivalent"`), the same actions, except the
+staged pay modes, refuse after the halt check with `profile.protected_writes_unavailable`. `profile show`
 reports `halted`, `halted_at`, `halt_reason`, and the effective `protections`
 level.
 

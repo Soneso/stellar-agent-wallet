@@ -203,7 +203,7 @@ impl WalletServer {
         commit: CanonicalCommit<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         use crate::server::WriteContext;
-        match guard.context {
+        match guard.context() {
             WriteContext::Mainnet(context) => {
                 self.canonical_commit_on(guard, context, client, target, readiness_deadline, commit)
                     .await

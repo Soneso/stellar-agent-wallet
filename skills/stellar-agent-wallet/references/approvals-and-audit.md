@@ -323,7 +323,7 @@ The classic envelopes the wallet builds on standard testnet carry no time bound.
 carry a deadline of at most 120 seconds, which bounds their horizon.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. The existing unsigned CLI pay and claim build-only paths retain their prerequisite checks.
+Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Staged pay modes, build-only included, refuse at their entry. The unsigned claim build-only path retains its prerequisite checks.
 The checked library can resolve and mint classic canonical transactions on
 protected Testnet in both builds. Its canonical rebuild binds the checked chain,
 fresh source sequence and current signed fee cap, and obtains one witness over
@@ -389,7 +389,7 @@ and evaluates both versions. Every nested value is signed.
   Provisional evaluation skips it; strict evaluation does not.
   On testnet and mainnet, CLI `pay`, `claim`, `trustline`, and sponsored
   `accounts create` read the operating balance and reservations for a matched floor.
-  Testnet pay and claim include build-only, sign-only, and submit-only routes.
+  Standard testnet pay and claim include build-only, sign-only, and submit-only routes.
   MCP pay, claim, create-account, and trustline preparations and commits also
   supply these facts. Off mainnet, direct commits select floors from their own rule.
   Toolset payment preparations and commits also select the outer invocation rule
