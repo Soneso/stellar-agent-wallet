@@ -482,7 +482,7 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched, and staged `pay` modes, `--build-only` included, refuse at their entry. The unsigned `claim --build-only` path remains available with its prerequisite checks.
+Protected-testnet runtime writes remain latched, and staged `pay` and `claim` modes, `--build-only` included, refuse at their entry.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
@@ -735,8 +735,8 @@ After applicable structural, build, and CLI endpoint refusals, both refuse with 
 resume command. A marker that exists but cannot be read refuses with
 `profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
 (`protections = "mainnet-equivalent"`), the same check sites, except those of the
-staged `pay` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`. The staged `pay` modes
+staged `pay` and `claim` modes, refuse after the halt check with
+`profile.protected_writes_unavailable`. The staged `pay` and `claim` modes
 refuse with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A

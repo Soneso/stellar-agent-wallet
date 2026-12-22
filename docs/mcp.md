@@ -1232,6 +1232,8 @@ Toolset balances uses the same handler on admitted testnet routes; mainnet tools
 claimable-balance record and the current issued-asset trustline.
 Both canonical and legacy commits check trustline existence, authorization and
 headroom before signing and before legacy nonce consumption.
+Claim preparation and commit subtract the balance and buying liabilities from
+the trustline limit to find the available room.
 
 Canonical claim preparation witnesses the complete record before storing or
 offering approval. Repeated preparation witnesses a fresh candidate and retains

@@ -405,7 +405,8 @@ fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
         .filter(|path| {
             let source = std::fs::read_to_string(path).expect("source file reads");
             production_lines(&source).iter().any(|line| {
-                line.contains("authorize_and_submit(") && !line.contains("fn authorize_and_submit(")
+                (line.contains("authorize_and_submit(") || line.contains("run_payment("))
+                    && !line.contains("fn ")
             })
         })
         .map(|path| {

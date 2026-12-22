@@ -560,12 +560,18 @@ impl BalanceView {
         if reserves_stroops < 0 {
             return Err(account_malformed("negative reserve"));
         }
-        let spendable = self
+        let overflow = || account_malformed("the balance and its liabilities overflow");
+        let available = self
             .balance_stroops()?
             .checked_sub(reported_stroops(&self.selling_liabilities)?)
-            .and_then(|rest| rest.checked_sub(reserves_stroops))
-            .ok_or_else(|| account_malformed("the balance and its liabilities overflow"))?;
-        if spendable < need_stroops {
+            .ok_or_else(overflow)?;
+        if reserves_stroops
+            .checked_add(need_stroops)
+            .is_none_or(|required| available < required)
+        {
+            let spendable = available
+                .checked_sub(reserves_stroops)
+                .ok_or_else(overflow)?;
             return Err(WalletError::Ledger(LedgerError::InsufficientBalance {
                 asset: self.asset.code.clone().unwrap_or_else(|| "XLM".to_owned()),
                 have: spendable.to_string(),
@@ -1291,7 +1297,7 @@ pub(crate) fn project_trustline_entry(
 ///
 /// `TrustLineEntryExt::V1` carries liabilities; `V0` (no extension) returns
 /// zero liabilities.
-fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, i64) {
+pub fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, i64) {
     use stellar_xdr::TrustLineEntryExt;
     match &tl.ext {
         TrustLineEntryExt::V0 => (0, 0),
@@ -3282,6 +3288,13 @@ mod tests {
                 )
             );
         }
+        assert_eq!(
+            view(i64::MAX, 0, 0, 0)
+                .check_native_spendable(i64::MAX)
+                .unwrap_err()
+                .code(),
+            "ledger.insufficient_balance"
+        );
         for (view, code) in [
             (view(14_999_999, 0, 0, 0), "ledger.insufficient_balance"),
             (view(0, i64::MAX, 0, 0), "network.rpc_response_malformed"),

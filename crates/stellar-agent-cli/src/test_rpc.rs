@@ -285,7 +285,6 @@ impl ClassicRpc {
     }
 
     /// Answers through `script` before the endpoint's own answers.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn with_script(
         mut self,
         script: impl Fn(&str, usize, &Value) -> Option<Value> + Send + Sync + 'static,
@@ -784,6 +783,27 @@ pub(crate) fn last_rendered() -> Value {
     crate::common::render::take_rendered_for_test()
         .pop()
         .expect("the command printed an envelope")
+}
+
+pub(crate) fn replace_policy_on_audit(profile: &Profile, name: &str, body: &str) {
+    use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
+    // Audit acquisition falls between the decision and record on both paths.
+    let (path, _) =
+        install_signed_policy(profile, name, &body.replace("sequence = 1", "sequence = 2"));
+    let replacement = path.with_extension("next");
+    std::fs::rename(&path, &replacement).unwrap();
+    let key = &profile.audit_log_hash_chain_key_id;
+    install_with_read_hooks(vec![ReadHook::new(
+        &key.service,
+        &key.account,
+        Arc::new(move || {
+            if replacement.exists() {
+                std::fs::rename(&replacement, &path).unwrap();
+            }
+        }),
+    )])
+    .unwrap();
+    stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
 }
 
 /// Installs `body` as the policy `name`, signed by an owner key it enrolls for

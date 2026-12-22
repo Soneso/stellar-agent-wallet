@@ -787,21 +787,6 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
             &[][..],
         ),
         (
-            "commands/claim.rs",
-            &[
-                "evaluate_claim_policy(",
-                "evaluate_staged_claim_policy(",
-                "evaluate_mainnet_policy(",
-            ][..],
-            &["audit_acquisition::for_origin("][..],
-            &[
-                "sign_envelope(",
-                "submit_envelope(",
-                "authorize_and_submit(",
-            ][..],
-            &[][..],
-        ),
-        (
             "commands/trustline.rs",
             &["evaluate_value_moving_policy(", "evaluate_mainnet_policy("][..],
             &["value_audit::require_value_audit_writer("][..],
@@ -827,6 +812,68 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
             assert!(
                 staged.contains(".supplied("),
                 "Sign and Submit must check the supplied envelope"
+            );
+
+            use stellar_agent_test_support::source_order::assert_calls_in_order;
+            for (function, calls) in [
+                (
+                    "fn check_guards(",
+                    &["check.await?", "cap()?", ".check_native_spendable("][..],
+                ),
+                (
+                    "fn run<",
+                    &[
+                        ".evaluate(",
+                        ".check_guards(",
+                        "check_built_fee_cap(",
+                        ".witness(",
+                        "audit_acquisition::for_origin(",
+                        "build_recorder(",
+                        "signer()",
+                        "submit_transaction_and_wait(",
+                    ][..],
+                ),
+                (
+                    "(Request::Claim(_), Mode::Full) => {",
+                    &["prepare(now_ms)", "sign(&mut result.envelope_xdr)"],
+                ),
+                (
+                    "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
+                    &[
+                        "check_envelope_address_forms(",
+                        "init()",
+                        "checked_client(",
+                        ".reconcile(",
+                        "load_gate()",
+                        ".supplied(",
+                    ],
+                ),
+                (
+                    "fn checked<",
+                    &[
+                        "claimable_balance_ids(",
+                        "evaluate(",
+                        ".check_guards(",
+                        "check_classic_fee_cap_signed(",
+                        "obtain_classic_witness_bound(",
+                        "witnessed_claim_payload(",
+                        "require_retained_witnessed_claim(",
+                        "execute(",
+                    ],
+                ),
+            ] {
+                assert_calls_in_order(file, production, function, calls);
+            }
+            assert_calls_in_order(
+                "entry.rs",
+                include_str!("../../../stellar-agent-claimable/src/entry.rs"),
+                "fn guard_claim(",
+                &[
+                    "require_claimant(",
+                    "require_predicate_satisfied(",
+                    "fetch_trustline_state(",
+                    "check_trustline(",
+                ],
             );
         }
         let policies = call_indices(production, policy_calls);

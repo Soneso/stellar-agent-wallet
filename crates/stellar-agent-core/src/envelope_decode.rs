@@ -673,6 +673,7 @@ pub fn decode_claim_envelope(
     let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
     let mut args = decode_claim_args(tx.fee, &op, &source_strkey, "stellar_claim_commit")?;
     ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut args);
+    args["balance_id"] = args["balance_id_hex72"].clone();
     Ok(DecodedClaimEnvelope {
         args,
         source: source_strkey,
@@ -978,7 +979,7 @@ fn decode_change_trust_args(
 }
 
 /// Renders a claimable balance ID as `(hex72, B-strkey)`.
-fn claimable_balance_ids(balance_id: &stellar_xdr::ClaimableBalanceId) -> (String, String) {
+pub fn claimable_balance_ids(balance_id: &stellar_xdr::ClaimableBalanceId) -> (String, String) {
     let stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) = balance_id;
     let hex72 = format!("00000000{}", crate::hex::encode(&hash.0));
     let strkey = format!("{}", stellar_strkey::ClaimableBalance::V0(hash.0));
@@ -2618,7 +2619,9 @@ mod tests {
         );
 
         let decoded = decode_claim_envelope(&xdr_b64).unwrap();
-        assert_eq!(decoded.args, result);
+        let mut expected = result;
+        expected["balance_id"] = expected_hex72.into();
+        assert_eq!(decoded.args, expected);
         assert_eq!(decoded.source, SOURCE_G);
         assert_eq!(decoded.total_fee_stroops, 100);
     }

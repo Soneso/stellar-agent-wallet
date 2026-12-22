@@ -323,7 +323,7 @@ The classic envelopes the wallet builds on standard testnet carry no time bound.
 carry a deadline of at most 120 seconds, which bounds their horizon.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Staged pay modes, build-only included, refuse at their entry. The unsigned claim build-only path retains its prerequisite checks.
+Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Staged pay and claim modes, build-only included, refuse at their entry.
 The checked library can resolve and mint classic canonical transactions on
 protected Testnet in both builds. Its canonical rebuild binds the checked chain,
 fresh source sequence and current signed fee cap, and obtains one witness over

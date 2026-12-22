@@ -25,9 +25,8 @@
 
 /// The value verbs and the source that has to call the pass.
 ///
-/// `pay` shares a single reconciliation step across three paths.
-/// `claim` carries three pipelines (the full one,
-/// `--submit-only` and the mainnet one), and `trustline` and sponsored
+/// Pay and claim share staged and checked reconciliation. Their full
+/// paths sample the clock at different points. `trustline` and sponsored
 /// `accounts create` two each (the full one and the mainnet one), which the
 /// occurrence count covers. `trade` and both vault calls share the DeFi gate.
 const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
@@ -36,7 +35,6 @@ const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
         include_str!("../../../stellar-agent-network/src/payment.rs"),
         1,
     ),
-    ("claim", include_str!("../../src/commands/claim.rs"), 3),
     (
         "trustline",
         include_str!("../../src/commands/trustline.rs"),
@@ -93,8 +91,8 @@ fn every_value_verb_runs_the_bounded_reconciliation_pass() {
         if *verb == "pay" {
             assert_eq!(
                 normalised.matches(".reconcile(").count(),
-                3,
-                "full, submit and checked pay"
+                4,
+                "full pay and claim, submit and checked execution"
             );
         }
         let found = normalised.matches(PASS_CALL).count();

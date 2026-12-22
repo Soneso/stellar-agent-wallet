@@ -2179,7 +2179,10 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         };
         match case {
             ClaimCase::FrozenTrustline => trustline.flags = 0,
-            ClaimCase::FullTrustline => trustline.balance = trustline.limit,
+            ClaimCase::FullTrustline => {
+                trustline.balance = trustline.limit - CLAIM_AMOUNT_STROOPS;
+                trustline.ext = stellar_agent_test_support::xdr_fixtures::buying_liabilities(1);
+            }
             ClaimCase::DivergingTrustline => trustline.balance = 1,
             _ => {}
         }

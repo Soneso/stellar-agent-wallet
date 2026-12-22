@@ -232,15 +232,13 @@ enum Commands {
 
     /// Claim a Stellar claimable balance (`ClaimClaimableBalance`).
     ///
-    /// Fetches the on-chain `ClaimableBalanceEntry`, renders a typed preview,
-    /// then enforces the claim guards before signing: claimant membership,
-    /// predicate satisfaction, non-native trustline state, and native-XLM fee
-    /// affordability. On mainnet only the full pipeline runs, under the
-    /// mainnet authorization; the staged modes, and every mainnet run of a
-    /// build without `mainnet-write`, refuse with
-    /// `network.mainnet_write_forbidden` before any RPC call. Supports the
-    /// three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
-    /// `--submit-only <xdr>`. Default: build → sign → submit atomically.
+    /// By default, build, sign and submit. Full and build modes prepare
+    /// a preview and evaluate policy before checking claimant membership,
+    /// predicate, trustline, fee cap and spendable XLM. Only standard testnet
+    /// accepts `--build-only`, `--sign-only <xdr>` and `--submit-only <xdr>`.
+    /// Mainnet stages and builds without `mainnet-write` on mainnet refuse
+    /// with `network.mainnet_write_forbidden`. Protected testnet refuses with
+    /// `profile.protected_writes_unavailable`.
     Claim(Box<commands::claim::ClaimArgs>),
 
     /// Toolset install, uninstall, list, and capability check (`toolsets run`).

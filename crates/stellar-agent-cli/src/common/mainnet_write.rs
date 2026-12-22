@@ -2024,7 +2024,6 @@ mod tests {
         );
         assert!(!profile.audit_log_path.exists());
 
-        // Claim build-only skips the latch; its Noop engine still refuses.
         let claim = Wrap::parse_from([
             "claim",
             "--profile",
@@ -2041,22 +2040,10 @@ mod tests {
         let (code, envelope) = crate::commands::claim::tests::run_capturing(&claim.args).await;
         assert_eq!(code, 1, "{envelope}");
         assert_eq!(
-            envelope["error"]["code"], "policy.engine_required",
+            envelope["error"]["code"], "profile.protected_writes_unavailable",
             "{envelope}"
         );
-        assert!(
-            envelope["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("destructive tools on a protected profile"),
-            "{envelope}"
-        );
-        let methods = crate::test_rpc::methods(&server).await;
-        assert!(
-            methods.iter().any(|m| m == "getLedgerEntries")
-                && !methods.iter().any(|m| m == "sendTransaction"),
-            "{methods:?}"
-        );
+        assert!(crate::test_rpc::methods(&server).await.is_empty());
         assert_eq!(
             crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
             before_signers

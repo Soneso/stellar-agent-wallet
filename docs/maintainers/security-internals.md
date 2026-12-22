@@ -1246,7 +1246,7 @@ Missing or downgraded files therefore cannot weaken either loaded snapshot.
 Independently of the latch, `refuse_unsupported_write` returns
 `network.mainnet_write_forbidden` on mainnet and
 `profile.protected_writes_unavailable` on protected testnet.
-The staged modes of `pay` call it at their entry, before the endpoint flags and the halt check.
+The staged modes of `pay` and `claim` call it at their entry, before the endpoint flags and the halt check.
 For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
 `ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
 checks route support before network flags or signer access.
@@ -2058,7 +2058,7 @@ Reconciliation of an ordinary testnet reservation reads the primary alone. The l
 The covered stages check the per-operation fee against
 `classic_max_fee_per_op_stroops` before obtaining a witness.
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+`--sign-only`, and `--submit-only`. On protected profiles, both check it only
 in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.

@@ -266,6 +266,16 @@ pub fn trustline_entry_xdr(
         .unwrap_or_else(|err| panic!("TrustLine XDR encoding failed: {err}"))
 }
 
+/// Trustline extension reserving capacity for open buy offers.
+#[must_use]
+pub fn buying_liabilities(buying: i64) -> stellar_xdr::TrustLineEntryExt {
+    use stellar_xdr::{Liabilities, TrustLineEntryExt, TrustLineEntryV1, TrustLineEntryV1Ext};
+    TrustLineEntryExt::V1(TrustLineEntryV1 {
+        liabilities: Liabilities { buying, selling: 0 },
+        ext: TrustLineEntryV1Ext::V0,
+    })
+}
+
 /// Builds a base64-encoded `LedgerKey::Data` XDR for `account_address` and `data_key`.
 ///
 /// # Panics

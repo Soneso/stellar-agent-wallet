@@ -1,13 +1,14 @@
-//! Classic payment inputs, observations and execution.
+//! Classic payment and claim inputs, observations and execution.
 
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, pin::Pin};
 use stellar_agent_core::{
     StellarAmount,
     approval::IntentPayload,
     cross_check::{CrossCheckValue, ThresholdSet},
     envelope::Envelope,
     envelope_decode::{
-        ClassicMemo, EnvelopeDecodeError, MemoKind, decode_pay_envelope, payment_memo_shape,
+        ClassicMemo, EnvelopeDecodeError, MemoKind, claimable_balance_ids, decode_claim_envelope,
+        decode_pay_envelope, payment_memo_shape,
     },
     error::{NetworkError, ValidationError, WalletError},
     mainnet::verified_policy::VerifiedPolicy,
@@ -18,7 +19,7 @@ use stellar_agent_core::{
     },
     profile::{Profile, ProtectionRequirements, loader::ProfileOrigin, schema::PolicyEngineKind},
 };
-use stellar_xdr::Memo;
+use stellar_xdr::{ClaimableBalanceId::ClaimableBalanceIdTypeV0 as V0, Hash, Memo};
 
 use crate::{
     AccountView, Asset, CLASSIC_SINGLE_OPERATION_COUNT, CheckedChain, CheckedWriteContext,
@@ -28,8 +29,9 @@ use crate::{
     check_built_fee_cap, check_classic_fee_cap,
     counterparty::{CounterpartyCacheSnapshot, resolver_for_profile},
     cross_check::{
-        AccountObservation, CrossCheckOutcome, DestinationObservation, MemoObservation,
-        PayWitnessInputs, TrustlineObservation, obtain_classic_witness,
+        AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation, ClassicInputs,
+        CrossCheckOutcome, DestinationObservation, MemoObservation, PayWitnessInputs,
+        TrustlineObservation, claim_trustline_observation, obtain_classic_witness,
         obtain_classic_witness_bound,
     },
     fees::{
@@ -87,27 +89,86 @@ pub struct Payment<'a> {
     pub memo_return_hex: Option<&'a str>,
 }
 
-/// An unsigned payment with its primary observations.
+/// Operation-specific inputs to the classic payment workflow.
+#[derive(Clone, Copy)]
+pub enum Request<'a> {
+    /// Send an asset.
+    Pay(&'a Payment<'a>),
+    /// Claim a balance, keeping preview and guard rules with the caller.
+    Claim(&'a Claim<'a>),
+}
+
+struct Candidate<'c> {
+    built: BuiltPaymentEnvelope,
+    payload: Option<IntentPayload>,
+    guard: Option<ClaimGuard<'c>>,
+}
+
+/// Claim inputs. Supplied transactions bypass ID parsing and preview.
+pub struct Claim<'a> {
+    /// Requested stage.
+    pub mode: Mode<'a>,
+    /// Protected replay key.
+    pub business_id: Option<&'a str>,
+    /// Claimant.
+    pub source: &'a str,
+    /// Optional bid.
+    pub fee: Option<&'a str>,
+    /// Validate the arguments before probing.
+    pub parse: Box<dyn Fn() -> Result<[u8; 32], Envelope<()>> + 'a>,
+    /// Preserve the caller's claim-specific build diagnostics.
+    pub error: fn(WalletError) -> Envelope<()>,
+    /// Missing balance refusal.
+    pub missing: fn() -> Envelope<()>,
+    /// Derive the policy arguments from the entry retained for comparison.
+    pub facts: ClaimFacts,
+    /// Prepare the preview and defer the guards until after policy.
+    pub preview: Box<Preview<'a>>,
+}
+
+/// The guard may borrow the primary client through policy evaluation.
+pub type Preview<'a> = dyn for<'c> Fn(
+        &'c StellarRpcClient,
+        &stellar_xdr::ClaimableBalanceEntry,
+    ) -> Result<ClaimGuard<'c>, Envelope<()>>
+    + 'a;
+
+/// An issued claim retains the raw trustline for comparison.
+pub type ClaimGuard<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<stellar_xdr::TrustLineEntry>, Envelope<()>>> + 'a>>;
+
+/// The validated XDR identity is the only source of policy ID fields.
+pub type ClaimFacts =
+    fn(&stellar_xdr::ClaimableBalanceId) -> serde_json::Map<String, serde_json::Value>;
+
+/// An unsigned transaction with its primary observations.
 #[derive(Debug)]
 pub struct BuiltPaymentEnvelope {
     /// Unsigned transaction.
     pub envelope_xdr: String,
-    /// Memo in policy form.
-    memo: ClassicMemo,
     /// Bid and selection label.
     pub fee_selection: ClassicFeeSelection,
-    /// Bid source before selection.
     fee_choice: ClassicFeeChoice,
-    /// Debit asset.
-    asset: Asset,
-    /// Observed memo requirement.
-    memo_observation: MemoObservation,
-    /// Debit in base units.
-    amount_stroops: i64,
-    /// Source supplying the sequence.
     source_account_view: AccountView,
-    /// Destination identity if present.
     dest_account_view: Option<AccountView>,
+    details: Details,
+}
+
+#[derive(Debug)]
+enum Details {
+    Pay {
+        spelling: String,
+        memo: ClassicMemo,
+        asset: Asset,
+        memo_observation: MemoObservation,
+        amount_stroops: i64,
+        destination: String,
+    },
+    Claim {
+        record: stellar_xdr::ClaimableBalanceEntry,
+        facts: ClaimFacts,
+        error: fn(WalletError) -> Envelope<()>,
+    },
 }
 
 /// Inputs validated before fee selection.
@@ -225,33 +286,46 @@ impl<'a> Payment<'a> {
         let memo_observation =
             crate::sep29::check_memo_required(client, self.destination, memo_present).await?;
 
-        let mut builder = ClassicOpBuilder::new(
+        let envelope_xdr = assemble(
+            context,
+            profile,
             source,
             source_account.sequence_number,
-            context.network_passphrase(),
             fee_selection.per_op_stroops,
-        );
-
-        builder.payment(self.destination, amount, &asset)?;
-        builder.memo(&memo)?;
-
-        builder.with_protection_deadline(profile.protection_requirements())?;
-        let envelope_xdr = builder.build()?;
+            |b| b.payment(self.destination, amount, &asset)?.memo(&memo),
+        )?;
 
         let dest_account_view = read_destination(client, self.destination).await?;
 
         Ok(BuiltPaymentEnvelope {
             envelope_xdr,
-            memo: memo_fact,
             fee_selection,
             fee_choice,
-            asset,
-            memo_observation,
-            amount_stroops: amount.as_stroops(),
             source_account_view: source_account,
             dest_account_view,
+            details: Details::Pay {
+                spelling: self.asset.to_owned(),
+                memo: memo_fact,
+                asset,
+                memo_observation,
+                amount_stroops: amount.as_stroops(),
+                destination: self.destination.to_owned(),
+            },
         })
     }
+}
+
+fn assemble(
+    context: &NetworkContext,
+    profile: &Profile,
+    source: &str,
+    sequence: i64,
+    fee: u32,
+    operation: impl FnOnce(&mut ClassicOpBuilder) -> Result<&mut ClassicOpBuilder, WalletError>,
+) -> Result<String, WalletError> {
+    let mut builder = ClassicOpBuilder::new(source, sequence, context.network_passphrase(), fee);
+    operation(&mut builder)?.with_protection_deadline(profile.protection_requirements())?;
+    builder.build()
 }
 
 /// Only an absent account can be presented to the witness as missing.
@@ -292,35 +366,39 @@ struct PaymentObservations<'a> {
     amount_stroops: i64,
 }
 
-async fn witness_payment(
-    client: &StellarRpcClient,
-    context: &NetworkContext,
-    profile: &Profile,
-    observed: PaymentObservations<'_>,
-    tool: &'static str,
-) -> Result<CrossCheckOutcome, WalletError> {
-    let witness = payment_witness_inputs(client, observed).await?;
-    obtain_classic_witness(
-        profile,
-        context,
-        CrossCheckValue::Amount {
-            asset: &witness.asset,
-            base_units: witness.base_units,
-        },
-        witness.inputs,
-        tool,
-    )
-    .await
+struct PaymentWitness {
+    amount: Option<(stellar_agent_core::asset_id::CanonicalAsset, i128)>,
+    inputs: ClassicInputs,
 }
 
-/// What a payment's witness is valued on and compares.
-struct PaymentWitness {
-    /// The send asset.
-    asset: stellar_agent_core::asset_id::CanonicalAsset,
-    /// The source debit in the send asset's base units.
-    base_units: i128,
-    /// The primary observations the oracle compares.
-    inputs: PayWitnessInputs,
+impl PaymentWitness {
+    fn value(
+        amount: &Option<(stellar_agent_core::asset_id::CanonicalAsset, i128)>,
+    ) -> CrossCheckValue<'_> {
+        match amount {
+            Some((asset, units)) => CrossCheckValue::Amount {
+                asset,
+                base_units: *units,
+            },
+            None => CrossCheckValue::Unvalued,
+        }
+    }
+
+    async fn obtain(
+        self,
+        context: &NetworkContext,
+        profile: &Profile,
+        tool: &'static str,
+    ) -> Result<CrossCheckOutcome, WalletError> {
+        obtain_classic_witness(
+            profile,
+            context,
+            Self::value(&self.amount),
+            self.inputs,
+            tool,
+        )
+        .await
+    }
 }
 
 async fn payment_witness_inputs(
@@ -336,8 +414,7 @@ async fn payment_witness_inputs(
     )
     .await?;
     Ok(PaymentWitness {
-        asset,
-        base_units: i128::from(observed.amount_stroops),
+        amount: Some((asset, i128::from(observed.amount_stroops))),
         inputs: PayWitnessInputs {
             source,
             destination: DestinationObservation::from_view(
@@ -346,7 +423,8 @@ async fn payment_witness_inputs(
             ),
             memo: observed.memo,
             trustline,
-        },
+        }
+        .into(),
     })
 }
 
@@ -361,6 +439,30 @@ pub enum Mode<'a> {
     Sign(&'a str),
     /// Submit a signed transaction.
     Submit(&'a str),
+}
+
+impl<'a> Mode<'a> {
+    /// Selects one of the mutually exclusive stages.
+    pub fn from_flags(build: bool, sign: Option<&'a str>, submit: Option<&'a str>) -> Self {
+        if build {
+            Self::Build
+        } else if let Some(xdr) = sign {
+            Self::Sign(xdr)
+        } else if let Some(xdr) = submit {
+            Self::Submit(xdr)
+        } else {
+            Self::Full
+        }
+    }
+    /// Stage name on the wire.
+    pub fn stage(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Sign(_) => "sign",
+            Self::Submit(_) => "submit",
+            Self::Full => "build+sign+submit",
+        }
+    }
 }
 
 /// The payment facts returned to the caller for display.
@@ -406,14 +508,23 @@ pub async fn checked_client(
     requirements: ProtectionRequirements,
 ) -> Result<StellarRpcClient, WalletError> {
     let client = context.primary_client()?;
+    probe(&client, requirements).await?;
+    Ok(client)
+}
+
+async fn probe(
+    client: &StellarRpcClient,
+    requirements: ProtectionRequirements,
+) -> Result<tokio::time::Instant, WalletError> {
     client
         .probe_endpoint(
             requirements,
             tokio::time::Instant::now() + crate::PRE_SEND_BUDGET,
         )
         .await?;
-    operational_check(&client, readiness_deadline()).await?;
-    Ok(client)
+    let deadline = readiness_deadline();
+    operational_check(client, deadline).await?;
+    Ok(deadline)
 }
 
 fn payment_time() -> Result<u64, Envelope<()>> {
@@ -422,28 +533,171 @@ fn payment_time() -> Result<u64, Envelope<()>> {
 }
 
 impl BuiltPaymentEnvelope {
-    fn observed<'a>(&'a self, destination: &'a str) -> PaymentObservations<'a> {
-        PaymentObservations {
-            source_view: &self.source_account_view,
-            dest_view: self.dest_account_view.as_ref(),
-            asset: &self.asset,
-            amount_stroops: self.amount_stroops,
-            memo: self.memo_observation,
-            destination,
+    fn facts(&self, fee: u32) -> serde_json::Value {
+        match &self.details {
+            Details::Pay {
+                spelling,
+                memo,
+                amount_stroops,
+                destination,
+                ..
+            } => {
+                let mut args =
+                    with_total_fee(pay_policy_args(*amount_stroops, spelling, destination), fee);
+                memo.insert_policy_fields(&mut args);
+                args
+            }
+            Details::Claim { record, facts, .. } => with_total_fee(facts(&record.balance_id), fee),
         }
     }
 
-    fn facts(&self, payment: &Payment<'_>, fee: u32) -> serde_json::Value {
-        let mut args = with_total_fee(
-            pay_policy_args(self.amount_stroops, payment.asset, payment.destination),
-            fee,
-        );
-        self.memo.insert_policy_fields(&mut args);
-        args
+    async fn check_guards(
+        &self,
+        guard: Option<ClaimGuard<'_>>,
+        fee: u32,
+        cap: impl FnOnce() -> Result<(), WalletError>,
+    ) -> Result<Option<stellar_xdr::TrustLineEntry>, PaymentError> {
+        let trustline = match guard {
+            Some(check) => check.await?,
+            None => None,
+        };
+        cap()?;
+        if let Details::Claim { error, .. } = &self.details {
+            self.source_account_view
+                .check_native_spendable(i64::from(fee))
+                .map_err(error)?;
+        }
+        Ok(trustline)
+    }
+
+    async fn witness(
+        &self,
+        client: &StellarRpcClient,
+        trustline: Option<stellar_xdr::TrustLineEntry>,
+    ) -> Result<PaymentWitness, WalletError> {
+        let source = &self.source_account_view;
+        match &self.details {
+            Details::Pay {
+                asset,
+                memo_observation,
+                amount_stroops,
+                destination,
+                ..
+            } => {
+                payment_witness_inputs(
+                    client,
+                    PaymentObservations {
+                        source_view: source,
+                        dest_view: self.dest_account_view.as_ref(),
+                        asset,
+                        amount_stroops: *amount_stroops,
+                        memo: *memo_observation,
+                        destination,
+                    },
+                )
+                .await
+            }
+            Details::Claim { record, .. } => {
+                let stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) =
+                    &record.balance_id;
+                Ok(PaymentWitness {
+                    amount: None,
+                    inputs: ClaimWitnessInputs {
+                        source: AccountObservation::from_view(source)?,
+                        trustline: claim_trustline_observation(
+                            &source.account_id,
+                            &record.asset,
+                            trustline.as_ref(),
+                        )?,
+                        balance: Some(ClaimableBalanceObservation {
+                            balance_id: hash.0,
+                            entry: Some(record.clone()),
+                        }),
+                    }
+                    .into(),
+                })
+            }
+        }
     }
 }
 
-/// A payment uses one loaded profile, endpoint selection and store namespace.
+impl Claim<'_> {
+    /// Exercises candidate construction and eligibility in isolated CLI tests without policy.
+    ///
+    /// # Errors
+    /// Returns the build or eligibility refusal.
+    #[cfg(feature = "test-helpers")]
+    pub async fn build_for_test(
+        &self,
+        client: &StellarRpcClient,
+        context: &NetworkContext,
+        profile: &Profile,
+        id: [u8; 32],
+    ) -> Result<BuiltPaymentEnvelope, Envelope<()>> {
+        let (built, guard) = self
+            .build(client, context, profile, id, readiness_deadline(), None)
+            .await?;
+        guard.await?;
+        Ok(built)
+    }
+
+    /// Use a probed client and await the returned guard only after policy allows the candidate.
+    async fn build<'c>(
+        &self,
+        client: &'c StellarRpcClient,
+        context: &NetworkContext,
+        profile: &Profile,
+        id: [u8; 32],
+        deadline: tokio::time::Instant,
+        choice: Option<ClassicFeeChoice>,
+    ) -> Result<(BuiltPaymentEnvelope, ClaimGuard<'c>), Envelope<()>> {
+        let record = crate::fetch_claimable_balance_entry(client, &V0(Hash(id)))
+            .await
+            .map_err(|e| (self.error)(e.into()))?
+            .ok_or_else(self.missing)?;
+        let source = read_within_readiness_deadline(
+            deadline,
+            crate::fetch_account(client, self.source, &[]),
+        )
+        .await
+        .map_err(self.error)?;
+        let guard = (self.preview)(client, &record)?;
+        let fee_choice = match choice {
+            Some(choice) => choice,
+            None => parse_classic_fee_choice(self.fee).map_err(self.error)?,
+        };
+        let fee_selection =
+            resolve_classic_fee_selection(client, default_classic_fee(profile), fee_choice)
+                .await
+                .map_err(self.error)?;
+        let envelope_xdr = assemble(
+            context,
+            profile,
+            self.source,
+            source.sequence_number,
+            fee_selection.per_op_stroops,
+            |b| b.claim_claimable_balance(&stellar_agent_core::hex::encode(&id)),
+        )
+        .map_err(self.error)?;
+        Ok((
+            BuiltPaymentEnvelope {
+                envelope_xdr,
+                fee_selection,
+                fee_choice,
+                source_account_view: source,
+                dest_account_view: None,
+                details: Details::Claim {
+                    record,
+                    facts: self.facts,
+                    error: self.error,
+                },
+            },
+            guard,
+        ))
+    }
+}
+
+/// Profile and transport settings for a classic payment or claim.
 pub struct PaymentSession<'a> {
     /// Loaded profile.
     pub profile: &'a Profile,
@@ -461,7 +715,7 @@ pub struct PaymentSession<'a> {
 pub type PayGate = fn(
     &dyn PolicyEngine,
     &Profile,
-    &'static str,
+    (&'static str, &'static str),
     Result<serde_json::Value, EnvelopeDecodeError>,
     Option<&dyn AccountReservesView>,
     Option<(&dyn AccountIdentityView, Option<&CounterpartyCacheSnapshot>)>,
@@ -471,7 +725,7 @@ impl PaymentSession<'_> {
     async fn evaluate(
         &self,
         loaded: &LoadedPolicyEngine,
-        tool: &'static str,
+        (tool, verb): (&'static str, &'static str),
         args: serde_json::Value,
         accounts: (&StellarRpcClient, &AccountView, Option<&AccountView>),
         gate: PayGate,
@@ -505,7 +759,7 @@ impl PaymentSession<'_> {
         Ok(gate(
             loaded.engine.as_ref(),
             self.profile,
-            tool,
+            (tool, verb),
             Ok(args),
             Some(FloorSource::view_or(
                 floor.as_ref(),
@@ -526,13 +780,26 @@ impl PaymentSession<'_> {
         loaded: &LoadedPolicyEngine,
         sending: Option<&StellarRpcClient>,
         xdr: &str,
+        request: Request<'_>,
         gate: PayGate,
     ) -> Result<(Option<ValueEffects>, Option<CrossCheckOutcome>), PaymentError> {
-        const TOOL: &str = "stellar_pay_commit";
-        let decoded = decode_pay_envelope(xdr);
+        let tool = request.commit_tool();
+        let decoded = match request {
+            Request::Claim(_) => {
+                decode_claim_envelope(xdr).map(|c| (c.source, c.args, c.total_fee_stroops, None))
+            }
+            Request::Pay(_) => decode_pay_envelope(xdr).map(|p| {
+                (
+                    p.source,
+                    p.args,
+                    p.total_fee_stroops,
+                    Some((p.destination, p.asset, p.amount_stroops)),
+                )
+            }),
+        };
         let local;
         let accounts = match decoded {
-            Ok(payment) => {
+            Ok((account, args, fee, payment)) => {
                 let client = match sending {
                     Some(client) => client,
                     None => {
@@ -542,9 +809,12 @@ impl PaymentSession<'_> {
                         &local
                     }
                 };
-                let source = crate::fetch_account(client, &payment.source, &[]).await?;
-                let destination = read_destination(client, &payment.destination).await?;
-                Ok((payment, client, source, destination))
+                let source = crate::fetch_account(client, &account, &[]).await?;
+                let destination = match &payment {
+                    Some((dest, _, _)) => read_destination(client, dest).await?,
+                    None => None,
+                };
+                Ok((args, fee, payment, client, source, destination))
             }
             Err(e) => Err(e),
         };
@@ -560,14 +830,14 @@ impl PaymentSession<'_> {
                     error.to_string(),
                 )
             })?;
-        let (payment, client, source, destination) = match accounts {
+        let (args, fee, payment, client, source, destination) = match accounts {
             Ok(data) => data,
             Err(error) => {
                 return Ok((
                     gate(
                         loaded.engine.as_ref(),
                         self.profile,
-                        TOOL,
+                        (tool, request.verb()),
                         Err(error),
                         None,
                         None,
@@ -579,58 +849,72 @@ impl PaymentSession<'_> {
         let effects = self
             .evaluate(
                 loaded,
-                TOOL,
-                payment.args,
+                (tool, request.verb()),
+                args,
                 (client, &source, destination.as_ref()),
                 gate,
             )
             .await?;
-        let asset = Asset::parse(&payment.asset)?;
+        let payment = payment
+            .map(|(dest, asset, amount)| Asset::parse(&asset).map(|asset| (dest, asset, amount)))
+            .transpose()?;
         check_classic_fee_cap(
-            payment.total_fee_stroops / CLASSIC_SINGLE_OPERATION_COUNT,
+            fee / CLASSIC_SINGLE_OPERATION_COUNT,
             stellar_agent_core::error::FeeSource::Envelope,
             self.profile,
         )?;
-        let shape = payment_memo_shape(xdr, TOOL).map_err(|e| {
-            WalletError::Protocol(stellar_agent_core::error::ProtocolError::XdrCodecFailed {
-                detail: e.to_string(),
-            })
-        })?;
-        let memo = if shape.memo == MemoKind::None && !shape.destination_muxed {
-            crate::sep29::check_memo_required(client, &payment.destination, false).await?
+        let witness = if let Some((dest, asset, amount_stroops)) = payment {
+            let shape = payment_memo_shape(xdr, tool).map_err(|e| {
+                WalletError::Protocol(stellar_agent_core::error::ProtocolError::XdrCodecFailed {
+                    detail: e.to_string(),
+                })
+            })?;
+            let memo = if shape.memo == MemoKind::None && !shape.destination_muxed {
+                crate::sep29::check_memo_required(client, &dest, false).await?
+            } else {
+                MemoObservation::NotRead
+            };
+            payment_witness_inputs(
+                client,
+                PaymentObservations {
+                    source_view: &source,
+                    dest_view: destination.as_ref(),
+                    destination: &dest,
+                    asset: &asset,
+                    memo,
+                    amount_stroops,
+                },
+            )
+            .await?
         } else {
-            MemoObservation::NotRead
+            PaymentWitness {
+                amount: None,
+                inputs: ClaimWitnessInputs {
+                    source: AccountObservation::from_view(&source)?,
+                    trustline: None,
+                    balance: None,
+                }
+                .into(),
+            }
         };
-        let witness = witness_payment(
-            client,
-            self.context,
-            self.profile,
-            PaymentObservations {
-                source_view: &source,
-                dest_view: destination.as_ref(),
-                destination: &payment.destination,
-                asset: &asset,
-                memo,
-                amount_stroops: payment.amount_stroops,
-            },
-            TOOL,
-        )
-        .await?;
-        Ok((effects, Some(witness)))
+        Ok((
+            effects,
+            Some(witness.obtain(self.context, self.profile, tool).await?),
+        ))
     }
 
     /// The caller must enforce the halt marker (except ordinary build-only),
     /// the protected testnet write latch, the mainnet refusal in builds without
     /// `mainnet-write` and endpoint flag validation before dispatch.
     ///
-    /// Routes by the loaded protections. Only a full payment can request
+    /// Routes by the loaded protections. Only full mode can request
     /// the stored checked context. Ordinary signing follows audit preflight.
     ///
     /// # Errors
     /// Refuses unsupported stages, invalid terms or envelopes, and failed gates or submissions.
     pub async fn run<E: std::fmt::Display + Into<Envelope<()>>>(
         &self,
-        payment: &Payment<'_>,
+        request: Request<'_>,
         init: impl Fn() -> Result<(), WalletError>,
         load: impl Fn() -> Result<LoadedPolicyEngine, E>,
         gate: PayGate,
@@ -648,81 +932,96 @@ impl PaymentSession<'_> {
             timeout,
         } = *self;
         let requirements = profile.protection_requirements();
-        let mode = payment.mode;
+        let (mode, id) = request.entry(profile, name)?;
+        let verb = request.verb();
         if requirements.is_protected() {
-            if !matches!(mode, Mode::Full) {
-                stellar_agent_core::profile::protections::refuse_unsupported_write(
-                    name,
-                    requirements,
-                )?;
-            }
             return checked().await;
         }
-        entry_business_id(profile, payment.business_id)?;
+        entry_business_id(profile, id)?;
         let load_gate = || load().map_err(Into::into);
         let (mut result, loaded, tool, effects, send) = match mode {
             Mode::Full | Mode::Build => {
-                payment.contract_destination_refusal()?;
                 let full = matches!(mode, Mode::Full);
-                if full && payment.source.is_none() {
-                    return Err(WalletError::Validation(ValidationError::address_check(
-                        "--source is required for signing",
-                    ))
-                    .into());
-                }
-                if !full && profile.policy.engine != PolicyEngineKind::Noop {
-                    init()?;
-                }
-                let (asset, amount) = payment.parse_asset_and_amount()?;
-                let (client, inputs, now) = if full {
-                    init()?;
-                    let now = payment_time()?;
-                    let client = checked_client(context, requirements).await?;
-                    context
-                        .reconcile(profile, name, origin, &client, now, None)
-                        .await;
-                    (client, payment.build_inputs(asset, amount)?, Some(now))
-                } else {
-                    let inputs = payment.build_inputs(asset, amount)?;
-                    (checked_client(context, requirements).await?, inputs, None)
+                let mut now = None;
+                let client;
+                let (built, guards) = match request {
+                    Request::Pay(payment) => {
+                        payment.contract_destination_refusal()?;
+                        if full && payment.source.is_none() {
+                            return Err(WalletError::Validation(ValidationError::address_check(
+                                "--source is required for signing",
+                            ))
+                            .into());
+                        }
+                        if !full && profile.policy.engine != PolicyEngineKind::Noop {
+                            init()?;
+                        }
+                        let (asset, amount) = payment.parse_asset_and_amount()?;
+                        let inputs = if full {
+                            init()?;
+                            let time = payment_time()?;
+                            now = Some(time);
+                            client = checked_client(context, requirements).await?;
+                            context
+                                .reconcile(profile, name, origin, &client, time, None)
+                                .await;
+                            payment.build_inputs(asset, amount)?
+                        } else {
+                            let inputs = payment.build_inputs(asset, amount)?;
+                            client = checked_client(context, requirements).await?;
+                            inputs
+                        };
+                        let built = payment
+                            .build_unsigned_envelope(&client, context, profile, inputs, None)
+                            .await?;
+                        (built, None)
+                    }
+                    Request::Claim(claim) => {
+                        if full || profile.policy.engine != PolicyEngineKind::Noop {
+                            init()?;
+                        }
+                        let id = (claim.parse)()?;
+                        client = context.primary_client()?;
+                        let deadline = probe(&client, requirements).await.map_err(claim.error)?;
+                        let (built, guards) = claim
+                            .build(&client, context, profile, id, deadline, None)
+                            .await?;
+                        if full {
+                            let time = payment_time()?;
+                            context
+                                .reconcile(profile, name, origin, &client, time, None)
+                                .await;
+                            now = Some(time);
+                        }
+                        (built, Some(guards))
+                    }
                 };
-                let built = payment
-                    .build_unsigned_envelope(&client, context, profile, inputs, None)
-                    .await?;
                 let fee = envelope_facts(&built.envelope_xdr)?.total_fee_stroops;
                 if full {
                     observe_intents(profile, name).await;
                 }
                 let loaded = load_gate()?;
-                let tool = "stellar_pay";
+                let tool = request.tool();
+                let accounts = (
+                    &client,
+                    &built.source_account_view,
+                    built.dest_account_view.as_ref(),
+                );
                 let effects = self
-                    .evaluate(
-                        &loaded,
-                        tool,
-                        built.facts(payment, fee),
-                        (
-                            &client,
-                            &built.source_account_view,
-                            built.dest_account_view.as_ref(),
-                        ),
-                        gate,
-                    )
+                    .evaluate(&loaded, (tool, verb), built.facts(fee), accounts, gate)
                     .await?;
-                check_built_fee_cap(
-                    built.fee_selection.per_op_stroops,
-                    built.fee_choice,
-                    profile,
-                )?;
+                let trustline = built
+                    .check_guards(guards, fee, || {
+                        check_built_fee_cap(fee, built.fee_choice, profile)
+                    })
+                    .await?;
                 let cross_check = if full {
                     Some(
-                        witness_payment(
-                            &client,
-                            context,
-                            profile,
-                            built.observed(payment.destination),
-                            tool,
-                        )
-                        .await?,
+                        built
+                            .witness(&client, trustline)
+                            .await?
+                            .obtain(context, profile, tool)
+                            .await?,
                     )
                 } else {
                     None
@@ -740,15 +1039,17 @@ impl PaymentSession<'_> {
             }
             Mode::Sign(xdr) | Mode::Submit(xdr) => {
                 check_envelope_address_forms(xdr)?;
-                let sac = Asset::parse(payment.asset).ok().and_then(|asset| {
-                    stellar_agent_core::sac_payment::SacPaymentContext::new(
-                        context.chain_id,
-                        intent_asset(&asset),
-                    )
-                    .ok()
-                });
-                stellar_agent_core::sac_payment::refuse_contract_transfer(xdr, sac.as_ref())
-                    .map_err(WalletError::from)?;
+                if let Request::Pay(payment) = request {
+                    let sac = Asset::parse(payment.asset).ok().and_then(|asset| {
+                        stellar_agent_core::sac_payment::SacPaymentContext::new(
+                            context.chain_id,
+                            intent_asset(&asset),
+                        )
+                        .ok()
+                    });
+                    stellar_agent_core::sac_payment::refuse_contract_transfer(xdr, sac.as_ref())
+                        .map_err(WalletError::from)?;
+                }
                 init()?;
                 let send = if matches!(mode, Mode::Submit(_)) {
                     let client = checked_client(context, requirements).await?;
@@ -761,38 +1062,46 @@ impl PaymentSession<'_> {
                     None
                 };
                 let loaded = load_gate()?;
-                let (effects, witness) = self
-                    .supplied(&loaded, send.as_ref().map(|(client, _)| client), xdr, gate)
-                    .await?;
+                let sending = send.as_ref().map(|(client, _)| client);
+                let (effects, witness) =
+                    self.supplied(&loaded, sending, xdr, request, gate).await?;
                 let result = PaymentResult {
                     envelope_xdr: xdr.to_owned(),
                     fee: None,
                     cross_check: witness,
                     submitted: None,
                 };
-                (result, loaded, "stellar_pay_commit", effects, send)
+                (result, loaded, request.commit_tool(), effects, send)
             }
         };
         let audit = crate::audit_acquisition::for_origin(profile, name, origin)?;
-        let kind = if matches!(mode, Mode::Submit(_)) {
-            SubmissionSignerKind::Software
-        } else {
-            let (signer, kind) = signer().await?;
-            result.envelope_xdr = attach_signature(
-                &result.envelope_xdr,
-                signer.as_ref(),
-                context.network_passphrase(),
-            )
-            .await?;
-            kind
-        };
-        if let Some((client, now_ms)) = send {
-            let submit_error = |e| PaymentError::Submission(e, result.envelope_xdr.clone());
-            let recorder = build_recorder(
+        let prepare = |now_ms| {
+            let reload = || {
+                let fresh = load().map_err(|error| {
+                    record_unavailable(format!("the policy engine cannot be rebuilt: {error}"))
+                })?;
+                if fresh.v1.as_deref().map(PolicyEngineV1::policy_digest)
+                    != loaded.v1.as_deref().map(PolicyEngineV1::policy_digest)
+                {
+                    return Err(record_unavailable(format!(
+                        "the signed policy changed after {verb} evaluated it; run {verb} again"
+                    )));
+                }
+                Ok(fresh.engine)
+            };
+            // Opaque submissions have no effects to size, so the recorder skips its engine callback.
+            if effects.is_none() && loaded.v1.is_some() && matches!(request, Request::Claim(_)) {
+                reload()?;
+            }
+            let witness = result
+                .cross_check
+                .as_ref()
+                .and_then(CrossCheckOutcome::witness);
+            build_recorder(
                 SubmitRecord {
                     profile,
                     profile_name: name.to_owned(),
-                    verb: "pay",
+                    verb,
                     tool,
                     policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
                     chain_id: context.chain_id.caip2_str(),
@@ -801,40 +1110,50 @@ impl PaymentSession<'_> {
                     audit,
                     now_ms,
                 },
-                |_| {
-                    let fresh = load().map_err(|error| {
-                        record_unavailable(format!("the policy engine cannot be rebuilt: {error}"))
-                    })?;
-                    if fresh.v1.as_deref().map(PolicyEngineV1::policy_digest)
-                        != loaded.v1.as_deref().map(PolicyEngineV1::policy_digest)
-                    {
-                        return Err(record_unavailable(
-                            "the signed policy changed after pay evaluated it; run pay again",
-                        ));
-                    }
-                    Ok(fresh.engine)
-                },
+                |_| reload(),
             )
-            .map_err(submit_error)?
-            .with_witness(
-                result
-                    .cross_check
-                    .as_ref()
-                    .and_then(CrossCheckOutcome::witness),
-            );
-            result.submitted = Some(
-                crate::submit_transaction_and_wait(
-                    &client,
-                    &result.envelope_xdr,
-                    timeout,
-                    context.network_passphrase(),
-                    Some(kind),
-                    Some(&recorder),
+            .map(|r| r.with_witness(witness))
+        };
+
+        let sign = async |xdr: &mut String| -> Result<_, WalletError> {
+            let (signer, kind) = signer().await?;
+            *xdr = attach_signature(xdr, signer.as_ref(), context.network_passphrase()).await?;
+            Ok(kind)
+        };
+        let Some((client, now_ms)) = send else {
+            sign(&mut result.envelope_xdr).await?;
+            return Ok(ControlFlow::Continue(result));
+        };
+        let (recorder, kind) = match (request, mode) {
+            (Request::Claim(_), Mode::Full) => {
+                let recorder = prepare(now_ms)?;
+                (recorder, sign(&mut result.envelope_xdr).await?)
+            }
+            _ => {
+                let kind = if matches!(mode, Mode::Submit(_)) {
+                    SubmissionSignerKind::Software
+                } else {
+                    sign(&mut result.envelope_xdr).await?
+                };
+                (
+                    prepare(now_ms)
+                        .map_err(|e| PaymentError::Submission(e, result.envelope_xdr.clone()))?,
+                    kind,
                 )
-                .await
-                .map_err(submit_error)?,
-            );
-        }
+            }
+        };
+        result.submitted = Some(
+            crate::submit_transaction_and_wait(
+                &client,
+                &result.envelope_xdr,
+                timeout,
+                context.network_passphrase(),
+                Some(kind),
+                Some(&recorder),
+            )
+            .await
+            .map_err(|e| PaymentError::Submission(e, result.envelope_xdr.clone()))?,
+        );
         Ok(ControlFlow::Continue(result))
     }
 }
@@ -886,7 +1205,52 @@ pub struct CheckedPayment<'a> {
     pub fee: ClassicFeeSelection,
 }
 
-impl Payment<'_> {
+impl<'a> Request<'a> {
+    fn entry(
+        self,
+        profile: &Profile,
+        name: &str,
+    ) -> Result<(Mode<'a>, Option<&'a str>), WalletError> {
+        let (mode, id) = match self {
+            Self::Pay(p) => (p.mode, p.business_id),
+            Self::Claim(c) => (c.mode, c.business_id),
+        };
+        let requirements = profile.protection_requirements();
+        if requirements.is_protected() && !matches!(mode, Mode::Full) {
+            stellar_agent_core::profile::protections::refuse_unsupported_write(name, requirements)?;
+        }
+        Ok((mode, id))
+    }
+
+    /// Diagnostic verb for the selected operation.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Pay(_) => "pay",
+            Self::Claim(_) => "claim",
+        }
+    }
+    /// Policy and audit name for a built transaction.
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::Pay(_) => "stellar_pay",
+            Self::Claim(_) => "stellar_claim",
+        }
+    }
+
+    fn commit_tool(self) -> &'static str {
+        match self {
+            Self::Pay(_) => "stellar_pay_commit",
+            Self::Claim(_) => "stellar_claim_commit",
+        }
+    }
+
+    fn operation(self) -> (OperationTool, OperationKind) {
+        match self {
+            Self::Pay(_) => (OperationTool::CliPay, OperationKind::Pay),
+            Self::Claim(_) => (OperationTool::CliClaim, OperationKind::Claim),
+        }
+    }
+
     /// The caller must enforce the halt marker (except ordinary build-only),
     /// the protected testnet write latch, the mainnet refusal in builds without
     /// `mainnet-write` and endpoint flag validation before dispatch.
@@ -909,58 +1273,102 @@ impl Payment<'_> {
         ) -> Result<MainnetEvaluation, Envelope<()>>,
         execute: impl AsyncFnOnce(CheckedPayment<'_>) -> Result<PaymentResult, Envelope<()>>,
     ) -> Result<ControlFlow<OperationView, PaymentResult>, PaymentError> {
-        if !matches!(self.mode, Mode::Full) {
-            stellar_agent_core::profile::protections::refuse_unsupported_write(
-                context.profile_name(),
-                context.profile().protection_requirements(),
-            )?;
-        }
         let profile = context.profile();
         let name = context.profile_name();
+        let (_, id) = self.entry(profile, name)?;
         let network = context.network_context();
-        let (asset, amount) = self.parse_asset_and_amount()?;
-        self.contract_destination_refusal()?;
-        let enabled = load()?;
-        let client = checked_client(&network, profile.protection_requirements()).await?;
-        network
-            .reconcile(
-                profile,
-                name,
-                ProfileOrigin::Persisted,
-                &client,
-                payment_time()?,
-                self.business_id,
-            )
-            .await;
-        let inputs = self.build_inputs(asset, amount)?;
-        let policy = reload(enabled)?;
-        let (memo, _) = self.parse_memo()?;
-        let business_id = mainnet_business_id(self.business_id)?;
-        let payload = IntentPayload::Pay {
-            destination: self.destination.to_owned(),
-            asset: intent_asset(&inputs.asset),
-            amount_stroops: inputs.amount.as_stroops(),
+        let client;
+        let origin = ProfileOrigin::Persisted;
+        let open = async || -> Result<_, PaymentError> {
+            let enabled = load()?;
+            let client = network.primary_client()?;
+            probe(&client, profile.protection_requirements())
+                .await
+                .map_err(|e| match self {
+                    Self::Claim(claim) => PaymentError::Refusal((claim.error)(e)),
+                    Self::Pay(_) => PaymentError::Wallet(e),
+                })?;
+            network
+                .reconcile(profile, name, origin, &client, payment_time()?, id)
+                .await;
+            Ok((enabled, client))
         };
-        let operation = match classic_start(
-            context,
-            &policy.verified,
-            business_id,
-            inputs.source,
-            inputs.fee_choice,
-            &memo,
-            IdentityFacts::Intent(payload.clone()),
-        )? {
-            ClassicStart::Proceed(operation) => operation,
-            ClassicStart::Replay(view) => return Ok(ControlFlow::Break(view)),
+        let start = async |rpc: &StellarRpcClient,
+                           policy: &MainnetPolicy,
+                           source: &str,
+                           choice,
+                           memo,
+                           facts| {
+            let key = mainnet_business_id(id)?;
+            let verified = &policy.verified;
+            let entry = classic_start(context, verified, key, source, choice, &memo, facts)?;
+            let operation = match entry {
+                ClassicStart::Proceed(operation) => operation,
+                ClassicStart::Replay(view) => return Ok(ControlFlow::Break(view)),
+            };
+            let deadline = readiness_deadline();
+            let ledger = operational_check(rpc, deadline).await?;
+            Ok::<_, PaymentError>(ControlFlow::Continue((operation, ledger, deadline)))
         };
-        let deadline = readiness_deadline();
-        let ledger = operational_check(&client, deadline).await?;
-        let source = inputs.source;
-        let built = self
-            .build_unsigned_envelope(&client, &network, profile, inputs, Some(deadline))
-            .await?;
+        let (policy, source, operation, ledger, deadline, enabled);
+        let mut candidate = match self {
+            Self::Pay(payment) => {
+                let (asset, amount) = payment.parse_asset_and_amount()?;
+                payment.contract_destination_refusal()?;
+                (enabled, client) = open().await?;
+                let inputs = payment.build_inputs(asset, amount)?;
+                policy = reload(enabled)?;
+                let (memo, _) = payment.parse_memo()?;
+                let payload = IntentPayload::Pay {
+                    destination: payment.destination.to_owned(),
+                    asset: intent_asset(&inputs.asset),
+                    amount_stroops: inputs.amount.as_stroops(),
+                };
+                source = inputs.source;
+                let identity = IdentityFacts::Intent(payload.clone());
+                let choice = inputs.fee_choice;
+                (operation, ledger, deadline) =
+                    match start(&client, &policy, source, choice, memo, identity).await? {
+                        ControlFlow::Continue(next) => next,
+                        ControlFlow::Break(view) => return Ok(ControlFlow::Break(view)),
+                    };
+                let built = payment
+                    .build_unsigned_envelope(&client, &network, profile, inputs, Some(deadline))
+                    .await?;
+                Candidate {
+                    built,
+                    payload: Some(payload),
+                    guard: None,
+                }
+            }
+            Self::Claim(claim) => {
+                let hash = (claim.parse)()?;
+                (enabled, client) = open().await?;
+                policy = reload(enabled)?;
+                source = claim.source;
+                let choice = parse_classic_fee_choice(claim.fee).map_err(claim.error)?;
+                let identity = IdentityFacts::Claim {
+                    balance_id: claimable_balance_ids(&V0(Hash(hash))).0,
+                    claimant: source.to_owned(),
+                };
+                (operation, ledger, deadline) =
+                    match start(&client, &policy, source, choice, Memo::None, identity).await? {
+                        ControlFlow::Continue(next) => next,
+                        ControlFlow::Break(view) => return Ok(ControlFlow::Break(view)),
+                    };
+                let (built, guard) = claim
+                    .build(&client, &network, profile, hash, deadline, Some(choice))
+                    .await?;
+                Candidate {
+                    built,
+                    payload: None,
+                    guard: Some(guard),
+                }
+            }
+        };
+        let built = candidate.built;
         let (total_fee, fee_source) = operation.selected_fee(&built.envelope_xdr, profile)?;
-        let facts = built.facts(self, total_fee);
+        let facts = built.facts(total_fee);
         let floor = read_floor_source(
             Some(&policy.verified.engine()),
             FloorRequest {
@@ -968,63 +1376,92 @@ impl Payment<'_> {
                 profile,
                 profile_name: name,
                 chain_id: context.chain().caip2_str(),
-                tool_name: "stellar_pay",
+                tool_name: self.tool(),
                 source: &built.source_account_view.account_id,
                 trustline_assets: &[],
             },
         )
         .await?;
         let source_adapter = AccountViewAdapter::new(&built.source_account_view);
-        let dest_adapter = built
-            .dest_account_view
-            .as_ref()
-            .map(AccountViewAdapter::new);
+        let destination = built.dest_account_view.as_ref();
+        let dest_adapter = destination.map(AccountViewAdapter::new);
         let evaluation = evaluate(
             &policy.verified,
             &facts,
             FloorSource::view_or(floor.as_ref(), &source_adapter),
             dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
         )?;
-        let signing = match bind_signing(
-            context,
-            operation,
-            Staging {
-                policy: &policy.verified,
-                tool: OperationTool::CliPay,
-                kind: OperationKind::Pay,
-                built: &built.envelope_xdr,
-                payload,
-                verdict: evaluation.verdict,
-            },
-        )? {
+        let body = &policy.body;
+        let thresholds =
+            ThresholdSet::from_profile_and_signed(profile, body.cross_check_thresholds.as_ref());
+        let compare = async |envelope: &str, guard| -> Result<_, PaymentError> {
+            let trustline = built
+                .check_guards(guard, total_fee, || {
+                    check_classic_fee_cap_signed(
+                        total_fee,
+                        fee_source.clone(),
+                        profile,
+                        Some(body.classic_max_fee_per_op_stroops),
+                    )
+                })
+                .await?;
+            crate::audit_acquisition::for_origin(profile, name, origin)?;
+            let witness = built.witness(&client, trustline).await?;
+            let cross_check = obtain_classic_witness_bound(
+                profile,
+                &network,
+                PaymentWitness::value(&witness.amount),
+                witness.inputs.clone(),
+                envelope,
+                &thresholds,
+                self.tool(),
+            )
+            .await?;
+            Ok((cross_check, witness.inputs))
+        };
+        // Only a witnessed record supplies the asset and amount for a claim.
+        let (payload, compared) = match candidate.payload {
+            Some(payload) => (payload, None),
+            None => {
+                let envelope = operation.stored_envelope().unwrap_or(&built.envelope_xdr);
+                let result = compare(envelope, candidate.guard.take()).await?;
+                let payload =
+                    crate::mainnet::canonical::witnessed_claim_payload(result.0.witness())?;
+                (payload, Some(result))
+            }
+        };
+        let (tool, kind) = self.operation();
+        let staging = Staging {
+            policy: &policy.verified,
+            tool,
+            kind,
+            built: &built.envelope_xdr,
+            payload,
+            verdict: evaluation.verdict,
+        };
+        let signing = match bind_signing(context, operation, staging)? {
             Bound::Sign(signing) => signing,
             Bound::Replay(view) => return Ok(ControlFlow::Break(view)),
         };
-        let body = &policy.body;
-        check_classic_fee_cap_signed(
-            total_fee,
-            fee_source,
-            profile,
-            Some(body.classic_max_fee_per_op_stroops),
-        )?;
+        let (cross_check, inputs) = match compared {
+            None => compare(signing.checked(), candidate.guard).await?,
+            Some((cross_check, inputs)) => {
+                crate::operation_entry::require_retained_witnessed_claim(
+                    signing.handle(),
+                    profile,
+                    &policy.verified,
+                    cross_check.witness(),
+                )?;
+                (cross_check, inputs)
+            }
+        };
         let effective_cap = effective_classic_fee_cap(profile, body.classic_max_fee_per_op_stroops);
-        crate::audit_acquisition::for_origin(profile, name, ProfileOrigin::Persisted)?;
-        let thresholds =
-            ThresholdSet::from_profile_and_signed(profile, body.cross_check_thresholds.as_ref());
-        let witness = payment_witness_inputs(&client, built.observed(self.destination)).await?;
-        let cross_check = obtain_classic_witness_bound(
-            profile,
-            &network,
-            CrossCheckValue::Amount {
-                asset: &witness.asset,
-                base_units: witness.base_units,
-            },
-            witness.inputs.clone(),
-            signing.checked(),
+        let rebuild = signing.rebuild(
+            built.fee_choice,
+            default_classic_fee(profile),
+            inputs,
             &thresholds,
-            "stellar_pay",
-        )
-        .await?;
+        );
         let submitted = execute(CheckedPayment {
             client: &client,
             source,
@@ -1034,12 +1471,7 @@ impl Payment<'_> {
             cross_check: &cross_check,
             ledger,
             signing: &signing,
-            rebuild: signing.rebuild(
-                built.fee_choice,
-                default_classic_fee(profile),
-                witness.inputs,
-                &thresholds,
-            ),
+            rebuild,
             fee: built.fee_selection,
         })
         .await?;

@@ -6,14 +6,14 @@ for build configuration, admitted operations, and exclusions.
 For `pay`, `claim`, `accounts create`, and `trustline`, reconciled profile
 loading precedes pure structural and build refusals. These precede endpoint
 flags, then disk halt and the loaded profile's write latch.
-Mainnet staged pay/claim modes refuse in both builds. Protected testnet staged pay
+Mainnet staged pay/claim modes refuse in both builds. Protected testnet staged pay and claim
 modes refuse with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation
 returns `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
 Without `mainnet-write`, the four full sponsored write entries return
 `network.mainnet_write_forbidden`: `this mainnet write is structurally refused`.
 Network mismatch precedes endpoint-override refusal. Protected testnet and mainnet
-refuse RPC overrides with `profile.non_overlayable_field`, including testnet claim build-only.
-Trustline exposes no endpoint flags. Standard testnet pay build-only and testnet claim
+refuse RPC overrides with `profile.non_overlayable_field`.
+Trustline exposes no endpoint flags. Standard testnet pay build-only and claim
 build-only keep their halt exemption.
 
 This page documents the everyday Stellar operations exposed by the `stellar-agent` CLI: creating and funding accounts, deploying a smart-account contract, sending payments, reading balances, managing trustlines, funding via Friendbot, reading fee statistics, and managing the counterparty resolution cache.
@@ -93,7 +93,7 @@ The mainnet authorization resolver maps a failed readiness or account read to
 Testnet `pay` and `claim` check floors in full and build-only mode under
 `stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
 envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
-The stages of `pay` check floors only on standard testnet.
+Staged `pay` and `claim` check floors only on standard testnet.
 The additional trustline floor read includes the requested trustline.
 Typed classic floor denials retain their code and use
 `<verb> operation denied by operator policy` as the CLI message.
@@ -445,11 +445,13 @@ unset WALLET_SK
 
 ## `stellar-agent claim <BALANCE_ID> [flags]`
 
-Claims a classic claimable balance by its ID, after an RPC-backed pre-flight.
-The entry is fetched via `getLedgerEntries`, and a typed preview is rendered
-(asset, amount, claimants, clawback flag, predicate verdict with the claimability window). The command refuses before signing unless the source
-account is a claimant, its predicate is currently satisfied, and, for a non-native
-asset, an authorized trustline with enough limit headroom exists.
+By default, the command builds, signs and submits a claim in one invocation.
+Full mode and `--build-only` fetch the entry and prepare a preview of the asset,
+amount, claimants, clawback flag, predicate verdict and claimability window.
+After constructing the envelope and evaluating policy, the command checks that
+the source is a claimant, its predicate holds and any issued asset has an
+authorized trustline with room for the claim after subtracting the current
+balance and buying liabilities from the limit.
 The respective refusals are `claim.not_claimant`, `claim.predicate_not_satisfied`, and
 `claim.trustline_missing` / `claim.trustline_not_authorized` /
 `claim.trustline_limit`.
@@ -457,42 +459,45 @@ An id the ledger holds no claimable balance for refuses with
 `claim.balance_not_found` in every stage that reads the entry, `--build-only`
 included: the balance was already claimed, or the id is wrong.
 
+On standard testnet, full and submit modes compare the signed policy digest
+again before recording. A change returns `submission.record_unavailable`
+before reservation or submission.
+
 - Balance ID forms: The canonical 72-hex form (eight-`0` V0 prefix plus the
   64-hex hash), the bare 64-hex hash, or the `B...` strkey. Any non-V0
   discriminant is rejected (`claim.invalid_balance_id`).
 - Listing is out of scope: Stellar RPC cannot enumerate claimable balances
   by claimant; the ID arrives out-of-band (from the sender, an anchor
   response, or the creating transaction's result).
-- Signing: Same staged pipeline as `pay`: atomic by default;
-  `--build-only` / `--sign-only <XDR>` / `--submit-only <XDR>` split it.
+- Standard testnet also supports `--build-only`, `--sign-only <XDR>` and
+  `--submit-only <XDR>`. Protected profiles refuse all three at entry.
   `--submit-only` requires an already-signed envelope: handing it the unsigned
   XDR that `--build-only` emitted is refused with `network.envelope_unsigned`
   before anything is sent.
-- Policy and network: The policy gate, the profile rules, the staged flows, and
-  the network rules are those of
-  [`pay`](#stellar-agent-pay-destination-amount-asset-flags), with the claim in
-  place of the payment fields. The full pipeline and `--build-only` evaluate
-  after the build stage (guards, preview, envelope construction) under the
-  `stellar_claim` tool name. `--sign-only` and `--submit-only` evaluate the
-  decoded envelope under `stellar_claim_commit`.
+- Full and build modes evaluate `stellar_claim`. Sign and submit evaluate
+  `stellar_claim_commit` using the supplied envelope. In either case,
+  `balance_id` and `balance_id_hex72` name the same canonical ID for a decoded claim.
+  Fee bumps, multiple operations and other operation kinds follow opaque policy
+  without claim guards, a decoded fee check or a source witness.
 - Timing: The predicate is evaluated against the local clock; on-chain
   validation uses the apply-ledger close time, so a claim previewed near a
   time-bound boundary can still fail on submit.
-- Fee cap: After the policy gate, every stage checks the per-operation fee
+- Fee cap: After policy, the command checks each recognized claim fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`.
-  It checks the selected fee in full mode and `--build-only`.
+  Full and build modes check the cap after the trustline guard, then check
+  whether spendable XLM covers the fee. A retained envelope supplies its own fee.
   It checks the decoded envelope fee in `--sign-only` and `--submit-only`.
   A fee above the cap exits 1 with `fees.percentile_exceeds_cap`.
   A protected action without the required cap refuses with
   `validation.mainnet_fee_cap_required`.
-- Cross-check witness: The full pipeline, `--sign-only`, and
-  `--submit-only` obtain a cross-check witness after the fee check and before
+- Cross-check witness: Full mode and decoded sign and submit stages
+  obtain a cross-check witness after the fee check and before
   the signer and the send. Mainnet full claims check audit readiness before
   witnessing and stage canonical consent only after comparison succeeds.
   Other claim stages check audit readiness after witnessing. A claim credits the source,
   so the witness is unvalued. The full pipeline compares the source account,
   the claimable-balance record as a whole, and, for a non-native asset, the
-  source's trustline. The staged stages compare the source account they
+  source's trustline. Decoded stages compare the source account they
   re-read; a muxed source is witnessed on its G account. The refusal codes
   are those of `pay`. `--build-only` obtains no witness.
 - Canonical consent: Balance ID, asset and amount are labeled as ledger-entry
@@ -514,9 +519,10 @@ included: the balance was already claimed, or the id is wrong.
   `error.details.preview` when a later step fails. Those steps include claim
   guards, fee resolution, the policy gate, the fee cap, the witness, the audit
   pre-flight, signing, and submission.
-  `--sign-only` and `--submit-only` build no preview. `--output table` prints
+  `--sign-only` and `--submit-only` build no preview. Submission errors include
+  the same recovery details in full and submit modes. `--output table` prints
   a preview line before the result line. The signing and submitting stages
-  report the witness outcome as `data.cross_check`, and `--output table`
+  report any witness outcome as `data.cross_check`, and `--output table`
   prints a `Cross-check:` line after the result line.
 
 | Flag / arg | Meaning | Required | Default |

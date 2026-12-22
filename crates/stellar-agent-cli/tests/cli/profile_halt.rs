@@ -198,6 +198,22 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
     for mut args in [
         vec!["claim", HEX32, "--source", ACCOUNT_G, "--build-only"],
         vec![
+            "claim",
+            HEX32,
+            "--source",
+            ACCOUNT_G,
+            "--sign-only",
+            "invalid",
+        ],
+        vec![
+            "claim",
+            HEX32,
+            "--source",
+            ACCOUNT_G,
+            "--submit-only",
+            "invalid",
+        ],
+        vec![
             "accounts",
             "create",
             NEW_ACCOUNT_G,
@@ -211,9 +227,14 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
         args.extend(["--profile", PROFILE, "--rpc-url", "http://override.invalid"]);
         let run = run_in(home.path(), &args);
         assert_eq!(run.code, 1);
+        let (expected, detail) = if args[0] == "claim" {
+            ("profile.protected_writes_unavailable", "mainnet-equivalent")
+        } else {
+            ("profile.non_overlayable_field", "rpc_url")
+        };
         assert_eq!(
             run.error_code(),
-            Some("profile.non_overlayable_field"),
+            Some(expected),
             "{args:?}: {}",
             run.describe()
         );
@@ -221,7 +242,7 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
             run.envelope["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("rpc_url")
+                .contains(detail)
         );
         for directory in ["headless-keyring", "policies", "approvals", "operations"] {
             assert!(!home.path().join(directory).exists());

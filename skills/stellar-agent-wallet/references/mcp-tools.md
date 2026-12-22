@@ -880,7 +880,8 @@ membership (`claim.not_claimant`), predicate satisfaction
 (`claim.trustline_missing` / `claim.trustline_not_authorized` /
 `claim.trustline_limit`), and native-XLM fee affordability
 (`ledger.insufficient_balance`: claiming credits the account, so only the fee
-is checked, never the claimed amount).
+is checked, never the claimed amount). The trustline must have room for the
+claim after subtracting its balance and buying liabilities from its limit.
 
 ### stellar_claim_commit arguments
 

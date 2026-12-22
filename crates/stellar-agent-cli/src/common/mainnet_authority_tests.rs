@@ -1025,7 +1025,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
             .unwrap();
             let args = Value::Object(match verb {
                 Verb::Pay => pay_policy_args(10_000_000, "native", DESTINATION),
-                Verb::Claim => claim_policy_args("00000000"),
+                Verb::Claim => claim_policy_args(&stellar_xdr::ClaimableBalanceId::default()),
                 Verb::Create => create_policy_args(20_000_000, NEW_ACCOUNT),
                 Verb::Trustline => trustline_policy_args(&fixture.agent.g, TRUSTLINE_ASSET),
             });
@@ -1102,7 +1102,6 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
     for source in [
         include_str!("../commands/pay.rs"),
-        include_str!("../commands/claim.rs"),
         include_str!("../commands/trustline.rs"),
         include_str!("../commands/accounts/create.rs"),
     ] {
