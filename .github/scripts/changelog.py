@@ -202,10 +202,12 @@ def release(root, version):
 
 
 def git(root, *args, allowed=(0,)):
-    result = subprocess.run(["git", "--no-replace-objects", "--no-optional-locks", *args],
+    result = subprocess.run(["git", "--no-replace-objects", "--no-optional-locks",
+                             "-c", "merge.conflictStyle=merge", *args],
                             cwd=root, capture_output=True, check=False)
     if result.returncode not in allowed:
-        detail = result.stderr.decode(errors="backslashreplace").strip()
+        text = result.stderr.decode(errors="backslashreplace")
+        detail = " ".join("".join(char if char.isprintable() else " " for char in text).split())
         raise OSError(f"guard: git {args[0]} fails: {detail}; check Git support, restore complete history, and retry")
     return result
 
@@ -240,7 +242,7 @@ def clean_changelog_merge(root, parents, commit):
                                      for ref in (*parents[:1], bases[0], parents[1], commit)]
     # Object input and stdout avoid writes to files, the index, and the object store.
     # merge-file uses Git's built-in text merge without attributes or merge drivers.
-    merged = git(root, "-c", "merge.conflictStyle=merge", "merge-file", "-p", "--object-id",
+    merged = git(root, "merge-file", "-p", "--object-id",
                  ours[0], original[0], theirs[0], allowed=tuple(range(128)))
     if merged.returncode:
         raise Invalid("CHANGELOG.md conflicts; a maintainer resolves and merges it")
@@ -302,7 +304,7 @@ def guard_fragments(root, base, head, main, commits):
                     # Merge regular text blobs only; conflicts and type changes need a maintainer.
                     if any(value is None or value[0] != b"100644" for value in (left, ancestor_value, right)):
                         raise Invalid(f"{commit}: {path.decode(errors='backslashreplace')}: fragment merge conflicts")
-                    merged = git(root, "-c", "merge.conflictStyle=merge", "merge-file", "-p", "--object-id",
+                    merged = git(root, "merge-file", "-p", "--object-id",
                                  left[1].decode(), ancestor_value[1].decode(), right[1].decode(),
                                  allowed=tuple(range(128)))
                     if merged.returncode:
