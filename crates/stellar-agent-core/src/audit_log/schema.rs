@@ -3272,11 +3272,11 @@ pub enum EventKind {
     /// Records a reported on-chain confirmation.
     ///
     /// The wallet's submit and reconciliation paths write no such row: a
-    /// reported success is recorded on the receipt, and the pending row
-    /// stands. Readers accept this row in retained logs. The `legs` are the
-    /// SAME descriptor the policy gate sized: the single-derivation
-    /// invariant, never a second derivation. The verb identity, chain id,
-    /// policy decision, and request id ride on the OUTER
+    /// reported success is recorded on the receipt for an ordinary testnet
+    /// exposure alone, and the pending row stands. Readers accept this row in
+    /// retained logs. The `legs` are the SAME descriptor the policy gate sized:
+    /// the single-derivation invariant, never a second derivation. The verb
+    /// identity, chain id, policy decision, and request id ride on the OUTER
     /// [`AuditEntry`](super::entry::AuditEntry) fields, as with every other
     /// row.
     ///
@@ -3332,7 +3332,7 @@ pub enum EventKind {
     /// intent whatever happens to the send. No endpoint answer closes the
     /// row: a sent submission's row stands, and reconciling
     /// `transaction_hash_redacted` against the chain records a reported
-    /// success on the receipt.
+    /// success on the receipt for an ordinary testnet exposure alone.
     ///
     /// A pending row can also describe an attempt the recorder refused before
     /// the send. A [`Self::ValueActionFailed`] row under the refusal's code

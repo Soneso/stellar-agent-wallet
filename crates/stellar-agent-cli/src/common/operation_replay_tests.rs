@@ -2141,7 +2141,7 @@ async fn classic_public_attempt_send_by_matrix() {
                 .with_close_clock(move || readiness_close_secs)
                 .with_script(move |method, _, _| {
                     // Fires during submission_observation right after mint_authorization and before
-                    // bind_authorized + attach_signature_authorized + submit_authorized_transaction_and_wait.
+                    // bind_authorized + sign_and_submit_authorized.
                     // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
                     // last whole second before `authority_end_ms`:
                     // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.

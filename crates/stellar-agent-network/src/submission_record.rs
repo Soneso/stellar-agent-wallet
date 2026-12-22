@@ -20,10 +20,10 @@
 //! [`SubmissionRecorder::outcome`] runs at every exit after the send. On
 //! standard testnet, a reported success is recorded on the receipt and in the
 //! reservation, which keeps counting through its accounting horizon. On
-//! mainnet, a reported primary success updates the local accounting
-//! observation only: the receipt stays `Pending` without a final ledger and
-//! the operation stays `SentOutcomeUnknown` until checked paired recovery
-//! establishes the outcome. A reported failure, a refused send, a transport
+//! mainnet and protected testnet, a reported primary success updates the local
+//! accounting observation only: the receipt stays `Pending` without a final
+//! ledger and the operation stays `SentOutcomeUnknown` until checked paired
+//! recovery establishes the outcome. A reported failure, a refused send, a transport
 //! failure and a poll timeout leave the receipt, the pending row and the
 //! reservation standing. Every sent outcome consumes the
 //! approval nonce, with canonical-operation consumption deferred for a live retry.
@@ -549,15 +549,18 @@ pub struct WalletSubmissionRecorder<'a> {
     sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
     signing_sizing: Option<stellar_agent_core::policy::v1::CheckedSizing>,
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
-    profile: &'a Profile,
-    profile_name: String,
+    /// The authorization this recorder was built from; `None` refuses in the
+    /// authorized submission.
+    pub(crate) authorization: Option<crate::mainnet::AuthorizationId>,
+    pub(crate) profile: &'a Profile,
+    pub(crate) profile_name: String,
     tool: &'static str,
     chain_id: Option<String>,
     policy_decision: PolicyDecision,
     legs: Vec<ValueLegRecord>,
     window_entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
     receipts: ReceiptStore,
-    window: PersistedWindowStore,
+    pub(crate) window: PersistedWindowStore,
     audit: Option<AuditWriterHandle>,
     nonce_id: Option<String>,
     request_id: String,
@@ -568,7 +571,7 @@ pub struct WalletSubmissionRecorder<'a> {
     /// owes, recorded by its outcome; `None` when consumption is not deferred.
     owed_approval: Option<std::sync::Mutex<Option<String>>>,
     provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
-    operation: Option<OperationAttempt>,
+    pub(crate) operation: Option<OperationAttempt>,
     pre_exposure_ledger: Option<u32>,
     observation: Option<crate::policy_state::WindowObservation>,
     exposed: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -653,6 +656,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
         Self {
             sac_payment: None,
             signing_sizing: None,
+            authorization: None,
             profile,
             profile_name: profile_name.into(),
             tool,
@@ -706,18 +710,22 @@ impl<'a> WalletSubmissionRecorder<'a> {
     }
 
     /// Builds a recorder whose settlement entries are the authorization's minted holds.
+    /// It keeps the authorization's id, which the authorized submission compares.
     #[allow(
         clippy::too_many_arguments,
         reason = "the recorder binds the complete submission context"
     )]
-    pub fn new_authorized(
+    pub fn new_authorized<C: crate::CheckedChain>(
         profile: &'a Profile,
         profile_name: impl Into<String>,
         tool: &'static str,
         chain_id: Option<String>,
         policy_decision: PolicyDecision,
         legs: Vec<ValueLegRecord>,
-        authorization: &crate::mainnet::authorization::MainnetTxSignAuthorization,
+        authorization: &crate::mainnet::authorization::Authorization<
+            C,
+            crate::mainnet::authorization::Transaction,
+        >,
         receipts: ReceiptStore,
         window: PersistedWindowStore,
         audit: Option<AuditWriterHandle>,
@@ -725,21 +733,24 @@ impl<'a> WalletSubmissionRecorder<'a> {
         request_id: impl Into<String>,
         now_ms: u64,
     ) -> Self {
-        Self::new(
-            profile,
-            profile_name,
-            tool,
-            chain_id,
-            policy_decision,
-            legs,
-            authorization.entries().to_vec(),
-            receipts,
-            window,
-            audit,
-            nonce_id,
-            request_id,
-            now_ms,
-        )
+        Self {
+            authorization: Some(authorization.id()),
+            ..Self::new(
+                profile,
+                profile_name,
+                tool,
+                chain_id,
+                policy_decision,
+                legs,
+                authorization.entries().to_vec(),
+                receipts,
+                window,
+                audit,
+                nonce_id,
+                request_id,
+                now_ms,
+            )
+        }
     }
 
     /// Attaches the process-local confirmed-sequence floor, which only the
@@ -1348,9 +1359,9 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         match outcome {
             SubmissionOutcome::Success { ledger, created_at } => {
                 self.end_sent_attempt(intent);
-                // A primary observation retains the mainnet receipt and any
+                // A primary observation retains a protected receipt and any
                 // checked evidence already projected by recovery.
-                if !self.profile.chain_id.is_mainnet() {
+                if !self.profile.protection_requirements().is_protected() {
                     self.finalize_receipt(intent, ReceiptStatus::Success, Some(*ledger));
                 }
                 self.settle_window(intent, WindowSettlement::Confirm(*created_at), None);
@@ -2013,10 +2024,11 @@ impl WalletSubmissionRecorder<'_> {
         // The destination is decoded from the envelope about to be sent, so
         // the receipt carries it whatever value legs the policy produced.
         let destinations = &intent.destinations;
+        let protected = self.profile.protection_requirements().is_protected();
         let claim =
             |releases: Option<&dyn stellar_agent_core::profile::receipt::SequenceReleases>| {
                 self.receipts.begin_submission_to(
-                    if self.profile.chain_id.is_mainnet() {
+                    if protected {
                         stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
                     } else {
                         stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
@@ -2032,7 +2044,7 @@ impl WalletSubmissionRecorder<'_> {
                     destinations,
                 )
             };
-        let outcome = if self.profile.chain_id.is_mainnet() {
+        let outcome = if protected {
             let writer = self
                 .audit
                 .as_ref()
@@ -3082,6 +3094,19 @@ mod tests {
         checked_ledger_accounting_case("operation_ledger");
     }
 
+    struct RecordingFloor(Mutex<Option<(String, i64)>>);
+
+    #[async_trait::async_trait]
+    impl SequenceFloorHook for RecordingFloor {
+        async fn floor(&self, _account_id: &str) -> Option<i64> {
+            None
+        }
+
+        async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
+            *self.0.lock().unwrap() = Some((account_id.to_owned(), consumed_sequence));
+        }
+    }
+
     struct CheckedRecorderFixture {
         chain: stellar_agent_core::profile::caip2::Caip2,
         anchors: Arc<stellar_agent_core::audit_log::tip_anchor::InMemoryTipAnchorStore>,
@@ -3102,6 +3127,7 @@ mod tests {
         #[allow(clippy::panic, reason = "checked fixture assertions")]
         fn new(
             chain: stellar_agent_core::profile::caip2::Caip2,
+            protected: bool,
             request_id: &str,
             with_entries: bool,
             with_operation: bool,
@@ -3116,7 +3142,7 @@ mod tests {
             };
 
             let anchors = Arc::new(InMemoryTipAnchorStore::new());
-            let ledger = Ledger::on_chain(chain, false);
+            let ledger = Ledger::on_chain(chain, protected);
             let writer = Arc::new(Mutex::new(
                 AuditWriter::open(
                     ledger.profile.audit_log_path.clone(),
@@ -3262,6 +3288,23 @@ mod tests {
             }
         }
 
+        /// Runs `recorder`'s authorized accounting for the minted authorization.
+        fn consume(
+            &self,
+            recorder: &WalletSubmissionRecorder<'_>,
+        ) -> Result<(), AuthorizedPathError> {
+            recorder.pre_send_inner(
+                &self.intent,
+                AccountingAction::Consume {
+                    writer: &self.writer,
+                    authorization_id: self.minted.id,
+                    envelope_hash: self.envelope_hash,
+                    tx_hash: self.tx_hash,
+                    expect: &|audit| self.consume_expect(None, None, audit),
+                },
+            )
+        }
+
         fn consume_expect(
             &self,
             chain_override: Option<stellar_agent_core::profile::caip2::Caip2>,
@@ -3291,6 +3334,256 @@ mod tests {
         }
     }
 
+    /// A success only the primary reported leaves a protected testnet receipt
+    /// pending without a ledger, and finalizes a standard testnet one.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn primary_success_keeps_a_protected_testnet_receipt_pending() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for (protected, status, ledger) in [
+            (true, ReceiptStatus::Pending, None),
+            (false, ReceiptStatus::Success, Some(1005)),
+        ] {
+            let fx = CheckedRecorderFixture::new(
+                Caip2::Testnet,
+                protected,
+                "primary-success",
+                false,
+                true,
+            );
+            let recorder = fx.recorder(false);
+            fx.consume(&recorder).unwrap();
+            recorder
+                .outcome(
+                    &fx.intent,
+                    &SubmissionOutcome::Success {
+                        ledger: 1005,
+                        created_at: None,
+                    },
+                )
+                .await;
+            let receipt = fx.receipts.get(&fx.intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, status, "protected={protected}");
+            assert_eq!(receipt.ledger, ledger, "protected={protected}");
+            assert!(receipt.submitted);
+        }
+    }
+
+    /// A protected testnet receipt holds its source and sequence after it
+    /// leaves `Pending`, until the window releases the sequence.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn a_protected_testnet_pair_is_held_until_its_sequence_is_released() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fx = CheckedRecorderFixture::new(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            true,
+            "protected-pair",
+            false,
+            true,
+        );
+        let recorder = fx.recorder(false);
+        fx.consume(&recorder).unwrap();
+        recorder
+            .outcome(
+                &fx.intent,
+                &SubmissionOutcome::Timeout {
+                    tx_hash: fx.intent.tx_hash.clone(),
+                },
+            )
+            .await;
+        fx.receipts
+            .finalize(&fx.intent.envelope_hash, ReceiptStatus::Success, Some(9))
+            .unwrap();
+
+        let second = SubmissionIntent {
+            envelope_hash: "7a".repeat(32),
+            tx_hash: "8b".repeat(32),
+            ..fx.intent.clone()
+        };
+        let claimant = fx.recorder(false).with_operation(None);
+        let refused = claimant.claim_receipt(&second).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                WalletError::Submission(SubmissionError::TxAlreadySubmitted { hash })
+                    if *hash == fx.intent.tx_hash
+            ),
+            "{refused:?}"
+        );
+        assert!(fx.receipts.get(&second.envelope_hash).unwrap().is_none());
+
+        let attempt = fx.attempt.unwrap();
+        OperationRecorder::new(
+            &fx.ledger.store,
+            &fx.ledger.profile,
+            &mut *fx.writer.lock().unwrap(),
+            "protected-pair-release",
+        )
+        .record_evidence(
+            attempt.operation_id,
+            attempt.attempt_index,
+            &crate::policy_state::operations::EvidenceInput {
+                sequence_released: Some(crate::policy_state::operations::SequenceReleaseInput {
+                    primary_ledger: 300,
+                    witness_ledger: 300,
+                    min_close_time_ms: 1_800_000_000_000,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        claimant.claim_receipt(&second).unwrap();
+        assert!(fx.receipts.get(&second.envelope_hash).unwrap().is_some());
+    }
+
+    /// A protected testnet claim refuses without an audit writer and, with
+    /// one, stores the recorder's ledger observation in the window.
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn a_protected_testnet_claim_needs_its_writer_and_stores_the_observation() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fx = CheckedRecorderFixture::new(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            true,
+            "protected-claim",
+            false,
+            false,
+        );
+        let observation = crate::policy_state::WindowObservation {
+            ledger: 700,
+            close_time_floor_ms: 1_800_000_000_000,
+            observed_at_ms: 1_800_000_000_001,
+        };
+        let mut recorder = fx.recorder(false).with_observation(Some(observation));
+        let writer = recorder.audit.take();
+        assert_eq!(
+            recorder.claim_receipt(&fx.intent).unwrap_err().code(),
+            "submission.record_unavailable"
+        );
+        assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_none());
+
+        recorder.audit = writer;
+        recorder.claim_receipt(&fx.intent).unwrap();
+        assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some());
+        let window: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fx.ledger.store.path()).unwrap()[32..]).unwrap();
+        assert_eq!(
+            window["last_observation"],
+            serde_json::to_value(observation).unwrap()
+        );
+    }
+
+    /// Binding a prepared recorder keeps every prepared fact and attaches the
+    /// authorization's minted entries, the attempt and the observation.
+    #[test]
+    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial]
+    fn binding_a_prepared_recorder_carries_every_fact() {
+        use crate::mainnet::authorization::tests::typed_header::{
+            inputs, transaction_authorization,
+        };
+        use crate::policy_state::{OperationId, SubmissionObservation, WindowObservation};
+
+        let mut bound = 0;
+        inputs(|context, store, request, minted, audit, present| {
+            if !present {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let witness = test_witness();
+            let floor = RecordingFloor(Mutex::new(None));
+            let writer = Arc::clone(audit.writer());
+            let legs = vec![ValueLegRecord {
+                action: stellar_agent_core::audit_log::schema::ValueActionKind::Payment,
+                amount: Some(78),
+                asset: Some("native".to_owned()),
+                destination_redacted: None,
+                destination_sha256: None,
+            }];
+            let receipts = ReceiptStore::open_at(dir.path(), "bound-profile").unwrap();
+            let receipts_path = receipts.file_path().unwrap();
+            let prepared = crate::submission_flow::PreparedRecorder {
+                profile: context.profile(),
+                profile_name: "bound-profile".to_owned(),
+                tool: "stellar_pay_commit",
+                chain_id: "stellar:testnet".to_owned(),
+                policy_decision: PolicyDecision::RequireApproval,
+                legs: legs.clone(),
+                provenance: Some(test_provenance()),
+                nonce_id: Some("bound-nonce".to_owned()),
+                now_ms: 71,
+                receipts,
+                window: store.clone(),
+                audit: Arc::clone(&writer),
+                request_id: "bound-request".to_owned(),
+                witness: Some(&witness),
+                tombstone: Some(ApprovalTombstone {
+                    store_dir: dir.path().to_owned(),
+                    profile_name: "bound-profile".to_owned(),
+                    approval_nonce: "bound-approval".to_owned(),
+                }),
+                sequence_floor: Some(&floor),
+                deferred_approval: true,
+            };
+            let authorization =
+                transaction_authorization(context, store, request, minted, audit, present);
+            let operation = OperationAttempt {
+                operation_id: OperationId::from_bytes([72; 16]),
+                attempt_index: 73,
+            };
+            let observation = WindowObservation {
+                ledger: 74,
+                close_time_floor_ms: 75,
+                observed_at_ms: 76,
+            };
+            let recorder = prepared
+                .bind_authorized(
+                    &authorization,
+                    Some(operation),
+                    SubmissionObservation {
+                        pre_exposure_ledger: Some(77),
+                        observation: Some(observation),
+                    },
+                )
+                .inner;
+            assert!(std::ptr::eq(recorder.profile, context.profile()));
+            assert_eq!(recorder.profile_name, "bound-profile");
+            assert_eq!(recorder.tool, "stellar_pay_commit");
+            assert_eq!(recorder.chain_id.as_deref(), Some("stellar:testnet"));
+            assert_eq!(recorder.policy_decision, PolicyDecision::RequireApproval);
+            assert_eq!(recorder.legs, legs);
+            assert_eq!(recorder.receipts.file_path().unwrap(), receipts_path);
+            assert_eq!(recorder.window.path(), store.path());
+            assert_eq!(recorder.request_id, "bound-request");
+            assert_eq!(recorder.nonce_id.as_deref(), Some("bound-nonce"));
+            assert_eq!(recorder.now_ms, 71);
+            assert!(!recorder.window_entries.is_empty());
+            assert_eq!(recorder.window_entries, authorization.entries());
+            assert!(Arc::ptr_eq(recorder.audit.as_ref().unwrap(), &writer));
+            assert_eq!(recorder.witness, Some(witness.record()));
+            assert_eq!(
+                recorder.approval.as_ref().unwrap().approval_nonce,
+                "bound-approval"
+            );
+            assert!(std::ptr::addr_eq(recorder.sequence_floor.unwrap(), &floor));
+            assert!(recorder.owed_approval.is_some());
+            assert_eq!(recorder.provenance, Some(test_provenance()));
+            assert_eq!(recorder.operation, Some(operation));
+            assert_eq!(recorder.pre_exposure_ledger, Some(77));
+            assert_eq!(recorder.observation, Some(observation));
+            bound += 1;
+        });
+        assert_eq!(bound, 1);
+    }
+
     #[allow(clippy::panic, reason = "checked fixture variant assertions")]
     fn checked_ledger_accounting_case(request_id: &str) {
         use crate::policy_state::ledger::AuthorizationState;
@@ -3302,9 +3595,9 @@ mod tests {
                 for (failed_mark, operation) in
                     [(false, false), (true, false), (false, true), (true, true)]
                 {
-                    let fx = CheckedRecorderFixture::new(chain, request_id, entries, operation);
+                    let fx =
+                        CheckedRecorderFixture::new(chain, false, request_id, entries, operation);
                     let recorder = fx.recorder(false);
-                    let expect = |audit| fx.consume_expect(None, None, audit);
                     struct Reset;
                     impl Drop for Reset {
                         fn drop(&mut self) {
@@ -3313,16 +3606,7 @@ mod tests {
                     }
                     let _reset = Reset;
                     TEST_FAIL_MARK_SUBMITTED.set(failed_mark);
-                    let result = recorder.pre_send_inner(
-                        &fx.intent,
-                        AccountingAction::Consume {
-                            writer: &fx.writer,
-                            authorization_id: fx.minted.id,
-                            envelope_hash: fx.envelope_hash,
-                            tx_hash: fx.tx_hash,
-                            expect: &expect,
-                        },
-                    );
+                    let result = fx.consume(&recorder);
                     assert_eq!(
                         result.is_err(),
                         failed_mark,
@@ -3421,7 +3705,7 @@ mod tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            let mut fx = CheckedRecorderFixture::new(chain, request_id, true, true);
+            let mut fx = CheckedRecorderFixture::new(chain, false, request_id, true, true);
             if case == "pin" {
                 fx.ledger.pin(8, [8; 32]);
             }
@@ -5885,6 +6169,15 @@ mod tests {
         }
     }
 
+    pub(crate) fn test_witness() -> crate::cross_check::CrossCheckWitness {
+        crate::cross_check::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            123,
+            [9; 32],
+            vec![stellar_agent_core::cross_check::WitnessEntry::SourceAccount],
+        )
+    }
+
     /// Asserts that `row` carries [`test_provenance`]: the policy digest as
     /// lowercase hex and the deciding rule's index.
     fn assert_row_carries_test_provenance(row: &serde_json::Value) {
@@ -5907,12 +6200,7 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        let witness = crate::cross_check::CrossCheckWitness::for_crate_tests(
-            "https://oracle.example",
-            123,
-            [9; 32],
-            vec![stellar_agent_core::cross_check::WitnessEntry::SourceAccount],
-        );
+        let witness = test_witness();
         for assembled in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut profile =
@@ -6498,19 +6786,6 @@ mod tests {
         };
         use stellar_agent_core::profile::caip2::Caip2;
         use stellar_xdr::TransactionEnvelope;
-
-        struct RecordingFloor(Mutex<Option<(String, i64)>>);
-
-        #[async_trait::async_trait]
-        impl SequenceFloorHook for RecordingFloor {
-            async fn floor(&self, _account_id: &str) -> Option<i64> {
-                None
-            }
-
-            async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
-                *self.0.lock().unwrap() = Some((account_id.to_owned(), consumed_sequence));
-            }
-        }
 
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -9003,6 +9278,28 @@ mod tests {
             (authorization.id(), authorization)
         }
 
+        /// The recorder built from `authorization` over the fixture's stores.
+        fn authorized_recorder<'a>(
+            fx: &'a LedgerFixture,
+            authorization: &MainnetTxSignAuthorization,
+        ) -> WalletSubmissionRecorder<'a> {
+            WalletSubmissionRecorder::new_authorized(
+                &fx.profile,
+                fx.name.clone(),
+                "stellar_pay_commit",
+                Some("stellar:mainnet".into()),
+                PolicyDecision::Allow,
+                vec![],
+                authorization,
+                fx.receipts.clone(),
+                fx.window.clone(),
+                Some(Arc::clone(&fx.writer)),
+                None,
+                "request",
+                NOW,
+            )
+        }
+
         fn refused(
             result: Result<AuthorizationConsumed, AuthorizedPathError>,
         ) -> MainnetPrecondition {
@@ -9464,6 +9761,172 @@ mod tests {
             staged.end_refused_attempt("network.rpc_timeout");
             assert_eq!(fx.operation_record(attempt), before);
             assert_eq!(before["state"], "sending");
+        }
+
+        /// Passes an envelope no decoder reads to the authorized submission,
+        /// which signs and sends nothing. Returns the refusal's code and the
+        /// preconditions it logged.
+        async fn submit_undecodable(
+            context: &crate::MainnetWriteContext,
+            recorder: WalletSubmissionRecorder<'_>,
+            authorization: MainnetTxSignAuthorization,
+        ) -> (&'static str, Vec<String>) {
+            use crate::signing::test_doubles::{CountingSigner, refused_preconditions};
+            let server = wiremock::MockServer::start().await;
+            let signer = CountingSigner::new(fixtures::SIGNER_SEED);
+            let (capture, _subscriber) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
+            let failure = crate::submission_flow::sign_and_submit_authorized(
+                crate::submission_flow::AuthorizedSubmissionRequest {
+                    context,
+                    client: &crate::StellarRpcClient::new(&server.uri()).unwrap(),
+                    oracle: None,
+                    consumer: crate::mainnet::MainnetConsumer::CliPay,
+                    timeout: std::time::Duration::from_secs(1),
+                    unsigned_xdr: "not an envelope",
+                    signer: &signer,
+                    signer_kind: crate::SubmissionSignerKind::Keyring,
+                    recorder: &crate::submission_flow::StageMarkedRecorder::new(recorder),
+                    reconcile_with: "tx status",
+                },
+                authorization,
+                |_| crate::mainnet::resolve::InvalidationStage::SignRefused,
+            )
+            .await
+            .unwrap_err();
+            assert!(!failure.signed);
+            assert_eq!(signer.key_accesses(), 0);
+            assert!(server.received_requests().await.unwrap().is_empty());
+            (failure.error.code(), refused_preconditions(&capture))
+        }
+
+        /// The authorized submission refuses a recorder or a context with one
+        /// fact of another submission before it decodes the envelope, and
+        /// leaves the authorization open and its attempt sending. The honest
+        /// facts reach the decoder.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn one_foreign_fact_refuses_before_signing_and_cleanup() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let sub = submission();
+            for linked in [true, false] {
+                let fx = LedgerFixture::new("honest-facts", NOW);
+                let (attempt, authorization) = if linked {
+                    let (attempt, authorization) =
+                        fx.linked_attempt(sub.binding.clone(), &holds(&fx, 100), "order-1");
+                    (Some(attempt), authorization)
+                } else {
+                    (None, grant(&fx, &sub, &holds(&fx, 100), "order-1").1)
+                };
+                let id = authorization.id();
+                let recorder = authorized_recorder(&fx, &authorization).with_operation(attempt);
+                assert_eq!(
+                    submit_undecodable(&fx.context(), recorder, authorization).await,
+                    ("protocol.xdr_codec_failed", vec![]),
+                    "linked: {linked}"
+                );
+                assert_eq!(fx.authorization_record(id)["state"], "invalidated");
+                if let Some(attempt) = attempt {
+                    assert_not_sent(&fx, attempt, id, "protocol.xdr_codec_failed");
+                }
+            }
+
+            for (fact, precondition) in [
+                ("id", "binding_mismatch"),
+                ("operation", "binding_mismatch"),
+                ("attempt index", "binding_mismatch"),
+                ("no attempt", "binding_mismatch"),
+                ("store", "store_mismatch"),
+                ("recorder profile name", "profile_mismatch"),
+                ("context profile name", "profile_mismatch"),
+                ("recorder protections", "profile_mismatch"),
+                ("context protections", "profile_mismatch"),
+            ] {
+                // Each fixture installs a fresh keyring: the last one is live.
+                let other = LedgerFixture::new("foreign-fact-other", NOW);
+                let (other_attempt, other_authorization) =
+                    other.linked_attempt(sub.binding.clone(), &[], "order-other");
+                let fx = LedgerFixture::new("foreign-fact", NOW);
+                let (attempt, mut authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &holds(&fx, 100), "order-1");
+                let id = authorization.id();
+                let mut testnet = fx.profile.clone();
+                testnet.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                let mut context = fx.context();
+                let mut recorder =
+                    authorized_recorder(&fx, &authorization).with_operation(Some(attempt));
+                match fact {
+                    "id" => recorder.authorization = Some(other_authorization.id()),
+                    "operation" => recorder.operation = Some(other_attempt),
+                    "attempt index" => {
+                        recorder.operation.as_mut().unwrap().attempt_index += 1;
+                    }
+                    "no attempt" => recorder.operation = None,
+                    "store" => recorder.window = other.window.clone(),
+                    "recorder profile name" => recorder.profile_name = other.name.clone(),
+                    "context profile name" => context = other.context(),
+                    "recorder protections" => recorder.profile = &testnet,
+                    // A mainnet context always carries mainnet protections, so
+                    // the claim profile and the recorder's move instead.
+                    "context protections" => {
+                        authorization.header.claim.profile = testnet.clone();
+                        recorder.profile = &testnet;
+                    }
+                    _ => panic!("unknown fact {fact}"),
+                }
+                assert_eq!(
+                    submit_undecodable(&context, recorder, authorization).await,
+                    (
+                        "network.mainnet_authorization_refused",
+                        vec![precondition.to_owned()]
+                    ),
+                    "{fact}"
+                );
+                assert_eq!(fx.authorization_record(id)["state"], "open", "{fact}");
+                assert_eq!(fx.operation_record(attempt)["state"], "sending", "{fact}");
+            }
+        }
+
+        /// An authorization passed with the recorder of another operation,
+        /// whose transaction is under way, neither ends that operation's
+        /// attempt nor frees its spend.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn a_foreign_recorder_keeps_its_exposed_attempt_and_spend() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let sub = submission();
+            let fx_a = LedgerFixture::new("foreign-recorder-a", NOW);
+            let (_, authorization_a) =
+                fx_a.linked_attempt(sub.binding.clone(), &holds(&fx_a, 100), "order-a");
+            let context_a = fx_a.context();
+            // The keyring of the last fixture is live: B's store is read below.
+            let fx_b = LedgerFixture::new("foreign-recorder-b", NOW);
+            let (attempt_b, authorization_b) =
+                fx_b.linked_attempt(sub.binding.clone(), &holds(&fx_b, 100), "order-b");
+            let id_b = authorization_b.id();
+            let [first, second] = [(), ()].map(|()| {
+                authorized_recorder(&fx_b, &authorization_b).with_operation(Some(attempt_b))
+            });
+            first
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization_b).into())
+                .await
+                .unwrap();
+            let exposed = fx_b.operation_record(attempt_b);
+            assert_eq!(exposed["state"], "sending");
+            assert!(!exposed["attempts"][0]["exposure"].is_null(), "{exposed}");
+
+            let (code, _) = submit_undecodable(&context_a, second, authorization_a).await;
+
+            assert_eq!(fx_b.operation_record(attempt_b), exposed);
+            assert_eq!(reservations(&fx_b), 1);
+            assert!(fx_b.authorization_record(id_b)["native_release"].is_null());
+            assert_eq!(code, "network.mainnet_authorization_refused");
         }
 
         /// The recorder ends a refused attempt as `NotSent` through the
@@ -11104,21 +11567,7 @@ mod tests {
             let fx = LedgerFixture::new("consume-grant-entries", NOW);
             let sub = submission();
             let (id, mut authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-            let recorder = WalletSubmissionRecorder::new_authorized(
-                &fx.profile,
-                fx.name.clone(),
-                "stellar_pay_commit",
-                Some("stellar:mainnet".into()),
-                PolicyDecision::Allow,
-                vec![],
-                &authorization,
-                fx.receipts.clone(),
-                fx.window.clone(),
-                Some(Arc::clone(&fx.writer)),
-                None,
-                "request",
-                NOW,
-            );
+            let recorder = authorized_recorder(&fx, &authorization);
             authorization.payload.entries = holds(&fx, 101);
             assert_eq!(
                 refused(
@@ -11144,22 +11593,8 @@ mod tests {
             let fx = LedgerFixture::new("authorized-provenance", NOW);
             let sub = submission();
             let (_, authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-            let recorder = WalletSubmissionRecorder::new_authorized(
-                &fx.profile,
-                fx.name.clone(),
-                "stellar_pay_commit",
-                Some("stellar:mainnet".into()),
-                PolicyDecision::Allow,
-                vec![],
-                &authorization,
-                fx.receipts.clone(),
-                fx.window.clone(),
-                Some(Arc::clone(&fx.writer)),
-                None,
-                "request",
-                NOW,
-            )
-            .with_provenance(test_provenance());
+            let recorder =
+                authorized_recorder(&fx, &authorization).with_provenance(test_provenance());
             recorder
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
@@ -11185,21 +11620,7 @@ mod tests {
                 let fx = LedgerFixture::new("authorized-settle", NOW);
                 let sub = submission();
                 let (_, authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-                let recorder = WalletSubmissionRecorder::new_authorized(
-                    &fx.profile,
-                    fx.name.clone(),
-                    "stellar_pay_commit",
-                    Some("stellar:mainnet".into()),
-                    PolicyDecision::Allow,
-                    vec![],
-                    &authorization,
-                    fx.receipts.clone(),
-                    fx.window.clone(),
-                    Some(Arc::clone(&fx.writer)),
-                    None,
-                    "request",
-                    NOW,
-                );
+                let recorder = authorized_recorder(&fx, &authorization);
                 assert!(!recorder.window_entries.is_empty());
                 assert_eq!(recorder.window_entries, authorization.entries());
                 recorder
@@ -11355,21 +11776,7 @@ mod tests {
                     submission_ledger: sub.intent.submission_ledger,
                     submission_anchor: None,
                 };
-                let recorder = WalletSubmissionRecorder::new_authorized(
-                    &fx.profile,
-                    fx.name.clone(),
-                    "stellar_pay_commit",
-                    Some("stellar:mainnet".into()),
-                    PolicyDecision::Allow,
-                    vec![],
-                    &authorization,
-                    fx.receipts.clone(),
-                    fx.window.clone(),
-                    Some(Arc::clone(&fx.writer)),
-                    None,
-                    "request",
-                    NOW,
-                );
+                let recorder = authorized_recorder(&fx, &authorization);
                 recorder
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();

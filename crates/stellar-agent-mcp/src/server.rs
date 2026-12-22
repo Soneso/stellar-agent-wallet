@@ -1679,8 +1679,8 @@ impl ServerHandler for WalletServer {
              stellar_signed_intents_list (read authenticated smart-account intent charges without writing state); \
              stellar_approval_status (inspect retained approval state and consent by public nonce, read-only); \
              stellar_transaction_status (reconcile one submitted transaction against \
-             the chain and record a reported success; the way out of \
-             submission.tx_timeout, never re-simulate); \
+             the chain and, for an ordinary testnet exposure, record a reported \
+             success; the way out of submission.tx_timeout, never re-simulate); \
              stellar_defindex_vault_deposit (DeFindex vault deposit via \
              smart-account submit, destructive); \
              stellar_defindex_vault_withdraw (DeFindex vault withdraw via \

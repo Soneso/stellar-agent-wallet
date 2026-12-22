@@ -29,6 +29,7 @@ landed = [
   "consolidation-prefix-ci",
   "enrollment-signer-ceremony",
   "envelope-device-signing",
+  "execution-completion-core",
   "exposure-accounting",
   "feature-independent-policy-verification",
   "generic-authorization-representation",
@@ -47,6 +48,7 @@ landed = [
   "process-hardening-shared",
   "protection-provisioning-ceremonies",
   "protection-requirements",
+  "recorder-execution-binding",
   "recovery-settlement-core",
   "refusal-classification-core",
   "remote-consent-origin",
@@ -245,7 +247,7 @@ scanner = [
   {suite = "crates/stellar-agent-network/tests/classic_resolve_context.rs", reads = ["tests/resolve-context/checked.rs", "tests/resolve-context/raw_canonical.rs", "tests/resolve-context/raw_ordinary.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/submit_capability.rs", reads = ["tests/submit-capability/checked.rs", "tests/submit-capability/cross_chain.rs", "tests/submit-capability/mainnet_off.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/network/audit_acquisition_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/common.rs", "crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-cli/src/commands/tx/receipt.rs", "crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-cli/src/main.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs", "crates/stellar-agent-mpp/src/store.rs", "crates/stellar-agent-network/src/policy_state/approvals.rs", "self-test/value_audit.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-network/tests/network/submission_recorder_discipline.rs", reads = ["crates/stellar-agent-network/src/submission_record.rs", "crates/stellar-agent-network/src/submit.rs", "crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs", "crates/stellar-agent-cli/src/commands/trade.rs", "crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-defi/src/adapter.rs", "crates/stellar-agent-defindex/src/adapter.rs", "crates/stellar-agent-dex/src/adapter.rs", "crates/stellar-agent-mcp/src/tools/claim.rs", "crates/stellar-agent-mcp/src/tools/create_account.rs", "crates/stellar-agent-mcp/src/tools/dex_trade.rs", "crates/stellar-agent-mcp/src/tools/pay.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs", "crates/stellar-agent-mcp/src/tools/vault.rs", "crates/stellar-agent-pool/src/init.rs", "crates/stellar-agent-pool/src/submit.rs", "crates/stellar-agent-smart-account/src/deployment/pipeline.rs", "crates/stellar-agent-smart-account/src/managers/rules.rs", "crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/multicall.rs", "crates/stellar-agent-smart-account/src/submit.rs", "crates/stellar-agent-smart-account/src/timelock.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs"], allowlists = {ALLOWED_NONE = 5}},
+  {suite = "crates/stellar-agent-network/tests/network/submission_recorder_discipline.rs", reads = ["crates/stellar-agent-network/src/submission_record.rs", "crates/stellar-agent-network/src/submit.rs", "crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs", "crates/stellar-agent-cli/src/commands/trade.rs", "crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-cli/src/common/mainnet_write.rs", "crates/stellar-agent-defi/src/adapter.rs", "crates/stellar-agent-defindex/src/adapter.rs", "crates/stellar-agent-dex/src/adapter.rs", "crates/stellar-agent-mcp/src/tools/claim.rs", "crates/stellar-agent-mcp/src/tools/create_account.rs", "crates/stellar-agent-mcp/src/tools/dex_trade.rs", "crates/stellar-agent-mcp/src/tools/pay.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs", "crates/stellar-agent-mcp/src/tools/vault.rs", "crates/stellar-agent-pool/src/init.rs", "crates/stellar-agent-pool/src/submit.rs", "crates/stellar-agent-smart-account/src/deployment/pipeline.rs", "crates/stellar-agent-smart-account/src/managers/rules.rs", "crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/multicall.rs", "crates/stellar-agent-smart-account/src/submit.rs", "crates/stellar-agent-smart-account/src/timelock.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs"], allowlists = {ALLOWED_NONE = 5}},
   {suite = "crates/stellar-agent-smart-account/tests/acceptance/mod.rs", reads = ["../smart_account_caps_testnet_acceptance.rs", "../smart_account_list_rules_testnet_acceptance.rs", "../smart_account_session_rule_horizon_testnet_acceptance.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/cross_rpc_consumer_audit.rs", reads = ["crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/managers/verifiers.rs", "crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/timelock_salt_collision.rs", reads = ["crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
@@ -539,14 +541,15 @@ reason = "Unique precondition and error vocabulary and contextual wire codes."
 [[donor]]
 key = "cli-mainnet-write-orchestration"
 summary = "CLI mainnet-write orchestration from MainnetWriteRequest through authorize_and_submit."
-owner = "recorder-execution-binding"
+owner = "execution-completion-core"
 deletes = "execution-approval-wrapper-removal"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/common/mainnet_write.rs:251-853"]
 symbols = ["MainnetWriteRequest", "authorize_and_submit"]
 scope = ["crates/stellar-agent-cli/src/common/mainnet_write.rs"]
 reason = "Terminal and signer-choice transport may delegate only."
-pending_expansion = "Unresolved: the direct signing and submission primitive sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+sequences = [["attach_signature_authorized"], ["submit_authorized_transaction_and_wait"]]
+absent = ["attach_signature_authorized", "submit_authorized_transaction_and_wait"]
 
 [[donor]]
 key = "mcp-authenticated-x402-flow"
@@ -569,7 +572,6 @@ kind = "remove"
 spans = ["crates/stellar-agent-network/src/submission_record.rs:341-346", "crates/stellar-agent-network/src/submission_record.rs:1135-1143", "crates/stellar-agent-network/src/submission_record.rs:1636-1777", "crates/stellar-agent-network/src/submit.rs:650-656", "crates/stellar-agent-network/src/submission_flow.rs:213-220"]
 symbols = ["pre_send_authorized", "consume_for_submission"]
 scope = ["crates/stellar-agent-network/src/submission_record.rs", "crates/stellar-agent-network/src/submit.rs", "crates/stellar-agent-network/src/submission_flow.rs"]
-absent = ["pre_send_authorized", "consume_for_submission"]
 single = "pre_send_inner"
 sequences = [["claim_receipt", "mark_submitted"]]
 
@@ -735,6 +737,29 @@ scope = ["crates/stellar-agent-mcp/src/tools/submission_record.rs"]
 absent = ["fn prepare_authorized_recorder"]
 
 [[donor]]
+key = "prepared-recorder-binding"
+summary = "The prepared recorder of each surface and its binding to a minted authorization."
+owner = "recorder-execution-binding"
+deletes = "recorder-execution-binding"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-network/src/submission_flow.rs"]
+absent = ["PreparedMainnetRecorder"]
+single = "PreparedRecorder"
+
+[[donor]]
+key = "unresolved-submission-details"
+summary = "The unresolved-submission details and envelope of each surface."
+owner = "recorder-execution-binding"
+deletes = "recorder-execution-binding"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-network/src/submission_flow.rs"]
+single = "UnresolvedSubmission"
+
+[[donor]]
 key = "cli-mainnet-pipelines"
 summary = "The four CLI run_mainnet_pipeline bodies."
 owner = "classic-execution-core"
@@ -757,7 +782,7 @@ scope = ["crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-
 single = "settlement_selection"
 retain = ["fn status_lookup", "fn reconcile_stages", "fn status_requirements", "fn clear_requirements"]
 delegates_to = "settlement_selection"
-reason = "The public status and reconciliation facade. transaction_status, transaction_status_unsettled and transaction_status_committed call status_lookup; reconcile_pass, reconcile_legacy_pass and the dispatch-mode entry reconcile_dispatch call reconcile_stages. The recovery driver and its deadline move to D23 recovery-settlement-core, the recorder transition wrappers to D24 recorder-execution-binding."
+reason = "The public status and reconciliation facade. transaction_status, transaction_status_unsettled and transaction_status_committed call status_lookup; reconcile_pass, reconcile_legacy_pass and the dispatch-mode entry reconcile_dispatch call reconcile_stages. The file also owns the recorder assembly, PreparedRecorder and its binding to a minted authorization, the stage-marked recorder and the unresolved-submission envelope. The recovery driver lives in policy_state/recovery_run.rs."
 
 [[donor]]
 key = "mcp-x402-create-flow"
@@ -1189,13 +1214,15 @@ sequences = [["begin_submission_to", "write_entry"], ["write_entry", "record_pen
 [[donor]]
 key = "authorized-signing-lifecycle"
 summary = "The authorized signing lifecycle."
-owner = "recorder-execution-binding"
+owner = "execution-completion-core"
 deletes = "execution-approval-wrapper-removal"
 kind = "remove"
 spans = []
 symbols = []
-scope = ["crates/stellar-agent-cli/src/common/mainnet_write.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs"]
-pending_expansion = "Its files carry spans in rows cli-mainnet-write-orchestration, mcp-recorder-preparation and recorder-recovery-adapters, so it keeps no span; the owner fixes the local claim/sign/send sequences, checked inside those files."
+scope = ["crates/stellar-agent-cli/src/common/mainnet_write.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-network/src/submission_flow.rs"]
+single = "sign_and_submit_authorized"
+sequences = [["attach_signature_authorized"], ["submit_authorized_transaction_and_wait"]]
+absent = ["cleanup_authorization", "fn end_unsent_attempt", "submit_failure_stage"]
 
 [[donor]]
 key = "durable-approval-reuse"

@@ -797,7 +797,7 @@ or, without a time bound, until an operator clears them.
 Checked recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`.
 Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
 Intents without an authenticated purpose or execution bound never close and count indefinitely.
-On standard testnet a pending receipt holds the duplicate check. On mainnet every unresolved source and sequence remains excluded until authenticated checked evidence releases that exact envelope identity.
+On standard testnet a pending receipt holds the duplicate check. On mainnet and protected testnet every unresolved source and sequence remains excluded until authenticated checked evidence releases that exact envelope identity.
 
 ### `stellar-agent tx status [<HASH>] [flags]`
 
@@ -1319,7 +1319,7 @@ After checked inclusion, confirmed debit or fee records age out of their recorde
 Classified bound signed-intent window legs retain their ledger-witness horizon after clear.
 Intents without an authenticated purpose or execution bound count indefinitely.
 
-While an earlier mainnet owner remains unresolved, or while a testnet receipt remains pending, another transaction at the same source and sequence is refused with
+While an earlier mainnet or protected testnet owner remains unresolved, or while a standard testnet receipt remains pending, another transaction at the same source and sequence is refused with
 `submission.tx_already_submitted`. That refusal is what stops a double payment:
 at most one transaction per source account and sequence can ever apply, and the
 wallet cannot tell whether the first one did. Rebuilding with a different fee

@@ -21,22 +21,13 @@ use stellar_agent_core::approval::subject::SubjectKind;
 use stellar_agent_core::approval::{IntentAsset, IntentPayload};
 use stellar_agent_network::policy_state::{
     ApprovalState, ApprovalStatus, BusinessId, LookupOutcome, OperationState, OperationStatus,
-    OperationView, SlotKind,
+    SlotKind,
 };
 
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, Tool, WallClockGuard, authorizations, fixture_entries, install_wall_clock,
-    wire,
+    view, wire,
 };
-
-/// The operation view under the run's business id.
-fn view(run: &ClassicRun) -> OperationView {
-    let id = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
-    OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
-        .view(&id)
-        .unwrap()
-        .unwrap()
-}
 
 /// The validated stored intent of the run's operation.
 fn stored_intent(run: &ClassicRun) -> stellar_agent_core::approval::ClassicIntent {

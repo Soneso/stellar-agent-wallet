@@ -9,18 +9,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rmcp::model::{CallToolResult, Content};
+use rmcp::model::CallToolResult;
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::writer::AuditWriter;
-use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::policy::{PolicyEngine, ToolDescriptor};
-use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
-    self, RecorderInputs, StageMarkedRecorder, assemble_recorder, checked_sizing, open_receipts,
+    self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
+    checked_sizing, open_receipts,
 };
 use stellar_agent_network::{ApprovalTombstone, SequenceFloorHook, WalletSubmissionRecorder};
 
@@ -195,17 +194,6 @@ fn approval_binding(record: &CommitRecord<'_>) -> Result<Option<ApprovalTombston
     Ok(approval)
 }
 
-/// Fallible local inputs prepared before an authorization is minted.
-struct PreparedRecorder<'a> {
-    record: CommitRecord<'a>,
-    approval: Option<ApprovalTombstone>,
-    receipts: ReceiptStore,
-    window: PersistedWindowStore,
-    /// Whether a toolset restriction leases the grant, so the recorder
-    /// defers the approval consumption until the lease drops.
-    restricted: bool,
-}
-
 /// The tombstone a mainnet submission under `authority` owes: the verified
 /// approval nonce under `Approval`, and none under `Policy`.
 ///
@@ -234,12 +222,14 @@ fn authority_tombstone(
     }))
 }
 
+/// Prepares the recorder of a guarded submission before its authorization is
+/// minted. The caller sets the witness, sequence floor and restriction.
 fn prepare_authorized_recorder<'a>(
     record: CommitRecord<'a>,
     window: PersistedWindowStore,
     authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
 ) -> Result<PreparedRecorder<'a>, WalletError> {
-    let approval = authority_tombstone(&record, authority)?;
+    let tombstone = authority_tombstone(&record, authority)?;
     profile_bound_descriptor(record.registry, record.profile, record.tool).ok_or_else(|| {
         WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: format!("the submission tool {} has no registry entry", record.tool),
@@ -254,11 +244,23 @@ fn prepare_authorized_recorder<'a>(
         )
         .map_err(|error| window_open_error(&error))?;
     Ok(PreparedRecorder {
-        record,
-        approval,
+        profile: record.profile,
+        profile_name: record.profile_name,
+        tool: record.tool,
+        chain_id: record.chain_id,
+        policy_decision: record.policy_decision,
+        legs: record.legs,
+        provenance: record.provenance,
+        nonce_id: record.nonce_id,
+        now_ms: record.now_ms,
         receipts,
         window,
-        restricted: false,
+        audit: record.audit,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        witness: None,
+        tombstone,
+        sequence_floor: None,
+        deferred_approval: false,
     })
 }
 
@@ -277,58 +279,6 @@ fn window_open_error(error: &stellar_agent_network::policy_state::WindowStoreErr
     })
 }
 
-impl<'a> PreparedRecorder<'a> {
-    fn build(
-        self,
-        authorization: &stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization,
-        floor: Option<&'a dyn SequenceFloorHook>,
-        witness: Option<&'a stellar_agent_network::cross_check::CrossCheckWitness>,
-        operation: Option<stellar_agent_network::OperationAttempt>,
-        request_id: String,
-        observation: stellar_agent_network::policy_state::SubmissionObservation,
-    ) -> StageMarkedRecorder<'a> {
-        let record = self.record;
-        let recorder = WalletSubmissionRecorder::new_authorized(
-            record.profile,
-            record.profile_name,
-            record.tool,
-            Some(record.chain_id),
-            record.policy_decision,
-            record.legs,
-            authorization,
-            self.receipts,
-            self.window,
-            Some(record.audit),
-            record.nonce_id,
-            request_id,
-            record.now_ms,
-        )
-        .with_sequence_floor(floor)
-        .with_approval(self.approval)
-        .with_deferred_approval(self.restricted)
-        .with_witness(witness)
-        .with_operation(operation)
-        .with_pre_exposure_ledger(observation.pre_exposure_ledger)
-        .with_observation(observation.observation);
-        // Both authority variants record the governing decision's provenance.
-        StageMarkedRecorder::new(match record.provenance {
-            Some(provenance) => recorder.with_provenance(provenance),
-            None => recorder,
-        })
-    }
-}
-
-fn submit_failure_stage(
-    entered: bool,
-) -> stellar_agent_network::mainnet::resolve::InvalidationStage {
-    use stellar_agent_network::mainnet::resolve::InvalidationStage;
-    if entered {
-        InvalidationStage::PreSendRefused
-    } else {
-        InvalidationStage::SubmitGateRefused
-    }
-}
-
 fn sign_failure_stage(
     error: &WalletError,
 ) -> stellar_agent_network::mainnet::resolve::InvalidationStage {
@@ -337,30 +287,6 @@ fn sign_failure_stage(
         InvalidationStage::SignerUnavailable
     } else {
         InvalidationStage::SignRefused
-    }
-}
-
-pub(super) fn cleanup_authorization(
-    store: &PersistedWindowStore,
-    context: &stellar_agent_network::MainnetWriteContext,
-    id: stellar_agent_network::mainnet::AuthorizationId,
-    stage: stellar_agent_network::mainnet::resolve::InvalidationStage,
-) {
-    if let Err(error) =
-        stellar_agent_network::mainnet::resolve::invalidate_unconsumed(store, context, id, stage)
-    {
-        let settled = matches!(
-            &error,
-            stellar_agent_network::mainnet::MainnetAuthorizationError::Refused(
-                stellar_agent_network::mainnet::MainnetPrecondition::NotOpen
-            )
-        );
-        tracing::warn!(
-            ?stage,
-            settled,
-            code = stellar_agent_core::WalletError::from(error).code(),
-            "authorization cleanup refused; primary failure retained"
-        );
     }
 }
 
@@ -397,16 +323,12 @@ pub(super) async fn sign_and_submit_classic(
     restriction: Option<stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
 ) -> Result<stellar_agent_network::submit::SubmissionResult, CallToolResult> {
     use stellar_agent_network::{
-        signing::envelope_signing::{attach_signature, attach_signature_authorized},
-        submit::{
-            MainnetSubmitGrant, SubmissionSignerKind, submit_authorized_transaction_and_wait,
-            submit_transaction_and_wait,
-        },
+        signing::envelope_signing::attach_signature,
+        submit::{SubmissionSignerKind, submit_transaction_and_wait},
     };
     let render = |error: WalletError| submission_error_result(&error, "");
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope)
         .map_err(render)?;
-    let timeout = record.profile.submit_timeout();
     // A restricted submission's outcome leaves the approval consumption owed;
     // it completes here after the grant lease drops.
     let restricted = restriction.is_some();
@@ -445,13 +367,18 @@ pub(super) async fn sign_and_submit_classic(
         )
         .map_err(render)?;
         let store = server.window_store.clone();
-        let profile = record.profile;
-        let writer = Arc::clone(&record.audit);
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let mut prepared =
-            prepare_authorized_recorder(record, server.window_store.clone(), authority)
-                .map_err(render)?;
-        prepared.restricted = restricted;
+        // The recorder follows the checked context that mints the authorization.
+        let profile = guard.context.profile();
+        let timeout = profile.submit_timeout();
+        let mut prepared = prepare_authorized_recorder(
+            CommitRecord { profile, ..record },
+            server.window_store.clone(),
+            authority,
+        )
+        .map_err(render)?;
+        prepared.witness = witness;
+        prepared.sequence_floor = floor;
+        prepared.deferred_approval = restricted;
         let request = stellar_agent_network::mainnet::resolve::TxSignRequest {
             context: guard.context,
             consumer,
@@ -482,8 +409,8 @@ pub(super) async fn sign_and_submit_classic(
                     .map_err(|error| render(error.into()))?;
             let (attempt, authorization) =
                 stellar_agent_network::operation_entry::begin_canonical_attempt(
-                    &writer,
-                    &request_id,
+                    &prepared.audit,
+                    &prepared.request_id,
                     handle,
                     envelope,
                     pending,
@@ -502,19 +429,19 @@ pub(super) async fn sign_and_submit_classic(
                     match stellar_agent_network::operation_entry::begin_classic_attempt(
                         &store,
                         profile,
-                        &writer,
-                        &request_id,
+                        &prepared.audit,
+                        &prepared.request_id,
                         handle,
                         envelope,
                     ) {
                         Ok(attempt) => Some(attempt),
                         Err(error) => {
-                            cleanup_authorization(
-                            &store,
-                            guard.context,
-                            id,
-                            stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
-                        );
+                            let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+                                &store,
+                                guard.context,
+                                id,
+                                stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+                            );
                             return Err(render(error));
                         }
                     }
@@ -522,12 +449,6 @@ pub(super) async fn sign_and_submit_classic(
                 None => None,
             };
             (authorization, attempt)
-        };
-        let id = authorization.id();
-        let end_unsent = |code: &str| {
-            if let Some(attempt) = attempt {
-                end_unsent_attempt(&store, profile, &writer, &request_id, attempt, code);
-            }
         };
         // Optional oracle provenance observation runs immediately before
         // signing, reusing the checked primary report under the authorization-
@@ -538,55 +459,32 @@ pub(super) async fn sign_and_submit_classic(
             stellar_agent_network::policy_state::recovery::bound_read_deadline(&authorization),
         )
         .await;
-        let signed = match attach_signature_authorized(
-            envelope,
-            &handle,
-            guard.context.network_passphrase(),
-            consumer,
-            &authorization,
-        )
-        .await
-        {
-            Ok(signed) => signed,
-            Err(error) => {
-                cleanup_authorization(&store, guard.context, id, sign_failure_stage(&error));
-                end_unsent(error.code());
-                return Err(render(error));
-            }
-        };
-        let recorder = prepared.build(
-            &authorization,
-            floor,
-            witness,
-            attempt,
-            request_id.clone(),
-            observation,
-        );
-        let result = submit_authorized_transaction_and_wait(
-            client,
-            oracle.as_ref(),
-            &signed,
-            timeout,
-            guard.context.network_passphrase(),
-            Some(SubmissionSignerKind::Keyring),
-            &recorder,
-            consumer,
-            MainnetSubmitGrant::Tx(authorization),
+        let recorder = prepared.bind_authorized(&authorization, attempt, observation);
+        let result = submission_flow::sign_and_submit_authorized(
+            submission_flow::AuthorizedSubmissionRequest {
+                context: guard.context,
+                client,
+                oracle: oracle.as_ref(),
+                consumer,
+                timeout,
+                unsigned_xdr: envelope,
+                signer: &handle,
+                signer_kind: SubmissionSignerKind::Keyring,
+                recorder: &recorder,
+                reconcile_with: RECONCILE_TOOL,
+            },
+            authorization,
+            sign_failure_stage,
         )
         .await;
-        if let Err(error) = &result {
-            cleanup_authorization(
-                &store,
-                guard.context,
-                id,
-                submit_failure_stage(recorder.pre_send_entered()),
-            );
-            recorder.end_refused_attempt(error.code());
-        }
         // The submission's scope dropped the restriction, and its lease.
         recorder.complete_owed_approval();
-        result.map_err(|error| submission_error_result(&error, &signed))
+        result.map(|(_, submitted)| submitted).map_err(|failure| {
+            policy_denial_result(&failure.error)
+                .unwrap_or_else(|| super::common::envelope_error_result(&failure.envelope))
+        })
     } else {
+        let timeout = record.profile.submit_timeout();
         let handle = stellar_agent_network::keyring::enrolled_keyring_signer(
             &record.profile_name,
             record.profile,
@@ -619,34 +517,6 @@ pub(super) async fn sign_and_submit_classic(
     }
 }
 
-/// Ends `attempt` as `NotSent` after a refusal with wire code `code` before
-/// any send. The caller's refusal stands either way, so a failure is logged.
-fn end_unsent_attempt(
-    store: &PersistedWindowStore,
-    profile: &Profile,
-    writer: &stellar_agent_network::AuditWriterHandle,
-    request_id: &str,
-    attempt: stellar_agent_network::OperationAttempt,
-    code: &str,
-) {
-    if let Err(error) = stellar_agent_network::end_operation_attempt(
-        store,
-        profile,
-        writer,
-        request_id,
-        attempt,
-        &stellar_agent_network::AttemptEnd::NotSent {
-            code: code.to_owned(),
-        },
-    ) {
-        tracing::warn!(
-            code = error.code(),
-            "operation record: the unsent attempt's end was not recorded; it stays sending \
-             until recovery reads it"
-        );
-    }
-}
-
 /// Renders a submit-path error as a tool result, attaching the structured
 /// detail the three unknown-outcome codes need.
 ///
@@ -661,13 +531,11 @@ pub(super) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> Ca
     if let Some(result) = policy_denial_result(err) {
         return result;
     }
-    let envelope = submission_flow::submission_error_envelope(err, signed_xdr, RECONCILE_TOOL);
-    let json = envelope
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
-    result.is_error = Some(true);
-    result
+    super::common::envelope_error_result(&submission_flow::submission_error_envelope(
+        err,
+        signed_xdr,
+        RECONCILE_TOOL,
+    ))
 }
 
 /// The tool result for a policy denial reported by the submit path, or `None`
@@ -683,58 +551,6 @@ pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> 
         return None;
     };
     Some(crate::tools::common::policy_denial_error_result(reason))
-}
-
-/// The wire code a submission that was never sent reports. A pre-send
-/// refusal, so it carries no `details`.
-const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
-
-/// An unresolved submission reported by a surface that holds the typed DeFi
-/// or smart-account error rather than a [`WalletError`].
-///
-/// The submit layer's refusal reaches those surfaces through
-/// `SaError::SubmissionUnresolved` and `DefiAdapterError::SubmissionUnresolved`,
-/// which carry the wire code and the identifiers. Flattening them to a generic
-/// failure would leave the agent with a redacted message and no hash, which is
-/// the state the durable record exists to remove.
-struct UnresolvedSubmission<'a> {
-    /// The stable `submission.*` code for the condition.
-    wire_code: &'static str,
-    /// The redacted operator-facing message.
-    message: &'a str,
-    /// The transaction to reconcile, in full.
-    tx_hash: Option<&'a str>,
-    /// The submission record's identity, when the surface holds it.
-    envelope_hash: Option<&'a str>,
-    /// The submission timeout in seconds, on the one condition that has one.
-    timeout_seconds: Option<u64>,
-}
-
-impl UnresolvedSubmission<'_> {
-    /// The `details` object the recovery protocol reads, or `None`.
-    ///
-    /// Only the three codes that describe a transaction whose outcome is
-    /// unknown carry one. `submission.record_unavailable` is a pre-send
-    /// refusal: nothing was sent, there is no transaction to reconcile, and an
-    /// `outcome: "unknown"` on it would say the opposite of what happened.
-    fn details(&self) -> Option<serde_json::Value> {
-        if self.wire_code == RECORD_UNAVAILABLE_CODE {
-            return None;
-        }
-        let mut details = serde_json::Map::new();
-        if let Some(tx_hash) = self.tx_hash {
-            details.insert("tx_hash".to_owned(), tx_hash.into());
-        }
-        if let Some(envelope_hash) = self.envelope_hash {
-            details.insert("envelope_hash".to_owned(), envelope_hash.into());
-        }
-        if let Some(seconds) = self.timeout_seconds {
-            details.insert("timeout_seconds".to_owned(), seconds.into());
-        }
-        details.insert("outcome".to_owned(), "unknown".into());
-        details.insert("reconcile_with".to_owned(), RECONCILE_TOOL.into());
-        Some(serde_json::Value::Object(details))
-    }
 }
 
 /// Reads an unresolved submission out of a DeFi adapter error, or `None`.
@@ -785,27 +601,11 @@ pub(super) fn defi_submit_error_result(
         return crate::tools::common::business_error_result(*wire_code, message.clone());
     }
     match unresolved_from_defi(error) {
-        Some(unresolved) => unresolved_result(&unresolved),
+        Some(unresolved) => {
+            super::common::envelope_error_result(&unresolved.envelope(RECONCILE_TOOL))
+        }
         None => crate::tools::common::business_error_result(fallback_code, error.to_string()),
     }
-}
-
-/// Renders an unresolved submission as a tool result.
-fn unresolved_result(unresolved: &UnresolvedSubmission<'_>) -> CallToolResult {
-    let envelope = match unresolved.details() {
-        Some(details) => Envelope::<()>::err_raw_with_details(
-            unresolved.wire_code,
-            unresolved.message.to_owned(),
-            details,
-        ),
-        None => Envelope::<()>::err_raw(unresolved.wire_code, unresolved.message.to_owned()),
-    };
-    let json = envelope
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
-    result.is_error = Some(true);
-    result
 }
 
 #[cfg(test)]
@@ -818,7 +618,7 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_agent_core::profile::receipt::ReceiptStatus;
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
     use stellar_agent_network::policy_state::{DeliveryReport, ReconcileReport};
     use stellar_agent_network::submission_flow::{ReconcilePass, finish_reconciliation};
     use stellar_agent_network::{envelope_hash_hex, submission_flow::submission_details};
@@ -1220,10 +1020,16 @@ mod tests {
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["error"]["code"], "submission.tx_timeout");
-        assert_eq!(json["error"]["details"]["tx_hash"], "ab".repeat(32));
-        assert_eq!(json["error"]["details"]["envelope_hash"], "cd".repeat(32));
-        assert_eq!(json["error"]["details"]["outcome"], "unknown");
-        assert_eq!(json["error"]["details"]["reconcile_with"], RECONCILE_TOOL);
+        assert_eq!(
+            json["error"]["details"],
+            serde_json::json!({
+                "tx_hash": "ab".repeat(32),
+                "envelope_hash": "cd".repeat(32),
+                "timeout_seconds": 30,
+                "outcome": "unknown",
+                "reconcile_with": "stellar_transaction_status",
+            })
+        );
     }
 
     /// A DeFi mainnet refusal reports the canonical code under every surface
@@ -2224,10 +2030,8 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_classic_cleanup_tracks_signing_and_pre_send_entry() {
+    fn mainnet_classic_cleanup_tracks_signing_stage() {
         use stellar_agent_network::mainnet::resolve::InvalidationStage as S;
-        assert!(matches!(submit_failure_stage(false), S::SubmitGateRefused));
-        assert!(matches!(submit_failure_stage(true), S::PreSendRefused));
         let unavailable =
             WalletError::Auth(stellar_agent_core::error::AuthError::SignerKeyMismatch {
                 what: "the expected signing account",

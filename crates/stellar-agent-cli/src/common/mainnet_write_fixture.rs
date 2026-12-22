@@ -96,6 +96,23 @@ pub(crate) fn refusal_warnings(capture: &WarningCapture, path: &str) -> Vec<Stri
         .collect()
 }
 
+/// Asserts that `capture` saw no cleanup warning and `fixture` holds no
+/// invalidated authorization record.
+pub(crate) fn assert_no_invalidation(fixture: &MainnetFixture, capture: &WarningCapture) {
+    let warnings = capture.cleanup_warnings();
+    assert!(
+        warnings.is_empty(),
+        "unexpected cleanup warnings: {warnings:?}"
+    );
+    let auths = fixture.authorization_records();
+    assert!(
+        auths.iter().all(|auth| {
+            auth["state"] != "invalidated" && auth.get("invalidation").is_none_or(Value::is_null)
+        }),
+        "unexpected invalidated record: {auths:?}"
+    );
+}
+
 /// The host of the profile's primary endpoint.
 pub(crate) const PRIMARY_HOST: &str = "rpc.example.invalid";
 /// The host of the profile's oracle endpoint.
@@ -1241,6 +1258,18 @@ impl MainnetFixture {
     pub(crate) fn window_body(&self) -> Value {
         let bytes = std::fs::read(self.window_path()).unwrap();
         serde_json::from_slice(&bytes[WINDOW_HMAC_TAG_BYTES..]).unwrap()
+    }
+
+    /// Every authorization record of the window store, open or settled; none
+    /// without a store.
+    pub(crate) fn authorization_records(&self) -> Vec<Value> {
+        if !self.window_path().exists() {
+            return Vec::new();
+        }
+        self.window_body()["authorizations"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The audit rows of `kind`, oldest first.

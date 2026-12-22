@@ -155,10 +155,10 @@ pub const RECEIPT_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 /// # Variant lifecycle
 ///
 /// The wallet's submission recorder produces `Pending`, and on standard
-/// testnet also `Success` after a reported send success; on mainnet a
-/// primary-only success report keeps `Pending` without a final ledger until
-/// checked recovery projects the decision through [`ReceiptStore::replace_checked`],
-/// which writes `Success`, `Failed` or `Ambiguous`.
+/// testnet also `Success` after a reported send success; on mainnet and
+/// protected testnet a primary-only success report keeps `Pending` without a
+/// final ledger until checked recovery projects the decision through
+/// [`ReceiptStore::replace_checked`], which writes `Success`, `Failed` or `Ambiguous`.
 /// Legacy reconciliation against the chain sets `Success` and `Ambiguous`; a
 /// reported failure records nothing. `pool init` sets `Failed` for a checkpoint
 /// whose bytes never left the wallet. The idempotent submit helper sets `Failed`,
@@ -177,8 +177,8 @@ pub enum ReceiptStatus {
     Pending,
 
     /// Transaction confirmed on-chain (on standard testnet, primary
-    /// `getTransaction` returned SUCCESS; on mainnet, projected only from a
-    /// checked recovery decision).
+    /// `getTransaction` returned SUCCESS; on mainnet and protected testnet,
+    /// projected only from a checked recovery decision).
     Success,
 
     /// The attempt is recorded as failed.

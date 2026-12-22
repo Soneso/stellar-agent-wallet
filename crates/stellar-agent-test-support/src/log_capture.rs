@@ -128,6 +128,47 @@ impl WarningCapture {
             .expect("warning capture mutex poisoned")
             .clone()
     }
+
+    /// Returns the fields of each warning of a refused authorization cleanup:
+    /// its `path` is `invalidate_unconsumed` or its message is the cleanup
+    /// refusal.
+    #[must_use]
+    pub fn cleanup_warnings(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+        let mut seen = self.seen();
+        seen.retain(|fields| {
+            fields.get("path").map(String::as_str) == Some("\"invalidate_unconsumed\"")
+                || fields
+                    .get("message")
+                    .is_some_and(|message| message.contains("authorization cleanup refused"))
+        });
+        seen
+    }
+
+    /// Asserts every field of the only cleanup warning: `precondition` refused
+    /// the invalidation at `stage`. Only a `not_open` record is settled.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one cleanup warning with these fields.
+    #[track_caller]
+    pub fn assert_cleanup_warning(&self, precondition: &str, stage: &str) {
+        let expected = [
+            (
+                "message",
+                "authorization cleanup refused; primary failure retained".to_owned(),
+            ),
+            ("path", "\"invalidate_unconsumed\"".to_owned()),
+            ("precondition", format!("{precondition:?}")),
+            ("stage", stage.to_owned()),
+            ("settled", (precondition == "not_open").to_string()),
+            (
+                "code",
+                "\"network.mainnet_authorization_refused\"".to_owned(),
+            ),
+        ]
+        .map(|(field, value)| (field.to_owned(), value));
+        assert_eq!(self.cleanup_warnings(), [expected.into()]);
+    }
 }
 
 /// In-memory writer that accumulates bytes written by a `tracing_subscriber`

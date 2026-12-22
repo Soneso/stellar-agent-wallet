@@ -3,12 +3,12 @@
 //!
 //! Every value verb that broadcasts records its submission before the
 //! transaction is sent; on standard testnet it records a reported success on
-//! the receipt, while on mainnet the receipt stays `Pending` until checked
-//! recovery projects the outcome. The construction is identical across the
-//! verbs, so it lives here once. So do
-//! the reconciliation pass each verb runs before its policy gate and the
-//! mapping of the three unresolved-submission refusals. That mapping turns
-//! each refusal into a response an operator or an agent can act on.
+//! the receipt, while on mainnet and protected testnet the receipt stays
+//! `Pending` until checked recovery projects the outcome. The construction is
+//! identical across the verbs, so it lives here once. So do the
+//! reconciliation pass each verb runs before its policy gate and the mapping
+//! of the three unresolved-submission refusals. That mapping turns each
+//! refusal into a response an operator or an agent can act on.
 
 use std::sync::{Arc, Mutex};
 
@@ -19,18 +19,17 @@ use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
-use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::cross_check::CrossCheckWitness;
 use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 use stellar_agent_network::mainnet::authority::MainnetAuthority;
-use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
-    self, RecorderInputs, assemble_recorder, checked_sizing, open_receipts, submission_details,
+    self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
+    checked_sizing, open_receipts, submission_details,
 };
 use stellar_agent_network::{
-    ApprovalTombstone, AuditWriterHandle, MainnetWriteContext, NetworkContext, StellarRpcClient,
+    ApprovalTombstone, MainnetWriteContext, NetworkContext, StellarRpcClient,
     WalletSubmissionRecorder,
 };
 
@@ -69,7 +68,7 @@ pub(super) async fn observe_and_refresh_intents(
 
 /// The verb this binary names as the way to reconcile a submission whose
 /// outcome is not known.
-const RECONCILE_VERB: &str = "stellar-agent tx status";
+pub(crate) const RECONCILE_VERB: &str = "stellar-agent tx status";
 
 /// Everything a value verb knows about the submission it is about to make.
 pub(super) struct SubmitRecord<'a> {
@@ -244,34 +243,10 @@ pub(super) fn no_value_admission(
         .map(Arc::new)
 }
 
-/// What a mainnet write's recorder records, prepared before the
-/// authorization is minted.
-///
-/// Everything that can fail is done here: the receipt store is open, the
-/// approval directory is resolved, and the clock is read. Binding to the
-/// minted authorization cannot fail, so no refusal falls between the mint and
-/// the signer.
-pub(crate) struct PreparedMainnetRecorder<'a> {
-    profile: &'a Profile,
-    profile_name: String,
-    tool: &'static str,
-    chain_id: String,
-    decision: stellar_agent_core::audit_log::PolicyDecision,
-    legs: Vec<ValueLegRecord>,
-    receipts: ReceiptStore,
-    window: PersistedWindowStore,
-    audit: AuditWriterHandle,
-    request_id: String,
-    now_ms: u64,
-    witness: Option<&'a CrossCheckWitness>,
-    tombstone: Option<ApprovalTombstone>,
-    provenance: MainnetProvenance,
-}
-
 /// Prepares the recorder of a mainnet write under `context`.
 ///
 /// The legs are the evaluation's `effects`; the window entries come from the
-/// authorization at [`PreparedMainnetRecorder::bind_authorized`], never from
+/// authorization at [`PreparedRecorder::bind_authorized`], never from
 /// a rebuilt engine. The audit writer is the one `readiness` verified. The
 /// confirmation entry the approval `authority` names is tombstoned when the
 /// submission settles.
@@ -294,13 +269,13 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
     readiness: &AuditReadiness,
     witness: Option<&'a CrossCheckWitness>,
     authority: &MainnetAuthority<'_>,
-) -> Result<PreparedMainnetRecorder<'a>, WalletError> {
+) -> Result<PreparedRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
     let now_ms = stellar_agent_network::clock::now_ms()
         .map_err(|e| record_unavailable(format!("the clock could not be read: {e}")))?;
     let legs = audit_legs(tool, effects)?;
-    Ok(PreparedMainnetRecorder {
+    Ok(PreparedRecorder {
         profile: context.profile(),
         tombstone: match authority {
             MainnetAuthority::Approval(approval) => Some(ApprovalTombstone {
@@ -314,66 +289,22 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
             }),
             MainnetAuthority::Policy(_) => None,
         },
-        provenance,
+        provenance: Some(provenance),
         window: PersistedWindowStore::for_profile(&profile_name),
         chain_id: context.chain().caip2_str().to_owned(),
         profile_name,
         tool,
-        decision,
+        policy_decision: decision,
         legs,
+        nonce_id: None,
         receipts,
         audit: Arc::clone(readiness.writer()),
         request_id: uuid::Uuid::new_v4().to_string(),
         now_ms,
         witness,
+        sequence_floor: None,
+        deferred_approval: false,
     })
-}
-
-impl<'a> PreparedMainnetRecorder<'a> {
-    /// The audit writer the readiness proof verified, which the operation
-    /// attempt's rows go through.
-    pub(crate) fn audit_writer(&self) -> &AuditWriterHandle {
-        &self.audit
-    }
-
-    /// The request id the recorder's rows carry.
-    pub(crate) fn request_id(&self) -> &str {
-        &self.request_id
-    }
-
-    /// Binds the prepared recorder to the minted `authorization`, whose
-    /// window entries it records, with the cross-check witness, any approval
-    /// tombstone, and the operation attempt the submission ends.
-    #[must_use]
-    pub(crate) fn bind_authorized(
-        self,
-        authorization: &MainnetTxSignAuthorization,
-        operation: Option<stellar_agent_network::OperationAttempt>,
-        observation: stellar_agent_network::policy_state::SubmissionObservation,
-    ) -> StageMarkedRecorder<'a> {
-        let recorder = WalletSubmissionRecorder::new_authorized(
-            self.profile,
-            self.profile_name,
-            self.tool,
-            Some(self.chain_id),
-            self.decision,
-            self.legs,
-            authorization,
-            self.receipts,
-            self.window,
-            Some(self.audit),
-            None,
-            self.request_id,
-            self.now_ms,
-        )
-        .with_witness(self.witness)
-        .with_approval(self.tombstone)
-        .with_provenance(self.provenance)
-        .with_operation(operation)
-        .with_pre_exposure_ledger(observation.pre_exposure_ledger)
-        .with_observation(observation.observation);
-        StageMarkedRecorder::new(recorder)
-    }
 }
 
 /// Builds the profile's settlement oracle for retained checked outcome recovery alongside the primary RPC.
@@ -512,7 +443,7 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
 /// longer admit. That refusal is the same decision the gate makes, so it is
 /// reported the same way: the criterion's own wire code, and the wording
 /// `policy_engine`'s deny arm uses for `verb`.
-pub(super) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
+pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
     let WalletError::PolicyDenied { reason } = err else {
         return None;
     };
@@ -523,70 +454,6 @@ pub(super) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
         _ => format!("{verb} operation denied by operator policy"),
     };
     Some(Envelope::<()>::err_raw(reason.wire_code(), message))
-}
-
-/// The wire code a submission that was never sent reports. A pre-send
-/// refusal, so it carries no `details`.
-const UNRESOLVED_RECORD_UNAVAILABLE: &str = "submission.record_unavailable";
-
-/// An unresolved submission reported by a verb that holds the typed DeFi or
-/// smart-account error rather than a [`WalletError`].
-///
-/// The submit layer's refusal reaches those verbs through
-/// `SaError::SubmissionUnresolved` and `DefiAdapterError::SubmissionUnresolved`,
-/// which carry the wire code and the identifiers. Flattening them to a generic
-/// failure would leave the operator with a redacted message and no hash, which
-/// is the state the durable record exists to remove.
-pub(super) struct UnresolvedSubmission<'a> {
-    /// The stable `submission.*` code for the condition.
-    wire_code: &'static str,
-    /// The redacted operator-facing message.
-    message: &'a str,
-    /// The transaction to reconcile, in full.
-    tx_hash: Option<&'a str>,
-    /// The submission record's identity, when the verb holds it.
-    envelope_hash: Option<&'a str>,
-    /// The submission timeout in seconds, on the one condition that has one.
-    timeout_seconds: Option<u64>,
-}
-
-impl UnresolvedSubmission<'_> {
-    /// The `details` object the recovery protocol reads, or `None`.
-    ///
-    /// Only the three codes that describe a transaction whose outcome is
-    /// unknown carry one. `submission.record_unavailable` is a pre-send
-    /// refusal: nothing was sent, there is no transaction to reconcile, and an
-    /// `outcome: "unknown"` on it would say the opposite of what happened.
-    fn details(&self) -> Option<serde_json::Value> {
-        if self.wire_code == UNRESOLVED_RECORD_UNAVAILABLE {
-            return None;
-        }
-        let mut details = serde_json::Map::new();
-        if let Some(tx_hash) = self.tx_hash {
-            details.insert("tx_hash".to_owned(), tx_hash.into());
-        }
-        if let Some(envelope_hash) = self.envelope_hash {
-            details.insert("envelope_hash".to_owned(), envelope_hash.into());
-        }
-        if let Some(seconds) = self.timeout_seconds {
-            details.insert("timeout_seconds".to_owned(), seconds.into());
-        }
-        details.insert("outcome".to_owned(), "unknown".into());
-        details.insert("reconcile_with".to_owned(), RECONCILE_VERB.into());
-        Some(serde_json::Value::Object(details))
-    }
-
-    /// The envelope this submission is reported in.
-    pub(super) fn envelope(&self) -> Envelope<()> {
-        match self.details() {
-            Some(details) => Envelope::<()>::err_raw_with_details(
-                self.wire_code,
-                self.message.to_owned(),
-                details,
-            ),
-            None => Envelope::<()>::err_raw(self.wire_code, self.message.to_owned()),
-        }
-    }
 }
 
 /// Reads an unresolved submission out of a smart-account error, or `None`.
@@ -679,7 +546,7 @@ fn defi_submit_error_envelope(
         return Envelope::<()>::err_raw(*wire_code, message.clone());
     }
     match unresolved_from_defi(error) {
-        Some(unresolved) => unresolved.envelope(),
+        Some(unresolved) => unresolved.envelope(RECONCILE_VERB),
         None => Envelope::<()>::err_raw(fallback_code, error.to_string()),
     }
 }
@@ -724,7 +591,7 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence};
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, ReleaseEvidence};
     use stellar_agent_network::envelope_hash_hex;
     use stellar_agent_network::policy_state::DeliveryReport;
 
@@ -1278,15 +1145,19 @@ mod tests {
             timeout_seconds: Some(30),
         };
 
-        let unresolved = unresolved_from_defi(&error).expect("an unresolved submission");
-        let envelope = unresolved.envelope();
+        let envelope = defi_submit_error_envelope(&error, "trade", "dex.submit_failed");
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.tx_timeout");
-        let details = rendered.details.as_ref().unwrap();
-        assert_eq!(details["tx_hash"], "ab".repeat(32));
-        assert_eq!(details["envelope_hash"], "cd".repeat(32));
-        assert_eq!(details["outcome"], "unknown");
-        assert_eq!(details["reconcile_with"], RECONCILE_VERB);
+        assert_eq!(
+            rendered.details,
+            Some(serde_json::json!({
+                "tx_hash": "ab".repeat(32),
+                "envelope_hash": "cd".repeat(32),
+                "timeout_seconds": 30,
+                "outcome": "unknown",
+                "reconcile_with": "stellar-agent tx status",
+            }))
+        );
     }
 
     /// A smart-account submit failure whose outcome is unknown does the same.
@@ -1301,7 +1172,7 @@ mod tests {
         };
 
         let unresolved = unresolved_from_sa(&error).expect("an unresolved submission");
-        let envelope = unresolved.envelope();
+        let envelope = unresolved.envelope(RECONCILE_VERB);
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.tx_already_submitted");
         let details = rendered.details.as_ref().unwrap();
@@ -1326,7 +1197,7 @@ mod tests {
         let rendered = serde_json::to_value(
             unresolved_from_sa(&error)
                 .expect("typed multicall timeout")
-                .envelope(),
+                .envelope(RECONCILE_VERB),
         )
         .unwrap();
         assert_eq!(rendered["error"]["code"], "submission.tx_timeout");
@@ -1365,7 +1236,7 @@ mod tests {
             timeout_seconds: Some(45),
         };
         let unresolved = unresolved_from_defi(&error).expect("an unresolved submission");
-        let envelope = unresolved.envelope();
+        let envelope = unresolved.envelope(RECONCILE_VERB);
         let details = envelope.error.as_ref().unwrap().details.as_ref().unwrap();
         assert_eq!(details["timeout_seconds"], 45);
     }
@@ -1699,7 +1570,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(matches!(authority, MainnetAuthority::Approval(_)), approval);
-            assert_eq!(prepared.provenance, decision.provenance());
+            assert_eq!(prepared.provenance, Some(decision.provenance()));
             match authority {
                 MainnetAuthority::Policy(_) => assert!(prepared.tombstone.is_none()),
                 MainnetAuthority::Approval(witness) => {
@@ -1976,7 +1847,7 @@ mod tests {
             timeout_seconds: None,
         };
         let unresolved = unresolved_from_defi(&error).expect("an unresolved submission");
-        let envelope = unresolved.envelope();
+        let envelope = unresolved.envelope(RECONCILE_VERB);
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.record_unavailable");
         assert!(

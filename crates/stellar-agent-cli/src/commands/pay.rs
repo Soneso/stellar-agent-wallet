@@ -7862,7 +7862,6 @@ pub(crate) mod tests {
         use serde_json::{Value, json};
         use stellar_agent_core::error::{ApprovalFailure, AuthError, WalletStateError};
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
         use stellar_agent_test_support::WarningCapture;
         use stellar_agent_test_support::signed_envelope::{
             get_network_result, send_transaction_hash_hex,
@@ -7873,13 +7872,12 @@ pub(crate) mod tests {
 
         use crate::common::mainnet_presence::driver;
         use crate::common::mainnet_write::{
-            bound_recorders_on_this_thread, invalidations_on_this_thread,
-            submission_kinds_on_this_thread,
+            bound_recorders_on_this_thread, submission_kinds_on_this_thread,
         };
         use crate::common::mainnet_write_fixture::{
             AGENT_SEED, AGENT_VAR, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, Spec,
-            balance_floor, install_ledger_double, minimum_reserve, open_authorizations_of,
-            pay_rule, pay_rule_capped, refusal_warnings,
+            assert_no_invalidation, balance_floor, install_ledger_double, minimum_reserve,
+            open_authorizations_of, pay_rule, pay_rule_capped, refusal_warnings,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ACCOUNT_SEQUENCE, ClassicRpc, last_rendered};
@@ -8632,17 +8630,6 @@ pub(crate) mod tests {
             stellar_agent_network::clock::now_ms().unwrap()
         }
 
-        /// Every authorization record of the window store, open or settled.
-        fn records(fixture: &MainnetFixture) -> Vec<Value> {
-            if !fixture.window_path().exists() {
-                return Vec::new();
-            }
-            fixture.window_body()["authorizations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        }
-
         /// Asserts a refusal with `code` that left no authorization record,
         /// no pending entry and nothing sent.
         async fn assert_refused_before_confirmation(
@@ -8652,7 +8639,10 @@ pub(crate) mod tests {
         ) {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), code, "{}", run.envelope);
-            assert!(records(fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             assert!(
                 fixture.pending_entries().is_empty(),
                 "no confirmation entry"
@@ -8663,25 +8653,28 @@ pub(crate) mod tests {
         /// Asserts a refusal with `code` after the confirmation and before
         /// the mint: the withheld sentence, no record, the confirmation entry
         /// pending and not tombstoned, nothing sent.
-        async fn assert_withheld_before_the_mint(fixture: &MainnetFixture, run: &Run, code: &str) {
+        async fn assert_withheld_before_the_mint(
+            fixture: &MainnetFixture,
+            run: &Run,
+            code: &str,
+            capture: &WarningCapture,
+        ) {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), code, "{}", run.envelope);
-            assert!(records(fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             let entries = fixture.pending_entries();
             assert_eq!(entries.len(), 1, "{entries:?}");
             assert_eq!(entries[0].kind_name, "PaymentSimulated");
             assert!(fixture.sent_envelopes().await.is_empty(), "nothing is sent");
-            assert!(invalidations_on_this_thread().is_empty());
-        }
-
-        /// Asserts the one invalidation of the run.
-        fn assert_invalidated(stage: &str, result: Result<(), MainnetAuthorizationError>) {
-            assert_eq!(invalidations_on_this_thread(), vec![(stage, result)]);
+            assert_no_invalidation(fixture, capture);
         }
 
         fn assert_claim_keeps_spend(fixture: &MainnetFixture, state: &str) {
             let body = fixture.window_body();
-            let auths = records(fixture);
+            let auths = fixture.authorization_records();
             let amount = AMOUNT.to_string();
             assert_eq!(auths.len(), 1);
             let auth = &auths[0];
@@ -8763,6 +8756,7 @@ pub(crate) mod tests {
 
             let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
             let clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -8778,7 +8772,7 @@ pub(crate) mod tests {
             assert_eq!(data["selected_fee_per_op_stroops"], "100");
             assert_eq!(data["cross_check"]["status"], "not_required");
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
             assert_eq!(
                 fixture.oracle_methods().await,
@@ -9197,6 +9191,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn accept_without_a_memo_reaches_the_oracle() {
             let fixture = Spec::new("mainnet-pay-accept-memoless").build().await;
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
@@ -9207,7 +9202,7 @@ pub(crate) mod tests {
             assert_eq!(run.envelope["data"]["cross_check"]["status"], "passed");
             assert!(!fixture.oracle_methods().await.is_empty());
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
@@ -9521,7 +9516,10 @@ pub(crate) mod tests {
             let entries = fixture.pending_entries();
             assert_eq!(entries.len(), 1, "the parked entry stays with its record");
             assert!(!entries[0].expired);
-            assert!(records(fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             assert!(fixture.sent_envelopes().await.is_empty(), "nothing is sent");
         }
 
@@ -9679,7 +9677,7 @@ pub(crate) mod tests {
                         result.envelope
                     );
                     assert!(fixture.audit_rows("approval_attested").is_empty());
-                    assert!(records(&fixture).is_empty());
+                    assert!(fixture.authorization_records().is_empty());
                     assert!(fixture.sent_envelopes().await.is_empty());
                     assert_eq!(signer_resolutions_on_this_thread(), before);
                 } else {
@@ -9718,7 +9716,7 @@ pub(crate) mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert!(run.code().starts_with("approval."), "{}", run.envelope);
-            assert!(records(&fixture).is_empty());
+            assert!(fixture.authorization_records().is_empty());
             assert!(fixture.sent_envelopes().await.is_empty());
             assert_eq!(signer_resolutions_on_this_thread(), before);
         }
@@ -9877,7 +9875,7 @@ pub(crate) mod tests {
             assert_eq!(sent.len(), 1, "signed once");
             crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
             assert!(calls.lock().unwrap().contains(&"sign_tx_payload"));
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
         }
 
         /// Fee cap: the signed cap below the profile's governs.
@@ -9947,7 +9945,7 @@ pub(crate) mod tests {
             );
             assert!(fixture.oracle_methods().await.is_empty());
             assert!(fixture.pending_entries().is_empty());
-            assert!(records(&fixture).is_empty());
+            assert!(fixture.authorization_records().is_empty());
         }
 
         /// Replaces the receipt directory with a file, so no receipt store opens.
@@ -9988,7 +9986,10 @@ pub(crate) mod tests {
                 "{}",
                 run.message()
             );
-            assert!(records(&fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             assert!(
                 fixture.pending_entries().is_empty(),
                 "no confirmation entry"
@@ -10005,10 +10006,17 @@ pub(crate) mod tests {
         async fn an_unavailable_receipt_store_refuses_the_committed_consent() {
             let fixture = Spec::new("mainnet-pay-receipts-approval").build().await;
             break_receipt_store();
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &memo_args(&fixture)).await;
 
-            assert_withheld_before_the_mint(&fixture, &run, "submission.record_unavailable").await;
+            assert_withheld_before_the_mint(
+                &fixture,
+                &run,
+                "submission.record_unavailable",
+                &capture,
+            )
+            .await;
             assert!(
                 run.message().starts_with(
                     "the submission receipt store could not be read, so nothing was sent: "
@@ -10044,6 +10052,7 @@ pub(crate) mod tests {
                 &fixture,
                 &run,
                 "network.mainnet_authorization_refused",
+                &capture,
             )
             .await;
             assert_eq!(
@@ -10083,6 +10092,7 @@ pub(crate) mod tests {
                 }))
                 .build()
                 .await;
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &memo_args(&fixture)).await;
 
@@ -10096,8 +10106,8 @@ pub(crate) mod tests {
             );
             assert_eq!(fixture.pending_entries()[0].kind_name, "PaymentSimulated");
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(records(&fixture).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert!(fixture.authorization_records().is_empty());
+            assert_no_invalidation(&fixture, &capture);
         }
 
         /// A resolver denial under policy authority logs its precondition
@@ -10129,8 +10139,8 @@ pub(crate) mod tests {
             assert!(fixture.pending_entries().is_empty());
             fixture.assert_no_consent_ceremony();
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(records(&fixture).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert!(fixture.authorization_records().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             assert_eq!(
                 refusal_warnings(&capture, "resolve_canonical_tx_sign"),
                 vec!["\"fresh_decision_requires_approval\"".to_owned()]
@@ -10188,6 +10198,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
             let (_ledger, _calls) = install_ledger_double(|| Err(device_error()), || Ok(()));
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
@@ -10196,12 +10207,7 @@ pub(crate) mod tests {
                 run.message()
                     .ends_with(" The signature was withheld and nothing was sent.")
             );
-            assert_invalidated(
-                "signer_unavailable",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "SignerUnavailable");
             assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -10219,16 +10225,12 @@ pub(crate) mod tests {
                 || Ok(()),
                 || Err(WalletError::Auth(AuthError::HardwareUserRefused)),
             );
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
             assert_eq!(run.code(), "auth.hardware_user_refused", "{}", run.envelope);
-            assert_invalidated(
-                "sign_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "SignRefused");
             assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -10236,7 +10238,8 @@ pub(crate) mod tests {
         /// Expiry at the attach: an authorization that expired before the
         /// signature refuses before the device signs. The invalidation finds
         /// the record already swept to expired, and the store releases its
-        /// holds.
+        /// holds. A pre-claim refusal on an unexpired open authorization
+        /// invalidates with `"sign_refused"` before ending the attempt.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
@@ -10260,26 +10263,22 @@ pub(crate) mod tests {
                 .build()
                 .await;
             let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
+            let (capture, _guard) = WarningCapture::capture(None);
 
-            let run = run(&fixture, &ledger_args(&fixture)).await;
+            let run_expired = run(&fixture, &ledger_args(&fixture)).await;
 
             assert_eq!(
-                run.code(),
+                run_expired.code(),
                 "network.mainnet_authorization_refused",
                 "{}",
-                run.envelope
+                run_expired.envelope
             );
             assert_eq!(
-                run.message(),
+                run_expired.message(),
                 "the mainnet write was refused; the signature was withheld and nothing was sent"
             );
             assert!(calls.lock().unwrap().is_empty());
-            assert_invalidated(
-                "sign_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "SignRefused");
             assert!(
                 fixture
                     .open_authorizations(minted.load(std::sync::atomic::Ordering::SeqCst))
@@ -10305,7 +10304,56 @@ pub(crate) mod tests {
                 }
             }
             assert!(listed >= 1, "{body}");
-            drop(clock);
+            drop((_guard, _ledger, clock));
+
+            // Pre-claim refusal on an unexpired open authorization: invalidation
+            // must precede ending the attempt so the stored reason is
+            // `"sign_refused"`, not `"released by its operation's end"`.
+            let open_name = "mainnet-pay-preclaim-open-attach";
+            let pin_entry = Arc::new(std::sync::Mutex::new(
+                None::<stellar_agent_core::profile::schema::KeyringEntryRef>,
+            ));
+            let drop_pin = Arc::clone(&pin_entry);
+            let open_fixture = Spec::new(open_name)
+                .oracle(accounts().with_script(move |method, _, _| {
+                    if method == "getLatestLedger"
+                        && let Some(pin) = drop_pin.lock().unwrap().take()
+                    {
+                        keyring_core::Entry::new(&pin.service, &pin.account)
+                            .unwrap()
+                            .delete_credential()
+                            .unwrap();
+                    }
+                    None
+                }))
+                .build()
+                .await;
+            *pin_entry.lock().unwrap() =
+                Some(stellar_agent_core::profile::schema::policy_pin_entry_ref(
+                    &open_fixture.profile().policy_window_state_key_id,
+                ));
+            let (_ledger, open_calls) = install_ledger_double(|| Ok(()), || Ok(()));
+            let (open_capture, _open_guard) = WarningCapture::capture(None);
+
+            let open_run = run(&open_fixture, &ledger_args(&open_fixture)).await;
+
+            assert_eq!(
+                open_run.code(),
+                "network.mainnet_authorization_refused",
+                "{}",
+                open_run.envelope
+            );
+            assert!(open_calls.lock().unwrap().is_empty());
+            assert!(open_capture.cleanup_warnings().is_empty());
+            let open_body = open_fixture.window_body();
+            let auths = open_body["authorizations"].as_array().unwrap();
+            assert_eq!(auths.len(), 1, "{open_body}");
+            assert_eq!(auths[0]["state"], "invalidated", "{open_body}");
+            assert_eq!(auths[0]["invalidation"], "sign_refused", "{open_body}");
+            assert_eq!(
+                open_body["operations"]["records"][0]["state"], "not_sent",
+                "{open_body}"
+            );
         }
 
         /// An expiry inside the signer discards its late signature at the attach.
@@ -10330,6 +10378,7 @@ pub(crate) mod tests {
                     Ok(())
                 },
             );
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
@@ -10343,12 +10392,7 @@ pub(crate) mod tests {
                 run.message(),
                 "the mainnet write was refused; the signature was withheld and nothing was sent"
             );
-            assert_invalidated(
-                "sign_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "SignRefused");
             assert_claim_keeps_spend(&fixture, "expired");
             assert!(fixture.sent_envelopes().await.is_empty());
             drop(clock);
@@ -10379,6 +10423,7 @@ pub(crate) mod tests {
                 }))
                 .build()
                 .await;
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &memo_args(&fixture)).await;
 
@@ -10393,12 +10438,7 @@ pub(crate) mod tests {
                 "the mainnet write was refused; the submission was refused after signing and \
                  nothing was sent"
             );
-            assert_invalidated(
-                "pre_send_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "PreSendRefused");
             assert_claim_keeps_spend(&fixture, "expired");
             assert!(fixture.sent_envelopes().await.is_empty());
             drop(clock);
@@ -10417,6 +10457,7 @@ pub(crate) mod tests {
                 }))
                 .build()
                 .await;
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &memo_args(&fixture)).await;
 
@@ -10426,12 +10467,7 @@ pub(crate) mod tests {
                 "{}",
                 run.envelope
             );
-            assert_invalidated(
-                "submit_gate_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "SubmitGateRefused");
             assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -10462,6 +10498,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let (_ledger, signer_calls) = install_ledger_double(|| Ok(()), || Ok(()));
+            let (pre_capture, _pre_guard) = WarningCapture::capture(None);
             let pre_run = run(&pre_fixture, &ledger_args(&pre_fixture)).await;
             assert_eq!(
                 pre_run.code(),
@@ -10479,13 +10516,10 @@ pub(crate) mod tests {
                 signer_calls.lock().unwrap().is_empty(),
                 "pre-existing receipt must refuse before signer construction"
             );
-            assert!(
-                invalidations_on_this_thread().is_empty(),
-                "refusal before mint has no authorization to invalidate"
-            );
-            assert!(records(&pre_fixture).is_empty());
+            assert_no_invalidation(&pre_fixture, &pre_capture);
+            assert!(pre_fixture.authorization_records().is_empty());
             assert!(pre_fixture.sent_envelopes().await.is_empty());
-            drop(_ledger);
+            drop((_pre_guard, _ledger));
 
             // Phase 2: competing receipt written after signing (before pre-send)
             // refuses in the pre-send hook and keeps the claimed authorization held.
@@ -10514,6 +10548,7 @@ pub(crate) mod tests {
                 }))
                 .build()
                 .await;
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let late_run = run(&fixture, &memo_args(&fixture)).await;
 
@@ -10523,12 +10558,7 @@ pub(crate) mod tests {
                 "{}",
                 late_run.envelope
             );
-            assert_invalidated(
-                "pre_send_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "PreSendRefused");
             assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -10612,7 +10642,7 @@ pub(crate) mod tests {
             let receipts_before = ReceiptStore::open(fixture_a.name).unwrap().all().unwrap();
             assert_eq!(receipts_before.len(), 1);
             assert_eq!(receipts_before[0].status, ReceiptStatus::Pending);
-            let auths_before = records(&fixture_a);
+            let auths_before = fixture_a.authorization_records();
             let body_before = fixture_a.window_body();
             let entries_before = body_before["entries"].clone();
             let native_amount_before: Vec<&str> = entries_before
@@ -10655,6 +10685,7 @@ pub(crate) mod tests {
             let mut args_b = ledger_args(&fixture_a);
             args_b.memo_text = Some("distinct-seq-write-fault".into());
             let b_business_id = args_b.business_id.clone().unwrap();
+            let (capture_b, _guard_b) = WarningCapture::capture(None);
             let refused_b = run(&fixture_a, &args_b).await;
             std::fs::set_permissions(&win_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             drop(_ledger_b);
@@ -10676,10 +10707,8 @@ pub(crate) mod tests {
                 "admission-commit failure must traverse PipelineStep::Attempt SignatureWithheld handling: {}",
                 refused_b.envelope
             );
-            assert!(
-                invalidations_on_this_thread().is_empty(),
-                "failed atomic canonical admission leaves no minted authorization to invalidate"
-            );
+            assert_no_invalidation(&fixture_a, &capture_b);
+            drop(_guard_b);
             assert!(
                 calls_b.lock().unwrap().is_empty(),
                 "failed admission write must refuse before signer runs: {:?}",
@@ -10696,7 +10725,7 @@ pub(crate) mod tests {
                 "A's receipt must stay intact"
             );
             assert_eq!(
-                records(&fixture_a),
+                fixture_a.authorization_records(),
                 auths_before,
                 "failed admission write must add no authorization and keep A intact"
             );
@@ -10825,7 +10854,7 @@ pub(crate) mod tests {
             assert_eq!(cleanup_run.code, 1, "{}", cleanup_run.envelope);
             assert!(calls_c.lock().unwrap().is_empty());
             assert!(fixture_cleanup.sent_envelopes().await.is_empty());
-            let cleanup_auths = records(&fixture_cleanup);
+            let cleanup_auths = fixture_cleanup.authorization_records();
             assert_eq!(cleanup_auths.len(), 1);
             assert_eq!(cleanup_auths[0]["state"], "open");
             let cleanup_holds = fixture_cleanup.window_body()["holds"]
@@ -10950,16 +10979,7 @@ pub(crate) mod tests {
             );
             assert!(!calls.lock().unwrap().contains(&"sign_tx_payload"));
             assert!(fixture.sent_envelopes().await.is_empty());
-            assert_invalidated(
-                "signer_unavailable",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::StoreUnavailable,
-                )),
-            );
-            assert_eq!(
-                refusal_warnings(&capture, "invalidate_unconsumed"),
-                vec!["\"store_unavailable\"".to_owned()]
-            );
+            capture.assert_cleanup_warning("store_unavailable", "SignerUnavailable");
         }
 
         /// The `sendTransaction` answer of a transaction the network refused
@@ -10974,8 +10994,10 @@ pub(crate) mod tests {
             })
         }
 
-        /// Consumed record: a send refused after the consume finds the record
-        /// used; the helper logs that once and the submit's code stays.
+        /// Consumed record: a receipt mark that fails or a send refused after
+        /// the consume finds the record used; the helper logs that once and the
+        /// submit's code stays. The failed mark sent nothing, so its answer
+        /// carries no details.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_refused_send_after_the_consume_keeps_the_submit_code() {
@@ -10992,16 +11014,27 @@ pub(crate) mod tests {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_ne!(run.code(), "network.mainnet_authorization_refused");
             assert!(run.code().starts_with("submission."), "{}", run.envelope);
-            assert_invalidated(
-                "pre_send_refused",
-                Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::NotOpen,
-                )),
-            );
+            capture.assert_cleanup_warning("not_open", "PreSendRefused");
+
+            let fixture = Spec::new("mainnet-pay-mark-failed").build().await;
+            let (capture, _guard) = WarningCapture::capture(None);
+            let failed_mark = &stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED;
+            failed_mark.store(true, std::sync::atomic::Ordering::SeqCst);
+            let run = self::run(&fixture, &memo_args(&fixture)).await;
+            failed_mark.store(false, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(
-                refusal_warnings(&capture, "invalidate_unconsumed"),
-                vec!["\"not_open\"".to_owned()]
+                run.code(),
+                "submission.record_unavailable",
+                "{}",
+                run.envelope
             );
+            assert!(
+                run.envelope["error"].get("details").is_none(),
+                "{}",
+                run.envelope
+            );
+            capture.assert_cleanup_warning("not_open", "PreSendRefused");
+            assert!(fixture.sent_envelopes().await.is_empty());
         }
 
         /// Tombstone and holds: a send the primary refuses is a claim no
@@ -11026,6 +11059,17 @@ pub(crate) mod tests {
             let second = run(&fixture, &other).await;
 
             assert_eq!(first.code(), "submission.tx_timeout", "{}", first.envelope);
+            let sent = fixture.sent_envelopes().await;
+            let details = &first.envelope["error"]["details"];
+            assert_eq!(
+                details["envelope_hash"],
+                stellar_agent_network::envelope_hash_hex(&sent[0])
+            );
+            assert_eq!(details["recovery"]["result"], "NeedsEvidence");
+            assert!(
+                details["recovery"]["earliest_retry_ms"].is_u64(),
+                "{details}"
+            );
             assert_eq!(fixture.pending_reservations(), 1, "the hold stands");
             assert_eq!(
                 second.code(),
@@ -11354,7 +11398,11 @@ pub(crate) mod tests {
 
                 if code.is_empty() {
                     assert_eq!(run.code, 0, "{}", run.envelope);
-                    assert_eq!(records(&fixture).len(), 1, "one authorization record");
+                    assert_eq!(
+                        fixture.authorization_records().len(),
+                        1,
+                        "one authorization record"
+                    );
                     assert_eq!(fixture.sent_envelopes().await.len(), 1, "sent once");
                     continue;
                 }
@@ -11432,7 +11480,7 @@ pub(crate) mod tests {
                 signs_before
             );
             assert!(fixture.sent_envelopes().await.is_empty());
-            assert!(records(&fixture).is_empty());
+            assert!(fixture.authorization_records().is_empty());
             fixture.assert_no_consent_ceremony();
         }
 

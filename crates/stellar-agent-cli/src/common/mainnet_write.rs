@@ -17,12 +17,13 @@
 //! 5. the authorization mint and the operation attempt, committed as
 //!    `Sending` before any signature: a canonical record mints inside the
 //!    attempt's begin, an envelope record mints, then begins;
-//! 6. the signer, the authorized attach, and the authorized submit.
+//! 6. the signer, and then [`sign_and_submit_authorized`].
 //!
 //! No step before the mint touches a seed or a device, and no refusal there
-//! leaves a record. A refusal after the mint invalidates the open
-//! authorization at the stage [`refusal_stage`] selects, and renders the
-//! original refusal through [`render_mainnet_refusal`].
+//! leaves a record. A refusal between the mint and signing invalidates the
+//! open authorization at the stage [`refusal_stage`] selects; signing and
+//! submission refusals clean up inside [`sign_and_submit_authorized`]; and
+//! every refusal renders through [`render_mainnet_refusal`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,16 +53,19 @@ use stellar_agent_network::operation_entry::{
 };
 use stellar_agent_network::operational::OperationalReport;
 use stellar_agent_network::policy_state::{OperationHandle, PersistedWindowStore};
-use stellar_agent_network::signing::envelope_signing::attach_signature_authorized;
+use stellar_agent_network::submission_flow::{
+    AuthorizedSubmissionRequest, sign_and_submit_authorized,
+};
 use stellar_agent_network::submit::SubmissionResult;
 use stellar_agent_network::{
-    MainnetEndpointFlags, MainnetSubmitGrant, MainnetWriteContext, NetworkContext,
-    StellarRpcClient, submit_authorized_transaction_and_wait,
+    MainnetEndpointFlags, MainnetWriteContext, NetworkContext, StellarRpcClient,
 };
 
 use crate::commands::approve::approval_store_dir;
 use crate::commands::policy_engine::{MainnetEvaluation, MainnetPolicy};
-use crate::commands::submission_record::{error_envelope, prepare_mainnet_recorder};
+use crate::commands::submission_record::{
+    RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_mainnet_recorder,
+};
 use crate::commands::value_audit::drain_consent_rows_before_signing;
 use crate::common::mainnet_confirm::{
     ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority, render_authority_refusal,
@@ -325,65 +329,31 @@ enum PipelineStep {
     Attempt,
     /// The signer constructor after the mint.
     SignerConstruction,
-    /// The authorized attach.
-    Attach {
-        /// Whether the lazy keyring handle or deferred Ledger opening failed.
-        handle_failed: bool,
-    },
-    /// The authorized submit.
-    Submit {
-        /// Whether the authorized pre-send hook was entered.
-        pre_send_entered: bool,
-    },
 }
 
-/// The render stage and the invalidation stage of a refusal at `step`.
+/// The invalidation stage of a refusal at `step` before
+/// [`sign_and_submit_authorized`].
 ///
-/// The steps before the mint invalidate nothing. A refused operation
-/// attempt means signing was refused. Signer construction prepares a lazy
-/// handle; the attach claims authority before key access or Ledger opening.
-/// A failure of construction, the keyring handle, or deferred Ledger opening
-/// means the signer was unavailable; every other attach refusal means signing
-/// was refused. A submit refusal before the pre-send hook is the submit gate's,
-/// and one inside it the hook's. No stage is derived from an error code.
+/// The steps before the mint invalidate nothing. A refused operation attempt
+/// after an envelope mint means signing was refused. Signer construction
+/// prepares a lazy handle; a failure there means the signer was unavailable.
+/// Every step here withholds the signature.
 #[must_use]
-fn refusal_stage(step: PipelineStep) -> (RenderStage, Option<InvalidationStage>) {
+fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
     match step {
         PipelineStep::ConsentDrain
         | PipelineStep::Readiness
         | PipelineStep::RecorderPreparation
-        | PipelineStep::Resolver => (RenderStage::SignatureWithheld, None),
-        PipelineStep::Attempt => (
-            RenderStage::SignatureWithheld,
-            Some(InvalidationStage::SignRefused),
-        ),
-        PipelineStep::SignerConstruction => (
-            RenderStage::SignatureWithheld,
-            Some(InvalidationStage::SignerUnavailable),
-        ),
-        PipelineStep::Attach { handle_failed } => (
-            RenderStage::SignatureWithheld,
-            Some(if handle_failed {
-                InvalidationStage::SignerUnavailable
-            } else {
-                InvalidationStage::SignRefused
-            }),
-        ),
-        PipelineStep::Submit { pre_send_entered } => (
-            RenderStage::AfterSigning,
-            Some(if pre_send_entered {
-                InvalidationStage::PreSendRefused
-            } else {
-                InvalidationStage::SubmitGateRefused
-            }),
-        ),
+        | PipelineStep::Resolver => None,
+        PipelineStep::Attempt => Some(InvalidationStage::SignRefused),
+        PipelineStep::SignerConstruction => Some(InvalidationStage::SignerUnavailable),
     }
 }
 
 /// Renders a mainnet refusal from the post-confirmation rebuild or readiness
 /// check on.
 ///
-/// The envelope is the submit path's, so a policy denial keeps its
+/// `envelope` is the submit path's, so a policy denial keeps its
 /// `policy.deny.*` code and an unknown outcome keeps its details. A
 /// `network.mainnet_authorization_refused` says whether the signature was
 /// withheld or the submission was refused after signing. Every other code
@@ -392,13 +362,7 @@ fn refusal_stage(step: PipelineStep) -> (RenderStage, Option<InvalidationStage>)
 /// already end in one; after signing a submit error may concern a
 /// transaction that left, so its message stays.
 #[must_use]
-fn render_mainnet_refusal(
-    err: &WalletError,
-    stage: RenderStage,
-    signed_xdr: &str,
-    verb: &str,
-) -> Envelope<()> {
-    let mut envelope = error_envelope(err, signed_xdr, verb);
+fn render_mainnet_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
         if error.code == AUTHORIZATION_REFUSED {
             error.message = match stage {
@@ -447,24 +411,24 @@ struct Minted<'a> {
     id: AuthorizationId,
 }
 
-/// Renders the refusal `err` at `step`, invalidating the open authorization
-/// when the step's stage selects an invalidation.
+/// Renders the refusal `err` at `step` with the signature withheld,
+/// invalidating the open authorization when `refusal_stage` selects a stage.
 ///
-/// The invalidation helper logs its own refusal once; this function adds no
+/// [`invalidate_unconsumed`] logs its own refusal once; this function adds no
 /// log line and always renders the original refusal.
 fn refused(
     step: PipelineStep,
     err: &WalletError,
-    signed_xdr: &str,
     verb: &str,
     minted: Option<&Minted<'_>>,
 ) -> Envelope<()> {
-    let (render, invalidation) = refusal_stage(step);
-    if let (Some(stage), Some(minted)) = (invalidation, minted) {
-        let result = invalidate_unconsumed(minted.store, minted.context, minted.id, stage);
-        record_invalidation(stage, &result);
+    if let (Some(stage), Some(minted)) = (refusal_stage(step), minted) {
+        let _ = invalidate_unconsumed(minted.store, minted.context, minted.id, stage);
     }
-    render_mainnet_refusal(err, render, signed_xdr, verb)
+    render_mainnet_refusal(
+        error_envelope(err, "", verb),
+        RenderStage::SignatureWithheld,
+    )
 }
 
 /// Runs a mainnet write from the signer choice to the submit.
@@ -481,8 +445,9 @@ fn refused(
 /// # Errors
 ///
 /// A refusal before the rebuild renders with its own code. From the rebuild
-/// on, every refusal renders through [`render_mainnet_refusal`] at the stage
-/// [`refusal_stage`] selects.
+/// on, every refusal renders through [`render_mainnet_refusal`]: with the
+/// signature withheld before signing succeeds, and after signing once
+/// [`sign_and_submit_authorized`] reports a signed transaction.
 pub(crate) async fn authorize_and_submit(
     req: MainnetWriteRequest<'_>,
 ) -> Result<MainnetSubmitted, Envelope<()>> {
@@ -573,7 +538,7 @@ async fn authorize_and_submit_inner(
     // observation; the confirmation covered the stored intent.
     let canonical = match rebuild {
         Some(inputs) => preparation_intent(operation, profile, &policy.verified)
-            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?
+            .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?
             .map(|_intent| (operation, inputs)),
         None => None,
     };
@@ -605,7 +570,7 @@ async fn authorize_and_submit_inner(
             };
             let rebuilt = rebuild_canonical(context, &request)
                 .await
-                .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
+                .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?;
             let report = rebuilt.report.clone();
             (Some(rebuilt), report)
         }
@@ -618,7 +583,7 @@ async fn authorize_and_submit_inner(
                 stellar_agent_network::operational::readiness_deadline(),
             )
             .await
-            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
+            .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?;
             (None, report)
         }
     };
@@ -631,7 +596,7 @@ async fn authorize_and_submit_inner(
     };
 
     drain_consent_rows_before_signing(profile, name)
-        .map_err(|e| refused(PipelineStep::ConsentDrain, &e, "", verb, None))?;
+        .map_err(|e| refused(PipelineStep::ConsentDrain, &e, verb, None))?;
     consent_delivered(
         profile,
         name,
@@ -642,9 +607,9 @@ async fn authorize_and_submit_inner(
             stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(_) => None,
         },
     )
-    .map_err(|e| refused(PipelineStep::ConsentDrain, &e, "", verb, None))?;
+    .map_err(|e| refused(PipelineStep::ConsentDrain, &e, verb, None))?;
     let readiness = audit_readiness(profile, name)
-        .map_err(|e| refused(PipelineStep::Readiness, &e, "", verb, None))?;
+        .map_err(|e| refused(PipelineStep::Readiness, &e, verb, None))?;
     let prepared = prepare_mainnet_recorder(
         context,
         tool,
@@ -655,7 +620,7 @@ async fn authorize_and_submit_inner(
         cross_check_witness,
         &authority,
     )
-    .map_err(|e| refused(PipelineStep::RecorderPreparation, &e, "", verb, None))?;
+    .map_err(|e| refused(PipelineStep::RecorderPreparation, &e, verb, None))?;
 
     let mainnet_consumer = consumer.mainnet_consumer();
     let window_store = PersistedWindowStore::for_profile(name);
@@ -677,13 +642,7 @@ async fn authorize_and_submit_inner(
         sac_payment_context: None,
     };
     let resolver_refused = |e: MainnetAuthorizationError| {
-        refused(
-            PipelineStep::Resolver,
-            &WalletError::from(e),
-            "",
-            verb,
-            None,
-        )
+        refused(PipelineStep::Resolver, &WalletError::from(e), verb, None)
     };
     // The attempt commits `Sending` with its authorization before any
     // signature, so a crash from here on never reads as a run that signed
@@ -696,13 +655,13 @@ async fn authorize_and_submit_inner(
                 .await
                 .map_err(resolver_refused)?;
             let (attempt, auth) = begin_canonical_attempt(
-                prepared.audit_writer(),
-                prepared.request_id(),
+                &prepared.audit,
+                &prepared.request_id,
                 handle,
                 unsigned_xdr,
                 pending,
             )
-            .map_err(|e| refused(PipelineStep::Attempt, &e, "", verb, None))?;
+            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, None))?;
             (auth, Some(attempt))
         }
         None => {
@@ -715,12 +674,12 @@ async fn authorize_and_submit_inner(
             let attempt = begin_classic_attempt(
                 &window_store,
                 profile,
-                prepared.audit_writer(),
-                prepared.request_id(),
+                &prepared.audit,
+                &prepared.request_id,
                 operation,
                 unsigned_xdr,
             )
-            .map_err(|e| refused(PipelineStep::Attempt, &e, "", verb, Some(&minted)))?;
+            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, Some(&minted)))?;
             (auth, Some(attempt))
         }
     };
@@ -732,13 +691,7 @@ async fn authorize_and_submit_inner(
     let signer = match mainnet_signer(name, &choice, &enrolled, source, source_flag).await {
         Ok(signer) => signer,
         Err(e) => {
-            let envelope = refused(
-                PipelineStep::SignerConstruction,
-                &e,
-                "",
-                verb,
-                Some(&minted),
-            );
+            let envelope = refused(PipelineStep::SignerConstruction, &e, verb, Some(&minted));
             let recorder = prepared.bind_authorized(&auth, attempt, Default::default());
             record_bound_recorder(&recorder);
             recorder.end_refused_attempt(e.code());
@@ -759,54 +712,39 @@ async fn authorize_and_submit_inner(
     .await;
     let recorder = prepared.bind_authorized(&auth, attempt, observation);
     record_bound_recorder(&recorder);
-    let signed_xdr = attach_signature_authorized(
-        unsigned_xdr,
-        signer.signer(),
-        context.network_passphrase(),
-        mainnet_consumer,
-        &auth,
-    )
-    .await
-    .map_err(|e| {
-        let envelope = refused(
-            PipelineStep::Attach {
-                handle_failed: signer.handle_failed(),
-            },
-            &e,
-            "",
-            verb,
-            Some(&minted),
-        );
-        recorder.end_refused_attempt(e.code());
-        envelope
-    })?;
-
     let signer_kind = choice.submission_kind();
     record_submission_kind(signer_kind);
-    let result = submit_authorized_transaction_and_wait(
-        client,
-        oracle.as_ref(),
-        &signed_xdr,
-        submit_timeout,
-        context.network_passphrase(),
-        Some(signer_kind),
-        &recorder,
-        mainnet_consumer,
-        MainnetSubmitGrant::Tx(auth),
+    let (signed_xdr, result) = sign_and_submit_authorized(
+        AuthorizedSubmissionRequest {
+            context,
+            client,
+            oracle: oracle.as_ref(),
+            consumer: mainnet_consumer,
+            timeout: submit_timeout,
+            unsigned_xdr,
+            signer: signer.signer(),
+            signer_kind,
+            recorder: &recorder,
+            reconcile_with: RECONCILE_VERB,
+        },
+        auth,
+        |_| {
+            if signer.handle_failed() {
+                InvalidationStage::SignerUnavailable
+            } else {
+                InvalidationStage::SignRefused
+            }
+        },
     )
     .await
-    .map_err(|e| {
-        let envelope = refused(
-            PipelineStep::Submit {
-                pre_send_entered: recorder.pre_send_entered(),
-            },
-            &e,
-            &signed_xdr,
-            verb,
-            Some(&minted),
-        );
-        recorder.end_refused_attempt(e.code());
-        envelope
+    .map_err(|failure| {
+        let stage = if failure.signed {
+            RenderStage::AfterSigning
+        } else {
+            RenderStage::SignatureWithheld
+        };
+        let envelope = policy_denial_envelope(&failure.error, verb).unwrap_or(failure.envelope);
+        render_mainnet_refusal(envelope, stage)
     })?;
     emit_observation_guidance(&result.tx_hash);
     Ok(MainnetSubmitted {
@@ -835,12 +773,6 @@ fn emit_observation_guidance(tx_hash: &str) {
 #[cfg(not(test))]
 fn apply_test_routes(context: MainnetWriteContext) -> MainnetWriteContext {
     context
-}
-
-/// Records the stage and the result of an invalidation for the test seam;
-/// production records nothing beyond the helper's own log line.
-#[cfg(not(test))]
-fn record_invalidation(_stage: InvalidationStage, _result: &Result<(), MainnetAuthorizationError>) {
 }
 
 /// Hands the bound recorder to the test seam; production does nothing.
@@ -959,9 +891,6 @@ thread_local! {
     /// The `(host, transport URL)` routes a test set on this thread.
     static TEST_ROUTES: std::cell::RefCell<Option<Vec<(String, String)>>> =
         const { std::cell::RefCell::new(None) };
-    /// The invalidations of this thread: the stage label and the result.
-    static INVALIDATIONS: std::cell::RefCell<Vec<(&'static str, Result<(), MainnetAuthorizationError>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
     /// The `Debug` form of every recorder bound on this thread.
     static BOUND_RECORDERS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1010,13 +939,6 @@ pub(crate) fn add_test_route(host: &str, url: &str) {
     });
 }
 
-/// The invalidations recorded on this thread, oldest first.
-#[cfg(all(test, feature = "mainnet-write"))]
-pub(crate) fn invalidations_on_this_thread()
--> Vec<(&'static str, Result<(), MainnetAuthorizationError>)> {
-    INVALIDATIONS.with(|recorded| recorded.borrow().clone())
-}
-
 /// The `Debug` forms of the recorders bound on this thread, oldest first.
 #[cfg(all(test, feature = "mainnet-write"))]
 pub(crate) fn bound_recorders_on_this_thread() -> Vec<String> {
@@ -1053,20 +975,6 @@ fn apply_test_routes(context: MainnetWriteContext) -> MainnetWriteContext {
 #[cfg(test)]
 pub(crate) fn test_routes_on_this_thread() -> Option<Vec<(String, String)>> {
     TEST_ROUTES.with(|routes| routes.borrow().clone())
-}
-
-/// Appends the stage label and the result of an invalidation to this
-/// thread's record.
-#[cfg(test)]
-fn record_invalidation(stage: InvalidationStage, result: &Result<(), MainnetAuthorizationError>) {
-    let label = match stage {
-        InvalidationStage::SignerUnavailable => "signer_unavailable",
-        InvalidationStage::SignRefused => "sign_refused",
-        InvalidationStage::PreSendRefused => "pre_send_refused",
-        InvalidationStage::SubmitGateRefused => "submit_gate_refused",
-        _ => "other",
-    };
-    INVALIDATIONS.with(|recorded| recorded.borrow_mut().push((label, result.clone())));
 }
 
 /// Appends the `Debug` form of the bound recorder to this thread's record.
@@ -1348,54 +1256,21 @@ mod tests {
         assert!(fixture.sent_envelopes().await.is_empty());
     }
 
-    /// Every pipeline step selects the render stage and the invalidation
-    /// stage the step's place relative to the mint and the send gives it.
+    /// Every pipeline step before [`sign_and_submit_authorized`] selects its
+    /// invalidation stage from its place relative to the mint.
     #[test]
-    fn each_step_selects_its_render_and_invalidation_stage() {
+    fn each_step_selects_its_invalidation_stage() {
         use InvalidationStage as I;
-        use RenderStage::{AfterSigning, SignatureWithheld};
         let cases = [
-            (PipelineStep::ConsentDrain, SignatureWithheld, None),
-            (PipelineStep::Readiness, SignatureWithheld, None),
-            (PipelineStep::RecorderPreparation, SignatureWithheld, None),
-            (PipelineStep::Resolver, SignatureWithheld, None),
-            (
-                PipelineStep::SignerConstruction,
-                SignatureWithheld,
-                Some(I::SignerUnavailable),
-            ),
-            (
-                PipelineStep::Attach {
-                    handle_failed: true,
-                },
-                SignatureWithheld,
-                Some(I::SignerUnavailable),
-            ),
-            (
-                PipelineStep::Attach {
-                    handle_failed: false,
-                },
-                SignatureWithheld,
-                Some(I::SignRefused),
-            ),
-            (
-                PipelineStep::Submit {
-                    pre_send_entered: true,
-                },
-                AfterSigning,
-                Some(I::PreSendRefused),
-            ),
-            (
-                PipelineStep::Submit {
-                    pre_send_entered: false,
-                },
-                AfterSigning,
-                Some(I::SubmitGateRefused),
-            ),
+            (PipelineStep::ConsentDrain, None),
+            (PipelineStep::Readiness, None),
+            (PipelineStep::RecorderPreparation, None),
+            (PipelineStep::Resolver, None),
+            (PipelineStep::Attempt, Some(I::SignRefused)),
+            (PipelineStep::SignerConstruction, Some(I::SignerUnavailable)),
         ];
-        for (step, render, invalidation) in cases {
-            let (selected_render, selected_invalidation) = refusal_stage(step);
-            assert_eq!(selected_render, render, "{step:?}");
+        for (step, invalidation) in cases {
+            let selected_invalidation = refusal_stage(step);
             assert_eq!(
                 format!("{selected_invalidation:?}"),
                 format!("{invalidation:?}"),
@@ -1405,7 +1280,7 @@ mod tests {
     }
 
     fn rendered(err: &WalletError, stage: RenderStage, signed_xdr: &str) -> (String, String) {
-        let envelope = render_mainnet_refusal(err, stage, signed_xdr, "pay");
+        let envelope = render_mainnet_refusal(error_envelope(err, signed_xdr, "pay"), stage);
         let error = envelope.error.unwrap();
         (error.code, error.message)
     }
@@ -1501,7 +1376,8 @@ mod tests {
             tx_hash: "ab".repeat(32),
             seconds: 60,
         });
-        let envelope = render_mainnet_refusal(&err, RenderStage::AfterSigning, "", "pay");
+        let envelope =
+            render_mainnet_refusal(error_envelope(&err, "", "pay"), RenderStage::AfterSigning);
         let error = envelope.error.unwrap();
         assert_eq!(error.code, "submission.tx_timeout");
         assert_eq!(error.message, err.message());

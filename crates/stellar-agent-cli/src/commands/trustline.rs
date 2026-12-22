@@ -3466,10 +3466,10 @@ pub(crate) mod tests {
         use stellar_agent_test_support::WarningCapture;
         use stellar_agent_test_support::signed_envelope::get_network_result;
 
-        use crate::common::mainnet_write::invalidations_on_this_thread;
         use crate::common::mainnet_write_fixture::{
             AGENT_SEED, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, Spec, TRUSTLINE_ASSET,
-            balance_floor, minimum_reserve, refusal_warnings, trustline_rule,
+            assert_no_invalidation, balance_floor, minimum_reserve, refusal_warnings,
+            trustline_rule,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ACCOUNT_SEQUENCE, ClassicRpc, account_key, account_xdr};
@@ -3685,7 +3685,7 @@ pub(crate) mod tests {
                         "{}",
                         result.envelope
                     );
-                    assert!(records(&fixture).is_empty());
+                    assert!(fixture.authorization_records().is_empty());
                     assert!(fixture.sent_envelopes().await.is_empty());
                     assert!(fixture.audit_rows("approval_attested").is_empty());
                     assert_eq!(signer_resolutions_on_this_thread(), before);
@@ -3707,16 +3707,6 @@ pub(crate) mod tests {
             stellar_agent_core::timefmt::now_unix_ms().unwrap()
         }
 
-        fn records(fixture: &MainnetFixture) -> Vec<Value> {
-            if !fixture.window_path().exists() {
-                return Vec::new();
-            }
-            fixture.window_body()["authorizations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        }
-
         async fn assert_refused_before_confirmation(
             fixture: &MainnetFixture,
             run: &Run,
@@ -3724,7 +3714,10 @@ pub(crate) mod tests {
         ) {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), code, "{}", run.envelope);
-            assert!(records(fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             assert!(
                 fixture.pending_entries().is_empty(),
                 "no confirmation entry"
@@ -3911,6 +3904,7 @@ pub(crate) mod tests {
 
             let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -3925,7 +3919,7 @@ pub(crate) mod tests {
             assert_eq!(data["ledger"], 1005);
             assert!(!fixture.oracle_methods().await.is_empty());
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
@@ -3956,7 +3950,7 @@ pub(crate) mod tests {
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "signed once");
             crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             assert_eq!(signer_resolutions_on_this_thread(), resolutions + 1);
         }
 
@@ -4096,7 +4090,7 @@ pub(crate) mod tests {
             assert_eq!(entries.len(), 1, "{entries:?}");
             assert_eq!(entries[0].kind_name, "TrustlineClawbackOptIn");
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(records(&fixture).is_empty());
+            assert!(fixture.authorization_records().is_empty());
             assert!(fixture.summaries().is_empty(), "no mainnet confirmation");
         }
 
@@ -4129,7 +4123,7 @@ pub(crate) mod tests {
                 "{}",
                 run.envelope
             );
-            assert!(records(&fixture).is_empty());
+            assert!(fixture.authorization_records().is_empty());
             assert!(fixture.summaries().is_empty(), "no mainnet confirmation");
         }
 
@@ -4140,7 +4134,6 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_deleted_seed_entry_is_signer_unavailable() {
-            use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
             // The rate limit makes the authorization hold one call.
             let fixture = spec("mainnet-trustline-seed-deleted")
                 .rules(vec![trustline_rule(
@@ -4150,6 +4143,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
             fixture.delete_keyring_entry(&fixture.profile().mcp_signer_default);
+            let (capture, _guard) = WarningCapture::capture(None);
 
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
@@ -4161,16 +4155,8 @@ pub(crate) mod tests {
                 "{}",
                 run.message()
             );
-            assert_eq!(
-                invalidations_on_this_thread(),
-                vec![(
-                    "signer_unavailable",
-                    Err(MainnetAuthorizationError::Refused(
-                        MainnetPrecondition::NotOpen
-                    ))
-                )]
-            );
-            let auths = records(&fixture);
+            capture.assert_cleanup_warning("not_open", "SignerUnavailable");
+            let auths = fixture.authorization_records();
             assert_eq!(auths.len(), 1, "{auths:?}");
             assert_eq!(auths[0]["state"], "claimed");
             assert!(auths[0]["claimed_ms"].is_u64());

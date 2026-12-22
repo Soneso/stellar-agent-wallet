@@ -991,7 +991,7 @@ Other refusals attempt invalidation. An already settled record stays settled,
 and shared cleanup can commit legitimate expiry maintenance. Failed cleanup
 keeps the primary refusal and an open record's original expiry. Message consumption
 also refuses an approval revoked after minting under the store lock.
-Each reported authorization refusal emits one warn-level
+Each reported primary authorization refusal emits one warn-level
 `mainnet authorization refused` entry with `path` and `precondition`. The MCP
 identity mapper does not log that refusal again. A failed cleanup after a
 refused Message consumption emits `mainnet authorization cleanup failed`. It is

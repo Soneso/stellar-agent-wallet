@@ -1441,6 +1441,43 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         self.header.claim()
     }
 
+    /// Requires `recorder` and `context` to belong to this authorization: its
+    /// id, its operation attempt or the absence of one, its claim store, its
+    /// profile, and the protections it was minted under.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub(crate) fn check_submission(
+        &self,
+        recorder: &crate::WalletSubmissionRecorder<'_>,
+        context: &CheckedWriteContext<C>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        let header = &self.header;
+        require(
+            recorder.authorization == Some(header.id),
+            P::BindingMismatch,
+        )?;
+        require(
+            recorder
+                .operation
+                .map(|attempt| (attempt.operation_id, attempt.attempt_index))
+                == header
+                    .operation
+                    .map(|link| (link.operation_id, link.attempt_index)),
+            P::BindingMismatch,
+        )?;
+        header.check_store(&recorder.window)?;
+        header.check_profile(&recorder.profile_name)?;
+        header.check_profile(context.profile_name())?;
+        let protections = header.claim.profile.protection_requirements();
+        require(
+            recorder.profile.protection_requirements() == protections
+                && context.profile().protection_requirements() == protections,
+            P::ProfileMismatch,
+        )
+    }
+
     /// Requires `sha256` to be the bound unsigned envelope digest.
     ///
     /// # Errors
@@ -2123,15 +2160,8 @@ pub(crate) mod tests {
 
         fn authorization_transaction_private_observations_body() {
             inputs(|context, store, request, minted, audit, present| {
-                let header = assemble(context, store, request, minted, audit, present).unwrap();
-                let mut auth = Authorization::<crate::Testnet, Transaction> {
-                    header,
-                    payload: TxSignInner {
-                        entries: request.holds.clone(),
-                        binding: request.binding.clone(),
-                        _restriction: None,
-                    },
-                };
+                let mut auth =
+                    transaction_authorization(context, store, request, minted, audit, present);
                 assert_eq!(auth.entries(), request.holds);
                 let _clock = crate::clock::set_now_ms_for_test(1_000);
                 for (expiry, share) in [
@@ -2158,14 +2188,8 @@ pub(crate) mod tests {
 
         fn authorization_issue_time_body() {
             inputs(|context, store, request, minted, audit, present| {
-                let auth = Authorization::<crate::Testnet, Transaction> {
-                    header: assemble(context, store, request, minted, audit, present).unwrap(),
-                    payload: TxSignInner {
-                        entries: request.holds.clone(),
-                        binding: request.binding.clone(),
-                        _restriction: None,
-                    },
-                };
+                let auth =
+                    transaction_authorization(context, store, request, minted, audit, present);
                 assert_eq!(auth.issued_at_ms(), 52);
             });
         }
@@ -2368,6 +2392,25 @@ pub(crate) mod tests {
                 present.then_some([64; 32]),
                 audit,
             )
+        }
+
+        /// A testnet transaction authorization over the facts [`inputs`] supplies.
+        pub(crate) fn transaction_authorization(
+            context: &CheckedWriteContext<crate::Testnet>,
+            store: &PersistedWindowStore,
+            request: &MintRequest,
+            minted: MintedRecord,
+            audit: AuditReadiness,
+            present: bool,
+        ) -> Authorization<crate::Testnet, Transaction> {
+            Authorization {
+                header: assemble(context, store, request, minted, audit, present).unwrap(),
+                payload: TxSignInner {
+                    entries: request.holds.clone(),
+                    binding: request.binding.clone(),
+                    _restriction: None,
+                },
+            }
         }
 
         struct Carrier<C: CheckedChain>(Header<C>);

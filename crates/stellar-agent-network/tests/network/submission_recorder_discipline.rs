@@ -86,9 +86,20 @@ const DELEGATED_FILES: &[(&str, &str, usize)] = &[
         "sign_and_submit_classic",
         1,
     ),
+    (
+        "crates/stellar-agent-cli/src/common/mainnet_write.rs",
+        "sign_and_submit_authorized",
+        1,
+    ),
+    (
+        "crates/stellar-agent-mcp/src/tools/submission_record.rs",
+        "sign_and_submit_authorized",
+        1,
+    ),
 ];
 
 const REQUIRED_FILES: &[&str] = &[
+    "crates/stellar-agent-network/src/submission_flow.rs",
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
     "crates/stellar-agent-cli/src/commands/pay.rs",

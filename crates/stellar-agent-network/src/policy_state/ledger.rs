@@ -3693,7 +3693,7 @@ pub(crate) mod tests {
             let n = self.nonces.get() + 1;
             self.nonces.set(n);
             MintRequest {
-                pair_policy: if self.profile.chain_id.is_mainnet() {
+                pair_policy: if self.profile.protection_requirements().is_protected() {
                     stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
                 } else {
                     stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
@@ -5582,7 +5582,13 @@ pub(crate) mod tests {
             .consume_authorization(&l.profile, used.id, &expect, &binding)
             .unwrap();
         assert!(l.store.pending_reservations(&l.profile).unwrap().is_empty());
-        let second = l.request(tx(1), vec![]);
+        // Checked pair exclusion refuses a second mint at the consumed pair, so
+        // a distinct open transaction presents the consumed binding.
+        assert!(matches!(
+            l.mint(&l.request(tx(1), vec![])),
+            Err(WindowStoreError::DuplicateSequence { .. })
+        ));
+        let second = l.request(tx(2), vec![]);
         let open = l.mint(&second).unwrap();
         let expect = generic_testnet_expectation(&l, &second, &open);
         let before = l.bytes();
