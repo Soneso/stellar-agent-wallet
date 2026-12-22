@@ -74,7 +74,8 @@ class History:
         scratch.mkdir(parents=True, exist_ok=True)
         self.root = Path(HISTORY_CLEANUP.enter_context(
             tempfile.TemporaryDirectory(prefix="changelog-guard-", dir=scratch)))
-        self.git("init", "--bare", "--initial-branch=main")
+        # Git 2.53.0 aborts on "merge-file --object-id" in a bare repository.
+        self.git("init", "--initial-branch=main")
         self.initial = self.commit(body)
         self.git("update-ref", "refs/remotes/origin/main", self.initial)
 
@@ -546,7 +547,8 @@ def cases(mod):
 
     def g10():
         h = History()
-        h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        err = h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        require("git rev-parse fails: fatal: " in err, "a failing Git command must report Git's own error")
 
     def g11():
         h = History()

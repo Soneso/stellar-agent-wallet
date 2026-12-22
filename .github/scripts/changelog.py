@@ -205,7 +205,8 @@ def git(root, *args, allowed=(0,)):
     result = subprocess.run(["git", "--no-replace-objects", "--no-optional-locks", *args],
                             cwd=root, capture_output=True, check=False)
     if result.returncode not in allowed:
-        raise OSError(f"guard: git {args[0]} fails; check Git support, restore complete history, and retry")
+        detail = result.stderr.decode(errors="backslashreplace").strip()
+        raise OSError(f"guard: git {args[0]} fails: {detail}; check Git support, restore complete history, and retry")
     return result
 
 
