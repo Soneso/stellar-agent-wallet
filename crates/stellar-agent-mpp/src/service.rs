@@ -16,7 +16,7 @@ use stellar_agent_core::{
         PolicyEngine, ToolDescriptor,
         v1::{ValueClass, ValueEffects},
     },
-    profile::schema::Profile,
+    profile::{protections::refuse_unsupported_write, schema::Profile},
 };
 use stellar_agent_network::{audit_acquisition, signing::Signer};
 
@@ -416,6 +416,8 @@ pub fn accounting_error(
 /// gate; its failure withholds the already-built credential. `on_withheld`
 /// runs exactly once for every failure after the claim.
 ///
+/// The caller refuses a protected profile before this call.
+///
 /// # Errors
 ///
 /// Returns `mpp.network_forbidden` for any passphrase other than testnet.
@@ -638,7 +640,8 @@ fn notify_withheld<OnWithheld>(
 /// Failure returned by [`commit_with_audit`].
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
-    /// Policy accounting or audit refusal that keeps its wallet code.
+    /// Protected profile, policy accounting or audit refusal that keeps its
+    /// wallet code.
     #[error(transparent)]
     Wallet(WalletError),
     /// MPP lifecycle, approval, signing, simulation, or state refusal.
@@ -683,8 +686,11 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`CommitError::Wallet`] on a typed policy-accounting or audit-log
-/// refusal and [`CommitError::Mpp`] on any other commit failure.
+/// Returns [`CommitError::Wallet`] for a protected `profile` before any other
+/// check, with `network.mainnet_write_forbidden` on mainnet and
+/// `profile.protected_writes_unavailable` on testnet. It also returns it on a
+/// typed policy-accounting or audit-log refusal, and [`CommitError::Mpp`] on any
+/// other commit failure.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates and audit context stay explicit at the commit boundary"
@@ -705,6 +711,8 @@ pub async fn commit_with_audit(
     profile_name: &str,
     audit_binding: BindingCheck,
 ) -> Result<crate::CredentialOutput, CommitError> {
+    refuse_unsupported_write(profile_name, profile.protection_requirements())
+        .map_err(CommitError::Wallet)?;
     // Policy and audit refusals retain their wallet code while the MPP
     // service withholds the credential at its accounting or delivery gate.
     let wallet_refusal: Mutex<Option<WalletError>> = Mutex::new(None);
@@ -936,7 +944,10 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use serde_json::json;
-    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_core::{
+        policy::{McpToolRegistration, NoopPolicyEngine, ToolValueKind},
+        profile::{ProtectionSetting, caip2::TESTNET_PASSPHRASE},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -1680,8 +1691,9 @@ mod tests {
     #[serial_test::serial]
     async fn ambiguous_policy_accounting_fails_before_signing() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let directory = TempDir::new().expect("tempdir");
-        let state = store(&directory);
+        let directory = stellar_agent_test_support::sandbox::StateSandbox::new().expect("tempdir");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(directory.path());
+        let state = crate::store::tests::test_store(directory.path().join("mpp.state"), [7; 32]);
         let (prepared, signer, rpc) = prepared_fixture(NOW).await;
         let preview = persist_prepared_authorization(
             "policy-failure",
@@ -1694,6 +1706,55 @@ mod tests {
             None,
         )
         .expect("persist");
+        let stored = std::fs::read(directory.path().join("mpp.state")).expect("stored state");
+        for (profile, code) in [
+            (
+                Profile::builder_mainnet("https://rpc.example.invalid", "svc", "acct", "n", "a"),
+                "network.mainnet_write_forbidden",
+            ),
+            (
+                Profile::builder_testnet("svc", "acct", "n", "a")
+                    .protections(ProtectionSetting::MainnetEquivalent),
+                "profile.protected_writes_unavailable",
+            ),
+        ] {
+            let counted =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1; 32]);
+            let error = commit_with_audit(
+                &state,
+                None,
+                None,
+                &AttestationBinding::new("default", "stellar:testnet"),
+                &preview.authorization_id,
+                NOW + 1,
+                TESTNET_PASSPHRASE,
+                &counted,
+                &rpc,
+                &NoopPolicyEngine,
+                &ToolDescriptor::from_registration(&McpToolRegistration {
+                    name: "stellar_mpp_charge_commit",
+                    destructive_hint: true,
+                    read_only_hint: false,
+                    chain_id_required: false,
+                    value_kind: ToolValueKind::MovesValue,
+                }),
+                &profile.with_noop_engine().build(),
+                "policy-failure",
+                BindingCheck::Enforce,
+            )
+            .await
+            .expect_err("a protected profile must be refused");
+            assert!(
+                matches!(&error, CommitError::Wallet(refusal) if refusal.code() == code),
+                "{error:?}"
+            );
+            assert_eq!(counted.key_accesses(), 0, "{code}");
+            assert_eq!(
+                std::fs::read(directory.path().join("mpp.state")).expect("stored state"),
+                stored,
+                "{code}"
+            );
+        }
         let mut event = None;
         commit_authorization(
             &state,

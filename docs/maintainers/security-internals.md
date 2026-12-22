@@ -1253,7 +1253,12 @@ checks route support before network flags or signer access.
 Pool initialization checks before the lifecycle lock and
 again on the profile reloaded under it. MCP checks the server's security profile
 before dispatch or approval lookup for SEP-43 transaction and authorization-entry
-signing, SEP-43 and SEP-53 message signing, and rule creation.
+signing, SEP-43 and SEP-53 message signing, and rule creation. On testnet it also
+checks before Friendbot funding and before the toolset action `stellar_claim`;
+on mainnet both keep the answers of their later checks.
+The MPP library function `commit_with_audit`, the smart-account library function
+`submit_multicall_bundle` and the ordinary SEP-43 library signing methods check
+the profile that their caller passes.
 
 ### Audit rows
 

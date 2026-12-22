@@ -1021,7 +1021,7 @@ security-key reference names but mints no key material; the rotation commands
 below mint the actual keys. Note that the engine choice governs the policy
 layer only. Admitted mainnet writes also require installation binding and
 sealed authorization at signing and submission.
-On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`.
+On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. The MPP library function `commit_with_audit` refuses with the same code. Other `mpp` commands, the status tool and the other MPP library functions return `mpp.network_forbidden`.
 
 ### Migrate first
 

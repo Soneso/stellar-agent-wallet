@@ -384,7 +384,10 @@ impl WalletServer {
         let is_signing_action = matrix::GATED_MATRIX_ENTRIES
             .iter()
             .any(|(_, tools)| tools.contains(&action.as_str()));
-        if (is_signing_action && !is_payment || action == "stellar_rule_create")
+        // On mainnet the outer gate and the mainnet check below answer a claim.
+        let is_testnet_claim =
+            action == "stellar_claim" && !self.security_profile().chain_id.is_mainnet();
+        if (is_signing_action && !is_payment || action == "stellar_rule_create" || is_testnet_claim)
             && let Some(refusal) =
                 self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
         {

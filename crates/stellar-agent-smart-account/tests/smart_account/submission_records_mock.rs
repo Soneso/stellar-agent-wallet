@@ -23,6 +23,7 @@ use stellar_agent_core::policy::v1::criteria::state_store::{
     PolicyStateStore, StateKey, WindowEntry, WindowLimit,
 };
 use stellar_agent_core::policy::v1::loader::{PolicyDocument, PolicyRule, RuleMatch, ScopeId};
+use stellar_agent_core::profile::ProtectionSetting;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::policy_state::{PersistedWindowStore, SubmissionHold};
@@ -388,9 +389,8 @@ impl Fixture {
             "owned wallet root is marked before the home guard"
         );
         let home = StellarAgentHomeGuard::new(root.path());
-        let mut profile = Profile::builder_testnet("svc", PROFILE, "nonce", PROFILE)
-            .with_profile_name(PROFILE)
-            .build();
+        let mut profile =
+            Profile::builder_testnet_named(PROFILE, "svc", PROFILE, "nonce", PROFILE).build();
         profile.audit_log_path = root.path().join("audit.jsonl");
         let audit = Arc::new(Mutex::new(
             AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
@@ -1579,7 +1579,7 @@ async fn multicall_with_skewed_endpoints_refuses_with_the_skew_code() {
 #[tokio::test]
 #[serial]
 async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let (server, _, _) = rpc("SUCCESS").await;
     // The manager creates fixture files so the snapshot isolates the submission's effects.
     drop(pin_check_manager::pin_check_manager(
@@ -1600,6 +1600,29 @@ async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn st
             "stellar:mainnet",
         )
         .await;
+    // A profile name can have the form of a contract address.
+    let name = contract(0x49);
+    fixture.profile = Profile::builder_testnet_named(&name, "svc", PROFILE, "nonce", PROFILE)
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+    let engine = PolicyEngineV1::new(
+        PolicyDocument {
+            version: 1,
+            scope: ScopeId::AllProfiles,
+            rules: Vec::new(),
+            signature: None,
+        },
+        name,
+    );
+    let protected = fixture
+        .multicall_with_policy(&server.uri(), fixture.bundle(), Arc::new(engine))
+        .await;
+    assert!(
+        matches!(&protected, Err(SaError::MulticallFailed { phase: "policy_gate", redacted_reason, .. })
+            if redacted_reason == "profile.protected_writes_unavailable: this route supports no protected profile"),
+        "{protected:?}"
+    );
+    assert_eq!(fixture.signer.inner.key_accesses(), 0);
     let requests = server
         .received_requests()
         .await

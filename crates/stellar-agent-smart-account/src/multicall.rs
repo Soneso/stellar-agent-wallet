@@ -37,6 +37,7 @@ use stellar_agent_core::policy::v1::bundle::{
     BundleStateOverlay, BundleView, decompose_bundle_calls,
 };
 use stellar_agent_core::policy::{Decision, DenyReason};
+use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::signing::Signer;
@@ -1426,8 +1427,10 @@ fn invalid_call_refusal(idx: usize, check: InvalidCall, error: SaError) -> (&'st
 ///    `SaMulticallInnerExecuted` rows. On failure, emit `SaMulticallBundleDenied`
 ///    with the appropriate `refusal_phase`. A chain disagreement returns before any audit row.
 ///
-/// A mainnet passphrase or recognized mainnet endpoint refuses before
-/// bundle validation, policy evaluation or any audit row.
+/// A mainnet passphrase or a recognized mainnet primary RPC endpoint refuses
+/// first, with `SaError::MainnetWriteForbidden`. A protected `args.profile` refuses after
+/// it, with `SaError::MulticallFailed`. Both refuse before bundle validation,
+/// policy evaluation or any audit row.
 ///
 /// # Errors
 ///
@@ -1438,8 +1441,11 @@ fn invalid_call_refusal(idx: usize, check: InvalidCall, error: SaError) -> (&'st
 ///   the mainnet passphrase. Only a refusal discovered during submission
 ///   emits a denied row at phase `policy_gate`.
 /// - `SaError::MulticallFailed { phase: "build", .. }`: bundle shape invalid.
-/// - `SaError::MulticallFailed { phase: "policy_gate", .. }`: chain disagreement or policy denial.
-///   A chain disagreement returns before processing or emitting any audit row.
+/// - `SaError::MulticallFailed { phase: "policy_gate", .. }`: protected profile, chain
+///   disagreement or policy denial. The first two return before processing or emitting any
+///   audit row. For a protected profile, the reason starts with
+///   `network.mainnet_write_forbidden` on mainnet and
+///   `profile.protected_writes_unavailable` on testnet.
 /// - `SaError::MulticallFailed { phase: "rpc_divergence", .. }`: cross-RPC check failed.
 /// - `SaError::MulticallFailed { phase: "simulate", .. }`: RPC simulate error.
 /// - `SaError::MulticallFailed { phase: "sign", .. }`: auth-entry signing error.
@@ -1458,6 +1464,16 @@ pub async fn submit_multicall_bundle(
     registry: &MulticallRegistry,
 ) -> Result<MulticallResult, SaError> {
     refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url)?;
+    refuse_unsupported_write(
+        args.policy_engine.profile_name(),
+        args.profile.protection_requirements(),
+    )
+    .map_err(|error| SaError::MulticallFailed {
+        phase: "policy_gate",
+        // The message of `error` names the profile, a caller's free text.
+        redacted_reason: format!("{}: this route supports no protected profile", error.code()),
+        post_submit_kind: None,
+    })?;
     // Policy and accounting use the profile chain. Audit rows and submission
     // identity use the call chain. Both identifiers must agree before processing begins.
     if args.chain_id != args.profile.chain_id.caip2_str() {

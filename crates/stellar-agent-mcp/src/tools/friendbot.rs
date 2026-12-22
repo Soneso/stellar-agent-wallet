@@ -34,7 +34,8 @@ use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot
 pub struct StellarFriendbotArgs {
     /// CAIP-2 chain identifier.
     ///
-    /// Only `stellar:testnet` succeeds. A mainnet profile on the Noop engine
+    /// Only `stellar:testnet` succeeds. A testnet profile with mainnet-equivalent
+    /// protections returns `profile.protected_writes_unavailable`. A mainnet profile on the Noop engine
     /// returns `policy.engine_required`. On V1 without write evidence, it
     /// returns `network.mainnet_write_forbidden`. Even if policy allows the
     /// call, the URL check or `network.friendbot_mainnet_forbidden` stops it.
@@ -90,6 +91,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Returns a tool-level error (not a JSON-RPC error) when:
+    /// - The profile selects mainnet-equivalent protections on testnet.
     /// - The server refuses the call at admission or policy evaluation.
     /// - `chain_id` does not match the profile's configured chain.
     /// - `account_id` is not a valid G-strkey.
@@ -115,7 +117,9 @@ impl WalletServer {
     #[tool(
         name = "stellar_friendbot",
         description = "Fund a testnet account via the Stellar Friendbot HTTP endpoint. \
-                       Only `stellar:testnet` succeeds. A mainnet profile on the Noop engine \
+                       Only `stellar:testnet` succeeds. A testnet profile with mainnet-equivalent \
+                       protections returns `profile.protected_writes_unavailable`. \
+                       A mainnet profile on the Noop engine \
                        returns `policy.engine_required`. On V1 without write evidence, it returns \
                        `network.mainnet_write_forbidden`. Even if policy allows the call, the URL \
                        check or `network.friendbot_mainnet_forbidden` stops it. \
@@ -152,8 +156,15 @@ impl WalletServer {
             stellar_agent_core::error::WalletError,
         >,
     {
+        // Mainnet keeps the policy, network and URL answers below.
+        if !self.security_profile().chain_id.is_mainnet()
+            && let Some(refusal) =
+                self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
+        }
         // ── dispatch gate ─────────────────────────────────────────────────────
-        // Called unconditionally on every tools/call.
+        // Called on every tools/call the check above admits.
         // NoopPolicyEngine rejects mainnet + destructive with NotImplemented.
         let args_value = json!({
             "chain_id": &args.chain_id,

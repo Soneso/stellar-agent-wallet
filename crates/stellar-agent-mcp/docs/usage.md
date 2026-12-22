@@ -161,7 +161,7 @@ codes of 5 to 12 characters use `credit_alphanum12`.
 Funds a testnet account via the Stellar Friendbot HTTP endpoint.
 
 **Arguments:**
-- `chain_id` (string, required): CAIP-2 chain identifier. Only `stellar:testnet` is accepted. On mainnet the dispatch gate answers first: the Noop engine returns `policy.engine_required`, and a V1 engine denial returns its `policy.deny.*` code. A call the policy lets through without `friendbot_url` returns `invalid_params`, because mainnet has no default Friendbot URL. Only a call with an explicit, allow-listed `friendbot_url` reaches the inner guard, `network.friendbot_mainnet_forbidden`.
+- `chain_id` (string, required): CAIP-2 chain identifier. Only `stellar:testnet` is accepted. A testnet profile with mainnet-equivalent protections returns `profile.protected_writes_unavailable`. On mainnet the dispatch gate answers first: the Noop engine returns `policy.engine_required`, and a V1 engine denial returns its `policy.deny.*` code. A call the policy lets through without `friendbot_url` returns `invalid_params`, because mainnet has no default Friendbot URL. Only a call with an explicit, allow-listed `friendbot_url` reaches the inner guard, `network.friendbot_mainnet_forbidden`.
 - `account_id` (string, required): Stellar G-strkey to fund (ed25519 public key, 56 chars).
 - `friendbot_url` (string, optional): Override Friendbot endpoint URL. When supplied, must be in the production allow-list (friendbot.stellar.org or friendbot-futurenet.stellar.org over HTTPS). Defaults to `https://friendbot.stellar.org` for testnet.
 

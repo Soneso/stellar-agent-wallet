@@ -1543,9 +1543,9 @@ structural mainnet refusal shares the canonical `network.mainnet_write_forbidden
 code used by wallet entry guards, and all four SEP-43 signing tools
 refuse a protected testnet profile at entry with
 `profile.protected_writes_unavailable`. Ordinary library signing uses
-`sep43.mainnet_signing_forbidden` on mainnet, and its transaction and
-auth-entry methods use `sep43.protected_signing_forbidden` on a protected
-testnet profile. Authorized library signing uses
+`sep43.mainnet_signing_forbidden` on mainnet, and its transaction,
+auth-entry, and message methods use `sep43.protected_signing_forbidden` on a
+protected testnet profile. Authorized library signing uses
 `sep43.mainnet_authorization_refused` when a check of its authorization fails,
 except `sep43.invalid_address` for a type 10 entry bound to another address.
 A policy `RequireApproval` verdict that a tool cannot carry to an approval
@@ -1685,13 +1685,14 @@ refusals before loading the signer:
 | Code | Meaning |
 | --- | --- |
 | `network.mainnet_write_forbidden` | The selected profile is mainnet. |
+| `profile.protected_writes_unavailable` | The selected testnet profile uses mainnet protections. |
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
 | `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
 | `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
 | `auth.enrolled_identity_unusable` | The signer identity record is missing, does not parse, or is bound to another profile or chain. On a protected profile, the record must also bind the established owner with a valid owner signature. A keyring failure while reading the record returns its keyring code instead. |
 | `audit.chain_key_unavailable` | The audit writer cannot be acquired before signing. The error identifies the recovery. |
 
-After the mainnet refusal, the tool's own rule decides the call; a policy
+After the protected-profile check, the tool's own rule decides the call; a policy
 denial or an approval requirement refuses before the checks below it in the
 table.
 

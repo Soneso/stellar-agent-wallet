@@ -308,6 +308,8 @@ pub async fn prepare_sponsored(
 /// accidentally commit it twice. Cross-process replay protection is provided
 /// by the authorization store at the service boundary.
 ///
+/// The caller refuses a protected profile before this call.
+///
 /// # Errors
 ///
 /// Returns a stable MPP error on expiry, signer mismatch, signing failure,

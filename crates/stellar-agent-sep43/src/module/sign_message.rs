@@ -15,7 +15,7 @@
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use super::resolve_and_check_signer;
+use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_bytes};
 
@@ -27,7 +27,9 @@ use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_byte
 /// # Argument validation
 ///
 /// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`].
+///   its key → [`Sep43Error::MainnetSigningForbidden`]. A testnet profile with
+///   mainnet-equivalent protections is refused there too →
+///   [`Sep43Error::ProtectedSigningForbidden`].
 /// - If `network_passphrase` is `Some`, it must equal
 ///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
 ///   The passphrase is a validation gate only: it is not mixed into the signed
@@ -40,6 +42,8 @@ use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_byte
 ///
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet.
+/// - [`Sep43Error::ProtectedSigningForbidden`]: the profile selects
+///   mainnet-equivalent protections on testnet.
 /// - [`Sep43Error::InvalidNetworkPassphrase`]: provided passphrase does not
 ///   match the profile's.
 /// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
@@ -60,6 +64,7 @@ pub async fn dispatch(
     address: Option<&str>,
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
+    refuse_protected(profile)?;
 
     // Network-passphrase guard. The passphrase is not mixed into the signed
     // bytes; this is a caller-intent validation gate only.
@@ -302,41 +307,38 @@ mod tests {
         assert_eq!(err.sep43_code(), -3);
     }
 
-    /// A mainnet profile is refused before the signer is asked for its key.
-    /// The call passes an address, the branch that reads the key before the
-    /// message primitive's own refusal.
+    /// A mainnet profile and a protected testnet profile are refused before
+    /// the signer is asked for its key. The call passes an address, the branch
+    /// that reads the key before the message primitive's own refusal.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dispatch_refuses_a_mainnet_profile_before_any_key_access() {
+    async fn dispatch_refuses_a_protected_profile_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Profile::builder_mainnet(
-            "https://rpc.example",
-            "svc",
-            "acct",
-            "nonce-svc",
-            "nonce-acct",
-        )
-        .build();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
         let address = SoftwareSigningKey::new_from_bytes([1u8; 32])
             .public_key()
             .await
             .unwrap()
             .to_string();
-        let err = dispatch(&profile, &signer, "hello", None, Some(address.as_str()))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Sep43Error::MainnetSigningForbidden { .. }),
-            "got: {err:?}"
-        );
-        assert_eq!(signer.public_key_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
+        for (profile, expected, code) in crate::module::tests::refused_profiles() {
+            let signer =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
+            let err = dispatch(&profile, &signer, "hello", None, Some(address.as_str()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&expected),
+                "got: {err:?}"
+            );
+            assert_eq!(err.wire_code(), code);
+            assert_eq!(signer.public_key_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
     }
 
-    /// The same call on testnet signs, so the refusal above is the network's.
+    /// The same call on testnet signs, so the refusal above is the profile's.
     #[tokio::test]
     #[serial_test::serial]
     async fn dispatch_signs_on_testnet_with_an_address() {

@@ -25,12 +25,13 @@ request and never submits the sponsored transaction itself.
 Mainnet, unsponsored transactions, push payments, smart-account payers,
 automatic transport retries, channel settlement, and toolset routing are not
 implemented. Every MPP entry point rejects a mainnet profile before RPC, state,
-keyring, or signer access. CLI `mpp charge authorize` and the four MPP write
-tools return `network.mainnet_write_forbidden`. Other `mpp` commands, the
-status tool and the MPP library return `mpp.network_forbidden`.
-On protected testnet, charge authorization and the four write tools return
-`profile.protected_writes_unavailable`. CLI receipt recording, reconciliation,
-pruning and `profile reset-mpp-state` remain available even while halted.
+keyring, or signer access. CLI `mpp charge authorize`, the four MPP write
+tools and the library function `commit_with_audit` return
+`network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and
+the other MPP library functions return `mpp.network_forbidden`.
+On protected testnet, charge authorization, the four write tools and
+`commit_with_audit` return `profile.protected_writes_unavailable`. CLI receipt
+recording, reconciliation, pruning and `profile reset-mpp-state` remain available even while halted.
 
 MPP is separate from the wallet's x402 v2 support. x402 accepts an x402
 `PaymentRequirements` object and returns a `PAYMENT-SIGNATURE`. MPP accepts a

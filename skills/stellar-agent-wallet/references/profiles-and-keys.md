@@ -928,7 +928,7 @@ claim, and pool paths check endpoint identity before their first read.
 The same answer carries the endpoint's protocol version, checked
 against the supported range as
 [cli-reference.md](cli-reference.md#submit-layer-network-binding) describes.
-On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`.
+On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. The MPP library function `commit_with_audit` refuses with the same code. Other `mpp` commands, the status tool and the other MPP library functions return `mpp.network_forbidden`.
 
 ### Migrate first
 

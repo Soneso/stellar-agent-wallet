@@ -253,8 +253,8 @@ pub enum Sep43Error {
 
     /// A signing request targeted a mainnet profile.
     ///
-    /// Sign-only SEP-43 methods (`signTransaction`, `signAuthEntry`) return a
-    /// signature the caller can broadcast externally; the submit-layer mainnet
+    /// Sign-only SEP-43 methods (`signTransaction`, `signAuthEntry`,
+    /// `signMessage`) return a signature the caller can broadcast externally; the submit-layer mainnet
     /// gate never fires because the wallet does not submit. Signing is therefore
     /// refused structurally on a mainnet profile before any key access, so no
     /// valid mainnet signature is ever produced. The `detail` carries the
@@ -275,8 +275,8 @@ pub enum Sep43Error {
     /// A signing request targeted a testnet profile with mainnet-equivalent
     /// protections.
     ///
-    /// The `signTransaction` and `signAuthEntry` entries refuse it before any
-    /// key access. The message contains `profile.protected_writes_unavailable`,
+    /// The `signTransaction`, `signAuthEntry` and `signMessage` entries refuse it
+    /// before any key access. The message contains `profile.protected_writes_unavailable`,
     /// the canonical code shared with the wallet's write latch.
     ///
     /// Maps to SEP-43 error code `-3`.

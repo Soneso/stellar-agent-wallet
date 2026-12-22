@@ -1601,10 +1601,11 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Base64 key and entry of the claimable balance `00000000cd…cd`, for 1 XLM
-    /// that `source` can claim under `predicate`.
+    /// Base64 key and entry of the claimable balance `balance`, for 10 XLM that
+    /// `source` can claim under `predicate`.
     #[allow(clippy::unwrap_used, reason = "test fixture")]
-    fn claimable_balance_ledger(
+    pub(crate) fn claimable_balance_ledger(
+        balance: [u8; 32],
         source: &str,
         predicate: stellar_xdr::ClaimPredicate,
     ) -> (String, String) {
@@ -1616,7 +1617,7 @@ pub(crate) mod tests {
         let source_pk = stellar_strkey::ed25519::PublicKey::from_string(source)
             .unwrap()
             .0;
-        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xcd; 32]));
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance));
         let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
             balance_id: balance_id.clone(),
         })
@@ -1676,8 +1677,11 @@ pub(crate) mod tests {
         };
         let seed = [0x63; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
-        let (cb_key, cb_entry) =
-            claimable_balance_ledger(&source, stellar_xdr::ClaimPredicate::Unconditional);
+        let (cb_key, cb_entry) = claimable_balance_ledger(
+            [0xcd; 32],
+            &source,
+            stellar_xdr::ClaimPredicate::Unconditional,
+        );
         let balance_id_hex72 = format!("00000000{}", "cd".repeat(32));
 
         for case in FloorCase::ALL {
@@ -1762,7 +1766,7 @@ pub(crate) mod tests {
         async fn prepare(label: &str, predicate: ClaimPredicate, start_ms: u64) -> CallToolResult {
             let seed = [0x64; 32];
             let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
-            let ledger = vec![claimable_balance_ledger(&source, predicate)];
+            let ledger = vec![claimable_balance_ledger([0xcd; 32], &source, predicate)];
             let f =
                 McpFloorFixture::new(format!("mcp-claim-sample-{label}"), seed, &[], ledger).await;
             let next = Arc::new(AtomicU64::new(start_ms));

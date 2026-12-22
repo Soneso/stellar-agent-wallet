@@ -384,7 +384,7 @@ Setup and policy cannot admit excluded signing surfaces.
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
-| `sep43.protected_signing_forbidden` | The SEP-43 library transaction and auth-entry methods refuse a protected testnet profile. |
+| `sep43.protected_signing_forbidden` | The SEP-43 library transaction, auth-entry, and message methods refuse a protected testnet profile. |
 | `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound checked Testnet or Mainnet authority. Public SEP-43 tools are excluded on mainnet, and protected testnet writes remain unavailable. |
 | `sep45.mainnet_signing_forbidden` | SEP-45 refuses mainnet signing in either build. |
 | `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse mainnet. |
