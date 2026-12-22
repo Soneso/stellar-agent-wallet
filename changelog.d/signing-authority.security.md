@@ -1,0 +1,3 @@
+- Authorized transaction and Soroban signing claims its one-use authority before it reads the signer's public key or opens a device or secret.
+- Software, hardware and keyring signers check the validity interval of an authorized transaction or Soroban authorization before key access; hardware and keyring signers check it again right before signing.
+- Lazy keyring signing handles refuse empty or reserved coordinates before they open the keyring.

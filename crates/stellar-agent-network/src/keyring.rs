@@ -1320,8 +1320,8 @@ impl KeyringSignHandle {
     /// Signs a SEP-23 transaction payload.
     ///
     /// A mainnet payload exists only under a mainnet transaction
-    /// authorization, so the handle signs a mainnet transaction only when its
-    /// caller holds one; see [`crate::signing::payload`].
+    /// authorization, which `attach_signature_authorized` claims before it
+    /// calls the handle; see [`crate::signing::payload`].
     ///
     /// RE-LOADS the secret from the keyring on every call.  The secret exists
     /// only within this function's stack frame and is zeroized before the
@@ -1371,9 +1371,9 @@ impl KeyringSignHandle {
     ///   public key derived from the freshly-loaded seed does not match the
     ///   cached public key from handle construction (host-swap defense).
     ///
-    /// - `network.mainnet_authorization_refused` for a mainnet binding to
-    ///   another key, or for a mainnet authorization that is not valid after
-    ///   the secret read, immediately before signing.
+    /// - `network.mainnet_authorization_refused` for a binding to another key,
+    ///   or an authorization outside its validity interval before key access
+    ///   or again after the secret read, immediately before signing.
     ///
     /// # Panics
     ///
@@ -1402,6 +1402,7 @@ impl KeyringSignHandle {
         &self,
         payload: &TxSigningPayload,
     ) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
         let result = self.sign_bytes_checked(payload.as_bytes(), || {
             payload.check_authorization_interval()
@@ -1477,14 +1478,14 @@ impl KeyringSignHandle {
     ///
     /// # Errors
     ///
-    /// Same variants as [`KeyringSignHandle::sign_tx_payload`], plus
-    /// `network.mainnet_authorization_refused` for a binding to another key.
+    /// Same variants as [`KeyringSignHandle::sign_tx_payload`], with the same
+    /// interval checks before key access and again immediately before signing.
     pub async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_authorized_signer(self).await?;
-        self.sign_bytes(payload.as_bytes())
+        self.sign_soroban_address_auth_payload_checked(payload, || Ok(()))
+            .await
     }
 
     /// Checks consent after loading the payer key, immediately before signing.
@@ -1493,14 +1494,19 @@ impl KeyringSignHandle {
     ///
     /// # Errors
     ///
-    /// Returns payload binding, keyring, key mismatch, or caller check errors.
+    /// Returns payload binding, authorization interval, keyring, key mismatch,
+    /// or caller check errors.
     pub async fn sign_soroban_address_auth_payload_checked<G: Send>(
         &self,
         payload: &SorobanAuthPayload,
         check: impl FnOnce() -> Result<G, WalletError> + Send,
     ) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
-        self.sign_bytes_checked(payload.as_bytes(), check)
+        self.sign_bytes_checked(payload.as_bytes(), || {
+            payload.check_authorization_interval()?;
+            check()
+        })
     }
 
     /// Signs a SEP-53 message digest using the keyring-stored seed.
@@ -1591,12 +1597,23 @@ impl Signer for KeyringSignHandle {
 ///
 /// # Errors
 ///
+/// Refuses empty or reserved coordinates before checking the expected account.
 /// Returns a signer-key mismatch error when `expected_source_g` is not a
 /// canonical ed25519 public-key strkey.
 pub fn lazy_signer_from_keyring(
     entry_ref: &KeyringEntryRef,
     expected_source_g: &str,
 ) -> Result<KeyringSignHandle, WalletError> {
+    for (field, value) in [
+        ("keyring_coordinate.service", entry_ref.service.as_str()),
+        ("keyring_coordinate.account", entry_ref.account.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(ValidationError::EmptyInput { field }.into());
+        }
+    }
+    owner_key::refuse_policy_pin_coordinate(entry_ref, "keyring_coordinate")?;
+    owner_key::refuse_installation_key_coordinate(entry_ref, "keyring_coordinate")?;
     let public_key =
         stellar_strkey::ed25519::PublicKey::from_string(expected_source_g).map_err(|_error| {
             WalletError::Auth(AuthError::SignerKeyMismatch {
@@ -2170,7 +2187,8 @@ fn wallet_error_kind(err: &WalletError) -> &'static str {
 }
 
 /// Verifies the key, runs the caller check, and signs while retaining its guard.
-/// Called from `sign_bytes_checked`: with an accepting check from `sign_bytes`, the interval check from `sign_tx_payload`, and the caller's check from `sign_soroban_address_auth_payload_checked`.
+/// Called from `sign_bytes_checked` with transaction or Soroban interval checks,
+/// followed by the Soroban caller's check, or an accepting check from `sign_bytes`.
 fn sign_payload_verifying_pubkey_checked<G>(
     s_strkey: Zeroizing<String>,
     payload: &[u8; 32],
@@ -3093,19 +3111,27 @@ mod tests {
         }
     }
 
-    /// The handle checks a mainnet transaction payload's authorization on the
-    /// mainnet clock after the secret read, immediately before it signs. A
-    /// clock that leaves the interval during the read yields no signature and
-    /// no success event.
+    /// Both payload kinds check the interval before and after the secret read.
+    /// Interval failure skips the caller check; its guard otherwise spans signing.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_secret_read() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::signing::software::KEY_ADDRESSES;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        struct SigningGuard;
+        impl Drop for SigningGuard {
+            fn drop(&mut self) {
+                KEY_ADDRESSES
+                    .with_borrow(|addresses| assert_eq!(addresses.len(), 1, "guard spans signing"));
+            }
+        }
         let seed = [0xBE; 32];
         let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-interval", "default");
         let clock = Arc::new(crate::clock::set_now_ms_for_test(1_500));
         let read_at_ms = Arc::new(AtomicU64::new(1_500));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hook_reads = Arc::clone(&reads);
         // The installed store outlives the test; a weak reference lets the
         // clock override end when the test drops `clock`.
         let (hook_clock, hook_time) = (Arc::downgrade(&clock), Arc::clone(&read_at_ms));
@@ -3113,6 +3139,7 @@ mod tests {
             &entry_ref.service,
             &entry_ref.account,
             Arc::new(move || {
+                hook_reads.fetch_add(1, Ordering::SeqCst);
                 if let Some(clock) = hook_clock.upgrade() {
                     clock.set(hook_time.load(Ordering::SeqCst));
                 }
@@ -3130,40 +3157,78 @@ mod tests {
         let bytes = [0x3c; 32];
         let payload =
             TxSigningPayload::bound_between_for_test(bytes, handle.public_key().0, 1_000, 2_000);
-        for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
-            read_at_ms.store(now_ms, Ordering::SeqCst);
-            clock.set(1_500);
-            let inert = stellar_agent_test_support::inert_dispatcher();
-            let writer = CaptureWriter::new();
-            let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
-            let guard = tracing::dispatcher::set_default(&dispatch);
-            tracing::callsite::rebuild_interest_cache();
-            let code = handle
-                .sign_tx_payload(&payload)
-                .await
-                .err()
-                .map(|e| e.code());
-            drop(guard);
-            drop(inert);
-            assert_eq!(
-                code,
-                Some("network.mainnet_authorization_refused"),
-                "read at {now_ms}"
-            );
-            let logs = writer.captured_str();
-            assert!(
-                logs.contains(&format!("\"precondition\":\"{label}\"")),
-                "{logs}"
-            );
-            assert!(logs.contains("keyring.sign.failure"), "{logs}");
-            assert!(!logs.contains("keyring.sign.success"), "{logs}");
+        let soroban =
+            SorobanAuthPayload::bound_between_for_test(bytes, handle.public_key().0, 1_000, 2_000);
+        for kind in ["transaction", "soroban", "checked"] {
+            for initial in [true, false] {
+                for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
+                    read_at_ms.store(now_ms, Ordering::SeqCst);
+                    clock.set(if initial { now_ms } else { 1_500 });
+                    reads.store(0, Ordering::SeqCst);
+                    let caller_checks = AtomicUsize::new(0);
+                    let inert = stellar_agent_test_support::inert_dispatcher();
+                    let writer = CaptureWriter::new();
+                    let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
+                    let guard = tracing::dispatcher::set_default(&dispatch);
+                    tracing::callsite::rebuild_interest_cache();
+                    let result = match kind {
+                        "transaction" => handle.sign_tx_payload(&payload).await,
+                        "soroban" => handle.sign_soroban_address_auth_payload(&soroban).await,
+                        _ => {
+                            handle
+                                .sign_soroban_address_auth_payload_checked(&soroban, || {
+                                    caller_checks.fetch_add(1, Ordering::SeqCst);
+                                    Ok(())
+                                })
+                                .await
+                        }
+                    };
+                    let code = result.err().map(|e| e.code());
+                    assert_eq!(reads.load(Ordering::SeqCst), usize::from(!initial));
+                    assert_eq!(caller_checks.load(Ordering::SeqCst), 0);
+                    drop(guard);
+                    drop(inert);
+                    assert_eq!(
+                        code,
+                        Some("network.mainnet_authorization_refused"),
+                        "read at {now_ms}"
+                    );
+                    let logs = writer.captured_str();
+                    assert!(
+                        logs.contains(&format!("\"precondition\":\"{label}\"")),
+                        "{logs}"
+                    );
+                    if kind == "transaction" && !initial {
+                        assert!(logs.contains("keyring.sign.failure"), "{logs}");
+                    }
+                    assert!(!logs.contains("keyring.sign.success"), "{logs}");
+                }
+            }
         }
         read_at_ms.store(1_999, Ordering::SeqCst);
         clock.set(1_500);
+        let expected = SoftwareSigningKey::new_from_bytes(seed).sign_raw(&bytes);
+        assert_eq!(handle.sign_tx_payload(&payload).await.unwrap(), expected);
         assert_eq!(
-            handle.sign_tx_payload(&payload).await.unwrap(),
-            SoftwareSigningKey::new_from_bytes(seed).sign_raw(&bytes)
+            handle
+                .sign_soroban_address_auth_payload(&soroban)
+                .await
+                .unwrap(),
+            expected
         );
+        let mut checks = 0;
+        assert_eq!(
+            handle
+                .sign_soroban_address_auth_payload_checked(&soroban, || {
+                    checks += 1;
+                    KEY_ADDRESSES.with_borrow_mut(Vec::clear);
+                    Ok(SigningGuard)
+                })
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(checks, 1);
     }
 
     /// Every typed method of the handle signs its payload's bytes with the
@@ -3413,6 +3478,51 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn lazy_signer_construction_does_not_open_the_keyring() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        keyring_mock::install().unwrap();
+        for (service, account, code) in [
+            ("", "marker-secret", "validation.empty_input"),
+            (" \t", "marker-secret", "validation.empty_input"),
+            ("marker-secret", "", "validation.empty_input"),
+            ("marker-secret", " \n ", "validation.empty_input"),
+            (
+                "marker-secret",
+                "marker-policy-pin",
+                "validation.policy_pin_coordinate",
+            ),
+            (
+                "stellar-agent-toolsets",
+                "marker-secret",
+                "validation.installation_key_coordinate",
+            ),
+        ] {
+            let constructions = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&reads);
+            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                service,
+                account,
+                Arc::new(move || {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }),
+            )])
+            .unwrap();
+            let _guard = keyring_mock::count_entry_constructions(
+                service,
+                account,
+                Arc::clone(&constructions),
+            );
+            for expected in [gstrkey_for_seed([0x42; 32]), "bad-account".to_owned()] {
+                let error =
+                    lazy_signer_from_keyring(&KeyringEntryRef::new(service, account), &expected)
+                        .err()
+                        .unwrap();
+                assert_eq!(error.code(), code);
+                stellar_agent_test_support::rejected_value::assert_no_marker(&error, "marker");
+            }
+            assert_eq!(constructions.load(Ordering::SeqCst), 0);
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+        }
         keyring_core::unset_default_store();
         let expected_g = gstrkey_for_seed([0x42; 32]);
         let entry_ref = KeyringEntryRef::new("stellar-agent-lazy-signer-test", "default");

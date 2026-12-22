@@ -28,12 +28,14 @@ landed = [
   "consolidation-gates",
   "consolidation-prefix-ci",
   "enrollment-signer-ceremony",
+  "envelope-device-signing",
   "exposure-accounting",
   "feature-independent-policy-verification",
   "generic-authorization-representation",
   "hex-parsing-shared",
   "integrity-notices-reset",
   "key-scope-signer-binding",
+  "keyring-payload-signing",
   "local-consent-admission",
   "message-authorization-receipts",
   "operation-provenance-storage",
@@ -115,7 +117,7 @@ change = [
   {key = "soroban-authorization-use", depends = ["classic-authorization-mint"], change = "Generalize the Soroban intent, use and submit checks and bind them to the actual network and invocation."},
   {key = "message-authorization-receipts", depends = ["classic-authorization-mint"], change = "Generalize message authorization and its one-use receipts with an actual-chain message domain."},
   {key = "typed-signing-payloads", depends = ["soroban-authorization-use", "message-authorization-receipts"], change = "Seal the typed transaction and Soroban signing payloads so raw domains cannot bypass authority."},
-  {key = "envelope-device-signing", depends = ["typed-signing-payloads"], change = "Share envelope, software and hardware signing so the claim precedes device access and verification agrees."},
+  {key = "envelope-device-signing", depends = ["typed-signing-payloads", "recovery-settlement-core"], change = "Share envelope, software and hardware signing so the claim precedes device access and verification agrees."},
   {key = "keyring-payload-signing", depends = ["envelope-device-signing"], change = "Route keyring signing through the sealed payloads with the same bindings and intervals."},
   {key = "sep43-checked-soroban-signing", depends = ["keyring-payload-signing"], change = "Make the SEP-43 authorized Soroban entry signing path available under checked authority in both builds."},
   {key = "sep10-checked-sessions", depends = ["message-authorization-receipts", "keyring-payload-signing"], change = "Make SEP-10 preparation and completion use the checked message authorization; the test transport stays test-only."},
@@ -405,6 +407,106 @@ spans = []
 symbols = []
 scope = ["crates/stellar-agent-core/src/approval/webauthn.rs", "crates/stellar-agent-approval-remote/src/verify.rs"]
 single = "ClientDataOrigin"
+
+[[donor]]
+key = "transaction-signing-claim-order"
+summary = "Checked transaction signing claims authority before every signer callback."
+owner = "envelope-device-signing"
+deletes = "envelope-device-signing"
+kind = "remove"
+spans = []
+symbols = ["authorized_signature", "attach_signature_authorized"]
+scope = ["crates/stellar-agent-network/src/signing/envelope_signing.rs"]
+single = "authorized_signature"
+absent = ["SignerRole::AgentSigner)?; authorization.claim()?"]
+retain = ["fn attach_signature_authorized"]
+delegates_to = "authorized_signature"
+reason = "The public mainnet entry retains its concrete chain type and error rendering over the checked-chain implementation."
+
+[[donor]]
+key = "soroban-signing-claim-order"
+summary = "Soroban signing uses one checked-chain claim and verification implementation."
+owner = "envelope-device-signing"
+deletes = "envelope-device-signing"
+kind = "remove"
+spans = []
+symbols = ["AuthorizedSorobanAuthPayload::sign_authorized", "MainnetSorobanAuthPayload::sign"]
+scope = ["crates/stellar-agent-network/src/signing/payload.rs"]
+single = "sign_authorized"
+sequences = [["signer.public_key()", "self.authorization.claim()"]]
+absent = ["SignerRole::AgentSigner)?; self.authorization.check_not_expired(crate::clock::now_ms()?)?; self.authorization.claim()?"]
+retain = ["fn sign"]
+delegates_to = "self.sign_authorized"
+reason = "The public mainnet Soroban method consumes the concrete wrapper and delegates to the crate-private checked-chain owner."
+
+[[donor]]
+key = "authorized-payload-interval"
+summary = "Transaction and Soroban payloads retain the same signer and interval binding."
+owner = "envelope-device-signing"
+deletes = "envelope-device-signing"
+kind = "remove"
+spans = []
+symbols = ["AuthorizedTxBinding", "AuthorizedTxBinding::check_interval"]
+scope = ["crates/stellar-agent-network/src/signing/payload.rs"]
+single = "check_interval"
+absent = ["self.authorized_signer"]
+sequences = [["check_validity", "crate::clock::now_ms"]]
+retain = ["fn check_authorization_interval"]
+delegates_to = "binding.check_interval"
+reason = "Both typed payloads preserve their signer-facing interval adapters and share the binding's validity enforcement."
+
+[[donor]]
+key = "terminal-signer-access-order"
+summary = "Software and hardware refuse invalid intervals before public-key access."
+owner = "envelope-device-signing"
+deletes = "envelope-device-signing"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/signing/software.rs", "crates/stellar-agent-network/src/signing/hardware.rs"]
+absent = ["{ payload.check_authorized_signer(self).await?;"]
+
+[[donor]]
+key = "deferred-cli-ledger-opening"
+summary = "The authorized CLI Ledger uses enrolled identity until signing opens the device."
+owner = "envelope-device-signing"
+deletes = "envelope-device-signing"
+kind = "remove"
+spans = []
+symbols = ["LazyLedgerSigner"]
+scope = ["crates/stellar-agent-cli/src/common/signer_ceremony.rs"]
+single = "LazyLedgerSigner"
+absent = ["signer: ledger_signer"]
+retain = ["fn mainnet_signer"]
+delegates_to = "LazyLedgerSigner"
+reason = "The existing enrolled-source checks construct lazy keyring or Ledger adapters; ordinary Ledger resolution retains ledger_signer."
+
+[[donor]]
+key = "keyring-authorized-interval"
+summary = "Typed keyring entries enforce intervals before loading and immediately before signing."
+owner = "keyring-payload-signing"
+deletes = "keyring-payload-signing"
+kind = "remove"
+spans = []
+symbols = ["sign_payload_verifying_pubkey_checked", "sign_bytes_checked"]
+scope = ["crates/stellar-agent-network/src/keyring.rs"]
+single = "sign_payload_verifying_pubkey_checked"
+absent = ["{ payload.check_authorized_signer(self).await?;", "self.sign_bytes_checked(payload.as_bytes(), check)"]
+retain = ["fn sign_bytes_checked"]
+delegates_to = "sign_payload_verifying_pubkey_checked"
+reason = "The keyring loader retains secret-read and error mapping duties while the existing checked primitive holds the caller's guard through signing."
+
+[[donor]]
+key = "lazy-keyring-coordinate-validation"
+summary = "Lazy handles refuse malformed coordinates before account parsing or keyring access."
+owner = "keyring-payload-signing"
+deletes = "keyring-payload-signing"
+kind = "remove"
+spans = []
+symbols = ["lazy_signer_from_keyring"]
+scope = ["crates/stellar-agent-network/src/keyring.rs"]
+single = "lazy_signer_from_keyring"
+absent = ["expected_source_g: &str, ) -> Result<KeyringSignHandle, WalletError> { let public_key"]
 
 [[donor]]
 key = "authorization-representation"

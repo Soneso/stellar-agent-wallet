@@ -249,8 +249,12 @@ fn child_helpers_are_explicitly_ignored() {
 fn approval_public_text_names_the_contract() {
     for (source, sentence) in [
         (
+            include_str!("../../../../docs/maintainers/security-internals.md"),
+            "Transaction and Soroban signing check authority, then durably claim it before any signer callback, including public-key access.",
+        ),
+        (
             include_str!("../../../stellar-agent-network/src/keyring.rs"),
-            "Called from `sign_bytes_checked`: with an accepting check from `sign_bytes`, the interval check from `sign_tx_payload`, and the caller's check from `sign_soroban_address_auth_payload_checked`.",
+            "Called from `sign_bytes_checked` with transaction or Soroban interval checks,\n/// followed by the Soroban caller's check, or an accepting check from `sign_bytes`.",
         ),
         (
             include_str!("../../../stellar-agent-cli/src/commands/approve/list.rs"),

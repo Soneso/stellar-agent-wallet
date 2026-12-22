@@ -890,11 +890,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
             "ledger_signer",
             [1, 0, 0, 0, 0],
         ),
-        (
-            "common/signer_ceremony.rs",
-            "mainnet_signer",
-            [1, 0, 0, 0, 0],
-        ),
+        ("common/signer_ceremony.rs", "open", [1, 0, 0, 0, 0]),
         (
             "common/signer_ceremony.rs",
             "resolve_deployer_keypair",
@@ -1012,8 +1008,7 @@ const LAZY_KEYRING_SIGNER_SITES: &[(&str, usize, &str)] = &[
     (
         "stellar-agent-cli/common/signer_ceremony.rs",
         1,
-        "the mainnet keyring signer is built after the authorization is minted, so \
-         the seed is read only then",
+        "the mainnet keyring signer reads the seed inside signing after the authorization claim",
     ),
     (
         "stellar-agent-mcp/tools/mpp.rs",

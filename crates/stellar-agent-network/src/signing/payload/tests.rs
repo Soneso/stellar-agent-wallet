@@ -1336,6 +1336,144 @@ async fn raw_payload_domains_keep_ordered_refusals() {
     }
 }
 
+/// Checked-Testnet signing shares the claim and terminal interval checks in both builds.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_testnet_signing_claims_and_checks_intervals() {
+    use crate::mainnet::refusal::AuthorizedPathError;
+    use crate::signing::test_doubles::{CountingSigner, refused_preconditions};
+    for expire_before_signing in [false, true] {
+        {
+            let fixture = checked_testnet::TestnetClassicFixture::new(if expire_before_signing {
+                "checked-classic-expired"
+            } else {
+                "checked-classic-sign"
+            })
+            .await;
+            let auth = fixture.resolve_ordinary().await;
+            let signer = if expire_before_signing {
+                CountingSigner::advancing_clock_before_signing_to(
+                    TESTNET_SIGNER_SEED,
+                    auth.expires_at_ms(),
+                )
+            } else {
+                CountingSigner::new(TESTNET_SIGNER_SEED)
+            };
+            let (capture, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let result = crate::signing::envelope_signing::authorized_signature(
+                fixture.source.envelope_xdr(),
+                &signer,
+                TESTNET_PASSPHRASE,
+                MainnetConsumer::CliPay,
+                &auth,
+            )
+            .await;
+            if expire_before_signing {
+                assert!(matches!(
+                    result,
+                    Err(AuthorizedPathError::Wallet(error))
+                        if error.code() == "network.mainnet_authorization_refused"
+                ));
+                assert_eq!(refused_preconditions(&capture), ["expired"]);
+            } else {
+                assert!(result.is_ok());
+            }
+            assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.sign_calls(), 1);
+            fixture.clock.set(auth.issued_at_ms());
+            let replay = CountingSigner::new(TESTNET_SIGNER_SEED);
+            assert!(matches!(
+                crate::signing::envelope_signing::authorized_signature(
+                    fixture.source.envelope_xdr(),
+                    &replay,
+                    TESTNET_PASSPHRASE,
+                    MainnetConsumer::CliPay,
+                    &auth,
+                )
+                .await,
+                Err(AuthorizedPathError::Refused(P::NotOpen))
+            ));
+            assert_eq!(replay.key_accesses(), 0);
+        }
+        {
+            let fixture = checked_testnet::TestnetSorobanFixture::new(
+                if expire_before_signing {
+                    "checked-soroban-expired"
+                } else {
+                    "checked-soroban-sign"
+                },
+                MainnetConsumer::X402Create,
+                false,
+                checked_testnet::native_testnet_sac(),
+                TESTNET_NONCE,
+            )
+            .await;
+            let auth = fixture.resolve_intent().await;
+            let signer = if expire_before_signing {
+                CountingSigner::advancing_clock_before_signing_to(
+                    TESTNET_SIGNER_SEED,
+                    auth.expires_at_ms(),
+                )
+            } else {
+                CountingSigner::new(TESTNET_SIGNER_SEED)
+            };
+            let wrapper = SorobanAuthPayload::authorized(
+                &fixture.preimage(AuthCredentialsVersion::V1),
+                fixture.consumer,
+                &fixture.agent.public_key(),
+                auth,
+            )
+            .unwrap();
+            let (capture, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let result = wrapper.sign_authorized(&signer).await;
+            if expire_before_signing {
+                assert!(matches!(
+                    result,
+                    Err(AuthorizedPayloadError::Wallet(error))
+                        if error.code() == "network.mainnet_authorization_refused"
+                ));
+                assert_eq!(refused_preconditions(&capture), ["expired"]);
+            } else {
+                assert!(result.is_ok());
+            }
+            assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.sign_calls(), 1);
+        }
+    }
+}
+
+/// Signing depends directly on recovery settlement and the sealed payload boundary.
+#[test]
+fn signing_dependencies_preserve_recovery_and_payload_owners() {
+    let manifest: toml::Value = toml::from_str(include_str!(
+        "../../../../../.github/scripts/consolidation-donors.toml"
+    ))
+    .unwrap();
+    let changes = manifest["change"].as_array().unwrap();
+    for (owner, dependency) in [
+        ("envelope-device-signing", "recovery-settlement-core"),
+        ("envelope-device-signing", "typed-signing-payloads"),
+        ("keyring-payload-signing", "envelope-device-signing"),
+    ] {
+        let change = changes
+            .iter()
+            .find(|row| row["key"].as_str() == Some(owner))
+            .unwrap();
+        assert!(
+            change["depends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key.as_str() == Some(dependency)),
+            "{owner} must depend directly on {dependency}"
+        );
+    }
+}
+
 /// Authorized transaction payload construction hashes under `C::CHAIN`,
 /// retains signer and interval metadata, enforces refusal order, and
 /// avoids clock, signer, and store effects.
@@ -1573,8 +1711,12 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
             assert_eq!(*wrapper.payload.as_bytes(), expected_hash, "{case_label}");
             // The inner payload retains `Some(bound_key)` on testnet in both builds.
             assert_eq!(
-                wrapper.payload.authorized_signer,
-                Some(agent_key),
+                wrapper.payload.binding,
+                Some(AuthorizedTxBinding {
+                    signer: agent_key,
+                    issued_at_ms: wrapper.authorization.issued_at_ms(),
+                    expires_at_ms: wrapper.authorization.expires_at_ms(),
+                }),
                 "{case_label}"
             );
             // Construction leaves the store unchanged.
@@ -2721,7 +2863,6 @@ fn assert_payload_constructors_have_no_signing_primitives() {
                     continue;
                 }
                 let ty_name = impl_type_name(item_impl);
-                let is_mainnet_sign_impl = ty_name.as_deref() == Some("MainnetSorobanAuthPayload");
                 for impl_item in &item_impl.items {
                     if let syn::ImplItem::Fn(method) = impl_item {
                         if has_cfg_test(&method.attrs) {
@@ -2740,10 +2881,11 @@ fn assert_payload_constructors_have_no_signing_primitives() {
                             };
                             scanner.visit_impl_item_fn(method);
                             violations.extend(scanner.hits);
-                        } else if is_mainnet_sign_impl {
-                            let scope = full_name.as_deref().unwrap_or("MainnetSorobanAuthPayload");
+                        } else if full_name.as_deref()
+                            == Some("AuthorizedSorobanAuthPayload::sign_authorized")
+                        {
                             let mut scanner = ForbiddenScanner {
-                                scope,
+                                scope: "AuthorizedSorobanAuthPayload::sign_authorized",
                                 forbidden: direct_crypto_forbidden,
                                 hits: Vec::new(),
                             };
@@ -3672,7 +3814,7 @@ mod authorized {
             &approved(AuthCredentialsVersion::V1),
             MainnetConsumer::X402Create,
             &agent(),
-            case.soroban(),
+            case.minted_soroban(),
         )
         .unwrap();
         let signer = CountingSigner::new(OTHER_SEED);
@@ -3684,6 +3826,23 @@ mod authorized {
         }
         assert_eq!(signer.public_key_calls(), 1);
         assert_eq!(signer.sign_calls(), 0);
+        let f = fixtures::LedgerFixture::new("mismatched-soroban", NOW);
+        let auth = f.mint_soroban(&invocation("transfer"), NONCE, EXPIRATION_LEDGER, 70);
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &approved(AuthCredentialsVersion::V1),
+            MainnetConsumer::X402Create,
+            &agent(),
+            auth,
+        )
+        .unwrap();
+        assert!(matches!(
+            payload.sign(&signer).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::SignerKeyMismatch)
+            ))
+        ));
+        f.assert_claimed_holds(id, 70);
     }
 
     struct ForwardingSigner {
@@ -3876,7 +4035,7 @@ mod authorized {
                 MainnetAuthorizationError::Refused(P::Expired)
             ))
         ));
-        assert_eq!(signer.public_key_calls(), 1);
+        assert_eq!(signer.public_key_calls(), 0);
         assert_eq!(signer.sign_calls(), 0);
     }
 
@@ -3911,7 +4070,7 @@ mod authorized {
                 MainnetAuthorizationError::Refused(P::NotOpen)
             ))
         ));
-        assert_eq!(signer.sign_calls(), 0);
+        assert_eq!(signer.key_accesses(), 0);
     }
 
     #[tokio::test]
@@ -3940,7 +4099,7 @@ mod authorized {
             ))
         ));
         drop(armed);
-        assert_eq!(signer.sign_calls(), 0);
+        assert_eq!(signer.key_accesses(), 0);
         assert!(f.is_open(id));
     }
 
@@ -4230,8 +4389,12 @@ mod authorized {
                 "{version:?}"
             );
             assert_eq!(
-                as_generic.payload.authorized_signer,
-                Some(agent_key),
+                as_generic.payload.binding,
+                Some(AuthorizedTxBinding {
+                    signer: agent_key,
+                    issued_at_ms: as_generic.authorization.issued_at_ms(),
+                    expires_at_ms: as_generic.authorization.expires_at_ms(),
+                }),
                 "{version:?}"
             );
 

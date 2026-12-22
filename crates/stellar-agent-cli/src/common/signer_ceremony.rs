@@ -538,12 +538,11 @@ impl MainnetSignerChoice {
 
 /// A mainnet signer, constructed after the authorization is minted.
 ///
-/// `handle_failure` is set for the keyring choice only: it records whether
-/// the lazy keyring handle returned an error from a signing call, the one
-/// refusal of the authorized attach that means the signer was unavailable.
+/// `unavailable` records a keyring handle failure or a deferred Ledger opening
+/// failure. A device refusal during signing does not set it.
 pub(super) struct MainnetSigner {
     signer: Box<dyn Signer + Send + Sync>,
-    handle_failure: Option<Arc<AtomicBool>>,
+    unavailable: Arc<AtomicBool>,
 }
 
 impl MainnetSigner {
@@ -553,29 +552,25 @@ impl MainnetSigner {
         self.signer.as_ref()
     }
 
-    /// Whether the keyring handle returned an error; `false` for the Ledger.
+    /// Whether the lazy keyring handle or deferred Ledger opening failed.
     #[must_use]
     pub(super) fn handle_failed(&self) -> bool {
-        self.handle_failure
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        self.unavailable.load(Ordering::SeqCst)
     }
 }
 
 /// Constructs the signer `choice` names for the enrolled Agent or FeePayer identity.
 ///
 /// Runs after the authorization is minted. The source must first match the
-/// enrolled evidence. The Ledger is then opened and its key compared with
-/// `source`. The keyring seed is not read here: it is read
-/// inside the signing call, after the authorized attach checked the
-/// authorization.
+/// enrolled evidence. Construction and public-key reporting use that evidence.
+/// The Ledger opens and verifies its key, or the keyring reads its seed, inside
+/// the signing call after the authorized attach claims the authorization.
 ///
 /// # Errors
 ///
 /// Refuses a malformed source address or a source that differs from the enrolled
 /// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
-/// Also returns device errors and `auth.signer_key_mismatch` for the Ledger,
-/// and the refusal of [`lazy_signer_from_keyring`] for the keyring.
+/// Also returns the refusal of [`lazy_signer_from_keyring`] for the keyring.
 pub(super) async fn mainnet_signer(
     profile_name: &str,
     choice: &MainnetSignerChoice,
@@ -606,10 +601,18 @@ pub(super) async fn mainnet_signer(
     #[cfg(test)]
     MAINNET_SIGNERS.with(|count| count.set(count.get() + 1));
     match choice {
-        MainnetSignerChoice::Ledger { account_index } => Ok(MainnetSigner {
-            signer: ledger_signer(*account_index, source, source_flag).await?,
-            handle_failure: None,
-        }),
+        MainnetSignerChoice::Ledger { account_index } => {
+            let unavailable = Arc::new(AtomicBool::new(false));
+            Ok(MainnetSigner {
+                signer: Box::new(LazyLedgerSigner {
+                    account_index: *account_index,
+                    public_key: key,
+                    source_flag,
+                    unavailable: Arc::clone(&unavailable),
+                }),
+                unavailable,
+            })
+        }
         MainnetSignerChoice::Keyring => {
             let handle = lazy_signer_from_keyring(enrolled.seed_entry(), source)?;
             let failed = Arc::new(AtomicBool::new(false));
@@ -618,9 +621,72 @@ pub(super) async fn mainnet_signer(
                     handle,
                     failed: Arc::clone(&failed),
                 }),
-                handle_failure: Some(failed),
+                unavailable: failed,
             })
         }
+    }
+}
+
+/// Opens and verifies the enrolled Ledger only when asked to sign.
+struct LazyLedgerSigner {
+    account_index: u32,
+    public_key: stellar_strkey::ed25519::PublicKey,
+    source_flag: &'static str,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl LazyLedgerSigner {
+    async fn open(&self) -> Result<Box<dyn Signer + Send + Sync>, WalletError> {
+        ledger_signer(
+            self.account_index,
+            &self.public_key.to_string(),
+            self.source_flag,
+        )
+        .await
+        .inspect_err(|_| self.unavailable.store(true, Ordering::SeqCst))
+    }
+}
+
+#[async_trait::async_trait]
+impl Signer for LazyLedgerSigner {
+    async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+        self.open().await?.sign_tx_payload(payload).await
+    }
+
+    async fn sign_auth_digest(
+        &self,
+        digest: &SmartAccountAuthDigest,
+    ) -> Result<[u8; 64], WalletError> {
+        self.open().await?.sign_auth_digest(digest).await
+    }
+
+    async fn sign_soroban_address_auth_payload(
+        &self,
+        payload: &SorobanAuthPayload,
+    ) -> Result<[u8; 64], WalletError> {
+        self.open()
+            .await?
+            .sign_soroban_address_auth_payload(payload)
+            .await
+    }
+
+    async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError> {
+        self.open().await?.sign_message(payload).await
+    }
+
+    async fn sign_webauthn_assertion(
+        &self,
+        _digest: &SmartAccountAuthDigest,
+        _credential_id: &[u8],
+    ) -> Result<WebAuthnAssertion, WalletError> {
+        Err(WalletError::Auth(AuthError::SignerKindMismatch {
+            signer_kind: "hardware",
+            requested_primitive: "sign_webauthn_assertion",
+        }))
+    }
+
+    async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+        Ok(self.public_key)
     }
 }
 
@@ -639,8 +705,14 @@ async fn ledger_signer(
         ))
     };
     #[cfg(test)]
-    let (public_key, signer) = match LEDGER_SIGNER_FACTORY.with(|slot| slot.borrow().clone()) {
-        Some(factory) => factory(account_index, source)?,
+    let injected = LEDGER_SIGNER_FACTORY.with(|slot| {
+        slot.borrow()
+            .clone()
+            .map(|factory| factory(account_index, source))
+    });
+    #[cfg(test)]
+    let (public_key, signer) = match injected {
+        Some(result) => result?,
         None => device.await?,
     };
     #[cfg(not(test))]
@@ -652,8 +724,9 @@ async fn ledger_signer(
 /// The lazy keyring handle of the enrolled agent seed, recording whether a
 /// delegated call returned an error.
 ///
-/// The handle loads the seed inside its first signing call, so an error it
-/// returns there means the seed was unavailable.
+/// The handle loads the seed inside its signing call. An error it returns there
+/// means that the seed was unavailable, that its key did not match, or that the
+/// authorization was outside its interval before or after the seed was read.
 struct KeyringHandleSigner {
     handle: KeyringSignHandle,
     failed: Arc<AtomicBool>,
@@ -1919,7 +1992,8 @@ mod tests {
                     assert_eq!(calls.get(), factories);
                     assert_eq!(signer_resolutions_on_this_thread(), before);
                 }
-                mainnet_signer(
+                let before = calls.get();
+                let signer = mainnet_signer(
                     "enrolled",
                     &choice,
                     &proof,
@@ -1928,6 +2002,18 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                assert_eq!(calls.get(), before);
+                assert_eq!(signer.signer().public_key().await.unwrap(), key);
+                assert_eq!(calls.get(), before);
+                if matches!(choice, MainnetSignerChoice::Ledger { .. }) {
+                    signer
+                        .signer()
+                        .sign_message(&MessagePayload::sep53(b"lazy-ledger"))
+                        .await
+                        .unwrap();
+                    assert_eq!(calls.get(), before + 1);
+                    assert!(!signer.handle_failed());
+                }
             }
         }
         assert_eq!(calls.get(), 2);

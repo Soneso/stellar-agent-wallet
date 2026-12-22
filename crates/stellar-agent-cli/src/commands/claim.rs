@@ -46,9 +46,9 @@
 //! run signs with policy authority and no passkey ceremony. An
 //! `approval_above` escalation or a `require_approval` rule runs the passkey
 //! ceremony, which records consent from an approval credential in the signed
-//! policy. The seed is read and the Ledger opened only after
-//! the authorization is minted, and the submit layer checks the endpoint and
-//! passphrase again.
+//! policy. The seed is read and the Ledger opened only after the wallet claims
+//! the authorization, and the submit layer checks the endpoint and passphrase
+//! again.
 //!
 //! # Endpoint identity
 //!
@@ -7103,10 +7103,7 @@ pub(crate) mod tests {
                 !prompt.contains("not known to the wallet before the claim"),
                 "{prompt}"
             );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
@@ -7321,10 +7318,10 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "simulation.divergence").await;
         }
 
-        /// Ledger order: the device is opened after the mint.
+        /// Ledger opening follows the durable claim.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
-        async fn the_ledger_is_opened_after_the_mint() {
+        async fn the_ledger_is_opened_after_the_claim() {
             let fixture = spec("mainnet-claim-ledger-order").build().await;
             let open = Rc::new(std::cell::RefCell::new(Vec::new()));
             let seen = Rc::clone(&open);
@@ -7344,14 +7341,12 @@ pub(crate) mod tests {
             assert_eq!(run.code, 0, "{}", run.envelope);
             let open = open.borrow();
             assert_eq!(open[0].len(), 1);
+            assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
                 stellar_agent_network::mainnet::MainnetConsumer::CliClaim
             );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
 
         /// Sizing: a claim rule whose one window criterion is a rate limit

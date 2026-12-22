@@ -327,7 +327,7 @@ enum PipelineStep {
     SignerConstruction,
     /// The authorized attach.
     Attach {
-        /// Whether the lazy keyring handle returned the error.
+        /// Whether the lazy keyring handle or deferred Ledger opening failed.
         handle_failed: bool,
     },
     /// The authorized submit.
@@ -340,11 +340,12 @@ enum PipelineStep {
 /// The render stage and the invalidation stage of a refusal at `step`.
 ///
 /// The steps before the mint invalidate nothing. A refused operation
-/// attempt means signing was refused. A failure of the signer constructor,
-/// or of the keyring handle inside the attach, means the signer was
-/// unavailable; every other attach refusal means signing was refused. A
-/// submit refusal before the pre-send hook is the submit gate's, and one
-/// inside it the hook's. No stage is derived from an error code.
+/// attempt means signing was refused. Signer construction prepares a lazy
+/// handle; the attach claims authority before key access or Ledger opening.
+/// A failure of construction, the keyring handle, or deferred Ledger opening
+/// means the signer was unavailable; every other attach refusal means signing
+/// was refused. A submit refusal before the pre-send hook is the submit gate's,
+/// and one inside it the hook's. No stage is derived from an error code.
 #[must_use]
 fn refusal_stage(step: PipelineStep) -> (RenderStage, Option<InvalidationStage>) {
     match step {
@@ -744,11 +745,12 @@ async fn authorize_and_submit_inner(
             return Err(envelope);
         }
     };
-    // The oracle bound read follows the last refusal before signing and
-    // reuses the post-consent readiness report (from the canonical rebuild or
-    // the fresh envelope post-consent check), so the primary sees no added
-    // request. Its deadline leaves the authorization most of its lifetime. A
-    // failed or late oracle read stores no oracle bound and changes no outcome.
+    // The oracle bound read runs before the claim and the Ledger opening, which
+    // can both still refuse, and reuses the post-consent readiness report (from
+    // the canonical rebuild or the fresh envelope post-consent check), so the
+    // primary sees no added request. Its deadline leaves the authorization most
+    // of its lifetime. A failed or late oracle read stores no oracle bound and
+    // changes no outcome.
     let observation = stellar_agent_network::policy_state::submission_observation(
         oracle.as_ref(),
         &post_consent_report,

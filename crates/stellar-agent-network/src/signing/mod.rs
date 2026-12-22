@@ -129,6 +129,9 @@ pub trait Signer: Send + Sync {
     ///   (`HardwareUserRefused`).
     /// - [`WalletError::WalletState`][]: device not found, wrong app, timeout,
     ///   or blind signing disabled.
+    /// - [`WalletError::Network`][]: an authorized payload is bound to another
+    ///   signer key or outside its validity interval
+    ///   (`network.mainnet_authorization_refused`).
     /// - [`WalletError::Protocol`][]: XDR or decoding failure in the signing
     ///   payload construction path.
     /// - [`WalletError::Internal`][]: BIP-32 path encoding failure or other
@@ -201,9 +204,9 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Same variants as [`Signer::sign_tx_payload`], plus
+    /// Same variants as [`Signer::sign_tx_payload`], including
     /// `network.mainnet_authorization_refused` for an authorized binding to
-    /// another signer key.
+    /// another signer key or outside its validity interval.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,

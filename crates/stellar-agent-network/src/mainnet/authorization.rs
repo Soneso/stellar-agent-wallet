@@ -1178,6 +1178,11 @@ impl<R: FeeBumpRole> use_sealed::Observable for FeeBump<R> {
 }
 
 impl<C: CheckedChain, U: AuthorizationUse> Authorization<C, U> {
+    /// The issue time in Unix milliseconds.
+    pub(crate) fn issued_at_ms(&self) -> u64 {
+        self.header.issued_at_ms
+    }
+
     /// The authorization's ledger identity.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
@@ -1430,11 +1435,6 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         &self,
     ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
         &self.payload.entries
-    }
-
-    /// The issue time in Unix milliseconds.
-    pub(crate) fn issued_at_ms(&self) -> u64 {
-        self.header.issued_at_ms
     }
 
     pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
