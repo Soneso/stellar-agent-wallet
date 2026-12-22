@@ -5620,8 +5620,10 @@ impl<'a> OperationRecorder<'a> {
 
     /// Moves an operation along one edge of the state table and commits the
     /// attempt's outcome, its evidence and the release rows of an unexposed
-    /// end. `Sending` reaches `SentOutcomeUnknown` and `PayloadReleased` only
-    /// with the attempt's committed exposure. `Cancelled` takes the
+    /// end. An exposed `Sending` attempt that ends as `NotSent` gets its
+    /// release row too when `evidence.send_never_started` is set; the caller
+    /// is trusted for that claim. `Sending` reaches `SentOutcomeUnknown` and
+    /// `PayloadReleased` only with the attempt's committed exposure. `Cancelled` takes the
     /// operator's [`ClearForm`] in `evidence.clear` and writes the last
     /// exposed attempt's `unknown` release row in the same commit. A repeated
     /// transition to the current state of the same attempt returns the

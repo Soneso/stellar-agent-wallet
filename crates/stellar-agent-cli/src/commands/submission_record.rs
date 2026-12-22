@@ -199,7 +199,6 @@ pub(super) fn build_recorder(
             nonce_id: None,
             now_ms: record.now_ms,
             provenance: None,
-            operation: None,
             pre_exposure_ledger: None,
             observation: None,
         },

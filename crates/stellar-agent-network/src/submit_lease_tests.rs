@@ -22,7 +22,8 @@ use crate::CheckedWriteContext;
 use crate::mainnet::resolve::final_tests::{ClassicCase, audit, checked};
 use crate::mainnet::resolve::{resolve_canonical_tx_sign, resolve_tx_sign};
 use crate::mainnet::restriction::ToolsetRestriction;
-use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
+use crate::operation_entry::{begin_canonical_attempt, begin_classic_attempt, next_attempt_link};
+use crate::policy_state::{BusinessId, LookupOutcome, OperationRecorder};
 use crate::submission_record::WalletSubmissionRecorder;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -602,30 +603,57 @@ impl SubmissionRecorder for Probing<'_> {
     }
 }
 
-/// The probing wallet recorder of `case` for `auth`, under `operation`.
+/// Begins the attempt of the consented operation of `case`, which its
+/// authorization is linked to. Policy authority links none.
+fn begin_approved<C: CheckedChain>(case: &ClassicCase<C>) {
+    let Some(approval) = &case.approval else {
+        return;
+    };
+    let writer = audit(&case.f).writer().clone();
+    let looked_up = OperationRecorder::new(
+        &case.store,
+        case.f.profile(),
+        &mut *writer.lock().unwrap(),
+        "lease-approved",
+    )
+    .lookup(&BusinessId::parse(&approval.nonce).unwrap())
+    .unwrap();
+    let Some(LookupOutcome::Resumable(handle)) = looked_up else {
+        panic!("the consented operation is resumable: {looked_up:?}")
+    };
+    begin_classic_attempt(
+        &case.store,
+        case.f.profile(),
+        &writer,
+        "lease-approved",
+        &handle,
+        &case.rebuilt.unsigned_envelope_b64,
+    )
+    .unwrap();
+}
+
+/// The probing wallet recorder of `case` for `auth`.
 fn recorder<'a, C: CheckedChain>(
     case: &'a ClassicCase<C>,
     auth: &Authorization<C, TransactionUse>,
     writers: &Arc<Writers>,
-    operation: Option<crate::OperationAttempt>,
 ) -> Probing<'a> {
     Probing {
-        inner: WalletSubmissionRecorder::new(
+        inner: WalletSubmissionRecorder::new_authorized(
             case.f.profile(),
             case.f.name(),
             "stellar_pay",
             Some(C::CHAIN.to_string()),
             stellar_agent_core::audit_log::PolicyDecision::Allow,
             vec![],
-            auth.entries().to_vec(),
+            auth,
             receipts(case),
             case.store.clone(),
             Some(audit(&case.f).writer().clone()),
             None,
             "submission",
             case.now,
-        )
-        .with_operation(operation),
+        ),
         writers: Arc::clone(writers),
         outcomes: Mutex::new(Vec::new()),
         consumptions: AtomicUsize::new(0),
@@ -962,7 +990,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
             .or_else(|| case.approval.as_ref().map(|approval| approval.operation));
         let mut request = case.request_with(&authority, operation);
         request.restriction = Some(ToolsetRestriction::new(Box::new(lease)));
-        let (auth, attempt) = if let Some(handle) = &handle {
+        let auth = if let Some(handle) = &handle {
             let pending = resolve_canonical_tx_sign(request).await.unwrap();
             assert_eq!(
                 pending.request().bindings.restriction,
@@ -975,7 +1003,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
                 "{what}"
             );
             writers.attempt("resolved");
-            let (attempt, auth) = begin_canonical_attempt(
+            let (_, auth) = begin_canonical_attempt(
                 &audit(&case.f).writer().clone(),
                 "lease-checked",
                 handle,
@@ -985,11 +1013,12 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
             .unwrap();
             writers.attempt("begun");
             stages.push("begun");
-            (auth, Some(attempt))
+            auth
         } else {
             let auth = resolve_tx_sign(request).await.unwrap();
             writers.attempt("resolved");
-            (auth, None)
+            begin_approved(&case);
+            auth
         };
         if let Some(approval) = &case.approval {
             assert!(
@@ -1016,7 +1045,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
             .expect("the authorization owns the restriction");
         assert_eq!(Held::of(owned.facts()), held, "{what}");
         assert!(auth.header.expires_at_ms <= held.end_ms, "{what}");
-        let rec = recorder(&case, &auth, &writers, attempt);
+        let rec = recorder(&case, &auth, &writers);
         answers(
             &case,
             &writers,
@@ -1298,7 +1327,7 @@ pub(crate) async fn outcome_lease_cases<C: CheckedChain>(
         request.restriction = Some(restriction);
         let auth = resolve_tx_sign(request).await.unwrap();
         let writers = Writers::new(test, &toolset, &scope);
-        let mut rec = recorder(&case, &auth, &writers, None);
+        let mut rec = recorder(&case, &auth, &writers);
         rec.pause_after_inner = true;
         answers(
             &case,
@@ -1440,7 +1469,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     let (case, _toolset, writers, auth, drops) =
         counted_case(test, context_for, Some(now + 40_000)).await;
     assert!(auth.header.expires_at_ms <= now + 40_000);
-    let rec = recorder(&case, &auth, &writers, None);
+    let rec = recorder(&case, &auth, &writers);
     let envelope = signed(&case).await;
     let clock = crate::clock::set_now_ms_for_test(now + 40_000);
     let error = submit(
@@ -1459,7 +1488,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
 
     // A persistence refusal of the record.
     let (case, _toolset, writers, auth, drops) = counted_case(test, context_for, None).await;
-    let mut rec = recorder(&case, &auth, &writers, None);
+    let mut rec = recorder(&case, &auth, &writers);
     rec.refuse = true;
     let envelope = signed(&case).await;
     let error = submit(
@@ -1478,7 +1507,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     // A consumption proof naming another envelope: the outcome report runs
     // under the lease and nothing is sent.
     let (case, _toolset, writers, auth, drops) = counted_case(test, context_for, None).await;
-    let mut rec = recorder(&case, &auth, &writers, None);
+    let mut rec = recorder(&case, &auth, &writers);
     rec.tamper = true;
     let envelope = signed(&case).await;
     let error = submit(
@@ -1510,7 +1539,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     let max_time_ms = case.rebuilt.max_time_s * 1000;
     let send_by_ms = max_time_ms - crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS * 1000;
     assert!(send_by_ms - 1_000 < auth.header.expires_at_ms);
-    let mut rec = recorder(&case, &auth, &writers, None);
+    let mut rec = recorder(&case, &auth, &writers);
     rec.after_consume = Duration::from_millis(1_500);
     let envelope = signed(&case).await;
     let clock = crate::clock::set_now_ms_for_test(send_by_ms - 1_000);
@@ -1551,7 +1580,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
         "outcome-tail",
     ] {
         let (case, _toolset, writers, auth, drops) = counted_case(test, context_for, None).await;
-        let mut rec = recorder(&case, &auth, &writers, None);
+        let mut rec = recorder(&case, &auth, &writers);
         rec.pause_outcome = stage == "outcome-entry";
         rec.pause_after_inner = stage == "outcome-tail";
         let pre_send = matches!(stage, "pre-send-identity" | "pre-send-signer");
@@ -1899,7 +1928,8 @@ pub(crate) async fn approval_lease_cases<C: CheckedChain>(
         }
         let writers = Writers::new(test, &toolset, &scope);
         let at_outcome = Arc::new(Mutex::new(Vec::new()));
-        let mut rec = recorder(&case, &auth, &writers, None);
+        begin_approved(&case);
+        let mut rec = recorder(&case, &auth, &writers);
         rec.pause_after_inner = true;
         if approved {
             rec.inner = rec

@@ -29,6 +29,7 @@ landed = [
   "consolidation-prefix-ci",
   "enrollment-signer-ceremony",
   "envelope-device-signing",
+  "execution-approval-wrapper-removal",
   "execution-completion-core",
   "exposure-accounting",
   "feature-independent-policy-verification",
@@ -190,7 +191,7 @@ change = [
   {key = "trustline-cli-composition", depends = ["clawback-consent-coordination", "pay-mcp-commit-adapter", "trace-parity-matrix"], change = "Compose the CLI trustline command on the shared execution."},
   {key = "trustline-mcp-prepare-composition", depends = ["trustline-cli-composition", "mcp-classic-prepare-dispatch"], change = "Compose the MCP trustline prepare on the shared steps."},
   {key = "trustline-mcp-commit-composition", depends = ["trustline-mcp-prepare-composition", "mcp-classic-commit-freshness"], change = "Compose the MCP trustline commit on the shared execution and migrate the last classic canonical caller."},
-  {key = "x402-authenticated-composition", depends = ["x402-required-identity-interface"], change = "Compose the remaining authenticated x402 flow on the shared payment execution with the required identity gate on every route."},
+  {key = "x402-authenticated-composition", depends = ["x402-required-identity-interface"], change = "Compose the remaining authenticated x402 flow on the shared payment execution with the required identity gate on every route and remove `mainnet_x402_payment`."},
   {key = "vault-deposit-composition", depends = ["vault-execution-bounds"], change = "Compose the vault deposit on the shared vault execution."},
   {key = "vault-withdrawal-composition", depends = ["vault-deposit-composition"], change = "Compose the vault withdrawal on the shared vault execution."},
   {key = "dex-trade-composition", depends = ["dex-execution-checks"], change = "Compose the DEX trade context and preview on the shared execution."},
@@ -198,7 +199,7 @@ change = [
   {key = "balance-fee-composition", depends = ["balance-fee-validation"], change = "Compose the balance and fee-statistics commands on the shared read steps."},
   {key = "intent-status-read-adapters", depends = ["receipt-status-projection", "local-consent-admission", "status-receipt-selection", "policy-dispatch-snapshot", "rule-read-source"], change = "Turn the intent, status and read commands into adapters over the shared projection and read steps."},
   {key = "canonical-commit-helper-removal", depends = ["pay-mcp-commit-adapter", "create-account-mcp-composition", "claim-mcp-composition", "trustline-mcp-commit-composition"], change = "Delete the classic canonical commit helper once its four callers have migrated."},
-  {key = "execution-approval-wrapper-removal", depends = ["x402-authenticated-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "canonical-commit-helper-removal"], change = "Delete the execution and approval wrappers that have no caller left."},
+  {key = "execution-approval-wrapper-removal", depends = ["execution-completion-core", "recorder-execution-binding", "approval-winner-validation"], change = "Delete the execution and approval wrappers that have no caller left."},
   {key = "adapter-removal-donor-closure", depends = ["classic-execution-core", "pay-cli-staged-composition", "pay-mcp-prepare-composition", "pay-mcp-commit-adapter", "receipt-status-projection", "create-account-cli-composition", "create-account-mcp-composition", "claim-cli-full-composition", "claim-cli-staged-composition", "claim-mcp-composition", "trustline-cli-composition", "trustline-mcp-prepare-composition", "trustline-mcp-commit-composition", "x402-authenticated-composition", "vault-deposit-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "balance-fee-composition", "intent-status-read-adapters", "canonical-commit-helper-removal", "execution-approval-wrapper-removal"], change = "Remove the remaining unused adapters and close every donor row."},
   {key = "process-hardening-shared", depends = [], change = "Share the process flag syscall through the MCP entry owner."},
   {key = "hex-parsing-shared", depends = [], change = "Reuse core hex decoding and lowercase validation in the token and pin consumers."},
@@ -544,7 +545,7 @@ reason = "Unique precondition and error vocabulary and contextual wire codes."
 key = "cli-mainnet-write-orchestration"
 summary = "CLI mainnet-write orchestration from MainnetWriteRequest through authorize_and_submit."
 owner = "execution-completion-core"
-deletes = "execution-approval-wrapper-removal"
+deletes = "trustline-cli-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/common/mainnet_write.rs:251-853"]
 symbols = ["MainnetWriteRequest", "authorize_and_submit"]
@@ -557,7 +558,7 @@ absent = ["attach_signature_authorized", "submit_authorized_transaction_and_wait
 key = "mcp-authenticated-x402-flow"
 summary = "The MCP authenticated-x402 dual flow."
 owner = "x402-required-identity-interface"
-deletes = "execution-approval-wrapper-removal"
+deletes = "x402-authenticated-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1038-1463"]
 symbols = ["mainnet_authenticated_payment"]
@@ -790,7 +791,7 @@ reason = "The public status and reconciliation facade. transaction_status, trans
 key = "mcp-x402-create-flow"
 summary = "The MCP x402-create dual flow."
 owner = "mcp-x402-create-execution"
-deletes = "execution-approval-wrapper-removal"
+deletes = "x402-authenticated-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:662-998"]
 symbols = ["mainnet_x402_payment"]
@@ -829,13 +830,13 @@ reason = "The convenience APIs builder_mainnet and builder_testnet."
 key = "cli-surface-glue"
 summary = "The CLI policy, recorder, status, business-entry and approve glue."
 owner = "policy-views-floors"
-deletes = "execution-approval-wrapper-removal"
+deletes = "trustline-cli-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/common/business_entry.rs:265-317", "crates/stellar-agent-cli/src/common/business_entry.rs:319-364", "crates/stellar-agent-cli/src/common/business_entry.rs:366-414"]
 symbols = ["operation_step", "approval_step", "with_accounting_audit", "classic_start", "bind_envelope"]
 scope = ["crates/stellar-agent-cli/src/common/business_entry.rs"]
 absent = ["fn operation_step", "fn approval_step", "fn with_accounting_audit", "fn classic_start", "fn bind_envelope"]
-reason = "execution-approval-wrapper-removal removes these orchestration bodies after their consumers migrate. Operator transport and rendering beginning at baseline line 420 remain. Policy dispatch, recorder, status and approve donors retain their existing owners; this row reserves only business_entry orchestration."
+reason = "trustline-cli-composition removes these orchestration bodies after their consumers migrate. Operator transport and rendering beginning at baseline line 420 remain. Policy dispatch, recorder, status and approve donors retain their existing owners; this row reserves only business_entry orchestration."
 
 [[donor]]
 key = "payment-orchestration"
@@ -1253,7 +1254,7 @@ reason = "One acquisition owner with the explicit synthesized-profile exception.
 key = "recorder-recovery-adapters"
 summary = "Common recorder and recovery adapters on both surfaces."
 owner = "pre-send-recorder-core"
-deletes = "execution-approval-wrapper-removal"
+deletes = "adapter-removal-donor-closure"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/submission_record.rs:1-741", "crates/stellar-agent-mcp/src/tools/submission_record.rs:1-236", "crates/stellar-agent-mcp/src/tools/submission_record.rs:264-788"]
 symbols = []
@@ -1338,7 +1339,7 @@ reason = "The original durable-approval-reuse donor reserves the baseline claims
 key = "policy-dispatch-adapters"
 summary = "Policy dispatch adapters on both surfaces."
 owner = "policy-views-floors"
-deletes = "execution-approval-wrapper-removal"
+deletes = "adapter-removal-donor-closure"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/policy_engine.rs:1-1310", "crates/stellar-agent-mcp/src/tools/common.rs:1-4615"]
 symbols = ["read_floor_source", "classic_floor_source_requesting"]
@@ -1347,7 +1348,7 @@ single = "read_classic_floor"
 retain = ["fn read_floor_source"]
 delegates_to = "read_classic_floor"
 sequences = [["floor_rule_matches", "FloorSource::read_requesting"]]
-reason = "Classic selection and observed acquisition delegate to read_classic_floor; registry_walk pins the MCP delegate. Contextual rendering remains. policy-dispatch-snapshot owns snapshot/evaluation sequencing and must add its own row referencing these reservations without overlapping baseline spans or symbols. execution-approval-wrapper-removal owns final wrapper deletion. The x402 payer read remains assigned to mcp-x402-create-execution."
+reason = "Classic selection and observed acquisition delegate to read_classic_floor; registry_walk pins the MCP delegate. Contextual rendering remains. policy-dispatch-snapshot owns snapshot/evaluation sequencing and must add its own row referencing these reservations without overlapping baseline spans or symbols. adapter-removal-donor-closure owns final wrapper deletion. The x402 payer read remains assigned to mcp-x402-create-execution."
 
 [[donor]]
 key = "unpaired-protocol-operations"

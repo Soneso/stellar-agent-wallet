@@ -649,20 +649,20 @@ async fn authorize_and_submit_inner(
     // nothing. A canonical record's mint, approval consumption and attempt
     // commit together, so a refused begin leaves no authorization to
     // invalidate.
-    let (auth, attempt) = match &canonical {
+    let auth = match &canonical {
         Some((handle, _)) => {
             let pending = resolve_canonical_tx_sign(request)
                 .await
                 .map_err(resolver_refused)?;
-            let (attempt, auth) = begin_canonical_attempt(
+            begin_canonical_attempt(
                 &prepared.audit,
                 &prepared.request_id,
                 handle,
                 unsigned_xdr,
                 pending,
             )
-            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, None))?;
-            (auth, Some(attempt))
+            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, None))?
+            .1
         }
         None => {
             let auth = resolve_tx_sign(request).await.map_err(resolver_refused)?;
@@ -671,7 +671,7 @@ async fn authorize_and_submit_inner(
                 context,
                 id: auth.id(),
             };
-            let attempt = begin_classic_attempt(
+            begin_classic_attempt(
                 &window_store,
                 profile,
                 &prepared.audit,
@@ -680,7 +680,7 @@ async fn authorize_and_submit_inner(
                 unsigned_xdr,
             )
             .map_err(|e| refused(PipelineStep::Attempt, &e, verb, Some(&minted)))?;
-            (auth, Some(attempt))
+            auth
         }
     };
     let minted = Minted {
@@ -692,7 +692,7 @@ async fn authorize_and_submit_inner(
         Ok(signer) => signer,
         Err(e) => {
             let envelope = refused(PipelineStep::SignerConstruction, &e, verb, Some(&minted));
-            let recorder = prepared.bind_authorized(&auth, attempt, Default::default());
+            let recorder = prepared.bind_authorized(&auth, Default::default());
             record_bound_recorder(&recorder);
             recorder.end_refused_attempt(e.code());
             return Err(envelope);
@@ -710,7 +710,7 @@ async fn authorize_and_submit_inner(
         stellar_agent_network::policy_state::recovery::bound_read_deadline(&auth),
     )
     .await;
-    let recorder = prepared.bind_authorized(&auth, attempt, observation);
+    let recorder = prepared.bind_authorized(&auth, observation);
     record_bound_recorder(&recorder);
     let signer_kind = choice.submission_kind();
     record_submission_kind(signer_kind);

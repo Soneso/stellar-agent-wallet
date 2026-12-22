@@ -16,7 +16,6 @@ use stellar_agent_core::error::{SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::policy::{PolicyEngine, ToolDescriptor};
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
     checked_sizing, open_receipts,
@@ -124,7 +123,6 @@ pub(super) fn build_recorder<'a>(
             nonce_id: record.nonce_id,
             now_ms: record.now_ms,
             provenance: None,
-            operation: None,
             pre_exposure_ledger: None,
             observation: None,
         },
@@ -194,76 +192,6 @@ fn approval_binding(record: &CommitRecord<'_>) -> Result<Option<ApprovalTombston
     Ok(approval)
 }
 
-/// The tombstone a mainnet submission under `authority` owes: the verified
-/// approval nonce under `Approval`, and none under `Policy`.
-///
-/// # Errors
-///
-/// `submission.record_unavailable` for an approval without a store.
-fn authority_tombstone(
-    record: &CommitRecord<'_>,
-    authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
-) -> Result<Option<ApprovalTombstone>, WalletError> {
-    use stellar_agent_network::mainnet::authority::MainnetAuthority;
-    let MainnetAuthority::Approval(witness) = authority else {
-        return Ok(None);
-    };
-    let Some(store_dir) = record.approval_dir.clone() else {
-        return Err(WalletError::Submission(
-            SubmissionError::RecordUnavailable {
-                detail: "the approved submission has no approval store".to_owned(),
-            },
-        ));
-    };
-    Ok(Some(ApprovalTombstone {
-        store_dir,
-        profile_name: record.profile_name.clone(),
-        approval_nonce: witness.witness().nonce().to_owned(),
-    }))
-}
-
-/// Prepares the recorder of a guarded submission before its authorization is
-/// minted. The caller sets the witness, sequence floor and restriction.
-fn prepare_authorized_recorder<'a>(
-    record: CommitRecord<'a>,
-    window: PersistedWindowStore,
-    authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
-) -> Result<PreparedRecorder<'a>, WalletError> {
-    let tombstone = authority_tombstone(&record, authority)?;
-    profile_bound_descriptor(record.registry, record.profile, record.tool).ok_or_else(|| {
-        WalletError::Submission(SubmissionError::RecordUnavailable {
-            detail: format!("the submission tool {} has no registry entry", record.tool),
-        })
-    })?;
-    let receipts = open_receipts(&record.profile_name)?;
-    window
-        .load_into(
-            &record.profile_name,
-            record.profile,
-            &stellar_agent_core::policy::v1::PolicyStateStore::new(),
-        )
-        .map_err(|error| window_open_error(&error))?;
-    Ok(PreparedRecorder {
-        profile: record.profile,
-        profile_name: record.profile_name,
-        tool: record.tool,
-        chain_id: record.chain_id,
-        policy_decision: record.policy_decision,
-        legs: record.legs,
-        provenance: record.provenance,
-        nonce_id: record.nonce_id,
-        now_ms: record.now_ms,
-        receipts,
-        window,
-        audit: record.audit,
-        request_id: uuid::Uuid::new_v4().to_string(),
-        witness: None,
-        tombstone,
-        sequence_floor: None,
-        deferred_approval: false,
-    })
-}
-
 /// The refusal of a window store that cannot be hydrated: a chain or
 /// total-budget epoch refusal keeps its own code, and every other failure is
 /// `submission.record_unavailable`.
@@ -323,6 +251,7 @@ pub(super) async fn sign_and_submit_classic(
     restriction: Option<stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
 ) -> Result<stellar_agent_network::submit::SubmissionResult, CallToolResult> {
     use stellar_agent_network::{
+        mainnet::authority::MainnetAuthority,
         signing::envelope_signing::attach_signature,
         submit::{SubmissionSignerKind, submit_transaction_and_wait},
     };
@@ -370,15 +299,55 @@ pub(super) async fn sign_and_submit_classic(
         // The recorder follows the checked context that mints the authorization.
         let profile = guard.context.profile();
         let timeout = profile.submit_timeout();
-        let mut prepared = prepare_authorized_recorder(
-            CommitRecord { profile, ..record },
-            server.window_store.clone(),
-            authority,
-        )
-        .map_err(render)?;
-        prepared.witness = witness;
-        prepared.sequence_floor = floor;
-        prepared.deferred_approval = restricted;
+        let unrecorded = |detail| {
+            render(WalletError::Submission(
+                SubmissionError::RecordUnavailable { detail },
+            ))
+        };
+        // The verified approval is spent; policy authority owes no tombstone.
+        let tombstone = match authority {
+            MainnetAuthority::Approval(approval) => Some(ApprovalTombstone {
+                store_dir: record.approval_dir.ok_or_else(|| {
+                    unrecorded("the approved submission has no approval store".to_owned())
+                })?,
+                profile_name: record.profile_name.clone(),
+                approval_nonce: approval.witness().nonce().to_owned(),
+            }),
+            MainnetAuthority::Policy(_) => None,
+        };
+        profile_bound_descriptor(record.registry, profile, record.tool).ok_or_else(|| {
+            unrecorded(format!(
+                "the submission tool {} has no registry entry",
+                record.tool
+            ))
+        })?;
+        let receipts = open_receipts(&record.profile_name).map_err(render)?;
+        store
+            .load_into(
+                &record.profile_name,
+                profile,
+                &stellar_agent_core::policy::v1::PolicyStateStore::new(),
+            )
+            .map_err(|error| render(window_open_error(&error)))?;
+        let prepared = PreparedRecorder {
+            profile,
+            profile_name: record.profile_name,
+            tool: record.tool,
+            chain_id: record.chain_id,
+            policy_decision: record.policy_decision,
+            legs: record.legs,
+            provenance: record.provenance,
+            nonce_id: record.nonce_id,
+            now_ms: record.now_ms,
+            receipts,
+            window: store.clone(),
+            audit: record.audit,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            witness,
+            tombstone,
+            sequence_floor: floor,
+            deferred_approval: restricted,
+        };
         let request = stellar_agent_network::mainnet::resolve::TxSignRequest {
             context: guard.context,
             consumer,
@@ -402,53 +371,45 @@ pub(super) async fn sign_and_submit_classic(
         let canonical = operation.filter(|handle| {
             handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical
         });
-        let (authorization, attempt) = if let Some(handle) = canonical {
+        let authorization = if let Some(handle) = canonical {
             let pending =
                 stellar_agent_network::mainnet::resolve::resolve_canonical_tx_sign(request)
                     .await
                     .map_err(|error| render(error.into()))?;
-            let (attempt, authorization) =
-                stellar_agent_network::operation_entry::begin_canonical_attempt(
-                    &prepared.audit,
-                    &prepared.request_id,
-                    handle,
-                    envelope,
-                    pending,
-                )
-                .map_err(render)?;
-            (authorization, Some(attempt))
+            stellar_agent_network::operation_entry::begin_canonical_attempt(
+                &prepared.audit,
+                &prepared.request_id,
+                handle,
+                envelope,
+                pending,
+            )
+            .map_err(render)?
+            .1
         } else {
             let authorization = stellar_agent_network::mainnet::resolve::resolve_tx_sign(request)
                 .await
                 .map_err(|error| render(error.into()))?;
-            let id = authorization.id();
             // The attempt is committed before the signature exists: a crash from
             // here on leaves a `Sending` record that recovery reads.
-            let attempt = match operation {
-                Some(handle) => {
-                    match stellar_agent_network::operation_entry::begin_classic_attempt(
-                        &store,
-                        profile,
-                        &prepared.audit,
-                        &prepared.request_id,
-                        handle,
-                        envelope,
-                    ) {
-                        Ok(attempt) => Some(attempt),
-                        Err(error) => {
-                            let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
-                                &store,
-                                guard.context,
-                                id,
-                                stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
-                            );
-                            return Err(render(error));
-                        }
-                    }
-                }
-                None => None,
-            };
-            (authorization, attempt)
+            if let Some(handle) = operation
+                && let Err(error) = stellar_agent_network::operation_entry::begin_classic_attempt(
+                    &store,
+                    profile,
+                    &prepared.audit,
+                    &prepared.request_id,
+                    handle,
+                    envelope,
+                )
+            {
+                let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+                    &store,
+                    guard.context,
+                    authorization.id(),
+                    stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+                );
+                return Err(render(error));
+            }
+            authorization
         };
         // Optional oracle provenance observation runs immediately before
         // signing, reusing the checked primary report under the authorization-
@@ -459,7 +420,7 @@ pub(super) async fn sign_and_submit_classic(
             stellar_agent_network::policy_state::recovery::bound_read_deadline(&authorization),
         )
         .await;
-        let recorder = prepared.bind_authorized(&authorization, attempt, observation);
+        let recorder = prepared.bind_authorized(&authorization, observation);
         let result = submission_flow::sign_and_submit_authorized(
             submission_flow::AuthorizedSubmissionRequest {
                 context: guard.context,
@@ -619,7 +580,9 @@ mod tests {
 
     use super::*;
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-    use stellar_agent_network::policy_state::{DeliveryReport, ReconcileReport};
+    use stellar_agent_network::policy_state::{
+        DeliveryReport, PersistedWindowStore, ReconcileReport,
+    };
     use stellar_agent_network::submission_flow::{ReconcilePass, finish_reconciliation};
     use stellar_agent_network::{envelope_hash_hex, submission_flow::submission_details};
 
@@ -1362,16 +1325,16 @@ mod tests {
     /// A mainnet recorder refuses each defect before any authorization: an
     /// approval without a store, an unregistered tool, unreadable receipts,
     /// an unreadable window and a window of another chain. Policy authority
-    /// owes no tombstone, so it needs no approval store.
+    /// owes no tombstone: without an approval store its recorder is prepared,
+    /// and the resolver then refuses the missing witness.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn mainnet_recorder_preparation_refuses_before_authorization() {
-        use crate::tools::common::tests::mainnet::{Fixture, payment_witness};
-        use stellar_agent_network::mainnet::authority::MainnetAuthority;
+        use crate::tools::common::tests::mainnet::{mount_rpc, payment_witness, routed_fixture};
+        use stellar_agent_network::mainnet::{MainnetConsumer, authority::MainnetAuthority};
         for defect in [
-            "none",
             "policy",
             "approval_dir",
             "registry",
@@ -1379,7 +1342,9 @@ mod tests {
             "window",
             "window_chain",
         ] {
-            let f = Fixture::new(|raw| raw);
+            let rpc = wiremock::MockServer::start().await;
+            let f = routed_fixture(|raw| raw, &rpc);
+            mount_rpc(&f, &rpc).await;
             // The legacy-attested witness runs unenforced for every kind.
             let _unenforced =
                 stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
@@ -1392,11 +1357,14 @@ mod tests {
                 .await
                 .unwrap();
             let decision = outcome.mainnet_decision().unwrap();
-            let authority = if defect == "policy" {
-                MainnetAuthority::from_decision(decision, None).unwrap()
-            } else {
-                MainnetAuthority::from_decision(decision, Some(&witness)).unwrap()
-            };
+            let authority =
+                MainnetAuthority::from_decision(decision, (defect != "policy").then_some(&witness))
+                    .unwrap();
+            let guard = f
+                .server
+                .mainnet_write_admission(MainnetConsumer::McpPay)
+                .unwrap();
+            let client = guard.context.primary_client().unwrap();
             let profile = f.server.security_profile();
             let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
                 profile, "operator",
@@ -1428,7 +1396,18 @@ mod tests {
                     .unwrap();
             }
             let window_before = std::fs::read(f.server.window_store.path()).ok();
-            let result = prepare_authorized_recorder(
+            let writer = Arc::clone(readiness.writer());
+            let (capture, _capture_guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
+            let result = sign_and_submit_classic(
+                &f.server,
+                Some(&guard),
+                Some(&authority),
+                Some(readiness),
+                MainnetConsumer::McpPay,
+                &client,
+                f.envelope.envelope_xdr(),
+                f.envelope.source(),
                 CommitRecord {
                     profile,
                     profile_name: "operator".to_owned(),
@@ -1443,7 +1422,7 @@ mod tests {
                     engine: f.server.policy_engine.as_ref(),
                     registry: &f.server.tool_registry,
                     value_class: ValueClass::ReadOnly,
-                    audit: Arc::clone(readiness.writer()),
+                    audit: writer,
                     nonce_id: None,
                     approval_nonce: Some("approval-binding".to_owned()),
                     approval_dir: (!matches!(defect, "approval_dir" | "policy"))
@@ -1451,51 +1430,51 @@ mod tests {
                     now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                     provenance: Some(decision.provenance()),
                 },
-                f.server.window_store.clone(),
-                &authority,
-            );
-            if matches!(defect, "none" | "policy") {
-                assert!(result.is_ok());
-            } else {
-                let error = match result {
-                    Ok(_) => panic!("accepted {defect}"),
-                    Err(error) => error,
-                };
-                let code = if defect == "window_chain" {
-                    "policy.window_chain_mismatch"
-                } else {
-                    "submission.record_unavailable"
-                };
-                assert_eq!(error.code(), code, "{defect}");
-                if defect == "receipts" {
-                    let result = submission_error_result(&error, "");
-                    assert_eq!(result.is_error, Some(true));
-                    let serialized = serde_json::to_string(&result).unwrap();
-                    let envelope: serde_json::Value =
-                        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
-                    assert_eq!(envelope["error"]["code"], "submission.record_unavailable");
-                    assert_eq!(
-                        envelope["error"]["message"],
-                        "the submission could not be durably recorded, so nothing was sent: the submission receipt store could not be opened: receipt store JSON error: the store is not valid JSON (line 1, column 1)"
-                    );
-                    let directory =
-                        stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
-                    for marker in [
-                        directory.to_str().unwrap(),
-                        "operator.json",
-                        "invalid receipt state",
-                    ] {
-                        stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
-                            &serialized,
-                            marker,
-                        );
-                    }
-                }
-                assert_eq!(
-                    std::fs::read(f.server.window_store.path()).ok(),
-                    window_before
-                );
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            let Err(result) = result else {
+                panic!("accepted {defect}")
+            };
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+            let expected = match defect {
+                "policy" => "network.mainnet_authorization_refused",
+                "window_chain" => "policy.window_chain_mismatch",
+                _ => "submission.record_unavailable",
+            };
+            assert_eq!(code, expected, "{defect}");
+            if defect == "policy" {
+                let warnings = capture.seen();
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert_eq!(warnings[0]["path"], "\"resolve_tx_sign\"");
+                assert_eq!(warnings[0]["precondition"], "\"witness_required\"");
             }
+            if defect == "receipts" {
+                let serialized = serde_json::to_string(&result).unwrap();
+                assert_eq!(
+                    message,
+                    "the submission could not be durably recorded, so nothing was sent: the submission receipt store could not be opened: receipt store JSON error: the store is not valid JSON (line 1, column 1)"
+                );
+                let directory =
+                    stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+                for marker in [
+                    directory.to_str().unwrap(),
+                    "operator.json",
+                    "invalid receipt state",
+                ] {
+                    stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                        &serialized,
+                        marker,
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(f.server.window_store.path()).ok(),
+                window_before
+            );
             assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             if defect != "window" && f.server.window_store.exists() {
                 let bytes = std::fs::read(f.server.window_store.path()).unwrap();

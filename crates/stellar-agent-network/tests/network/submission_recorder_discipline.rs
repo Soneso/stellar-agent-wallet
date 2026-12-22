@@ -509,7 +509,9 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
                 "binding.exposure" => {
                     self.allow_bound && ["intent_id", "compare_bound"].contains(&name.as_str())
                 }
-                "authorization" => ["id", "entries", "consume_expect"].contains(&name.as_str()),
+                "authorization" => {
+                    ["check_recorder", "id", "entries", "consume_expect"].contains(&name.as_str())
+                }
                 "self.pre_send_entered" => {
                     self.receiver == "self.inner"
                         && self.target == "pre_send_authorized"

@@ -1343,7 +1343,8 @@ mod signed {
                 authority::MainnetAuthority,
                 resolve::{TxSignRequest, resolve_tx_sign},
             },
-            policy_state::PersistedWindowStore,
+            operation_entry::begin_classic_attempt,
+            policy_state::{BusinessId, LookupOutcome, OperationRecorder, PersistedWindowStore},
             signing::{
                 envelope_signing::attach_signature_authorized, test_doubles::CountingSigner,
             },
@@ -1680,6 +1681,26 @@ mod signed {
         .await
         .unwrap();
         tokio::time::resume();
+        let looked_up = OperationRecorder::new(
+            &window,
+            &profile,
+            &mut *writer.lock().unwrap(),
+            "signed-origin-commit",
+        )
+        .lookup(&BusinessId::parse(&home.nonce).unwrap())
+        .unwrap();
+        let Some(LookupOutcome::Resumable(handle)) = looked_up else {
+            panic!("the minted operation is resumable: {looked_up:?}")
+        };
+        begin_classic_attempt(
+            &window,
+            &profile,
+            &writer,
+            "signed-origin-commit",
+            &handle,
+            envelope.envelope_xdr(),
+        )
+        .unwrap();
         let signing = CountingSigner::new([42; 32]);
         let signed = attach_signature_authorized(
             envelope.envelope_xdr(),
