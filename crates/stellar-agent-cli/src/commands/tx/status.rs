@@ -546,7 +546,7 @@ fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::panic, reason = "test assertions")]
 
     const HASH: &str = "abababababababababababababababababababababababababababababababab";
@@ -682,7 +682,7 @@ mod tests {
 
     /// The policy rule that allows `stellar_transaction_status` on mainnet.
     #[cfg(feature = "mainnet-write")]
-    const STATUS_RULE: &str = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", \
+    pub(crate) const STATUS_RULE: &str = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", \
                                chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n";
 
     /// The real `tx status` handler and the real MCP tool on one managed
@@ -1987,7 +1987,7 @@ mod tests {
 
     /// Runs `tx status` on `tx_hash`.
     #[cfg(feature = "mainnet-write")]
-    async fn cli_status_of(
+    pub(crate) async fn cli_status_of(
         fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
         tx_hash: &str,
     ) -> (i32, serde_json::Value) {
@@ -2514,7 +2514,7 @@ mod tests {
     /// `getTransaction` through a script the test arms after the payment,
     /// and report their latest ledger closed at the wallet clock.
     #[cfg(feature = "mainnet-write")]
-    mod settle_path {
+    pub(crate) mod settle_path {
         use std::sync::{Arc, Mutex};
 
         use serde_json::{Value, json};
@@ -2549,15 +2549,17 @@ mod tests {
             stellar_agent_network::clock::now_ms().expect("clock") / 1_000
         }
 
-        /// A mainnet endpoint funding the payment's accounts, with its
-        /// latest ledger closed at the wallet clock, answering
-        /// `getTransaction` with the armed answer of `role`.
-        fn scripted(answers: &Answers, role: usize) -> ClassicRpc {
+        pub(crate) fn funded() -> ClassicRpc {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
-            let answers = Arc::clone(answers);
             ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                .with_close_clock(wallet_close_secs)
+        }
+
+        /// Close the latest ledger at wallet time and answer transaction
+        /// queries with the armed response for this endpoint.
+        pub(crate) fn scripted(base: ClassicRpc, answers: &Answers, role: usize) -> ClassicRpc {
+            let answers = Arc::clone(answers);
+            base.with_close_clock(wallet_close_secs)
                 .with_script(move |method, _, _| {
                     if method == "getTransaction" {
                         answers.lock().expect("answers")[role].clone()
@@ -2565,6 +2567,19 @@ mod tests {
                         None
                     }
                 })
+        }
+
+        pub(crate) fn success(hash: &str, envelope: &str, close: u64, latest: u32) -> Value {
+            json!({
+                "status": "SUCCESS",
+                "txHash": hash,
+                "ledger": INCLUDED_LEDGER,
+                "createdAt": close.to_string(),
+                "envelopeXdr": envelope,
+                "resultXdr": success_result(),
+                "latestLedger": latest,
+                "oldestLedger": 1,
+            })
         }
 
         /// The canonical transaction answer in the order the recovery
@@ -2595,7 +2610,10 @@ mod tests {
         impl Paid {
             async fn new(name: &'static str) -> Self {
                 let answers = Answers::default();
-                let endpoints = [scripted(&answers, 0), scripted(&answers, 1)];
+                let endpoints = [
+                    scripted(funded(), &answers, 0),
+                    scripted(funded(), &answers, 1),
+                ];
                 let fixture = Spec::new(name)
                     .rules(vec![
                         pay_rule("require_approval", ""),
@@ -2668,16 +2686,12 @@ mod tests {
 
             /// The SUCCESS answer an endpoint reporting `latest` gives.
             fn success(&self, latest: u32) -> Value {
-                json!({
-                    "status": "SUCCESS",
-                    "txHash": self.tx_hash,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": self.included_close_secs().to_string(),
-                    "envelopeXdr": self.envelope,
-                    "resultXdr": success_result(),
-                    "latestLedger": latest,
-                    "oldestLedger": 1,
-                })
+                success(
+                    &self.tx_hash,
+                    &self.envelope,
+                    self.included_close_secs(),
+                    latest,
+                )
             }
 
             /// Arms both endpoints with the same inclusion, differing only in
@@ -3093,8 +3107,8 @@ mod tests {
                 let answers = Answers::default();
                 let fixture = Spec::new(label)
                     .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
-                    .primary(scripted(&answers, 0))
-                    .oracle(scripted(&answers, 1))
+                    .primary(scripted(funded(), &answers, 0))
+                    .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
@@ -3392,8 +3406,8 @@ mod tests {
                 let answers = Answers::default();
                 let fixture = Spec::new(label)
                     .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
-                    .primary(scripted(&answers, 0))
-                    .oracle(scripted(&answers, 1))
+                    .primary(scripted(funded(), &answers, 0))
+                    .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")

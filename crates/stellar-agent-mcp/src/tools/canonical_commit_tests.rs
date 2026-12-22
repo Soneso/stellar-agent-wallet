@@ -867,175 +867,171 @@ async fn mcp_primary_success_sequence_counterexample() {
 async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer() {
     use std::sync::atomic::Ordering;
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+    use stellar_agent_test_support::signed_envelope::{
+        MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
+    };
     use stellar_agent_test_support::timing::wait_until;
-    use stellar_xdr::WriteXdr as _;
 
-    let mut run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
-    run.oracle_control
-        .transaction_unknown
-        .store(true, Ordering::SeqCst);
+    for tool in Tool::ALL {
+        let mut run = ClassicRun::enforced_allowed_with(tool, with_status_rule).await;
+        run.oracle_control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
 
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let arrived_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
-    let release_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
-    let arrived_hook = std::sync::Arc::clone(&arrived_slot);
-    let release_hook = std::sync::Arc::clone(&release_slot);
-    run.control.on_request(move |method| {
-        if method == "sendTransaction" {
-            if let Some(tx) = arrived_hook.lock().unwrap().take() {
-                let _ = tx.send(());
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let arrived_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+        let release_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let arrived_hook = std::sync::Arc::clone(&arrived_slot);
+        let release_hook = std::sync::Arc::clone(&release_slot);
+        run.control.on_request(move |method| {
+            if method == "sendTransaction" {
+                if let Some(tx) = arrived_hook.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_hook.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                }
             }
-            if let Some(rx) = release_hook.lock().unwrap().take() {
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        });
+
+        let commit_args = nonce_free(&run);
+        tokio::select! {
+            biased;
+            _ = arrived_rx => {
+                // Dropped the in-flight commit right after receipt + exposure were
+                // persisted and before the outcome callback could execute.
+            }
+            _ = tool.commit(&run.f.server, commit_args.clone()) => {
+                panic!("commit should have crashed before the outcome callback");
             }
         }
-    });
+        let _ = release_tx.send(());
+        // The double records the envelope only after the released hook returns,
+        // so the test waits for that record, takes the envelope, and then clears.
+        wait_until("the released sendTransaction records its envelope", || {
+            !run.control.sent().is_empty()
+        })
+        .await;
+        let sent = run.control.sent();
+        assert_eq!(sent.len(), 1, "the crashed commit sent once");
+        let a_envelope = sent[0].clone();
+        run.control.clear();
 
-    let commit_args = nonce_free(&run);
-    tokio::select! {
-        biased;
-        _ = arrived_rx => {
-            // Dropped the in-flight commit right after receipt + exposure were
-            // persisted and before the outcome callback could execute.
+        let profile_name = run.f.server.profile_name_for_approval();
+        let a_tx_hash = transaction_hash_hex(&a_envelope, MAINNET_PASSPHRASE);
+        let digest = envelope_hash(&a_envelope);
+        let reopen = || {
+            let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+            assert_eq!(receipts.len(), 1);
+            let receipt = receipts.into_iter().next().unwrap();
+            assert_eq!(receipt.tx_hash, a_tx_hash);
+            assert_eq!(receipt.envelope_hash, digest);
+            receipt
+        };
+        let initial = reopen();
+        assert_eq!(initial.status, ReceiptStatus::Pending);
+        let a_max_time =
+            stellar_agent_network::operation_entry::envelope_max_time(&a_envelope).unwrap();
+        assert_eq!(initial.max_time, a_max_time);
+        let stored = stored_record(&run);
+        let attempts = stored["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        let exposure = &attempts[0]["exposure"]["identity"]["classic"];
+        assert_eq!(exposure["tx_hash"], a_tx_hash);
+        assert_eq!(exposure["max_time"], a_max_time);
+        assert_eq!(
+            view(&run).state,
+            OperationState::Sending,
+            "crashed exposed attempt starts in Sending before recovery"
+        );
+        assert_eq!(run.seed_reads(), 1);
+
+        // Restart server and run targeted status recovery before due time.
+        run.restart().unwrap();
+        let status = transaction_status(&run, &a_tx_hash).await;
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["data"]["chain_status"], "UNKNOWN", "{status}");
+        assert!(status["data"]["ledger"].is_null(), "{status}");
+        let early = reopen();
+        assert_eq!(early.status, ReceiptStatus::Pending);
+        assert_eq!(early.ledger, None);
+        assert_eq!(
+            view(&run).state,
+            OperationState::SentOutcomeUnknown,
+            "crash recovery must move exposed Sending to SentOutcomeUnknown"
+        );
+        assert!(
+            run.f
+                .server
+                .window_store
+                .pending_reservations(run.f.server.security_profile())
+                .unwrap()
+                .iter()
+                .any(|h| h.tx_hash == a_tx_hash && h.id == digest),
+            "budget holds must remain until finality is proved"
+        );
+
+        let replay_a = wire(&tool.commit(&run.f.server, commit_args).await.unwrap());
+        assert_eq!(replay_a["ok"], true, "{replay_a}");
+        assert_eq!(replay_a["data"]["status"], "replayed", "{replay_a}");
+        assert_eq!(
+            replay_a["data"]["operation"]["state"], "sent_outcome_unknown",
+            "{replay_a}"
+        );
+        assert_eq!(run.seed_reads(), 1, "replay must not run a second signer");
+
+        if matches!(tool, Tool::Pay) {
+            // A competing payment at the same (source, sequence) must fail before signing.
+            let mut b_args = Tool::Pay.prepare_args(&run.f);
+            let b_bid = super::common::tests::fresh_business_id();
+            b_args["business_id"] = json!(b_bid);
+            b_args["fee"] = json!("101");
+            let b_prep = wire(&Tool::Pay.prepare(&run.f.server, &b_args).await);
+            assert_eq!(b_prep["ok"], true, "{b_prep}");
+            let b_refused = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
+            assert_owner_only_pair_refusal(&b_refused, &a_tx_hash, &[&b_bid]);
         }
-        _ = Tool::Pay.commit(&run.f.server, commit_args.clone()) => {
-            panic!("commit should have crashed before the outcome callback");
-        }
+
+        let due_secs = a_max_time + 6;
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
+        run.control.clock_secs.store(due_secs, Ordering::SeqCst);
+        run.oracle_control
+            .clock_secs
+            .store(due_secs, Ordering::SeqCst);
+        let agreed = json!({
+            "status": "SUCCESS",
+            "txHash": a_tx_hash,
+            "ledger": 1005,
+            "createdAt": (a_max_time - 5).to_string(),
+            "envelopeXdr": a_envelope,
+            "resultXdr": tx_result_ok_xdr(),
+            "latestLedger": 2000,
+            "oldestLedger": 1,
+        });
+        *run.control.transaction_override.lock().unwrap() = Some(agreed.clone());
+        *run.oracle_control.transaction_override.lock().unwrap() = Some(agreed);
+        let settled = transaction_status(&run, &a_tx_hash).await;
+        assert_eq!(settled["ok"], true, "{settled}");
+        assert_eq!(settled["data"]["chain_status"], "SUCCESS", "{settled}");
+        assert_eq!(settled["data"]["ledger"], 1005, "{settled}");
+        assert_eq!(view(&run).state, OperationState::Succeeded);
+        let projected = reopen();
+        assert_eq!(projected.status, ReceiptStatus::Success);
+        assert_eq!(projected.ledger, Some(1005));
+        assert!(
+            run.f
+                .server
+                .window_store
+                .pending_reservations(run.f.server.security_profile())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(run.seed_reads(), 1);
+        assert!(run.control.sent().is_empty());
+        assert!(run.oracle_control.sent().is_empty());
+        drop(clock);
     }
-    let _ = release_tx.send(());
-    // The double records the envelope only after the released hook returns,
-    // so the test waits for that record, takes the envelope, and then clears.
-    wait_until("the released sendTransaction records its envelope", || {
-        !run.control.sent().is_empty()
-    })
-    .await;
-    let sent = run.control.sent();
-    assert_eq!(sent.len(), 1, "the crashed commit sent once");
-    let a_envelope = sent[0].clone();
-    run.control.clear();
-
-    let profile_name = run.f.server.profile_name_for_approval();
-    let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
-    assert_eq!(receipts.len(), 1, "receipt persisted before send");
-    assert_eq!(receipts[0].status, ReceiptStatus::Pending);
-    let a_tx_hash = receipts[0].tx_hash.clone();
-    let a_max_time = receipts[0].max_time;
-    assert_eq!(
-        view(&run).state,
-        OperationState::Sending,
-        "crashed exposed attempt starts in Sending before recovery"
-    );
-    assert_eq!(run.seed_reads(), 1);
-
-    // Restart server and run targeted status recovery before due time.
-    run.restart().unwrap();
-    let status = wire(
-        &run.f
-            .server
-            .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
-                chain_id: "stellar:mainnet".to_owned(),
-                tx_hash: Some(a_tx_hash.clone()),
-                business_id: None,
-                retry_recovery: false,
-            })
-            .await
-            .unwrap(),
-    );
-    assert_eq!(status["ok"], true, "{status}");
-    assert_eq!(status["data"]["chain_status"], "UNKNOWN", "{status}");
-    assert!(status["data"]["ledger"].is_null(), "{status}");
-    assert_eq!(
-        view(&run).state,
-        OperationState::SentOutcomeUnknown,
-        "crash recovery must move exposed Sending to SentOutcomeUnknown"
-    );
-    assert!(
-        run.f
-            .server
-            .window_store
-            .pending_reservations(run.f.server.security_profile())
-            .unwrap()
-            .iter()
-            .any(|h| h.tx_hash == a_tx_hash),
-        "budget holds must remain until finality is proved"
-    );
-
-    // Retrying A's business_id replays without running a second signer, and a
-    // distinct payment B at the same (source, sequence) refuses pre-sign.
-    let replay_a = wire(&Tool::Pay.commit(&run.f.server, commit_args).await.unwrap());
-    assert_eq!(replay_a["ok"], true, "{replay_a}");
-    assert_eq!(replay_a["data"]["status"], "replayed", "{replay_a}");
-    assert_eq!(
-        replay_a["data"]["operation"]["state"], "sent_outcome_unknown",
-        "{replay_a}"
-    );
-    assert_eq!(run.seed_reads(), 1, "replay must not run a second signer");
-
-    let mut b_args = Tool::Pay.prepare_args(&run.f);
-    let b_bid = super::common::tests::fresh_business_id();
-    b_args["business_id"] = json!(b_bid);
-    b_args["fee"] = json!("101");
-    let b_prep = wire(&Tool::Pay.prepare(&run.f.server, &b_args).await);
-    assert_eq!(b_prep["ok"], true, "{b_prep}");
-    let b_refused = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
-    assert_owner_only_pair_refusal(&b_refused, &a_tx_hash, &[&b_bid]);
-    assert_eq!(
-        run.seed_reads(),
-        1,
-        "retained exclusion must prevent a second signer from running"
-    );
-    assert!(
-        run.control.sent().is_empty(),
-        "nothing is sent after the crashed commit"
-    );
-
-    // At due time, agreeing primary + oracle inclusion settles A and admits fresh B.
-    let due_secs = a_max_time + 6;
-    let clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
-    run.control.clock_secs.store(due_secs, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(due_secs, Ordering::SeqCst);
-    let result_xdr = stellar_xdr::TransactionResult {
-        fee_charged: 100,
-        result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
-        ext: stellar_xdr::TransactionResultExt::V0,
-    }
-    .to_xdr_base64(stellar_xdr::Limits::none())
-    .unwrap();
-    let agreed = json!({
-        "status": "SUCCESS",
-        "txHash": a_tx_hash,
-        "ledger": 1005,
-        "createdAt": (a_max_time - 5).to_string(),
-        "envelopeXdr": a_envelope,
-        "resultXdr": result_xdr,
-        "latestLedger": 2000,
-        "oldestLedger": 1,
-    });
-    *run.control.transaction_override.lock().unwrap() = Some(agreed.clone());
-    *run.oracle_control.transaction_override.lock().unwrap() = Some(agreed);
-    let settled = wire(
-        &run.f
-            .server
-            .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
-                chain_id: "stellar:mainnet".to_owned(),
-                tx_hash: Some(a_tx_hash),
-                business_id: None,
-                retry_recovery: false,
-            })
-            .await
-            .unwrap(),
-    );
-    assert_eq!(settled["ok"], true, "{settled}");
-    assert_eq!(settled["data"]["chain_status"], "SUCCESS", "{settled}");
-    assert_eq!(settled["data"]["ledger"], 1005, "{settled}");
-    assert_eq!(view(&run).state, OperationState::Succeeded);
-    let projected = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
-    assert_eq!(projected[0].status, ReceiptStatus::Success);
-    assert_eq!(projected[0].ledger, Some(1005));
-    drop(clock);
 }
 
 fn claim_amount_entries(run: &ClassicRun, amount: i64) -> Vec<Value> {

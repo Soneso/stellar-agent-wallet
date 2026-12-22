@@ -8012,7 +8012,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn run_capturing(args: &ClaimArgs) -> (i32, serde_json::Value) {
-        let mut out = Vec::new();
+        let mut out = crate::common::render::ResponseCapture::default();
         let rc = run_with_dependencies(
             args,
             injected_profile_load,
@@ -8020,6 +8020,6 @@ pub(crate) mod tests {
             &mut out,
         )
         .await;
-        (rc, crate::common::render::single_json_document(&out))
+        (rc, crate::common::render::single_json_document(&out.0))
     }
 }

@@ -332,4 +332,5 @@ moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_inner", to = "stellar-agent-x402:src/exact::impl PaymentMode for MainnetMode<'a, 'h>", change = "x402-authority-hooks"},
   {crate = "stellar-agent-x402-identity", from = "stellar-agent-x402-identity:src/gate::fn run_authorized_gate", to = "stellar-agent-x402-identity:src/gate::fn complete_authorized_gate", change = "x402-identity-gate"},
   {crate = "stellar-agent-cli", from = "stellar-agent-cli:src/commands/submission_record::mod tests::fn recovery_refused_signer_sends_no_bound_read", to = "stellar-agent-cli:src/commands/submission_record::mod tests::fn recovery_observation_precedes_deferred_ledger_failure", change = "envelope-device-signing"},
+  {crate = "stellar-agent-cli", from = "stellar-agent-cli:src/common/render::fn render_json", to = "stellar-agent-cli:src/common/render::fn run_before_render", change = "cli-confirmation-business-entry"},
 ]

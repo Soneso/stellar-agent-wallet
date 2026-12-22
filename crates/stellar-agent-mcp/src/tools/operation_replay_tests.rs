@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use stellar_agent_core::profile::receipt::{ReceiptStore, SubmissionReceipt};
+use stellar_agent_test_support::signed_envelope::{
+    MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
+};
 
 use super::common::tests::fresh_business_id;
 use super::common::tests::mainnet::{
@@ -45,11 +49,6 @@ fn record(f: &Fixture, business_id: &str) -> Value {
         .collect();
     assert_eq!(found.len(), 1, "one record under {business_id}: {found:?}");
     found[0].clone()
-}
-
-/// The operations section of the fixture's window file.
-fn operations(f: &Fixture) -> Value {
-    ledger(f).map_or(Value::Null, |state| state["operations"].clone())
 }
 
 /// The fixture's audit log as written.
@@ -88,16 +87,24 @@ fn assert_replay(context: &str, result: &Value, business_id: &str, stored: &Valu
 struct Effects {
     seed_reads: u32,
     authorizations: Vec<Value>,
+    receipts: Vec<SubmissionReceipt>,
+    entries: Value,
     operations: Value,
     audit: String,
 }
 
 impl Effects {
     fn of(f: &Fixture) -> Self {
+        let window = ledger(f).unwrap_or_default();
         Self {
             seed_reads: f.seed_reads.load(Ordering::SeqCst),
             authorizations: authorizations(f),
-            operations: operations(f),
+            receipts: ReceiptStore::open(&f.server.profile_name_for_approval())
+                .unwrap()
+                .all()
+                .unwrap(),
+            entries: window["entries"].clone(),
+            operations: window["operations"].clone(),
             audit: audit_text(f),
         }
     }
@@ -238,12 +245,35 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
         assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
         let stored = record(&run.f, &id);
         let before = Effects::of(&run.f);
+        let sent = run.control.sent();
+        let hash = transaction_hash_hex(&sent[0], MAINNET_PASSPHRASE);
+        let digest = envelope_hash(&sent[0]);
+        let holds = run
+            .f
+            .server
+            .window_store
+            .pending_reservations(run.f.server.security_profile())
+            .unwrap();
+        assert_eq!(before.receipts.len(), 1);
+        assert_eq!(before.receipts[0].tx_hash, hash);
+        assert_eq!(before.receipts[0].envelope_hash, digest);
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].tx_hash, hash);
+        assert_eq!(holds[0].id, digest);
+        let check_replay = |context: &str, result: &Value| {
+            assert_replay(context, result, &id, &stored);
+            let operation = &result["data"]["operation"];
+            assert_eq!(operation.get("tx_hash"), Some(&json!(hash)));
+            for key in ["ledger", "error_code"] {
+                assert_eq!(operation.get(key), Some(&Value::Null), "{key}");
+            }
+        };
 
         run.control.clear();
         run.oracle_control.clear();
         let prepared = wire(&tool.prepare(&run.f.server, &prepare_args(&run, &id)).await);
         let context = format!("{tool:?} prepare");
-        assert_replay(&context, &prepared, &id, &stored);
+        check_replay(&context, &prepared);
         assert_eq!(
             run.control.methods(),
             BEFORE_LOOKUP,
@@ -251,10 +281,11 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
         );
         assert_eq!(Effects::of(&run.f), before, "{context}");
 
+        assert!(run.oracle_control.sent().is_empty(), "{context}");
         run.oracle_control.clear();
         let recommitted = run.commit().await;
         let context = format!("{tool:?} commit");
-        assert_replay(&context, &recommitted, &id, &stored);
+        check_replay(&context, &recommitted);
         assert_eq!(
             run.control.methods(),
             BEFORE_LOOKUP,

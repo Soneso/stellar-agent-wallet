@@ -852,6 +852,13 @@ pub fn transaction_hash_hex(envelope_xdr: &str, passphrase: &str) -> String {
     hex(&payload_hash(passphrase, &tagged))
 }
 
+/// The hash that names an envelope in receipts and audit rows: SHA-256 over
+/// its base64 text.
+#[must_use]
+pub fn envelope_hash(envelope_xdr: &str) -> String {
+    hex(&Sha256::digest(envelope_xdr.as_bytes()))
+}
+
 /// Computes the transaction hash for the envelope carried by a
 /// `sendTransaction` JSON-RPC request body.
 ///

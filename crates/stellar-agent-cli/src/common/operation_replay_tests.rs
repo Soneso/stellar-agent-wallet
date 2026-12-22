@@ -19,8 +19,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
+use stellar_agent_core::profile::receipt::{ReceiptStore, SubmissionReceipt};
 use stellar_agent_network::policy_state::{
     BusinessId, OperationId, OperationResult, OperationState, OperationView, SlotKind,
+};
+use stellar_agent_test_support::signed_envelope::{
+    MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
 };
 
 use crate::commands::accounts::create::tests::mainnet_full as create;
@@ -34,6 +38,7 @@ use crate::common::mainnet_write_fixture::{
     AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, Spec, TRUSTLINE_ASSET, claim_rule,
     create_rule, pay_rule, trustline_rule,
 };
+use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 use crate::test_rpc::ClassicRpc;
 
 /// One of the four classic value verbs.
@@ -48,6 +53,7 @@ enum Verb {
 /// Which test a fixture serves; every fixture names its own profile.
 #[derive(Clone, Copy, Debug)]
 enum Row {
+    Process,
     Replay,
     Conflict,
     Required,
@@ -73,15 +79,44 @@ struct VerbRun {
     envelope: Value,
 }
 
-/// A child loses its payment response after durable exposure; a fresh process replays it.
+fn assert_receipt(receipts: &[SubmissionReceipt], hash: &str, digest: &str) {
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].tx_hash, hash);
+    assert_eq!(receipts[0].envelope_hash, digest);
+}
+
+fn assert_receipt_and_hold(
+    fixture: &MainnetFixture,
+    receipts: &[SubmissionReceipt],
+    hash: &str,
+    digest: &str,
+) {
+    assert_receipt(receipts, hash, digest);
+    let holds =
+        stellar_agent_network::policy_state::PersistedWindowStore::for_profile(fixture.name)
+            .pending_reservations(&fixture.profile())
+            .unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].tx_hash, hash);
+    assert_eq!(holds[0].id, digest);
+}
+
+/// A child loses its response after durable exposure; a fresh process replays it.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn payment_process_lost_response_replays_without_effects() {
-    use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+    use crate::Commands;
+    use crate::commands::tx::status::tests::{
+        STATUS_RULE, cli_status_of,
+        settle_path::{scripted, success},
+    };
+    use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, ORACLE_HOST, PRIMARY_HOST};
     use stellar_agent_core::approval::fixtures::{restore_process_keyring, save_process_keyring};
-    const NAME: &str = "process-replay-pay";
+    use stellar_agent_core::profile::receipt::ReceiptStatus;
+    const ID: &str = "lost-response";
     const DEST: &str = "MBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMX77777777777752TU";
+    let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     if let Ok(root) = std::env::var("CLI_PAYMENT_PROCESS_ROOT") {
         use clap::Parser as _;
         let root = std::path::PathBuf::from(root);
@@ -97,36 +132,63 @@ async fn payment_process_lost_response_replays_without_effects() {
         );
         let now: u64 = std::env::var("CLI_PAYMENT_TIME").unwrap().parse().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
-        #[derive(clap::Parser)]
-        struct Payment {
-            #[command(flatten)]
-            args: crate::commands::pay::PayArgs,
-        }
-        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
-        let args = Payment::parse_from([
-            "payment",
-            "--profile",
-            NAME,
-            "--source",
+        let name = std::env::var("CLI_PAYMENT_PROFILE").unwrap();
+        let verb = Verb::ALL
+            .into_iter()
+            .find(|v| v.name(Row::Process) == name)
+            .unwrap();
+        let balance = "ab".repeat(32);
+        let mut args = match verb {
+            Verb::Pay => vec!["pay", "--source", &source, DEST, "1 XLM", "native"],
+            Verb::Claim => vec!["claim", &balance, "--source", &source],
+            Verb::CreateAccount => vec![
+                "accounts",
+                "create",
+                NEW_ACCOUNT,
+                "--sponsor",
+                &source,
+                "--starting-balance",
+                "2 XLM",
+            ],
+            Verb::Trustline => vec!["trustline", "--from", &source, "--asset", TRUSTLINE_ASSET],
+        };
+        args.extend(["--profile", &name, "--business-id", ID]);
+        let cli = crate::Cli::parse_from(std::iter::once("stellar-agent").chain(args));
+        let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signer = stellar_agent_core::profile::schema::KeyringEntryRef::default_signer(&name);
+        let _guard = stellar_agent_test_support::keyring_mock::count_entry_constructions(
+            &signer.service,
             &source,
-            "--business-id",
-            "lost-response",
-            DEST,
-            "1 XLM",
-            "native",
-        ]);
+            entries.clone(),
+        );
         if std::env::var("CLI_PAYMENT_MODE").unwrap() == "lost" {
             let snapshot = root.join("keys.json");
             crate::common::render::before_render_for_test(move || {
+                assert_eq!(signer_resolutions_on_this_thread(), 1);
                 save_process_keyring(&snapshot, &changes);
                 std::process::exit(81);
             });
         }
-        let code = crate::commands::pay::run(&args.args).await;
+        let rendered = |code| {
+            let raw = crate::common::render::take_rendered_raw_for_test();
+            assert_eq!(raw.len(), 1);
+            (
+                code,
+                crate::common::render::single_json_document(raw[0].as_bytes()),
+            )
+        };
+        let (code, result) = match cli.command {
+            Commands::Pay(args) => rendered(crate::commands::pay::run(&args).await),
+            Commands::Accounts(args) => rendered(crate::commands::accounts::run(&args).await),
+            Commands::Claim(args) => crate::commands::claim::tests::run_capturing(&args).await,
+            Commands::Trustline(args) => {
+                crate::commands::trustline::tests::run_capturing(&args).await
+            }
+            _ => unreachable!(),
+        };
         assert_eq!(code, 1, "retained unknown outcome asks the caller to wait");
-        let result = crate::common::render::take_rendered_for_test()
-            .pop()
-            .unwrap();
+        assert_eq!(signer_resolutions_on_this_thread(), 0);
+        assert_eq!(entries.load(Ordering::SeqCst), 0);
         std::fs::write(
             root.join("retry.json"),
             serde_json::to_vec(&result).unwrap(),
@@ -134,94 +196,128 @@ async fn payment_process_lost_response_replays_without_effects() {
         .unwrap();
         return;
     }
-    let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
-    let fixture = Spec::new(NAME)
-        .record_process_keys()
-        .submit_timeout_seconds(1)
-        .primary(
-            ClassicRpc::mainnet(&[&source, DESTINATION, ISSUER]).with_script(|method, _, _| {
-                (method == "getTransaction")
-                    .then(|| json!({"status":"NOT_FOUND", "latestLedger":1002, "oldestLedger":1}))
-            }),
-        )
-        .build()
-        .await;
-    let profile = fixture.profile();
-    let root = profile.audit_log_path.parent().unwrap().to_owned();
-    fixture.save_process_keyring(&root.join("keys.json"));
-    stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(NAME);
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 30_000;
-    let run_child = |mode: &str| {
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.arg("--exact").arg("common::operation_replay_tests::payment_process_lost_response_replays_without_effects")
-            .env("CLI_PAYMENT_PROCESS_ROOT", &root).env("CLI_PAYMENT_PRIMARY", fixture.primary.uri())
-            .env("CLI_PAYMENT_ORACLE", fixture.oracle.uri()).env("CLI_PAYMENT_TIME", now.to_string()).env("CLI_PAYMENT_MODE", mode);
-        tokio::task::spawn_blocking(move || cmd.output().unwrap())
-    };
-    let lost = run_child("lost").await.unwrap();
-    assert_eq!(
-        lost.status.code(),
-        Some(81),
-        "child exits before rendering: {} {}",
-        String::from_utf8_lossy(&lost.stdout),
-        String::from_utf8_lossy(&lost.stderr)
-    );
-    assert!(!String::from_utf8_lossy(&lost.stdout).contains("\"ok\":true"));
-    restore_process_keyring(&root.join("keys.json"));
-    let id = BusinessId::parse("lost-response").unwrap();
-    let window = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(NAME);
-    let view = stellar_agent_network::policy_state::OperationStatus::new(&window, &profile)
-        .view(&id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(view.state.wire_name(), "sent_outcome_unknown");
-    let state = std::fs::read(fixture.window_path()).unwrap();
-    let approvals = std::fs::read(fixture.approval_store_path()).unwrap();
-    let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(NAME).unwrap();
-    let before_receipts = serde_json::to_value(receipts.all().unwrap()).unwrap();
-    let audit = std::fs::read(&profile.audit_log_path).unwrap();
-    let retried = run_child("retry").await.unwrap();
-    assert!(
-        retried.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&retried.stdout),
-        String::from_utf8_lossy(&retried.stderr)
-    );
-    let result: Value =
-        serde_json::from_slice(&std::fs::read(root.join("retry.json")).unwrap()).unwrap();
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["data"]["status"], "replayed");
-    assert_eq!(result["data"]["next"], "wait");
-    assert_eq!(
-        result["data"]["operation"]["id"],
-        view.operation_id.to_hex()
-    );
-    assert_eq!(
-        result["data"]["operation"]["tx_hash"],
-        stellar_agent_core::hex::encode(&view.result.unwrap().tx_hash.unwrap())
-    );
-    assert_eq!(
-        crate::test_rpc::methods(&fixture.primary)
-            .await
-            .iter()
-            .filter(|m| *m == "sendTransaction")
-            .count(),
-        1
-    );
-    assert_eq!(std::fs::read(fixture.window_path()).unwrap(), state);
-    assert_eq!(
-        std::fs::read(fixture.approval_store_path()).unwrap(),
-        approvals
-    );
-    assert_eq!(
-        serde_json::to_value(receipts.all().unwrap()).unwrap(),
-        before_receipts
-    );
-    assert_eq!(std::fs::read(profile.audit_log_path).unwrap(), audit);
-    assert_eq!(
-        result["data"]["destination"], DEST,
-        "retained replay carries the literal stored destination"
-    );
+    for verb in Verb::ALL {
+        let name = verb.name(Row::Process);
+        let missing = json!({"status":"NOT_FOUND", "latestLedger":1002, "oldestLedger":1});
+        let answers = Arc::new(std::sync::Mutex::new([
+            Some(missing.clone()),
+            Some(missing),
+        ]));
+        let endpoint = |role| scripted(verb.ledger(), &answers, role);
+        let fixture = Spec::new(name)
+            .rules(vec![
+                pay_rule("require_approval", ""),
+                create_rule("require_approval", ""),
+                claim_rule("require_approval", ""),
+                trustline_rule("require_approval", ""),
+                STATUS_RULE.to_owned(),
+            ])
+            .record_process_keys()
+            .submit_timeout_seconds(1)
+            .primary(endpoint(0))
+            .oracle(endpoint(1))
+            .build()
+            .await;
+        let profile = fixture.profile();
+        let root = profile.audit_log_path.parent().unwrap().to_owned();
+        fixture.save_process_keyring(&root.join("keys.json"));
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 30_000;
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let run_child = |mode: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("common::operation_replay_tests::payment_process_lost_response_replays_without_effects")
+                .env("CLI_PAYMENT_PROFILE", name)
+                .env("CLI_PAYMENT_PROCESS_ROOT", &root)
+                .env("CLI_PAYMENT_PRIMARY", fixture.primary.uri())
+                .env("CLI_PAYMENT_ORACLE", fixture.oracle.uri())
+                .env("CLI_PAYMENT_TIME", now.to_string())
+                .env("CLI_PAYMENT_MODE", mode);
+            tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        };
+        let lost = run_child("lost").await.unwrap();
+        assert_eq!(
+            lost.status.code(),
+            Some(81),
+            "child exits before rendering: {} {}",
+            String::from_utf8_lossy(&lost.stdout),
+            String::from_utf8_lossy(&lost.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&lost.stdout).contains("\"ok\":true"));
+        restore_process_keyring(&root.join("keys.json"));
+        let sent = fixture.sent_envelopes().await;
+        assert_eq!(sent.len(), 1, "{verb:?}");
+        let hash = transaction_hash_hex(&sent[0], MAINNET_PASSPHRASE);
+        let max_time = stellar_agent_network::operation_entry::envelope_max_time(&sent[0]).unwrap();
+        let stored = record(&fixture, ID);
+        assert_eq!(stored["state"], "sent_outcome_unknown");
+        let attempts = stored["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        let exposure = &attempts[0]["exposure"]["identity"]["classic"];
+        assert_eq!(exposure["tx_hash"], hash);
+        assert_eq!(exposure["max_time"], max_time);
+        let receipts = ReceiptStore::open(name).unwrap();
+        let before_receipts = receipts.all().unwrap();
+        let digest = envelope_hash(&sent[0]);
+        assert_receipt_and_hold(&fixture, &before_receipts, &hash, &digest);
+        let receipt = &before_receipts[0];
+        assert_eq!(receipt.status, ReceiptStatus::Pending);
+        assert_eq!(receipt.ledger, None);
+        assert_eq!(receipt.max_time, max_time);
+        let state = std::fs::read(fixture.window_path()).unwrap();
+        let approvals = std::fs::read(fixture.approval_store_path()).unwrap();
+        let audit = std::fs::read(&profile.audit_log_path).unwrap();
+        let retried = run_child("retry").await.unwrap();
+        assert!(
+            retried.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&retried.stdout),
+            String::from_utf8_lossy(&retried.stderr)
+        );
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(root.join("retry.json")).unwrap()).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["status"], "replayed");
+        assert_eq!(result["data"]["next"], "wait");
+        assert_eq!(result["data"]["business_id"], ID);
+        assert_eq!(result["data"]["operation"]["id"], stored["id"]);
+        assert_eq!(result["data"]["operation"]["state"], "sent_outcome_unknown");
+        assert_eq!(result["data"]["operation"]["tx_hash"], hash);
+        assert_eq!(fixture.sent_envelopes().await, sent);
+        assert!(!crate::test_rpc::sent(&fixture.oracle).await, "{verb:?}");
+        assert_eq!(std::fs::read(fixture.window_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read(fixture.approval_store_path()).unwrap(),
+            approvals
+        );
+        assert_eq!(receipts.all().unwrap(), before_receipts);
+        assert_eq!(std::fs::read(profile.audit_log_path).unwrap(), audit);
+        if verb == Verb::Pay {
+            assert_eq!(
+                result["data"]["destination"], DEST,
+                "retained replay carries the literal stored destination"
+            );
+        }
+        let _due = stellar_agent_network::clock::set_now_ms_for_test((max_time + 6) * 1000);
+        *answers.lock().unwrap() =
+            [2001, 2002].map(|latest| Some(success(&hash, &sent[0], max_time - 5, latest)));
+        let resolutions = signer_resolutions_on_this_thread();
+        let (code, status) = cli_status_of(&fixture, &hash).await;
+        assert_eq!(code, 0, "{verb:?}: {status}");
+        assert_eq!(status["data"]["chain_status"], "SUCCESS", "{status}");
+        assert_eq!(status["data"]["ledger"], 1005);
+        assert_eq!(record(&fixture, ID)["state"], "succeeded");
+        let receipts = ReceiptStore::open(name).unwrap().all().unwrap();
+        assert_receipt(&receipts, &hash, &digest);
+        let settled = &receipts[0];
+        assert_eq!(settled.ledger, Some(1005));
+        assert_eq!(settled.status, ReceiptStatus::Success);
+        assert_eq!(fixture.pending_reservations(), 0);
+        assert_eq!(signer_resolutions_on_this_thread(), resolutions);
+        assert_eq!(fixture.sent_envelopes().await, sent);
+        assert!(!crate::test_rpc::sent(&fixture.oracle).await, "{verb:?}");
+    }
 }
 
 impl VerbRun {
@@ -237,6 +333,10 @@ impl Verb {
     /// process because the audit writer registry is process-wide.
     fn name(self, row: Row) -> &'static str {
         match (row, self) {
+            (Row::Process, Self::Pay) => "process-replay-pay",
+            (Row::Process, Self::Claim) => "process-replay-claim",
+            (Row::Process, Self::CreateAccount) => "process-replay-create",
+            (Row::Process, Self::Trustline) => "process-replay-trustline",
             (Row::Replay, Self::Pay) => "replay-pay",
             (Row::Replay, Self::Claim) => "replay-claim",
             (Row::Replay, Self::CreateAccount) => "replay-create",
@@ -272,16 +372,27 @@ impl Verb {
         }
     }
 
-    /// The mainnet fixture of the verb for `row`.
-    async fn mainnet(self, row: Row) -> MainnetFixture {
+    fn ledger(self) -> ClassicRpc {
+        match self {
+            Self::Pay | Self::CreateAccount => {
+                crate::commands::tx::status::tests::settle_path::funded()
+            }
+            Self::Claim => claim::ledger(true, 100_000_000),
+            Self::Trustline => trustline::ledger(true, 0),
+        }
+    }
+
+    fn spec(self, row: Row) -> Spec {
         let name = self.name(row);
         match self {
             Self::Pay | Self::CreateAccount => Spec::new(name),
             Self::Claim => claim::spec(name),
             Self::Trustline => trustline::spec(name),
         }
-        .build()
-        .await
+    }
+
+    async fn mainnet(self, row: Row) -> MainnetFixture {
+        self.spec(row).build().await
     }
 
     /// The testnet fixture of the verb for `row`, its rules on
@@ -435,19 +546,30 @@ struct Effects {
     summaries: Vec<String>,
     pending_entries: usize,
     sent: usize,
+    oracle_sent: bool,
+    resolutions: usize,
+    audit: Vec<u8>,
     audit_rows: usize,
+    receipts: Vec<SubmissionReceipt>,
+    entries: Value,
     operations: Value,
 }
 
 impl Effects {
     async fn of(fixture: &MainnetFixture) -> Self {
+        let window = fixture.window_body();
         Self {
             ceremonies: fixture.ceremonies().len(),
             summaries: fixture.summaries(),
             pending_entries: fixture.pending_entries().len(),
             sent: fixture.sent_envelopes().await.len(),
+            oracle_sent: crate::test_rpc::sent(&fixture.oracle).await,
+            resolutions: signer_resolutions_on_this_thread(),
+            audit: std::fs::read(fixture.profile().audit_log_path).unwrap_or_default(),
             audit_rows: fixture.audit_row_count(),
-            operations: operations(fixture),
+            receipts: ReceiptStore::open(fixture.name).unwrap().all().unwrap(),
+            entries: window["entries"].clone(),
+            operations: window["operations"].clone(),
         }
     }
 }
@@ -480,13 +602,35 @@ fn methods_before_lookup(verb: Verb) -> Vec<String> {
 #[serial_test::serial]
 async fn every_value_verb_replays_its_business_id() {
     for verb in Verb::ALL {
-        let fixture = verb.mainnet(Row::Replay).await;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let signer = stellar_agent_core::profile::schema::KeyringEntryRef::default_signer(
+            verb.name(Row::Replay),
+        );
+        let hook = stellar_agent_test_support::keyring_mock::ReadHook::new(
+            &signer.service,
+            &stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let fixture = verb
+            .spec(Row::Replay)
+            .keyring_read_hooks(vec![hook])
+            .build()
+            .await;
+        let initial = reads.load(Ordering::SeqCst);
         let id = fresh_business_id();
         let first = verb.run(&fixture, Some(&id), Intent::Default, false).await;
         assert_eq!(first.code, 0, "{verb:?}: {}", first.envelope);
         assert_eq!(fixture.ceremonies().len(), 1, "{verb:?}");
         let stored = record(&fixture, &id);
         let before = Effects::of(&fixture).await;
+        let signed = reads.load(Ordering::SeqCst);
+        assert!(signed > initial);
+        let sent = fixture.sent_envelopes().await;
+        let hash = transaction_hash_hex(&sent[0], MAINNET_PASSPHRASE);
+        assert_receipt_and_hold(&fixture, &before.receipts, &hash, &envelope_hash(&sent[0]));
         let requests = fixture.primary_methods().await.len();
 
         let retried = verb.run(&fixture, Some(&id), Intent::Default, false).await;
@@ -507,6 +651,11 @@ async fn every_value_verb_replays_its_business_id() {
         assert_eq!(data["operation"]["state"], stored["state"], "{verb:?}");
         assert_eq!(stored["state"], "sent_outcome_unknown", "{verb:?}");
         assert_eq!(data["next"], "wait", "{verb:?}");
+        let operation = &data["operation"];
+        assert_eq!(operation.get("tx_hash"), Some(&json!(hash)));
+        for key in ["ledger", "error_code"] {
+            assert_eq!(operation.get(key), Some(&Value::Null), "{key}");
+        }
         if verb == Verb::Pay {
             assert_eq!(data["destination"], DESTINATION, "{verb:?}");
         } else {
@@ -515,6 +664,7 @@ async fn every_value_verb_replays_its_business_id() {
         assert!(data.get("destinations").is_none(), "{verb:?}");
         assert_eq!(retried.code, 1, "{verb:?}: the unknown-outcome exit code");
         assert_eq!(Effects::of(&fixture).await, before, "{verb:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), signed, "{verb:?}");
 
         if let Some((code, text)) = verb.run_text(&fixture, &id).await {
             let tx_hash = stellar_agent_network::submit::redact_tx_hash(
@@ -535,6 +685,7 @@ async fn every_value_verb_replays_its_business_id() {
             );
             assert_eq!(code, 1, "{verb:?}: the unknown-outcome exit code");
             assert_eq!(Effects::of(&fixture).await, before, "{verb:?}");
+            assert_eq!(reads.load(Ordering::SeqCst), signed, "{verb:?}");
         }
     }
 }
@@ -1101,7 +1252,6 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
         LookupOutcome, OperationRecorder, OperationStatus, PersistedWindowStore,
     };
 
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
         for (mode_idx, mode) in ["stale", "unhealthy", "ready_control"]
             .into_iter()
@@ -1130,13 +1280,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
                 ],
             ];
             let name = names[verb_idx][mode_idx];
-            let primary_rpc = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            };
+            let primary_rpc = verb.ledger();
             let spec = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(name),
                 Verb::Claim => claim::spec(name),
@@ -1336,13 +1480,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
                 ],
             ];
             let name = canon_names[verb_idx][mode_idx];
-            let primary_rpc = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            };
+            let primary_rpc = verb.ledger();
             let spec = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(name),
                 Verb::Claim => claim::spec(name),
@@ -1437,7 +1575,6 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
 async fn cli_value_readiness_before_account_matrix() {
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
 
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
         std::time::Duration::from_millis(300),
     );
@@ -1473,13 +1610,7 @@ async fn cli_value_readiness_before_account_matrix() {
             .enumerate()
         {
             let name = NAMES[verb_idx][mode_idx];
-            let mut primary_rpc = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            };
+            let mut primary_rpc = verb.ledger();
             match mode {
                 "unhealthy" => primary_rpc.report_health("unhealthy"),
                 "stale" => primary_rpc.close_ledgers_ago(120),
@@ -1589,7 +1720,6 @@ async fn cli_value_readiness_before_account_matrix() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn cli_value_budget_is_independent_of_submit_timeout() {
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     const OK_NAMES: [&str; 4] = [
         "cli-budget-ok-pay",
         "cli-budget-ok-clm",
@@ -1605,11 +1735,7 @@ async fn cli_value_budget_is_independent_of_submit_timeout() {
     for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
         // 1 s submit timeout + 1.3 s first getHealth inside 30 s budget: succeeds.
         let ok_name = OK_NAMES[verb_idx];
-        let primary_rpc = match verb {
-            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
-            Verb::Claim => claim::ledger(true, 100_000_000),
-            Verb::Trustline => trustline::ledger(true, 0),
-        };
+        let primary_rpc = verb.ledger();
         primary_rpc.stall_after("getHealth", 0, std::time::Duration::from_millis(1_300));
         let spec = match verb {
             Verb::Pay | Verb::CreateAccount => Spec::new(ok_name),
@@ -1632,11 +1758,7 @@ async fn cli_value_budget_is_independent_of_submit_timeout() {
 
         // Over-budget readiness refuses before account reads, signing, or send.
         let fail_name = FAIL_NAMES[verb_idx];
-        let primary_over = match verb {
-            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
-            Verb::Claim => claim::ledger(true, 100_000_000),
-            Verb::Trustline => trustline::ledger(true, 0),
-        };
+        let primary_over = verb.ledger();
         primary_over.stall_after("getHealth", 0, std::time::Duration::from_millis(500));
         let spec_over = match verb {
             Verb::Pay | Verb::CreateAccount => Spec::new(fail_name),
@@ -1706,7 +1828,6 @@ async fn classic_public_send_margin_matrix() {
         LookupOutcome, OperationRecorder, PersistedWindowStore,
     };
 
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     const MARGIN_NAMES: [[&str; 3]; 4] = [
         ["cli-mg-pay-out", "cli-mg-pay-at", "cli-mg-pay-in"],
         ["cli-mg-clm-out", "cli-mg-clm-at", "cli-mg-clm-in"],
@@ -1721,13 +1842,7 @@ async fn classic_public_send_margin_matrix() {
                 .enumerate()
         {
             let name = MARGIN_NAMES[verb_idx][case_idx];
-            let primary_rpc = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            };
+            let primary_rpc = verb.ledger();
             let spec = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(name),
                 Verb::Claim => claim::spec(name),
@@ -1872,11 +1987,7 @@ async fn classic_public_send_margin_matrix() {
             "cli-mg-sh-trs",
         ];
         let short_name = SHORT_NAMES[verb_idx];
-        let short_rpc = match verb {
-            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
-            Verb::Claim => claim::ledger(true, 100_000_000),
-            Verb::Trustline => trustline::ledger(true, 0),
-        };
+        let short_rpc = verb.ledger();
         let short_spec = match verb {
             Verb::Pay | Verb::CreateAccount => Spec::new(short_name),
             Verb::Claim => claim::spec(short_name),
@@ -1957,7 +2068,6 @@ async fn classic_public_attempt_send_by_matrix() {
             stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
         ))
     };
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
         // 1. Successful run: inspect attempt send_by_ms vs submission max_time and restart persistence.
         {
@@ -1966,14 +2076,7 @@ async fn classic_public_attempt_send_by_matrix() {
             let _wall = pin_wall_clock(wall_now_ms);
             let readiness_close_secs = wall_now_ms / 1_000;
             let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let primary_rpc = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            }
-            .with_close_clock(move || readiness_close_secs);
+            let primary_rpc = verb.ledger().with_close_clock(move || readiness_close_secs);
             let spec = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(ok_name),
                 Verb::Claim => claim::spec(ok_name),
@@ -2020,50 +2123,40 @@ async fn classic_public_attempt_send_by_matrix() {
             let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
             let delay_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let delay_sends_hook = Arc::clone(&delay_sends);
-            let primary_delay = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            }
-            .with_close_clock(move || readiness_close_secs)
-            .with_script(move |method, _, _| {
-                if method == "sendTransaction" {
-                    delay_sends_hook.fetch_add(1, Ordering::SeqCst);
-                }
-                None
-            });
+            let primary_delay = verb
+                .ledger()
+                .with_close_clock(move || readiness_close_secs)
+                .with_script(move |method, _, _| {
+                    if method == "sendTransaction" {
+                        delay_sends_hook.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None
+                });
             // Keep only a weak handle inside the wiremock responder so the
             // guard always drops synchronously when this block ends.
             let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
             let clock_slot_hook = Arc::clone(&clock_slot);
-            let oracle_delay = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            }
-            .with_close_clock(move || readiness_close_secs)
-            .with_script(move |method, _, _| {
-                // Fires during submission_observation right after mint_authorization and before
-                // bind_authorized + attach_signature_authorized + submit_authorized_transaction_and_wait.
-                // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
-                // last whole second before `authority_end_ms`:
-                // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
-                // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
-                // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
-                // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
-                // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
-                if method == "getLatestLedger"
-                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
-                    && let Some(clock) = weak.upgrade()
-                {
-                    clock.set(*target_ms);
-                }
-                None
-            });
+            let oracle_delay = verb
+                .ledger()
+                .with_close_clock(move || readiness_close_secs)
+                .with_script(move |method, _, _| {
+                    // Fires during submission_observation right after mint_authorization and before
+                    // bind_authorized + attach_signature_authorized + submit_authorized_transaction_and_wait.
+                    // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
+                    // last whole second before `authority_end_ms`:
+                    // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
+                    // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
+                    // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
+                    // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
+                    // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
+                    if method == "getLatestLedger"
+                        && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                        && let Some(clock) = weak.upgrade()
+                    {
+                        clock.set(*target_ms);
+                    }
+                    None
+                });
             let spec_delay = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(delay_name),
                 Verb::Claim => claim::spec(delay_name),
@@ -2130,48 +2223,38 @@ async fn classic_public_attempt_send_by_matrix() {
             let send_started_hook = Arc::clone(&send_started);
             let (release_tx, release_rx) = mpsc::channel::<()>();
             let release_rx = Arc::new(Mutex::new(release_rx));
-            let primary_retry = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            }
-            .with_close_clock(move || readiness_close_secs)
-            .with_script(move |method, _, _| {
-                if method == "sendTransaction" {
-                    sends_hook.fetch_add(1, Ordering::SeqCst);
-                    send_started_hook.store(true, Ordering::SeqCst);
-                    let _ = release_rx.lock().unwrap().recv();
-                    Some(json!({
-                        "status": "TRY_AGAIN_LATER",
-                        "hash": "0".repeat(64),
-                        "latestLedger": 2000,
-                        "latestLedgerCloseTime": "1",
-                    }))
-                } else {
-                    None
-                }
-            });
+            let primary_retry = verb
+                .ledger()
+                .with_close_clock(move || readiness_close_secs)
+                .with_script(move |method, _, _| {
+                    if method == "sendTransaction" {
+                        sends_hook.fetch_add(1, Ordering::SeqCst);
+                        send_started_hook.store(true, Ordering::SeqCst);
+                        let _ = release_rx.lock().unwrap().recv();
+                        Some(json!({
+                            "status": "TRY_AGAIN_LATER",
+                            "hash": "0".repeat(64),
+                            "latestLedger": 2000,
+                            "latestLedgerCloseTime": "1",
+                        }))
+                    } else {
+                        None
+                    }
+                });
             let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
             let clock_slot_hook = Arc::clone(&clock_slot);
-            let oracle_retry = match verb {
-                Verb::Pay | Verb::CreateAccount => {
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                }
-                Verb::Claim => claim::ledger(true, 100_000_000),
-                Verb::Trustline => trustline::ledger(true, 0),
-            }
-            .with_close_clock(move || readiness_close_secs)
-            .with_script(move |method, _, _| {
-                if method == "getLatestLedger"
-                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
-                    && let Some(clock) = weak.upgrade()
-                {
-                    clock.set(*target_ms);
-                }
-                None
-            });
+            let oracle_retry = verb
+                .ledger()
+                .with_close_clock(move || readiness_close_secs)
+                .with_script(move |method, _, _| {
+                    if method == "getLatestLedger"
+                        && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                        && let Some(clock) = weak.upgrade()
+                    {
+                        clock.set(*target_ms);
+                    }
+                    None
+                });
             let spec_retry = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(retry_name),
                 Verb::Claim => claim::spec(retry_name),
@@ -2249,17 +2332,11 @@ async fn public_readiness_clock_failure_matrix() {
         "cli-clk-fail-crt",
         "cli-clk-fail-trs",
     ];
-    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
     for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
         let name = CLOCK_NAMES[verb_idx];
         let fail_clock = Arc::new(AtomicBool::new(false));
         let arm_on_ledgers = Arc::clone(&fail_clock);
-        let primary_rpc = match verb {
-            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
-            Verb::Claim => claim::ledger(true, 100_000_000),
-            Verb::Trustline => trustline::ledger(true, 0),
-        }
-        .with_script(move |method, _, _| {
+        let primary_rpc = verb.ledger().with_script(move |method, _, _| {
             if method == "getLedgers" {
                 arm_on_ledgers.store(true, Ordering::SeqCst);
             }
