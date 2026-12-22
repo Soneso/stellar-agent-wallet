@@ -24,10 +24,10 @@ use stellar_agent_sep43::Sep43Error;
 #[non_exhaustive]
 pub enum X402Error {
     /// A typed resolver or consumption refusal, with operator-only proof details.
-    #[error("mainnet payment authorization refused")]
+    #[error("payment authorization refused")]
     MainnetAuthorization(#[from] stellar_agent_network::mainnet::MainnetAuthorizationError),
     /// An authorization refusal already logged by the SEP-43 signing boundary.
-    #[error("mainnet payment authorization refused")]
+    #[error("payment authorization refused")]
     MainnetAuthorizationRefused,
     /// The payment-required object could not be decoded.
     ///
@@ -273,8 +273,8 @@ impl X402Error {
     /// `wallet.clock_error`, the code every other signing path answers for the
     /// same refusal. [`X402Error::Deadline`] and [`X402Error::Margin`] map to
     /// `network.mainnet_authorization_refused`, matching the classic
-    /// deadline-within-margin wire code. A total-budget epoch refusal of the
-    /// mainnet authorization keeps its `policy.total_epoch_*` code.
+    /// deadline-within-margin wire code. A total-budget epoch refusal
+    /// keeps its `policy.total_epoch_*` code.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -387,7 +387,7 @@ mod tests {
 
     use super::*;
 
-    /// An accounting refusal of the mainnet resolver keeps its typed code.
+    /// An accounting refusal of the payment resolver keeps its typed code.
     #[test]
     fn wire_code_keeps_accounting_refusals() {
         use stellar_agent_network::mainnet::{AccountingRefusal, MainnetAuthorizationError};
@@ -660,7 +660,7 @@ mod tests {
         for precondition in [P::ApprovalTtlExceedsRule, P::NotOpen, P::WitnessRequired] {
             let error = X402Error::from(A::Refused(precondition));
             assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
-            assert_eq!(error.to_string(), "mainnet payment authorization refused");
+            assert_eq!(error.to_string(), "payment authorization refused");
             assert!(!error.to_string().contains(precondition.label()));
         }
         let error = X402Error::from(A::PolicyDenied(Box::new(
@@ -674,7 +674,7 @@ mod tests {
         let error = X402Error::from(Sep43Error::MainnetAuthorizationRefused);
         assert!(matches!(error, X402Error::MainnetAuthorizationRefused));
         assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
-        assert_eq!(error.to_string(), "mainnet payment authorization refused");
+        assert_eq!(error.to_string(), "payment authorization refused");
     }
 
     #[test]

@@ -51,13 +51,13 @@ ed25519-dalek  = { workspace = true }
 rand_core      = { workspace = true }
 stellar-xdr    = { workspace = true }
 stellar-strkey = { workspace = true }
-stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
+stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers", "test-hooks"] }
 sha2   = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
 
 [features]
-# Enables mainnet-write in core, network and sep10 and compiles the authorized gate.
+# Enables mainnet-write in core, network and sep10.
 mainnet-write = [
     "stellar-agent-core/mainnet-write",
     "stellar-agent-network/mainnet-write",
