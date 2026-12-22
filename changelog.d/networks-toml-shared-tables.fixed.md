@@ -1,0 +1,1 @@
+- Keep the other registry's tables when saving networks.toml: each save rewrites only its own table and preserves the other registry's tables. Thanks to @KBVKarthik.

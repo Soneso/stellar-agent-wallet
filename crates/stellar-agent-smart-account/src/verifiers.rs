@@ -976,17 +976,24 @@ impl VerifierRegistry {
         Ok(RecordOutcome::Recorded)
     }
 
-    /// Persists the registry to disk.
+    /// Persists the registry to disk atomically.
     ///
-    /// Uses an atomic write: the TOML is written to a sibling temp file in the same
-    /// parent directory, then renamed into place.  The temp file (and final file) are
-    /// created with mode `0600` on POSIX.  The parent directory is created (recursively)
-    /// with mode `0700` on POSIX if it does not already exist.
+    /// Reads `networks.toml` at save time and replaces only the `[networks]`
+    /// top-level table; every other top-level table (e.g. `[multicall.*]` from
+    /// `MulticallRegistry`) is kept unchanged. Fully-empty records are omitted.
+    /// When the file is absent it is created with only the `[networks]` table.
+    /// When the file exists but is not valid TOML, returns
+    /// [`SaError::NetworksTomlParse`] and leaves the file unchanged. Writes to a
+    /// sibling temp file then renames into place (atomic on POSIX). The temp
+    /// file and final file are created with mode `0600` on POSIX; the parent
+    /// directory is created with mode `0700`.
     ///
     /// # Errors
     ///
     /// - [`SaError::NetworksTomlIo`]: any I/O failure during directory creation,
     ///   temp-file write, `fsync`, or rename.
+    /// - [`SaError::NetworksTomlParse`]: the file exists but is not valid TOML. The
+    ///   file is left unchanged.
     ///
     /// # Panics
     ///
@@ -1020,28 +1027,24 @@ impl VerifierRegistry {
 
         create_dir_0700(parent).map_err(|e| SaError::NetworksTomlIo { source: e })?;
 
-        // Build the TOML file contents.  Fully-empty records (no contract slot
-        // populated) are omitted so a transiently-created-then-emptied entry
-        // does not persist an all-null network table.
-        let file = RegistryFile {
-            networks: self
-                .entries
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| (k.clone(), NetworkEntry::from(v)))
-                .collect(),
-        };
-
-        let toml_str = toml::to_string_pretty(&file).map_err(|e| {
-            // toml::ser::Error does not implement std::io::Error; wrap as io::Error.
-            SaError::NetworksTomlIo {
+        // Build the networks section, omitting fully-empty records.
+        let networks_map: HashMap<String, NetworkEntry> = self
+            .entries
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.clone(), NetworkEntry::from(v)))
+            .collect();
+        let section_str =
+            toml::to_string_pretty(&networks_map).map_err(|e| SaError::NetworksTomlIo {
                 source: std::io::Error::other(e.to_string()),
-            }
-        })?;
+            })?;
+        let section: toml::Value =
+            toml::from_str(&section_str).map_err(|e| SaError::NetworksTomlIo {
+                source: std::io::Error::other(e.to_string()),
+            })?;
 
-        // Atomic write: write to temp file, fsync, rename.
-        atomic_write_0600(parent, path, toml_str.as_bytes())
-            .map_err(|e| SaError::NetworksTomlIo { source: e })?;
+        // Merge only the [networks] table; keep every other top-level table.
+        save_merged_toml_section(path, "networks", section)?;
 
         Ok(())
     }
@@ -1215,6 +1218,59 @@ pub(crate) fn atomic_write_0600(
 
     // Atomically rename into place.
     tmp.persist(path).map_err(|e| e.error)?;
+
+    Ok(())
+}
+
+/// Merges one top-level TOML section into `networks.toml`, replacing only
+/// `key` (`"networks"` or `"multicall"`) and keeping every other top-level
+/// table.  Reads the file as it is at save time.  When the file is absent it
+/// is created with only `key`.  When the file exists but is not valid TOML,
+/// returns [`SaError::NetworksTomlParse`] and leaves the file unchanged.
+/// Written atomically with parent directory mode `0700` and file mode `0600`.
+pub(crate) fn save_merged_toml_section(
+    path: &std::path::Path,
+    key: &str,
+    section: toml::Value,
+) -> Result<(), SaError> {
+    let parent = path.parent().ok_or_else(|| SaError::NetworksTomlIo {
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "registry path has no parent directory",
+        ),
+    })?;
+
+    create_dir_0700(parent).map_err(|e| SaError::NetworksTomlIo { source: e })?;
+
+    let mut table: toml::map::Map<String, toml::Value> = if path.exists() {
+        let contents =
+            std::fs::read_to_string(path).map_err(|e| SaError::NetworksTomlIo { source: e })?;
+        match toml::from_str::<toml::Value>(&contents) {
+            Ok(toml::Value::Table(t)) => t,
+            Ok(_) => toml::map::Map::new(),
+            Err(e) => {
+                return Err(SaError::NetworksTomlParse {
+                    position: stellar_agent_core::profile::toml_diagnostic::toml_error_position(
+                        &contents,
+                        e.span().map(|span| span.start),
+                    ),
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    } else {
+        toml::map::Map::new()
+    };
+
+    table.insert(key.to_owned(), section);
+
+    let file = toml::Value::Table(table);
+    let toml_str = toml::to_string_pretty(&file).map_err(|e| SaError::NetworksTomlIo {
+        source: std::io::Error::other(e.to_string()),
+    })?;
+
+    atomic_write_0600(parent, path, toml_str.as_bytes())
+        .map_err(|e| SaError::NetworksTomlIo { source: e })?;
 
     Ok(())
 }
@@ -1986,5 +2042,98 @@ mod tests {
             .expect("second record");
         assert_eq!(first, RecordOutcome::Recorded);
         assert_eq!(second, RecordOutcome::AlreadyRecorded);
+    }
+
+    /// `VerifierRegistry::persist` keeps the `[multicall.*]` tables written by
+    /// `MulticallRegistry` when it writes its own `[networks.*]` table to the
+    /// same `networks.toml`.
+    #[test]
+    fn persist_keeps_multicall_tables() {
+        use crate::multicall::{MULTICALL_WASM_SHA256, MulticallRegistry, MulticallRegistryEntry};
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("networks.toml");
+        let passphrase = "Test SDF Network ; September 2015";
+        let address = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
+        // MulticallRegistry saves a router under [multicall.<safename>].
+        let mut reg = MulticallRegistry::load(&path).expect("load");
+        reg.register(MulticallRegistryEntry {
+            network_passphrase: passphrase.to_owned(),
+            address: address.to_owned(),
+            wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
+        })
+        .expect("register");
+        reg.save().expect("save");
+
+        // VerifierRegistry persists an Ed25519 verifier into the same file.
+        let mut verifier_reg = VerifierRegistry::open_at(path.clone()).expect("open");
+        verifier_reg
+            .record_ed25519_verifier(passphrase, address.to_owned(), ed25519_sha256().to_owned())
+            .expect("record");
+        verifier_reg.persist().expect("persist");
+
+        // The multicall router survives the verifier persist.
+        let reg2 = MulticallRegistry::load(&path).expect("re-load");
+        let entry = reg2
+            .lookup(passphrase)
+            .expect("lookup")
+            .expect("router entry must survive verifier persist");
+        assert_eq!(entry.network_passphrase, passphrase);
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.wasm_sha256, MULTICALL_WASM_SHA256);
+
+        // The verifier entry loads back.
+        let verifier_reg2 = VerifierRegistry::open_at(path).expect("re-open");
+        let entry = verifier_reg2
+            .ed25519_verifier_for(passphrase)
+            .expect("verifier entry must survive persist");
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.wasm_sha256, ed25519_sha256());
+    }
+
+    /// `persist` and `save` each return `NetworksTomlParse` when the file
+    /// exists but is not valid TOML, and leave the file bytes unchanged.
+    #[test]
+    fn registry_writes_refuse_unparsable_file() {
+        use crate::multicall::{MULTICALL_WASM_SHA256, MulticallRegistry, MulticallRegistryEntry};
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("networks.toml");
+        assert!(!path.exists(), "pre-condition: path must be absent");
+
+        // Open both registries on the absent path: empty, in-memory.
+        let verifier_reg = VerifierRegistry::open_at(path.clone()).expect("open");
+        let mut multi_reg = MulticallRegistry::load(&path).expect("load");
+
+        // Write invalid TOML at the path.
+        let invalid = b"[[[invalid toml\n";
+        std::fs::write(&path, invalid).expect("write invalid toml");
+        let before = std::fs::read(&path).expect("read bytes");
+
+        // `persist` reads the file at save time and refuses invalid TOML.
+        let err = verifier_reg.persist().expect_err("persist must refuse");
+        assert!(
+            matches!(err, SaError::NetworksTomlParse { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // `save` reads the file at save time and refuses invalid TOML too.
+        multi_reg
+            .register(MulticallRegistryEntry {
+                network_passphrase: "Test SDF Network ; September 2015".to_owned(),
+                address: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
+                wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
+            })
+            .expect("register");
+        let err = multi_reg.save().expect_err("save must refuse");
+        assert!(
+            matches!(err, SaError::NetworksTomlParse { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // The file bytes stay unchanged.
+        let after = std::fs::read(&path).expect("read bytes");
+        assert_eq!(after, before, "file bytes must stay unchanged");
     }
 }
