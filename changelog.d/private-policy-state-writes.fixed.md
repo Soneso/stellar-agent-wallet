@@ -1,1 +1,1 @@
-- Publish policy window state with mode `0600` on Unix when a readable temporary file is left from an earlier write; a write fails if the mode cannot be set. Thanks to @ifaizk5.
+- Write policy window state on Unix to a new file with mode `0600` when a file or a link already exists at its temporary path. Before, the state took over the mode of that file, and whoever had opened it while it was readable could read the new state. Thanks to @ifaizk5.

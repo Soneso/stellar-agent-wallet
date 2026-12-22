@@ -6182,6 +6182,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn create_truncated_0600_empties_and_restricts_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("existing");
+        fs::write(&path, b"content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        drop(create_truncated_0600(&path).unwrap());
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), 0);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn a_failing_append_leaves_the_outbox_byte_identical() {
         let dir = TempDir::new().unwrap();
