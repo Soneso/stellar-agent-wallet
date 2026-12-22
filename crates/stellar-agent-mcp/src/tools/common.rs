@@ -3093,44 +3093,6 @@ impl WalletServer {
         Ok(descriptor)
     }
 
-    /// Captures an independent frame without reconciliation and evaluates it.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "descriptor observations and evaluation mode share one captured frame"
-    )]
-    async fn capture_and_evaluate(
-        &self,
-        descriptor: &ToolDescriptor,
-        args_value: &Value,
-        value: Option<stellar_agent_core::policy::v1::ValueClass>,
-        account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
-        identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
-        scope: EvaluationScope,
-        now_ms: u64,
-        mode: GateMode<'_>,
-    ) -> Result<(GateEvaluation, Arc<GateSnapshot>), ToolError> {
-        let snapshot = match mode {
-            GateMode::ApprovalStatus(image, read_ms) => {
-                self.capture_status_snapshot(&descriptor.name, image, read_ms)
-                    .await?
-            }
-            _ => self.capture_gate_snapshot(&descriptor.name, now_ms).await?,
-        };
-        let evaluation = self
-            .evaluate_with_descriptor(
-                descriptor,
-                args_value,
-                value,
-                account_view,
-                identity_view,
-                scope,
-                &snapshot,
-                mode,
-            )
-            .await?;
-        Ok((evaluation, snapshot))
-    }
-
     /// Evaluates another descriptor against an existing gate's frame.
     #[allow(
         clippy::too_many_arguments,
@@ -3288,52 +3250,40 @@ impl WalletServer {
             .map_err(engine_required)
     }
 
+    /// Captures one gate's private frame at `now_ms`, or at the approval
+    /// facade's read instant.
+    ///
+    /// # Errors
+    ///
+    /// The read and hydration refusals of the window state.
     async fn capture_gate_snapshot(
         &self,
         tool: &str,
         now_ms: u64,
+        mode: GateMode<'_>,
     ) -> Result<Arc<GateSnapshot>, ToolError> {
-        let store = stellar_agent_core::policy::v1::PolicyStateStore::new();
+        let state = stellar_agent_core::policy::v1::PolicyStateStore::new();
         if self.policy_engine.window_state_store().is_some() {
-            let profile_name = self.profile_name_for_approval();
-            let window_store = self.window_store.clone();
-            window_store
-                .load_into_at(&profile_name, self.security_profile(), &store, now_ms)
-                .map_err(|e| window_refresh_error(&e))?;
-        }
-        self.gate_frame(tool, store, now_ms).await
-    }
-
-    /// Captures an approval status frame from the facade's verified image at
-    /// `read_ms`, the instant the facade read it, with no second window read.
-    async fn capture_status_snapshot(
-        &self,
-        tool: &str,
-        image: &Result<
-            stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'_>,
-            stellar_agent_network::policy_state::WindowStoreError,
-        >,
-        read_ms: u64,
-    ) -> Result<Arc<GateSnapshot>, ToolError> {
-        let store = stellar_agent_core::policy::v1::PolicyStateStore::new();
-        if self.policy_engine.window_state_store().is_some() {
-            match image {
-                Ok(image) => image
-                    .hydrate_into(&store)
+            match mode {
+                GateMode::ApprovalStatus(Ok(image), _) => image
+                    .hydrate_into(&state)
                     .map_err(|e| window_refresh_error(&e))?,
-                Err(error) => return Err(window_refresh_error(error)),
+                GateMode::ApprovalStatus(Err(error), _) => return Err(window_refresh_error(error)),
+                _ => self
+                    .window_store
+                    .load_into_at(
+                        &self.profile_name_for_approval(),
+                        self.security_profile(),
+                        &state,
+                        now_ms,
+                    )
+                    .map_err(|e| window_refresh_error(&e))?,
             }
         }
-        self.gate_frame(tool, store, read_ms).await
-    }
-
-    /// Completes a frame with the counterparty cache and its policy instant.
-    async fn gate_frame(
-        &self,
-        tool: &str,
-        store: stellar_agent_core::policy::v1::PolicyStateStore,
-        now_ms: u64,
-    ) -> Result<Arc<GateSnapshot>, ToolError> {
+        let now_ms = match mode {
+            GateMode::ApprovalStatus(_, read_ms) => read_ms,
+            _ => now_ms,
+        };
         let cache = match stellar_agent_network::CounterpartyCacheSnapshot::from_resolver(
             &*self.counterparty_resolver,
         )
@@ -3351,7 +3301,7 @@ impl WalletServer {
         };
 
         Ok(Arc::new(GateSnapshot {
-            policy: PolicyEvaluationSnapshot::new(store, now_ms),
+            policy: PolicyEvaluationSnapshot::new(state, now_ms),
             cache,
         }))
     }
@@ -3788,10 +3738,12 @@ impl WalletServer {
         let descriptor = self.checked_policy_descriptor(tool_name, args_value, chain_id)?;
 
         // Settle the reservations that have stood long enough to be
-        // settleable, before the refresh below reads them.
+        // settleable, before the capture below reads them.
         //
-        // The pass writes the window file before this gate captures its private
-        // image, so the evaluation includes the reconciled reservations.
+        // The pass expires a hold after the end of its stored horizon. A capture
+        // counts a hold for the length of the queried window, which is longer
+        // after a policy lengthens it. The order keeps an expired hold out of
+        // this evaluation.
         //
         // A reservation counts against the operator's caps while it stands, so
         // the oldest few are asked about first. This pass is not a gate: a
@@ -3832,38 +3784,18 @@ impl WalletServer {
 
         // Each gate owns a private hydrated image; paired checks retain it.
         let now_ms = policy_now_ms().map_err(|error| policy_clock_refusal(&error))?;
-        // Final resolvers read the shared engine store at this gate's instant.
-        if let Some(store) = self.policy_engine.window_state_store() {
-            store.clear().map_err(|e| {
-                ToolError::Business(business_error_result(
-                    "policy.engine_required",
-                    format!("policy window-state refresh failed (in-memory clear): {e}"),
-                ))
-            })?;
-            let profile_name = self.profile_name_for_approval();
-            let window_store = self.window_store.clone();
-            let loaded = match mode {
-                GateMode::ApprovalStatus(snapshot, _) => match snapshot {
-                    Ok(snapshot) => snapshot
-                        .hydrate_into(store)
-                        .map_err(|e| window_refresh_error(&e)),
-                    Err(error) => Err(window_refresh_error(error)),
-                },
-                _ => window_store
-                    .load_into_at(&profile_name, self.security_profile(), store, now_ms)
-                    .map_err(|e| window_refresh_error(&e)),
-            };
-            loaded?;
-        }
-        let (evaluation, snapshot) = self
-            .capture_and_evaluate(
+        let snapshot = self
+            .capture_gate_snapshot(&descriptor.name, now_ms, mode)
+            .await?;
+        let evaluation = self
+            .evaluate_with_descriptor(
                 &descriptor,
                 args_value,
                 value,
                 account_view,
                 identity_view,
                 scope,
-                now_ms,
+                &snapshot,
                 mode,
             )
             .await?;
@@ -3966,7 +3898,7 @@ pub(super) fn window_refresh_refusal(
     }
     business_error_result(
         "policy.engine_required",
-        e.with_recovery_notice(format!("policy window-state store failed to refresh ({e})")),
+        e.with_recovery_notice(format!("policy window-state store could not be read ({e})")),
     )
 }
 
@@ -7546,7 +7478,7 @@ pub(crate) mod tests {
             );
             assert!(server.mainnet_context.is_none());
             let snapshot = server
-                .capture_gate_snapshot("stellar_pay", 1000)
+                .capture_gate_snapshot("stellar_pay", 1000, GateMode::Strict)
                 .await
                 .unwrap();
             let evaluation = server.evaluate_policy_in_snapshot("stellar_pay", &serde_json::json!({"chain_id":"stellar:testnet", "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "asset":"native", "amount_stroops":"101", "total_fee_stroops":0}), "stellar:testnet", None, None, None, &snapshot).await.unwrap();
@@ -8368,7 +8300,7 @@ pub(crate) mod tests {
                     decision: None,
                     snapshot: Some(
                         server
-                            .capture_gate_snapshot("stellar_pay", captured_ms)
+                            .capture_gate_snapshot("stellar_pay", captured_ms, GateMode::Strict)
                             .await
                             .unwrap(),
                     ),
@@ -22187,15 +22119,19 @@ pub(crate) mod tests {
                 .checked_policy_descriptor("stellar_pay_commit", &f.args(), "stellar:mainnet")
                 .unwrap();
             for _ in 0..2 {
-                let (evaluation, _) = server
-                    .capture_and_evaluate(
+                let snapshot = server
+                    .capture_gate_snapshot("stellar_pay_commit", now, GateMode::Strict)
+                    .await
+                    .unwrap();
+                let evaluation = server
+                    .evaluate_with_descriptor(
                         &descriptor,
                         &f.args(),
                         None,
                         None,
                         None,
                         EvaluationScope::Classic,
-                        now,
+                        &snapshot,
                         GateMode::Strict,
                     )
                     .await
@@ -22228,11 +22164,13 @@ pub(crate) mod tests {
             }
         }
 
-        /// A long-lived server refreshes reset history before final resolution.
+        /// Final resolution evaluates the window file at its own instant: neither
+        /// a stale engine store nor another gate between the commit gate and
+        /// final resolution changes its answer.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
-        async fn mainnet_commit_refreshes_shared_state_after_durable_reset() {
+        async fn mainnet_commit_resolves_on_its_own_window_image() {
             use stellar_agent_core::policy::v1::criteria::state_store::{
                 StateKey, WindowEntry, WindowLimit,
             };
@@ -22303,13 +22241,18 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(matches!(outcome, DispatchOutcome::Allow(_)));
 
-            // A second durable reset falls between the commit gate and final
-            // resolution. The commit below needs only the gate's refresh of
-            // the shared image above, not a later reload; final resolution
-            // still evaluates the shared engine, so this is no fresh-frame
-            // proof.
-            writer.record_and_persist(profile, &[entry]).unwrap();
+            // A second gate reads a full window between the commit gate and
+            // final resolution, and a reset empties the window again. No gate
+            // writes the engine's store, and final resolution reads the file.
+            writer
+                .record_and_persist(profile, &vec![entry; 10])
+                .unwrap();
+            let second = server
+                .dispatch_gate("stellar_pay_commit", &f.args(), "stellar:mainnet")
+                .await;
+            assert!(second.is_err(), "the full window denies the second gate");
             reset("after-commit-gate");
+            assert_eq!(shared.query_window(&key, now).unwrap(), (10, 10));
             let durable = stellar_agent_core::policy::v1::PolicyStateStore::new();
             writer
                 .load_into_at("operator", profile, &durable, now)
@@ -22349,7 +22292,7 @@ pub(crate) mod tests {
             .await;
             assert!(
                 resolved.is_ok(),
-                "durable reset lets the long-lived server commit through final resolution: {resolved:?}"
+                "final resolution evaluates the durable window, not another gate's image: {resolved:?}"
             );
             assert_eq!(authorizations(&f).len(), 1);
         }

@@ -1981,24 +1981,21 @@ pub trait PolicyEngine: Send + Sync {
         })
     }
 
-    /// Returns the engine's in-memory sliding-window state store, for a
-    /// caller that needs to REPLACE its contents with a freshly re-hydrated
-    /// view before evaluation (a long-lived engine instance, such as the MCP
-    /// server, must not evaluate stateful criteria against a startup-frozen store;
-    /// see [`crate::policy::v1::PolicyStateStore`]'s module docs for why a
-    /// merge-on-top-of-stale-entries approach is wrong here).
+    /// Returns the engine's in-memory sliding-window state store.
+    ///
+    /// An MCP gate asks only whether the engine holds window state: it evaluates
+    /// a private image of the persisted window through
+    /// [`PolicyEngine::evaluate_in_snapshot`].
     ///
     /// The default is `None`, correct for engines that hold no window state
     /// ([`NoopPolicyEngine`]). [`crate::policy::v1::PolicyEngineV1`] overrides
     /// this to return `Some(&self.state_store)`.
     ///
-    /// Callers that need a fresh view call
+    /// A process that evaluates this store itself calls
     /// [`crate::policy::v1::criteria::state_store::PolicyStateStore::clear`]
-    /// on the returned store and then re-populate it from the persisted
-    /// on-disk store (`stellar_agent_network::policy_state::PersistedWindowStore::load_into`,
-    /// unreachable from this crate; see that module's crate-placement
-    /// rationale): clear-then-load, never load-on-top, so entries a
-    /// concurrent process has since superseded cannot linger.
+    /// and then loads the persisted window
+    /// (`stellar_agent_network::policy_state::PersistedWindowStore::load_into`):
+    /// a load on top would keep entries that another process has superseded.
     #[must_use]
     fn window_state_store(
         &self,

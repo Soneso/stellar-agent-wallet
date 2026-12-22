@@ -58,17 +58,9 @@ impl PolicyEngine for Engine {
         _: Option<&dyn stellar_agent_core::policy::v1::CounterpartyCacheView>,
         _: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
         _: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
-        now: u64,
+        _: u64,
     ) -> Result<Decision, PolicyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            self.state
-                .query_window(&StateKey::new("snapshot", 1, "native", 3600), now)
-                .unwrap()
-                .0,
-            7,
-            "dispatch uses facade-derived counters"
-        );
         match self.decision.load(Ordering::SeqCst) {
             0 => Ok(Decision::Allow),
             1 => Ok(Decision::Deny(DenyReason::NoMatchingRule)),
@@ -199,7 +191,12 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
             .await
             .is_ok()
     );
-    assert_eq!(reads.load(Ordering::SeqCst), 2, "other gates still hydrate");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "other gates read once");
+    assert_eq!(
+        engine.state.query_window(&state_key, now).unwrap(),
+        (3 * 99, 3),
+        "no gate writes the engine's store"
+    );
     let mut corrupt = window_before.clone();
     corrupt[0] ^= 1;
     std::fs::write(store.path(), corrupt).unwrap();
@@ -276,7 +273,8 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         Profile::builder_testnet_named("rated", "rated-sign", "key", "rated-nonce", "key")
             .with_noop_engine()
             .build();
-    PersistedWindowStore::for_profile("rated")
+    let store = PersistedWindowStore::for_profile("rated");
+    store
         .record_and_persist(
             &profile,
             &[WindowEntry::new(
@@ -301,7 +299,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         "123".into(),
         600_000,
     );
-    let mut server = WalletServer::new(profile).unwrap();
+    let mut server = WalletServer::new(profile.clone()).unwrap();
     let inbox = server.resolve_approval_dir().unwrap().join("rated.toml");
     PendingApprovalStore::open(inbox)
         .unwrap()
@@ -325,7 +323,14 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         signature: None,
     };
     server.set_policy_engine_for_test(Arc::new(PolicyEngineV1::new(document, "rated".into())));
-    for (at, denied) in [(now, true), (now + 1, false)] {
+    for (at, denied, earlier_build) in [
+        (now, true, false),
+        (now + 1, false, false),
+        (now, true, true),
+    ] {
+        if earlier_build {
+            store.seal_earlier_build_for_test(&profile, None).unwrap();
+        }
         server.set_clock_for_test(Arc::new(MockClock::new(move || Ok(at))));
         let result = server
             .approval_status_for_test(entry.approval_nonce.clone())

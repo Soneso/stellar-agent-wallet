@@ -5622,7 +5622,7 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
     };
     assert_eq!(
         result["ok"], true,
-        "the public commit refreshes stale shared history before final resolution: {result}"
+        "the public commit evaluates durable history, not the stale engine store: {result}"
     );
     assert_eq!(arrivals.load(Ordering::SeqCst), 1);
     assert_eq!(run.control.sent().len(), 1);

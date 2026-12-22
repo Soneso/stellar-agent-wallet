@@ -42,6 +42,7 @@ landed = [
   "operation-provenance-storage",
   "oracle-outcome-verification",
   "passkey-chain-verification",
+  "policy-dispatch-snapshot",
   "policy-views-floors",
   "pre-send-recorder-core",
   "private-io-leaves-shared",
@@ -1398,3 +1399,18 @@ single = "classify"
 retain = ["fn classify_exposure"]
 delegates_to = "ExposureOrigin::classify"
 reason = "The store adapter supplies stored-profile evidence to the shared exposure classifier used by settlement and detached recovery."
+
+[[donor]]
+key = "dispatch-window-read"
+summary = "Each gate and each final resolution loads its own window image."
+owner = "policy-dispatch-snapshot"
+deletes = "policy-dispatch-snapshot"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/tools/common.rs", "crates/stellar-agent-network/src/mainnet/resolve.rs", "crates/stellar-agent-network/src/policy_state/store.rs"]
+single = "load_into_at"
+absent = ["fn gate_frame", "fn capture_status_snapshot", "fn capture_and_evaluate", "struct RestrictedFrame"]
+retain = ["fn capture_gate_snapshot", "fn hydrate"]
+delegates_to = "load_into_at"
+reason = "Both load their private image from the window file."

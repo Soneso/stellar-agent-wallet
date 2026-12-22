@@ -278,8 +278,8 @@ pub fn record_authorized_window_state(
 
 /// Prepares ordered policy accounting and admits every item in one durable batch.
 ///
-/// A preparation failure can leave in-memory entries. Refresh the engine's
-/// window state from the durable store before the next dispatch.
+/// A preparation failure can leave entries in the engine's own store. A later
+/// evaluation reads the durable store first.
 ///
 /// # Errors
 /// Returns a typed store error for preparation, admission, or persistence failure.

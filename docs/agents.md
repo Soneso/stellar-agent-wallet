@@ -239,7 +239,7 @@ same wire code. The version marker reports compiled state, not setup completion.
 See [Policy and setup diagnostics](profiles.md#policy-and-setup-diagnostics)
 for the codes of a CLI policy engine that cannot be built.
 Evaluation failure uses `policy.engine_required`; unknown decisions use
-`policy.unexpected_decision`. On mainnet, an accounting error keeps
+`policy.unexpected_decision`. An accounting error keeps
 `policy.accounting_invalid` or `policy.accounting_overflow`.
 Policy denials retain `policy.deny.*`. A balance floor denial retains
 `account.unread`, `account.stale`, or `account.floor_refused`.

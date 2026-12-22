@@ -726,8 +726,8 @@ pub struct EvalContext<'a> {
     /// `Option<&CounterpartyCacheSnapshot>` to break the circular dependency
     /// between `stellar-agent-core` and `stellar-agent-network`
     /// (where `CounterpartyCacheSnapshot` lives and which already depends on
-    /// `stellar-agent-core`). The concrete snapshot is constructed in
-    /// `stellar-agent-mcp`'s dispatch site where both crates are in scope.
+    /// `stellar-agent-core`). The MCP dispatch site and the CLI `pay` gates
+    /// construct the concrete snapshot, where both crates are in scope.
     ///
     pub counterparty_cache: Option<&'a dyn CounterpartyCacheView>,
     /// Active SEP-10 session store for the `sep10_session_active` criterion.
@@ -764,10 +764,10 @@ pub struct EvalContext<'a> {
     pub sep45_sessions: Option<&'a dyn Sep45SessionView>,
     /// Sliding-window state store for per-period cap and rate-limit criteria.
     ///
-    /// Populated by the dispatch site with a reference to the process-lifetime
-    /// [`PolicyStateStore`].  Per-period cap and rate-limit criteria read
-    /// accumulated state from this store; recording new entries at commit time
-    /// is the dispatch site's responsibility.
+    /// The store that this evaluation reads: a private image of the persisted
+    /// window, or the engine's own store. Per-period cap and rate-limit criteria
+    /// read accumulated state from it; recording new entries at commit time is
+    /// the dispatch site's responsibility.
     pub state_store: &'a PolicyStateStore,
     /// Bundle view for multicall policy evaluation.
     ///
@@ -1657,9 +1657,6 @@ impl PolicyEngine for PolicyEngineV1 {
         )
     }
 
-    /// Returns `Some(&self.state_store)`; see the trait method's
-    /// documentation for why a caller needs this to refresh a long-lived
-    /// engine's window state before evaluation.
     fn window_state_store(&self) -> Option<&criteria::state_store::PolicyStateStore> {
         Some(&self.state_store)
     }

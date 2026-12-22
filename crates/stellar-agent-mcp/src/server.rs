@@ -86,9 +86,9 @@ use stellar_agent_core::{
     profile::schema::{KeyringEntryRef, PolicyEngineKind, Profile},
     timefmt::{Clock, default_clock},
 };
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
+use stellar_agent_network::CounterpartyResolver;
+use stellar_agent_network::counterparty::resolver_for_profile;
 use stellar_agent_network::keyring::{KeyringOperation, map_keyring_operation_error};
-use stellar_agent_network::{CounterpartyResolver, NoopCounterpartyResolver, StellarTomlResolver};
 use stellar_agent_nonce::{NonceMint, ReplayWindow};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -508,34 +508,6 @@ fn profile_name_from_key_ref(profile: &Profile) -> Result<String, BuildRegistryE
                  construction"
             ),
         })
-}
-
-fn build_counterparty_resolver(profile: &Profile) -> Arc<dyn CounterpartyResolver> {
-    let Ok(profile_name) = profile_name_from_key_ref(profile) else {
-        tracing::debug!("counterparty resolver disabled: profile name derivation failed");
-        return Arc::new(NoopCounterpartyResolver);
-    };
-    let Ok(cache_dir) =
-        stellar_agent_core::profile::schema::default_counterparty_cache_dir(&profile_name)
-    else {
-        tracing::debug!("counterparty resolver disabled: OS cache directory unavailable");
-        return Arc::new(NoopCounterpartyResolver);
-    };
-    if !cache_dir.exists() {
-        return Arc::new(NoopCounterpartyResolver);
-    }
-    match StellarTomlResolver::new(
-        &profile_name,
-        profile.counterparty_cache_key_id.clone(),
-        cache_dir,
-        DEFAULT_TTL,
-    ) {
-        Ok(resolver) => Arc::new(resolver),
-        Err(err) => {
-            tracing::debug!(error = %err, "counterparty resolver disabled: construction failed");
-            Arc::new(NoopCounterpartyResolver)
-        }
-    }
 }
 
 /// Constructs the concrete [`PolicyEngine`] for the given profile.
@@ -1019,7 +991,7 @@ impl WalletServer {
 
         let tool_registry = Arc::new(build_tool_registry()?);
         let tool_catalogue = Arc::new(ToolCatalogueAdapter::new(Arc::clone(&tool_registry)));
-        let counterparty_resolver = build_counterparty_resolver(security_profile);
+        let counterparty_resolver = resolver_for_profile(security_profile);
 
         Ok(Self {
             context,

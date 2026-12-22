@@ -899,7 +899,7 @@ The submission recorder writes the pending row in its pre-send step (`WalletSubm
 It collects every accounting entry before calling durable admission once.
 Admission holds the window-state lock while rereading authenticated state and checking all entries.
 A refused batch adds no usage, including when a later item cannot be sized.
-Preparation can change memory; the next dispatch clears it and reloads durable state.
+Preparation changes only memory; the next dispatch reads the durable state into its own image.
 `record_authorized_window_state` admits one tool's effects through the same durable admission, lock, and checks.
 
 The batch helper's durable admission runs generation work under the window-state lock.
@@ -923,7 +923,7 @@ The wire mapping depends on the entry point:
 
 | Surface | Code for durable accounting overflow |
 |---|---|
-| CLI policy-engine hydration and MCP policy-window refresh | `policy.accounting_overflow` |
+| CLI policy-engine hydration and MCP policy-window read | `policy.accounting_overflow` |
 | MCP x402 payment admission | `policy.accounting_overflow` |
 | Submission recording and recorder hydration, CLI and MCP | `submission.record_unavailable` |
 | Signed-intent recording | `submission.intent_record_unavailable` |

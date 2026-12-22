@@ -21,8 +21,13 @@
 //!
 //! Use [`CounterpartyCacheSnapshot`] for synchronous policy queries over a frozen view.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use stellar_agent_core::profile::{
+    name::derive_profile_name_from_owner_key,
+    schema::{Profile, default_counterparty_cache_dir},
+};
 use thiserror::Error;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -340,6 +345,39 @@ impl CounterpartyResolver for NoopCounterpartyResolver {
 
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError> {
         Ok(Vec::new())
+    }
+}
+
+/// The resolver over the cache directory `counterparty refresh` fills for
+/// `profile`.
+///
+/// Creates no directory. A profile without that directory, or whose resolver
+/// cannot be built, gets [`NoopCounterpartyResolver`], so criteria that need
+/// live evidence refuse.
+#[must_use]
+pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> {
+    let Some(profile_name) = derive_profile_name_from_owner_key(profile) else {
+        tracing::debug!("counterparty resolver disabled: profile name derivation failed");
+        return Arc::new(NoopCounterpartyResolver);
+    };
+    let Ok(cache_dir) = default_counterparty_cache_dir(profile_name) else {
+        tracing::debug!("counterparty resolver disabled: OS cache directory unavailable");
+        return Arc::new(NoopCounterpartyResolver);
+    };
+    if !cache_dir.exists() {
+        return Arc::new(NoopCounterpartyResolver);
+    }
+    match StellarTomlResolver::new(
+        profile_name,
+        profile.counterparty_cache_key_id.clone(),
+        cache_dir,
+        cache::DEFAULT_TTL,
+    ) {
+        Ok(resolver) => Arc::new(resolver),
+        Err(err) => {
+            tracing::debug!(error = %err, "counterparty resolver disabled: construction failed");
+            Arc::new(NoopCounterpartyResolver)
+        }
     }
 }
 

@@ -1906,7 +1906,6 @@ mod accounting_checks {
 }
 
 mod enabled {
-    use super::super::restriction::ToolsetRestriction;
     use super::super::{
         MainnetPrecondition as P, authorization::TxSignInner, digest::BindingFacts, mint,
         refusal::require,
@@ -1934,7 +1933,7 @@ mod enabled {
             Evaluation, PolicyEngine, PolicyEvaluationInputs, PolicyEvaluationSnapshot,
             ToolDescriptor,
             v1::{
-                AccountReservesView, PolicyEngineV1, PolicyStateStore,
+                AccountReservesView, PolicyEngineV1, PolicyStateStore, ValueClass,
                 criteria::state_store::WindowEntry, value::derive_value_class,
             },
         },
@@ -2027,76 +2026,67 @@ mod enabled {
             native_reservation: None,
         }
     }
-    /// The engine, context, source account view, and instant a restricted
-    /// payment's two evaluations share. The account view is the floor source
-    /// when a floor rule matches either the routed or outer descriptor.
-    struct RestrictedFrame<'a, C: CheckedChain> {
+    /// One final resolution's evaluation: a private window image hydrated from
+    /// the authenticated store at the evaluation instant, which every
+    /// evaluated descriptor shares.
+    struct EvaluationFrame<'a, C: CheckedChain> {
         engine: &'a PolicyEngineV1,
         context: &'a CheckedWriteContext<C>,
         account: &'a dyn AccountReservesView,
-        now: u64,
+        snapshot: PolicyEvaluationSnapshot,
     }
 
-    impl<C: CheckedChain> RestrictedFrame<'_, C> {
-        /// Evaluates the routed descriptor and the outer
-        /// `stellar_toolset_invoke` descriptor against one private window
-        /// image hydrated from the authenticated store at the frame's instant.
-        ///
-        /// The outer arguments are the authoritative arguments plus the raw
-        /// toolset and action. Both evaluations start from the payment value
-        /// derived from the authoritative arguments and classify recipients
-        /// independently. No identity or cache view is supplied: a signed
-        /// protected policy holds no home-domain criterion. The image reserves
-        /// nothing; the locked mint rechecks durable headroom.
-        fn evaluate(
-            &self,
+    impl<'a, C: CheckedChain> EvaluationFrame<'a, C> {
+        fn hydrate(
+            engine: &'a PolicyEngineV1,
+            context: &'a CheckedWriteContext<C>,
+            account: &'a dyn AccountReservesView,
             store: &PersistedWindowStore,
-            routed: &ToolDescriptor,
-            args: &serde_json::Value,
-            restriction: &ToolsetRestriction,
-        ) -> Result<(Evaluation, (ToolDescriptor, Evaluation)), MainnetAuthorizationError> {
+            now: u64,
+        ) -> Result<Self, MainnetAuthorizationError> {
             let state = PolicyStateStore::new();
             store
-                .load_into_at(
-                    self.context.profile_name(),
-                    self.context.profile(),
-                    &state,
-                    self.now,
-                )
-                .map_err(|_| refused(P::StoreUnavailable))?;
-            let snapshot = PolicyEvaluationSnapshot::new(state, self.now);
+                .load_into_at(context.profile_name(), context.profile(), &state, now)
+                .map_err(crate::mainnet::refusal::store_error)?;
             #[cfg(all(test, feature = "mainnet-write"))]
-            crate::mainnet::restriction::tests::observe("hydrate", args, self.now);
-            let facts = restriction.facts();
-            let mut outer_args = args.clone();
-            outer_args["toolset"] = facts.toolset_name.into();
-            outer_args["action"] = facts.action.into();
-            let value = derive_value_class("stellar_pay_commit", args);
-            let evaluate = |tool: &ToolDescriptor, args: &serde_json::Value| {
-                #[cfg(all(test, feature = "mainnet-write"))]
-                crate::mainnet::restriction::tests::observe(&tool.name, args, self.now);
-                self.engine
-                    .evaluate_in_snapshot(
-                        PolicyEvaluationInputs {
-                            tool,
-                            args,
-                            profile: self.context.profile(),
-                            value: Some(value.clone()),
-                            account_view: Some(self.account),
-                            identity_view: None,
-                            counterparty_cache: None,
-                            sep10_sessions: None,
-                            sep45_sessions: None,
-                            provisional: false,
-                        },
-                        &snapshot,
-                    )
-                    .map_err(|error| engine_refusal(&error))
-            };
-            let outer = descriptor(self.context, "stellar_toolset_invoke");
-            let routed = evaluate(routed, args)?;
-            let outer_evaluation = evaluate(&outer, &outer_args)?;
-            Ok((routed, (outer, outer_evaluation)))
+            crate::mainnet::restriction::tests::observe("hydrate", &serde_json::Value::Null, now);
+            Ok(Self {
+                engine,
+                context,
+                account,
+                snapshot: PolicyEvaluationSnapshot::new(state, now),
+            })
+        }
+
+        /// Evaluates one descriptor for `value`. No identity or cache view is
+        /// supplied: a signed protected policy holds no home-domain criterion.
+        /// The image reserves nothing; the locked mint rechecks durable
+        /// headroom.
+        fn evaluate(
+            &self,
+            tool: &ToolDescriptor,
+            args: &serde_json::Value,
+            value: ValueClass,
+        ) -> Result<Evaluation, MainnetAuthorizationError> {
+            #[cfg(all(test, feature = "mainnet-write"))]
+            crate::mainnet::restriction::tests::observe(&tool.name, args, self.snapshot.now_ms());
+            self.engine
+                .evaluate_in_snapshot(
+                    PolicyEvaluationInputs {
+                        tool,
+                        args,
+                        profile: self.context.profile(),
+                        value: Some(value),
+                        account_view: Some(self.account),
+                        identity_view: None,
+                        counterparty_cache: None,
+                        sep10_sessions: None,
+                        sep45_sessions: None,
+                        provisional: false,
+                    },
+                    &self.snapshot,
+                )
+                .map_err(|error| engine_refusal(&error))
         }
     }
 
@@ -2276,38 +2266,24 @@ mod enabled {
         let now = self::now()?;
         let adapter = AccountViewAdapter::new(&view);
         let account = FloorSource::view_or(floor.as_ref(), &adapter);
-        #[cfg(all(test, feature = "mainnet-write"))]
-        if req.restriction.is_none() {
-            crate::mainnet::restriction::tests::observe(&descriptor.name, &args, now);
-        }
-        let (evaluation, outer) = match &req.restriction {
-            None => (
-                engine
-                    .evaluate_full(
-                        &descriptor,
-                        &args,
-                        req.context.profile(),
-                        Some(account),
-                        None,
-                        None,
-                        None,
-                        None,
-                        now,
-                    )
-                    .map_err(|error| engine_refusal(&error))?,
-                None,
-            ),
-            Some(restriction) => {
-                let frame = RestrictedFrame {
-                    engine: &engine,
-                    context: req.context,
-                    account,
-                    now,
-                };
-                let (routed, outer) = frame.evaluate(req.store, &descriptor, &args, restriction)?;
-                (routed, Some(outer))
-            }
-        };
+        let frame = EvaluationFrame::hydrate(&engine, req.context, account, req.store, now)?;
+        let value = derive_value_class(&descriptor.name, &args);
+        let evaluation = frame.evaluate(&descriptor, &args, value.clone())?;
+        // The outer arguments are the authoritative arguments plus the raw
+        // toolset and action; the payment value stays the routed one.
+        let outer = req
+            .restriction
+            .as_ref()
+            .map(|restriction| {
+                let facts = restriction.facts();
+                let mut outer_args = args.clone();
+                outer_args["toolset"] = facts.toolset_name.into();
+                outer_args["action"] = facts.action.into();
+                let tool = self::descriptor(req.context, "stellar_toolset_invoke");
+                let evaluation = frame.evaluate(&tool, &outer_args, value)?;
+                Ok((tool, evaluation))
+            })
+            .transpose()?;
         check_evaluation(&engine, &evaluation, req.authority, account)?;
         if let Some((_, outer)) = &outer {
             check_evaluation(&engine, outer, req.authority, account)?;
@@ -2650,20 +2626,9 @@ mod enabled {
             let now = self::now()?;
             let adapter = AccountViewAdapter::new(&view);
             let account_view = FloorSource::view_or(floor.as_ref(), &adapter);
-            let evaluation = engine
-                .evaluate_with_value_full(
-                    &descriptor,
-                    &evaluation_args(req.context),
-                    req.context.profile(),
-                    value.clone(),
-                    Some(account_view),
-                    None,
-                    None,
-                    None,
-                    None,
-                    now,
-                )
-                .map_err(|error| engine_refusal(&error))?;
+            let evaluation =
+                EvaluationFrame::hydrate(&engine, req.context, account_view, req.store, now)?
+                    .evaluate(&descriptor, &evaluation_args(req.context), value.clone())?;
             check_evaluation(&engine, &evaluation, req.authority, account_view)?;
             let entries = crate::mainnet::holds::size_evaluated_holds(
                 &engine,
@@ -3166,7 +3131,10 @@ mod tests {
         MainnetMessageSignAuthorization, MainnetSorobanIntentAuthorization,
         MainnetTxSignAuthorization,
     };
-    use super::super::{AccountingRefusal, MainnetPrecondition as P, fixtures::ResolverFixture};
+    use super::super::{
+        AccountingRefusal, MainnetPrecondition as P,
+        fixtures::{ResolverFixture, rate_entry},
+    };
     use super::*;
     use crate::MainnetWriteContext;
     use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -4038,15 +4006,14 @@ mod tests {
         stellar_strkey::Contract([3; 32]).to_string().to_string()
     }
     fn soroban_fixture() -> ResolverFixture {
+        ResolverFixture::configured(|_| {}, contract_policy)
+    }
+    /// The fixture policy over the contract payment of [`root`].
+    fn contract_policy(raw: &str) -> String {
         let token = token();
-        ResolverFixture::configured(
-            |_| {},
-            |raw| {
-                raw.replace("stellar_pay", "stellar_x402_create_payment")
-                    .replace("\"native\"", &format!("\"{token}\""))
-                    .replace("native =", &format!("\"{token}\" ="))
-            },
-        )
+        raw.replace("stellar_pay", "stellar_x402_create_payment")
+            .replace("\"native\"", &format!("\"{token}\""))
+            .replace("native =", &format!("\"{token}\" ="))
     }
     fn root(f: &ResolverFixture) -> SorobanAuthorizedInvocation {
         use stellar_xdr::{
@@ -6613,22 +6580,32 @@ mod tests {
     async fn enablement_host_refuses() {
         enablement_binding_refusal(false).await;
     }
+
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn policy_evaluation_error_refuses() {
-        use stellar_agent_core::policy::v1::criteria::state_store::StateKey;
         let f = ResolverFixture::new();
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
-        f.policy
-            .engine()
-            .state_store()
-            .append_pending(
-                &StateKey::new("operator", 1, "rate_limit", 86400),
-                stellar_agent_core::timefmt::now_unix_ms().unwrap() + 60_000,
-                1,
+        f.window
+            .record_pending(
+                &f.profile,
+                &[rate_entry(86_400, "1d", 10, f.now + 60_000)],
+                &crate::policy_state::SubmissionHold {
+                    destinations: stellar_agent_core::profile::receipt::PaymentDestinations::None,
+                    chain_scope: crate::policy_state::ChainScope::for_chain(f.context.chain()),
+                    submission_anchor: None,
+                    id: "ab".repeat(32),
+                    tx_hash: "cd".repeat(32),
+                    source: f.source.source().to_owned(),
+                    sequence: 9,
+                    max_time: 0,
+                    pending_since_ms: f.now,
+                    submission_ledger: 1,
+                    operator_required: false,
+                },
             )
             .unwrap();
         let approval = f.approval(&f.envelope, f.now, 600_000);
@@ -9441,66 +9418,54 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    /// The resolver evaluates at the instant of its own clock read. The
-    /// network clock is fixed five minutes before the host clock and the
-    /// rate-limit entry sits one second before it: at the resolve instant
-    /// the one-minute window is full and the policy denies, while at the
-    /// host clock the entry would have aged out.
+    /// The classic and the contract resolver evaluate the durable window at the
+    /// instant of their own clock read. The network clock is fixed five
+    /// minutes before the host clock and the rate-limit entry sits one second
+    /// before it: at the resolve instant the one-minute window is full and the
+    /// policy denies, while at the host clock the entry would have aged out.
+    /// The engine's own store holds no entry.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn resolver_evaluates_at_its_resolve_instant() {
-        let f = ResolverFixture::configured(
-            |_| {},
-            |raw| {
-                raw.replace(
-                    "{ kind = \"rate_limit\", window = \"1d\", max_calls = 10 }",
-                    "{ kind = \"rate_limit\", window = \"1m\", max_calls = 1 }",
-                )
-            },
-        );
-        let host = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        assert!(
-            host >= f.now + 120_000,
-            "the fixture clock trails the host clock"
-        );
-        f.policy
-            .engine()
-            .state_store()
-            .append(
-                &stellar_agent_core::policy::v1::criteria::state_store::StateKey::new(
-                    "operator",
-                    1,
-                    "rate_limit",
-                    60,
-                ),
-                f.now - 1_000,
-                1,
-            )
-            .unwrap();
-        let server = f.server().await;
-        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
-        let client = context.primary_client().unwrap();
-        let approval = f.approval(&f.envelope, f.now, 600_000);
-        let before = f.wire();
-        let result = resolve_tx_sign(request(
-            &f,
-            &context,
-            &client,
-            &f.approval_authority(&approval),
-        ))
-        .await;
-        let Err(MainnetAuthorizationError::PolicyDenied(reason)) = result else {
-            panic!("the rate limit at the resolve instant denies: {result:?}")
-        };
-        assert!(
-            matches!(
-                *reason,
-                stellar_agent_core::policy::DenyReason::RateLimitExceeded { .. }
-            ),
-            "{reason:?}"
-        );
-        assert_eq!(f.wire(), before);
+        for contract in [false, true] {
+            let f = ResolverFixture::configured(
+                |_| {},
+                |raw| {
+                    let raw = raw.replace(
+                        "{ kind = \"rate_limit\", window = \"1d\", max_calls = 10 }",
+                        "{ kind = \"rate_limit\", window = \"1m\", max_calls = 1 }",
+                    );
+                    if contract { contract_policy(&raw) } else { raw }
+                },
+            );
+            let host = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            assert!(
+                host >= f.now + 120_000,
+                "the fixture clock trails the host clock"
+            );
+            f.window
+                .record_and_persist(&f.profile, &[rate_entry(60, "1m", 1, f.now - 1_000)])
+                .unwrap();
+            let server = f.server().await;
+            let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+            let client = context.primary_client().unwrap();
+            let before = f.wire();
+            let authority = policy_authority(&f, AuthorityScope::Classic, f.now, 600_000);
+            let result = if contract {
+                let root = root(&f);
+                let intent = intent(&root);
+                resolve_soroban_intent(intent_request(&f, &context, &client, &intent, &authority))
+                    .await
+                    .map(drop)
+            } else {
+                resolve_tx_sign(request(&f, &context, &client, &authority))
+                    .await
+                    .map(drop)
+            };
+            // The locked mint would name the rate limit instead.
+            assert_refused(result, P::FreshDecisionRequiresApproval, &f, &before);
+        }
     }
 
     /// Under a policy authority the final checks hold strictly before the
@@ -9738,10 +9703,6 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn resolve_tx_sign_preserves_repeated_windowed_criteria() {
-        use stellar_agent_core::policy::v1::criteria::state_store::{
-            StateKey, WindowEntry, WindowLimit,
-        };
-
         let f = ResolverFixture::configured(
             |_| {},
             |raw| {
@@ -9759,15 +9720,7 @@ mod tests {
         let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
             .await
             .unwrap();
-        let expected = WindowEntry::new(
-            StateKey::new("operator", 1, "rate_limit", 86_400),
-            f.now,
-            1,
-            WindowLimit::Count {
-                window: "1d".to_owned(),
-                max_calls: 10,
-            },
-        );
+        let expected = rate_entry(86_400, "1d", 10, f.now);
         assert_eq!(
             auth.entries()
                 .iter()

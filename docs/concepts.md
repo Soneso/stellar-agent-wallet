@@ -287,7 +287,7 @@ Durable accounting overflow uses these wire codes:
 
 | Surface | Code |
 |---|---|
-| CLI policy-engine hydration and MCP policy-window refresh | `policy.accounting_overflow` |
+| CLI policy-engine hydration and MCP policy-window read | `policy.accounting_overflow` |
 | MCP x402 payment admission | `policy.accounting_overflow` |
 | Submission recording and recorder hydration, CLI and MCP | `submission.record_unavailable` |
 | Signed-intent recording | `submission.intent_record_unavailable` |

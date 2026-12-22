@@ -752,6 +752,34 @@ pub(crate) fn last_rendered() -> Value {
         .expect("the command printed an envelope")
 }
 
+/// Installs `body` as the policy `name`, signed by an owner key it enrolls for
+/// `profile`. Returns the policy file and the owner's public key.
+pub(crate) fn install_signed_policy(
+    profile: &Profile,
+    name: &str,
+    body: &str,
+) -> (std::path::PathBuf, [u8; 32]) {
+    use stellar_agent_core::policy::v1::{canonical::canonical_bytes, signature};
+    let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
+    let owner_key = owner.verifying_key().to_bytes();
+    let entry = &profile.policy_owner_key_id;
+    keyring_core::Entry::new(&entry.service, &entry.account)
+        .unwrap()
+        .set_password(&stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key))
+        .unwrap();
+    let digest = signature::digest(&canonical_bytes(body).unwrap());
+    let signed = format!(
+        "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+        stellar_strkey::ed25519::PublicKey(owner_key),
+        hex::encode(signature::sign(&digest, &owner)),
+    );
+    let directory = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("{name}.toml"));
+    std::fs::write(&path, signed).unwrap();
+    (path, owner_key)
+}
+
 #[cfg(feature = "mainnet-write")]
 pub(crate) fn last_rendered_raw() -> String {
     crate::common::render::take_rendered_raw_for_test()
@@ -1111,9 +1139,7 @@ pub(crate) mod classic_floor_fixture {
         },
         profile::{
             caip2::TESTNET_PASSPHRASE,
-            schema::{
-                PolicyEngineKind, Profile, WalletConfig, default_approval_dir, default_policy_dir,
-            },
+            schema::{PolicyEngineKind, Profile, WalletConfig, default_approval_dir},
         },
         wallet::{DEFAULT_TTL_SECONDS, MlockRequired},
     };
@@ -1358,36 +1384,14 @@ pub(crate) mod classic_floor_fixture {
                 );
             }
 
-            // Enroll owner public key and write a signed V2 policy with a balance floor.
-            let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
-            let owner_key = owner.verifying_key().to_bytes();
-            let owner_entry = &profile.policy_owner_key_id;
-            keyring_core::Entry::new(&owner_entry.service, &owner_entry.account)
-                .unwrap()
-                .set_password(
-                    &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
-                )
-                .unwrap();
             let policy_body = format!(
                 "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n\n\
                  [[rules]]\nmatch = {{ tool = \"*\", chain = \"stellar:testnet\" }}\n\
                  criteria = [{{ kind = \"balance_floor\", min_stroops = \"{FLOOR_MIN_STROOPS}\" }}]\n\
                  decision = \"allow\"\n"
             );
-            let canonical =
-                stellar_agent_core::policy::v1::canonical::canonical_bytes(&policy_body).unwrap();
-            let digest = stellar_agent_core::policy::v1::signature::digest(&canonical);
-            let signature = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
-            let owner_g = stellar_strkey::ed25519::PublicKey(owner_key).to_string();
-            let signed = format!(
-                "{policy_body}\n[signature]\nowner_id = {:?}\nsig = {:?}\n",
-                owner_g.as_str(),
-                hex::encode(signature),
-            );
-            let policy_dir = default_policy_dir().unwrap();
-            std::fs::create_dir_all(&policy_dir).unwrap();
-            let policy_path = policy_dir.join(format!("{name}.toml"));
-            std::fs::write(&policy_path, signed).unwrap();
+            let (policy_path, owner_key) =
+                super::install_signed_policy(&profile, &name, &policy_body);
 
             // Pre-advance the pin and seed covered window/ledger state so the verb
             // run itself must produce zero keyring or file mutations on refusal.

@@ -996,13 +996,9 @@ impl PolicyStateStore {
 
     /// Removes every entry for every key, resetting the store to empty.
     ///
-    /// Used by a long-lived engine (the MCP server) to REPLACE its in-memory
-    /// view with a freshly re-hydrated one from the persisted window-state
-    /// store before each dispatch, rather than merging on top of
-    /// potentially-stale entries: `clear()` then re-append is the "replace,
-    /// not merge" discipline that keeps a long-running process from
-    /// accumulating entries a concurrent process (e.g. the CLI) has already
-    /// superseded on disk.
+    /// A process that evaluates its engine's own store clears it before it
+    /// loads the persisted window again. A load on top would keep entries that
+    /// another process has superseded on disk.
     ///
     /// # Errors
     ///

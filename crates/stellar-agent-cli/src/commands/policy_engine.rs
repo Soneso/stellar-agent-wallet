@@ -51,7 +51,9 @@ use stellar_agent_core::error::{WalletError, WalletStateError};
 use stellar_agent_core::mainnet::decision::{
     EvaluationScope, MainnetDecision, MainnetEvaluationRequest, MainnetRefusal, evaluate_mainnet,
 };
-use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1};
+use stellar_agent_core::policy::v1::{
+    AccountIdentityView, AccountReservesView, CounterpartyCacheView, PolicyEngineV1,
+};
 use stellar_agent_core::policy::{
     Decision, McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind, policy_now_ms,
 };
@@ -68,13 +70,15 @@ use stellar_agent_core::profile::name::{
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
-use stellar_agent_network::MainnetWriteContext;
 use stellar_agent_network::policy_engine::{
     BuiltPolicyEngine, PolicyEngineBuildError, ProfileSelection, build_policy_engine,
 };
 use stellar_agent_network::policy_state::{
     ClassicFloorRequest, FloorSource, read_classic_floor, refuse_uncovered_floor,
 };
+use stellar_agent_network::{CounterpartyCacheSnapshot, MainnetWriteContext};
+
+use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
 /// A policy build refusal with its stable business code.
 #[derive(Debug)]
@@ -801,8 +805,7 @@ pub(crate) fn evaluate_mainnet_policy(
     policy_args: &serde_json::Value,
     account_view: Option<&dyn AccountReservesView>,
     identity_view: Option<&dyn AccountIdentityView>,
-) -> Result<MainnetEvaluation, crate::common::mainnet_confirm::CliAuthorityRefusal> {
-    use crate::common::mainnet_confirm::CliAuthorityRefusal;
+) -> Result<MainnetEvaluation, CliAuthorityRefusal> {
     use stellar_agent_network::mainnet::authority::MainnetAuthority;
     let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let decision = policy_now_ms()
@@ -1191,9 +1194,9 @@ fn evaluation_to_result(
             }
             _ => Err(unexpected_decision()),
         },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
+        Err(e) => Err(render_authority_refusal(
+            verb,
+            CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(e)),
         )),
     }
 }
@@ -1216,7 +1219,8 @@ fn evaluation_to_result(
 /// All four verbs supply the operating source as `account_view`, matching
 /// their MCP twins. A matched balance floor supplies an observed read with
 /// retained reservations; otherwise the caller supplies its original account view.
-/// Only `pay` supplies a destination-derived `identity_view` when available.
+/// Only `pay` supplies `identity`: the destination account with the captured
+/// counterparty cache its home domain is checked against.
 /// Claim, sponsored creation, and trustline pass `None` for identity.
 /// Trustline includes the requested trustline in its source read.
 ///
@@ -1242,7 +1246,7 @@ pub(super) fn evaluate_value_moving_policy(
     policy_args: &serde_json::Value,
     verb: &str,
     account_view: Option<&dyn AccountReservesView>,
-    identity_view: Option<&dyn AccountIdentityView>,
+    identity: Option<(&dyn AccountIdentityView, Option<&CounterpartyCacheSnapshot>)>,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
     let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let now_ms = evaluation_instant()?;
@@ -1253,8 +1257,10 @@ pub(super) fn evaluate_value_moving_policy(
             policy_args,
             profile,
             account_view,
-            identity_view,
-            None,
+            identity.map(|(view, _)| view),
+            identity
+                .and_then(|(_, cache)| cache)
+                .map(|cache| cache as &dyn CounterpartyCacheView),
             None,
             None,
             now_ms,
@@ -2436,16 +2442,8 @@ decision = "allow"
     /// `identity_view` — the second view `pay`'s MCP twin supplies that
     /// `claim` / `accounts create` do not.
     ///
-    /// `home_domain_resolved` also requires `counterparty_cache` (a separate,
-    /// separately-scoped view — only `account_view` /
-    /// `identity_view` are named), so a fully-populated `identity_view` alone
-    /// cannot reach `Allow` here. The proof this test pins is narrower and
-    /// exact: with a populated `identity_view` the failure mode is
-    /// "counterparty_cache was not populated" (an unpopulated `identity_view`
-    /// would fail as "identity_view was not populated" instead) — and the
-    /// message embeds the resolved `"circle.com"` home_domain read FROM
-    /// `identity_view` — showing `identity_view` was genuinely consulted,
-    /// not merely non-`None`.
+    /// Without a captured cache the refusal names the missing cache and the
+    /// domain read from the destination account.
     #[test]
     #[serial_test::serial]
     fn pay_gate_home_domain_resolved_reads_identity_view() {
@@ -2469,12 +2467,10 @@ decision = "allow"
             &policy_args,
             "pay",
             Some(&source_adapter),
-            Some(&dest_adapter),
+            Some((&dest_adapter, None)),
         );
-        let err = result.expect_err(
-            "home_domain_resolved must still fail closed pending counterparty_cache \
-             (a separately-scoped view), not allow",
-        );
+        let err =
+            result.expect_err("home_domain_resolved must fail closed without a captured cache");
         let message = err
             .error
             .as_ref()
@@ -4058,6 +4054,24 @@ decision = "allow"
         );
     }
 
+    /// Off mainnet an accounting error keeps its own code, as it does on
+    /// mainnet and over MCP; every other engine error is `engine_required`.
+    #[test]
+    fn a_testnet_accounting_error_keeps_its_code() {
+        use stellar_agent_core::policy::PolicyError;
+        for (error, code) in [
+            (PolicyError::AccountingInvalid, "policy.accounting_invalid"),
+            (
+                PolicyError::AccountingOverflow,
+                "policy.accounting_overflow",
+            ),
+            (PolicyError::NotImplemented, "policy.engine_required"),
+        ] {
+            let result = evaluation_to_result(Err(error), "pay", true);
+            assert_eq!(envelope_code(&result), code);
+        }
+    }
+
     /// A mainnet evaluation whose instant cannot be read refuses with
     /// `wallet.clock_error` before the engine decides; the same call
     /// allows once the clock reads again.
@@ -4287,6 +4301,14 @@ decision = "allow"
         assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
         assert!(!body.contains("floor_rule_matches("));
         assert!(!body.contains("FloorSource::read_requesting("));
+        // The criterion already refuses an unobserved source, so only the
+        // source shows that the gate keeps the second check.
+        let gate = stellar_agent_test_support::source_order::function_body(
+            "policy_engine.rs",
+            include_str!("policy_engine.rs"),
+            "pub(crate) fn evaluate_mainnet_policy(",
+        );
+        assert!(gate.contains("refuse_uncovered_floor(policy"));
     }
 
     #[test]
