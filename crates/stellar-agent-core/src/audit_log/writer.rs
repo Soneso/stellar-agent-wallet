@@ -1120,8 +1120,8 @@ impl AuditWriter {
     ///
     /// # Errors
     ///
-    /// - [`WriterError::PathContract`] if `path.parent()` is `None` (a root or
-    ///   empty path; a bare filename has an empty parent and passes).
+    /// - [`WriterError::PathContract`] for a root or empty path. A bare filename
+    ///   resolves to the current directory.
     /// - [`WriterError::PathContract`] if `path` has no UTF-8 file name
     ///   (missing or non-UTF-8).
     /// - [`WriterError::Io`] on I/O failure.
@@ -1389,11 +1389,7 @@ impl AuditWriter {
         binding: BindingHistory,
         anchor_mode: TipAnchorOpenMode,
     ) -> Result<Self, WriterError> {
-        // Guard: Path::parent() is None only for a root or empty path; a bare
-        // filename has an empty parent (Some("")) and passes this check.
-        let parent = path.parent().ok_or_else(|| WriterError::PathContract {
-            detail: "audit log path must not be a root or empty path".to_owned(),
-        })?;
+        let parent = super::outbox::effective_parent(&path)?;
         utf8_log_file_name(&path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
         })?;
@@ -6921,8 +6917,7 @@ pub enum WriterError {
     /// Returned when `Path::parent()` is `None`, which holds for a root or
     /// empty path; a bare filename has an empty parent (`Some("")`) and passes.
     /// Also returned when the path has no UTF-8 file name (missing or
-    /// non-UTF-8). Supply a path with an explicit parent directory and a valid
-    /// UTF-8 file name, e.g. `~/.local/share/stellar-agent/audit/default.jsonl`.
+    /// non-UTF-8).
     #[error("audit log path contract violated: {detail}")]
     PathContract {
         /// Human-readable description of the contract violation.
@@ -7550,12 +7545,7 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), WriterError> {
     use super::verify::{PartialRotationState, VerifyError};
 
-    let parent = match log_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        // Empty parent (for example, a bare filename) or None skips the
-        // directory scan; open() only rejects None with PathContract.
-        _ => return Ok(()),
-    };
+    let parent = super::outbox::effective_parent(log_path)?;
     let stem = match log_path.file_name().and_then(|s| s.to_str()) {
         Some(s) => s,
         None => return Ok(()),
@@ -7568,7 +7558,7 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
     };
 
     for dir_entry in read_dir.filter_map(|e| e.ok()) {
-        let entry_path = dir_entry.path();
+        let entry_path = log_path.with_file_name(dir_entry.file_name());
         let entry_name = match entry_path.file_name().and_then(|s| s.to_str()) {
             Some(n) => n.to_owned(),
             None => continue,
@@ -7580,7 +7570,7 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
             // Only check rotated-archive sidecars (i.e. `<stem>.<ts>.root_hmac`),
             // not the active file's own sidecar (`<stem>.root_hmac`).
             if is_rotated_sibling(stem, log_name) {
-                let expected_log = parent.join(log_name);
+                let expected_log = log_path.with_file_name(log_name);
                 // Use symlink_metadata + is_file() instead of exists() so
                 // a symlink pointing at /dev/zero (or a directory) is treated
                 // as absent.  A symlink is not a regular file, so `is_file()`

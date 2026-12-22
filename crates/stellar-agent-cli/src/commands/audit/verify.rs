@@ -84,6 +84,9 @@ use stellar_agent_network::keyring::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+use stellar_agent_core::audit_log::outbox::effective_parent;
+
 /// Arguments for the `audit verify` subcommand.
 #[derive(Debug, Args)]
 pub(super) struct VerifyArgs {
@@ -618,9 +621,8 @@ fn load_audit_hmac_key(
 fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| "audit log path must not be a root or empty path".to_owned())?;
+    let parent = effective_parent(path)
+        .map_err(|_| "audit log path must not be a root or empty path".to_owned())?;
 
     let meta = std::fs::metadata(parent)
         .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;

@@ -98,6 +98,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::file_lock::FileIdentity;
 
+use super::outbox::effective_parent;
 use super::{
     chain::compute_entry_hash,
     entry::AuditEntry,
@@ -1011,11 +1012,9 @@ pub(super) fn collect_files_newest_first(
 /// rotated siblings newest-first. See `collect_files_newest_first` for the
 /// scan-order contract; this function performs no retry.
 fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogIntegrityError> {
-    let dir = log_path
-        .parent()
-        .ok_or_else(|| AuditLogIntegrityError::PathContract {
-            detail: "audit log path must not be a root or empty path".to_owned(),
-        })?;
+    let dir = effective_parent(log_path).map_err(|_| AuditLogIntegrityError::PathContract {
+        detail: "audit log path must not be a root or empty path".to_owned(),
+    })?;
     let stem =
         utf8_log_file_name(log_path).map_err(|detail| AuditLogIntegrityError::PathContract {
             detail: detail.to_owned(),
@@ -1027,7 +1026,10 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
             .map_err(AuditLogIntegrityError::Io)?;
         #[cfg(not(any(test, feature = "test-helpers")))]
         let entries = std::fs::read_dir(dir).map_err(AuditLogIntegrityError::Io)?;
-        collect_rotated_siblings_for_reader(entries.map(|entry| entry.map(|e| e.path())), stem)?
+        collect_rotated_siblings_for_reader(
+            entries.map(|entry| entry.map(|e| log_path.with_file_name(e.file_name()))),
+            stem,
+        )?
     } else {
         Vec::new()
     };

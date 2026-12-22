@@ -1,0 +1,1 @@
+- An audit log named without a directory, such as `default.jsonl`, now works from the current directory. `AuditWriter::open` of `stellar-agent-core` failed after it created the lock file, the reader and the verifier did not find the rotated files of such a log, and on Unix `stellar-agent audit verify` exited `1` with `internal.invariant_violated`. Thanks to @KBVKarthik.

@@ -2917,3 +2917,158 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     let writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
     assert_eq!(writer.outbox_evidence().unwrap().unwrap(), evidence);
 }
+
+fn run_bare_filename_worker(worker: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("audit_log::writer::carrier_tests::{worker}"))
+        .env("BARE_FILENAME_TEST", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn bare_filename_lifecycle_and_neighbors() {
+    run_bare_filename_worker("bare_filename_lifecycle_worker");
+}
+
+#[test]
+fn bare_filename_lifecycle_worker() {
+    use crate::audit_log::{
+        reader::collect_files_newest_first,
+        verify::{PartialRotationState, VerifyError, verify_log},
+    };
+
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
+        return;
+    }
+    let path = PathBuf::from("lifecycle.jsonl");
+    let store = Arc::new(InMemoryTipAnchorStore::new());
+    let key = Some(&[0x42; 32]);
+    for id in ["one", "two"] {
+        let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+        writer.write_entry(row(id)).unwrap();
+    }
+    assert!(hmac_sidecar_path(&path).is_file());
+    assert!(lock_sidecar_path(&path).is_file());
+    assert!(verify_log(&path, key).unwrap().hmac_verified);
+
+    let log = Path::new("default.jsonl");
+    let archives = rotate_a_tagged_log_twice(log);
+    assert!(archives[0] > archives[1]);
+    fs::write("unrelated.jsonl", []).unwrap();
+    assert!(lock_sidecar_path(log).is_file());
+    let counts = [log, Path::new("./default.jsonl")].map(|path| {
+        let report = verify_log(path, key).unwrap();
+        let files = collect_files_newest_first(path).unwrap();
+        let mut expected = vec![path.to_path_buf()];
+        expected.extend(
+            archives
+                .iter()
+                .map(|archive| path.with_file_name(archive.file_name().unwrap())),
+        );
+        assert_eq!(files, expected);
+        assert!(
+            report
+                .per_file
+                .iter()
+                .rev()
+                .map(|file| &file.path)
+                .eq(&expected)
+        );
+        (report.entries_verified, report.files_walked)
+    });
+    assert_eq!(counts[0], counts[1]);
+    assert!(counts[0].0 > 0);
+    assert_eq!(counts[0].1, 3);
+
+    let staged = Path::new("staged.jsonl");
+    fs::write(carriers::generation_path(staged, 2), b"stage").unwrap();
+    let orphan = Path::new("orphan.jsonl");
+    let archive = sidecar_path(orphan, ".20260101T000000000");
+    let sidecar = hmac_sidecar_path(&archive);
+    fs::write(&sidecar, b"hmac-tag\n").unwrap();
+    for dir in [Path::new(""), Path::new(".")] {
+        assert!(matches!(
+            AuditWriter::open(dir.join(staged), None),
+            Err(WriterError::CarrierBindingIncomplete)
+        ));
+        assert!(matches!(
+            AuditWriter::open(dir.join(orphan), None),
+            Err(WriterError::IntegrityViolation(
+                VerifyError::PartialRotation {
+                    state: PartialRotationState::OrphanSidecar { sidecar_path, expected_log_path },
+                    ..
+                }
+            )) if sidecar_path == dir.join(&sidecar) && expected_log_path == dir.join(&archive)
+        ));
+    }
+
+    let entries = || {
+        fs::read_dir(".")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let no_parent = "audit log path must not be a root or empty path";
+    let no_name = "audit log path has no UTF-8 file name";
+    for (invalid, expected) in [
+        ("", no_parent),
+        ("/", no_parent),
+        (".", no_name),
+        ("..", no_name),
+    ] {
+        assert!(
+            matches!(
+                AuditWriter::open(invalid.into(), None),
+                Err(WriterError::PathContract { detail }) if detail == expected
+            ),
+            "{invalid:?}"
+        );
+        assert_eq!(entries(), before);
+    }
+}
+
+#[test]
+fn bare_filename_stage_keeps_requested_generation() {
+    run_bare_filename_worker("bare_filename_stage_worker");
+}
+
+#[test]
+fn bare_filename_stage_worker() {
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
+        return;
+    }
+    let path = PathBuf::from("default.jsonl");
+    let first = carriers::generation_path(&path, 1);
+    let second = carriers::generation_path(&path, 2);
+    let archive = sidecar_path(&path, ".outbox.gz");
+    let saved = sidecar_path(&first, ".saved");
+    fs::write(&first, b"old").unwrap();
+    fs::write(&archive, b"archive").unwrap();
+    fs::write(&saved, b"saved").unwrap();
+    test_seam::record_syncs(&path);
+    carriers::write_stage(&path, 2, b"initial").unwrap();
+    carriers::write_stage(&path, 2, b"new").unwrap();
+    assert_eq!(
+        carriers::staged_files(&path).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(fs::read(second).unwrap(), b"new");
+    assert!(!first.exists());
+    assert_eq!(fs::read(archive).unwrap(), b"archive");
+    assert_eq!(fs::read(saved).unwrap(), b"saved");
+    #[cfg(unix)]
+    assert_eq!(
+        test_seam::take_syncs(&path),
+        [test_seam::SyncStep::Directory; 2]
+    );
+}
