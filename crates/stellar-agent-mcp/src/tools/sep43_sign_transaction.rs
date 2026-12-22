@@ -7,12 +7,12 @@
 //!
 //! # Signing path
 //!
-//! The order is: mainnet refusal, address forms, the tool's own rule, the
-//! effects decision of [`crate::tools::sep43_effects`], audit pre-flight,
-//! admission, signer, signature. Admission charges each payment route and
-//! the tool's own count limits, for every call, identical bytes included.
-//! A signer or signing failure keeps that admitted usage. An approved
-//! signature consumes its approval before the response returns it.
+//! The handler builds one `SuppliedCall`; [`crate::tools::sep43_effects`]
+//! gives the order of the shared sequence. Every protected profile is refused
+//! first. Admission charges each payment route and the tool's own count
+//! limits, for every call, identical bytes included. A signer or signing
+//! failure keeps that admitted usage. An approved signature consumes its
+//! approval before the response returns it.
 //!
 //! Loads the signer from `profile.mcp_signer_default` via
 //! `stellar_agent_network::keyring::enrolled_keyring_signer`, then dispatches to
@@ -20,14 +20,13 @@
 //! `opaque_payload_signed` row carries the allowed payment legs.
 
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
-    schemars, serde, tool, tool_router,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
 };
-use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
+use crate::tools::common::{SuppliedProof, ToolError};
+use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument type
@@ -145,8 +144,9 @@ impl WalletServer {
     #[tool(
         name = "stellar_sep43_sign_transaction",
         description = "Sign a TransactionEnvelope XDR (SEP-43 signTransaction). \
-                       Does NOT submit; signing only. Testnet only. A mainnet profile refuses \
-                       with network.mainnet_write_forbidden before signing. \
+                       Does NOT submit; signing only. Standard testnet only. A mainnet profile \
+                       refuses with network.mainnet_write_forbidden and a protected testnet \
+                       profile with profile.protected_writes_unavailable, before signing. \
                        Returns { signedTxXdr: string, signerAddress: string }. \
                        An approval requirement returns { approval } instead; the repeat \
                        passes approval_nonce and approval_attestation. \
@@ -157,149 +157,19 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignTransactionArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal, before any key access or signing.
-        // This tool returns a signature the caller broadcasts externally; the
-        // submit-layer mainnet gate never fires because the wallet does not
-        // submit. Refuse on a mainnet profile so no valid mainnet signature is
-        // ever produced. Wire code: network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_signing_forbidden_result());
-        }
-
-        if let Err(result) =
-            crate::tools::common::check_sep43_envelope_address_forms(&args.transaction_xdr)
-        {
-            return Ok(result);
-        }
-
-        let args_value = json!({
-            "chain_id": &args.chain_id,
-            "transaction_xdr_len": args.transaction_xdr.len(),
-        });
-        // The effects gate decides an approval requirement of the tool rule.
-        let dispatch_outcome = match self
-            .dispatch_gate(
-                "stellar_sep43_sign_transaction",
-                &args_value,
-                &args.chain_id,
-            )
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-        // This tool has no recorder, so admission charges its own rule's
-        // count limits as well as every payment route.
-        let proof = crate::tools::common::SuppliedProof {
-            nonce: args.approval_nonce.clone(),
-            attestation: args.approval_attestation.clone(),
-        };
-        let effects = match self
-            .sep43_effects_gate(
-                "stellar_sep43_sign_transaction",
-                &args.transaction_xdr,
-                &args.chain_id,
-                true,
-                &dispatch_outcome,
-                &proof,
-            )
-            .await
-        {
-            Ok(effects) => effects,
-            Err(error) => return error.into_result(),
-        };
-
-        // ── Audit pre-flight: prove the writer is acquirable BEFORE signing ──
-        // Runs AFTER the dispatch gate: a policy denial or approval
-        // escalation signs nothing and needs no audit setup, so it must
-        // surface its own code rather than audit.chain_key_unavailable. The
-        // pre-flight still precedes every signing-key access: sign-only
-        // tools produce a signature the caller broadcasts externally, so the
-        // signature must not exist unless the row recording its production
-        // can be written.
-        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    err.code(),
-                    err.to_string(),
-                ));
-            }
-        };
-
-        // Admission precedes the signer: a failure from here on keeps the
-        // admitted usage.
-        if let Err(result) = self.sep43_admit(&effects) {
-            return Ok(result);
-        }
-
-        use stellar_agent_sep43::module::ModuleAdapter;
-
-        let module = match self.load_sep43_module().await {
-            Ok(module) => module,
-            Err(refusal) => return Ok(refusal),
-        };
-
-        match module
-            .sign_transaction(
-                &args.transaction_xdr,
-                args.network_passphrase.as_deref(),
-                args.address.as_deref(),
-            )
-            .await
-        {
-            Ok(value) => {
-                // An approved signature spends its approval before it is
-                // returned; a failed spend withholds the signature.
-                if let Some(nonce) = &effects.approval_nonce
-                    && let Err(result) = signed_tx_xdr(&value)
-                        .and_then(|signed| self.sep43_spend_approval(nonce, signed))
-                {
-                    return Ok(result);
-                }
-                self.emit_sep43_signed_row(
-                    &audit_writer,
-                    "stellar_sep43_sign_transaction",
-                    &args.chain_id,
-                    &args.transaction_xdr,
-                    effects.legs,
-                    effects.decision,
-                );
-
-                let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-                let json_str = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
-            }
-            Err(err) => Ok(crate::tools::common::business_error_result(
-                err.wire_code(),
-                err.to_string(),
-            )),
-        }
-    }
-}
-
-/// The signed envelope of a SEP-43 `sign_transaction` answer.
-///
-/// # Errors
-///
-/// `sep43.xdr_serialization_failed` when the answer carries no `signedTxXdr`
-/// string.
-pub(super) fn signed_tx_xdr(value: &serde_json::Value) -> Result<&str, CallToolResult> {
-    value
-        .get("signedTxXdr")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            let error = stellar_agent_sep43::Sep43Error::XdrSerializationFailed {
-                detail: "sign_transaction response missing signedTxXdr field".to_owned(),
-            };
-            crate::tools::common::business_error_result(error.wire_code(), error.to_string())
+        self.sep43_sign_supplied(SuppliedCall {
+            mode: SuppliedMode::Sign(SuppliedProof {
+                nonce: args.approval_nonce,
+                attestation: args.approval_attestation,
+            }),
+            chain_id: &args.chain_id,
+            xdr: &args.transaction_xdr,
+            network_passphrase: args.network_passphrase.as_deref(),
+            address: args.address.as_deref(),
         })
+        .await
+        .or_else(ToolError::into_result)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,8 +183,9 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Propagates `rmcp::ErrorData` from the `dispatch_gate` preamble (e.g.
-    /// chain_id mismatch, policy deny). A `RequireApproval` takes two calls:
+    /// Propagates `rmcp::ErrorData` for a protocol fault, such as a `chain_id`
+    /// mismatch. A policy denial is an `Ok` result with the business-error
+    /// envelope. A `RequireApproval` takes two calls:
     /// the first returns a pending approval, and the repeat with
     /// `approval_nonce` and `approval_attestation` signs. A shape the approval
     /// surfaces cannot show refuses `policy.approval_required_unsupported`.

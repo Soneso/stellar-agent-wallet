@@ -949,8 +949,27 @@ valued debit that its payment-route rule refuses or escalates for the same
 signed asset, amount, recipient and memo. The tool's own rule must also allow.
 Admitted usage is durable before the signer loads and is never refunded.
 
-`sep43_effects_gate` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs`
-runs after the own rule allows and before the audit pre-flight:
+`sep43_sign_supplied` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs`
+is the one sequence of the two transaction tools and the auth-entry tool. An
+explicit mode selects sign, submit or auth entry. It runs:
+
+1. `sep43_entry_refusal`: every protected profile, read from
+   `security_profile()` and not from the transport's write latch. Mainnet
+   refuses with `network.mainnet_write_forbidden`, protected testnet with
+   `profile.protected_writes_unavailable`.
+2. Address forms, then `dispatch_gate` with the tool's own rule.
+3. `sep43_check_caller`: any `address` when the signer account is not a
+   G-strkey, then a wrong `address`, then a wrong `network_passphrase`. The
+   answer names the signer account only when it is a G-strkey.
+4. `sep43_effects_gate` or `sep43_auth_entry_gate`.
+5. For a submission, the primary client. One client serves the source read,
+   the leg decisions and the send. A missing credential refuses at the first
+   source or leg read of step 4, or here when no read ran.
+6. Audit writer, `sep43_admit`, `load_sep43_module`, signature.
+7. Sign-only spends the approval and writes its row; submit hands the signed
+   envelope to `sep43_submit_signed`.
+
+`sep43_effects_gate` runs these steps:
 
 1. List the operation sources other than the wallet with
    `transaction_source_candidates`, read their signer sets, then decode with
@@ -1077,18 +1096,18 @@ authorizes permit the same contract asset, quantity and recipient. The
 authorizing account is the profile signer's G-key. One durable admission of
 those legs and the own count precedes seed access and is never refunded.
 
-`sep43_auth_entry_gate` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs`
-runs after the own rule allows and before the audit pre-flight:
+`sep43_auth_entry_gate` takes the place of `sep43_effects_gate` in the sequence
+of [SEP-43 transaction effects](#sep-43-transaction-effects):
 
-1. Parse the profile signer account. A value that is not a G-strkey refuses
+1. Refuse an approval requirement of the own rule with
+   `policy.approval_required_unsupported`, since no surface shows a preimage.
+   Parse the profile signer account. A value that is not a G-strkey refuses
    with `policy.engine_required`: the debited account is unknown, and an
    empty valuation would sign unbounded transfers.
 2. Run `stellar_agent_sep43::signing::validate_soroban_auth_entry` for that
    key: the signing checks for base64, bounded XDR, envelope type, network,
    mainnet and the type 10 binding, without a signer. Signing repeats them
-   and compares the signer's actual key. A caller `address` that is not that
-   G-key refuses with `sep43.invalid_address` here, before any read or
-   admission.
+   and compares the signer's actual key.
 3. Walk the invocation with `authorized_invocation_effects` for
    `ScAddress::Account` of that key. An unvalued node requires
    `opaque_signing_opted_in` on the tool's own descriptor; its token children
@@ -1101,7 +1120,7 @@ runs after the own rule allows and before the audit pre-flight:
    No pending approval is stored, so the transaction approval wrapper is never
    reached.
 
-The handler then runs the audit pre-flight, `sep43_admit` and the signer. The
+The sequence then runs the audit pre-flight, `sep43_admit` and the signer. The
 row passes the admitted legs. The lock order is the audit writer sidecar, the
 window-state lock inside admission, released before signer acquisition. No
 approval lock is taken. A repeated preimage is a new signature and charges
@@ -2036,7 +2055,8 @@ smaller value applies and a higher profile value warns. Unsigned MCP preparation
 uses the signed cap when loaded and falls back to `check_classic_fee_cap` when
 no signed policy is loaded. Standard profiles keep stored-only or absent fallback.
 `sep43_fee_check` calls `select_signed_classic_fee_cap` before narrowing `per_op`
-to `u32`, so wide fees cannot bypass a missing protected cap.
+to `u32`, so wide fees cannot bypass a cap. Its protected branches are
+unreachable from the tools, whose sequence refuses protected profiles first.
 Trustline envelope commits check fees once: standard requirements select the
 early check before source reads and policy; protected requirements select the
 late check after successful policy and required attestation, before nonce
@@ -2144,7 +2164,7 @@ Loading the profile reads no credential; building a client reads it only when th
   Profile-based classic reads, classic CLI and MCP transactions, and x402 primary clients use the primary role's binding.
   MCP fee overrides must pass origin validation and still satisfy exact URL matching before receiving a credential.
   Cross-check witnesses use the oracle role's binding.
-  Friendbot funding, SEP-43 submission, smart-account, DeFi, and MPP clients carry no credential; the SEP-43 effects check uses the primary role.
+  Friendbot funding, smart-account, DeFi, and MPP clients carry no credential; the SEP-43 effects check and submission use the primary role.
 - The value goes from the keyring into a `Zeroizing<String>` and from there to the transport. A header value is marked sensitive, so its `Debug` form hides it. A query or path placement interpolates the value into the transport target; the client's `url()` returns the configured URL without it.
 - `StellarRpcClient` implements neither `Debug` nor `Clone`, because the inner transport prints its target URL.
 - Every error the client builds from transport or server text replaces the stored value and the form it sends with `[redacted]` before the URL scrub. For a header value with a scheme prefix, the token after the first space is replaced too when it holds at least 8 bytes. The `error` field of a simulation answer gets the same scrub. A value the server splits, truncates, or re-encodes is not caught.

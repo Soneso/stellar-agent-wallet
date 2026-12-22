@@ -4,24 +4,22 @@
 //! (envelope type 9 or 10) and returns the raw signature, which the requester
 //! assembles into the entry, with the signer's address.
 //!
-//! The steps run in order: mainnet refusal, address forms, the tool's own
-//! rule, preimage validation, the caller address match and the pay-rule
-//! decision of every token leg the signer's account authorizes, audit
-//! pre-flight, admission, signer, signature. Admission charges the legs and
+//! The handler builds one `SuppliedCall`; [`crate::tools::sep43_effects`]
+//! gives the order of the shared sequence. Every protected profile is refused
+//! first. Admission charges the token legs the signer's account authorizes and
 //! the tool's own count limits in one durable batch before the signer is
 //! loaded; a later failure keeps that usage, and every call charges again.
 //!
 //! Per `sep-0043.md` lines :77-89.
 
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
-    schemars, serde, tool, tool_router,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
 };
-use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
+use crate::tools::common::ToolError;
+use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument type
@@ -89,9 +87,10 @@ pub struct Sep43SignAuthEntryArgs {
 ///
 /// # Errors
 ///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile.
-/// - The profile signer account is not a G-strkey (`policy.engine_required`).
+/// Returns a JSON-RPC error when `chain_id` does not match the profile, and a
+/// tool-level error when:
+/// - The profile signer account is not a G-strkey: `sep43.invalid_address`
+///   with an `address`, `policy.engine_required` without one.
 /// - `auth_entry_xdr` is not a valid base64 `HashIdPreimage`.
 /// - The tree holds a call the wallet cannot value and the tool rule does
 ///   not set `allow_opaque_signing`, a pay rule denies a token leg, or a
@@ -130,9 +129,10 @@ impl WalletServer {
                        (SorobanAuthorization) or 10 (SorobanAuthorizationWithAddress, \
                        bound to the signing key's account). Returns { signedAuthEntry: \
                        string, signerAddress: string }, where signedAuthEntry is the \
-                       base64 raw signature to assemble into the entry. Testnet only. A \
-                       mainnet profile refuses with network.mainnet_write_forbidden before \
-                       signing. \
+                       base64 raw signature to assemble into the entry. Standard testnet \
+                       only. A mainnet profile refuses with network.mainnet_write_forbidden \
+                       and a protected testnet profile with \
+                       profile.protected_writes_unavailable, before signing. \
                        read_only_hint=false; destructive_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -140,121 +140,15 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignAuthEntryArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal, before any key access or signing.
-        // This tool returns a signature the caller broadcasts externally; the
-        // submit-layer mainnet gate never fires because the wallet does not
-        // submit. Refuse on a mainnet profile so no valid mainnet signature is
-        // ever produced. Wire code: network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_signing_forbidden_result());
-        }
-
-        if let Err(err) =
-            stellar_agent_sep43::signing::check_preimage_address_forms(&args.auth_entry_xdr)
-        {
-            return Ok(crate::tools::common::business_error_result(
-                err.wire_code(),
-                err.to_string(),
-            ));
-        }
-
-        let args_value = json!({
-            "chain_id": &args.chain_id,
-            "auth_entry_xdr_len": args.auth_entry_xdr.len(),
-        });
-        // Single-shot sign tool: a RequireApproval verdict is fail-closed.
-        // The two-phase approval flow is not supported on this path.
-        let dispatch_outcome = match self
-            .dispatch_gate("stellar_sep43_sign_auth_entry", &args_value, &args.chain_id)
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-        match dispatch_outcome {
-            crate::tools::common::DispatchOutcome::Allow(_) => {}
-            crate::tools::common::DispatchOutcome::RequireApproval(_) => {
-                return Ok(crate::tools::common::single_shot_require_approval_error());
-            }
-        }
-        let effects = match self
-            .sep43_auth_entry_gate(
-                "stellar_sep43_sign_auth_entry",
-                &args.auth_entry_xdr,
-                args.network_passphrase.as_deref(),
-                args.address.as_deref(),
-                &args.chain_id,
-                &dispatch_outcome,
-            )
-            .await
-        {
-            Ok(effects) => effects,
-            Err(e) => return e.into_result(),
-        };
-
-        // ── Audit pre-flight: prove the writer is acquirable BEFORE signing ──
-        // Runs AFTER the dispatch gate: a policy denial or approval
-        // escalation signs nothing and needs no audit setup, so it must
-        // surface its own code rather than audit.chain_key_unavailable. The
-        // pre-flight still precedes every signing-key access: sign-only
-        // tools produce a signature the caller broadcasts externally, so the
-        // signature must not exist unless the row recording its production
-        // can be written.
-        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    err.code(),
-                    err.to_string(),
-                ));
-            }
-        };
-        // The signature can exist once the signer runs, so the admitted usage
-        // stays on every later failure.
-        if let Err(refusal) = self.sep43_admit(&effects) {
-            return Ok(refusal);
-        }
-
-        use stellar_agent_sep43::module::ModuleAdapter;
-
-        let module = match self.load_sep43_module().await {
-            Ok(module) => module,
-            Err(refusal) => return Ok(refusal),
-        };
-
-        match module
-            .sign_auth_entry(
-                &args.auth_entry_xdr,
-                args.network_passphrase.as_deref(),
-                args.address.as_deref(),
-            )
-            .await
-        {
-            Ok(value) => {
-                self.emit_sep43_signed_row(
-                    &audit_writer,
-                    "stellar_sep43_sign_auth_entry",
-                    &args.chain_id,
-                    &args.auth_entry_xdr,
-                    effects.legs,
-                    stellar_agent_core::audit_log::PolicyDecision::Allow,
-                );
-
-                let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-                let json_str = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
-            }
-            Err(err) => Ok(crate::tools::common::business_error_result(
-                err.wire_code(),
-                err.to_string(),
-            )),
-        }
+        self.sep43_sign_supplied(SuppliedCall {
+            mode: SuppliedMode::AuthEntry,
+            chain_id: &args.chain_id,
+            xdr: &args.auth_entry_xdr,
+            network_passphrase: args.network_passphrase.as_deref(),
+            address: args.address.as_deref(),
+        })
+        .await
+        .or_else(ToolError::into_result)
     }
 }
 
@@ -269,8 +163,9 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Propagates `rmcp::ErrorData` from the `dispatch_gate` preamble (e.g.
-    /// chain_id mismatch, policy deny, `RequireApproval` fail-closed).
+    /// Propagates `rmcp::ErrorData` for a protocol fault, such as a `chain_id`
+    /// mismatch. A policy denial and an approval requirement are `Ok` results
+    /// with the business-error envelope.
     ///
     /// # Panics
     ///

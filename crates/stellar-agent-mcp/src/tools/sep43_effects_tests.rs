@@ -456,7 +456,8 @@ impl Fixture {
     }
 
     /// A testnet wallet whose signer, audit key and identity are enrolled,
-    /// served by a fixture endpoint that holds the wallet account.
+    /// served by a fixture endpoint that holds the wallet account. The seed
+    /// and its read counter follow a signer account that `edit` changes.
     pub(crate) async fn with(rules: Vec<PolicyRule>, edit: impl FnOnce(&mut Profile)) -> Self {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -464,31 +465,6 @@ impl Fixture {
         seed[..8].copy_from_slice(&NEXT_SEED.fetch_add(1, Ordering::SeqCst).to_be_bytes());
         let key = public_key(seed);
         let wallet = g(key);
-        let seed_reads = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&seed_reads);
-        let failing_seed_read = Arc::new(AtomicUsize::new(0));
-        let failing = Arc::clone(&failing_seed_read);
-        let seed_account = wallet.clone();
-        stellar_agent_test_support::keyring_mock::install_with_read_hooks(vec![
-            stellar_agent_test_support::keyring_mock::ReadHook::new(
-                "svc-s43fx",
-                &wallet,
-                Arc::new(move || {
-                    let read = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    if read == failing.load(Ordering::SeqCst) {
-                        stellar_agent_test_support::keyring_mock::inject_error(
-                            "svc-s43fx",
-                            &seed_account,
-                            keyring_core::Error::NoStorageAccess(
-                                std::io::Error::other("locked").into(),
-                            ),
-                        )
-                        .unwrap();
-                    }
-                }),
-            ),
-        ])
-        .unwrap();
         let ledger = Arc::new(Ledger::default());
         ledger.accounts.lock().unwrap().insert(
             wallet.clone(),
@@ -510,7 +486,32 @@ impl Fixture {
             .audit_log_path(&audit)
             .build();
         edit(&mut profile);
-        keyring_core::Entry::new("svc-s43fx", &wallet)
+        let seed_reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seed_reads);
+        let failing_seed_read = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::clone(&failing_seed_read);
+        let seed_account = profile.mcp_signer_default.account.clone();
+        stellar_agent_test_support::keyring_mock::install_with_read_hooks(vec![
+            stellar_agent_test_support::keyring_mock::ReadHook::new(
+                "svc-s43fx",
+                &profile.mcp_signer_default.account,
+                Arc::new(move || {
+                    let read = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if read == failing.load(Ordering::SeqCst) {
+                        stellar_agent_test_support::keyring_mock::inject_error(
+                            "svc-s43fx",
+                            &seed_account,
+                            keyring_core::Error::NoStorageAccess(
+                                std::io::Error::other("locked").into(),
+                            ),
+                        )
+                        .unwrap();
+                    }
+                }),
+            ),
+        ])
+        .unwrap();
+        keyring_core::Entry::new("svc-s43fx", &profile.mcp_signer_default.account)
             .unwrap()
             .set_password(
                 stellar_strkey::ed25519::PrivateKey(seed)
@@ -622,14 +623,7 @@ impl Fixture {
     /// The sign-only call with an approval proof.
     pub(crate) async fn sign_with(&self, transaction_xdr: String, proof: Proof) -> CallToolResult {
         self.server
-            .call_stellar_sep43_sign_transaction(Sep43SignTransactionArgs {
-                chain_id: "stellar:testnet".into(),
-                transaction_xdr,
-                network_passphrase: None,
-                address: None,
-                approval_nonce: proof.0,
-                approval_attestation: proof.1,
-            })
+            .call_stellar_sep43_sign_transaction(sign_args(transaction_xdr, proof))
             .await
             .expect("a business result")
     }
@@ -641,14 +635,7 @@ impl Fixture {
         proof: Proof,
     ) -> CallToolResult {
         self.server
-            .call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
-                chain_id: "stellar:testnet".into(),
-                transaction_xdr,
-                network_passphrase: None,
-                address: None,
-                approval_nonce: proof.0,
-                approval_attestation: proof.1,
-            })
+            .call_stellar_sep43_sign_and_submit_transaction(submit_args(transaction_xdr, proof))
             .await
             .expect("a business result")
     }
@@ -703,6 +690,28 @@ impl Fixture {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|row| row["kind"] == kind)
             .collect()
+    }
+}
+
+fn sign_args(transaction_xdr: String, proof: Proof) -> Sep43SignTransactionArgs {
+    Sep43SignTransactionArgs {
+        chain_id: "stellar:testnet".into(),
+        transaction_xdr,
+        network_passphrase: None,
+        address: None,
+        approval_nonce: proof.0,
+        approval_attestation: proof.1,
+    }
+}
+
+fn submit_args(transaction_xdr: String, proof: Proof) -> Sep43SignAndSubmitTransactionArgs {
+    Sep43SignAndSubmitTransactionArgs {
+        chain_id: "stellar:testnet".into(),
+        transaction_xdr,
+        network_passphrase: None,
+        address: None,
+        approval_nonce: proof.0,
+        approval_attestation: proof.1,
     }
 }
 
@@ -1352,6 +1361,42 @@ async fn a_refused_audit_preflight_admits_nothing_in_either_tool() {
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 1));
 }
 
+/// A submission whose endpoint credential is missing refuses before an audit
+/// writer that cannot be acquired and before the signer, also for a
+/// transaction that needs no read.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_missing_rpc_credential_refuses_a_submission_before_the_signer() {
+    use stellar_agent_core::profile::schema::{
+        KeyringEntryRef, PrimaryProviderRecord, Providers, RpcCredentialPlacement,
+    };
+    let fx = Fixture::with(vec![rule(SUBMIT, vec![rate(5)], false)], |profile| {
+        profile
+            .providers
+            .get_or_insert_with(Providers::default)
+            .primary = Some(
+            PrimaryProviderRecord::new("Primary", "127.0.0.1").with_credential(
+                KeyringEntryRef::new("svc-s43fx-rpc", "primary"),
+                RpcCredentialPlacement::Header {
+                    name: "X-Api-Key".to_owned(),
+                },
+            ),
+        );
+    })
+    .await;
+    let coord = &fx.profile.audit_log_hash_chain_key_id;
+    keyring_core::Entry::new(&coord.service, &coord.account)
+        .unwrap()
+        .delete_credential()
+        .unwrap();
+    let result = fx.submit(bump_sequence(fx.key)).await;
+    assert_eq!(refused(&result).0, "auth.keyring_not_found");
+    assert_eq!(fx.seed_reads(), 0);
+    assert_eq!(fx.usage("rate_limit"), (0, 0));
+    assert_eq!(fx.requests().await, 0);
+}
+
 // ─── Fees ────────────────────────────────────────────────────────────────────
 
 fn bump_op(source: Option<[u8; 32]>) -> Operation {
@@ -1844,6 +1889,8 @@ async fn sep43_protected_contract_cap_and_latch() {
     fx.server.context.chain_id = protected.chain_id;
     fx.server.profile = Arc::new(protected);
     let env = encode(soroban(fx.key, 100, 50, op(invoke(vec![]))));
+    let bump = fee_bump(fx.key, 200, soroban(fx.key, 100, 50, op(invoke(vec![]))));
+    let preimage = auth_preimage(fx.transfer(A, XLM.into()));
     let before_reads = fx.seed_reads.load(Ordering::SeqCst);
     let before_state = crate::tools::mainnet_entry_refusal_tests::entry_state(fx._sandbox.path());
     let before_dir = crate::tools::mainnet_entry_refusal_tests::entry_state(fx.dir.path());
@@ -1851,22 +1898,13 @@ async fn sep43_protected_contract_cap_and_latch() {
 
     for policy in [no_contract_cap, full_policy] {
         fx.server.verified_policy = Some(Arc::new(policy));
-        for tool in [SIGN, SUBMIT] {
-            let response = crate::server::tests::call_over_transport(
-                fx.server.clone(),
-                tool,
-                json!({
-                    "chain_id": "stellar:testnet",
-                    "transaction_xdr": env,
-                }),
-            )
-            .await;
-            let result: CallToolResult =
-                serde_json::from_value(response["result"].clone()).unwrap();
+        // The transport's write latch refuses first; the direct calls below
+        // pass it and meet the refusal of the sequence.
+        let check = async |tool: &str, result: CallToolResult| {
             assert_eq!(
                 refused(&result).0,
                 "profile.protected_writes_unavailable",
-                "{tool}: {response}"
+                "{tool}"
             );
             assert_eq!(fx.seed_reads.load(Ordering::SeqCst), before_reads, "{tool}");
             assert_eq!(fx.requests().await, 0, "{tool}");
@@ -1883,7 +1921,29 @@ async fn sep43_protected_contract_cap_and_latch() {
             );
             assert!(mutations.mutations().is_empty(), "{tool}");
             assert!(fx.rows("opaque_payload_signed").is_empty(), "{tool}");
+        };
+        for tool in [SIGN, SUBMIT] {
+            let response = crate::server::tests::call_over_transport(
+                fx.server.clone(),
+                tool,
+                json!({
+                    "chain_id": "stellar:testnet",
+                    "transaction_xdr": env,
+                }),
+            )
+            .await;
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            check(tool, result).await;
         }
+        for (shape, xdr) in [("envelope", &env), ("fee bump", &bump)] {
+            check(&format!("direct sign, {shape}"), fx.sign(xdr.clone()).await).await;
+            check(
+                &format!("direct submit, {shape}"),
+                fx.submit(xdr.clone()).await,
+            )
+            .await;
+        }
+        check("direct auth entry", fx.auth(preimage.clone()).await).await;
     }
 }
 
@@ -2810,8 +2870,9 @@ async fn a_valued_signature_records_its_legs() {
     assert!(!log.contains(&g(A)), "no full address in the audit log");
 }
 
-/// A signer failure and a signing failure after admission keep the admitted
-/// usage, which still counts after a restart.
+/// A foreign passphrase refuses before admission. A signer failure and a
+/// signing failure after admission keep the admitted usage, which still counts
+/// after a restart.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -2832,6 +2893,20 @@ async fn signer_and_signing_failures_keep_admission() {
         .await
         .unwrap();
     assert_eq!(refused(&refusal).0, "sep43.invalid_network_passphrase");
+    assert_eq!(fx.usage("native"), (0, 0));
+    // An envelope with 20 signatures has no room for the wallet's.
+    let full = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: tx(
+            fx.key,
+            100,
+            Memo::None,
+            vec![op(payment(muxed(A, None), 10 * XLM))],
+        ),
+        signatures: vec![Default::default(); 20].try_into().unwrap(),
+    })
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+    assert_eq!(refused(&fx.sign(full).await).0, "sep43.invalid_xdr");
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 1));
     fx.restart(rules());
     assert_eq!(
@@ -3031,23 +3106,26 @@ fn usdc_trustline(limit: i64) -> OperationBody {
 }
 
 impl Fixture {
-    /// A fixture whose approvals live in its own directory, whose attestation
-    /// key is enrolled, and whose verified policy binds each payment approval
-    /// for recovery as a V1 profile does.
     async fn approving(rules: Vec<PolicyRule>) -> Self {
-        let mut fx = Self::new(rules).await;
-        fx.server.verified_policy = Some(Arc::new(signed_policy(
-            &fx,
+        Self::new(rules).await.with_approvals()
+    }
+
+    /// Keeps the approvals in the fixture's own directory, enrolls the
+    /// attestation key and installs a verified policy that binds each payment
+    /// approval for recovery as a V1 profile does.
+    fn with_approvals(mut self) -> Self {
+        self.server.verified_policy = Some(Arc::new(signed_policy(
+            &self,
             "version = 1\nscope = \"profile:*\"\n",
         )));
-        fx.server
-            .set_approval_dir_for_test(fx.dir.path().join("approvals"));
-        let key = &fx.profile.attestation_key_id;
+        self.server
+            .set_approval_dir_for_test(self.dir.path().join("approvals"));
+        let key = &self.profile.attestation_key_id;
         keyring_core::Entry::new(&key.service, &key.account)
             .unwrap()
             .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ATTESTATION_KEY))
             .unwrap();
-        fx
+        self
     }
 
     fn store(&self) -> PendingApprovalStore {
@@ -3109,13 +3187,27 @@ fn nonce_of(approval: &Value) -> String {
 
 /// The first call of an escalated payment stores a pending approval over the
 /// caller's envelope text and returns its block; it signs nothing, reads no
-/// seed and admits no spend.
+/// seed and admits no spend. A wrong caller address refuses before the
+/// approval is stored.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn an_escalated_payment_returns_a_pending_approval_and_signs_nothing() {
     let fx = Fixture::approving(escalating_rules()).await;
     let xdr = fx.tx(vec![payment(muxed(A, None), 11 * XLM)]);
+    let wrong_address = fx
+        .server
+        .call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
+            address: Some(g(A)),
+            ..submit_args(xdr.clone(), Proof::default())
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused(&wrong_address).0, "sep43.invalid_address");
+    assert!(
+        !fx.dir.path().join("approvals").exists(),
+        "no pending approval"
+    );
     let approval = pending(&fx.submit(xdr.clone()).await);
     assert_eq!(approval["chain_id"], "stellar:testnet");
     assert_eq!(approval["profile"], fx.server.profile_name_for_approval());
@@ -3982,13 +4074,14 @@ async fn auth_call(
     server: &WalletServer,
     auth_entry_xdr: String,
     address: Option<String>,
+    network_passphrase: Option<String>,
 ) -> CallToolResult {
     server
         .call_stellar_sep43_sign_auth_entry(
             crate::tools::sep43_sign_auth_entry::Sep43SignAuthEntryArgs {
                 chain_id: "stellar:testnet".into(),
                 auth_entry_xdr,
-                network_passphrase: None,
+                network_passphrase,
                 address,
             },
         )
@@ -3998,7 +4091,7 @@ async fn auth_call(
 
 impl Fixture {
     async fn auth(&self, preimage: String) -> CallToolResult {
-        auth_call(&self.server, preimage, None).await
+        auth_call(&self.server, preimage, None, None).await
     }
 }
 
@@ -4020,7 +4113,9 @@ fn auth_signed(result: &CallToolResult) -> String {
 }
 
 /// Every invalid preimage refuses with its SEP-43 code before any account
-/// read, admission or seed read; a valid type 9 and type 10 preimage sign.
+/// read, admission or seed read; a valid type 9 and type 10 preimage sign. A
+/// wrong caller address answers before a wrong passphrase, and both answer
+/// before an invalid preimage.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -4072,6 +4167,19 @@ async fn auth_preimage_validation_precedes_external_work() {
     for (preimage, expected) in cases {
         assert_eq!(auth_refused(&fx.auth(preimage).await), expected);
     }
+    for (address, expected) in [
+        (Some(g(A)), "sep43.invalid_address"),
+        (Some(g(fx.key)), "sep43.invalid_network_passphrase"),
+    ] {
+        let result = auth_call(
+            &fx.server,
+            "not base64!".to_owned(),
+            address,
+            Some("Another Network".to_owned()),
+        )
+        .await;
+        assert_eq!(auth_refused(&result), expected);
+    }
     assert_eq!(fx.requests().await, 0, "no account read");
     assert_eq!(fx.seed_reads(), 0, "no seed read");
     assert_eq!(fx.usage("rate_limit").1, 0, "no admission");
@@ -4084,7 +4192,9 @@ async fn auth_preimage_validation_precedes_external_work() {
 }
 
 /// A profile signer that is not a G-strkey refuses with
-/// `policy.engine_required` before any read, even for a valued tree.
+/// `policy.engine_required` before any read, even for a valued tree. A caller
+/// address, malformed or not, refuses before that with one text that does not
+/// name the configured account.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -4097,7 +4207,74 @@ async fn auth_missing_authorizer_fails_before_seed() {
     let (code, message, _) = assert_business_envelope(&result);
     assert_eq!(code, "policy.engine_required");
     assert!(message.contains("not a G-strkey"), "{message}");
+    for address in [g(A), "not-a-strkey".to_owned()] {
+        let result = auth_call(
+            &fx.server,
+            auth_preimage(transfer(OTHER, A, XLM.into())),
+            Some(address),
+            None,
+        )
+        .await;
+        let (code, message, text) = assert_business_envelope(&result);
+        assert_eq!(code, "sep43.invalid_address");
+        assert_eq!(
+            message,
+            "invalid address: the profile signer account is not a G-strkey, so no address \
+             matches it (expected type: G-strkey matching the signing key)"
+        );
+        assert!(!text.contains("acct-not-a-key"), "{text}");
+    }
     assert_eq!(fx.requests().await, 0);
+    assert_eq!(fx.seed_reads(), 0);
+}
+
+/// A caller address equal to a contract signer account refuses in every tool
+/// before admission, without naming the account: nothing is charged, an
+/// attested approval stays pending and no seed is read.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn an_address_equal_to_a_contract_signer_account_refuses_before_admission() {
+    let contract = stellar_strkey::Contract(A).to_string().as_str().to_owned();
+    let mut rules = escalating_rules();
+    rules.push(rule(AUTH, vec![rate(5)], false));
+    let fx = Fixture::with(rules, |profile| {
+        profile.mcp_signer_default.account.clone_from(&contract);
+    })
+    .await
+    .with_approvals();
+    let xdr = fx.tx(vec![payment(muxed(A, None), 11 * XLM)]);
+    let nonce = nonce_of(&pending(&fx.sign(xdr.clone()).await));
+    let proof = fx.attest(&nonce, &xdr);
+    let address = Some(contract.clone());
+    let results = [
+        fx.server
+            .call_stellar_sep43_sign_transaction(Sep43SignTransactionArgs {
+                address: address.clone(),
+                ..sign_args(xdr.clone(), proof.clone())
+            })
+            .await
+            .unwrap(),
+        fx.server
+            .call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
+                address: address.clone(),
+                ..submit_args(xdr, proof)
+            })
+            .await
+            .unwrap(),
+        auth_call(&fx.server, auth_preimage(create_contract()), address, None).await,
+    ];
+    for result in &results {
+        let (code, _, text) = assert_business_envelope(result);
+        assert_eq!(code, "sep43.invalid_address");
+        assert!(!text.contains(&contract), "{text}");
+    }
+    assert_eq!(fx.usage("native"), (0, 0));
+    assert_eq!(fx.usage("rate_limit"), (0, 0));
+    assert!(matches!(
+        fx.entry(&nonce).kind,
+        ApprovalKind::PaymentSimulated { .. }
+    ));
     assert_eq!(fx.seed_reads(), 0);
 }
 
@@ -4307,7 +4484,7 @@ async fn auth_admission_is_atomic_and_charges_its_own_rule() {
     let name = stale.profile_name_for_approval();
     stale.set_policy_engine_for_test(Arc::new(engine(&name, rules())));
     assert_eq!(
-        auth_refused(&auth_call(&stale, pair(&fx, 5 * XLM), None).await),
+        auth_refused(&auth_call(&stale, pair(&fx, 5 * XLM), None, None).await),
         "policy.deny.per_period_cap_exceeded"
     );
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 2));
@@ -4333,7 +4510,7 @@ async fn auth_failures_and_repeats_keep_authorized_spend() {
     let mut fx = Fixture::new(rules()).await;
     let ten = auth_preimage(fx.transfer(A, (10 * XLM).into()));
     assert_eq!(
-        auth_refused(&auth_call(&fx.server, ten.clone(), Some(g(A))).await),
+        auth_refused(&auth_call(&fx.server, ten.clone(), Some(g(A)), None).await),
         "sep43.invalid_address"
     );
     assert_eq!(
@@ -4409,7 +4586,8 @@ async fn auth_signature_audits_the_admitted_legs() {
         fx.transfer(A, (5 * XLM).into()),
         vec![transfer_to(&fx, muxed_address(B, 9), (3 * XLM).into())],
     ));
-    let signature = auth_signed(&auth_call(&fx.server, preimage.clone(), Some(g(fx.key))).await);
+    let signature =
+        auth_signed(&auth_call(&fx.server, preimage.clone(), Some(g(fx.key)), None).await);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&preimage)
         .unwrap();
@@ -4482,9 +4660,15 @@ async fn auth_escalation_never_enters_transaction_approval() {
     drop(fx);
 
     let fx = Fixture::approving(vec![approval_rule(AUTH, 120), rule(PAY, vec![], false)]).await;
+    let preimage = auth_preimage(fx.transfer(A, XLM.into()));
     assert_eq!(
-        auth_refused(&fx.auth(auth_preimage(fx.transfer(A, XLM.into()))).await),
+        auth_refused(&fx.auth(preimage.clone()).await),
         "policy.approval_required_unsupported"
+    );
+    assert_eq!(
+        auth_refused(&auth_call(&fx.server, preimage, Some(g(A)), None).await),
+        "sep43.invalid_address",
+        "a wrong caller address answers before the approval requirement"
     );
     assert_eq!(fx.seed_reads(), 0);
     assert!(!pending_store(&fx).exists(), "no pending approval");

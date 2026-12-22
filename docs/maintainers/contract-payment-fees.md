@@ -20,6 +20,7 @@ The loader refuses `soroban_resource_fee_cap` as an unknown criterion kind.
 `select_signed_classic_fee_cap` first to wallet-paid classic fees, including fees above `u32::MAX`.
 When a transaction carries a resource fee, it applies `contract_transfer_fee_cap_for_requirements`
 and `check_contract_transfer_fee_cap` to the full total.
+The SEP-43 tools refuse protected profiles before this check, so only standard testnet reaches it.
 The network SAC builder uses `contract_transfer_fee_cap_for_requirements` and the core validator's full-total check.
 
 The network crate exports these functions from `fees` and its crate root:

@@ -1,8 +1,11 @@
-//! The payment decision for a transaction a SEP-43 tool signs.
+//! The one sequence that signs an artifact a SEP-43 client supplies, and its
+//! payment decision.
 //!
-//! Both transaction tools run, in order: mainnet refusal, address forms, the
-//! tool's own rule, this effects decision, audit pre-flight, admission,
-//! signer, signature. The decoder in
+//! [`WalletServer::sep43_sign_supplied`] runs, in order: protected-profile
+//! refusal, address forms, the tool's own rule, the caller's address and
+//! passphrase, the effects decision, the RPC client of a submission, audit
+//! pre-flight, admission, signer, signature. Every protected profile, mainnet
+//! or testnet, is refused first, before any effect. The decoder in
 //! [`stellar_agent_core::policy::transaction_effects`] classifies every
 //! operation of the wallet and of each other source whose signer set, read
 //! in this call, lists the wallet key. Each payment leg is then decided by the
@@ -21,21 +24,21 @@
 //! signs, and the signature spends the approval. Every other shape refuses
 //! with `policy.approval_required_unsupported`.
 //!
-//! The auth-entry tool runs the same steps for an authorization preimage.
-//! The preimage passes the SEP-43 input checks for the profile signer before
-//! anything is read. Each token leg the signer's account authorizes in the
-//! invocation tree is decided by the pay rule; an approval requirement
-//! refuses with `policy.approval_required_unsupported`.
+//! An authorization preimage passes the SEP-43 input checks for the profile
+//! signer after the tool's own rule and before any account read; only its
+//! address forms are checked before that rule. Each token leg the signer's
+//! account authorizes in the invocation tree is decided by the pay rule; an
+//! approval requirement refuses with `policy.approval_required_unsupported`.
 
 use std::collections::HashMap;
 
-use rmcp::model::{CallToolResult, Content, ErrorData};
+use rmcp::model::{CallToolResult, ErrorData};
 use stellar_agent_core::audit_log::PolicyDecision;
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::envelope_decode::{
     ClassicOperation, ClassicSummary, ClassicTransactionKind, classic_summary,
 };
-use stellar_agent_core::error::FeeSource;
+use stellar_agent_core::error::{FeeSource, ValidationError, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::transaction_effects::{
     FeeEffect, POOL_SHARE_ARG, PaymentRoute, RefusedEffect, SourceCandidates, SourceMembership,
@@ -52,15 +55,41 @@ use stellar_agent_core::policy::{ApprovalRequest, Decision, DenyReason, ToolDesc
 use stellar_agent_core::protocol_consts::POOL_SHARE_TRUSTLINE_SUBENTRIES;
 use stellar_agent_network::policy_state::{WindowStoreError, record_authorized_window_states};
 use stellar_agent_network::{AccountView, Asset, StellarRpcClient};
+use stellar_agent_sep43::Sep43Error;
+use stellar_agent_sep43::module::ModuleAdapter as _;
 use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 
 use crate::policy_adapter::AccountViewAdapter;
 use crate::server::WalletServer;
 use crate::tools::common::{
-    ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, SuppliedProof, ToolError,
-    business_error_result, endpoint_refusal_result, ledger_err_result, policy_denial_error_result,
-    rpc_client_failure, single_shot_require_approval_error, verify_attestation_gate,
+    ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, LazyPrimaryClient,
+    SuppliedProof, ToolError, business_error_result, check_sep43_envelope_address_forms,
+    endpoint_refusal_result, ledger_err_result, mainnet_signing_forbidden_result,
+    policy_denial_error_result, rpc_client_failure, single_shot_require_approval_error,
+    verify_attestation_gate,
 };
+use crate::tools::mpp::success;
+
+/// What a supplied call signs, and how the signature leaves the wallet.
+pub(super) enum SuppliedMode {
+    /// Sign a transaction and return it.
+    Sign(SuppliedProof),
+    /// Sign a transaction and submit it.
+    Submit(SuppliedProof),
+    /// Sign an authorization preimage and return the signature. It takes no
+    /// approval proof, because no approval surface shows a preimage.
+    AuthEntry,
+}
+
+/// One call that hands the wallet a finished artifact to sign.
+pub(super) struct SuppliedCall<'a> {
+    pub(super) mode: SuppliedMode,
+    pub(super) chain_id: &'a str,
+    /// The base64 transaction envelope or authorization preimage.
+    pub(super) xdr: &'a str,
+    pub(super) network_passphrase: Option<&'a str>,
+    pub(super) address: Option<&'a str>,
+}
 
 /// The audit legs and window admissions of an allowed transaction.
 pub(super) struct Sep43Effects {
@@ -174,11 +203,21 @@ fn store_error(detail: impl std::fmt::Display) -> ToolError {
     ))
 }
 
-fn invalid_xdr(detail: impl Into<String>) -> ToolError {
-    let error = stellar_agent_sep43::Sep43Error::InvalidXdr {
-        detail: detail.into(),
-    };
+fn sep43_refusal(error: &Sep43Error) -> ToolError {
     ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
+}
+
+fn client_failure(error: &WalletError) -> ToolError {
+    match rpc_client_failure(error) {
+        Ok(result) => ToolError::Business(result),
+        Err(data) => ToolError::Protocol(data),
+    }
+}
+
+fn invalid_xdr(detail: impl Into<String>) -> ToolError {
+    sep43_refusal(&Sep43Error::InvalidXdr {
+        detail: detail.into(),
+    })
 }
 
 fn unsizable(detail: impl Into<String>) -> ToolError {
@@ -212,19 +251,18 @@ fn decoder_refusal(error: TransactionEffectsError) -> ToolError {
     }
 }
 
-/// Refuses a caller `address` that is not the signer `account`, with the
-/// shape and match refusals of the SEP-43 module's own address check.
-fn sep43_check_address(
-    address: &str,
-    account: &str,
-) -> Result<(), stellar_agent_sep43::Sep43Error> {
-    stellar_agent_sep43::validate_strkey(address)?;
-    if address == account {
-        return Ok(());
-    }
-    Err(stellar_agent_sep43::Sep43Error::signing_key_mismatch(
-        account,
-    ))
+/// The signed envelope of a SEP-43 `sign_transaction` answer.
+///
+/// # Errors
+///
+/// `sep43.xdr_serialization_failed` when the answer carries no `signedTxXdr`
+/// string.
+fn signed_tx_xdr(value: &serde_json::Value) -> Result<&str, ToolError> {
+    value["signedTxXdr"].as_str().ok_or_else(|| {
+        sep43_refusal(&Sep43Error::XdrSerializationFailed {
+            detail: "sign_transaction response missing signedTxXdr field".to_owned(),
+        })
+    })
 }
 
 /// The pay-route evaluation of a token leg `account` authorizes in an
@@ -320,13 +358,170 @@ impl AccountReservesView for SpentAccountView<'_> {
 }
 
 impl WalletServer {
+    /// Refuses every protected profile, mainnet and testnet.
+    ///
+    /// It reads the security profile itself and not the transport's write
+    /// latch, so it holds on every route into the sequence.
+    fn sep43_entry_refusal(&self) -> Result<(), ToolError> {
+        let requirements = self.security_profile().protection_requirements();
+        if !requirements.is_protected() {
+            return Ok(());
+        }
+        Err(ToolError::Business(if requirements.chain().is_mainnet() {
+            mainnet_signing_forbidden_result()
+        } else {
+            ledger_err_result(&WalletError::Validation(
+                ValidationError::ProtectedWritesUnavailable {
+                    profile: self.profile_name_for_approval(),
+                },
+            ))
+        }))
+    }
+
+    /// Refuses a caller `address` when the profile signer account is no
+    /// G-strkey or is another account, then a caller `network_passphrase`
+    /// that is not the profile's.
+    fn sep43_check_caller(
+        &self,
+        address: Option<&str>,
+        network_passphrase: Option<&str>,
+    ) -> Result<(), Sep43Error> {
+        let account = &self.profile.mcp_signer_default.account;
+        if let Some(address) = address {
+            if stellar_strkey::ed25519::PublicKey::from_string(account).is_err() {
+                // An account that is no public key can be any keyring label,
+                // so the answer does not repeat it.
+                return Err(Sep43Error::InvalidAddress {
+                    detail: "the profile signer account is not a G-strkey, so no address \
+                             matches it"
+                        .to_owned(),
+                    expected_type: "G-strkey matching the signing key",
+                });
+            }
+            stellar_agent_sep43::validate_strkey(address)?;
+            if address != account {
+                return Err(Sep43Error::signing_key_mismatch(account));
+            }
+        }
+        stellar_agent_sep43::signing::check_network_passphrase(
+            network_passphrase,
+            self.context.network_passphrase(),
+        )
+    }
+
+    /// Signs the artifact of `call` and returns or submits it, in the order
+    /// the module documentation gives.
+    ///
+    /// Nothing is charged, and no signing key is read, before admission. A
+    /// failure from admission on keeps the admitted usage.
+    ///
+    /// # Errors
+    ///
+    /// Business refusals of every step, and protocol errors for registry,
+    /// argument, approval-store and RPC client construction faults.
+    pub(super) async fn sep43_sign_supplied(
+        &self,
+        call: SuppliedCall<'_>,
+    ) -> Result<CallToolResult, ToolError> {
+        self.sep43_entry_refusal()?;
+        let (tool, length_key) = match call.mode {
+            SuppliedMode::Sign(_) => ("stellar_sep43_sign_transaction", "transaction_xdr_len"),
+            SuppliedMode::Submit(_) => (
+                "stellar_sep43_sign_and_submit_transaction",
+                "transaction_xdr_len",
+            ),
+            SuppliedMode::AuthEntry => ("stellar_sep43_sign_auth_entry", "auth_entry_xdr_len"),
+        };
+        match call.mode {
+            SuppliedMode::Sign(_) | SuppliedMode::Submit(_) => {
+                check_sep43_envelope_address_forms(call.xdr).map_err(ToolError::Business)?;
+            }
+            SuppliedMode::AuthEntry => {
+                stellar_agent_sep43::signing::check_preimage_address_forms(call.xdr)
+                    .map_err(|error| sep43_refusal(&error))?;
+            }
+        }
+        let arguments =
+            serde_json::json!({ "chain_id": call.chain_id, length_key: call.xdr.len() });
+        let outcome = self.dispatch_gate(tool, &arguments, call.chain_id).await?;
+        self.sep43_check_caller(call.address, call.network_passphrase)
+            .map_err(|error| sep43_refusal(&error))?;
+
+        let mut primary = LazyPrimaryClient::new(|| self.write_primary_client());
+        let effects = match &call.mode {
+            SuppliedMode::Sign(proof) | SuppliedMode::Submit(proof) => {
+                // The recorder of a submission charges the tool's own count.
+                let charge_own_rule = matches!(call.mode, SuppliedMode::Sign(_));
+                self.sep43_effects_gate(
+                    tool,
+                    call.xdr,
+                    call.chain_id,
+                    charge_own_rule,
+                    &outcome,
+                    proof,
+                    &mut primary,
+                )
+                .await?
+            }
+            SuppliedMode::AuthEntry => {
+                self.sep43_auth_entry_gate(tool, call.xdr, call.chain_id, &outcome, &mut primary)
+                    .await?
+            }
+        };
+        let client = match call.mode {
+            SuppliedMode::Submit(_) => Some(primary.get().map_err(|error| client_failure(&error))?),
+            SuppliedMode::Sign(_) | SuppliedMode::AuthEntry => None,
+        };
+        // A signature must not exist unless its audit row can be written.
+        let audit_writer = crate::tools::value_audit::require_value_audit_writer(
+            &self.profile,
+            &self.profile_name_for_approval(),
+            self.audit_binding,
+        )
+        .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
+        self.sep43_admit(&effects).map_err(ToolError::Business)?;
+        let module = self
+            .load_sep43_module()
+            .await
+            .map_err(ToolError::Business)?;
+        let signed = match call.mode {
+            SuppliedMode::Sign(_) | SuppliedMode::Submit(_) => {
+                module.sign_transaction(call.xdr, call.network_passphrase, call.address)
+            }
+            SuppliedMode::AuthEntry => {
+                module.sign_auth_entry(call.xdr, call.network_passphrase, call.address)
+            }
+        }
+        .await
+        .map_err(|error| sep43_refusal(&error))?;
+        if let Some(client) = client {
+            return Ok(self
+                .sep43_submit_signed(client, signed_tx_xdr(&signed)?, effects, audit_writer)
+                .await);
+        }
+        if let Some(nonce) = &effects.approval_nonce {
+            self.sep43_spend_approval(nonce, signed_tx_xdr(&signed)?)
+                .map_err(ToolError::Business)?;
+        }
+        self.emit_sep43_signed_row(
+            &audit_writer,
+            tool,
+            call.chain_id,
+            call.xdr,
+            effects.legs,
+            effects.decision,
+        );
+        Ok(success(signed))
+    }
+
     /// Decides every effect of `transaction_xdr` before the audit pre-flight.
     ///
     /// Every evaluation reads the outer allowed dispatch's `snapshot`, so all
     /// of them see one policy state, cache and instant. With
     /// `charge_own_rule`, admission also charges the tool's own count limits.
     /// The signer sets of other operation sources are read first, once; a
-    /// transaction without such a source or a payment leg sends no read.
+    /// transaction without such a source or a payment leg sends no read. Every
+    /// read uses the client of `primary`.
     ///
     /// An approval requirement of `outcome` or of a payment rule needs an
     /// approvable transaction. Without `proof`, the gate stores a pending
@@ -337,8 +532,13 @@ impl WalletServer {
     ///
     /// Business refusals for invalid envelopes, refused or unopted effects,
     /// fee caps, account reads, payment-rule decisions and approval proofs;
-    /// protocol errors for registry, argument and approval-store faults.
-    pub(super) async fn sep43_effects_gate(
+    /// protocol errors for registry, argument, approval-store and RPC client
+    /// construction faults.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one frame of the effects decision"
+    )]
+    async fn sep43_effects_gate(
         &self,
         tool: &'static str,
         transaction_xdr: &str,
@@ -346,6 +546,7 @@ impl WalletServer {
         charge_own_rule: bool,
         outcome: &DispatchOutcome,
         proof: &SuppliedProof,
+        primary: &mut LazyPrimaryClient<impl FnOnce() -> Result<StellarRpcClient, WalletError>>,
     ) -> Result<Sep43Effects, ToolError> {
         let snapshot = outcome.snapshot()?;
         let wallet = stellar_strkey::ed25519::PublicKey::from_string(
@@ -355,7 +556,7 @@ impl WalletServer {
         .map(|key| key.0);
         let candidates = transaction_source_candidates(transaction_xdr, wallet.as_ref())
             .map_err(decoder_refusal)?;
-        let (membership, client) = self.sep43_observe_sources(&candidates).await?;
+        let membership = self.sep43_observe_sources(&candidates, primary).await?;
         let effects = transaction_effects_for_sources(
             transaction_xdr,
             &membership,
@@ -397,7 +598,8 @@ impl WalletServer {
                 effects.pool_share_trustlines,
                 shape.as_ref(),
                 snapshot,
-                client,
+                primary,
+                candidates.keys().len() > 0,
                 &mut gated,
             )
             .await?;
@@ -454,32 +656,33 @@ impl WalletServer {
     /// Decides the authorization entry `preimage_xdr` before the audit
     /// pre-flight, for the account of the profile signer.
     ///
-    /// The preimage passes the SEP-43 input checks for that account first,
-    /// and a caller `address` must name that account before any read or
-    /// admission. Every token leg the account authorizes is then decided by
+    /// An approval requirement of `outcome` refuses first: no surface shows a
+    /// preimage. The preimage then passes the SEP-43 input checks for that
+    /// account. Every token leg the account authorizes is then decided by
     /// the pay rule in the outer allowed dispatch's `snapshot`, with the
     /// signed asset, quantity and recipient and without a memo or fee. A call
     /// the wallet cannot value needs the tool rule's `allow_opaque_signing`.
     /// Admission always charges the tool's own count limits. An approval
-    /// requirement of a pay rule refuses with
-    /// `policy.approval_required_unsupported`.
+    /// requirement of a pay rule refuses alike.
     ///
     /// # Errors
     ///
+    /// `policy.approval_required_unsupported` for an approval requirement;
     /// `policy.engine_required` when the profile signer is not a G-strkey;
-    /// the SEP-43 refusals of an invalid preimage; `sep43.invalid_address`
-    /// when `address` is not the profile signer's G-strkey; business
-    /// refusals for unopted calls, account reads and pay-rule decisions;
-    /// protocol errors for registry and argument faults.
-    pub(super) async fn sep43_auth_entry_gate(
+    /// the SEP-43 refusals of an invalid preimage; business refusals for
+    /// unopted calls, account reads and pay-rule decisions; protocol errors
+    /// for registry, argument and RPC client construction faults.
+    async fn sep43_auth_entry_gate(
         &self,
         tool: &'static str,
         preimage_xdr: &str,
-        network_passphrase: Option<&str>,
-        address: Option<&str>,
         chain_id: &str,
         outcome: &DispatchOutcome,
+        primary: &mut LazyPrimaryClient<impl FnOnce() -> Result<StellarRpcClient, WalletError>>,
     ) -> Result<Sep43Effects, ToolError> {
+        if matches!(outcome, DispatchOutcome::RequireApproval(_)) {
+            return Err(ToolError::Business(single_shot_require_approval_error()));
+        }
         let snapshot = outcome.snapshot()?;
         let account = &self.profile.mcp_signer_default.account;
         let Ok(signer) = stellar_strkey::ed25519::PublicKey::from_string(account) else {
@@ -493,16 +696,9 @@ impl WalletServer {
             preimage_xdr,
             &signer,
             self.context.network_passphrase(),
-            network_passphrase,
+            None,
         )
-        .map_err(|error| {
-            ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
-        })?;
-        if let Some(address) = address {
-            sep43_check_address(address, account).map_err(|error| {
-                ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
-            })?;
-        }
+        .map_err(|error| sep43_refusal(&error))?;
         let effects = authorized_invocation_effects(
             &invocation,
             &ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
@@ -535,23 +731,24 @@ impl WalletServer {
             0,
             None,
             snapshot,
-            None,
+            primary,
+            false,
             &mut gated,
         )
         .await?;
         Ok(gated)
     }
 
-    /// The primary write endpoint, probed under the pre-send budget.
-    async fn sep43_probed_client(&self) -> Result<StellarRpcClient, ToolError> {
-        let client =
-            self.write_primary_client()
-                .map_err(|error| match rpc_client_failure(&error) {
-                    Ok(result) => ToolError::Business(result),
-                    Err(data) => ToolError::Protocol(data),
-                })?;
+    /// The client of `primary`, probed under the pre-send budget.
+    async fn sep43_probed_client<'client>(
+        &self,
+        primary: &'client mut LazyPrimaryClient<
+            impl FnOnce() -> Result<StellarRpcClient, WalletError>,
+        >,
+    ) -> Result<&'client StellarRpcClient, ToolError> {
+        let client = primary.get().map_err(|error| client_failure(&error))?;
         self.probe_write_endpoint(
-            &client,
+            client,
             tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
         )
         .await
@@ -559,15 +756,16 @@ impl WalletServer {
         Ok(client)
     }
 
-    /// Reads the signer sets of `candidates` in one request on the probed
-    /// endpoint and returns the membership with that endpoint.
+    /// Probes the client of `primary` and reads the signer sets of
+    /// `candidates` on it in one request.
     ///
-    /// Without a candidate, nothing is read. Each call reads again; a read
-    /// error refuses with its own code and excludes no source.
+    /// Without a candidate, nothing is probed or read. Each call reads again;
+    /// a read error refuses with its own code and excludes no source.
     async fn sep43_observe_sources(
         &self,
         candidates: &SourceCandidates,
-    ) -> Result<(SourceMembership, Option<StellarRpcClient>), ToolError> {
+        primary: &mut LazyPrimaryClient<impl FnOnce() -> Result<StellarRpcClient, WalletError>>,
+    ) -> Result<SourceMembership, ToolError> {
         // The reader refuses a response without every requested account, so
         // a missing set is a malformed answer, never a nonmember.
         let unobserved = || {
@@ -576,21 +774,20 @@ impl WalletServer {
                 "the signer set of an operation source is missing from the response",
             ))
         };
-        let (sets, client) = match candidates.keys().len() {
-            0 => (std::collections::BTreeMap::new(), None),
+        let sets = match candidates.keys().len() {
+            0 => std::collections::BTreeMap::new(),
             _ => {
-                let client = self.sep43_probed_client().await?;
                 let (sets, _) = stellar_agent_network::account::fetch_account_signers(
-                    &client,
+                    self.sep43_probed_client(primary).await?,
                     &candidates.account_ids(),
                     tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
                 )
                 .await
                 .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
-                (sets, Some(client))
+                sets
             }
         };
-        let membership = candidates
+        candidates
             .observe(|key| {
                 sets.get(
                     stellar_strkey::ed25519::PublicKey(*key)
@@ -599,8 +796,7 @@ impl WalletServer {
                 )
                 .map(Vec::as_slice)
             })
-            .ok_or_else(unobserved)?;
-        Ok((membership, client))
+            .ok_or_else(unobserved)
     }
 
     /// Refuses an effect the wallet cannot value unless the first rule that
@@ -637,8 +833,8 @@ impl WalletServer {
     ///
     /// An approval requirement of a leg is returned with the `approvable`
     /// shape; without one it refuses with
-    /// `policy.approval_required_unsupported`. `client` is an endpoint this
-    /// call already probed.
+    /// `policy.approval_required_unsupported`. `probed` tells that this call
+    /// already probed the client of `primary`.
     #[allow(
         clippy::too_many_arguments,
         reason = "one frame of the effects decision"
@@ -651,7 +847,8 @@ impl WalletServer {
         pool_share_trustlines: u32,
         approvable: Option<&'shape Approvable>,
         snapshot: &GateSnapshot,
-        client: Option<StellarRpcClient>,
+        primary: &mut LazyPrimaryClient<impl FnOnce() -> Result<StellarRpcClient, WalletError>>,
+        probed: bool,
         gated: &mut Sep43Effects,
     ) -> Result<Option<OperationRequirement<'shape>>, ToolError> {
         let mut operation_requirement = None;
@@ -662,9 +859,10 @@ impl WalletServer {
             return Ok(operation_requirement);
         }
         let wallet = stellar_strkey::ed25519::PublicKey::from_string(account).ok();
-        let client = match client {
-            Some(client) => client,
-            None => self.sep43_probed_client().await?,
+        let client = if probed {
+            primary.get().map_err(|error| client_failure(&error))?
+        } else {
+            self.sep43_probed_client(primary).await?
         };
         let mut requested: Vec<Asset> = Vec::new();
         for operation in &payment_legs {
@@ -681,7 +879,7 @@ impl WalletServer {
         }
         let source = match wallet {
             Some(_) => Some(
-                stellar_agent_network::fetch_account(&client, account, &requested)
+                stellar_agent_network::fetch_account(client, account, &requested)
                     .await
                     .map_err(|error| ToolError::Business(ledger_err_result(&error)))?,
             ),
@@ -708,11 +906,11 @@ impl WalletServer {
                 Some(destination) => {
                     let base = destination.base_account();
                     if !recipients.contains_key(base) {
-                        let view = match stellar_agent_network::fetch_account(&client, base, &[])
+                        let view = match stellar_agent_network::fetch_account(client, base, &[])
                             .await
                         {
                             Ok(view) => Some(view),
-                            Err(stellar_agent_core::WalletError::Network(
+                            Err(WalletError::Network(
                                 stellar_agent_core::error::NetworkError::AccountNotFound { .. },
                             )) => None,
                             Err(error) => {
@@ -892,12 +1090,7 @@ impl WalletServer {
                 stellar_agent_core::approval::approve_hint(&entry.approval_nonce, &profile_name)
             ),
         });
-        let text = stellar_agent_core::envelope::Envelope::ok(serde_json::json!({
-            "approval": approval
-        }))
-        .to_json_pretty()
-        .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(success(serde_json::json!({ "approval": approval })))
     }
 
     /// Spends the verified approval `nonce` on the signed envelope of a
@@ -982,7 +1175,7 @@ impl WalletServer {
     ///
     /// A limit denial keeps its policy code; every other store failure
     /// refuses with `policy.engine_required`. A refused batch records nothing.
-    pub(super) fn sep43_admit(&self, effects: &Sep43Effects) -> Result<(), CallToolResult> {
+    fn sep43_admit(&self, effects: &Sep43Effects) -> Result<(), CallToolResult> {
         record_authorized_window_states(
             self.policy_engine.as_ref(),
             &effects.admissions,
@@ -1008,7 +1201,7 @@ impl WalletServer {
     pub(super) async fn load_sep43_module(
         &self,
     ) -> Result<stellar_agent_sep43::StellarAgentModule, CallToolResult> {
-        use stellar_agent_core::error::{AuthError, WalletError};
+        use stellar_agent_core::error::AuthError;
         let signer_handle = stellar_agent_network::keyring::enrolled_keyring_signer(
             &self.profile_name_for_approval(),
             &self.profile,
@@ -1027,7 +1220,7 @@ impl WalletServer {
             ) {
                 return business_error_result(err.code(), err.to_string());
             }
-            let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
+            let sep43_err = Sep43Error::WalletUnlockFailed {
                 detail: format!("keyring load failed: {err}"),
             };
             business_error_result(sep43_err.wire_code(), sep43_err.to_string())
@@ -1043,7 +1236,7 @@ impl WalletServer {
     /// signer account, which [`Self::load_sep43_module`] verified), never the
     /// signature or the payload. The signature exists, so a write failure
     /// warns and never changes the result.
-    pub(super) fn emit_sep43_signed_row(
+    fn emit_sep43_signed_row(
         &self,
         audit_writer: &std::sync::Arc<
             std::sync::Mutex<stellar_agent_core::audit_log::writer::AuditWriter>,
@@ -1098,16 +1291,14 @@ impl WalletServer {
             match u32::try_from(per_op) {
                 Ok(per_op) => {
                     return Err(ToolError::Business(ledger_err_result(
-                        &stellar_agent_core::WalletError::Validation(
-                            stellar_agent_core::error::ValidationError::FeeAboveCap {
-                                per_op: stellar_agent_core::error::DerivedFee::new(
-                                    per_op,
-                                    &FeeSource::Envelope,
-                                ),
-                                cap,
-                                fee_source: FeeSource::Envelope,
-                            },
-                        ),
+                        &WalletError::Validation(ValidationError::FeeAboveCap {
+                            per_op: stellar_agent_core::error::DerivedFee::new(
+                                per_op,
+                                &FeeSource::Envelope,
+                            ),
+                            cap,
+                            fee_source: FeeSource::Envelope,
+                        }),
                     )));
                 }
                 Err(_) => {

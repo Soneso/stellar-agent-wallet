@@ -11,6 +11,7 @@
 //! - `-4` user rejected
 
 use serde_json::json;
+use stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE;
 
 /// The fixed text of a passphrase refusal.
 const NETWORK_PASSPHRASE_MISMATCH: &str =
@@ -32,7 +33,8 @@ const NETWORK_PASSPHRASE_MISMATCH: &str =
 /// - **Code -2 (external service error):** `HorizonError`, `RpcError`
 /// - **Code -3 (client-invalid request):** `InvalidXdr`, `InvalidAddress`,
 ///   `InvalidNetworkPassphrase`, `MissingAddress`, `MalformedAuthEntry`,
-///   `InvalidMessage`, `MainnetSigningForbidden`, `MainnetAuthorizationRefused`
+///   `InvalidMessage`, `MainnetSigningForbidden`, `ProtectedSigningForbidden`,
+///   `MainnetAuthorizationRefused`
 /// - **Code -4 (user rejected):** `UserRejected`
 ///
 /// # Wire format
@@ -270,6 +272,20 @@ pub enum Sep43Error {
         detail: String,
     },
 
+    /// A signing request targeted a testnet profile with mainnet-equivalent
+    /// protections.
+    ///
+    /// The `signTransaction` and `signAuthEntry` entries refuse it before any
+    /// key access. The message contains `profile.protected_writes_unavailable`,
+    /// the canonical code shared with the wallet's write latch.
+    ///
+    /// Maps to SEP-43 error code `-3`.
+    #[error(
+        "signing is refused on a profile with mainnet-equivalent protections ({})",
+        PROTECTED_WRITES_UNAVAILABLE_CODE
+    )]
+    ProtectedSigningForbidden,
+
     /// An authorized signing request does not match the authorization it was
     /// presented under.
     ///
@@ -381,6 +397,7 @@ impl Sep43Error {
             Self::MalformedAuthEntry { .. } => "sep43.malformed_auth_entry",
             Self::InvalidMessage { .. } => "sep43.invalid_message",
             Self::MainnetSigningForbidden { .. } => "sep43.mainnet_signing_forbidden",
+            Self::ProtectedSigningForbidden => "sep43.protected_signing_forbidden",
             Self::MainnetAuthorizationRefused => "sep43.mainnet_authorization_refused",
             Self::UserRejected { .. } => "sep43.user_rejected",
         }
@@ -428,6 +445,7 @@ impl Sep43Error {
             | Self::MalformedAuthEntry { .. }
             | Self::InvalidMessage { .. }
             | Self::MainnetSigningForbidden { .. }
+            | Self::ProtectedSigningForbidden
             | Self::MainnetAuthorizationRefused => -3,
             // Code -4: user rejected
             Self::UserRejected { .. } => -4,
@@ -586,6 +604,12 @@ mod tests {
                     detail: "network.mainnet_write_forbidden".to_owned(),
                 },
                 "sep43.mainnet_signing_forbidden",
+                -3,
+            ),
+            (
+                "protected_signing_forbidden",
+                Sep43Error::ProtectedSigningForbidden,
+                "sep43.protected_signing_forbidden",
                 -3,
             ),
             (
@@ -861,6 +885,7 @@ mod tests {
             Sep43Error::MainnetSigningForbidden {
                 detail: String::new(),
             },
+            Sep43Error::ProtectedSigningForbidden,
             Sep43Error::MainnetAuthorizationRefused,
             Sep43Error::UserRejected {
                 reason: String::new(),

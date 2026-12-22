@@ -124,10 +124,7 @@ pub async fn sign_classic_transaction(
 /// # Errors
 ///
 /// [`Sep43Error::InvalidNetworkPassphrase`] naming `expected` on a mismatch.
-pub(crate) fn check_network_passphrase(
-    provided: Option<&str>,
-    expected: &str,
-) -> Result<(), Sep43Error> {
+pub fn check_network_passphrase(provided: Option<&str>, expected: &str) -> Result<(), Sep43Error> {
     match provided {
         Some(provided) if provided != expected => {
             Err(Sep43Error::network_passphrase_mismatch(expected))

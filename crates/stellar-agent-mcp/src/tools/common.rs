@@ -420,10 +420,12 @@ pub(crate) async fn probe_endpoint_network(
     Ok(())
 }
 
-/// Holds one lazily built primary RPC client for a single x402 payment call so
+/// Holds one lazily built primary RPC client for a single tool call, while
+/// local refusals and no-read approval preparations construct none.
+///
 /// W-payee eligibility, payer preparation, entry readiness, and the payment
-/// library share one `StellarRpcClient`, while local refusals and no-read
-/// approval preparations construct none.
+/// library share it in an x402 payment; the account reads and the send share
+/// it in a SEP-43 submission.
 pub(super) struct LazyPrimaryClient<F> {
     build: Option<F>,
     client: Option<stellar_agent_network::StellarRpcClient>,
@@ -2544,12 +2546,14 @@ pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResul
 /// return a signature the caller uses outside the wallet, so the submit-layer
 /// mainnet gate never fires. On a mainnet profile these tools MUST refuse
 /// structurally, before any key access, so no valid mainnet signature is ever
-/// produced. `stellar_sep43_sign_and_submit_transaction` returns it at entry on
-/// a mainnet context, before the policy gate, any key access, and any RPC
-/// request. It also returns it for a submit-layer mainnet refusal. The refusal
-/// is the documented business-error envelope (`ok:false`, `is_error = true`)
-/// carrying the canonical `network.mainnet_write_forbidden` wire code, so it
-/// correlates with the CLI and submit-layer guards.
+/// produced. `stellar_sep43_sign_and_submit_transaction` returns it at entry
+/// too, before the policy gate, any key access, and any RPC request, and for a
+/// submit-layer mainnet refusal. This result is the documented business-error
+/// envelope (`ok:false`, `is_error = true`) carrying the canonical
+/// `network.mainnet_write_forbidden` wire code, so it correlates with the CLI
+/// and submit-layer guards. A protected testnet profile gets another result:
+/// the transaction and auth-entry tools refuse it at entry with
+/// `profile.protected_writes_unavailable`.
 ///
 /// # Security
 ///

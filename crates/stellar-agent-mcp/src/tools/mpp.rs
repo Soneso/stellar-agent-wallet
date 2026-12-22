@@ -741,7 +741,8 @@ impl WalletServer {
     }
 }
 
-fn success(value: impl serde::Serialize) -> CallToolResult {
+/// The success envelope of `value` as a tool result.
+pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
     let envelope = stellar_agent_core::envelope::Envelope::ok(value);
     CallToolResult::success(vec![Content::text(
         envelope

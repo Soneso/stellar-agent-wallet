@@ -18,7 +18,7 @@
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use super::resolve_and_check_signer;
+use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 
@@ -31,7 +31,9 @@ use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 /// # Argument validation
 ///
 /// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`].
+///   its key → [`Sep43Error::MainnetSigningForbidden`]. A testnet profile with
+///   mainnet-equivalent protections is refused there too →
+///   [`Sep43Error::ProtectedSigningForbidden`].
 /// - If `network_passphrase` is `Some`, it must equal
 ///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
 /// - If `address` is `Some`, it must be a valid strkey AND must equal the
@@ -41,6 +43,8 @@ use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 ///
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet.
+/// - [`Sep43Error::ProtectedSigningForbidden`]: the profile selects
+///   mainnet-equivalent protections on testnet.
 /// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase mismatch, or the
 ///   preimage's `network_id` does not match the active network.
 /// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
@@ -65,6 +69,7 @@ pub async fn dispatch(
     address: Option<&str>,
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
+    refuse_protected(profile)?;
 
     // The signing key is always an ed25519 G-key; resolve its G-strkey once for
     // both the optional-address guard and the response.
@@ -408,39 +413,35 @@ mod tests {
         assert_eq!(err.sep43_code(), -3);
     }
 
-    /// A mainnet profile is refused before the signer is asked for its key.
+    /// A mainnet profile and a protected testnet profile are refused before
+    /// the signer is asked for its key.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dispatch_refuses_a_mainnet_profile_before_any_key_access() {
+    async fn dispatch_refuses_a_protected_profile_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Profile::builder_mainnet(
-            "https://rpc.example",
-            "svc",
-            "acct",
-            "nonce-svc",
-            "nonce-acct",
-        )
-        .build();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
-        let err = dispatch(
-            &profile,
-            &signer,
-            &minimal_soroban_auth_preimage_xdr(
-                stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-            ),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Sep43Error::MainnetSigningForbidden { .. }),
-            "got: {err:?}"
-        );
-        assert_eq!(signer.public_key_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
+        for (profile, expected, code) in crate::module::tests::refused_profiles() {
+            let signer =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
+            let err = dispatch(
+                &profile,
+                &signer,
+                &minimal_soroban_auth_preimage_xdr(&profile.network_passphrase),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&expected),
+                "got: {err:?}"
+            );
+            assert_eq!(err.wire_code(), code);
+            assert_eq!(signer.public_key_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
     }
 
     /// The same call on testnet reads the signer's key, so the refusal above
