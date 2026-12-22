@@ -109,7 +109,7 @@ pub struct StellarToolsetInvokeArgs {
     pub args: serde_json::Value,
 }
 
-/// Resolves payment effects for an outer gate without mainnet context.
+/// Resolves payment effects for an outer gate without a checked write context.
 /// Commit effects come from the envelope; preparation uses routed arguments.
 fn toolset_payment_value(
     action: &str,
@@ -623,7 +623,7 @@ impl WalletServer {
     /// over its raw toolset and action names.
     ///
     /// Payment effects come from the envelope or the routed arguments, and
-    /// only without a mainnet context. Off mainnet this early gate evaluates
+    /// only without a checked write context. In that case the early gate evaluates
     /// provisionally, deferring `minimum_reserve` and `balance_floor`; the
     /// routed stage then evaluates the same outer rule strictly over the
     /// authoritative payment facts and the same raw names, and keeps this
@@ -639,7 +639,7 @@ impl WalletServer {
             "toolset": toolset,
             "action": action,
         });
-        match toolset_payment_value(action, args, chain_id, self.mainnet_context.is_some()) {
+        match toolset_payment_value(action, args, chain_id, self.write_context.is_some()) {
             Some(Ok(value)) => {
                 self.dispatch_gate_provisional("stellar_toolset_invoke", &args_value, "", value)
                     .await
@@ -2755,7 +2755,7 @@ impl WalletServer {
     }
 
     /// Builds the toolset context of a payment commit for `invoke` from the
-    /// gated resolver's `resolved` outcome. Without a mainnet context it runs
+    /// gated resolver's `resolved` outcome. Without a checked write context it runs
     /// the invocation's early outer gate and carries its outcome; the commit
     /// then evaluates the outer rule strictly in its routed frame and keeps
     /// the carried outcome as a constraint.
@@ -2778,7 +2778,7 @@ impl WalletServer {
                 ),
             ));
         };
-        let outer = if self.mainnet_context.is_some() {
+        let outer = if self.write_context.is_some() {
             None
         } else {
             Some(

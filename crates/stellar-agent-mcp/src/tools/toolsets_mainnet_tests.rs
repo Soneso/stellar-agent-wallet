@@ -2719,7 +2719,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: mainnet writes require verified enablement",
+            "network.mainnet_write_forbidden: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -2835,7 +2835,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: mainnet writes require verified enablement",
+            "network.mainnet_write_forbidden: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -3938,7 +3938,7 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
             }
             "policy" => run.f.server.verified_policy = None,
             "enablement" => run.f.server.enablement = None,
-            "context" => run.f.server.mainnet_context = None,
+            "context" => run.f.server.write_context = None,
             "profiles" => run.f.server.profiles_dir = None,
             "oracle" => {
                 let mut profile = (*run.f.server.profile).clone();
@@ -3958,7 +3958,8 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
                     },
                 )
                 .unwrap();
-                run.f.server.mainnet_context = Some(Arc::new(context));
+                run.f.server.write_context =
+                    Some(Arc::new(crate::server::WriteContext::Mainnet(context)));
             }
             "profile selection" => {
                 run.f.server.selection.as_mut().unwrap().name = "different-profile".to_owned();

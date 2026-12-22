@@ -3502,10 +3502,14 @@ mod tests {
                     }),
                 })
                 .await
-                .expect("toolset policy denial must return a business envelope");
+                .expect("toolset refusal must return a business envelope");
             assert_eq!(
                 crate::tools::common::assert_business_envelope(&result).0,
-                "policy.deny.no_matching_rule"
+                if stellar_agent_core::build_info::MAINNET_WRITE {
+                    "policy.deny.no_matching_rule"
+                } else {
+                    "network.mainnet_write_forbidden"
+                }
             );
             assert!(!approvals.exists());
             assert_eq!(spent.load().unwrap(), None);

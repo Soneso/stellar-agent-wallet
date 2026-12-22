@@ -2783,7 +2783,7 @@ async fn a_mainnet_server_without_admission_refuses_at_entry() {
             }
             "policy" => run.f.server.verified_policy = None,
             "enablement" => run.f.server.enablement = None,
-            "context" => run.f.server.mainnet_context = None,
+            "context" => run.f.server.write_context = None,
             _ => run.f.server.profiles_dir = None,
         }
         let result = run.call_raw(run.args(HOME, None)).await;
@@ -4236,9 +4236,14 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
             .try_into()
             .unwrap();
         let real_id = stellar_agent_network::mainnet::AuthorizationId::from_bytes(id_bytes);
+        let crate::server::WriteContext::Mainnet(context) =
+            run.f.server.write_context.as_deref().unwrap()
+        else {
+            unreachable!()
+        };
         let cleanup_err = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
             &run.f.server.window_store,
-            run.f.server.mainnet_context.as_deref().unwrap(),
+            context,
             real_id,
             stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
         );
@@ -4250,7 +4255,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
         ro_guard.lock().unwrap().take();
         stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
             &run.f.server.window_store,
-            run.f.server.mainnet_context.as_deref().unwrap(),
+            context,
             real_id,
             stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
         )

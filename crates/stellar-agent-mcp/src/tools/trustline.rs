@@ -1961,7 +1961,7 @@ pub(crate) mod tests {
                 let mut server = support::server(true);
                 std::sync::Arc::make_mut(&mut server.profile).classic_max_fee_per_op_stroops =
                     stored;
-                assert!(server.mainnet_context.is_none());
+                assert!(server.write_context.is_none());
                 TrustlineFeeStage::Early.check(&server, 501).unwrap();
                 assert_eq!(
                     TrustlineFeeStage::Late

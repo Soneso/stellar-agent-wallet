@@ -3142,6 +3142,7 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::protected_testnet_public_write_latch_matrix", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::mcp_classic_entry_readiness_matrix", builds = "feature-on" },

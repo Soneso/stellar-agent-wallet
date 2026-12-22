@@ -390,10 +390,12 @@ the new owner's seed to rebind. The old owner's seed refuses. The
 Mainnet setup runs `enroll-signer`, `enroll-owner-key`, `sign-policy`,
 `bind-signer`, then `enable-mainnet`. `bind-signer` comes first because
 `enable-mainnet` checks the signer binding: an unbound signer fails its
-`enrolled_signer` check, which names the `bind-signer` command. Existing
-mainnet enrollments need `bind-signer` once before signing or starting an
-enabled MCP server. Protected testnet also admits `bind-signer` after signer
-and owner enrollment, while runtime writes stay latched.
+`enrolled_signer` check, which names the `bind-signer` command. For existing
+mainnet enrollments, run `bind-signer` once before signing or starting an
+enabled MCP server in a build with mainnet writes. For an enabled testnet
+profile with mainnet protections, run `bind-signer` after signer and owner
+enrollment and before starting the MCP server in either build.
+The server still refuses writes on protected testnet.
 
 ### `profile enroll-rpc-credential`
 

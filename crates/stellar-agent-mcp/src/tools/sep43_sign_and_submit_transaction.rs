@@ -900,7 +900,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn enrolled_signer_mismatch_survives_sep43_sign_and_submit_mapping() {
+    async fn sep43_module_load_preserves_enrolled_signer_mismatch() {
         use crate::tools::common::tests::mainnet::{Fixture, put};
         let fixture = Fixture::new(|raw| raw);
         put(

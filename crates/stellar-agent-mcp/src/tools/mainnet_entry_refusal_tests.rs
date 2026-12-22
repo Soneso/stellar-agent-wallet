@@ -611,6 +611,30 @@ async fn assert_refused_without_requests(
     );
 }
 
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn sep24_without_mainnet_write_evidence_refuses_before_contacting_the_anchor() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let anchor = stellar_agent_test_support::ConnectionCounter::start().unwrap();
+    let response = crate::server::tests::call_over_transport(
+        mainnet_server(&anchor.https_uri(), true),
+        "stellar_sep24_interactive_url",
+        serde_json::json!({
+            "chain_id": "stellar:mainnet",
+            "transfer_server_sep0024": anchor.https_uri(),
+            "operation": "deposit",
+            "asset_code": "USDC",
+            "jwt": "fixture"
+        }),
+    )
+    .await;
+    let result = serde_json::from_value(response["result"].clone()).unwrap();
+    assert_mainnet_write_forbidden(&result);
+    assert_eq!(anchor.accepted().unwrap(), 0);
+}
+
 #[cfg(not(feature = "mainnet-write"))]
 #[tokio::test]
 #[serial_test::serial(keyring)]

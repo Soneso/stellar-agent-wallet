@@ -107,8 +107,7 @@ A mainnet profile or a protected testnet profile loads only through `--profile <
 Both builds verify protected version 2 policy minimums and selected installation
 bindings. Enabled mainnet starts with read access when `mainnet-write` is off.
 Its writes refuse with `network.mainnet_write_forbidden`.
-Protected testnet keeps its verified evidence and read access, uses no mainnet
-write context, and retains `profile.protected_writes_unavailable` for writes.
+Protected testnet allows reads. Writes return `profile.protected_writes_unavailable`.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
 Enrollment and installation enablement work in both builds; runtime writes remain latched.
 
@@ -613,11 +612,13 @@ A denied rule retains `policy.deny.*` or the balance floor's `account.*` code; a
 On mainnet, each commit evaluates both names before attestation validation. A
 proof supplied there under Allow to a classic commit or an x402 payment tool verifies
 against its approval's durable record and is spent like a required one. A proof
-without a durable record refuses and stays unspent. Off mainnet, Allow neither
-verifies nor spends a proof supplied to `stellar_pay_commit`,
-`stellar_claim_commit`, `stellar_create_account_commit`,
-`stellar_trustline_commit`, `stellar_x402_create_payment`, or
-`stellar_x402_authenticated_payment`. `stellar_rule_create_commit` always
+without a durable record refuses and stays unspent. On standard testnet, classic commits
+for payments, claims, account creation and trustlines check the origin of any
+approval nonce you supply. They refuse a nonce from a protected approval or one
+whose history they cannot read, even under `Allow`. Under `Allow`, these commits
+ignore ordinary proofs. On standard testnet, x402 and SEP-43 tools ignore any
+proof under `Allow` and leave the approval unspent.
+`stellar_rule_create_commit` always
 requires approval, so it verifies and spends its approval under Allow too.
 `stellar_mpp_charge_commit` takes no approval arguments.
 
@@ -660,24 +661,27 @@ commit within 90 seconds of the preview.
 | `simulation.deadline_invalid` | The protected envelope rebuild requires a valid on-chain deadline. Simulate again for a fresh envelope. |
 | `nonce.expired` | Nonce expiry, HMAC mismatch, or classic commit builder failure. Claim preparation retains its separate protocol-error contract. |
 
-Feature-on startup loads the mainnet write context only for an actual-mainnet
-profile with verified enablement. Protected testnet retains verification evidence
-without that context. Failed enablement or policy checks abort startup. Admission refusals
-use `network.mainnet_write_forbidden` for unsupported tools or missing V1 engine,
-verified policy, enablement, enabled context, or profiles directory. A stored
+Both builds verify protected policies and installation records.
+For an enabled protected testnet profile, both builds also check the stored
+network settings and verify the enrolled signer at startup.
+On mainnet, only builds with `mainnet-write` perform these extra checks.
+If a required check fails, the server does not start.
+
+On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
+writes or missing requirements. These include the V1 engine, verified policy,
+enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
 signed `[mainnet].oracle_host` fails enablement, so startup aborts with
 `profile.mainnet_enablement_invalid` naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
 `oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
-The server builds its clients from the profile it read at startup, so it
-applies an oracle change from its next start. Each value tool, the status
-tool and the dispatch-gate pass verify the enablement against the stored
-profile again first, so a stored `rpc_url` or `oracle_provider_url` changed
-to another host refuses them with `network.mainnet_write_forbidden` before
-any settlement step. A mainnet server without an enablement record runs no
-reconciliation, recovery or release: the gate skips its pass, and the status
-tool uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
+The server uses the endpoints it loaded at startup.
+Before a mainnet commit or settlement, it checks the policy and enablement again.
+Changing the stored RPC or oracle host makes that check fail with
+`network.mainnet_write_forbidden`.
+Without mainnet enablement, the server skips settlement.
+For a wallet-owned mainnet transaction, status returns the verified result
+or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Startup refuses a mainnet policy whose `[mainnet]` table lists no approval
@@ -718,7 +722,9 @@ Without a matching marker, a rejected entry above that floor returns JSON-RPC er
 Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
-On testnet, `Allow` ignores a stray proof when the call needs no approval.
+On standard testnet under `Allow`, classic commits ignore ordinary proofs.
+They refuse a nonce from a protected approval or one whose history they cannot read.
+Under the same policy, x402 and SEP-43 tools ignore any proof without spending it.
 Expired tombstones without that evidence use `policy.approval_required`.
 On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
@@ -1256,7 +1262,8 @@ For an authenticated classic mainnet attempt, transaction status uses verified r
 Only a hash the wallet never recorded keeps the primary lookup on mainnet.
 A testnet operation opened with mainnet-equivalent protections also uses cached results, even after compaction replaces it with a smaller retained record.
 Without a checked decision, an attempt reports `UNKNOWN` and `NeedsEvidence`; a compacted record reports `UNKNOWN` without `recovery`.
-The server runs no settlement or paired recovery for protected testnet records, and `retry_recovery` has no effect on testnet.
+The server skips settlement and paired recovery if the selected testnet profile or the record has mainnet protections.
+`retry_recovery` has no effect on testnet.
 Ordinary testnet hashes keep the primary lookup.
 
 See the [CLI status reference](cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags) for the shared recovery result schema and next steps.
@@ -1501,7 +1508,7 @@ terms.
 | `stellar_dex_trade` | Soroswap router-direct swap, behind a venue allowlist, router WASM-hash pin, and on-chain slippage re-verify, then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_quote` | On-chain Soroswap `router_get_amounts_out` quote for a token path. | Read-only. |
 
-The three DeFi signing tools accept an optional `secondary_rpc_url`. On testnet, it overrides the profile secondary; absent input uses that secondary.
+The three DeFi signing tools accept an optional `secondary_rpc_url`. On standard testnet, it overrides the secondary endpoint in the profile. If omitted, the tool uses the profile endpoint.
 Signing requires a secondary endpoint on the same network and on a host other than the primary's. Without one the tools refuse with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
 Credentialed input URLs are refused. On a mainnet profile the three tools refuse at entry with `network.mainnet_write_forbidden`, before this input, the lookups, and the gates.
 
@@ -1706,7 +1713,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns the decoded anchor capabilities, including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching the `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | Hand-off; does not sign or submit. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. On mainnet without write evidence, it returns `network.mainnet_write_forbidden` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
 
 ### x402
 

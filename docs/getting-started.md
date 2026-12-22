@@ -943,13 +943,11 @@ needs a verified approval under RequireApproval. Both x402
 payment tools pay in one call under Allow without proof. RequireApproval queues the payment.
 A supplied proof verifies under either decision.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-[x402](mcp.md#x402) describes the approval calls. The server
-loads the mainnet write context at startup only when the build enables
-`mainnet-write`, the selected profile targets mainnet, and verified enablement
-is present. Signer-binding verification runs only with that context. Verified
-policy and enablement remain available without it, so a permitted read works
-on feature-off mainnet and provisioned protected testnet. If enablement or policy fails startup checks, the
-server does not start.
+[x402](mcp.md#x402) describes the approval calls. For an enabled profile, the server checks the stored network settings and verifies
+the enrolled signer at startup. Both builds run these checks on protected testnet.
+On mainnet, only builds with `mainnet-write` run them.
+If a required check fails, the server does not start. Both builds verify protected policies and installation records.
+Mainnet without the feature and protected testnet in either build allow reads only.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 A changed startup binding refuses with `network.mainnet_write_forbidden` and

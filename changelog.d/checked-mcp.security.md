@@ -1,0 +1,1 @@
+- After a switch to standard testnet, the MCP server refuses a classic commit that supplies a protected approval nonce, even when policy allows the commit without approval. It also refuses the nonce if it cannot verify the approval history.

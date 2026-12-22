@@ -38,27 +38,37 @@ A denied rule retains `policy.deny.*`; an unknown decision uses
 On mainnet, each commit evaluates both names before attestation validation. A
 proof supplied there under Allow to a classic commit or an x402 payment tool verifies
 against its approval's durable record and is spent like a required one. A proof
-without a durable record refuses and stays unspent. Off mainnet, Allow neither
-verifies nor spends a proof supplied to `stellar_pay_commit`,
-`stellar_claim_commit`, `stellar_create_account_commit`,
-`stellar_trustline_commit`, `stellar_x402_create_payment`, or
-`stellar_x402_authenticated_payment`. `stellar_rule_create_commit` always
+without a durable record refuses and stays unspent. On standard testnet, classic commits
+for payments, claims, account creation and trustlines check the origin of any
+approval nonce you supply. They refuse a nonce from a protected approval or one
+whose history they cannot read, even under `Allow`. Under `Allow`, these commits
+ignore ordinary proofs. On standard testnet, x402 and SEP-43 tools ignore any
+proof under `Allow` and leave the approval unspent.
+`stellar_rule_create_commit` always
 requires approval, so it verifies and spends its approval under Allow too.
 `stellar_mpp_charge_commit` takes no approval arguments.
 
-Feature-on startup loads the mainnet write context for a verified enabled
-profile. Failed enablement or policy checks abort startup. Admission refusals
-use `network.mainnet_write_forbidden` for unsupported tools or missing V1 engine,
-verified policy, enablement, enabled context, or profiles directory. A stored
+Both builds verify protected policies and installation records.
+For an enabled protected testnet profile, both builds also check the stored
+network settings and verify the enrolled signer at startup.
+On mainnet, only builds with `mainnet-write` perform these extra checks.
+If a required check fails, the server does not start.
+
+On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
+writes or missing requirements. These include the V1 engine, verified policy,
+enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
 signed `[mainnet].oracle_host` fails enablement. Startup then aborts with
 `profile.mainnet_enablement_invalid`, naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
 `oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
-The server builds its clients from the profile it read at startup, so it
-applies an oracle change from its next start. A stored `rpc_url` or
-`oracle_provider_url` changed to another host while the server runs refuses
-value and status calls with `network.mainnet_write_forbidden`.
+The server uses the endpoints it loaded at startup.
+Before a mainnet commit or settlement, it checks the policy and enablement again.
+Changing the stored RPC or oracle host makes that check fail with
+`network.mainnet_write_forbidden`.
+Without mainnet enablement, the server skips settlement.
+For a wallet-owned mainnet transaction, status returns the verified result
+or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Freshness compares current policy and enablement facts without advancing the pin.
@@ -487,7 +497,7 @@ Reconciles one submitted transaction against the chain; for an ordinary testnet 
 - `business_id` (string, optional when `tx_hash` is given): business id of a retained operation, on either network. With `tx_hash`, both must name the same operation. An unknown id returns `operation.unknown`.
 - `retry_recovery` (boolean, optional, default `false`): starts one new bounded evidence run for this hash's stopped mainnet attempt, also before its retry time or after `RetriesExhausted`. It never resubmits and has no effect on testnet.
 
-**Returns:** `{tx_hash, chain_status, ledger, record, reservation, operation}`, plus `business_id` when supplied and `recovery` for a managed mainnet attempt, a protected testnet target, a detached mainnet or testnet subject, or a recovery refusal. The selectors resolve from the authenticated window before settlement readiness or any client. `operation` is the stored operation projection, or `null` for a hash that no retained operation exposed. A call with `business_id` alone and no exposed hash returns the five hash fields as `null` and reads no network. For an ordinary testnet exposure, `chain_status` is what the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`). On mainnet, every wallet-owned subject without a checked decision reports `UNKNOWN` (including orphan receipts, cleared receipts, claims without receipts, and unenabled mainnet profiles); on mainnet only an unrecorded hash uses the primary lookup. A testnet operation or tombstone that opened with `mainnet-equivalent` protections answers from its cached results, `UNKNOWN` without a checked decision, with no primary lookup; this server defers its settlement and paired recovery.
+**Returns:** `{tx_hash, chain_status, ledger, record, reservation, operation}`, plus `business_id` when supplied and `recovery` for a managed mainnet attempt, a protected testnet target, a detached mainnet or testnet subject, or a recovery refusal. The selectors resolve from the authenticated window before settlement readiness or any client. `operation` is the stored operation projection, or `null` for a hash that no retained operation exposed. A call with `business_id` alone and no exposed hash returns the five hash fields as `null` and reads no network. For an ordinary testnet exposure, `chain_status` is what the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`). On mainnet, every wallet-owned subject without a checked decision reports `UNKNOWN` (including orphan receipts, cleared receipts, claims without receipts, and unenabled mainnet profiles); on mainnet only an unrecorded hash uses the primary lookup. A testnet operation or tombstone that opened with `mainnet-equivalent` protections answers from its cached results, `UNKNOWN` without a checked decision, with no primary lookup; the server skips settlement and paired recovery if either the testnet profile or the record has mainnet protections.
 
 - `recovery` is `{attempts, refusal}`, plus `subject` when a detached wallet-owned mainnet or testnet subject is present. Each attempt carries `operation_id`, `attempt_index`, `tx_hash`, `result` (`Included`, `NeverApplicable` or `NeedsEvidence`) and its fields, `settlement_commit_id` (the authenticated decision's commit identifier, or `null`), `last_reason` (the underlying reason of `RetriesExhausted`, or `null`), `class`, `earliest_retry_ms`, `reservations` and `next_unread`. `refusal` is `{code, state_unavailable}` or `null`.
 
