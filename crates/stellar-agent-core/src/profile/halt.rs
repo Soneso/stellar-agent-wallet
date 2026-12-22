@@ -779,6 +779,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ensure_not_halted_in_enforces_the_protected_testnet_write_latch() {
         let root = tempfile::tempdir().unwrap();
         let profiles = root.path().join("profiles");

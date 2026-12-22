@@ -31,6 +31,10 @@ use acceptance::{
         self, ConsentSurface, ConsentTarget, ContentionHolder, QueuedRecovery, RunningInboxChild,
         RunningOneShotChild,
     },
+    payment_proof::{
+        ExpectedPayment, ProvenPayment, funded_accounts, parked_payment, prove_payment,
+        read_accounts,
+    },
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{Environment, RealFactory, Refusal},
 };
@@ -71,15 +75,18 @@ use stellar_agent_approval_ui::{
 use stellar_agent_core::{
     approval::{
         ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
-        presence::MAINNET_APPROVAL_RP_ID,
+        presence::MAINNET_APPROVAL_RP_ID, subject::SubjectKind,
     },
     mainnet::verified_policy::VerifiedPolicy,
     profile::{Profile, loader, owner_key::OwnerKeyContext, schema::ProviderRole},
 };
 use stellar_agent_network::{
     StellarRpcClient,
+    friendbot::default_friendbot_url,
     keyring::live::{LivePlatformKeyring, init_platform_keyring_store_live},
+    rpc_endpoint::profile_rpc_client,
 };
+use stellar_agent_test_support::testnet_helpers::friendbot_fund;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2887,6 +2894,127 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 replayed_assertion_refused,
                 no_duplicate_authority,
             })
+        })
+    }
+
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        profile: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        route: &'a Route,
+        credential_id: &'a str,
+        pending_path: &'a Path,
+        adapter: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>> {
+        Box::pin(async move {
+            let failed = |category| refused("payment", category);
+            let friendbot = default_friendbot_url(profile.chain_id)
+                .ok_or_else(|| failed("funding_unavailable"))?;
+            for account in [payment.source, payment.destination] {
+                friendbot_fund(&format!("{friendbot}?addr={account}"))
+                    .await
+                    .map_err(|_| failed("funding_failed"))?;
+            }
+            let primary = adapter.primary(profile)?;
+            let oracle = profile
+                .oracle_provider_url
+                .as_ref()
+                .and_then(|url| {
+                    profile_rpc_client(profile, ProviderRole::Oracle, url.as_str()).ok()
+                })
+                .ok_or_else(|| failed("oracle_client_failed"))?;
+            let before = funded_accounts([&primary, &oracle], &payment)
+                .await
+                .map_err(failed)?;
+            let surface = ConsentSurface::pay(&payment);
+
+            // Without consent the command ends unsigned.
+            let (_, permit) =
+                acquire_readiness_permit(readiness, context, profile_name, env).await?;
+            let waiting = RunningOneShotChild::start(
+                &self.attempt_paths,
+                permit,
+                consent::consent_command(adapter, context, profile_name, &surface)?,
+                &surface,
+                consent::payment_limit(profile),
+            )?
+            .interrupt_and_wait(CHILD_STOP_TIMEOUT)?;
+            let parked = parked_payment(profile_name, profile, &payment).map_err(failed)?;
+            consent::verify_no_consent_recorded(
+                profile,
+                profile_name,
+                pending_path,
+                &parked.nonce,
+            )?;
+            if waiting.error_code.as_deref() != Some("approval.presence_canceled") {
+                let category = waiting.payment_category();
+                return Err(failed(category.unwrap_or("not_refused_without_consent")));
+            }
+            if waiting.exit_success
+                || waiting.ok
+                || read_accounts(&primary, &payment).await.map_err(failed)? != before
+            {
+                return Err(failed("not_refused_without_consent"));
+            }
+
+            // The expected subject comes from the request, not from the record.
+            let policy = self.check_policy_fresh(profile, profile_name).await?;
+            let intent = consent::payment_intent(
+                profile,
+                &policy,
+                payment.destination,
+                payment.amount_stroops,
+            )?;
+            let pin_hex = route.pin_hex();
+            browser::deliver_consent_for_caller_nonce(
+                &ConsentSurface::SignedOneShot {
+                    nonce: parked.nonce.clone(),
+                },
+                profile_name,
+                profile,
+                pending_path,
+                &ConsentTarget {
+                    approval_nonce: &parked.nonce,
+                    operation_id: parked.operation_id,
+                    expected_subject_kind: SubjectKind::IntentDigest,
+                    expected_subject: *intent.digest().as_bytes(),
+                    expected_origin: route.origin.as_str(),
+                    expected_pin_hex: Some(&pin_hex),
+                    expected_credential_id: credential_id,
+                    expected_intent: Some(&intent),
+                    approval_ttl_ms: parked.rule_ttl_ms,
+                },
+                Some(route.origin.as_str()),
+                route.origin.rp_id(),
+                env,
+                context,
+                adapter,
+                readiness,
+                self,
+            )
+            .await?;
+
+            consent::send_payment(
+                adapter,
+                context,
+                profile_name,
+                &surface,
+                consent::payment_limit(profile),
+            )?;
+            prove_payment(
+                profile_name,
+                profile,
+                [&primary, &oracle],
+                &payment,
+                &parked.nonce,
+                before,
+            )
+            .await
+            .map_err(|category| refused("payment_sent", category))
         })
     }
 

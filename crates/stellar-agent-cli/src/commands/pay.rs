@@ -1151,6 +1151,445 @@ pub(crate) mod tests {
         }
     }
 
+    /// A protected testnet profile pays once, in both builds: latched without
+    /// the acceptance variable, refused without consent, and sent once after a
+    /// separate `approve`. Every changed fact fails the proof.
+    #[cfg(feature = "testnet-acceptance")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn unlocked_protected_testnet_pays_once_after_a_separate_consent() {
+        use crate::common::mainnet_presence::driver;
+        use crate::common::mainnet_write::set_test_routes;
+        use crate::common::payment_proof::{
+            Accounts, ExpectedPayment, failed_field, funded_accounts, parked_payment,
+            prove_payment, read_accounts,
+        };
+        use crate::test_rpc::{
+            ACCOUNT_BALANCE_STROOPS, ACCOUNT_SEQUENCE, ClassicRpc, last_rendered, methods,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        };
+        use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
+        use stellar_agent_core::audit_log::entry::NewToolInvocation;
+        use stellar_agent_core::audit_log::rotation::test_seam::set_rotation_threshold;
+        use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
+        use stellar_agent_core::audit_log::{AuditEntry, EventKind, PolicyDecision};
+        use stellar_agent_core::error::ApprovalFailure;
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::receipt::ReceiptStore;
+        use stellar_agent_network::operation_entry::{IntentBaseFacts, classic_intent};
+        use stellar_agent_network::{ClassicFeeChoice, StellarRpcClient};
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        const SEED: [u8; 32] = [8; 32];
+        const BUSINESS_ID: &str = "protected-testnet-payment";
+        const AMOUNT: i64 = 17;
+        // Below the 100 stroops of the envelope, as a ledger may charge.
+        const FEE_CHARGED: i64 = 60;
+
+        let identities = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
+        let (source, destination) = (identities.source(), identities.destination());
+        let name = "cli-testnet-pay";
+        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+            profile.mcp_signer_default.account = source.to_owned();
+        });
+        let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
+        fixture.write_signed(
+            &fixture
+                .policy_body(2, &[&authenticator])
+                .replace(ALLOWED_DESTINATION, destination),
+        );
+        let profile = fixture.profile();
+        let chain_key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &chain_key.service,
+            &chain_key.account,
+        )
+        .unwrap();
+        fixture.enroll_agent(SEED);
+
+        // Both endpoints report one chain: the sent envelope lands at once.
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let endpoint = |status: &'static str, landed_in: u32, sequences: i64, fee: i64| {
+            let sent = Arc::clone(&sent);
+            let paid = [
+                (
+                    source,
+                    ACCOUNT_BALANCE_STROOPS - AMOUNT - FEE_CHARGED,
+                    sequences,
+                ),
+                (destination, ACCOUNT_BALANCE_STROOPS + AMOUNT, 0),
+            ]
+            .map(|(account, balance, sequences)| {
+                let sequence = ACCOUNT_SEQUENCE + sequences;
+                (
+                    account_ledger_key_xdr(account),
+                    account_entry_xdr_with_seq(account, balance, 0, sequence),
+                )
+            });
+            let result = stellar_xdr::TransactionResult {
+                fee_charged: fee,
+                result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+                ext: stellar_xdr::TransactionResultExt::V0,
+            }
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap();
+            ClassicRpc::testnet(&[source, destination]).with_script(move |method, _, body| {
+                let mut sent = sent.lock().unwrap();
+                match method {
+                    "sendTransaction" => {
+                        sent.push(body["params"]["transaction"].clone());
+                        None
+                    }
+                    "getTransaction" => sent.first().map(|envelope| {
+                        json!({
+                            "status": status,
+                            "txHash": body["params"]["hash"],
+                            "ledger": landed_in,
+                            "createdAt": "1700000000",
+                            "envelopeXdr": envelope,
+                            "resultXdr": result,
+                            "latestLedger": landed_in + 1,
+                            "oldestLedger": 1
+                        })
+                    }),
+                    "getLedgerEntries" if !sent.is_empty() => paid
+                        .iter()
+                        .find(|(key, _)| body["params"]["keys"] == json!([key]))
+                        .map(|(key, entry)| {
+                            json!({
+                                "entries": [{
+                                    "key": key,
+                                    "xdr": entry,
+                                    "lastModifiedLedgerSeq": landed_in
+                                }],
+                                "latestLedger": landed_in + 1
+                            })
+                        }),
+                    _ => None,
+                }
+            })
+        };
+        let primary = endpoint("SUCCESS", 1005, 1, FEE_CHARGED).serve().await;
+        let oracle = endpoint("SUCCESS", 1005, 1, FEE_CHARGED).serve().await;
+        let _routes = set_test_routes(&[
+            (ENDPOINT_HOST, &primary.uri()),
+            (ORACLE_HOST, &oracle.uri()),
+        ]);
+        let [primary_client, oracle_client] =
+            [&primary, &oracle].map(|server| StellarRpcClient::new(&server.uri()).unwrap());
+
+        let mut args = minimal_args();
+        args.profile = Some(name.to_owned());
+        args.business_id = Some(BUSINESS_ID.to_owned());
+        args.source = Some(source.to_owned());
+        args.destination = destination.to_owned();
+        args.amount = "0.0000017 XLM".to_owned();
+        args.network = None;
+        args.rpc_url = None;
+        let pay = async || {
+            crate::common::render::take_rendered_for_test();
+            let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+            (code, last_rendered())
+        };
+        let expected = ExpectedPayment {
+            business_id: BUSINESS_ID,
+            source,
+            destination,
+            amount_stroops: AMOUNT,
+        };
+        let source_key = account_ledger_key_xdr(source);
+        let source_entry =
+            account_entry_xdr_with_seq(source, ACCOUNT_BALANCE_STROOPS + 1, 0, ACCOUNT_SEQUENCE);
+        // An endpoint one read behind the funding is polled, not refused.
+        let behind = ClassicRpc::testnet(&[source, destination])
+            .with_script(|method, index, _| {
+                (method == "getLedgerEntries" && index == 0)
+                    .then(|| json!({ "entries": [], "latestLedger": 1000 }))
+            })
+            .serve()
+            .await;
+        let behind_client = StellarRpcClient::new(&behind.uri()).unwrap();
+        let before = funded_accounts([&behind_client, &primary_client], &expected)
+            .await
+            .unwrap();
+        assert_eq!(before.source_stroops, ACCOUNT_BALANCE_STROOPS);
+        let differing = ClassicRpc::testnet(&[source, destination])
+            .with_script(move |_, _, body| {
+                (body["params"]["keys"] == json!([source_key])).then(|| {
+                    json!({
+                        "entries": [{
+                            "key": source_key,
+                            "xdr": source_entry,
+                            "lastModifiedLedgerSeq": 1000
+                        }],
+                        "latestLedger": 1000
+                    })
+                })
+            })
+            .serve()
+            .await;
+        let differing_client = StellarRpcClient::new(&differing.uri()).unwrap();
+        assert_eq!(
+            funded_accounts([&primary_client, &differing_client], &expected)
+                .await
+                .unwrap_err(),
+            "endpoints_disagree"
+        );
+
+        let (code, latched) = pay().await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            latched["error"]["code"], "profile.protected_writes_unavailable",
+            "{latched}"
+        );
+        assert_eq!(
+            parked_payment(name, profile, &expected).unwrap_err(),
+            "operation_missing"
+        );
+
+        let _unlock = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_TEST_PROTECTED_WRITES",
+            Some(std::ffi::OsStr::new("1")),
+        );
+        let canceled = driver::install(Box::new(|_| {
+            Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
+        }));
+        let (code, refused) = pay().await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            refused["error"]["code"], "approval.presence_canceled",
+            "{refused}"
+        );
+        drop(canceled);
+        let parked = parked_payment(name, profile, &expected).unwrap();
+        let intent = classic_intent(
+            IntentBaseFacts::new(
+                profile,
+                source,
+                &fixture.current_policy(),
+                ClassicFeeChoice::ProfileDefault,
+                MemoFact::None,
+            ),
+            IntentPayload::Pay {
+                destination: destination.to_owned(),
+                asset: IntentAsset::Native,
+                amount_stroops: AMOUNT,
+            },
+        )
+        .unwrap();
+        assert_eq!(parked.subject, *intent.digest().as_bytes());
+        assert_eq!(
+            read_accounts(&primary_client, &expected).await.unwrap(),
+            before
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(failed_field(name), "payment");
+
+        let _presence = driver::install(driver::fixture_credential());
+        let approved = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
+            id: Some(parked.nonce.clone()),
+            profile: Some(name.to_owned()),
+            yes: false,
+            open_by_operator: false,
+        })
+        .await;
+        assert_eq!(approved, 0, "{:?}", last_rendered());
+        assert_eq!(
+            parked_payment(name, profile, &expected).unwrap_err(),
+            "approval_not_waiting"
+        );
+        let (code, paid) = pay().await;
+        assert_eq!(code, 0, "{paid}");
+        assert_eq!(
+            driver::ceremonies().len(),
+            1,
+            "the payment asks no second time"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(
+            !methods(&oracle)
+                .await
+                .contains(&"sendTransaction".to_owned())
+        );
+
+        assert_eq!(failed_field(name), "payment_sent");
+        let endpoints = [&primary_client, &oracle_client];
+        // The proof opens the log as another process does after this one ends.
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        let nonce = parked.nonce.as_str();
+        let proven = prove_payment(name, profile, endpoints, &expected, nonce, before)
+            .await
+            .unwrap();
+        assert_eq!(paid["data"]["tx_hash"], proven.tx_hash);
+        assert_eq!(proven.ledger, 1005);
+        assert_eq!(
+            prove_payment(name, profile, endpoints, &expected, "another", before)
+                .await
+                .unwrap_err(),
+            "approval_replaced"
+        );
+
+        for (changed, before, category) in [
+            (
+                ExpectedPayment {
+                    amount_stroops: AMOUNT + 1,
+                    ..expected
+                },
+                before,
+                "audit_row_mismatch",
+            ),
+            (
+                ExpectedPayment {
+                    destination: source,
+                    ..expected
+                },
+                before,
+                "audit_row_mismatch",
+            ),
+            (
+                ExpectedPayment {
+                    source: destination,
+                    ..expected
+                },
+                before,
+                "receipt_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    source_sequence: before.source_sequence - 1,
+                    ..before
+                },
+                "receipt_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    source_stroops: before.source_stroops + 1,
+                    ..before
+                },
+                "source_balance_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    destination_stroops: before.destination_stroops + 1,
+                    ..before
+                },
+                "destination_balance_mismatch",
+            ),
+        ] {
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &changed, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category
+            );
+        }
+        for (status, landed_in, sequences, fee, category) in [
+            ("FAILED", 1005, 1, FEE_CHARGED, "chain_transaction_mismatch"),
+            ("SUCCESS", 0, 1, FEE_CHARGED, "chain_transaction_mismatch"),
+            ("SUCCESS", 1005, 0, FEE_CHARGED, "sequence_mismatch"),
+            ("SUCCESS", 1005, 1, 100, "source_balance_mismatch"),
+            ("SUCCESS", 1005, 1, 101, "chain_fee_invalid"),
+            ("SUCCESS", 1005, 1, -1, "chain_fee_invalid"),
+            ("SUCCESS", 1006, 1, FEE_CHARGED, "endpoints_disagree"),
+        ] {
+            let server = endpoint(status, landed_in, sequences, fee).serve().await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let endpoints = [&primary_client, &client];
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category
+            );
+        }
+
+        let receipts = ReceiptStore::open(name).unwrap().file_path().unwrap();
+        let stored = std::fs::read_to_string(&receipts).unwrap();
+        let hash = proven.tx_hash.as_str();
+        for (field, value, category) in [
+            ("status", json!({ "state": "success" }), "receipt_mismatch"),
+            ("submitted", json!(false), "receipt_mismatch"),
+            (
+                "tx_hash",
+                json!(hash.to_uppercase()),
+                "receipt_hash_invalid",
+            ),
+        ] {
+            let mut changed: Value = serde_json::from_str(&stored).unwrap();
+            for receipt in changed.as_object_mut().unwrap().values_mut() {
+                receipt[field] = value.clone();
+            }
+            std::fs::write(&receipts, changed.to_string()).unwrap();
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category,
+                "{field}"
+            );
+        }
+        std::fs::write(&receipts, &stored).unwrap();
+
+        // A rotation archives the payment's row, which still counts.
+        let row = verified_audit_entries_from_path(&profile.audit_log_path)
+            .into_iter()
+            .find(|entry| matches!(entry.event_kind, EventKind::ValueActionPending { .. }))
+            .unwrap();
+        let rotate = set_rotation_threshold(&profile.audit_log_path, 1);
+        crate::common::approval_fixture::seed_writer(profile, name)
+            .unwrap()
+            .write_entry(AuditEntry::new_tool_invocation(NewToolInvocation::new(
+                "stellar_pay_commit",
+                profile.chain_id.caip2_str(),
+                vec![],
+                PolicyDecision::Allow,
+                "req-filler",
+            )))
+            .unwrap();
+        drop(rotate);
+        assert_eq!(
+            prove_payment(name, profile, endpoints, &expected, nonce, before)
+                .await
+                .unwrap(),
+            proven
+        );
+
+        // The newest pending row of the envelope decides, so each changed copy
+        // replaces the one before it.
+        let changes: [fn(&mut AuditEntry); 3] = [
+            |row| row.tool = "stellar_claim".to_owned(),
+            |row| row.policy_decision = PolicyDecision::Allow,
+            |row| {
+                if let EventKind::ValueActionPending { witness, .. } = &mut row.event_kind {
+                    *witness = None;
+                }
+            },
+        ];
+        for change in changes {
+            let mut changed = row.clone();
+            change(&mut changed);
+            crate::common::approval_fixture::seed_writer(profile, name)
+                .unwrap()
+                .write_entry(changed)
+                .unwrap();
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                "audit_row_mismatch"
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn classic_structural_refusal_precedes_halt() {

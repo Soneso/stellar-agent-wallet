@@ -27,6 +27,7 @@ use acceptance::{
         credential_fingerprint,
     },
     ephemeral::{self, GeneratedTls, Identities},
+    payment_proof::{ExpectedPayment, ProvenPayment},
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{self, ClientFactory, Environment, Refusal},
 };
@@ -66,7 +67,10 @@ use stellar_agent_core::{
     audit_log::BindingCheck,
     error::{NetworkError, WalletError},
     mainnet::verified_policy::VerifiedPolicy,
-    policy::v1::verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+    policy::v1::{
+        presets,
+        verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+    },
     profile::{
         caip2::Caip2,
         loader,
@@ -130,6 +134,33 @@ fn generated_tls() -> GeneratedTls {
 /// The fixed identities offline ceremonies and profiles expect.
 fn fixed_identities() -> Identities {
     Identities::from_bytes([11; 32], [12; 32])
+}
+
+/// Whether the pay rule of `policy` lists `recipient`, and its approval threshold.
+fn pay_limits(policy: &toml::Table, recipient: &str) -> (bool, Option<i64>) {
+    let criteria = policy["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["match"]["tool"].as_str() == Some("stellar_pay"))
+        .unwrap()["criteria"]
+        .as_array()
+        .unwrap();
+    let of_kind = |kind| {
+        let found: Vec<_> = criteria
+            .iter()
+            .filter(|c| c["kind"].as_str() == Some(kind))
+            .collect();
+        assert!(found.len() < 2, "{kind}");
+        found.first().copied()
+    };
+    let listed = of_kind("counterparty_allowlist").unwrap()["allowlist"]
+        .as_array()
+        .unwrap()
+        .contains(&recipient.into());
+    let threshold =
+        of_kind("approval_above").map(|c| c["max_stroops"].as_str().unwrap().parse().unwrap());
+    (listed, threshold)
 }
 
 fn binary() -> PathBuf {
@@ -579,6 +610,29 @@ struct OfflineWorkerAdapter {
     cancelled: Cell<bool>,
     fail_identities: bool,
     approval_pin: [u8; 32],
+}
+
+/// The adapter of an attempt that is cancelled once the named file exists.
+#[cfg(unix)]
+struct CancelledOnce<'a>(&'a OfflineWorkerAdapter, &'a Path);
+
+#[cfg(unix)]
+impl Adapter for CancelledOnce<'_> {
+    fn initialize(&self) -> Result<(), Refusal> {
+        self.0.initialize()
+    }
+    fn command(&self, bin: &Path, home: &Path) -> Result<Command, Refusal> {
+        self.0.command(bin, home)
+    }
+    fn primary(&self, profile: &Profile) -> Result<StellarRpcClient, Refusal> {
+        self.0.primary(profile)
+    }
+    fn grant(&self) -> &str {
+        self.0.grant()
+    }
+    fn cancelled(&self) -> bool {
+        self.1.exists()
+    }
 }
 
 impl Adapter for OfflineWorkerAdapter {
@@ -1091,6 +1145,7 @@ impl BrowserSessionDriver for OfflineDriver {
                 ConsentSurface::LocalOneShot { .. } => "consent_local_oneshot",
                 ConsentSurface::SignedOneShot { .. } => "consent_signed_oneshot",
                 ConsentSurface::YesRefusal { .. } => "consent_yes",
+                ConsentSurface::Pay { .. } => "consent_pay",
             };
             {
                 let mut timeline = self.timeline.lock().unwrap();
@@ -1329,6 +1384,47 @@ impl BrowserSessionDriver for OfflineDriver {
             Ok(AssertionReuseReport {
                 replayed_assertion_refused: true,
                 no_duplicate_authority: true,
+            })
+        })
+    }
+
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        _: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        _: &'a Route,
+        _: &'a str,
+        _: &'a Path,
+        _: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>> {
+        Box::pin(async move {
+            if self.fail_stage == Some("payment") {
+                return Err(browser::refused("payment", "offline_refused"));
+            }
+            assert_ne!(payment.source, payment.destination);
+            // The installed policy lists the recipient and asks approval of the amount.
+            let policy = loader::default_policy_dir()
+                .unwrap()
+                .join(format!("{profile_name}.toml"));
+            let policy: toml::Table =
+                toml::from_str(&std::fs::read_to_string(policy).unwrap()).unwrap();
+            assert_eq!(
+                pay_limits(&policy, payment.destination),
+                (true, Some(payment.amount_stroops - 1))
+            );
+            let (_, permit) =
+                browser::acquire_readiness_permit(readiness, context, profile_name, env).await?;
+            let _ = permit;
+            let mut timeline = self.timeline.lock().unwrap();
+            timeline.push("consent_child_start:payment".into());
+            timeline.push("payment".into());
+            Ok(ProvenPayment {
+                tx_hash: "d".repeat(64),
+                ledger: 1,
             })
         })
     }
@@ -2661,6 +2757,27 @@ async fn browser_consent_requires_verified_delivery() {
             "ignored",
             None,
         ),
+        (
+            ConsentSurface::pay(&ExpectedPayment {
+                business_id: "b1",
+                source: "GSOURCE",
+                destination: "GDESTINATION",
+                amount_stroops: 25_000_001,
+            }),
+            vec![
+                "pay",
+                "GDESTINATION",
+                "2.5000001 XLM",
+                "--source",
+                "GSOURCE",
+                "--business-id",
+                "b1",
+                "--profile",
+                "p1",
+            ],
+            "Approve at the signed origin: https://approve.example.invalid:8443/approvals/n4",
+            Some("https://approve.example.invalid:8443/approvals/n4"),
+        ),
     ] {
         let cmd = consent::consent_command(&adapter, &context, "p1", &surface).unwrap();
         let args: Vec<_> = cmd
@@ -3087,6 +3204,107 @@ async fn browser_rejections_leave_no_new_authority() {
     assert!(!timeline.lock().unwrap().contains(&"stale_listener".into()));
 }
 
+/// The payment is the least amount the policy asks approval for, under a preset
+/// with its own threshold and one without. Only an XLM configuration can make it.
+#[test]
+#[serial_test::serial]
+fn payment_policy_asks_approval_of_the_least_amount() {
+    for (preset, unlisted_budget) in [("api-day", true), ("shop-day", false)] {
+        let mut env = FullEnv::new();
+        env.edit(platform::PLATFORM, "api-day", preset);
+        env.edit(
+            platform::PLATFORM,
+            "unlisted_budget = true",
+            &format!("unlisted_budget = {unlisted_budget}"),
+        );
+        let inputs = Inputs::read_for_browser(&env, binary(), true, Some([1; 32])).unwrap();
+        let derived = presets::derive(&presets::PresetInput {
+            preset: presets::find_preset(preset).unwrap(),
+            asset: presets::PresetAsset::Native,
+            tolerated_loss_stroops: Some(20_000_000),
+            typical_payment_stroops: Some(100_000),
+            unlisted_budget,
+            total_budget: true,
+        })
+        .unwrap();
+        let least = derived
+            .approval_above_stroops
+            .map_or(derived.per_tx_cap_stroops, |own| own + 1);
+        let amount = inputs.payment_stroops().unwrap();
+        assert_eq!(i128::from(amount), least, "{preset}");
+        let body = presets::policy_body("p1", Caip2::Testnet, &derived)
+            .parse()
+            .unwrap();
+        let configured = inputs.configure_payment(&body, DEMO_DESTINATION).unwrap();
+        assert_eq!(
+            pay_limits(
+                &toml::from_str(&configured.to_string()).unwrap(),
+                DEMO_DESTINATION
+            ),
+            (true, Some(amount - 1)),
+            "{preset}"
+        );
+    }
+    let mut env = FullEnv::new();
+    env.edit(
+        platform::PLATFORM,
+        "asset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'",
+        "asset = 'USDC'",
+    );
+    let inputs = Inputs::read_for_browser(&env, binary(), true, Some([1; 32])).unwrap();
+    assert_eq!(
+        inputs.payment_stroops().unwrap_err(),
+        platform::refused("payment", "native_asset_required")
+    );
+}
+
+/// The driver's own command line reaches the latch of the real binary. The
+/// variable opens it only in a build with the acceptance feature.
+#[test]
+#[serial_test::serial]
+fn payment_child_meets_the_latch_of_its_build() {
+    let home = StateSandbox::temporary().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let profile = Profile::builder_testnet_named("p1", "s", "a", "n", "a")
+        .rpc_url("https://rpc.example.invalid")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build();
+    loader::save_to_dir("p1", &profile, &home.path().join("profiles")).unwrap();
+    let surface = ConsentSurface::pay(&ExpectedPayment {
+        business_id: "b1",
+        source: &signer_public_strkey(),
+        destination: DEMO_DESTINATION,
+        amount_stroops: DEMO_AMOUNT_STROOPS,
+    });
+    let latched = "profile.protected_writes_unavailable";
+    let opened = if cfg!(feature = "testnet-acceptance") {
+        "profile.mainnet_oracle_required"
+    } else {
+        latched
+    };
+    for (variable, expected) in [
+        (None, latched),
+        (Some("true"), latched),
+        (Some(consent::PROTECTED_WRITES.1), opened),
+    ] {
+        let mut command =
+            stellar_agent_test_support::cli_child::cli_command(binary(), home.path()).unwrap();
+        command.args(surface.cli_args("p1"));
+        if let Some(value) = variable {
+            command.env(consent::PROTECTED_WRITES.0, value);
+        }
+        let output = command.output().unwrap();
+        let outcome =
+            consent::parse_oneshot_envelope(output.status.success(), &output.stdout).unwrap();
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some(expected),
+            "{variable:?}"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn browser_authenticated_reject_and_oneshot_cancel() {
@@ -3293,8 +3511,8 @@ async fn browser_stale_listener_requires_restart() {
     );
     assert_eq!(
         readiness.calls.get(),
-        12,
-        "initial readiness and eleven children, including approve --yes, precede the stale-listener refusal"
+        13,
+        "initial readiness and twelve children, including the payment, precede the stale-listener refusal"
     );
     let events = timeline.lock().unwrap();
     for (index, event) in events.iter().enumerate() {
@@ -3519,6 +3737,10 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
         credential_fingerprint: credential_fingerprint("cred-1"),
         audit_path_digest: "c".repeat(64),
         audit_anchored_count: 2,
+        payment: ProvenPayment {
+            tx_hash: "d".repeat(64),
+            ledger: 1,
+        },
         stages: json!({
             "prerequisites": "passed",
             "local_control": "passed",
@@ -3536,13 +3758,14 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
             "queued_delivery_recovery": "passed",
             "reject_and_cancel": "passed",
             "assertion_reuse": "passed",
+            "payment": "passed",
             "stale_listener": "passed",
             "post_change_readiness": "passed",
         }),
         cleanup: "passed".into(),
     };
     valid_evidence.validate_complete().unwrap();
-    for bad_case in 0..7 {
+    for bad_case in 0..11 {
         let mut bad = valid_evidence.clone();
         match bad_case {
             0 => bad.authenticator_mode = "physical".into(),
@@ -3552,6 +3775,10 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
             4 => bad.chain = "stellar:mainnet".into(),
             5 => bad.stages["local_inbox_consent"] = json!("skipped"),
             6 => bad.stages["local_oneshot_consent"] = json!("skipped"),
+            7 => bad.stages["payment"] = json!("skipped"),
+            8 => bad.payment.tx_hash.clear(),
+            9 => bad.payment.tx_hash = "D".repeat(64),
+            10 => bad.payment.ledger = 0,
             _ => unreachable!(),
         }
         assert_eq!(
@@ -3897,6 +4124,10 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         (ephemeral::RETIRED_SLOTS[4], "sentinel-tls-ref-value"),
         (ephemeral::RETIRED_SLOTS[5], "sentinel-tls-bundle-value"),
         ("AMBIENT_UNALLOWLISTED_SENTINEL", "sentinel-ambient-value"),
+        (
+            consent::PROTECTED_WRITES.0,
+            "sentinel-protected-writes-value",
+        ),
     ];
 
     let _guards: Vec<ScopedEnvVar> = CREDENTIAL_SENTINELS
@@ -4085,15 +4316,144 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ConsentSurface::LocalOneShot { nonce: "n1".into() },
         ConsentSurface::SignedOneShot { nonce: "n2".into() },
         ConsentSurface::YesRefusal { nonce: "n3".into() },
+        ConsentSurface::Pay { arguments: vec![] },
     ] {
         let mut cmd = consent::consent_command(&adapter, &cli_context, "prof", &surface).unwrap();
         assert!(cmd.status().unwrap().success());
+        let captured = std::fs::read_to_string(&consent_env_log).unwrap();
+        let pays = matches!(surface, ConsentSurface::Pay { .. });
         assert_clean(
             "consent_cli_child",
-            &std::fs::read_to_string(&consent_env_log).unwrap(),
-            &[],
+            &captured,
+            if pays {
+                &[consent::PROTECTED_WRITES.0]
+            } else {
+                &[]
+            },
+        );
+        assert_eq!(
+            captured
+                .lines()
+                .any(|line| line == "STELLAR_AGENT_TEST_PROTECTED_WRITES=1"),
+            pays,
+            "{surface:?}"
         );
     }
+
+    // The refusals of both `pay` children name a fixed category and no text of
+    // the child.
+    let write_cli = |body: &str| {
+        let script = format!("#!/bin/sh\n# STELLAR_AGENT_TEST_STORAGE_ISOLATED\n{body}\n");
+        std::fs::write(&fake_cli, script).unwrap();
+    };
+    let failing = |code: &str| {
+        write_cli(&format!(
+            "echo '{{\"ok\":false,\"error\":{{\"code\":\"{code}\"}}}}'\nexit 1"
+        ))
+    };
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let surface = ConsentSurface::Pay { arguments: vec![] };
+    let send = |limit| consent::send_payment(&adapter, &cli_context, "prof", &surface, limit);
+    let ample = std::time::Duration::from_secs(20);
+    let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+    let readiness = OfflineReadiness::new(Arc::default());
+    let env = FullEnv::new();
+    for (code, first, second) in [
+        (
+            "submission.tx_timeout",
+            "submission_tx_timeout",
+            "submission_tx_timeout",
+        ),
+        (
+            "sentinel.child_text",
+            "exited_before_ready",
+            "ceremony_failed",
+        ),
+    ] {
+        failing(code);
+        let (_, permit) = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(browser::acquire_readiness_permit(
+                &readiness,
+                &cli_context,
+                "prof",
+                &env,
+            ))
+            .unwrap();
+        let started = consent::RunningOneShotChild::start(
+            attempt.paths(),
+            permit,
+            consent::consent_command(&adapter, &cli_context, "prof", &surface).unwrap(),
+            &surface,
+            ample,
+        );
+        assert_eq!(
+            started.err().unwrap(),
+            consent::refused("oneshot_child", first)
+        );
+        assert_eq!(
+            send(ample).unwrap_err(),
+            platform::refused("payment", second)
+        );
+    }
+    // A success needs the whole envelope.
+    for (output, expected) in [
+        (r#"{"ok":true,"data":{}}"#, Ok(())),
+        (r#"{"ok":true}"#, Err("invalid_response")),
+        (r#"{"ok":false}"#, Err("ceremony_refused")),
+        ("no envelope", Err("invalid_response")),
+    ] {
+        write_cli(&format!("echo '{output}'"));
+        let expected = expected.map_err(|category| platform::refused("payment", category));
+        assert_eq!(send(ample), expected, "{output}");
+    }
+    // Past its limit the child keeps running, and the refusal counts as sent.
+    let ended = root.path().join("payment-ended");
+    write_cli(&format!("sleep 1\n: > '{}'", ended.display()));
+    let outlived = send(std::time::Duration::from_millis(100)).unwrap_err();
+    assert_eq!(
+        (outlived.field, outlived.category, outlived.cleanup_failed),
+        ("payment_sent", "cancelled_or_timed_out", true)
+    );
+    assert!(!ended.exists());
+    let deadline = std::time::Instant::now() + ample;
+    while !ended.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        ended.exists(),
+        "the limit ended a payment that may have left"
+    );
+    // A cancellation before the start starts none; a later one waits for the end.
+    std::fs::remove_file(&ended).unwrap();
+    let begun = root.path().join("payment-begun");
+    write_cli(&format!(
+        ": > '{}'\nsleep 0.5\n: > '{}'\necho '{{\"ok\":true,\"data\":{{}}}}'",
+        begun.display(),
+        ended.display()
+    ));
+    adapter.cancelled.set(true);
+    assert_eq!(
+        send(ample).unwrap_err(),
+        platform::refused("payment", "cancelled")
+    );
+    assert!(!begun.exists(), "a cancelled attempt started a payment");
+    let running = CancelledOnce(&adapter, &begun);
+    assert_eq!(
+        consent::send_payment(&running, &cli_context, "prof", &surface, ample),
+        Ok(())
+    );
+    assert!(running.cancelled() && ended.exists());
+
+    let mut profile = Profile::builder_testnet_named("prof", "s", "a", "n", "a").build();
+    let seconds = std::time::Duration::from_secs;
+    assert_eq!(
+        consent::payment_limit(&profile),
+        seconds(658),
+        "240 of budgets, 118 of witnesses, 180 of reads, 60 of submission, 60 of overhead"
+    );
+    profile.submit_timeout_seconds = Some(300);
+    assert_eq!(consent::payment_limit(&profile), seconds(898));
 
     // 5. Chromium clean-env exec launcher via browser::write_chromium_clean_env_launcher.
     let chromium_env_log = root.path().join("chromium-launch.env");
@@ -6899,6 +7259,7 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         "cancel_oneshot",
         "consent_yes",
         "assertion_reuse",
+        "payment",
         "stale_initial",
         "stale_restarted",
     ] {

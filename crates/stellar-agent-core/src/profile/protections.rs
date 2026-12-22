@@ -211,6 +211,10 @@ pub fn refuse_unsupported_write(
 /// Mainnet profiles and standard testnet profiles pass. This function is the
 /// single owner of the protected-testnet write latch.
 ///
+/// A build with the test-only feature `protected-testnet-writes` also passes a
+/// protected testnet profile while the process environment holds
+/// `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`, for the live acceptance payment.
+///
 /// # Errors
 ///
 /// Returns [`ValidationError::ProtectedWritesUnavailable`]
@@ -221,6 +225,10 @@ pub fn runtime_write_latch(
     requirements: ProtectionRequirements,
 ) -> Result<(), WalletError> {
     if requirements.is_protected() && !requirements.chain().is_mainnet() {
+        #[cfg(feature = "protected-testnet-writes")]
+        if std::env::var_os("STELLAR_AGENT_TEST_PROTECTED_WRITES").is_some_and(|v| v == "1") {
+            return Ok(());
+        }
         return Err(WalletError::Validation(
             ValidationError::ProtectedWritesUnavailable {
                 profile: profile.to_owned(),
@@ -235,6 +243,7 @@ mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
+        clippy::panic,
         reason = "test-only assertions"
     )]
 
@@ -371,28 +380,42 @@ mod tests {
     }
 
     #[test]
-    fn the_latch_refuses_protected_testnet_alone() {
-        let protected_testnet = ProtectionRequirements::derive(
-            Caip2::Testnet,
-            Some(ProtectionSetting::MainnetEquivalent),
-        )
-        .unwrap();
-        let err = runtime_write_latch("staging", protected_testnet).unwrap_err();
-        assert_eq!(err.code(), PROTECTED_WRITES_UNAVAILABLE_CODE);
-        assert!(matches!(
-            err,
-            WalletError::Validation(ValidationError::ProtectedWritesUnavailable { ref profile })
-                if profile == "staging"
-        ));
-
-        for (chain, stored) in [
-            (Caip2::Testnet, None),
-            (Caip2::Testnet, Some(ProtectionSetting::Standard)),
-            (Caip2::Mainnet, None),
-            (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
-        ] {
-            let req = ProtectionRequirements::derive(chain, stored).unwrap();
-            assert!(runtime_write_latch("p", req).is_ok());
+    #[serial_test::serial]
+    fn the_latch_refuses_protected_testnet_without_the_acceptance_unlock() {
+        for value in [None, Some(""), Some("0"), Some("true"), Some("1")] {
+            let _unlock = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                "STELLAR_AGENT_TEST_PROTECTED_WRITES",
+                value.map(std::ffi::OsStr::new),
+            );
+            let opened = cfg!(feature = "protected-testnet-writes") && value == Some("1");
+            for (chain, stored) in [
+                (Caip2::Testnet, None),
+                (Caip2::Testnet, Some(ProtectionSetting::Standard)),
+                (Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent)),
+                (Caip2::Mainnet, None),
+                (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
+            ] {
+                let req = ProtectionRequirements::derive(chain, stored).unwrap();
+                let latched = req.is_protected() && chain == Caip2::Testnet;
+                match runtime_write_latch("staging", req) {
+                    Ok(()) => assert!(!latched || opened, "{value:?} {chain:?} {stored:?}"),
+                    Err(error) => {
+                        assert!(latched && !opened, "{value:?} {chain:?} {stored:?}");
+                        assert_eq!(error.code(), "profile.protected_writes_unavailable");
+                        assert!(matches!(
+                            error,
+                            WalletError::Validation(ValidationError::ProtectedWritesUnavailable {
+                                profile
+                            }) if profile == "staging"
+                        ));
+                    }
+                }
+                assert_eq!(
+                    refuse_unsupported_write("staging", req).is_err(),
+                    req.is_protected(),
+                    "the unlock leaves unsupported writes refused"
+                );
+            }
         }
     }
 

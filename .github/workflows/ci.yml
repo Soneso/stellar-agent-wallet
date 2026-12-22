@@ -38,7 +38,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES_EXCEPT_MAINNET_WRITE: live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance
+  FEATURES_EXCEPT_MAINNET_WRITE: live-platform-keyring,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance
 
 jobs:
   ci-result:
@@ -275,6 +275,11 @@ jobs:
       # The Friendbot helper tests run against loopback listeners only; `testnet-helpers` compiles the live client without reaching the network.
       - name: Run the test-support Friendbot unit tests
         run: cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib
+      # The write latch opens only with testnet-acceptance, which no other test
+      # job enables. The tests reach loopback servers only, and one starts the
+      # opened program.
+      - name: Run the protected testnet unlock tests
+        run: cargo test -p stellar-agent-core -p stellar-agent-cli --no-default-features --features stellar-agent-cli/testnet-acceptance --lib --bin stellar-agent --test browser_origin -- the_latch_refuses_protected_testnet unlocked_protected_testnet payment_child_meets_the_latch
       - name: Check the production test-helper boundary
         run: python3 .github/scripts/check-production-surface.py
       # stellar-agent-test-support is consumed with a different feature set by

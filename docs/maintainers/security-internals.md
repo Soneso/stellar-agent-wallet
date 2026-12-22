@@ -1243,6 +1243,15 @@ even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
 halt first and then the loaded protections, for every CLI verb that signs or submits.
 Missing or downgraded files therefore cannot weaken either loaded snapshot.
 
+The core feature `protected-testnet-writes` and the variable
+`STELLAR_AGENT_TEST_PROTECTED_WRITES=1` together open the latch for protected
+testnet. Mainnet and every other check stay unchanged. Only the
+`testnet-acceptance` feature of the CLI enables the core feature, and
+`check-feature-discipline.py` refuses a release or publish command that carries it.
+Without the feature, no code reads the variable. With both, only `pay` takes the
+checked route. The other classic verbs and the
+MCP server would write without an approval.
+
 Independently of the latch, `refuse_unsupported_write` returns
 `network.mainnet_write_forbidden` on mainnet and
 `profile.protected_writes_unavailable` on protected testnet.

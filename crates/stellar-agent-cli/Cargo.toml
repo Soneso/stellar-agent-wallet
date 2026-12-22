@@ -224,9 +224,14 @@ test-loopback = ["stellar-agent-network/test-loopback"]
 # never widens what a plain `--features testnet-acceptance` release build would
 # accept unless that env var is also present; no release-artefact build ever
 # enables this feature.
+#
+# `stellar-agent-core/protected-testnet-writes` lets the browser acceptance run
+# one payment from its protected testnet profile. The spawned binary also needs
+# `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`, which only the two `pay` children get.
 testnet-acceptance = [
     "test-helpers",
     "stellar-agent-core/test-helpers",
+    "stellar-agent-core/protected-testnet-writes",
     "stellar-agent-test-support/testnet-helpers",
 ]
 

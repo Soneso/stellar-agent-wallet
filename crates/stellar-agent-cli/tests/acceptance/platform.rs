@@ -576,6 +576,56 @@ impl Inputs {
         self.configure_policy_with(body, credential)
     }
 
+    /// The least amount the installed policy asks approval for, and whether
+    /// the preset itself writes its threshold. A preset writes none at its cap.
+    fn payment_limits(&self) -> Result<(i64, bool), Refusal> {
+        let spending = self.config.spending()?;
+        if spending.asset != presets::PresetAsset::Native {
+            return Err(refused("payment", "native_asset_required"));
+        }
+        let cap = spending.per_tx_cap_stroops;
+        let own = spending.approval_above_stroops.filter(|own| *own < cap);
+        let amount = i64::try_from(own.map_or(cap, |own| own + 1))
+            .map_err(|_| refused("payment", "amount_out_of_range"))?;
+        Ok((amount, own.is_some()))
+    }
+
+    /// The amount of the acceptance payment, in native stroops.
+    pub(crate) fn payment_stroops(&self) -> Result<i64, Refusal> {
+        self.payment_limits().map(|(amount, _)| amount)
+    }
+
+    /// Lists `recipient` on the payment rules and makes the policy ask for
+    /// approval of [`Self::payment_stroops`].
+    pub(crate) fn configure_payment(
+        &self,
+        body: &toml_edit::DocumentMut,
+        recipient: &str,
+    ) -> Result<toml_edit::DocumentMut, Refusal> {
+        let invalid = || refused("payment", "policy_invalid");
+        let mut body: toml_edit::DocumentMut = presets::add_recipient(&body.to_string(), recipient)
+            .map_err(|_| invalid())?
+            .parse()
+            .map_err(|_| invalid())?;
+        if let (amount, false) = self.payment_limits()? {
+            let mut threshold = toml_edit::InlineTable::new();
+            threshold.insert("kind", "approval_above".into());
+            threshold.insert("asset", "native".into());
+            threshold.insert("max_stroops", (amount - 1).to_string().into());
+            body["rules"]
+                .as_array_of_tables_mut()
+                .and_then(|rules| {
+                    rules
+                        .iter_mut()
+                        .find(|rule| rule["match"]["tool"].as_str() == Some("stellar_pay"))
+                })
+                .and_then(|rule| rule["criteria"].as_array_mut())
+                .ok_or_else(invalid)?
+                .push(threshold);
+        }
+        Ok(body)
+    }
+
     fn configure_policy_with(
         &self,
         body: &mut toml_edit::DocumentMut,
@@ -826,9 +876,14 @@ pub(crate) struct Secrets {
     owner: Zeroizing<String>,
     signer: Zeroizing<String>,
     signer_public: String,
+    owner_public: String,
     providers: Vec<Option<Zeroizing<String>>>,
 }
 impl Secrets {
+    pub(crate) fn owner_public(&self) -> &str {
+        &self.owner_public
+    }
+
     pub(crate) fn signer_public(&self) -> &str {
         &self.signer_public
     }
@@ -857,13 +912,15 @@ impl Secrets {
             )
         };
         let signer_public = public(&signer)?;
-        if public(&owner)? == signer_public {
+        let owner_public = public(&owner)?;
+        if owner_public == signer_public {
             return Err(refused("seed", "distinct_identities_required"));
         }
         Ok(Self {
             owner,
             signer,
             signer_public,
+            owner_public,
             providers: credentials.0,
         })
     }
@@ -1201,16 +1258,24 @@ pub(crate) trait Adapter {
             }
             return Ok(serde_json::Value::Null);
         }
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&output).map_err(|_| refused(stage, "invalid_response"))?;
-        if envelope["ok"] != true {
-            return Err(refused(stage, "ceremony_refused"));
-        }
-        envelope
-            .get("data")
-            .cloned()
-            .ok_or_else(|| refused(stage, "invalid_response"))
+        response_data(stage, &output)
     }
+}
+
+/// The `data` of a successful command's envelope.
+pub(crate) fn response_data(
+    stage: &'static str,
+    output: &[u8],
+) -> Result<serde_json::Value, Refusal> {
+    let envelope: serde_json::Value =
+        serde_json::from_slice(output).map_err(|_| refused(stage, "invalid_response"))?;
+    if envelope["ok"] != true {
+        return Err(refused(stage, "ceremony_refused"));
+    }
+    envelope
+        .get("data")
+        .cloned()
+        .ok_or_else(|| refused(stage, "invalid_response"))
 }
 
 pub(crate) struct ChildContext<'a> {
@@ -1329,7 +1394,35 @@ pub(crate) fn execute_owned(
     timeout: std::time::Duration,
     input: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
-    execute_owned_with_cancellation(command, stage, |_| cancelled(), timeout, input)
+    execute_owned_with_cancellation(
+        command,
+        stage,
+        |_| cancelled(),
+        timeout,
+        input,
+        true,
+        |_| None,
+    )
+}
+
+/// Waits for a child that nothing may kill. A child that outlives `limit` keeps
+/// running, and the refusal reports its termination as unconfirmed.
+/// `failure_category` names the refusal of a failed child from its output.
+pub(crate) fn execute_to_end(
+    command: &mut Command,
+    stage: &'static str,
+    limit: std::time::Duration,
+    failure_category: impl FnOnce(&[u8]) -> Option<&'static str>,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    execute_owned_with_cancellation(
+        command,
+        stage,
+        |_| false,
+        limit,
+        None,
+        false,
+        failure_category,
+    )
 }
 
 fn execute_owned_with_cancellation(
@@ -1338,6 +1431,8 @@ fn execute_owned_with_cancellation(
     mut cancelled: impl FnMut(&mut std::process::Child) -> bool,
     timeout: std::time::Duration,
     input: Option<&str>,
+    kills: bool,
+    failure_category: impl FnOnce(&[u8]) -> Option<&'static str>,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
     use std::io::{Read, Write};
     use std::process::Stdio;
@@ -1351,8 +1446,15 @@ fn execute_owned_with_cancellation(
             command
                 .spawn()
                 .map_err(|_| refused(stage, "spawn_failed"))?,
-            false,
+            !kills,
         );
+        let stop = |child: &mut std::process::Child| {
+            if kills {
+                stop_child(child)
+            } else {
+                Err(refused(stage, "still_running"))
+            }
+        };
         let child = &mut owner.0;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -1383,10 +1485,7 @@ fn execute_owned_with_cancellation(
         let deadline = std::time::Instant::now() + timeout;
         let status = loop {
             if cancelled(child) || std::time::Instant::now() >= deadline {
-                break finish_cleanup(
-                    Err(refused(stage, "cancelled_or_timed_out")),
-                    stop_child(child),
-                );
+                break finish_cleanup(Err(refused(stage, "cancelled_or_timed_out")), stop(child));
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -1405,13 +1504,14 @@ fn execute_owned_with_cancellation(
                 Err(_) => {
                     break finish_cleanup(
                         Err(refused(stage, "wait_failed").teardown()),
-                        stop_child(child),
+                        stop(child),
                     );
                 }
             }
         };
-        owner.1 = !status.as_ref().is_err_and(|error| error.cleanup_failed);
-        if !owner.1 && !matches!(owner.0.try_wait(), Ok(Some(_))) {
+        let unconfirmed = status.as_ref().is_err_and(|error| error.cleanup_failed);
+        owner.1 = !kills || !unconfirmed;
+        if unconfirmed && !matches!(owner.0.try_wait(), Ok(Some(_))) {
             // Pipes may still be held by the surviving process. Retain all state
             // and report the primary failure without blocking on its readers.
             return finish_cleanup(
@@ -1432,6 +1532,13 @@ fn execute_owned_with_cancellation(
             .join()
             .map_err(|_| refused(stage, "output_failed"))
             .and_then(|result| result.map_err(|_| refused(stage, "output_failed")));
+        let status = status.map_err(|error| match &out {
+            Ok(bytes) if error.category == "ceremony_failed" => Refusal {
+                category: failure_category(bytes).unwrap_or(error.category),
+                ..error
+            },
+            _ => error,
+        });
         let result = finish_cleanup(finish_cleanup(status, write), err);
         finish_cleanup(
             result,
@@ -1891,8 +1998,10 @@ pub(crate) fn execute_worker(
             }
             false
         },
-        std::time::Duration::from_secs(2400),
+        std::time::Duration::from_secs(3300),
         None,
+        true,
+        |_| None,
     );
     if signalled || cancelled() {
         let mut failure = refused("attempt", "cancelled");

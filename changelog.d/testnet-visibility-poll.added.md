@@ -1,0 +1,1 @@
+- `poll_until_visible` in the test-support testnet helpers polls a caller's check until it reports a funded account: 30 polls with 500 millisecond pauses, plus the time the check itself takes.

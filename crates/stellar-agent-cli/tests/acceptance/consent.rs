@@ -6,6 +6,7 @@
 
 use super::{
     approval_fixture, browser,
+    payment_proof::{ExpectedPayment, failed_field},
     platform::{self, Adapter, ChildContext},
     providers::Refusal,
 };
@@ -20,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stellar_agent_core::{
+    amount::StellarAmount,
     approval::{
         ApprovalKind, AttestationBinding, ClassicIntent, IntentAsset, IntentPayload, MemoFact,
         PendingApproval, PendingApprovalStore, fixtures, mainnet_consent_subject,
@@ -40,6 +42,7 @@ use stellar_agent_core::{
     profile::{Profile, caip2::Caip2, protections::runtime_write_latch},
 };
 use stellar_agent_network::{
+    PRE_SEND_BUDGET,
     fees::ClassicFeeChoice,
     operation_entry::{IntentBaseFacts, classic_intent, require_consent_delivery},
     policy_state::{
@@ -63,12 +66,40 @@ pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
 pub(crate) enum ConsentSurface {
     LocalInbox,
     SignedInbox,
-    LocalOneShot { nonce: String },
-    SignedOneShot { nonce: String },
-    YesRefusal { nonce: String },
+    LocalOneShot {
+        nonce: String,
+    },
+    SignedOneShot {
+        nonce: String,
+    },
+    YesRefusal {
+        nonce: String,
+    },
+    /// A protected `pay`, which hosts its own signed ceremony while it waits.
+    Pay {
+        arguments: Vec<String>,
+    },
 }
 
+/// The variable that opens the protected testnet latch of one `pay` child.
+pub(crate) const PROTECTED_WRITES: (&str, &str) = ("STELLAR_AGENT_TEST_PROTECTED_WRITES", "1");
+
 impl ConsentSurface {
+    pub(crate) fn pay(payment: &ExpectedPayment<'_>) -> Self {
+        let amount = StellarAmount::from_stroops(payment.amount_stroops);
+        Self::Pay {
+            arguments: vec![
+                "pay".to_owned(),
+                payment.destination.to_owned(),
+                amount.to_string(),
+                "--source".to_owned(),
+                payment.source.to_owned(),
+                "--business-id".to_owned(),
+                payment.business_id.to_owned(),
+            ],
+        }
+    }
+
     pub(crate) fn cli_args(&self, profile_name: &str) -> Vec<String> {
         match self {
             Self::LocalInbox => [
@@ -115,6 +146,11 @@ impl ConsentSurface {
             ]
             .map(str::to_owned)
             .into(),
+            Self::Pay { arguments } => {
+                let mut arguments = arguments.clone();
+                arguments.extend(["--profile".to_owned(), profile_name.to_owned()]);
+                arguments
+            }
         }
     }
 }
@@ -183,7 +219,124 @@ pub(crate) fn consent_command(
     platform::validate_child(&command, context, adapter.grant())?;
     browser::apply_cli_child_allowlist(&mut command, context, None);
     command.args(surface.cli_args(profile_name));
+    if matches!(surface, ConsentSurface::Pay { .. }) {
+        command.env(PROTECTED_WRITES.0, PROTECTED_WRITES.1);
+    }
     Ok(command)
+}
+
+/// Longer than all waits of one `pay` in sequence, so a child that outlives it
+/// is not merely slow.
+pub(crate) fn payment_limit(profile: &Profile) -> Duration {
+    // Identity, first readiness, readiness with the source read, floor,
+    // rebuild, resolver endpoint, resolver floor and the reads before the send.
+    PRE_SEND_BUDGET * 8
+        // Two oracle witnesses of three 15 s reads and two 7 s pauses. The
+        // constants are private to `stellar_agent_network::cross_check`.
+        + Duration::from_secs(2 * (3 * 15 + 2 * 7))
+        // The memo, destination and resolver source reads, each under the
+        // RPC client's own 60 s.
+        + Duration::from_secs(3 * 60)
+        // The send and the confirmation.
+        + profile.submit_timeout()
+        // Process start, keyring, stores and the audit log.
+        + Duration::from_secs(60)
+}
+
+/// The refusal categories of the codes that end `pay`. No other text of a
+/// child reaches a report.
+const PAYMENT_CATEGORIES: [(&str, &str); 20] = [
+    (
+        "approval.consent_undelivered",
+        "approval_consent_undelivered",
+    ),
+    ("approval.expired", "approval_expired"),
+    ("approval.presence_canceled", "approval_presence_canceled"),
+    (
+        "approval.presence_unavailable",
+        "approval_presence_unavailable",
+    ),
+    (
+        "network.endpoint_identity_unavailable",
+        "network_endpoint_identity_unavailable",
+    ),
+    ("network.endpoint_not_ready", "network_endpoint_not_ready"),
+    (
+        "network.mainnet_authorization_refused",
+        "network_mainnet_authorization_refused",
+    ),
+    ("network.pre_send_timeout", "network_pre_send_timeout"),
+    ("network.rpc_divergence", "network_rpc_divergence"),
+    ("network.rpc_timeout", "network_rpc_timeout"),
+    ("network.rpc_unreachable", "network_rpc_unreachable"),
+    ("network.witness_unavailable", "network_witness_unavailable"),
+    (
+        "policy.window_state_unverifiable",
+        "policy_window_state_unverifiable",
+    ),
+    ("profile.halted", "profile_halted"),
+    (
+        "profile.protected_writes_unavailable",
+        "profile_protected_writes_unavailable",
+    ),
+    ("submission.on_chain_failed", "submission_on_chain_failed"),
+    (
+        "submission.record_unavailable",
+        "submission_record_unavailable",
+    ),
+    (
+        "submission.sequence_number_stale",
+        "submission_sequence_number_stale",
+    ),
+    ("submission.tx_malformed", "submission_tx_malformed"),
+    ("submission.tx_timeout", "submission_tx_timeout"),
+];
+
+impl OneShotOutcome {
+    /// The fixed category of the code a failed `pay` printed.
+    pub(crate) fn payment_category(&self) -> Option<&'static str> {
+        let code = self.error_code.as_deref()?;
+        PAYMENT_CATEGORIES
+            .iter()
+            .find_map(|(known, category)| (*known == code).then_some(*category))
+    }
+}
+
+fn payment_category(stdout: &[u8]) -> Option<&'static str> {
+    parse_oneshot_envelope(false, stdout)
+        .ok()?
+        .payment_category()
+}
+
+/// Runs the approved `pay` to its end. A cancelled attempt starts none; once it
+/// runs nothing kills it, because the payment may already have left.
+pub(crate) fn send_payment(
+    adapter: &(impl Adapter + ?Sized),
+    context: &ChildContext<'_>,
+    profile_name: &str,
+    surface: &ConsentSurface,
+    limit: Duration,
+) -> Result<(), Refusal> {
+    if adapter.cancelled() {
+        return Err(platform::refused("payment", "cancelled"));
+    }
+    platform::execute_to_end(
+        &mut consent_command(adapter, context, profile_name, surface)?,
+        "payment",
+        limit,
+        payment_category,
+    )
+    .and_then(|output| platform::response_data("payment", &output))
+    .map(drop)
+    .map_err(|error| Refusal {
+        // A child whose end is unconfirmed can still send.
+        field: if error.cleanup_failed {
+            "payment_sent"
+        } else {
+            failed_field(profile_name)
+        },
+        ..error
+    })
 }
 
 /// Opens a fresh unregistered keyed, anchored writer using the strict constructor.
@@ -243,6 +396,29 @@ impl ContentionHolder {
     }
 }
 
+/// The canonical intent of a native payment from the profile's signer with the
+/// profile's fee and no memo.
+pub(crate) fn payment_intent(
+    profile: &Profile,
+    policy: &VerifiedPolicy,
+    destination: &str,
+    amount_stroops: i64,
+) -> Result<ClassicIntent, Refusal> {
+    let base = IntentBaseFacts::new(
+        profile,
+        &profile.mcp_signer_default.account,
+        policy,
+        ClassicFeeChoice::ProfileDefault,
+        MemoFact::None,
+    );
+    let payload = IntentPayload::Pay {
+        destination: destination.to_owned(),
+        asset: IntentAsset::Native,
+        amount_stroops,
+    };
+    classic_intent(base, payload).map_err(|_| refused("seed", "intent_failed"))
+}
+
 /// Builds and seeds one eligible unapproved Payment subject (canonical intent or
 /// envelope) through `seed_payment_subject` (`approval_fixture::seed_payment`).
 #[allow(
@@ -275,27 +451,9 @@ pub(crate) fn build_and_seed_payment(
         uid,
         approval_ttl_ms,
     );
-    let intent = if canonical_intent {
-        let base = IntentBaseFacts::new(
-            profile,
-            source,
-            policy,
-            ClassicFeeChoice::ProfileDefault,
-            MemoFact::None,
-        );
-        let built = classic_intent(
-            base,
-            IntentPayload::Pay {
-                destination: destination.to_owned(),
-                asset: IntentAsset::Native,
-                amount_stroops,
-            },
-        )
-        .map_err(|_| refused("seed", "intent_failed"))?;
-        Some(built)
-    } else {
-        None
-    };
+    let intent = canonical_intent
+        .then(|| payment_intent(profile, policy, destination, amount_stroops))
+        .transpose()?;
     let record = seed_payment_subject(
         profile_name,
         profile,
@@ -785,7 +943,7 @@ pub(crate) fn parse_startup_handoff(surface: &ConsentSurface, line: &str) -> Opt
         ConsentSurface::LocalInbox | ConsentSurface::LocalOneShot { .. } => trimmed
             .strip_prefix("Open this URL in your browser: ")
             .map(str::to_owned),
-        ConsentSurface::SignedOneShot { .. } => trimmed
+        ConsentSurface::SignedOneShot { .. } | ConsentSurface::Pay { .. } => trimmed
             .strip_prefix("Approve at the signed origin: ")
             .map(str::to_owned),
         ConsentSurface::YesRefusal { .. } => None,
@@ -854,7 +1012,23 @@ impl RunningInboxChild {
                 if primary.cleanup_failed {
                     owned.paths.record_cleanup_failure();
                 }
-                super::platform::finish_cleanup(Err(primary), owned.terminate_and_join())
+                let output = owned.terminate_and_join();
+                let category = match (surface, &output) {
+                    (ConsentSurface::Pay { .. }, Ok(stdout))
+                        if primary.category == "exited_before_ready" =>
+                    {
+                        payment_category(stdout)
+                    }
+                    _ => None,
+                };
+                let category = category.unwrap_or(primary.category);
+                super::platform::finish_cleanup(
+                    Err(Refusal {
+                        category,
+                        ..primary
+                    }),
+                    output,
+                )
             }
         }
     }
@@ -952,14 +1126,14 @@ impl RunningInboxChild {
         })
     }
 
-    fn terminate_and_join(&mut self) -> Result<(), Refusal> {
+    fn terminate_and_join(&mut self) -> Result<Zeroizing<Vec<u8>>, Refusal> {
         let termination = self.child.as_mut().map_or(Ok(()), platform::stop_child);
         // Joining a pipe of a surviving process could block forever.
         termination.inspect_err(|_| {
             self.paths.record_cleanup_failure();
         })?;
         self.child = None;
-        self.join_pipes().map(|_| ())
+        self.join_pipes()
     }
 
     fn interrupt(&mut self) -> Result<(), Refusal> {

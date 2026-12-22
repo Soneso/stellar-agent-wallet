@@ -79,6 +79,18 @@ impl TransactionRecord {
             .transpose()
     }
 
+    /// Decodes `resultXdr`, when present, for the tests of other crates.
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError::RpcResponseMalformed`] naming `resultXdr` when the
+    /// field does not decode under the untrusted-decode limits; no other
+    /// error is returned.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn result_for_test(&self) -> Result<Option<TransactionResult>, NetworkError> {
+        self.result()
+    }
+
     /// Decodes `envelopeXdr`, when present.
     ///
     /// # Errors

@@ -160,7 +160,7 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The native balance every account the endpoint reports holds: 10 000 XLM.
-const ACCOUNT_BALANCE_STROOPS: i64 = 100_000_000_000;
+pub(crate) const ACCOUNT_BALANCE_STROOPS: i64 = 100_000_000_000;
 
 /// The sequence number of every account [`ClassicRpc::testnet`] reports. An
 /// oracle fixture that agrees with such a primary builds its account entry

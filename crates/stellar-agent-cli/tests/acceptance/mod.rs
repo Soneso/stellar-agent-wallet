@@ -8,6 +8,9 @@ pub(crate) mod browser;
 pub(crate) mod consent;
 #[allow(dead_code, reason = "shared across acceptance targets")]
 pub(crate) mod ephemeral;
+#[path = "../../src/common/payment_proof.rs"]
+#[allow(dead_code, reason = "shared across acceptance targets")]
+pub(crate) mod payment_proof;
 #[allow(dead_code, reason = "shared across acceptance targets")]
 pub(crate) mod platform;
 #[allow(dead_code, reason = "shared across acceptance targets")]
