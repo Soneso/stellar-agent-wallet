@@ -1,0 +1,3 @@
+- Allow x402 library callers to authorize payments and SEP-10 identity proofs on checked testnet in both builds. Mainnet still requires `mainnet-write`.
+- Remove `mainnet` from the messages for `X402Error::MainnetAuthorization`, `X402Error::MainnetAuthorizationRefused` and `IdentityError::MainnetAuthorizationRefused`. Their error codes stay the same.
+- The message for an asset without a cross-check threshold names protected profiles instead of mainnet.

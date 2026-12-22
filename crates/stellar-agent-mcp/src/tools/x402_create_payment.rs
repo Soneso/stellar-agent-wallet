@@ -1753,9 +1753,14 @@ pub(super) fn mainnet_x402_error(
             ),
         );
     }
+    let network = match error {
+        stellar_agent_x402::X402Error::MainnetAuthorization(_)
+        | stellar_agent_x402::X402Error::MainnetAuthorizationRefused => "mainnet ",
+        _ => "",
+    };
     business_error_result(
         error.wire_code(),
-        format!("payment withheld {withheld}: {error}{transmitted}"),
+        format!("payment withheld {withheld}: {network}{error}{transmitted}"),
     )
 }
 
@@ -5578,6 +5583,24 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[test]
     fn mainnet_error_keeps_the_withholding_stage_and_redacts_policy_values() {
+        use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+        use stellar_agent_x402::X402Error;
+
+        for error in [
+            X402Error::MainnetAuthorization(MainnetAuthorizationError::Refused(
+                MainnetPrecondition::NotOpen,
+            )),
+            X402Error::MainnetAuthorizationRefused,
+        ] {
+            let result = mainnet_x402_error(&error, "before signed transmission", None);
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, "network.mainnet_authorization_refused");
+            assert_eq!(
+                message,
+                "payment withheld before signed transmission: mainnet payment authorization refused"
+            );
+        }
+
         let address = stellar_strkey::ed25519::PublicKey([9; 32])
             .to_string()
             .to_string();

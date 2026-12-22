@@ -248,10 +248,10 @@ The x402 payment tools report these mainnet refusals:
 
 - The SEP-10 and identity libraries refuse mainnet in their ordinary entries
   with `sep10.mainnet_signing_forbidden` and `identity.mainnet_signing_forbidden`.
-  In the authorized identity authentication, which exists only in builds with
-  the `mainnet-write` feature, the SEP-10 completion refuses with
-  `sep10.mainnet_authorization_refused`, which the identity gate reports
-  as `identity.mainnet_authorization_refused`. The MCP tool maps these signing
+  Both authorized library entries accept a checked testnet context in either build.
+  A mainnet context requires `mainnet-write`.
+  The identity gate reports `sep10.mainnet_authorization_refused` from SEP-10
+  completion as `identity.mainnet_authorization_refused`. The MCP tool maps these signing
   and authorization refusals to `network.mainnet_write_forbidden` and
   `network.mainnet_authorization_refused`, respectively.
 - For the plain tool, authorization refusals use

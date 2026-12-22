@@ -13,7 +13,7 @@ This crate implements the client side of SEP-10 Stellar Web Authentication. `Cha
 
 In both builds, `complete_ephemeral_auth_authorized` checks the prepared challenge against a Testnet or Mainnet message-use receipt before signing. It refuses an unreadable clock and verifies its own signature before submitting the challenge. `sep10.mainnet_authorization_refused` reports that the authorized completion refused before submitting a signed challenge.
 
-Creating a Mainnet receipt requires `mainnet-write`. The authorized x402 identity gate also requires that feature, runs only on Mainnet and derives the web-auth domain with `web_auth_domain_for_endpoint`.
+Creating a Mainnet receipt requires `mainnet-write`. The x402 identity library can also authorize a SEP-10 challenge with a checked testnet context in either build. It derives the web-auth domain with `web_auth_domain_for_endpoint`.
 
 ## Status
 

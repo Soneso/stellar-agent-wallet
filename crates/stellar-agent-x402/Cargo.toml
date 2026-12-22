@@ -11,7 +11,7 @@ keywords = ["stellar", "x402", "payments", "wallet", "soroban"]
 categories = ["cryptography::cryptocurrencies", "finance"]
 
 [features]
-# Enables mainnet-write in core, network and sep43 and compiles the authorized payment.
+# Enables mainnet-write in core, network and sep43.
 mainnet-write = [
     "stellar-agent-core/mainnet-write",
     "stellar-agent-network/mainnet-write",

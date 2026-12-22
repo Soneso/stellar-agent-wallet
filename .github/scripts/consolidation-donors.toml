@@ -75,6 +75,8 @@ landed = [
   "typed-authorization-header",
   "typed-signing-payloads",
   "witness-readiness-fee-caps",
+  "x402-authority-hooks",
+  "x402-identity-gate",
 ]
 
 # Changes in merge order.
@@ -146,10 +148,10 @@ change = [
   {key = "trustline-observations-fees", depends = ["policy-dispatch-snapshot"], change = "Share the trustline observations, build and fees: reserve delta, issuer flags and fee caps."},
   {key = "clawback-consent-coordination", depends = ["consent-publication", "passkey-chain-verification", "trustline-observations-fees"], change = "Share clawback-consent coordination so consent stays authenticated and the issuer check fresh."},
   {key = "mcp-checked-admission", depends = ["admission-before-effects", "checked-write-context", "protection-provisioning-ceremonies", "execution-completion-core", "policy-dispatch-snapshot"], change = "Construct the checked testnet context at MCP startup in both builds and generalize the MCP guard, admission, freshness and shared preparation helpers."},
-  {key = "x402-authority-hooks", depends = ["witness-readiness-fee-caps", "checked-write-context", "soroban-authorization-use", "sep43-checked-soroban-signing", "recovery-settlement-core"], change = "Generalize the x402 proofs, intent, operation hooks and release so they bind the actual chain in both builds."},
+  {key = "x402-authority-hooks", depends = ["witness-readiness-fee-caps", "checked-write-context", "soroban-authorization-use", "sep43-checked-soroban-signing", "recovery-settlement-core"], doctests_removed = { "stellar-agent-x402" = 3 }, change = "Generalize the x402 proofs, intent, operation hooks and release so they bind the actual chain in both builds."},
   {key = "mcp-x402-business-entry", depends = ["mcp-checked-admission", "x402-authority-hooks", "operation-provenance-storage", "execution-completion-core"], change = "Generalize the MCP x402 business entry, pending approval and step implementation so retained authority works without the feature."},
   {key = "mcp-x402-create-execution", depends = ["execution-completion-core", "policy-dispatch-snapshot", "x402-authority-hooks", "mcp-checked-admission", "mcp-x402-business-entry"], change = "Share the MCP x402 create-payment execution and payee probe and run the protected path without the feature."},
-  {key = "x402-identity-gate", depends = ["sep10-checked-sessions", "checked-write-context"], change = "Generalize the x402 identity gate, its inputs, session and exports over the checked SEP-10 message authorization."},
+  {key = "x402-identity-gate", depends = ["sep10-checked-sessions", "checked-write-context"], doctests_removed = { "stellar-agent-x402-identity" = 4 }, change = "Generalize the x402 identity gate, its inputs, session and exports over the checked SEP-10 message authorization."},
   {key = "x402-required-identity-interface", depends = ["execution-completion-core", "policy-dispatch-snapshot", "mcp-x402-create-execution", "x402-identity-gate", "mcp-x402-business-entry"], change = "Define the required identity interface in x402, inject it from MCP and convert the MCP authenticated-payment donor; a failed gate gives no payment."},
   {key = "vault-deposit-inspection", depends = ["policy-dispatch-snapshot"], change = "Share the vault deposit inspection of pins, roles, assets and strategies, with policy before the operation guard."},
   {key = "vault-withdrawal-inspection", depends = ["vault-deposit-inspection"], change = "Share the vault withdrawal inspection and limits with the same trust and guard order."},
@@ -1351,17 +1353,55 @@ reason = "Classic selection and observed acquisition delegate to read_classic_fl
 
 [[donor]]
 key = "unpaired-protocol-operations"
-summary = "Unpaired x402, SEP-43 message and SEP-53 operations."
+summary = "The stellar_x402_parse_receipt adapter."
 owner = "x402-authority-hooks"
 deletes = "x402-authenticated-composition"
 kind = "retain"
-spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs:1-268", "crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs:1-352", "crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs:1-254", "crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs:1-241"]
-symbols = []
-scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs", "crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs", "crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs", "crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs"]
-retain = []
-delegates_to = "pending"
-reason = "Distinct business operations, not cross-surface duplicates."
-pending_expansion = "Unresolved: the retained adapters, with no symbol named; the owner names them and the network forks they delegate to."
+spans = ["crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs:1-241"]
+symbols = ["stellar_x402_parse_receipt"]
+scope = ["crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs"]
+retain = ["fn stellar_x402_parse_receipt"]
+delegates_to = "decode_payment_response_input"
+reason = "Receipt parsing decodes local input without dispatch or a network request."
+
+[[donor]]
+key = "unpaired-sep43-sign-message"
+summary = "The stellar_sep43_sign_message adapter."
+owner = "x402-authority-hooks"
+deletes = "x402-authenticated-composition"
+kind = "retain"
+spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs:1-268"]
+symbols = ["stellar_sep43_sign_message"]
+scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs"]
+retain = ["fn stellar_sep43_sign_message"]
+delegates_to = "sign_message"
+reason = "The SEP-43 module signs the supplied message for the selected account."
+
+[[donor]]
+key = "unpaired-sep53-sign-message"
+summary = "The stellar_sep53_sign_message adapter."
+owner = "x402-authority-hooks"
+deletes = "x402-authenticated-composition"
+kind = "retain"
+spans = ["crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs:1-352"]
+symbols = ["stellar_sep53_sign_message"]
+scope = ["crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs"]
+retain = ["fn stellar_sep53_sign_message"]
+delegates_to = "stellar_agent_sep53::sign_message"
+reason = "SEP-53 signs decoded message bytes."
+
+[[donor]]
+key = "unpaired-sep53-verify-message"
+summary = "The stellar_sep53_verify_message adapter."
+owner = "x402-authority-hooks"
+deletes = "x402-authenticated-composition"
+kind = "retain"
+spans = ["crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs:1-254"]
+symbols = ["stellar_sep53_verify_message"]
+scope = ["crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs"]
+retain = ["fn stellar_sep53_verify_message"]
+delegates_to = "stellar_agent_sep53::verify_message"
+reason = "SEP-53 verifies the signature against the supplied public key."
 
 [[donor]]
 key = "retained-classic-recovery-selection"

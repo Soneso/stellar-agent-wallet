@@ -224,7 +224,7 @@
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
 # Actual-chain Soroban intent use and release through the library entries, in both builds.
-# No public route reaches them on protected Testnet; x402 and MCP callers stay concrete Mainnet.
+# No public route reaches them on protected Testnet; the x402 libraries accept both chains, MCP callers stay concrete Mainnet.
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_checked_entries_are_chain_typed (both; transport fixture requires loopback)
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::intent_evaluation_args_name_the_checked_chain (both)
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_intent_evaluates_and_mints_on_actual_chain (both; transport fixture requires loopback)

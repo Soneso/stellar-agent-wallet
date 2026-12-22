@@ -45,26 +45,12 @@
 //! - [`stellar_agent_network`]: Soroban RPC transport, account fetching.
 //! - [`stellar_agent_core`]: profile/CAIP-2 passphrase resolution.
 //!
-//! # Feature `mainnet-write`
+//! # Checked authorization
 //!
-//! The authorized mainnet payment entries, `exact::create_payment_authorized`
-//! and `exact::X402MainnetProofs::create_payment_with_timeout`, with their
-//! proofs `exact::X402MainnetProofs` and result `exact::AuthorizedPayment`
-//! (with its `send_by_ms` release-bound field), exist only in builds with the
-//! `mainnet-write` feature, which also enables it in `stellar-agent-core`,
-//! `stellar-agent-network` and `stellar-agent-sep43`.
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_x402::exact::X402MainnetProofs;\n```"
-)]
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_x402::exact::AuthorizedPayment;\n```"
-)]
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_x402::exact::create_payment_authorized;\n```"
-)]
+//! [`exact::create_payment_authorized`] and
+//! [`exact::X402MainnetProofs::create_payment_with_timeout`]
+//! accept a checked testnet context in both builds. A mainnet context
+//! requires `mainnet-write`.
 #![deny(missing_docs)]
 
 pub mod constants;

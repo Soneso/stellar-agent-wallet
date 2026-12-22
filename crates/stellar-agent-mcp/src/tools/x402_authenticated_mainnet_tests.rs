@@ -609,6 +609,8 @@ pub(super) const HOME: &str = "anchor.example.com";
 const WEB_AUTH_DOMAIN: &str = "127.0.0.1";
 const SEP10_REFUSAL: &str = "the mainnet authorization for this SEP-10 authentication was \
                              refused; no signed challenge was submitted";
+const IDENTITY_GATE_REFUSAL: &str = "the authorization for this SEP-10 authentication was refused; \
+                                     no signed challenge was submitted";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SEP-10 double
@@ -2479,7 +2481,7 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
     .await
     .unwrap_err();
     assert_eq!(error.wire_code(), "identity.mainnet_authorization_refused");
-    assert_eq!(error.to_string(), SEP10_REFUSAL);
+    assert_eq!(error.to_string(), IDENTITY_GATE_REFUSAL);
     assert!(authorizations(&b.f).is_empty());
     assert!(signings().is_empty());
     assert_eq!(b.double.posts().await, 0);
@@ -2532,7 +2534,7 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
     .await
     .unwrap_err();
     assert_eq!(error.wire_code(), "identity.mainnet_authorization_refused");
-    assert_eq!(error.to_string(), SEP10_REFUSAL);
+    assert_eq!(error.to_string(), IDENTITY_GATE_REFUSAL);
     assert!(authorizations(&b.f).is_empty());
     assert!(signings().is_empty());
     assert_eq!(b.double.posts().await, 0);

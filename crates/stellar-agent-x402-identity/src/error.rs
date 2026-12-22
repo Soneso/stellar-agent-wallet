@@ -138,10 +138,8 @@ pub enum IdentityError {
         reason: String,
     },
 
-    /// A mainnet passphrase reached an entry that never signs on mainnet, or,
-    /// in builds with the `mainnet-write` feature, the authorized gate's
-    /// authorization reported `FeatureDisabled`, which maps to the signing
-    /// refusal.
+    /// A mainnet passphrase reached an entry that never signs on mainnet, or
+    /// the authorized gate reported `FeatureDisabled`.
     ///
     /// The unauthorized entries refuse before any request.
     #[error("x402-identity: mainnet signing forbidden: {detail}")]
@@ -150,13 +148,13 @@ pub enum IdentityError {
         detail: String,
     },
 
-    /// The mainnet authorization of the counterparty's SEP-10 authentication
+    /// The authorization of the counterparty's SEP-10 authentication
     /// was refused before the signed challenge was submitted.
     ///
     /// The refused precondition is logged where it was refused and is not
     /// part of the error.
     #[error(
-        "the mainnet authorization for this SEP-10 authentication was refused; \
+        "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
     )]
     MainnetAuthorizationRefused,
@@ -333,7 +331,7 @@ mod tests {
     fn the_mainnet_authorization_refusal_names_the_withheld_challenge() {
         assert_eq!(
             IdentityError::MainnetAuthorizationRefused.to_string(),
-            "the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
+            "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
         );
     }
 

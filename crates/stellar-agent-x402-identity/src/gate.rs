@@ -53,16 +53,14 @@
 //! valid LDH) BEFORE building the suffix pattern, providing defense-in-depth
 //! against degenerate domains (e.g. `""` → `"."` that matches any host).
 //!
-//! # Mainnet
+//! # Checked authorization
 //!
-//! The entries above refuse the mainnet passphrase before any request. On
-//! mainnet, `resolve_and_verify_counterparty_authorized` runs the same
-//! resolution and bind, then signs the challenge only under a consumed
-//! message authorization: it prepares the ephemeral authentication, resolves
-//! and consumes the message authorization over the caller's proofs, and
-//! completes the authentication against the consumed authorization's
-//! receipt, which it returns with the session. The authorized gate exists
-//! only in builds with the `mainnet-write` feature.
+//! The entries above refuse the mainnet passphrase before any request.
+//! [`resolve_and_verify_counterparty_authorized`] checks the same domain and
+//! endpoint. It validates the SEP-10 challenge for the checked chain and
+//! consumes a message authorization before signing. It returns the receipt
+//! with the verified session. Both builds accept a checked testnet context.
+//! A mainnet context requires `mainnet-write`.
 //!
 //! # Abort-before-payment contract
 //!
@@ -76,38 +74,27 @@ use tracing::{debug, warn};
 use url::Url;
 
 use stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_core::mainnet::enablement::EnablementRecord;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
-#[cfg(feature = "mainnet-write")]
-use stellar_agent_network::MainnetWriteContext;
 use stellar_agent_network::counterparty::{
     CounterpartyError,
     fetch::{fetch_stellar_toml, validate_home_domain},
     parser::parse_minimal_sep1,
     validation::{is_same_domain_or_subdomain, strip_trailing_dot},
 };
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::authority::MainnetAuthority;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::message::MessageUseReceipt;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::resolve::{
     MessageSignRequest, SorobanIntent, consume_message_sign, resolve_message_sign,
 };
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetConsumer};
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::quote_server_text;
-#[cfg(feature = "mainnet-write")]
+use stellar_agent_network::{CheckedChain, CheckedWriteContext, Mainnet};
 use stellar_agent_sep10::client::web_auth_domain_for_endpoint;
 use stellar_agent_sep10::ephemeral::auth_with_ephemeral_key;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_sep10::ephemeral::{complete_ephemeral_auth_authorized, prepare_ephemeral_auth};
 use stellar_agent_sep10::{Sep10Client, Sep10Error};
 
@@ -286,8 +273,8 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
 ///   failed (server signature mismatch, HTTP error, JWT parse failure, etc.).
 /// - [`IdentityError::MainnetSigningForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase; nothing is fetched. A mainnet counterparty is
-///   verified through `resolve_and_verify_counterparty_authorized`, which
-///   exists only in builds with the `mainnet-write` feature.
+///   verified through `resolve_and_verify_counterparty_authorized`
+///   with a checked mainnet context.
 ///
 /// # Panics
 ///
@@ -622,23 +609,19 @@ fn sep10_client_for_test(network_passphrase: &str) -> Result<Sep10Client, Identi
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolve_and_verify_counterparty_authorized: the mainnet entry point
+// Authorized counterparty verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The mainnet proofs the authorized gate spends on the message
-/// authorization of its SEP-10 challenge.
-///
-/// The authority covers the authenticated payment `intent` for the gate's
-/// home domain; one authority covers the message and the payment.
-#[cfg(feature = "mainnet-write")]
-pub struct MainnetIdentityInputs<'a> {
+/// These inputs authorize the SEP-10 challenge for an authenticated payment.
+/// The authority must cover both the payment intent and the home domain.
+pub struct MainnetIdentityInputs<'a, C: CheckedChain = Mainnet> {
     /// The operation whose approval authorizes the message mint.
     pub approval_operation: Option<stellar_agent_network::policy_state::OperationId>,
-    /// The mainnet write context; its passphrase is the SEP-10 network.
-    pub context: &'a MainnetWriteContext,
+    /// The checked context supplies the SEP-10 passphrase.
+    pub context: &'a CheckedWriteContext<C>,
     /// The authenticated payment intent the authority covers.
     pub intent: &'a SorobanIntent<'a>,
-    /// The verified mainnet policy.
+    /// The verified policy must cover the checked chain.
     pub policy: &'a VerifiedPolicy,
     /// The verified enablement.
     pub enablement: &'a EnablementRecord,
@@ -650,8 +633,7 @@ pub struct MainnetIdentityInputs<'a> {
     pub store: &'a PersistedWindowStore,
 }
 
-#[cfg(feature = "mainnet-write")]
-impl std::fmt::Debug for MainnetIdentityInputs<'_> {
+impl<C: CheckedChain> std::fmt::Debug for MainnetIdentityInputs<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetIdentityInputs")
             .field("profile", &self.context.profile_name())
@@ -659,28 +641,22 @@ impl std::fmt::Debug for MainnetIdentityInputs<'_> {
     }
 }
 
-/// A counterparty session verified on mainnet, with the receipt of the
-/// consumed message authorization its challenge was signed under.
-///
-/// The receipt is the parent the authenticated payment's intent continues;
-/// [`Self::into_parts`] hands it on.
-#[cfg(feature = "mainnet-write")]
-pub struct MainnetCounterpartySession {
+/// This session includes the receipt for the consumed message authorization.
+/// Call [`Self::into_parts`] and pass the receipt to the payment on the same chain.
+pub struct MainnetCounterpartySession<C: CheckedChain = Mainnet> {
     session: VerifiedCounterpartySession,
-    receipt: MessageUseReceipt,
+    receipt: MessageUseReceipt<C>,
 }
 
-#[cfg(feature = "mainnet-write")]
-impl MainnetCounterpartySession {
+impl<C: CheckedChain> MainnetCounterpartySession<C> {
     /// The verified session and the message receipt.
     #[must_use]
-    pub fn into_parts(self) -> (VerifiedCounterpartySession, MessageUseReceipt) {
+    pub fn into_parts(self) -> (VerifiedCounterpartySession, MessageUseReceipt<C>) {
         (self.session, self.receipt)
     }
 }
 
-#[cfg(feature = "mainnet-write")]
-impl std::fmt::Debug for MainnetCounterpartySession {
+impl<C: CheckedChain> std::fmt::Debug for MainnetCounterpartySession<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetCounterpartySession")
             .field("session", &self.session)
@@ -689,8 +665,8 @@ impl std::fmt::Debug for MainnetCounterpartySession {
     }
 }
 
-/// Runs the counterparty-identity gate on mainnet, signing the SEP-10
-/// challenge only under a consumed message authorization.
+/// This function verifies the counterparty on the checked chain.
+/// It consumes the message authorization before signing the SEP-10 challenge.
 ///
 /// The steps run in this order:
 ///
@@ -720,8 +696,7 @@ impl std::fmt::Debug for MainnetCounterpartySession {
 /// at step 9 leaves the record `Used`: the approval is spent and the
 /// operator approves again.
 ///
-/// Exists only in builds with the `mainnet-write` feature. The entries that
-/// never sign on mainnet refuse a mainnet passphrase in every build.
+/// The ordinary entries refuse a mainnet passphrase in every build.
 ///
 /// # Errors
 ///
@@ -737,11 +712,10 @@ impl std::fmt::Debug for MainnetCounterpartySession {
 /// # Panics
 ///
 /// Never panics.
-#[cfg(feature = "mainnet-write")]
-pub async fn resolve_and_verify_counterparty_authorized(
+pub async fn resolve_and_verify_counterparty_authorized<C: CheckedChain>(
     home_domain: &str,
-    inputs: MainnetIdentityInputs<'_>,
-) -> Result<MainnetCounterpartySession, IdentityError> {
+    inputs: MainnetIdentityInputs<'_, C>,
+) -> Result<MainnetCounterpartySession<C>, IdentityError> {
     let resolved = resolve_web_auth(home_domain).await?;
     complete_authorized_gate(home_domain, resolved, sep10_client, inputs).await
 }
@@ -762,14 +736,14 @@ pub async fn resolve_and_verify_counterparty_authorized(
 /// # Panics
 ///
 /// Never panics.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
-pub async fn resolve_and_verify_counterparty_authorized_at(
+#[cfg(any(test, feature = "test-helpers"))]
+pub async fn resolve_and_verify_counterparty_authorized_at<C: CheckedChain>(
     home_domain: &str,
     toml_base_url: &str,
     http: &reqwest::Client,
     web_auth_override: Option<&str>,
-    inputs: MainnetIdentityInputs<'_>,
-) -> Result<MainnetCounterpartySession, IdentityError> {
+    inputs: MainnetIdentityInputs<'_, C>,
+) -> Result<MainnetCounterpartySession<C>, IdentityError> {
     let resolved = resolve_web_auth_at(
         home_domain,
         TestTransport {
@@ -782,14 +756,13 @@ pub async fn resolve_and_verify_counterparty_authorized_at(
     complete_authorized_gate(home_domain, resolved, sep10_client_for_test, inputs).await
 }
 
-/// Completes the authorized mainnet gate once stellar.toml is resolved.
-#[cfg(feature = "mainnet-write")]
-async fn complete_authorized_gate(
+/// This function completes authentication after discovery through `stellar.toml`.
+async fn complete_authorized_gate<C: CheckedChain>(
     home_domain: &str,
     resolved: ResolvedWebAuth,
     make_client: fn(&str) -> Result<Sep10Client, IdentityError>,
-    inputs: MainnetIdentityInputs<'_>,
-) -> Result<MainnetCounterpartySession, IdentityError> {
+    inputs: MainnetIdentityInputs<'_, C>,
+) -> Result<MainnetCounterpartySession<C>, IdentityError> {
     let web_auth_endpoint = resolved.web_auth_endpoint;
     let sep10_failure = |e: Sep10Error| sep10_identity_error(&e, &web_auth_endpoint, home_domain);
     let web_auth_domain =
@@ -854,7 +827,7 @@ async fn complete_authorized_gate(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Mainnet error mapping
+// Signing and authorization errors
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The refusal of an entry that never signs on mainnet.
@@ -897,7 +870,6 @@ fn sep10_identity_error(
 /// already logged where it was refused, is the generic refusal, which names
 /// none; a policy denial, which the message resolver never returns, is
 /// refused the same way.
-#[cfg(feature = "mainnet-write")]
 fn authorization_identity_error(error: &MainnetAuthorizationError) -> IdentityError {
     match error {
         MainnetAuthorizationError::FeatureDisabled => mainnet_signing_forbidden(),
@@ -1329,7 +1301,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
+            "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
         );
         let failed =
             sep10_identity_error(&Sep10Error::MissingServerSignature, endpoint, "example.com");
@@ -1346,7 +1318,6 @@ mod tests {
     /// `FeatureDisabled` maps to the signing refusal; a refused precondition
     /// and a policy denial are the generic refusal, which names no
     /// precondition.
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn authorization_errors_map_to_the_identity_errors() {
         use stellar_agent_network::mainnet::MainnetPrecondition;
@@ -1384,7 +1355,7 @@ mod tests {
             assert!(!text.contains(label), "{text}");
             assert_eq!(
                 text,
-                "the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
+                "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
             );
         }
     }

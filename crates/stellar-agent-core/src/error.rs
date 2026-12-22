@@ -3248,9 +3248,9 @@ pub enum WitnessUnavailableReason {
     /// Protected profiles require a signed token threshold; standard profiles
     /// may use the profile threshold table.
     #[error(
-        "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; on \
-         mainnet add it to [mainnet.cross_check_thresholds] of the signed policy, on other \
-         networks to [cross_check_thresholds] in the profile file"
+        "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
+         a protected profile add it to [mainnet.cross_check_thresholds] of the signed policy, \
+         for any other to [cross_check_thresholds] in the profile file"
     )]
     NoThresholdForAsset {
         /// Canonical asset without a threshold.
@@ -5282,11 +5282,11 @@ mod tests {
 
     // ── Network errors ───────────────────────────────────────────────────────
 
-    /// The missing-threshold remedy names the signed table for mainnet and
-    /// the profile table for other networks.
+    /// The missing-threshold remedy names the signed table for protected profiles and
+    /// the profile table for other profiles.
     #[test]
     #[allow(clippy::expect_used, reason = "test assertion")]
-    fn missing_threshold_remedy_names_the_table_of_each_network() {
+    fn missing_threshold_remedy_names_the_table_by_protection() {
         let asset = crate::asset_id::CanonicalAsset::contract(
             &stellar_strkey::Contract([3; 32]).to_string(),
         )
@@ -5298,8 +5298,8 @@ mod tests {
             .to_string(),
             format!(
                 "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; \
-                 on mainnet add it to [mainnet.cross_check_thresholds] of the signed policy, \
-                 on other networks to [cross_check_thresholds] in the profile file"
+                 for a protected profile add it to [mainnet.cross_check_thresholds] of the signed policy, \
+                 for any other to [cross_check_thresholds] in the profile file"
             )
         );
     }

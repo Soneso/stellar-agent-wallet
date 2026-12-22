@@ -226,22 +226,28 @@ pub(crate) fn transfer_invocation(
 
 /// Protected-testnet Soroban intent fixture for both consumers, approval
 /// and policy authorities, and native SAC or non-native token contracts.
-/// Authenticated cases mint and consume a real message authorization.
+/// For authenticated payments, [`Self::new`] consumes a message authorization.
+/// [`Self::before_message`] leaves that step to the test.
 pub struct TestnetSorobanFixture {
     pub(crate) f: MainnetConsentFixture,
     _server: wiremock::MockServer,
-    pub(crate) context: CheckedWriteContext<Testnet>,
+    /// The context identifies the checked testnet profile.
+    pub context: CheckedWriteContext<Testnet>,
     pub(crate) client: StellarRpcClient,
-    pub(crate) policy: VerifiedPolicy,
-    pub(crate) enablement: EnablementRecord,
+    /// This policy covers the fixture payment.
+    pub policy: VerifiedPolicy,
+    /// This record binds the policy to the profile.
+    pub enablement: EnablementRecord,
     pub(crate) agent: EnrolledSigner,
-    pub(crate) store: PersistedWindowStore,
+    /// The store records authorization use.
+    pub store: PersistedWindowStore,
     pub(crate) root: SorobanAuthorizedInvocation,
     pub(crate) consumer: MainnetConsumer,
     pub(crate) use_approval: bool,
     pub(crate) proof: ApprovalWitness,
     pub(crate) decision: MainnetDecision,
-    pub(crate) link: OperationLink,
+    /// The link identifies the operation and its attempt.
+    pub link: OperationLink,
     pub(crate) receipt: Option<MessageUseReceipt<Testnet>>,
     pub(crate) nonce: i64,
     pub(crate) expiration_ledger: u32,
@@ -259,6 +265,25 @@ impl TestnetSorobanFixture {
     /// Panics if fixture setup, keyring enrollment, consent verification, or
     /// mock server startup fails.
     pub async fn new(
+        label: &str,
+        consumer: MainnetConsumer,
+        use_approval: bool,
+        contract: [u8; 32],
+        nonce: i64,
+    ) -> Self {
+        let mut fixture =
+            Self::before_message(label, consumer, use_approval, contract, nonce).await;
+        if consumer == MainnetConsumer::X402Authenticated {
+            fixture.receipt = Some(fixture.produce_message_receipt(&fixture.message_facts()));
+        }
+        fixture
+    }
+
+    /// Use this constructor to run the SEP-10 gate with an unused approval.
+    ///
+    /// # Panics
+    /// This constructor panics on the same setup failures as [`Self::new`].
+    pub async fn before_message(
         label: &str,
         consumer: MainnetConsumer,
         use_approval: bool,
@@ -445,7 +470,7 @@ impl TestnetSorobanFixture {
             },
         )
         .unwrap();
-        let mut fixture = Self {
+        Self {
             f,
             _server: server,
             context,
@@ -465,19 +490,20 @@ impl TestnetSorobanFixture {
             expiration_ledger: TESTNET_EXPIRATION_LEDGER,
             clock,
             now,
-        };
-        if authenticated {
-            fixture.receipt = Some(fixture.produce_message_receipt(&fixture.message_facts()));
         }
-        fixture
     }
 
-    pub(crate) fn authority(&self) -> MainnetAuthority<'_> {
+    /// This method derives authority from the decision and any required approval.
+    ///
+    /// # Panics
+    /// It panics if the fixture decision and witness disagree.
+    pub fn authority(&self) -> MainnetAuthority<'_> {
         let witness = self.use_approval.then_some(&self.proof);
         MainnetAuthority::from_decision(&self.decision, witness).unwrap()
     }
 
-    pub(crate) fn intent(&self) -> ResolveSorobanIntent<'_> {
+    /// This method returns the testnet payment intent that the fixture covers.
+    pub fn intent(&self) -> ResolveSorobanIntent<'_> {
         ResolveSorobanIntent {
             consumer: self.consumer,
             root_invocation: &self.root,

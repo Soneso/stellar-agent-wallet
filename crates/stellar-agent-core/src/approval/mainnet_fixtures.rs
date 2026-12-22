@@ -252,12 +252,26 @@ impl MainnetConsentFixture {
     /// Panics when a setup step fails.
     #[must_use]
     pub fn on_chain(name: &str, chain: crate::profile::caip2::Caip2) -> Self {
+        Self::with_chain_profile(name, chain, |_| {})
+    }
+
+    /// This constructor selects the protected chain before applying `edit`.
+    ///
+    /// # Panics
+    /// The constructor panics if setup fails.
+    #[must_use]
+    pub fn with_chain_profile(
+        name: &str,
+        chain: crate::profile::caip2::Caip2,
+        edit: impl FnOnce(&mut Profile),
+    ) -> Self {
         Self::with_profile(name, |profile| {
             profile.chain_id = chain;
             profile.network_passphrase = chain.network_passphrase().to_owned();
             profile.protections =
                 Some(crate::profile::protections::ProtectionSetting::MainnetEquivalent);
             profile.version = profile.protection_requirements().schema_version();
+            edit(profile);
         })
     }
 

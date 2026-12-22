@@ -46,8 +46,8 @@
 //! the wallet, to the configured RPC. The transmit gate in step 7 is the last
 //! point at which the caller can withhold it.
 //!
-//! Every request of the payment goes to one client, and the endpoint identity
-//! check is its first request. The simulation answers come from that endpoint.
+//! The library checks the primary endpoint's identity before simulation.
+//! It uses the same primary client for both simulations.
 //! Nothing is signed unless the first answer holds exactly one unsigned payer
 //! authorization for the transfer built in step 3, with no nested calls. The
 //! nonce, the `latest_ledger`, the resource data, and the fee come from that
@@ -61,28 +61,30 @@
 //! both built from the operator's profile, and the crate builds no client.
 //! Auth-entry signing goes through `stellar_agent_sep43::sign_soroban_auth_entry`.
 //!
-//! `create_payment_authorized` and `X402MainnetProofs::create_payment_with_timeout`
-//! sign a mainnet payment under the resolver's authority; they exist only in
-//! builds with the `mainnet-write` feature. `create_payment_with_timeout`
-//! accepts the caller's already-used primary client directly and supplies the
-//! final authorization-capped `send_by_ms` to its `before_sign` persistence
-//! callback; `create_payment_authorized` builds one client from the
-//! context, defaults the signed-phase timeout to 60 seconds, and enforces the
-//! computed `send_by_ms` in memory without verifying a persisted attempt bound.
-//! When the value requires a witness, the primary and oracle clients of the
-//! bound witness come from the mainnet write context. The resolver mints the
-//! payment intent before anything is signed (awaited directly without
-//! cancelling the mutating call, then immediately guarded and invalidated
-//! unconsumed if the preparation budget elapsed), and the entry is signed
-//! through `stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized`
-//! against that intent. After the post-sign headroom check and the transmit
-//! gate return `Ok`, the intent is consumed before the bounded signed
-//! re-simulation of step 8. The final envelope then mints a child
-//! authorization that the caller consumes before it releases the payload;
-//! `AuthorizedPayment.send_by_ms` carries the fixed wall-clock release bound.
-//! No ledger read runs after exposure. A failure while an authorization is open
-//! invalidates it at the stage of the failure; a failure after the intent is
-//! consumed keeps its debit.
+//! [`create_payment_authorized`] and [`X402MainnetProofs::create_payment_with_timeout`]
+//! accept a checked testnet context in both builds. A mainnet context requires
+//! `mainnet-write`. The library verifies that the primary RPC serves the
+//! context's chain before the first simulation.
+//!
+//! Use `create_payment_with_timeout` to reuse your primary client and persist
+//! the final `send_by_ms` in the `before_sign` callback. The free function
+//! builds its primary client from the context and uses a 60-second timeout
+//! after signing. It enforces the deadline in memory without checking a
+//! stored deadline. When the payment requires a witness, the library builds
+//! the clients for the comparison from the checked context.
+//!
+//! The library waits for the resolver even if the preparation deadline
+//! passes. If the resolver returns an authorization, the library guards it
+//! and checks the deadline before signing. It consumes the intent before
+//! sending the signed simulation. If the operation fails or is cancelled,
+//! the guard attempts to invalidate an authorization that is still open.
+//! A signed intent keeps its debit, even when it was never sent. No ledger
+//! read runs after exposure.
+//!
+//! Consume the returned release authorization before releasing the payload.
+//! Withhold it at or after `AuthorizedPayment.send_by_ms`.
+//! When you withhold the payload, invalidate the release authorization with
+//! [`stellar_agent_network::mainnet::resolve::invalidate_unconsumed`].
 //!
 //! When the payment's value requires the cross-check witness, the oracle
 //! simulates the same unsigned envelope before anything is signed. Its answer
@@ -94,11 +96,10 @@
 //! never replaces the primary's; the payload carries the primary's nonce and
 //! resource data.
 //!
-//! On mainnet the oracle checks that ledger for every payment. Below the
-//! threshold it answers `getLatestLedger` and simulates nothing, and its
-//! ledger meets the same two bounds; a mainnet profile without an oracle
-//! refuses the payment before anything is signed. On testnet the ledger is
-//! shown current only when a witness is required.
+//! Authorized payments require an oracle on both chains. Below the
+//! simulation threshold the library checks the oracle's `getLatestLedger`
+//! answer against the same ledger bounds. Standard testnet payments use
+//! the oracle only when they require a witness.
 
 use std::time::Duration;
 
@@ -130,6 +131,10 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::operational::{await_before_deadline, operational_check};
 use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::{
+    CheckedChain, CheckedWriteContext, Mainnet,
+    mainnet::authorization::{Authorization, SignedSorobanIntent, X402Submit},
+};
 use stellar_agent_network::{EndpointIdentity, PreSendBudget, StellarRpcClient};
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
 
@@ -211,8 +216,8 @@ pub struct AuthorizationToTransmit<'a> {
     /// The operation attempt the payment sends, when it runs under an
     /// operation record.
     pub operation: Option<stellar_agent_network::OperationAttempt>,
-    /// The intent authorization the entries were signed under; `None` for a
-    /// payment without mainnet authority.
+    /// This ID identifies the authorization used to sign the entries.
+    /// Payments without a stored authorization carry `None`.
     pub authorization_id: Option<stellar_agent_network::mainnet::AuthorizationId>,
     /// SHA-256 over the XDR of the signed authorization entries.
     pub signed_entries_sha256: [u8; 32],
@@ -427,13 +432,11 @@ pub fn intent_digest(
     )
 }
 
-/// Borrowed authority and owned readiness for one mainnet payment.
-/// Construct this bundle through [`Self::new`]; readiness moves into the resolver.
-/// An authenticated payment adds its message receipt through
-/// [`Self::with_authenticated`]; the receipt is dropped with the bundle.
-#[cfg(feature = "mainnet-write")]
-pub struct X402MainnetProofs<'a> {
-    context: &'a stellar_agent_network::MainnetWriteContext,
+/// This bundle holds the proofs and audit readiness for one payment.
+/// For an authenticated payment, pass the SEP-10 receipt for the same
+/// chain to [`Self::with_authenticated`].
+pub struct X402MainnetProofs<'a, C: CheckedChain = Mainnet> {
+    context: &'a CheckedWriteContext<C>,
     policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
     authority: &'a stellar_agent_network::mainnet::authority::MainnetAuthority<'a>,
@@ -441,13 +444,12 @@ pub struct X402MainnetProofs<'a> {
     keyring_handle: &'a stellar_agent_network::keyring::KeyringSignHandle,
     audit: stellar_agent_network::mainnet::audit_readiness::AuditReadiness,
     store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
-    authenticated: Option<stellar_agent_network::mainnet::message::MessageUseReceipt>,
+    authenticated: Option<stellar_agent_network::mainnet::message::MessageUseReceipt<C>>,
     operation: Option<stellar_agent_network::policy_state::OperationLink>,
     prior_observed_ledger: Option<u32>,
 }
 
-#[cfg(feature = "mainnet-write")]
-impl<'a> X402MainnetProofs<'a> {
+impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
     /// Binds one-use readiness to the startup and action proofs.
     #[must_use]
     #[allow(
@@ -455,7 +457,7 @@ impl<'a> X402MainnetProofs<'a> {
         reason = "each sealed proof has a separate producer"
     )]
     pub fn new(
-        context: &'a stellar_agent_network::MainnetWriteContext,
+        context: &'a CheckedWriteContext<C>,
         policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
         enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
         authority: &'a stellar_agent_network::mainnet::authority::MainnetAuthority<'a>,
@@ -499,7 +501,7 @@ impl<'a> X402MainnetProofs<'a> {
     #[must_use]
     pub fn with_authenticated(
         mut self,
-        receipt: stellar_agent_network::mainnet::message::MessageUseReceipt,
+        receipt: stellar_agent_network::mainnet::message::MessageUseReceipt<C>,
     ) -> Self {
         self.authenticated = Some(receipt);
         self
@@ -517,22 +519,18 @@ impl<'a> X402MainnetProofs<'a> {
         self
     }
 
-    /// Builds and signs a mainnet payment using the caller's already-used
-    /// primary `client`, an explicit post-sign `submit_timeout`, and a
-    /// bound-aware `before_sign` callback that receives the final
-    /// authorization-capped `send_by_ms` to persist on the operation attempt.
+    /// This method reuses your primary `client` to build and sign the payment.
+    /// Use `before_sign` to persist the final `send_by_ms` on the attempt.
+    /// The `submit_timeout` limits the time available after signing.
     ///
-    /// Preparation work intersects `identity_deadline` with a shared 30-second
-    /// [`PreSendBudget`]. Before mint and again after signing (immediately
-    /// before `before_transmit`), a single [`StellarRpcClient::latest_ledger_within`]
-    /// check requires at least six ledgers of headroom after the highest of
-    /// that read, both readiness ledgers, and the first simulation's ledger.
-    /// Before mint, six
-    /// ledgers yields `send_by_ms == observed_at_ms` and refuses with
-    /// [`X402Error::Deadline`] without minting or holding reservations.
-    /// `resolve_soroban_intent` is checked before and after without cancelling
-    /// the mutating call; on post-return budget expiry, the returned
-    /// authorization is immediately guarded and invalidated unconsumed.
+    /// Preparation ends at the earlier of `identity_deadline` and the shared
+    /// 30-second deadline. Before authorization and again after signing, the
+    /// library reads the latest ledger and requires six ledgers of headroom
+    /// above the highest ledger observed. It includes both readiness checks,
+    /// the first simulation, the oracle and any ledger you passed to
+    /// [`Self::with_observed_ledger`]. With exactly six ledgers left before
+    /// authorization, the send deadline has already arrived. The method
+    /// returns [`X402Error::Deadline`] without reserving funds.
     ///
     /// After `before_sign` returns, the original preparation deadline and
     /// `send_by_ms` are rechecked immediately before signing. After signing,
@@ -546,8 +544,8 @@ impl<'a> X402MainnetProofs<'a> {
     /// # Errors
     /// Returns validation, endpoint identity, shared readiness/clock,
     /// simulation, witness, deadline, margin, signing, audit, or typed
-    /// authorization refusals. A consumed intent retains its debit on later
-    /// failure.
+    /// authorization refusals. A signed intent keeps its debit on later
+    /// failure, even when it was never sent.
     #[allow(
         clippy::too_many_arguments,
         reason = "authorized payment entry with caller-supplied primary client, explicit timeout, and bound-aware pre-sign callback"
@@ -569,7 +567,7 @@ impl<'a> X402MainnetProofs<'a> {
         + Send
         + 'h,
         expose: BeforeExposure<'h>,
-    ) -> Result<AuthorizedPayment, X402Error> {
+    ) -> Result<AuthorizedPayment<C>, X402Error> {
         let amount =
             validate_requirements_for_payment(requirements, self.context.network_passphrase())?;
         let handle = self.keyring_handle;
@@ -603,7 +601,6 @@ impl<'a> X402MainnetProofs<'a> {
 /// signed. It returns the operation attempt it committed as `Sending`, or
 /// `None` for a payment without an operation record. An error returns at
 /// once and nothing is signed.
-#[cfg(feature = "mainnet-write")]
 pub type BeforeSign<'h> = Box<
     dyn FnOnce(
             stellar_agent_network::mainnet::AuthorizationId,
@@ -616,12 +613,10 @@ pub type BeforeSign<'h> = Box<
 /// before the signed re-simulation first sends the signed entries. It
 /// commits the attempt's exposure and consumes nothing. An error returns at
 /// once and nothing is sent.
-#[cfg(feature = "mainnet-write")]
 pub type BeforeExposure<'h> =
     Box<dyn FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error> + Send + 'h>;
 
 /// The operation steps of an authorized payment.
-#[cfg(feature = "mainnet-write")]
 pub struct OperationHooks<'h> {
     /// The step before the signature.
     pub before_sign: BeforeSign<'h>,
@@ -629,7 +624,6 @@ pub struct OperationHooks<'h> {
     pub expose: BeforeExposure<'h>,
 }
 
-#[cfg(feature = "mainnet-write")]
 impl std::fmt::Debug for OperationHooks<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperationHooks").finish_non_exhaustive()
@@ -637,12 +631,11 @@ impl std::fmt::Debug for OperationHooks<'_> {
 }
 
 /// A payment whose child authorization must be consumed before payload release.
-#[cfg(feature = "mainnet-write")]
-pub struct AuthorizedPayment {
+pub struct AuthorizedPayment<C: CheckedChain = Mainnet> {
     /// The privately constructed payload and cross-check result.
     pub payment: CreatedPayment,
     /// One-use authority for releasing exactly this final envelope.
-    pub authorization: stellar_agent_network::mainnet::authorization::MainnetSubmitAuthorization,
+    pub authorization: Authorization<C, X402Submit>,
     /// Fixed wall-clock send-by bound in Unix milliseconds after which the
     /// signed payload must be withheld rather than released.
     ///
@@ -653,44 +646,32 @@ pub struct AuthorizedPayment {
     pub send_by_ms: u64,
 }
 
-/// Builds and signs a payment under real mainnet authority.
+/// This function builds and signs a payment for the chain in `proofs.context`.
+/// It builds one primary client from that context and verifies the endpoint's
+/// chain and protocol before simulation. It allows up to 60 seconds after
+/// signing and checks the send deadline before transmission and return.
 ///
-/// Builds a single primary client from `proofs.context` with a default
-/// 60-second post-sign timeout. Runs all shared readiness, preparation-budget,
-/// headroom, and send-by gates, and enforces the computed send-by bound in
-/// memory before signed transmission and before returning the payload. This
-/// entry neither reads nor verifies a persisted send-by bound on any returned
-/// `OperationAttempt`; callers needing a bound persisted and enforced across
-/// restart should use [`X402MainnetProofs::create_payment_with_timeout`],
-/// which also reuses the caller's primary client.
+/// The `before_sign` hook runs after authorization and before signing.
+/// The library consumes the intent after `before_transmit` succeeds and
+/// calls `expose` before sending the signed simulation. You must consume
+/// the returned submit authorization before releasing the payload.
 ///
-/// The intent is consumed before signed simulation; the returned child remains
-/// open for payload release.
-///
-/// `hooks` carries the operation steps: `before_sign` runs after the mint and
-/// before the signature, and `expose` runs after the transmit gate and the
-/// intent consumption, before the signed re-simulation. The signed entries
-/// leave the wallet only after both returned `Ok`.
-///
-/// The context's mainnet probe supplies the checked protocol version for
-/// payee admission and the ledger trace.
-///
-/// Exists only in builds with the `mainnet-write` feature.
+/// This function enforces the deadline in memory. To persist it across
+/// restarts, use [`X402MainnetProofs::create_payment_with_timeout`].
 ///
 /// # Errors
 /// Returns validation, endpoint identity, shared readiness/clock, simulation,
 /// witness, deadline, margin, signing, audit, or typed authorization refusals.
-/// A consumed intent retains its debit on later failure.
-#[cfg(feature = "mainnet-write")]
-pub async fn create_payment_authorized(
+/// A signed intent keeps its debit on later failure, even when it was never sent.
+pub async fn create_payment_authorized<C: CheckedChain>(
     requirements: &PaymentRequirements,
     consumer: stellar_agent_network::mainnet::MainnetConsumer,
-    proofs: X402MainnetProofs<'_>,
+    proofs: X402MainnetProofs<'_, C>,
     value: stellar_agent_core::cross_check::CrossCheckValue<'_>,
     identity_deadline: Instant,
     before_transmit: impl FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error>,
     hooks: OperationHooks<'_>,
-) -> Result<AuthorizedPayment, X402Error> {
+) -> Result<AuthorizedPayment<C>, X402Error> {
     let amount =
         validate_requirements_for_payment(requirements, proofs.context.network_passphrase())?;
     let client = proofs
@@ -727,7 +708,6 @@ pub async fn create_payment_authorized(
     .await
 }
 
-#[cfg(feature = "mainnet-write")]
 #[derive(Clone, Copy)]
 enum FailurePoint {
     Signing { unavailable: bool },
@@ -747,14 +727,12 @@ enum FailurePoint {
 /// that is the signer-unavailable class. Every other SEP-43 refusal, a
 /// `SignerUnavailable` from a wallet-state or other wallet error and an
 /// authorization refusal included, is a sign refusal.
-#[cfg(feature = "mainnet-write")]
 fn signing_failure_point(error: &stellar_agent_sep43::Sep43Error) -> FailurePoint {
     FailurePoint::Signing {
         unavailable: matches!(error, stellar_agent_sep43::Sep43Error::UserRejected { .. }),
     }
 }
 
-#[cfg(feature = "mainnet-write")]
 fn invalidation_stage(
     point: FailurePoint,
 ) -> Option<stellar_agent_network::mainnet::resolve::InvalidationStage> {
@@ -769,16 +747,14 @@ fn invalidation_stage(
     })
 }
 
-#[cfg(feature = "mainnet-write")]
-struct OpenAuthorization<'a> {
-    context: &'a stellar_agent_network::MainnetWriteContext,
+struct OpenAuthorization<'a, C: CheckedChain> {
+    context: &'a CheckedWriteContext<C>,
     store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
     id: stellar_agent_network::mainnet::AuthorizationId,
     point: FailurePoint,
 }
 
-#[cfg(feature = "mainnet-write")]
-impl Drop for OpenAuthorization<'_> {
+impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
     fn drop(&mut self) {
         if let Some(stage) = invalidation_stage(self.point) {
             let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
@@ -883,10 +859,8 @@ impl Drop for OpenAuthorization<'_> {
 /// backends and bound the signed window at 60 ledger advances plus that skew.
 /// Step 5 also compares the first answer's ledger with the oracle's for height
 /// agreement (not primary wall-clock freshness, which comes from the shared
-/// operational readiness close-time check). On mainnet this holds for every
-/// payment: at or above the threshold the oracle's simulation carries the
-/// ledger, and below it the oracle's latest-ledger read does. On testnet the
-/// comparison runs only when a witness is required.
+/// operational readiness close-time check). This ordinary entry compares
+/// ledgers only when the payment requires a witness.
 ///
 /// Preparation reads (identity, readiness, unsigned simulation, witness, and
 /// later readiness) share one absolute deadline (`min(start + 30s,
@@ -971,7 +945,7 @@ pub async fn create_payment(
     .await
 }
 
-/// Runs a caller check before signing a payment without mainnet authority.
+/// This callback runs before signing a payment without a stored authorization.
 /// An error returns at once, unchanged, and nothing is signed.
 pub type BeforePayerSign<'h> = Box<dyn FnOnce() -> Result<(), X402Error> + Send + 'h>;
 
@@ -1088,6 +1062,7 @@ trait PaymentMode {
     type Output;
 
     async fn check_endpoint(
+        &mut self,
         client: &StellarRpcClient,
         network_passphrase: &str,
         prep_deadline: Instant,
@@ -1146,6 +1121,7 @@ impl PaymentMode for PreparedMode<'_, '_> {
     type Output = CreatedPayment;
 
     async fn check_endpoint(
+        &mut self,
         client: &StellarRpcClient,
         network_passphrase: &str,
         prep_deadline: Instant,
@@ -1242,9 +1218,8 @@ impl PaymentMode for PreparedMode<'_, '_> {
     }
 }
 
-#[cfg(feature = "mainnet-write")]
-struct MainnetMode<'a, 'h> {
-    proofs: X402MainnetProofs<'a>,
+struct MainnetMode<'a, 'h, C: CheckedChain> {
+    proofs: X402MainnetProofs<'a, C>,
     client: &'a StellarRpcClient,
     witness: Option<CrossCheckWitness>,
     consumer: stellar_agent_network::mainnet::MainnetConsumer,
@@ -1261,36 +1236,35 @@ struct MainnetMode<'a, 'h> {
     expose: BeforeExposure<'h>,
 }
 
-#[cfg(feature = "mainnet-write")]
-struct MainnetSigned<'a, 'h> {
+struct MainnetSigned<'a, 'h, C: CheckedChain> {
     consumer: stellar_agent_network::mainnet::MainnetConsumer,
-    signed_intent: stellar_agent_network::mainnet::authorization::MainnetSignedSorobanIntent,
-    open_intent: OpenAuthorization<'a>,
+    signed_intent: Authorization<C, SignedSorobanIntent>,
+    open_intent: OpenAuthorization<'a, C>,
     expose: BeforeExposure<'h>,
     operation: Option<stellar_agent_network::OperationAttempt>,
 }
 
-#[cfg(feature = "mainnet-write")]
-impl<'a, 'h> PaymentMode for MainnetMode<'a, 'h> {
+impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
     const PROTECTED: bool = true;
-    type Signed = MainnetSigned<'a, 'h>;
+    type Signed = MainnetSigned<'a, 'h, C>;
     type Consumed = (
-        stellar_agent_network::mainnet::resolve::IntentUseReceipt,
-        OpenAuthorization<'a>,
+        stellar_agent_network::mainnet::resolve::IntentUseReceipt<C>,
+        OpenAuthorization<'a, C>,
     );
-    type Minted = (
-        stellar_agent_network::mainnet::authorization::MainnetSubmitAuthorization,
-        OpenAuthorization<'a>,
-    );
-    type Output = AuthorizedPayment;
+    type Minted = (Authorization<C, X402Submit>, OpenAuthorization<'a, C>);
+    type Output = AuthorizedPayment<C>;
 
     async fn check_endpoint(
+        &mut self,
         client: &StellarRpcClient,
         _network_passphrase: &str,
         prep_deadline: Instant,
     ) -> Result<EndpointIdentity, X402Error> {
         client
-            .mainnet_endpoint(prep_deadline)
+            .probe_endpoint(
+                self.proofs.context.profile().protection_requirements(),
+                prep_deadline,
+            )
             .await
             .map_err(X402Error::EndpointIdentity)
     }
@@ -1553,7 +1527,9 @@ async fn create_payment_inner<M: PaymentMode>(
     // The endpoint answers every later request of this payment, so it must be
     // shown to serve the profile's network and pass shared operational
     // readiness before any simulation runs.
-    let identity = M::check_endpoint(client, network_passphrase, prep_deadline).await?;
+    let identity = mode
+        .check_endpoint(client, network_passphrase, prep_deadline)
+        .await?;
     let admission = if matches!(
         Strkey::from_string(&requirements.pay_to),
         Ok(Strkey::MuxedContract(_))
@@ -1846,7 +1822,7 @@ async fn create_payment_inner<M: PaymentMode>(
 
     // The request below is the first one carrying the signed authorization.
     // The gate records the authorization before any signed transmission.
-    // Mainnet also consumes the intent before the request. Either refusal keeps
+    // The authorized path consumes the intent before the request. Either refusal keeps
     // the signature local.
     let (operation, authorization_id) = M::transmit_metadata(&mut signed_state);
     let transmit = AuthorizationToTransmit {
@@ -3043,7 +3019,6 @@ mod tests {
         }
         assert!(saw_pubkey && saw_signature, "both fields present");
     }
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn mainnet_failure_points_select_only_open_intent_stages() {
         use stellar_agent_network::mainnet::resolve::InvalidationStage as S;
@@ -3071,7 +3046,6 @@ mod tests {
         assert!(invalidation_stage(FailurePoint::Transferred).is_none());
     }
 
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn authorized_sign_refusals_classify_as_the_classic_path_does() {
         use stellar_agent_network::mainnet::resolve::InvalidationStage as S;
