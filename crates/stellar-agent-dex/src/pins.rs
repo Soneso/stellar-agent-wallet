@@ -149,6 +149,23 @@ pub enum DexPinError {
 // verify_soroswap_router_wasm
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Resolves the pin used for the policy destination and the independent code check.
+///
+/// # Errors
+/// Refuses an unknown network.
+pub fn router_contract_pin(network: &str) -> Result<DefiContractPin, DexPinError> {
+    let (address, hash) = pinned_router_for_network(network)?;
+    Ok(DefiContractPin::new(
+        "soroswap",
+        "router-direct",
+        "default",
+        network,
+        address,
+        hash,
+        "soroswap-core",
+    ))
+}
+
 /// Verifies the Soroswap router WASM hash against the pinned value (two-RPC).
 ///
 /// This is the **first step** of the ordered trust gate (pin-verify-FIRST).
@@ -188,10 +205,11 @@ pub async fn verify_soroswap_router_wasm(
     primary_rpc: &StellarRpcClient,
     secondary_rpc: Option<&StellarRpcClient>,
 ) -> Result<(), DexPinError> {
-    let (router_address, expected_hash) = pinned_router_for_network(network)?;
+    let pin = router_contract_pin(network)?;
+    let router_address = pin.contract_address.as_str();
 
     // Guard: all-zeros hash = TBD sentinel, refuse immediately.
-    if expected_hash == [0u8; 32] {
+    if pin.wasm_hash == [0u8; 32] {
         return Err(DexPinError::PinNotSet);
     }
 
@@ -229,19 +247,6 @@ pub async fn verify_soroswap_router_wasm(
             });
         }
     };
-
-    // Build a DefiContractPin from the static pinned values and verify.
-    // `DefiContractPin::new` is used because `#[non_exhaustive]` prevents
-    // struct-literal construction outside the defining crate.
-    let pin = DefiContractPin::new(
-        "soroswap",      // protocol
-        "router-direct", // version
-        "default",       // profile
-        network,         // network passphrase / identifier
-        router_address,  // contract_address (C-strkey)
-        expected_hash,   // pinned wasm_hash [u8; 32]
-        "soroswap-core", // abi_source_provenance
-    );
 
     verify_pin_for_sign(&pin, &wasm_fetch).map_err(|inner| DexPinError::PinVerifyFailed {
         router_redacted: redact_strkey_first5_last5(router_address),

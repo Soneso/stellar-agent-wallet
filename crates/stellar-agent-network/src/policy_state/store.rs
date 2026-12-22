@@ -270,7 +270,10 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_PAIR_OWNERSHIP;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_X402_HOME_DOMAIN;
+
+/// Wire version carrying the home domain of authenticated x402 operations.
+pub(super) const WIRE_VERSION_X402_HOME_DOMAIN: u32 = 23;
 
 /// Authenticated pair ownership, envelope identities and checked release provenance.
 pub(crate) const WIRE_VERSION_PAIR_OWNERSHIP: u32 = 22;
@@ -361,7 +364,11 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 /// that establish native coverage select at least `WIRE_VERSION_NATIVE_COVERAGE`.
 /// Re-signing preserves the existing body and does not use this selector.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_PAIR_OWNERSHIP)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_X402_HOME_DOMAIN)
+        || operations::has_x402_home_domain(wire)
+    {
+        WIRE_VERSION_X402_HOME_DOMAIN
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_PAIR_OWNERSHIP)
         || ledger::has_pair_material(wire)
     {
         WIRE_VERSION_PAIR_OWNERSHIP
@@ -5664,6 +5671,11 @@ pub(super) fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
     if wire.version > max_version {
         return Err(WindowStoreError::UnsupportedVersion);
+    }
+    if wire.version < WIRE_VERSION_X402_HOME_DOMAIN && operations::has_x402_home_domain(wire) {
+        return Err(WindowStoreError::Invalid {
+            detail: "an x402 home domain requires wire version 23".to_owned(),
+        });
     }
     if wire.version < WIRE_VERSION_PAIR_OWNERSHIP && ledger::has_pair_material(wire) {
         return Err(WindowStoreError::Invalid {
@@ -24615,7 +24627,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_PAIR_OWNERSHIP);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_X402_HOME_DOMAIN);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);

@@ -549,6 +549,7 @@ pub(super) mod tests {
                         payer: MainnetConsentFixture::x402_payer(),
                         pay_to: payee.clone(),
                         amount: amount.clone(),
+                        home_domain: None,
                     },
                 },
             ),

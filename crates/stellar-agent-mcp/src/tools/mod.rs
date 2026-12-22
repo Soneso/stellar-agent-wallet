@@ -94,6 +94,9 @@ pub(crate) mod rule_create;
 #[cfg(test)]
 pub(crate) mod mainnet_entry_refusal_tests;
 
+#[cfg(test)]
+pub(crate) mod sep10_double;
+
 // The authenticated x402 payment on an enabled mainnet profile.
 #[cfg(all(test, feature = "mainnet-write"))]
 mod x402_authenticated_mainnet_tests;

@@ -224,7 +224,7 @@
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
 # Actual-chain Soroban intent use and release through the library entries, in both builds.
-# No public route reaches them on protected Testnet; the x402 libraries accept both chains, MCP callers stay concrete Mainnet.
+# The write latch keeps every public route off protected Testnet; the x402 libraries and both MCP payment tools accept either chain.
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_checked_entries_are_chain_typed (both; transport fixture requires loopback)
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::intent_evaluation_args_name_the_checked_chain (both)
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_intent_evaluates_and_mints_on_actual_chain (both; transport fixture requires loopback)
@@ -1085,11 +1085,11 @@ change = "operation-state notifications on MCP"
 
 [[delivery]]
 key = "x402-testnet-no-payer-view"
-change = "stellar_x402_create_payment on standard testnet and stellar_x402_authenticated_payment off mainnet pass no account view, so a minimum_reserve rule refuses with policy.engine_required before sizing; on mainnet the payer read sizes the call, and the claim's mainnet-write scope names its tests"
+change = "on standard testnet the x402 tools pass no account view, so a minimum_reserve rule refuses with policy.engine_required before sizing; on mainnet the payer read sizes the call, and the claim's mainnet-write scope names its tests"
 
 [[delivery]]
 key = "testnet-floor-no-account-view"
-change = "classic paths read observed source accounts in both builds, but these cells still require executed surface evidence for all accounting inputs across restart; durable no-ID exposure remains an integration obligation. stellar_x402_create_payment on standard testnet, stellar_x402_authenticated_payment off mainnet and supplied-envelope SEP-43 lack observed floor inputs and refuse account.unread under a matched strict floor. Mainnet accounting-input evidence remains scoped to its named tests"
+change = "classic paths read observed source accounts in both builds, but these cells still require executed surface evidence for all accounting inputs across restart; durable no-ID exposure remains an integration obligation. x402 on standard testnet and supplied-envelope SEP-43 lack observed floor inputs and refuse account.unread under a matched strict floor. Mainnet accounting-input evidence remains scoped to its named tests"
 
 [[delivery]]
 key = "cli-trustline-mainnet-reserve"
@@ -1537,8 +1537,7 @@ tests = [
 
 # Cells: sizing.accounting_inputs. Classic paths read observed source accounts
 # in both builds. Complete surface/restart evidence and durable no-ID exposure
-# remain integration obligations. stellar_x402_create_payment on standard testnet and
-# stellar_x402_authenticated_payment off mainnet lack observed floor inputs.
+# remain integration obligations. x402 on standard testnet lacks observed floor inputs.
 # Partial ref, feature-off, which the checker does
 # not resolve: stellar-agent-cli test:cli
 # proof_row_claims::every_row_sizes_its_second_call_from_persisted_accounting
@@ -2949,6 +2948,8 @@ tests = [
 claim = "sizing.protected_classic_fee_caps"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_fee_above_the_cap_names_the_verbs_fee_source", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_rebuilt_profile_fee_above_the_cap_names_the_profile", builds = "feature-on" },
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },

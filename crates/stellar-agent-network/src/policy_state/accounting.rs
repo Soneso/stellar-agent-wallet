@@ -271,13 +271,9 @@ impl CheckedFloor {
     ) -> Result<Option<Self>, WindowStoreError> {
         let expected_tool = crate::mainnet::resolve::classic_consumer_tools(request.consumer)
             .map(|tools| tools.policy_tool)
-            .or(match request.consumer {
-                crate::mainnet::MainnetConsumer::X402Create => Some("stellar_x402_create_payment"),
-                crate::mainnet::MainnetConsumer::X402Authenticated => {
-                    Some("stellar_x402_authenticated_payment")
-                }
-                _ => None,
-            });
+            .or(crate::mainnet::resolve::x402_consumer_tool(
+                request.consumer,
+            ));
         if let Some(binding) = restriction
             && (request.consumer != crate::mainnet::MainnetConsumer::McpPay
                 || binding.profile_name() != context.profile_name()

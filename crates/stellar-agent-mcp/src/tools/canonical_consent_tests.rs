@@ -639,6 +639,7 @@ fn authenticated_x402_uses_captured_insertion_time() {
                                 payer: MainnetConsentFixture::x402_payer(),
                                 pay_to: payee.clone(),
                                 amount: amount.clone(),
+                                home_domain: None,
                             },
                         },
                         envelope_xdr: None,

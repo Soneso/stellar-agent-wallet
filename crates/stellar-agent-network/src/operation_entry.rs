@@ -6,7 +6,7 @@
 //! slot that binds it, look the record up and open it, and render the answer a
 //! retry of a retained operation receives. Standard testnet echoes supplied
 //! ids. Behind the protected testnet write latch, the classic MCP tools and
-//! `stellar_x402_create_payment` also retain operations on testnet.
+//! both x402 payment tools also retain operations on testnet.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -786,7 +786,10 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
         .ok_or(ValidationError::MainnetFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
-        request.default_fee_per_op_stroops,
+        (
+            request.default_fee_per_op_stroops,
+            request.default_fee_source.clone(),
+        ),
         request.fee_choice,
     )
     .await?
@@ -2547,6 +2550,7 @@ pub(crate) mod tests {
                                 payer: MainnetConsentFixture::x402_payer(),
                                 pay_to: stellar_strkey::Contract([5; 32]).to_string().to_string(),
                                 amount: "10".into(),
+                                home_domain: None,
                             },
                         }
                     } else {

@@ -1772,7 +1772,7 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
 }
 
 /// Mounts the round-trip responder for a claim by the signer of `seed`.
-async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
+async fn claim_endpoint(seed: [u8; 32], balance: i64) -> (MockServer, String) {
     let claimant_g = gstrkey_for_seed(seed);
     keyring_core::Entry::new("svc", "acct")
         .expect("Entry::new")
@@ -1791,12 +1791,7 @@ async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
                 CLAIM_AMOUNT_STROOPS,
             ),
             account_key_xdr: account_ledger_key_xdr(&claimant_g),
-            account_xdr: account_entry_xdr_with_seq(
-                &claimant_g,
-                SOURCE_BALANCE_STROOPS,
-                0,
-                SOURCE_SEQ,
-            ),
+            account_xdr: account_entry_xdr_with_seq(&claimant_g, balance, 0, SOURCE_SEQ),
             network: crate::common::EndpointNetwork::testnet(),
         })
         .mount(&server)
@@ -1804,37 +1799,65 @@ async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
     (server, claimant_g)
 }
 
-/// The claim prepare always uses the profile fee; above the cap it refuses
-/// with the profile-fee text.
+/// Claim preparation names the default source at the cap and returns
+/// typed balance refusals for an unreadable balance or an unaffordable fee.
 #[tokio::test]
 #[serial]
 async fn claim_prepare_fee_above_cap_refuses() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     install_test_nonce_key();
-    let (rpc, claimant_g) = claim_endpoint([0x48; 32]).await;
-    let mut profile = testnet_profile_with_rpc(&rpc.uri());
-    profile.classic_fee_per_op_stroops = Some(500);
-    profile.classic_max_fee_per_op_stroops = Some(400);
-    let server = WalletServer::new(profile).expect("WalletServer::new");
+    for (balance, fee, cap, expected_code, expected) in [
+        (
+            -1,
+            None,
+            None,
+            "validation.amount_out_of_range",
+            "negative amount",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            Some(500),
+            Some(400),
+            "fees.percentile_exceeds_cap",
+            "classic_fee_per_op_stroops must not exceed classic_max_fee_per_op_stroops; lower \
+             classic_fee_per_op_stroops or raise classic_max_fee_per_op_stroops.",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            None,
+            Some(99),
+            "fees.percentile_exceeds_cap",
+            "the default per-operation fee 100 stroops exceeds",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            Some(u32::MAX),
+            None,
+            "ledger.insufficient_balance",
+            "need 4294967295 XLM",
+        ),
+    ] {
+        let (rpc, claimant_g) = claim_endpoint([0x48; 32], balance).await;
+        let mut profile = testnet_profile_with_rpc(&rpc.uri());
+        profile.classic_fee_per_op_stroops = fee;
+        profile.classic_max_fee_per_op_stroops = cap;
+        let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    let result = server
-        .call_stellar_claim(StellarClaimArgs {
-            chain_id: "stellar:testnet".to_owned(),
-            balance_id: "ab".repeat(32),
-            source_account: Some(claimant_g),
-            business_id: None,
-        })
-        .await
-        .unwrap();
+        let result = server
+            .call_stellar_claim(StellarClaimArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                balance_id: "ab".repeat(32),
+                source_account: Some(claimant_g),
+                business_id: None,
+            })
+            .await
+            .unwrap();
 
-    let (code, message, _) = crate::common::assert_business_envelope(&result);
-    assert_eq!(code, "fees.percentile_exceeds_cap");
-    assert_eq!(
-        message,
-        "classic_fee_per_op_stroops must not exceed classic_max_fee_per_op_stroops; lower \
-         classic_fee_per_op_stroops or raise classic_max_fee_per_op_stroops."
-    );
+        let (code, message, _) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, expected_code);
+        assert!(message.contains(expected), "{message}");
+    }
 }
 
 /// The commit refuses an envelope whose fee exceeds the cap, before it signs
@@ -1858,7 +1881,7 @@ async fn claim_commit_fee_above_cap_refuses() {
     )])
     .expect("mock keyring store init");
     install_test_nonce_key();
-    let (rpc, claimant_g) = claim_endpoint([0x49; 32]).await;
+    let (rpc, claimant_g) = claim_endpoint([0x49; 32], SOURCE_BALANCE_STROOPS).await;
     let profile = testnet_profile_with_rpc(&rpc.uri());
     let server = WalletServer::new(profile.clone()).expect("WalletServer::new");
     let simulated = server

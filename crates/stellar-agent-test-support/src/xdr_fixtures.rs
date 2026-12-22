@@ -21,6 +21,10 @@
 //!   Alphanum4 asset.
 //! - [`contract_instance_ledger_entries_json`] — synthetic `getLedgerEntries`
 //!   response for a WASM contract instance (`ContractExecutable::Wasm`).
+//! - [`contract_instance_responder`]: an endpoint that reports a WASM contract
+//!   instance with the caller's storage.
+//! - [`defindex_vault_storage`]: the instance storage of a DeFindex vault, built
+//!   from [`defindex_asset_scval`] and [`defindex_strategy_scval`].
 //! - [`sac_instance_ledger_entries_json`] — same shape but with
 //!   `ContractExecutable::StellarAsset` (SAC), for cross-parser parity tests.
 //! - [`external_ref_instance_ledger_entries_json`] — same shape but with
@@ -44,6 +48,7 @@
 )]
 
 pub use crate::echo_id_responder::EchoIdResponder;
+use crate::echo_id_responder::KeyedLedgerEntriesResponder;
 
 /// A CAP-84 destination with a fixed contract and mux id.
 #[must_use]
@@ -342,49 +347,160 @@ pub fn contract_instance_ledger_entries_json(
     contract_address: &str,
     wasm_hash: [u8; 32],
 ) -> String {
+    contract_instance_ledger_entries_json_with_storage(
+        contract_address,
+        wasm_hash,
+        stellar_xdr::ScMap::default(),
+    )
+}
+
+/// An endpoint that reports `contract_address` as a WASM contract instance with
+/// `storage`, and no other entry.
+///
+/// # Panics
+///
+/// Panics if `contract_address` is not a valid C-strkey or if XDR encoding fails.
+#[must_use]
+pub fn contract_instance_responder(
+    contract_address: &str,
+    wasm_hash: [u8; 32],
+    storage: stellar_xdr::ScMap,
+) -> KeyedLedgerEntriesResponder {
+    KeyedLedgerEntriesResponder::new().with_entry(ledger_entry_from_response_json(
+        &contract_instance_ledger_entries_json_with_storage(contract_address, wasm_hash, storage),
+    ))
+}
+
+fn contract_instance_ledger_entries_json_with_storage(
+    contract_address: &str,
+    wasm_hash: [u8; 32],
+    storage: stellar_xdr::ScMap,
+) -> String {
     use stellar_xdr::{
-        ContractDataDurability, ContractDataEntry, ContractExecutable, ContractId, ExtensionPoint,
-        Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, Limits, ScAddress,
-        ScContractInstance, ScMap, ScVal, WriteXdr,
+        ContractDataDurability, ContractDataEntry, ContractExecutable, ExtensionPoint, Hash,
+        LedgerEntryData, LedgerKey, LedgerKeyContractData, ScContractInstance, ScVal,
     };
 
-    let contract = stellar_strkey::Contract::from_string(contract_address)
-        .unwrap_or_else(|e| panic!("invalid contract address: {e}"));
-
-    let sc_addr = ScAddress::Contract(ContractId(Hash(contract.0)));
+    let contract = contract_sc_address(contract_address);
     let key = LedgerKey::ContractData(LedgerKeyContractData {
-        contract: sc_addr.clone(),
+        contract: contract.clone(),
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
     });
-
-    let instance = ScContractInstance {
-        executable: ContractExecutable::Wasm(Hash(wasm_hash)),
-        storage: Some(ScMap(
-            vec![]
-                .try_into()
-                .unwrap_or_else(|_| panic!("empty ScMap must fit")),
-        )),
-    };
-
     let entry_data = LedgerEntryData::ContractData(ContractDataEntry {
         ext: ExtensionPoint::V0,
-        contract: sc_addr,
+        contract,
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
-        val: ScVal::ContractInstance(instance),
+        val: ScVal::ContractInstance(ScContractInstance {
+            executable: ContractExecutable::Wasm(Hash(wasm_hash)),
+            storage: Some(storage),
+        }),
     });
+    single_entry_response_json(&key, &entry_data)
+}
 
-    let key_b64 = key
-        .to_xdr_base64(Limits::none())
-        .unwrap_or_else(|e| panic!("key XDR encode failed: {e}"));
-    let val_b64 = entry_data
-        .to_xdr_base64(Limits::none())
-        .unwrap_or_else(|e| panic!("entry XDR encode failed: {e}"));
+/// Builds the instance storage of a DeFindex vault without roles: the
+/// upgradable flag, the asset count, and each asset with its strategies.
+///
+/// `None` leaves the key of the flag out.
+///
+/// The layout follows `DataKey` of the DeFindex contracts.
+/// `stellar-agent-defindex` decodes it.
+///
+/// # Panics
+///
+/// Panics if an address is not a valid C-strkey.
+#[must_use]
+pub fn defindex_vault_storage(
+    upgradable: Option<bool>,
+    assets: &[(&str, &[&str])],
+) -> stellar_xdr::ScMap {
+    use stellar_xdr::{ScMap, ScMapEntry, ScVal};
 
-    format!(
-        r#"{{"jsonrpc":"2.0","id":1,"result":{{"entries":[{{"key":"{key_b64}","xdr":"{val_b64}","lastModifiedLedgerSeq":100,"liveUntilLedgerSeq":999999}}],"latestLedger":100}}}}"#
-    )
+    let mut entries = vec![ScMapEntry {
+        key: sc_vec(vec![sc_symbol("TotalAssets")]),
+        val: ScVal::U32(u32::try_from(assets.len()).unwrap_or(u32::MAX)),
+    }];
+    entries.extend(upgradable.map(|flag| ScMapEntry {
+        key: sc_vec(vec![sc_symbol("Upgradable")]),
+        val: ScVal::Bool(flag),
+    }));
+    for (index, (asset, strategies)) in (0_u32..).zip(assets) {
+        let strategies = strategies
+            .iter()
+            .map(|strategy| defindex_strategy_scval(strategy, "", false))
+            .collect();
+        entries.push(ScMapEntry {
+            key: sc_vec(vec![sc_symbol("AssetStrategySet"), ScVal::U32(index)]),
+            val: defindex_asset_scval(asset, strategies),
+        });
+    }
+    ScMap(bounded(entries))
+}
+
+/// Builds the `AssetStrategySet` value of a DeFindex vault, with its fields in
+/// alphabetical order.
+///
+/// # Panics
+///
+/// Panics if `asset` is not a valid C-strkey.
+#[must_use]
+pub fn defindex_asset_scval(
+    asset: &str,
+    strategies: Vec<stellar_xdr::ScVal>,
+) -> stellar_xdr::ScVal {
+    sc_struct(vec![
+        (
+            "address",
+            stellar_xdr::ScVal::Address(contract_sc_address(asset)),
+        ),
+        ("strategies", sc_vec(strategies)),
+    ])
+}
+
+/// Builds the `Strategy` value of a DeFindex vault, with its fields in
+/// alphabetical order.
+///
+/// # Panics
+///
+/// Panics if `strategy` is not a valid C-strkey.
+#[must_use]
+pub fn defindex_strategy_scval(strategy: &str, name: &str, paused: bool) -> stellar_xdr::ScVal {
+    use stellar_xdr::ScVal;
+    sc_struct(vec![
+        ("address", ScVal::Address(contract_sc_address(strategy))),
+        ("name", ScVal::String(sc_string(name.as_bytes()))),
+        ("paused", ScVal::Bool(paused)),
+    ])
+}
+
+fn bounded<T, const N: u32>(items: Vec<T>) -> stellar_xdr::VecM<T, N> {
+    items
+        .try_into()
+        .unwrap_or_else(|_| panic!("the fixture exceeds an XDR length bound"))
+}
+
+fn sc_symbol(name: &str) -> stellar_xdr::ScVal {
+    stellar_xdr::ScVal::Symbol(stellar_xdr::ScSymbol(
+        name.try_into()
+            .unwrap_or_else(|_| panic!("{name} exceeds the ScSymbol length bound")),
+    ))
+}
+
+fn sc_vec(items: Vec<stellar_xdr::ScVal>) -> stellar_xdr::ScVal {
+    stellar_xdr::ScVal::Vec(Some(stellar_xdr::ScVec(bounded(items))))
+}
+
+fn sc_struct(fields: Vec<(&str, stellar_xdr::ScVal)>) -> stellar_xdr::ScVal {
+    let entries = fields
+        .into_iter()
+        .map(|(name, val)| stellar_xdr::ScMapEntry {
+            key: sc_symbol(name),
+            val,
+        })
+        .collect();
+    stellar_xdr::ScVal::Map(Some(stellar_xdr::ScMap(bounded(entries))))
 }
 
 /// Builds a JSON-RPC `getLedgerEntries` response body containing a single
@@ -632,6 +748,12 @@ pub fn ledger_entry_from_response_json(response_json: &str) -> serde_json::Value
         panic!("fixture response carries no entries[0]");
     }
     entry
+}
+
+fn contract_sc_address(value: &str) -> stellar_xdr::ScAddress {
+    let contract = stellar_strkey::Contract::from_string(value)
+        .unwrap_or_else(|e| panic!("invalid contract address: {e}"));
+    stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(contract.0)))
 }
 
 fn sc_address_from_strkey(label: &str, value: &str) -> stellar_xdr::ScAddress {

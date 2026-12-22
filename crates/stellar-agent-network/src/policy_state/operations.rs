@@ -12,10 +12,10 @@
 //!
 //! A business id holds 1 to 64 non-whitespace printable ASCII bytes (0x21 to
 //! 0x7E) and is unique within the profile's retained set of records and
-//! tombstones. Opening an id compares only the intent slot's kind and its
-//! `intent_digest`; the store never computes a digest. A business id becomes
-//! reusable once its tombstone is removed. Standard-testnet calls without an
-//! id open a fresh [`OperationId`].
+//! tombstones. Opening an id compares the operation kind of a record, the
+//! intent slot's kind and [`IntentSlot::intent_digest`]. A tombstone keeps the
+//! last two. A business id becomes reusable once its tombstone is removed.
+//! Standard-testnet calls without an id open a fresh [`OperationId`].
 //!
 //! # States and edges
 //!
@@ -598,10 +598,15 @@ pub struct X402Intent {
     pub pay_to: String,
     /// The amount as the payment requirements' decimal string.
     pub amount: String,
+    /// The home domain an authenticated payment signs in to. A record of
+    /// that tool without it predates wire version 23.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_domain: Option<String>,
 }
 
-/// What a business id is bound to. The store compares the slot's kind and
-/// its `intent_digest` and never computes a digest.
+/// What a business id is bound to, together with the operation kind of its
+/// record. The store compares the slot's kind and
+/// [`Self::intent_digest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntentSlot {
@@ -636,10 +641,23 @@ pub enum IntentSlot {
 }
 
 impl IntentSlot {
-    /// The digest a business id is compared by.
+    /// The digest a business id is compared by. An authenticated x402 payment
+    /// binds its home domain here, while its slot keeps the payment's own
+    /// digest for the accounting.
     #[must_use]
     pub fn intent_digest(&self) -> [u8; 32] {
         match self {
+            Self::X402 {
+                intent_digest,
+                intent:
+                    X402Intent {
+                        home_domain: Some(domain),
+                        ..
+                    },
+            } => stellar_agent_core::approval::subject::approval_subject_x402_authenticated(
+                intent_digest,
+                domain,
+            ),
             Self::Envelope { intent_digest, .. }
             | Self::Canonical { intent_digest, .. }
             | Self::X402 { intent_digest, .. } => *intent_digest,
@@ -1897,6 +1915,12 @@ pub(super) fn records(wire: &WireFile) -> &[WireOperation] {
     wire.operations
         .as_ref()
         .map_or(&[], |section| section.records.as_slice())
+}
+
+pub(super) fn has_x402_home_domain(wire: &WireFile) -> bool {
+    records(wire).iter().any(|record| {
+        matches!(&record.intent, IntentSlot::X402 { intent, .. } if intent.home_domain.is_some())
+    })
 }
 
 pub(super) fn tombstones(wire: &WireFile) -> &[WireTombstone] {
@@ -3784,9 +3808,12 @@ impl Session<'_> {
         prune_stale(&mut self.wire, self.now)
     }
 
-    /// The record or tombstone `business_id` names, with its slot kind and
-    /// intent digest.
-    fn retained(&self, business_id: &BusinessId) -> Option<(SlotKind, [u8; 32], LookupOutcome)> {
+    /// The record or tombstone `business_id` names, with its slot kind, the
+    /// operation kind a record keeps, and its intent digest.
+    fn retained(
+        &self,
+        business_id: &BusinessId,
+    ) -> Option<(SlotKind, Option<OperationKind>, [u8; 32], LookupOutcome)> {
         if let Some(record) = records(&self.wire)
             .iter()
             .find(|record| record.business_id.as_ref() == Some(business_id))
@@ -3796,7 +3823,12 @@ impl Session<'_> {
             } else {
                 LookupOutcome::Replay(OperationView::of_record(record))
             };
-            return Some((record.intent.kind(), record.intent.intent_digest(), found));
+            return Some((
+                record.intent.kind(),
+                Some(record.kind),
+                record.intent.intent_digest(),
+                found,
+            ));
         }
         tombstones(&self.wire)
             .iter()
@@ -3804,6 +3836,7 @@ impl Session<'_> {
             .map(|tombstone| {
                 (
                     tombstone.slot_kind,
+                    None,
                     tombstone.intent_digest,
                     LookupOutcome::Replay(OperationView::of_tombstone(tombstone)),
                 )
@@ -3814,9 +3847,12 @@ impl Session<'_> {
         use OperationState as S;
         self.settle()?;
         if let Some(business_id) = &request.business_id
-            && let Some((kind, digest, found)) = self.retained(business_id)
+            && let Some((slot, kind, digest, found)) = self.retained(business_id)
         {
-            if kind != request.intent.kind() || digest != request.intent.intent_digest() {
+            if slot != request.intent.kind()
+                || kind.is_some_and(|kind| kind != request.kind)
+                || digest != request.intent.intent_digest()
+            {
                 return Ok(OpenOutcome::Conflict);
             }
             return Ok(match found {
@@ -5529,7 +5565,7 @@ impl<'a> OperationRecorder<'a> {
     ) -> Result<Option<LookupOutcome>, WindowStoreError> {
         self.run(None, |session| {
             session.settle()?;
-            Ok(session.retained(business_id).map(|(_, _, found)| found))
+            Ok(session.retained(business_id).map(|(_, _, _, found)| found))
         })
     }
 
@@ -8740,6 +8776,7 @@ pub(crate) mod tests {
             payer: SOURCE.to_owned(),
             pay_to: SOURCE.to_owned(),
             amount: amount.to_owned(),
+            home_domain: None,
         }
     }
 
@@ -9243,6 +9280,96 @@ pub(crate) mod tests {
         fx.clock.set(T0 + TOMBSTONE_RETENTION_MS);
         let reopened = fx.open_new(&request("order-1", canonical(2)));
         assert_ne!(reopened.id(), a.id());
+    }
+
+    /// An x402 id opens again only for its own tool and home domain, as an
+    /// open record, an ended one and a tombstone. A record of the
+    /// authenticated tool without a home domain opens for no x402 call.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn an_x402_business_id_belongs_to_one_tool_and_home_domain() {
+        use stellar_agent_core::approval::subject::approval_subject_x402_authenticated;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let x402_request = |id: &str, authenticated: bool, domain: Option<&str>| {
+            let mut request = request(id, x402([1; 32]));
+            if let IntentSlot::X402 { intent, .. } = &mut request.intent {
+                intent.home_domain = domain.map(str::to_owned);
+            }
+            if authenticated {
+                request.kind = OperationKind::X402AuthenticatedPayment;
+                request.tool = OperationTool::X402AuthenticatedPayment;
+            }
+            request
+        };
+        let mut fx = Fx::new();
+        fx.open_new(&x402_request("create", false, None));
+        assert!(fx.wire().version < 23);
+        fx.open_new(&x402_request("signed-in", true, Some("a.example")));
+        assert_eq!(fx.wire().version, 23);
+        let mut earlier = fx.wire();
+        earlier.version = 22;
+        assert!(super::super::store::check_snapshot(&earlier).is_err());
+        fx.open_new(&x402_request("earlier", true, None));
+        let calls = [
+            (false, None),
+            (true, Some("a.example")),
+            (true, Some("b.example")),
+        ];
+        let owners = [
+            ("create", Some(0)),
+            ("signed-in", Some(1)),
+            ("earlier", None),
+        ];
+        let check = |fx: &mut Fx, state: &str| {
+            for (id, owner) in owners {
+                for (n, (authenticated, domain)) in calls.into_iter().enumerate() {
+                    let outcome = fx.open(&x402_request(id, authenticated, domain)).unwrap();
+                    assert_eq!(
+                        !matches!(outcome, OpenOutcome::Conflict),
+                        owner == Some(n),
+                        "{state} {id}, call {n}: {outcome:?}"
+                    );
+                }
+            }
+        };
+        check(&mut fx, "open");
+        let ids: Vec<_> = records(&fx.wire()).iter().map(|record| record.id).collect();
+        for id in ids {
+            fx.recorder()
+                .transition(
+                    id,
+                    None,
+                    OperationState::Expired,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+        }
+        check(&mut fx, "ended");
+        fx.clock.set(T0 + TERMINAL_RETENTION_MS);
+        fx.open_new(&request("later", canonical(3)));
+        let wire = fx.wire();
+        let digests: Vec<_> = tombstones(&wire).iter().map(|t| t.intent_digest).collect();
+        assert_eq!(
+            digests,
+            [
+                [1; 32],
+                approval_subject_x402_authenticated(&[1; 32], "a.example"),
+                [1; 32]
+            ]
+        );
+        for (n, (authenticated, domain)) in calls.into_iter().enumerate() {
+            let outcome = fx
+                .open(&x402_request("signed-in", authenticated, domain))
+                .unwrap();
+            assert_eq!(
+                !matches!(outcome, OpenOutcome::Conflict),
+                n == 1,
+                "{outcome:?}"
+            );
+        }
     }
 
     #[test]
@@ -12876,6 +13003,7 @@ pub(crate) mod tests {
                         payer: SOURCE.to_owned(),
                         pay_to: SOURCE.to_owned(),
                         amount: "100".to_owned(),
+                        home_domain: None,
                     },
                 },
             );

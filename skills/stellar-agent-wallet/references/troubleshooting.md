@@ -861,7 +861,7 @@ the signed policy names the asset, so the operator signs it there. Retry after a
 `fees.percentile_exceeds_cap` means the per-operation fee exceeds
 `classic_max_fee_per_op_stroops`. The message names the source: an auto-selected
 fee and percentile, an explicit fee, the profile's `classic_fee_per_op_stroops`,
-a command's default fee, or a presented or staged envelope's fee.
+the built-in default, or a presented or staged envelope's fee.
 Nothing was signed or sent.
 
 Follow the remedy in the message. Accept a lower percentile, lower the explicit
@@ -873,8 +873,9 @@ operator decision.
 classic fee cap. Nothing was sent. This is not agent-recoverable. On protected
 profiles, write and commit checks require a signed cap even when the
 profile sets one. When both exist, the smaller value governs, and a higher
-profile cap warns. Unsigned MCP preparation checks the stored cap when no signed
-policy is loaded, and the resolver independently reevaluates the signed cap.
+profile cap warns. Protected profiles require a verified policy
+before unsigned MCP preparation builds an envelope. Standard testnet uses the
+stored cap if present. The resolver independently reevaluates the signed cap.
 Resolver fee failures become `network.mainnet_authorization_refused`. Over-cap
 fees retain `fees.percentile_exceeds_cap`; total overflow uses
 `validation.fee_total_overflow`.
@@ -1260,7 +1261,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.

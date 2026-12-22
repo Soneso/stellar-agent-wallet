@@ -20,14 +20,15 @@
 //!
 //! # Mode-aware evaluation order
 //!
-//! `evaluate` receives the `VaultManagementMode` AFTER roles are read (step 3
-//! of the ordered trust gate).  This is the correct order: mode is computed
+//! `evaluate` receives the `VaultManagementMode` AFTER roles are read.
+//! This is the correct order: mode is computed
 //! from the on-chain roles, so the refusal logic is mode-aware.
 //!
 //! # Override semantics
 //!
 //! When `override_upgradable = true` (and the vault is NOT self-managed), the
-//! criterion emits the `vault.upgradable_override` audit event and returns `Ok(())`.
+//! criterion logs the `vault.upgradable_override` warning and returns `Ok(())`.
+//! The submission alone evaluates with the override, so a call logs it once.
 //!
 //! # Fail-closed
 //!
@@ -87,7 +88,7 @@ impl UpgradableEvalExt {
     ///
     /// - `is_upgradable`: value read from vault instance storage (absent = `true`).
     /// - `override_upgradable`: caller opt-in to bypass the upgradable refusal.
-    /// - `management_mode`: computed from on-chain roles (step 3 of ordered gate).
+    /// - `management_mode`: computed from on-chain roles.
     ///
     /// Self-managed vaults (`VaultManagementMode::SelfManaged`) are always exempt
     /// from the upgradable refusal; `override_upgradable` is ignored for them.
@@ -205,7 +206,7 @@ mod tests {
         );
     }
 
-    // ── Upgradable vault with override emits audit and proceeds ─────────────
+    // ── Upgradable vault with override logs a warning and proceeds ─────────────
 
     #[test]
     fn upgradable_vault_with_override_proceeds() {

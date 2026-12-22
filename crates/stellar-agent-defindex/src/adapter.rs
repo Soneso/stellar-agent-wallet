@@ -8,30 +8,25 @@
 //! The adapter handles both `deposit` and `withdraw` sub-actions, dispatched
 //! by the presence of `VaultDepositArgs` vs `VaultWithdrawArgs` at downcast time.
 //!
-//! # Ordered trust gate enforcement (inline in submit)
+//! # The vault is read again before the signature
 //!
-//! The ordered trust gate runs INLINE inside `submit_deposit` and
-//! `submit_withdraw`, AFTER structural validation and BEFORE ScVal encoding.
-//! The gate steps are enforced in order via `?`-early-return (fail-closed):
+//! `submit` reads the vault after structural validation and before ScVal
+//! encoding, and fails closed at the first step that fails:
 //!
-//! 1. **PIN-VERIFY**: `verify_defindex_vault_wasm` confirms the vault's
-//!    on-chain WASM hash matches the pinned DeFindex vault hash (two-RPC check).
-//! 2. **Upgradable flag**: `read_vault_upgradable_flag` reads the
-//!    `DataKey::Upgradable` value from instance storage.
-//! 3. **Roles + management mode**: `read_vault_roles` reads all four role
-//!    addresses; `management_mode` is computed from the on-chain snapshot.
+//! 1. **Pin**: the vault's on-chain WASM hash matches the pinned DeFindex vault
+//!    hash (two-RPC check).
+//! 2. **Flag, roles and assets**: one read of the contract instance, whose asset
+//!    count must match the call's amounts.
+//! 3. **Same assets**: the asset addresses equal, in order, the ones of the first
+//!    inspection, because the amounts are positional.
 //! 4. **Upgradable refusal**: `UpgradableEvalExt::evaluate` refuses when
 //!    the vault is upgradable and the management mode is not self-managed,
 //!    unless `override_upgradable = true`.
-//! 5. **Asset-count validation**: `read_vault_assets` reads the on-chain
-//!    asset count (bounded by `MAX_VAULT_ASSETS`); `validate_against_asset_count`
-//!    confirms the caller's amounts vectors match.
 //!
-//! The dispatch site (MCP/CLI) builds the RICH `VaultOperationPreview` (role
-//! disclosure, Blend-strategy detection) from its own gate run before it calls
-//! `submit`. `submit` runs the gate again, because the vault can change between
-//! that preview and the signature. The REFUSALS (upgradable,
-//! pin, counts) are enforced here in submit, not delegated to the dispatch site.
+//! The dispatch site (MCP/CLI) builds the `VaultOperationPreview` (role
+//! disclosure, Blend-strategy detection) and the policy gate's legs from its own
+//! [`crate::inspection::inspect_vault`] before it calls `submit`. `submit` reads
+//! again, because the vault can change between that preview and the signature.
 //!
 //! # Signed invocation tree
 //!
@@ -59,16 +54,20 @@ use std::any::Any;
 use async_trait::async_trait;
 
 use stellar_agent_core::ContextRuleId;
-use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
-use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
+use stellar_agent_core::rpc_budget::SequentialRpcBudget;
+use stellar_agent_defi::adapter::{
+    DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview, extract_submit_ctx,
+};
 use stellar_agent_defi::dispatch::SubmitWitness;
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
-use stellar_agent_network::refuse_mainnet_write;
+use stellar_agent_network::{StellarRpcClient, refuse_mainnet_write};
 use stellar_agent_smart_account::submit::{
     DeclaredSubInvocations, DeclaredTransfer, SubmitInvokeArgs, submit_signed_invoke,
 };
 
-use crate::abi::{VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet};
+use crate::abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet};
+use crate::criteria::upgradable::UpgradableEvalExt;
+use crate::inspection::read_vault;
 use crate::scval::{
     VaultScValError, args_to_vecm, encode_c_strkey_address, encode_vault_deposit_args,
     encode_vault_withdraw_args,
@@ -101,24 +100,24 @@ const DEFINDEX_SUBMIT_OP_LABEL: &str = "defindex_vault";
 /// Handles both deposit and withdraw sub-actions, dispatching on arg type
 /// at downcast time.
 #[derive(Debug)]
-pub struct DefindexVaultAdapter;
-
-impl DefindexVaultAdapter {
-    /// Constructs a new `DefindexVaultAdapter`.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
+pub struct DefindexVaultAdapter<'a> {
+    previewed_assets: &'a [WalletAssetStrategySet],
 }
 
-impl Default for DefindexVaultAdapter {
-    fn default() -> Self {
-        Self::new()
+impl<'a> DefindexVaultAdapter<'a> {
+    /// Constructs an adapter for a call whose first inspection returned
+    /// `previewed_assets`; see [`crate::inspection::inspect_vault`].
+    ///
+    /// `submit` refuses a vault that reports another list of assets, so an empty
+    /// slice refuses every submission.
+    #[must_use]
+    pub const fn new(previewed_assets: &'a [WalletAssetStrategySet]) -> Self {
+        Self { previewed_assets }
     }
 }
 
 #[async_trait]
-impl DefiAdapter for DefindexVaultAdapter {
+impl DefiAdapter for DefindexVaultAdapter<'_> {
     fn verb(&self) -> &'static str {
         "vault"
     }
@@ -168,15 +167,15 @@ impl DefiAdapter for DefindexVaultAdapter {
     /// 1. Downcast `args` to `VaultDepositArgs` or `VaultWithdrawArgs`.
     /// 2. Refuse a context without a submission recorder, validate structural
     ///    constraints, and refuse a context without a signer, a passphrase or a
-    ///    chain id. Then refuse an invalid source address, and a mainnet passphrase
-    ///    or endpoint. No request is sent before step 3.
-    /// 3. Run the ordered trust gate (fail-closed, in order):
-    ///    a. PIN-VERIFY vault WASM hash.
-    ///    b. Read `DataKey::Upgradable` flag.
-    ///    c. Read roles + compute management mode.
-    ///    d. Evaluate upgradable refusal (exempt for self-managed, refused for
-    ///       delegated/not-manager unless `override_upgradable = true`).
-    ///    e. Read on-chain asset list and validate amounts-vector lengths.
+    ///    chain id. Then refuse what [`refuse_request`] refuses. No request is sent
+    ///    before step 3.
+    /// 3. Read the vault again (fail-closed, in order):
+    ///    a. Verify the vault WASM hash against the pin.
+    ///    b. Read the flag, the roles and the assets, and validate the
+    ///       amounts-vector lengths.
+    ///    c. Compare the asset addresses, in order, with the previewed ones.
+    ///    d. Evaluate the upgradable refusal (exempt for self-managed, refused
+    ///       for delegated/not-manager unless `override_upgradable = true`).
     /// 4. Encode args as `ScVal` argument vector (positional, per ABI).
     /// 5. Build `HostFunction::InvokeContract`.
     /// 6. Call `submit_signed_invoke`.
@@ -187,10 +186,10 @@ impl DefiAdapter for DefindexVaultAdapter {
     /// Returns [`DefiAdapterError`] when:
     /// - Downcast fails.
     /// - Submit context fields absent, including the recorder.
-    /// - `from_address` is not a C-strkey.
-    /// - The passphrase or the endpoint is mainnet
-    ///   ([`DefiAdapterError::MainnetWriteForbidden`]).
-    /// - Any ordered-gate step fails (pin, upgradable refusal, asset count mismatch).
+    /// - [`refuse_request`] refuses the source address, the network, the chain id
+    ///   or the secondary endpoint.
+    /// - The second read refuses (pin, asset count mismatch, assets that changed
+    ///   since the preview, upgradable refusal).
     /// - ScVal encoding fails.
     /// - `submit_signed_invoke` returns an error.
     async fn submit(
@@ -201,12 +200,14 @@ impl DefiAdapter for DefindexVaultAdapter {
     ) -> Result<(), DefiAdapterError> {
         // Try deposit first, then withdraw.
         if let Some(deposit_args) = args.downcast_ref::<VaultDepositArgs>() {
-            let deposit_args = deposit_args.clone();
-            return self.submit_deposit(&deposit_args, ctx, witness).await;
+            return self
+                .submit_call(deposit_args, encode_deposit, ctx, witness)
+                .await;
         }
         if let Some(withdraw_args) = args.downcast_ref::<VaultWithdrawArgs>() {
-            let withdraw_args = withdraw_args.clone();
-            return self.submit_withdraw(&withdraw_args, ctx, witness).await;
+            return self
+                .submit_call(withdraw_args, encode_withdraw, ctx, witness)
+                .await;
         }
         // Witness is consumed here (drop) even on type mismatch, because the gate ran.
         drop(witness);
@@ -221,7 +222,7 @@ impl DefiAdapter for DefindexVaultAdapter {
 // Private preview helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-impl DefindexVaultAdapter {
+impl DefindexVaultAdapter<'_> {
     async fn preview_deposit(
         &self,
         deposit_args: &VaultDepositArgs,
@@ -285,100 +286,115 @@ impl DefindexVaultAdapter {
 // Private submit helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-impl DefindexVaultAdapter {
-    async fn run_ordered_trust_gate(
-        vault_address: &str,
-        from_address: &str,
-        override_upgradable: bool,
+/// The contract function a call invokes, its arguments, and the transfers it
+/// declares: `None` authorizes no sub-invocation.
+type EncodedCall = (
+    &'static str,
+    Vec<stellar_xdr::ScVal>,
+    Option<Vec<DeclaredTransfer>>,
+);
+
+/// Encodes a call for the vault at the address, with the assets just read.
+type EncodeCall<C> = fn(
+    &C,
+    &stellar_xdr::ScAddress,
+    &[WalletAssetStrategySet],
+) -> Result<EncodedCall, DefiAdapterError>;
+
+impl DefindexVaultAdapter<'_> {
+    /// The submission of a deposit or a withdrawal: the checks, the second read
+    /// of the vault, the encoding, the signed submission and the failure row.
+    async fn submit_call<C: VaultCall>(
+        &self,
+        call: &C,
+        encode: EncodeCall<C>,
         ctx: &DefiAdapterCtx<'_>,
-    ) -> Result<Vec<WalletAssetStrategySet>, DefiAdapterError> {
-        // 3a. PIN-VERIFY: confirm vault WASM hash against the pinned DeFindex hash.
-        crate::pins::verify_defindex_vault_wasm(vault_address, ctx.primary_rpc, ctx.secondary_rpc)
-            .await
-            .map_err(|e| DefiAdapterError::PinFailed {
-                reason: format!("vault WASM pin-verify failed: {e}"),
+        witness: SubmitWitness,
+    ) -> Result<(), DefiAdapterError> {
+        let recorder = require_recorder(ctx)?;
+        call.validate_structure()
+            .map_err(|e| DefiAdapterError::InvalidArguments {
+                reason: format!("{} args invalid at submit: {e}", C::ACTION),
             })?;
+        let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
+        refuse_request(call.source_address(), ctx)?;
 
-        // 3b. Read the upgradable flag from instance storage.
-        let is_upgradable =
-            crate::storage::read_vault_upgradable_flag(vault_address, ctx.primary_rpc)
-                .await
-                .map_err(|e| DefiAdapterError::Network {
-                    reason: format!("vault upgradable-flag read failed: {e}"),
-                })?;
-
-        // 3c. Read roles and compute management mode.
-        let roles = crate::roles::read_vault_roles(vault_address, ctx.primary_rpc)
-            .await
-            .map_err(|e| DefiAdapterError::Network {
-                reason: format!("vault roles read failed: {e}"),
-            })?;
-        let mode = roles.management_mode(from_address);
-
-        // 3d. Upgradable refusal (self-managed exempt; delegated/not-manager refused
-        //     unless override_upgradable = true).
-        crate::criteria::upgradable::UpgradableEvalExt::evaluate(
-            is_upgradable,
-            override_upgradable,
-            &mode,
+        let inspection = read_vault(call, ctx, SequentialRpcBudget::new(timeout)).await?;
+        // Every amount of the call belongs to the asset that the first inspection
+        // read at its position.
+        if !inspection
+            .assets
+            .iter()
+            .map(|asset| &asset.address)
+            .eq(self.previewed_assets.iter().map(|asset| &asset.address))
+        {
+            let reported: Vec<_> = inspection
+                .assets
+                .iter()
+                .map(|asset| asset.address.as_str())
+                .collect();
+            return Err(DefiAdapterError::InvalidArguments {
+                reason: format!(
+                    "the assets of the vault changed since the preview; the primary endpoint \
+                     now reports, in order: {}",
+                    reported.join(", ")
+                ),
+            });
+        }
+        UpgradableEvalExt::evaluate(
+            inspection.is_upgradable,
+            call.override_upgradable(),
+            &inspection.management_mode,
         )
         .map_err(|denial| DefiAdapterError::InvalidArguments {
             reason: denial.to_string(),
         })?;
+        tracing::debug!(
+            verb = self.verb(),
+            action = C::ACTION,
+            vault_redacted = ctx.pin.redacted_address(),
+            "DeFindex vault: ordered trust gate passed (pin/upgradable/roles/asset-count)"
+        );
 
-        // 3e. Read on-chain asset list (bounded by MAX_VAULT_ASSETS).
-        crate::storage::read_vault_assets(vault_address, ctx.primary_rpc)
-            .await
-            .map_err(|e| DefiAdapterError::Network {
-                reason: format!("vault assets read failed: {e}"),
-            })
-    }
+        let vault_sc_addr = contract_strkey_to_sc_address(call.vault_address()).map_err(|e| {
+            DefiAdapterError::InvalidArguments {
+                reason: format!("invalid vault_address: invalid address (not a C-strkey): {e}"),
+            }
+        })?;
+        let (function, scvals, transfers) = encode(call, &vault_sc_addr, &inspection.assets)?;
+        let invoke_args = build_invoke_contract_args(&vault_sc_addr, function, scvals)?;
 
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_invoke_and_audit(
-        &self,
-        action: &'static str,
-        submitting_msg: &'static str,
-        succeeded_msg: &'static str,
-        vault_address: &str,
-        from_address: &str,
-        host_function: stellar_xdr::HostFunction,
-        sub_invocations: DeclaredSubInvocations<'_>,
-        ctx: &DefiAdapterCtx<'_>,
-        signer: &(dyn stellar_agent_network::Signer + Send + Sync),
-        network_passphrase: &str,
-        chain_id: &str,
-        timeout: std::time::Duration,
-        recorder: &dyn stellar_agent_network::SubmissionRecorder,
-        witness: SubmitWitness,
-    ) -> Result<(), DefiAdapterError> {
-        let secondary_rpc_url = ctx
-            .secondary_rpc
-            .map(stellar_agent_network::StellarRpcClient::url);
-
+        let from_redacted =
+            stellar_agent_core::observability::redact_strkey_first5_last5(call.source_address());
         tracing::info!(
             verb = self.verb(),
-            action,
+            action = C::ACTION,
             vault_redacted = ctx.pin.redacted_address(),
-            from_redacted =
-                stellar_agent_core::observability::redact_strkey_first5_last5(from_address),
+            from_redacted,
             request_id = witness.request_id(),
-            "{submitting_msg}"
+            "DeFindex vault: submitting {} via smart-account submit path",
+            C::ACTION
         );
 
         let submit_result = submit_signed_invoke(
             SubmitInvokeArgs::builder()
-                .target_contract(vault_address)
-                .auth_address(from_address)
+                .target_contract(call.vault_address())
+                .auth_address(call.source_address())
                 // Rule 0 only: the bootstrap rule has no pins, so the
                 // submission carries no pinned-hash drift check (`pin_check`
                 // stays `None`); any other rule would be refused without one.
                 .auth_rule_ids(&[ContextRuleId::new(0)])
-                .host_function(host_function)
-                .sub_invocations(sub_invocations)
+                .host_function(stellar_xdr::HostFunction::InvokeContract(invoke_args))
+                .sub_invocations(
+                    transfers
+                        .as_deref()
+                        .map_or(DeclaredSubInvocations::None, |transfers| {
+                            DeclaredSubInvocations::TokenTransfers(transfers)
+                        }),
+                )
                 .signer(signer)
                 .primary_rpc_url(ctx.primary_rpc.url())
-                .maybe_secondary_rpc_url(secondary_rpc_url)
+                .maybe_secondary_rpc_url(ctx.secondary_rpc.map(StellarRpcClient::url))
                 .network_passphrase(network_passphrase)
                 .chain_id(chain_id)
                 .timeout(timeout)
@@ -398,10 +414,11 @@ impl DefindexVaultAdapter {
                 let tx_hash_redacted = stellar_agent_network::redact_tx_hash(&result.tx_hash);
                 tracing::info!(
                     verb = self.verb(),
-                    action,
+                    action = C::ACTION,
                     request_id = %request_id,
                     tx_hash_redacted = %tx_hash_redacted,
-                    "{succeeded_msg}"
+                    "DeFindex vault {}: submit succeeded",
+                    C::ACTION
                 );
                 // The recorder wrote the pending row before the send; a
                 // reported success writes no further row.
@@ -409,11 +426,9 @@ impl DefindexVaultAdapter {
             }
             Err(e) => {
                 if let Some(writer) = ctx.audit_writer.as_ref() {
-                    let smart_account_redacted =
-                        stellar_agent_core::observability::redact_strkey_first5_last5(from_address);
                     stellar_agent_smart_account::submit::emit_sa_raw_invocation_failure(
                         writer,
-                        &smart_account_redacted,
+                        &from_redacted,
                         &e,
                         1,
                         ctx.chain_id,
@@ -424,168 +439,35 @@ impl DefindexVaultAdapter {
             }
         }
     }
+}
 
-    async fn submit_deposit(
-        &self,
-        deposit_args: &VaultDepositArgs,
-        ctx: &DefiAdapterCtx<'_>,
-        witness: SubmitWitness,
-    ) -> Result<(), DefiAdapterError> {
-        let recorder = require_recorder(ctx)?;
+/// Any simulated subtree other than the deposit's transfers of the vault assets
+/// to the vault is refused before signing.
+fn encode_deposit(
+    args: &VaultDepositArgs,
+    vault: &stellar_xdr::ScAddress,
+    assets: &[WalletAssetStrategySet],
+) -> Result<EncodedCall, DefiAdapterError> {
+    let scvals = encode_vault_deposit_args(args).map_err(|e| encoding_failed(&e))?;
+    let transfers = declared_deposit_transfers(
+        vault,
+        assets
+            .iter()
+            .map(|a| a.address.as_str())
+            .zip(args.amounts_desired.iter().copied()),
+    )?;
+    Ok((DEFINDEX_DEPOSIT_FN, scvals, Some(transfers)))
+}
 
-        // ── Step 1: Structural validation ────────────────────────────────────
-        deposit_args
-            .validate_structure()
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("deposit args invalid at submit: {e}"),
-            })?;
-
-        // ── Step 2: Extract submit context ───────────────────────────────────
-        let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
-        refuse_target(&deposit_args.from_address, ctx)?;
-
-        // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
-        let vault_assets = Self::run_ordered_trust_gate(
-            &deposit_args.vault_address,
-            &deposit_args.from_address,
-            deposit_args.override_upgradable,
-            ctx,
-        )
-        .await?;
-        deposit_args
-            .validate_against_asset_count(vault_assets.len())
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("amounts length mismatch: {e}"),
-            })?;
-
-        tracing::debug!(
-            verb = "vault",
-            action = "deposit",
-            vault_redacted = ctx.pin.redacted_address(),
-            "DeFindex vault: ordered trust gate passed (pin/upgradable/roles/asset-count)"
-        );
-
-        // ── Step 4: Encode vault address and deposit args ────────────────────
-        let vault_sc_addr =
-            contract_strkey_to_sc_address(&deposit_args.vault_address).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("invalid vault_address: invalid address (not a C-strkey): {e}"),
-                }
-            })?;
-
-        let deposit_scvals =
-            encode_vault_deposit_args(deposit_args).map_err(|e| encoding_failed(&e))?;
-
-        let invoke_args =
-            build_invoke_contract_args(&vault_sc_addr, DEFINDEX_DEPOSIT_FN, deposit_scvals)?;
-        let host_function = stellar_xdr::HostFunction::InvokeContract(invoke_args);
-
-        // ── Declared sub-invocations ─────────────────────────────────────────
-        // Any simulated subtree other than the deposit's transfers of the vault
-        // assets to the vault is refused before signing.
-        let declared_transfers = declared_deposit_transfers(
-            &vault_sc_addr,
-            vault_assets
-                .iter()
-                .map(|a| a.address.as_str())
-                .zip(deposit_args.amounts_desired.iter().copied()),
-        )?;
-
-        self.submit_invoke_and_audit(
-            "deposit",
-            "DeFindex vault: submitting deposit via smart-account submit path",
-            "DeFindex vault deposit: submit succeeded",
-            &deposit_args.vault_address,
-            &deposit_args.from_address,
-            host_function,
-            DeclaredSubInvocations::TokenTransfers(&declared_transfers),
-            ctx,
-            signer,
-            network_passphrase,
-            chain_id,
-            timeout,
-            recorder,
-            witness,
-        )
-        .await
-    }
-
-    async fn submit_withdraw(
-        &self,
-        withdraw_args: &VaultWithdrawArgs,
-        ctx: &DefiAdapterCtx<'_>,
-        witness: SubmitWitness,
-    ) -> Result<(), DefiAdapterError> {
-        let recorder = require_recorder(ctx)?;
-
-        // ── Step 1: Structural validation ────────────────────────────────────
-        withdraw_args
-            .validate_structure()
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("withdraw args invalid at submit: {e}"),
-            })?;
-
-        // ── Step 2: Extract submit context ───────────────────────────────────
-        let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
-        refuse_target(&withdraw_args.from_address, ctx)?;
-
-        // ── Steps 3a-3e: Ordered trust gate (fail-closed, in order) ─────────
-        let vault_assets = Self::run_ordered_trust_gate(
-            &withdraw_args.vault_address,
-            &withdraw_args.from_address,
-            withdraw_args.override_upgradable,
-            ctx,
-        )
-        .await?;
-        withdraw_args
-            .validate_against_asset_count(vault_assets.len())
-            .map_err(|e| DefiAdapterError::InvalidArguments {
-                reason: format!("amounts length mismatch: {e}"),
-            })?;
-
-        tracing::debug!(
-            verb = "vault",
-            action = "withdraw",
-            vault_redacted = ctx.pin.redacted_address(),
-            "DeFindex vault: ordered trust gate passed (pin/upgradable/roles/asset-count)"
-        );
-
-        // ── Step 4: Encode vault address and withdraw args ───────────────────
-        let vault_sc_addr =
-            contract_strkey_to_sc_address(&withdraw_args.vault_address).map_err(|e| {
-                DefiAdapterError::InvalidArguments {
-                    reason: format!("invalid vault_address: invalid address (not a C-strkey): {e}"),
-                }
-            })?;
-
-        let withdraw_scvals =
-            encode_vault_withdraw_args(withdraw_args).map_err(|e| encoding_failed(&e))?;
-
-        let invoke_args =
-            build_invoke_contract_args(&vault_sc_addr, DEFINDEX_WITHDRAW_FN, withdraw_scvals)?;
-        let host_function = stellar_xdr::HostFunction::InvokeContract(invoke_args);
-
-        // The withdraw's asset transfers move from the vault to the wallet and
-        // are the vault's to authorize: the wallet signs the `withdraw` call
-        // alone, with no sub-invocations.
-        self.submit_invoke_and_audit(
-            "withdraw",
-            "DeFindex vault: submitting withdraw via smart-account submit path",
-            "DeFindex vault withdraw: submit succeeded",
-            &withdraw_args.vault_address,
-            &withdraw_args.from_address,
-            host_function,
-            DeclaredSubInvocations::None,
-            ctx,
-            signer,
-            network_passphrase,
-            chain_id,
-            timeout,
-            recorder,
-            witness,
-        )
-        .await
-    }
+/// The withdraw's asset transfers move from the vault to the wallet and are the
+/// vault's to authorize: the wallet signs the `withdraw` call alone.
+fn encode_withdraw(
+    args: &VaultWithdrawArgs,
+    _vault: &stellar_xdr::ScAddress,
+    _assets: &[WalletAssetStrategySet],
+) -> Result<EncodedCall, DefiAdapterError> {
+    let scvals = encode_vault_withdraw_args(args).map_err(|e| encoding_failed(&e))?;
+    Ok((DEFINDEX_WITHDRAW_FN, scvals, None))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -604,39 +486,6 @@ fn require_recorder<'a>(
     })
 }
 
-fn extract_submit_ctx<'a>(
-    ctx: &'a DefiAdapterCtx<'_>,
-) -> Result<
-    (
-        &'a (dyn stellar_agent_network::Signer + Send + Sync),
-        &'a str,
-        &'a str,
-        std::time::Duration,
-    ),
-    DefiAdapterError,
-> {
-    let signer = ctx
-        .signer
-        .ok_or_else(|| DefiAdapterError::InvalidArguments {
-            reason: "submit ctx missing signer (use DefiAdapterCtx::new_with_submit_ctx)"
-                .to_owned(),
-        })?;
-    let network_passphrase =
-        ctx.network_passphrase
-            .ok_or_else(|| DefiAdapterError::InvalidArguments {
-                reason: "submit ctx missing network_passphrase".to_owned(),
-            })?;
-    let chain_id = ctx
-        .chain_id
-        .ok_or_else(|| DefiAdapterError::InvalidArguments {
-            reason: "submit ctx missing chain_id".to_owned(),
-        })?;
-    let timeout = ctx
-        .timeout
-        .unwrap_or_else(|| std::time::Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS));
-    Ok((signer, network_passphrase, chain_id, timeout))
-}
-
 /// Refuses an invalid source address, then a mainnet passphrase or endpoint.
 ///
 /// The function sends no request.
@@ -647,6 +496,32 @@ fn refuse_target(from_address: &str, ctx: &DefiAdapterCtx<'_>) -> Result<(), Def
         ctx.primary_rpc.url(),
     )
     .map_err(|_| DefiAdapterError::MainnetWriteForbidden)
+}
+
+/// Refuses what the wallet decides alone about a write: what `preview` refuses
+/// of the target, a chain id that does not belong to the network passphrase,
+/// and a secondary endpoint that cannot witness a signing ledger or whose URL
+/// names a mainnet host.
+///
+/// A mainnet host is known by its URL pattern alone, see [`refuse_mainnet_write`].
+/// The function sends no request. The callers run it before the policy gate and
+/// the inspection, and `submit` repeats it for the context it is given.
+///
+/// # Errors
+///
+/// - [`DefiAdapterError::InvalidArguments`] for an invalid source address or a
+///   chain id of another network.
+/// - [`DefiAdapterError::MainnetWriteForbidden`] for a mainnet passphrase or a
+///   mainnet-pattern endpoint, primary or secondary.
+/// - [`DefiAdapterError::SigningRefusal`] with
+///   `smart_account.ledger_witness_unavailable` for a secondary endpoint that is
+///   absent, malformed, or on the primary's host.
+pub fn refuse_request(
+    from_address: &str,
+    ctx: &DefiAdapterCtx<'_>,
+) -> Result<(), DefiAdapterError> {
+    encode_c_strkey_address(from_address).map_err(|e| encoding_failed(&e))?;
+    stellar_agent_defi::adapter::refuse_request(ctx)
 }
 
 fn encoding_failed(error: &VaultScValError) -> DefiAdapterError {
@@ -721,7 +596,7 @@ mod tests {
     use super::*;
     use crate::abi::{VaultDepositArgs, VaultWithdrawArgs};
     use stellar_agent_defi::pins::DefiContractPin;
-    use stellar_agent_network::StellarRpcClient;
+    use stellar_agent_test_support::second_loopback_host;
 
     /// A deposit declares one transfer per vault asset, to the vault, bounded
     /// by the asset's desired amount, in vault-asset order.
@@ -821,7 +696,7 @@ mod tests {
             edit(&mut args);
             Box::new(args) as Box<dyn Any + Send + Sync>
         };
-        let cases: [Case; 12] = [
+        let cases: [Case; 17] = [
             (deposit(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
             (withdraw(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
             (deposit(|_| {}), TESTNET, "/pubnet", MAINNET),
@@ -867,6 +742,36 @@ mod tests {
                 DEPOSIT,
             ),
             (
+                deposit(|args| args.amounts_desired = vec![0]),
+                TESTNET,
+                "",
+                DEPOSIT,
+            ),
+            (
+                deposit(|args| args.amounts_desired = vec![-1]),
+                TESTNET,
+                "",
+                DEPOSIT,
+            ),
+            (
+                deposit(|args| args.amounts_min = vec![-1]),
+                TESTNET,
+                "",
+                DEPOSIT,
+            ),
+            (
+                withdraw(|args| args.min_amounts_out = vec![-1]),
+                TESTNET,
+                "",
+                WITHDRAW,
+            ),
+            (
+                withdraw(|args| args.withdraw_shares = -1),
+                TESTNET,
+                "",
+                WITHDRAW,
+            ),
+            (
                 withdraw(|args| args.withdraw_shares = 0),
                 TESTNET,
                 "",
@@ -898,7 +803,7 @@ mod tests {
             ctx.submission_recorder =
                 Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
 
-            let adapter = DefindexVaultAdapter::new();
+            let adapter = DefindexVaultAdapter::new(&[]);
             let Ok(GateOutcome::Allow(witness)) = dispatch_gate("vault", "early-refusal") else {
                 panic!("the vault verb is registered")
             };
@@ -912,13 +817,93 @@ mod tests {
             }
             assert_eq!(endpoint.accepted().unwrap(), 0, "no request: {texts:?}");
         }
+
+        // `submit` alone needs a chain id and a secondary endpoint.
+        const CHAIN: &str =
+            "invalid adapter arguments: chain_id does not belong to the network passphrase";
+        let primary = endpoint.https_uri();
+        let other_host = StellarRpcClient::new("https://secondary.example.invalid").unwrap();
+        let same_host = StellarRpcClient::new(&primary).unwrap();
+        let mainnet = format!("{}/pubnet", second_loopback_host(&primary));
+        let mainnet = StellarRpcClient::new(&mainnet).unwrap();
+        let rpc = StellarRpcClient::new(&primary).unwrap();
+        for (chain, secondary, text) in [
+            ("stellar:mainnet", Some(&other_host), CHAIN),
+            ("stellar:other", Some(&other_host), CHAIN),
+            (
+                "stellar:testnet",
+                None,
+                "no secondary RPC endpoint is configured",
+            ),
+            (
+                "stellar:testnet",
+                Some(&same_host),
+                "no secondary RPC endpoint on a host other than the primary's is configured",
+            ),
+            ("stellar:testnet", Some(&mainnet), MAINNET[0]),
+        ] {
+            let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+                &pin,
+                &rpc,
+                Some(&signer),
+                TESTNET,
+                Some(chain),
+                secondary,
+                None,
+            );
+            ctx.submission_recorder =
+                Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
+            let Ok(GateOutcome::Allow(witness)) = dispatch_gate("vault", "early-refusal") else {
+                panic!("the vault verb is registered")
+            };
+            let refusal = DefindexVaultAdapter::new(&[])
+                .submit(&deposit_args(), &ctx, witness)
+                .await
+                .unwrap_err();
+            assert!(refusal.to_string().contains(text), "{refusal}");
+            assert_eq!(endpoint.accepted().unwrap(), 0, "no request: {text}");
+        }
+    }
+
+    /// A silent endpoint holds a read no longer than the timeout, and the timeout
+    /// of a phase is capped.
+    #[tokio::test]
+    async fn the_timeout_bounds_the_reads_and_has_a_cap() {
+        use std::time::Duration;
+        use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
+        use stellar_agent_defi::adapter::phase_timeout;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc =
+            StellarRpcClient::new(&format!("http://{}", silent.local_addr().unwrap())).unwrap();
+        let pin = test_pin();
+        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
+        ctx.timeout = Some(Duration::from_millis(100));
+        let refusal = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::inspection::inspect_vault(&deposit_args(), &ctx),
+        )
+        .await
+        .expect("the call's own timeout ends it")
+        .unwrap_err();
+        assert!(
+            refusal.to_string().contains("during stage \"vault_pin\""),
+            "{refusal}"
+        );
+        for (timeout, bound) in [
+            (None, Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS)),
+            (Some(Duration::from_secs(15)), Duration::from_secs(15)),
+            (Some(Duration::MAX), Duration::from_secs(500)),
+        ] {
+            ctx.timeout = timeout;
+            assert_eq!(phase_timeout(&ctx), bound);
+        }
     }
 
     // ── Verb identity ────────────────────────────────────────────────────────
 
     #[test]
     fn verb_is_vault() {
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         assert_eq!(adapter.verb(), "vault");
     }
 
@@ -926,7 +911,7 @@ mod tests {
 
     #[tokio::test]
     async fn preview_deposit_with_valid_args_succeeds() {
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         let pin = test_pin();
         let rpc = test_rpc();
         let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
@@ -945,7 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn preview_withdraw_with_valid_args_succeeds() {
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         let pin = test_pin();
         let rpc = test_rpc();
         let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
@@ -961,7 +946,7 @@ mod tests {
 
     #[tokio::test]
     async fn preview_wrong_args_type_returns_invalid_arguments() {
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         let pin = test_pin();
         let rpc = test_rpc();
         let ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
@@ -982,7 +967,7 @@ mod tests {
     async fn submit_deposit_without_signer_returns_invalid_arguments() {
         use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         let pin = test_pin();
         let rpc = test_rpc();
         let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
@@ -1011,7 +996,7 @@ mod tests {
     async fn submit_wrong_args_type_drops_witness_and_returns_error() {
         use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 
-        let adapter = DefindexVaultAdapter::new();
+        let adapter = DefindexVaultAdapter::new(&[]);
         let pin = test_pin();
         let rpc = test_rpc();
         let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);

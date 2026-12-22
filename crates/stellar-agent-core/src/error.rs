@@ -2581,11 +2581,9 @@ pub enum FeeSource {
         /// Surface argument name (for example `"fee"`).
         argument: &'static str,
     },
-    /// The profile's `classic_fee_per_op_stroops`, or the wallet default when
-    /// the profile sets none.
+    /// The profile's `classic_fee_per_op_stroops`.
     ProfileDefault,
-    /// The command's built-in default, used when no fee is given; it does
-    /// not read the profile's fee.
+    /// The built-in default when no profile fee applies.
     CommandDefault,
     /// Decoded from a presented or staged envelope.
     Envelope,

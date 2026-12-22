@@ -20,10 +20,8 @@ pub use crate::amount::STROOPS_PER_XLM;
 /// is currently fixed at 0.5 XLM = 5_000_000 stroops; the Stellar Foundation
 /// can adjust it via a ledger upgrade (Protocol 19+).
 ///
-/// Every Stellar account has an implicit minimum reserve of
-/// `(2 + subentry_count) * BASE_RESERVE_STROOPS` stroops that is not spendable.
-/// The available native balance for transfers and fees is
-/// `balance - (2 + subentry_count) * BASE_RESERVE_STROOPS`.
+/// The minimum reserve is `(2 + subentry_count + num_sponsoring - num_sponsored) * BASE_RESERVE_STROOPS`.
+/// Spendable XLM excludes this reserve and selling liabilities.
 ///
 pub const BASE_RESERVE_STROOPS: i64 = 5_000_000;
 
@@ -36,8 +34,7 @@ pub const POOL_SHARE_TRUSTLINE_SUBENTRIES: i64 = 2;
 ///
 /// The Stellar protocol minimum base fee per operation is 100 stroops per
 /// [CAP-0005](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0005.md).
-/// Classic single-operation transactions (CreateAccount, Payment) submit with
-/// this exact fee at normal network load.
+/// Classic operations use this fallback when no explicit or profile fee applies.
 ///
 /// The type is `u32` because the XDR `Transaction::fee` field is `Uint32`;
 /// sub-stroop precision is not representable in the Stellar protocol.

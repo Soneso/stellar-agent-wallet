@@ -32,8 +32,7 @@ use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
-    BASE_RESERVE_STROOPS, BalanceView, ClassicOpBuilder, policy_state::FloorSource,
-    submit::SubmissionResult,
+    ClassicOpBuilder, policy_state::FloorSource, submit::SubmissionResult,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -605,26 +604,8 @@ impl WalletServer {
 
         // Claiming credits the account; only the fee is debited. The
         // affordability check is therefore fee-only.
-        let native_balance_stroops = account_view
-            .balances
-            .first()
-            .filter(|b| b.asset.asset_type == stellar_agent_network::AssetType::Native)
-            .map(BalanceView::balance_stroops)
-            .transpose()
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("balance_parse_error: {e}"), None)
-            })?
-            .unwrap_or(0_i64);
-        let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-        let available_native = native_balance_stroops.saturating_sub(source_reserves);
-        if available_native < fee_stroops {
-            return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                stellar_agent_core::LedgerError::InsufficientBalance {
-                    asset: "XLM".to_owned(),
-                    have: available_native.to_string(),
-                    need: fee_stroops.to_string(),
-                },
-            )));
+        if let Err(err) = account_view.check_native_spendable(fee_stroops) {
+            return Ok(ledger_err_result(&err));
         }
 
         // ── Build the unsigned envelope ───────────────────────────────────────

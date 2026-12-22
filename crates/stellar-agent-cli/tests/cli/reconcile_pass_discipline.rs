@@ -28,7 +28,7 @@
 /// `pay` and `claim` carry three pipelines each (the full one,
 /// `--submit-only` and the mainnet one), and `trustline` and sponsored
 /// `accounts create` two each (the full one and the mainnet one), which the
-/// occurrence count covers. `vault` deposit and withdraw share one pipeline.
+/// occurrence count covers. `trade` and both vault calls share the DeFi gate.
 const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
     ("pay", include_str!("../../src/commands/pay.rs"), 3),
     ("claim", include_str!("../../src/commands/claim.rs"), 3),
@@ -42,8 +42,6 @@ const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
         include_str!("../../src/commands/accounts/create.rs"),
         2,
     ),
-    ("trade", include_str!("../../src/commands/trade.rs"), 1),
-    ("vault", include_str!("../../src/commands/vault.rs"), 1),
     (
         "smart-account execute",
         include_str!("../../src/commands/smart_account/execute.rs"),
@@ -66,6 +64,22 @@ const PASS_CALL: &str = "reconcile_open_reservations(";
 
 #[test]
 fn every_value_verb_runs_the_bounded_reconciliation_pass() {
+    for caller in [
+        include_str!("../../src/commands/trade.rs"),
+        include_str!("../../src/commands/vault.rs"),
+    ] {
+        assert!(caller.contains("operation.evaluate("));
+    }
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        "submission_record.rs",
+        include_str!("../../src/commands/submission_record.rs"),
+        "pub(super) async fn evaluate(",
+        &[
+            PASS_CALL,
+            "observe_intents(",
+            "evaluate_value_moving_policy_with_value(",
+        ],
+    );
     let mut missing: Vec<String> = Vec::new();
     for (verb, source, expected) in VALUE_VERB_SOURCES {
         // The Windows checkout is CRLF; the scan counts occurrences, so the

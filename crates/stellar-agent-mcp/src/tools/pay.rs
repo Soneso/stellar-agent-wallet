@@ -31,8 +31,8 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
-    Asset, BASE_RESERVE_STROOPS, ClassicOpBuilder, fetch_account, parse_memo_fields,
-    policy_state::FloorSource, sep29::check_memo_required, submit::SubmissionResult,
+    Asset, ClassicOpBuilder, fetch_account, parse_memo_fields, policy_state::FloorSource,
+    sep29::check_memo_required, submit::SubmissionResult,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1278,14 +1278,12 @@ impl WalletServer {
     /// - Multiple memo variants are provided simultaneously.
     /// - The SEP-29 check fails (`validation.memo_required`).
     /// - The source account cannot be fetched (not found or RPC error).
-    /// - For native XLM payments: the source account's available native balance
-    ///   (`balance - (2 + subentry_count) * base_reserve`) is below
-    ///   `amount + fee` (`ledger.insufficient_balance`).  The check uses the
-    ///   full subentry-aware available balance formula.
+    /// - For native payments, XLM after selling liabilities and the reserve
+    ///   adjusted for sponsorship falls below `amount + fee` (`ledger.insufficient_balance`).
     /// - For non-native asset payments: the source account's XLM available
     ///   balance is below `fee` (`ledger.insufficient_balance` with
     ///   `asset = "XLM"`), OR the source account has no trustline for the
-    ///   asset (`ledger.trustline_missing`), OR the trustline balance is below
+    ///   asset (`ledger.trustline_missing`), or the trustline balance after selling liabilities is below
     ///   `amount` (`ledger.insufficient_balance` with `asset = <code>`).
     /// - `NonceMint::mint` fails (keyring unavailable, TTL out of range, etc.).
     ///
@@ -1579,10 +1577,8 @@ impl WalletServer {
 
         // ── Unified native/non-native pre-flight ─────────────────────────────
         //
-        // Native path: available = balance - source_reserves; required = amount + fee.
-        // Non-native path: check XLM fee affordability first, then trustline
-        // existence + trustline balance ≥ amount.  Both paths use the full
-        // subentry-aware available balance formula.
+        // Issued payments require spendable XLM for the fee and spendable
+        // credit for the amount. Native payments require both in XLM.
         let credit_code = match &asset {
             Asset::Native => None,
             Asset::Credit { code, .. } => Some(code.clone()),
@@ -1601,18 +1597,8 @@ impl WalletServer {
             // Step 1: check XLM fee affordability.  Fees are always paid in XLM
             // regardless of the payment asset; if the source cannot afford the fee
             // the transaction will fail on-chain anyway, so it surfaces early as an XLM error.
-            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-            // saturating_sub: under-reserved accounts yield available_native = 0,
-            // which correctly surfaces as InsufficientBalance (XLM fee).
-            let available_native = native_balance_stroops.saturating_sub(source_reserves);
-            if available_native < fee_stroops {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: available_native.to_string(),
-                        need: fee_stroops.to_string(),
-                    },
-                )));
+            if let Err(err) = account_view.check_native_spendable(fee_stroops) {
+                return Ok(ledger_err_result(&err));
             }
 
             // Step 2: trustline existence + balance check.
@@ -1630,38 +1616,15 @@ impl WalletServer {
             }
 
             // Trustline is present; check balance.
-            let trustline_balance_stroops =
-                account_view.balances[1].balance_stroops().map_err(|e| {
-                    rmcp::ErrorData::internal_error(format!("balance_parse_error: {e}"), None)
-                })?;
-
-            if trustline_balance_stroops < amount_stroops_i64 {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: asset_code,
-                        have: trustline_balance_stroops.to_string(),
-                        need: amount_stroops_i64.to_string(),
-                    },
-                )));
+            if let Err(err) = account_view.balances[1].check_spendable(0, amount_stroops_i64) {
+                return Ok(ledger_err_result(&err));
             }
         } else {
-            // Native XLM payment: full subentry-aware balance check.
-            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-            // saturating_sub: under-reserved accounts yield available = 0, which
-            // fails the available < required check as InsufficientBalance, not
-            // internal_error.
-            let available = native_balance_stroops.saturating_sub(source_reserves);
             let required = amount_stroops_i64.checked_add(fee_stroops).ok_or_else(|| {
                 rmcp::ErrorData::internal_error("internal_error: amount + fee overflow i64", None)
             })?;
-            if available < required {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: available.to_string(),
-                        need: required.to_string(),
-                    },
-                )));
+            if let Err(err) = account_view.check_native_spendable(required) {
+                return Ok(ledger_err_result(&err));
             }
         }
 

@@ -1,0 +1,1 @@
+- `stellar_dex_trade` now reports the effective Unix timestamp in `preview.deadline` when the caller omits it. The wallet sets the default 300 seconds ahead after settling open reservations.

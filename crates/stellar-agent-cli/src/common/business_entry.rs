@@ -19,7 +19,7 @@ use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::receipt::PaymentDestinations;
 use stellar_agent_network::cross_check::ClassicInputs;
-use stellar_agent_network::fees::ClassicFeeChoice;
+use stellar_agent_network::fees::{ClassicFeeChoice, classic_fee_source, default_classic_fee};
 use stellar_agent_network::operation_entry::{
     self, ClassicEntry, IdentityFacts, IntentBaseFacts, OpenedEntry, Preparation,
 };
@@ -76,30 +76,32 @@ pub(crate) struct ClassicOperation {
 }
 
 impl ClassicOperation {
-    /// The envelope witnessed before binding: an envelope slot keeps its stored
-    /// transaction; canonical and fresh operations use the current build.
-    pub(crate) fn witness_envelope<'a>(&'a self, built: &'a str) -> &'a str {
+    /// Only envelope records keep their transaction for the witness and signing.
+    pub(crate) fn stored_envelope(&self) -> Option<&str> {
         self.resume
             .as_ref()
             .filter(|handle| handle.intent().kind() == SlotKind::Envelope)
             .and_then(OperationHandle::envelope_xdr)
-            .unwrap_or(built)
     }
 
-    /// The total fee shared by claim policy, cap and witness selection.
-    pub(crate) fn selected_fee(&self, built: &str) -> Result<u32, WalletError> {
-        operation_entry::envelope_facts(self.witness_envelope(built))
-            .map(|facts| facts.total_fee_stroops)
-    }
-
-    /// The envelope the policy evaluates: a waiting record's stored
-    /// envelope, otherwise `built`, the envelope the run just built.
-    pub(crate) fn candidate(&self, built: &str) -> String {
-        self.resume
-            .as_ref()
-            .and_then(OperationHandle::envelope_xdr)
-            .unwrap_or(built)
-            .to_owned()
+    /// The fee and its source for policy and the cap before confirmation.
+    /// Each classic verb builds one operation, so the total is also the per-op fee.
+    pub(crate) fn selected_fee(
+        &self,
+        built: &str,
+        profile: &Profile,
+    ) -> Result<(u32, FeeSource), WalletError> {
+        let (envelope, source) = match self.stored_envelope() {
+            Some(stored) => (stored, FeeSource::Envelope),
+            None => (
+                built,
+                classic_fee_source(self.base.fee_choice, default_classic_fee(profile).1),
+            ),
+        };
+        Ok((
+            operation_entry::envelope_facts(envelope)?.total_fee_stroops,
+            source,
+        ))
     }
 }
 
@@ -700,7 +702,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(legacy.candidate(&other), envelope);
+        assert_eq!(legacy.stored_envelope(), Some(envelope.as_str()));
         let BoundEnvelope::Sign(legacy) = bind(
             legacy,
             OperationTool::CliPay,

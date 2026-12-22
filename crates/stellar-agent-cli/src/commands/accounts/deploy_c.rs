@@ -34,21 +34,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::common::network::deployment_fee;
 use clap::{ArgGroup, Args};
 use rand_core::{OsRng, RngCore};
-use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::keyring::init_platform_keyring_store;
-use stellar_agent_network::{
-    StellarRpcClient, parse_classic_fee_choice, resolve_classic_fee_selection,
-};
 use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::deployment::{
-    DeploymentArgs, DeploymentResult, ResolvedFeePerOp, deploy_smart_account,
+    DeploymentArgs, DeploymentResult, deploy_smart_account,
 };
 use stellar_agent_smart_account::managers::credentials::{
     CredentialsManager, webauthn_signer_key_data,
@@ -232,7 +229,7 @@ pub(super) struct DeployCArgs {
     /// - `<integer>` — use that value as the explicit per-op fee in stroops.
     /// - `auto` — fetch `getFeeStats` and use the p95 percentile.
     /// - `auto:p50` / `auto:p75` / `auto:p95` / `auto:p99` — explicit percentile.
-    /// - absent — use the profile default (100 stroops; Soroban resource fees
+    /// - absent uses the built-in default (100 stroops; Soroban resource fees
     ///   are set by simulation and are additional to this base).
     ///
     /// The base fee is applied before simulation. `prepare_transaction` adds the
@@ -395,47 +392,11 @@ where
 
     let passphrase = context.network_passphrase();
 
-    // Resolve the fee via ClassicFeeChoice. For dry-run mode we skip the RPC call
-    // (no network access) and fall back to the profile default.
-    let resolved_fee = if args.dry_run {
-        // dry-run: no network access; fee resolution skipped.
-        ResolvedFeePerOp {
-            stroops: DEFAULT_CLASSIC_FEE_STROOPS,
-            percentile_label: "profile_default".to_owned(),
-        }
-    } else {
-        let fee_choice = match parse_classic_fee_choice(args.fee.as_deref()) {
-            Ok(c) => c,
-            Err(e) => {
-                let envelope = Envelope::<()>::err(&e);
-                print_error(&envelope, args.output);
-                return 1;
-            }
-        };
-
-        // Only construct the RPC client when needed (non-dry-run). This avoids an
-        // unnecessary network dependency in dry-run mode.
-        let fee_client = match StellarRpcClient::new(&context.rpc_url) {
-            Ok(c) => c,
-            Err(e) => {
-                let envelope = Envelope::<()>::err(&e);
-                print_error(&envelope, args.output);
-                return 1;
-            }
-        };
-
-        match resolve_classic_fee_selection(&fee_client, DEFAULT_CLASSIC_FEE_STROOPS, fee_choice)
-            .await
-        {
-            Ok(sel) => ResolvedFeePerOp {
-                stroops: sel.per_op_stroops,
-                percentile_label: sel.selected_fee_percentile,
-            },
-            Err(e) => {
-                let envelope = Envelope::<()>::err(&e);
-                print_error(&envelope, args.output);
-                return 1;
-            }
+    let resolved_fee = match deployment_fee(&context, args.fee.as_deref(), args.dry_run).await {
+        Ok(fee) => fee,
+        Err(e) => {
+            print_error(&Envelope::<()>::err(&e), args.output);
+            return 1;
         }
     };
 

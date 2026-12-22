@@ -4,7 +4,7 @@
 //! another recipient before anything is signed.
 //!
 //! The mocked endpoint answers the whole adapter flow: the vault WASM pin
-//! read, the upgradable-flag, role and asset reads from the vault instance,
+//! read, the read of the flag, the roles and the assets of the vault instance,
 //! the wallet's authorized simulation, the signed re-simulation and the send.
 
 #![allow(
@@ -20,17 +20,20 @@ use std::time::Duration;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_defi::pins::DefiContractPin;
-use stellar_agent_defindex::abi::{VaultDepositArgs, VaultWithdrawArgs};
+use stellar_agent_defindex::abi::{VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet};
 use stellar_agent_defindex::adapter::DefindexVaultAdapter;
+use stellar_agent_defindex::inspection::VaultInspection;
 use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
+use stellar_agent_defindex::roles::{VaultManagementMode, read_vault_roles};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_test_support::auth_tree_rpc::{AuthTreeEndpoint, AuthTreeRpc};
 use stellar_agent_test_support::second_loopback_host;
 use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, account_id_for_seed};
+use stellar_agent_test_support::xdr_fixtures::defindex_vault_storage;
 use stellar_xdr::{
     ContractExecutable, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs,
-    OperationBody, ScAddress, ScContractInstance, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec,
+    OperationBody, ScAddress, ScContractInstance, ScMap, ScSymbol, ScVal,
     SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
     TransactionEnvelope,
 };
@@ -69,48 +72,26 @@ fn attacker() -> ScAddress {
     contract(0xAA)
 }
 
-fn symbol(name: &str) -> ScVal {
-    ScVal::Symbol(ScSymbol(name.try_into().unwrap()))
-}
-
-fn vec_val(items: Vec<ScVal>) -> ScVal {
-    ScVal::Vec(Some(ScVec(items.try_into().unwrap())))
-}
-
-fn map_entry(key: ScVal, val: ScVal) -> ScMapEntry {
-    ScMapEntry { key, val }
-}
-
-/// The storage entry of the vault asset at `index`, with no strategies.
-fn asset_entry(index: u32, asset: ScAddress) -> ScMapEntry {
-    map_entry(
-        vec_val(vec![symbol("AssetStrategySet"), ScVal::U32(index)]),
-        ScVal::Map(Some(ScMap(
-            vec![
-                map_entry(symbol("address"), ScVal::Address(asset)),
-                map_entry(symbol("strategies"), vec_val(vec![])),
-            ]
-            .try_into()
-            .unwrap(),
-        ))),
-    )
-}
-
-/// The vault instance: the pinned WASM, not upgradable, one asset with no
-/// strategies.
-fn vault_instance() -> ScContractInstance {
+/// The vault instance: the pinned WASM and `assets` without strategies. `None`
+/// leaves the upgradable flag out.
+fn vault_instance(upgradable: Option<bool>, assets: &[ScAddress]) -> ScContractInstance {
+    let assets: Vec<String> = assets.iter().map(strkey).collect();
+    let assets: Vec<(&str, &[&str])> = assets.iter().map(|a| (a.as_str(), &[][..])).collect();
     ScContractInstance {
         executable: ContractExecutable::Wasm(Hash(DEFINDEX_VAULT_WASM_HASH)),
-        storage: Some(ScMap(
-            vec![
-                map_entry(vec_val(vec![symbol("Upgradable")]), ScVal::Bool(false)),
-                map_entry(vec_val(vec![symbol("TotalAssets")]), ScVal::U32(1)),
-                asset_entry(0, asset()),
-            ]
-            .try_into()
-            .unwrap(),
-        )),
+        storage: Some(defindex_vault_storage(upgradable, &assets)),
     }
+}
+
+/// The assets the caller's inspection returned.
+fn previewed(assets: &[ScAddress]) -> Vec<WalletAssetStrategySet> {
+    assets
+        .iter()
+        .map(|asset| WalletAssetStrategySet {
+            address: strkey(asset),
+            strategies: Vec::new(),
+        })
+        .collect()
 }
 
 #[allow(
@@ -205,9 +186,11 @@ impl Outcome {
 
 /// Runs the vault adapter's deposit submit against an endpoint that reports
 /// `instance` for the vault and whose authorized simulation of the deposit
-/// carries `transfer` under it.
+/// carries `transfer` under it. The caller's inspection saw the assets `seen`.
 async fn deposit(
     instance: ScContractInstance,
+    seen: &[ScAddress],
+    override_upgradable: bool,
     transfer: impl Fn() -> SorobanAuthorizedInvocation + Send + Sync + 'static,
 ) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
@@ -247,13 +230,14 @@ async fn deposit(
         Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
     let args = VaultDepositArgs {
         vault_address: strkey(&vault()),
-        amounts_desired: vec![DESIRED],
-        amounts_min: vec![DESIRED - 1_000],
+        amounts_desired: vec![DESIRED; seen.len().max(1)],
+        amounts_min: vec![DESIRED - 1_000; seen.len().max(1)],
         from_address: strkey(&wallet()),
         invest: false,
-        override_upgradable: false,
+        override_upgradable,
     };
-    let adapter = DefindexVaultAdapter::new();
+    let assets = previewed(seen);
+    let adapter = DefindexVaultAdapter::new(&assets);
     let Ok(GateOutcome::Allow(witness)) = dispatch_gate(adapter.verb(), "deposit-signed-tree")
     else {
         panic!("the vault verb is registered")
@@ -274,7 +258,13 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let outcome = deposit(vault_instance(), || transfer(vault(), DESIRED)).await;
+    let outcome = deposit(
+        vault_instance(Some(false), &[asset()]),
+        &[asset()],
+        false,
+        || transfer(vault(), DESIRED),
+    )
+    .await;
 
     assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     assert!(outcome.signs > 0, "the wallet signs");
@@ -294,7 +284,13 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
 
 #[tokio::test]
 async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
-    let outcome = deposit(vault_instance(), || transfer(vault(), DESIRED + 1)).await;
+    let outcome = deposit(
+        vault_instance(Some(false), &[asset()]),
+        &[asset()],
+        false,
+        || transfer(vault(), DESIRED + 1),
+    )
+    .await;
 
     let reason = outcome.refused_before_signing();
     assert!(reason.contains("exceed the declared bound"), "{reason}");
@@ -302,62 +298,86 @@ async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
 
 #[tokio::test]
 async fn a_transfer_to_another_recipient_is_refused_before_signing() {
-    let outcome = deposit(vault_instance(), || transfer(attacker(), DESIRED)).await;
+    let outcome = deposit(
+        vault_instance(Some(false), &[asset()]),
+        &[asset()],
+        false,
+        || transfer(attacker(), DESIRED),
+    )
+    .await;
 
     let reason = outcome.refused_before_signing();
     assert!(reason.contains("to an undeclared recipient"), "{reason}");
 }
 
 /// Each submission reads the vault again: one that changed its code, became
-/// upgradable or gained an asset after the caller's preview is refused before
-/// anything is simulated or signed.
+/// upgradable, gained an asset, or reports other assets or another order after the
+/// caller's preview is refused before anything is simulated or signed.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let mut replaced = vault_instance();
-    replaced.executable = ContractExecutable::Wasm(Hash([0xEE; 32]));
-    let with_storage = |edit: fn(&mut Vec<ScMapEntry>)| {
-        let mut instance = vault_instance();
-        instance.storage = instance.storage.map(|ScMap(entries)| {
-            let mut entries = entries.into_vec();
-            edit(&mut entries);
-            ScMap(entries.try_into().unwrap())
-        });
-        instance
+    let other = || contract(0x71);
+    let changed = |reported: &[ScAddress]| {
+        let reported: Vec<String> = reported.iter().map(strkey).collect();
+        format!(
+            "invalid adapter arguments: the assets of the vault changed since the preview; \
+             the primary endpoint now reports, in order: {}",
+            reported.join(", ")
+        )
     };
-    let upgradable = with_storage(|entries| entries[0].val = ScVal::Bool(true));
-    let two_assets = with_storage(|entries| {
-        entries[1].val = ScVal::U32(2);
-        entries.push(asset_entry(1, contract(0x71)));
-    });
-    for (instance, text) in [
+    let mut replaced = vault_instance(Some(false), &[asset()]);
+    replaced.executable = ContractExecutable::Wasm(Hash([0xEE; 32]));
+    for (seen, instance, text) in [
         (
+            vec![asset()],
             replaced,
-            "adapter pin verification failed: vault WASM pin-verify failed: ",
+            "adapter pin verification failed: vault WASM pin-verify failed: ".to_owned(),
         ),
         (
-            upgradable,
-            "invalid adapter arguments: vault.upgradable_refused: ",
+            vec![asset()],
+            // An absent flag reads as upgradable.
+            vault_instance(None, &[asset()]),
+            "invalid adapter arguments: vault.upgradable_refused: ".to_owned(),
         ),
         (
-            two_assets,
-            "invalid adapter arguments: amounts length mismatch: ",
+            vec![asset()],
+            vault_instance(Some(false), &[asset(), other()]),
+            "invalid adapter arguments: amounts length mismatch: ".to_owned(),
+        ),
+        (
+            vec![asset()],
+            vault_instance(Some(false), &[other()]),
+            changed(&[other()]),
+        ),
+        (
+            vec![asset(), other()],
+            vault_instance(Some(false), &[other(), asset()]),
+            changed(&[other(), asset()]),
+        ),
+        // A caller that passes no previewed assets.
+        (
+            vec![],
+            vault_instance(Some(false), &[asset()]),
+            changed(&[asset()]),
         ),
     ] {
         for (verb, outcome) in [
             (
                 "deposit",
-                deposit(instance.clone(), || transfer(vault(), DESIRED)).await,
+                deposit(instance.clone(), &seen, false, || {
+                    transfer(vault(), DESIRED)
+                })
+                .await,
             ),
-            ("withdraw", withdraw(instance).await),
+            ("withdraw", withdraw(instance, &seen).await),
         ] {
             let Err(refusal) = outcome.result.map_err(|e| e.to_string()) else {
                 panic!("a changed vault must refuse the {verb}: {text}")
             };
-            assert!(refusal.starts_with(text), "{verb}: {refusal}");
+            assert!(refusal.starts_with(&text), "{verb}: {refusal}");
             assert_eq!(outcome.signs, 0, "{verb}: nothing is signed");
             assert_eq!(
                 outcome.endpoint.simulations(),
@@ -368,9 +388,49 @@ async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
     }
 }
 
+/// An accepted override is logged once per call: by the submission, not by the
+/// refusal the callers run before it.
+#[test]
+#[serial_test::serial]
+fn an_accepted_override_is_logged_once() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let upgradable = vault_instance(Some(true), &[asset()]);
+    let caller = VaultWithdrawArgs {
+        vault_address: strkey(&vault()),
+        withdraw_shares: DESIRED,
+        min_amounts_out: vec![0],
+        from_address: strkey(&wallet()),
+        override_upgradable: true,
+    };
+    let inspection = VaultInspection {
+        is_upgradable: true,
+        roles: read_vault_roles(&ScMap::default()).unwrap(),
+        management_mode: VaultManagementMode::NotManager,
+        assets: Vec::new(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logs = stellar_agent_test_support::with_captured_logs(|| {
+        assert!(inspection.refuse_upgradable(&caller).is_ok());
+        let outcome = rt.block_on(deposit(upgradable, &[asset()], true, || {
+            transfer(vault(), DESIRED)
+        }));
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    });
+    assert_eq!(
+        logs.matches("vault.upgradable_override").count(),
+        1,
+        "{logs}"
+    );
+}
+
 /// Runs the vault adapter's withdraw submit against an endpoint that reports
-/// `instance` for the vault.
-async fn withdraw(instance: ScContractInstance) -> Outcome {
+/// `instance` for the vault. The caller's inspection saw the assets `seen`.
+async fn withdraw(instance: ScContractInstance, seen: &[ScAddress]) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
     KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
     let endpoint = AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
@@ -413,11 +473,12 @@ async fn withdraw(instance: ScContractInstance) -> Outcome {
     let args = VaultWithdrawArgs {
         vault_address: strkey(&vault()),
         withdraw_shares: DESIRED,
-        min_amounts_out: vec![DESIRED - 1_000],
+        min_amounts_out: vec![DESIRED - 1_000; seen.len().max(1)],
         from_address: strkey(&wallet()),
         override_upgradable: false,
     };
-    let adapter = DefindexVaultAdapter::new();
+    let assets = previewed(seen);
+    let adapter = DefindexVaultAdapter::new(&assets);
     let Ok(GateOutcome::Allow(witness)) = dispatch_gate(adapter.verb(), "withdraw-signed-tree")
     else {
         panic!("the vault verb is registered")
@@ -444,7 +505,12 @@ fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
         .unwrap();
 
     let deposit_logs = stellar_agent_test_support::with_captured_logs(|| {
-        let outcome = rt.block_on(deposit(vault_instance(), || transfer(vault(), DESIRED)));
+        let outcome = rt.block_on(deposit(
+            vault_instance(Some(false), &[asset()]),
+            &[asset()],
+            false,
+            || transfer(vault(), DESIRED),
+        ));
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     });
     assert!(
@@ -461,7 +527,10 @@ fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
     );
 
     let withdraw_logs = stellar_agent_test_support::with_captured_logs(|| {
-        let outcome = rt.block_on(withdraw(vault_instance()));
+        let outcome = rt.block_on(withdraw(
+            vault_instance(Some(false), &[asset()]),
+            &[asset()],
+        ));
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     });
     assert!(

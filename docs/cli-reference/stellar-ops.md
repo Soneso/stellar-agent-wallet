@@ -150,10 +150,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
   An integer from 0 through 4294967295 sets an explicit stroop value.
   `auto` selects p95 from `getFeeStats`.
   `auto:pNN` selects `p10` through `p90` in steps of ten,
-  `p95`, or `p99`. When absent, `pay`, `claim`, `accounts create`, and
-  `accounts deploy-c` use the command default of 100 stroops and do not read
-  the profile fee. `trustline` uses the profile's `classic_fee_per_op_stroops`,
-  else 100. For each `accounts deploy-c` upload or deployment transaction,
+  `p95`, or `p99`. Without `--fee`, `pay`, `claim`, sponsored `accounts create`, and `trustline` use the profile's `classic_fee_per_op_stroops`, then 100 stroops. Contract deployments and `smart-account multicall` default to 100 stroops. For each `accounts deploy-c` upload or deployment transaction,
   simulation adds a Soroban resource fee to the selected base fee: 100 stroops when `--fee` is absent.
 
 Every command prints one JSON envelope on stdout by default and exits `0` on success, `1` on any error.
@@ -200,7 +197,7 @@ Argument groups (enforced by the parser):
 | `--fund-with-friendbot` | Fund the account via Friendbot (testnet only) | one of the mode group | `false` |
 | `--friendbot-url <URL>` | Friendbot endpoint URL (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | optional | `https://friendbot.stellar.org` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
-| `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | command default (100) |
+| `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
 | `--business-id <ID>` | Business id naming the operation; echoed on success on mainnet and testnet, including Friendbot mode on testnet | mainnet | none |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout (sponsored mode) | optional | profile `submit_timeout_seconds`, else `60` |
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
@@ -209,8 +206,7 @@ Argument groups (enforced by the parser):
 The sponsor's public key must match the signer. A mismatch fails before submission.
 
 Sponsored creation checks its selected fee against
-`classic_max_fee_per_op_stroops` before the witness. The default is the command's
-100 stroops; an explicit or automatic fee keeps its own source in a cap refusal.
+`classic_max_fee_per_op_stroops` before the witness. A cap refusal names the fee source.
 One sponsor observation on the primary feeds the witness and envelope
 sequence. Policy uses it unless a matched balance floor requires another
 observed sponsor read with retained reservations.
@@ -273,7 +269,7 @@ Argument groups (enforced by the parser):
 | `--profile <NAME>` | Profile supplying the chain and endpoints; the explicit flag also opens the audit writer | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--rpc-url <URL>` | Standard-testnet RPC override | optional | profile endpoint |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee; see [Shared flags](#shared-flags) | optional | command default (100) |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee; see [Shared flags](#shared-flags) | optional | 100 stroops |
 | `--timeout-seconds <SECONDS>` | Submission timeout | optional | `60` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 | `--dry-run` | Derive the C-strkey only; no signing, no RPC | optional | `false` |
@@ -332,8 +328,8 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
 - Fee cap: After the policy gate, every stage checks the per-operation fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`. The full pipeline and
   `--build-only` check the fee they selected: auto-selected with `--fee
-  auto[:pNN]`, explicit with `--fee <STROOPS>`, otherwise the command's default
-  of 100. `--sign-only` and `--submit-only` check the fee of the envelope they
+  auto[:pNN]`, explicit with `--fee <STROOPS>`, otherwise the profile's
+  `classic_fee_per_op_stroops` or 100 when unset. `--sign-only` and `--submit-only` check the fee of the envelope they
   decoded. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`, and
   the message names the fee's source and the remedy. A protected profile reaches
   this check only in the full pipeline. Without the required cap it refuses with
@@ -416,7 +412,7 @@ Argument groups (enforced by the parser):
 | `--build-only` | Emit the unsigned envelope XDR and exit | stage group | `false` |
 | `--sign-only <BASE64_XDR>` | Sign the given XDR, emit signed XDR | stage group | none |
 | `--submit-only <BASE64_XDR>` | Submit the given signed XDR | stage group | none |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | command default (100 stroops) |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
@@ -534,7 +530,7 @@ included: the balance was already claimed, or the id is wrong.
 | `--build-only` | Emit the unsigned envelope XDR and exit | stage group | `false` |
 | `--sign-only <BASE64_XDR>` | Sign the given XDR, emit signed XDR | stage group | none |
 | `--submit-only <BASE64_XDR>` | Submit the given signed XDR | stage group | none |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | command default (100 stroops) |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
@@ -614,7 +610,7 @@ so the policy counts the fee. The fee cap applies after the preview gate on
 testnet and before the audit pre-flight on mainnet. After the gate proceeds,
 the command obtains an unvalued witness of the source and issuer flags before
 loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
-unset. Cap refusals identify that profile default.
+unset. Cap refusals distinguish the profile fee from the built-in default.
 Only an absent issuer produces `trustline.gate_refused`; other issuer read
 errors retain their own codes and scrubbed messages.
 The JSON result includes `cross_check`; the pending row carries a passed
@@ -626,7 +622,7 @@ witness.
 | `--asset <ASSET>` | `USDC` (bare, pin table), `CODE:ISSUER`, or a `C...` SAC address (deferred) | yes | none |
 | `--limit-stroops <I64>` | Explicit trustline limit; `0` removes the trustline | optional | unlimited (`i64::MAX`) |
 | `--profile <NAME>` | Profile to load | optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops` |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions). A replay prints JSON. | mainnet | none |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
 
@@ -992,8 +988,7 @@ the confirmation the CLI verbs `pay`, `claim`, `trustline` and sponsored
 `accounts create` rebuild the envelope from that intent with the account's
 current sequence, the fee the verb's `--fee` choice gives now, a new deadline,
 and a fresh oracle check, so a slow confirmation does not stale the
-transaction. Without `--fee`, `pay`, `claim`, and `accounts create` take 100
-stroops per operation, and `trustline` takes the profile's
+transaction. Without `--fee`, all four use the profile's current
 `classic_fee_per_op_stroops`, else 100. A rebuilt fee above the intent's fee
 bound or the current cap refuses with `fees.percentile_exceeds_cap` before any
 signature. Run the command again under the same `--business-id` once the fee

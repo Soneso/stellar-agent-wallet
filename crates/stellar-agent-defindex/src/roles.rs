@@ -2,8 +2,7 @@
 //!
 //! # What this module does
 //!
-//! Provides [`read_vault_roles`] (step 3 of the ordered trust gate), which
-//! reads all four role addresses from the vault's instance storage and
+//! Provides [`read_vault_roles`], which reads all four role addresses from the vault's instance storage and
 //! constructs a [`VaultRolesSnapshot`].
 //!
 //! # Role data keys
@@ -37,13 +36,9 @@
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::scval::scval_variant_name;
-use stellar_agent_network::StellarRpcClient;
-use stellar_xdr::ScVal;
+use stellar_xdr::{ScMap, ScVal};
 
-use crate::storage::{
-    VaultStorageFetchError, build_unit_variant_scval_key, fetch_vault_instance_storage,
-    sc_address_to_strkey,
-};
+use crate::storage::{VaultStorageFetchError, build_unit_variant_scval_key, sc_address_to_strkey};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VaultRolesSnapshot
@@ -153,36 +148,18 @@ impl VaultRolesSnapshot {
 
 /// Reads all four vault role addresses from the vault's instance storage.
 ///
-/// This is **step 3** of the ordered trust gate.  Called ONLY after
-/// `verify_defindex_vault_wasm` (step 1) and `read_vault_upgradable_flag`
-/// (step 2) have both passed.
-///
-/// Reads the contract instance entry once via `getLedgerEntries`, then
-/// extracts all four role keys from the instance storage map.
-///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on any RPC or XDR failure.
-pub async fn read_vault_roles(
-    vault_address: &str,
-    primary_rpc: &StellarRpcClient,
-) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
-    let storage_map = fetch_vault_instance_storage(
-        vault_address,
-        primary_rpc,
-        "expected ContractData",
-        "expected ScVal::ContractInstance",
-    )
-    .await?
-    .unwrap_or_default();
-
+/// Returns [`VaultStorageFetchError::XdrError`] when a role value is not an
+/// address.
+pub fn read_vault_roles(storage_map: &ScMap) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
     // ── Extract each role from the instance storage map ──────────────────────
-    let manager = extract_address_from_map(&storage_map, "Manager")?;
-    let emergency_manager = extract_address_from_map(&storage_map, "EmergencyManager")?;
-    let rebalance_manager = extract_address_from_map(&storage_map, "RebalanceManager")?;
-    let vault_fee_receiver = extract_address_from_map(&storage_map, "VaultFeeReceiver")?;
+    let manager = extract_address_from_map(storage_map, "Manager")?;
+    let emergency_manager = extract_address_from_map(storage_map, "EmergencyManager")?;
+    let rebalance_manager = extract_address_from_map(storage_map, "RebalanceManager")?;
+    let vault_fee_receiver = extract_address_from_map(storage_map, "VaultFeeReceiver")?;
 
-    // ── 5. Build snapshot with redacted displays ─────────────────────────────
+    // ── Build snapshot with redacted displays ─────────────────────────────
     Ok(VaultRolesSnapshot {
         manager_redacted: manager.as_deref().map(redact_strkey_first5_last5),
         emergency_manager_redacted: emergency_manager.as_deref().map(redact_strkey_first5_last5),
@@ -205,7 +182,7 @@ pub async fn read_vault_roles(
 ///
 /// Returns `None` if the key is absent.
 fn extract_address_from_map(
-    storage_map: &stellar_xdr::ScMap,
+    storage_map: &ScMap,
     variant_name: &str,
 ) -> Result<Option<String>, VaultStorageFetchError> {
     let key = build_unit_variant_scval_key(variant_name)?;
@@ -242,29 +219,7 @@ mod tests {
     )]
 
     use super::*;
-    use crate::storage::tests::{
-        TEST_VAULT_ADDR, assert_bounded_reason, large_string_scval, non_contract_data_entry,
-        non_instance_contract_data_entry, serve_single_ledger_entry,
-    };
-
-    #[tokio::test]
-    async fn read_vault_roles_wrong_entry_kinds_preserve_reasons() {
-        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
-            read_vault_roles(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractData entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ContractData");
-
-        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
-            read_vault_roles(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractInstance entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ScVal::ContractInstance");
-    }
+    use crate::storage::tests::{assert_bounded_reason, large_string_scval};
 
     /// `extract_address_from_map` names the variant of an unexpected role
     /// value and never renders the value, so a large payload yields a short

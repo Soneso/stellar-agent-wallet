@@ -10,14 +10,19 @@
 )]
 
 use serde_json::json;
-use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::error::{FeeSource, ValidationError, WalletError};
+use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::{
     ClassicFeeChoice, FeeDistribution, FeePercentile, FeeStatsView, RpcUrlError, StellarRpcClient,
-    fetch_fee_stats, parse_classic_fee_choice, resolve_classic_fee_selection, validate_rpc_url,
+    default_classic_fee, fetch_fee_stats, parse_classic_fee_choice, resolve_classic_fee_selection,
+    validate_rpc_url,
 };
 use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
+
+/// The default fee of a choice that does not use it.
+const DEFAULT_FEE: (u32, FeeSource) = (150, FeeSource::ProfileDefault);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fee-stats JSON fixture helpers
@@ -442,15 +447,27 @@ async fn no_call_client() -> (StellarRpcClient, MockServer) {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn resolve_profile_default_returns_default_fee_without_rpc() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let (client, server) = no_call_client().await;
 
-    let selection = resolve_classic_fee_selection(&client, 150, ClassicFeeChoice::ProfileDefault)
-        .await
-        .unwrap();
-
-    assert_eq!(selection.per_op_stroops, 150);
-    assert_eq!(selection.selected_fee_percentile, "profile_default");
+    let mut profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+    for (stored, fee, label) in [
+        (Some(150), 150, "profile_default"),
+        (Some(0), 0, "profile_default"),
+        (None, 100, "built_in_default"),
+    ] {
+        profile.classic_fee_per_op_stroops = stored;
+        let default = default_classic_fee(&profile);
+        let selection =
+            resolve_classic_fee_selection(&client, default, ClassicFeeChoice::ProfileDefault)
+                .await
+                .unwrap();
+        assert_eq!(selection.per_op_stroops, fee);
+        assert_eq!(selection.selected_fee_percentile, label);
+    }
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         0,
@@ -462,9 +479,10 @@ async fn resolve_profile_default_returns_default_fee_without_rpc() {
 async fn resolve_explicit_returns_explicit_fee_without_rpc() {
     let (client, server) = no_call_client().await;
 
-    let selection = resolve_classic_fee_selection(&client, 150, ClassicFeeChoice::Explicit(5000))
-        .await
-        .unwrap();
+    let selection =
+        resolve_classic_fee_selection(&client, DEFAULT_FEE, ClassicFeeChoice::Explicit(5000))
+            .await
+            .unwrap();
 
     assert_eq!(selection.per_op_stroops, 5000);
     assert_eq!(selection.selected_fee_percentile, "explicit");
@@ -478,9 +496,10 @@ async fn resolve_explicit_returns_explicit_fee_without_rpc() {
 #[tokio::test]
 async fn resolve_explicit_zero_stroops() {
     let (client, _server) = no_call_client().await;
-    let selection = resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Explicit(0))
-        .await
-        .unwrap();
+    let selection =
+        resolve_classic_fee_selection(&client, DEFAULT_FEE, ClassicFeeChoice::Explicit(0))
+            .await
+            .unwrap();
     assert_eq!(selection.per_op_stroops, 0);
     assert_eq!(selection.selected_fee_percentile, "explicit");
 }
@@ -499,10 +518,13 @@ async fn resolve_auto_p50_fetches_inclusion_fee_p50() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P50))
-            .await
-            .unwrap();
+    let selection = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P50),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(selection.per_op_stroops, 160);
     assert_eq!(selection.selected_fee_percentile, "p50");
@@ -518,10 +540,13 @@ async fn resolve_auto_p95_fetches_inclusion_fee_p95() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P95))
-            .await
-            .unwrap();
+    let selection = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P95),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(selection.per_op_stroops, 210);
     assert_eq!(selection.selected_fee_percentile, "p95");
@@ -537,10 +562,13 @@ async fn resolve_auto_p99_uses_inclusion_fee_not_soroban() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P99))
-            .await
-            .unwrap();
+    let selection = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P99),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         selection.per_op_stroops, 220,
@@ -582,10 +610,13 @@ async fn resolve_auto_fee_exceeds_u32_max_returns_amount_out_of_range() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let err =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P95))
-            .await
-            .unwrap_err();
+    let err = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P95),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(
         err.code(),
@@ -1125,10 +1156,13 @@ async fn resolve_auto_propagates_rpc_error_on_http_500() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let err =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P50))
-            .await
-            .unwrap_err();
+    let err = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P50),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(
         err.category(),

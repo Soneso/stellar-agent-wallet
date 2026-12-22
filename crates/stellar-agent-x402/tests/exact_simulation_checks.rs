@@ -2994,6 +2994,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
                         payer,
                         pay_to: requirements.pay_to.clone(),
                         amount: requirements.amount.clone(),
+                        home_domain: None,
                     },
                 },
                 envelope_xdr: None,

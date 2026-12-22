@@ -1702,6 +1702,7 @@ async fn legacy_binding_is_never_promoted() {
                                 payer: f.source.source().to_owned(),
                                 pay_to: f.source.destination().to_owned(),
                                 amount: "10".to_owned(),
+                                home_domain: None,
                             },
                         },
                         envelope_xdr: None,

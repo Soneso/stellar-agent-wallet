@@ -31,6 +31,7 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
     "resolve_software_signer_from_snapshot(",
     "resolve_software_signer_from_env(",
     "enrolled_keyring_signer(",
+    "submit_defi(",
     "lazy_signer_from_keyring(",
     "resolve_signer(",
     "resolve_signer_for_role(",
@@ -60,6 +61,7 @@ fn checks_halt(line: &str) -> bool {
         || line.contains(WRITE_ADMITTED)
         || line.contains(WRITE_SUPPORTED)
         || line.contains(WRITE_ENTRY)
+        || line.contains("defi_entry(")
 }
 
 /// Files that define the signer constructors; their callers hold the check.
@@ -164,6 +166,7 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
             WRITE_SUPPORTED,
         ),
         ("commands/mpp.rs", "authorize", WRITE_SUPPORTED),
+        ("commands/trade.rs", "run_with_dependencies", "defi_entry("),
         ("commands/pool/init.rs", "execute", WRITE_SUPPORTED),
         (
             "commands/smart_account/deploy.rs",
@@ -173,6 +176,16 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
         (
             "commands/smart_account/migrate_verifier.rs",
             "run",
+            WRITE_SUPPORTED,
+        ),
+        (
+            "commands/vault.rs",
+            "run_operation_with_dependencies",
+            "defi_entry(",
+        ),
+        (
+            "commands/submission_record.rs",
+            "defi_entry",
             WRITE_SUPPORTED,
         ),
     ] {

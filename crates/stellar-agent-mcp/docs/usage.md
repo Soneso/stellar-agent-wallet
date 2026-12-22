@@ -86,7 +86,7 @@ In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse a mainnet profile at entry with
 `network.mainnet_write_forbidden`, before endpoint requests, key access, or
 state writes. Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
-Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On standard testnet and on mainnet with `mainnet-write`, each classic prepare,
 each classic commit (both supplied-envelope and canonical routes), and both x402
 payment tools run the shared operational readiness check (healthy status and
@@ -190,8 +190,8 @@ Simulate step: builds a CreateAccount transaction envelope and mints a single-us
 **Fee cap:** The resolved per-operation fee is checked against the effective signed/profile
 `classic_max_fee_per_op_stroops`. A fee above the cap returns
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
-percentile, an explicit `fee` argument, or the profile's
-`classic_fee_per_op_stroops`. A mainnet action without an effective cap returns
+percentile, an explicit `fee` argument, the profile's
+`classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
 `validation.mainnet_fee_cap_required`.
 
 ## stellar_create_account_commit
@@ -281,8 +281,8 @@ Without `mainnet-write`, both refuse mainnet at entry with
 **Fee cap:** The resolved per-operation fee is checked against the effective signed/profile
 `classic_max_fee_per_op_stroops`. A fee above the cap returns
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
-percentile, an explicit `fee` argument, or the profile's
-`classic_fee_per_op_stroops`. A mainnet action without an effective cap returns
+percentile, an explicit `fee` argument, the profile's
+`classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
 `validation.mainnet_fee_cap_required`.
 
 ## stellar_pay_commit

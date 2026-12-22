@@ -1249,7 +1249,8 @@ fn value_kind_classification_matches_design() {
 /// writer (the fail-closed audit pre-flight) before doing so.
 ///
 /// The acquisition is `require_value_audit_writer(` for a handler that
-/// acquires the writer itself, and `.write_audit()` for the four classic
+/// acquires the writer itself, `.submit_defi(` for swaps and vault operations,
+/// and `.write_audit()` for the four classic
 /// commit handlers, which acquire it through the server's `write_audit`:
 /// that routes a mainnet write through the anchored audit readiness and every
 /// other write through `require_value_audit_writer`, which
@@ -1282,17 +1283,17 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     (
         "stellar_dex_trade",
         include_str!("../../src/tools/dex_trade.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_deposit",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_withdraw",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_x402_authenticated_payment",
@@ -1341,7 +1342,7 @@ const MOVES_VALUE_SIMULATE_PHASE_EXEMPT: &[&str] = &[
 ];
 
 /// Every `MovesValue`-classified tool either has its commit/submit handler
-/// source scanned for `require_value_audit_writer`
+/// source scanned for direct or shared writer acquisition
 /// ([`MOVES_VALUE_COMMIT_HANDLER_SOURCES`]) or is an explicitly documented
 /// exemption ([`MOVES_VALUE_SIMULATE_PHASE_EXEMPT`]).
 ///
@@ -1372,6 +1373,17 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
         );
     }
 
+    assert_calls_in_order(
+        "submission_record.rs",
+        include_str!("../../src/tools/submission_record.rs"),
+        "pub(super) async fn submit_defi(",
+        &[
+            "require_value_audit_writer(",
+            "enrolled_keyring_signer(",
+            "build_recorder(",
+            ".submit(",
+        ],
+    );
     for (tool_name, source, acquisition) in MOVES_VALUE_COMMIT_HANDLER_SOURCES {
         assert!(
             production_half(source).contains(acquisition),
@@ -1582,10 +1594,10 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// which is the only place they load a signer. Inside the helper the mainnet
 /// branch refuses without the acquired audit readiness before it resolves the
 /// enrolled signer and builds the lazy seed handle, and the other branch loads
-/// the enrollment helper after it. The two mainnet x402 paths read the
-/// approval, acquire the readiness, and only then build the lazy handle
-/// through `lazy_signer_from_keyring`; the authenticated path verifies the
-/// counterparty between the two. Neither path calls `enrolled_keyring_signer`.
+/// the enrollment helper after it. The protected x402 path of both payment
+/// tools reads the approval, acquires the readiness, signs in for an
+/// authenticated payment, and only then builds the lazy handle through
+/// `lazy_signer_from_keyring`. It never calls `enrolled_keyring_signer`.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
     let pay = include_str!("../../src/tools/pay.rs");
@@ -1699,43 +1711,27 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "enrolled_keyring_signer(",
         ],
     );
+    let x402 = include_str!("../../src/tools/x402_create_payment.rs");
+    let payment = "async fn checked_x402_payment<";
     assert_calls_in_order(
         "x402_create_payment.rs",
-        include_str!("../../src/tools/x402_create_payment.rs"),
-        "async fn protected_x402_payment<",
+        x402,
+        payment,
         &[
             "mainnet_authority(",
-            "audit_readiness(",
+            "let audit = match audit_readiness(",
+            ".x402_sign_in(",
+            "let readiness = match audit_readiness(",
             "lazy_signer_from_keyring(",
             "create_payment_with_timeout(",
         ],
     );
-    assert_calls_in_order(
-        "x402_authenticated_payment.rs",
-        include_str!("../../src/tools/x402_authenticated_payment.rs"),
-        "async fn mainnet_authenticated_payment(",
-        &[
-            "mainnet_authority(",
-            "audit_readiness(",
-            ".verify_x402_counterparty_authorized(",
-            "lazy_signer_from_keyring(",
-            "create_payment_with_timeout(",
-        ],
+    assert_not_called(
+        "x402_create_payment.rs",
+        x402,
+        payment,
+        &["enrolled_keyring_signer("],
     );
-    for (file, source, function) in [
-        (
-            "x402_create_payment.rs",
-            include_str!("../../src/tools/x402_create_payment.rs"),
-            "async fn protected_x402_payment<",
-        ),
-        (
-            "x402_authenticated_payment.rs",
-            include_str!("../../src/tools/x402_authenticated_payment.rs"),
-            "async fn mainnet_authenticated_payment(",
-        ),
-    ] {
-        assert_not_called(file, source, function, &["enrolled_keyring_signer("]);
-    }
 }
 
 /// The mainnet authority wrapper verifies a presented proof through the

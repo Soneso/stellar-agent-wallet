@@ -97,7 +97,6 @@ use keyring_core::Entry as KeyringEntry;
 use serde_json::json;
 use stellar_agent_network::NetworkContext;
 
-use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::approval::{
@@ -106,7 +105,7 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::AuditWriter;
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{FeeSource, NetworkError, WalletError};
+use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::schema::{Profile, default_approval_dir};
@@ -115,7 +114,7 @@ use stellar_agent_network::cross_check::{
     obtain_classic_witness, obtain_classic_witness_bound,
 };
 use stellar_agent_network::fees::{
-    check_classic_fee_cap, check_classic_fee_cap_signed, classic_fee_source,
+    check_built_fee_cap, check_classic_fee_cap_signed, default_classic_fee,
 };
 use stellar_agent_network::{ClassicFeeChoice, MainnetEndpointFlags};
 
@@ -211,7 +210,7 @@ pub(crate) struct TrustlineArgs {
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
     ///
-    /// Absent → profile's `classic_fee_per_op_stroops` value.
+    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
     #[arg(long = "fee")]
     pub(crate) classic_base: Option<String>,
 
@@ -682,12 +681,8 @@ where
         now_ms,
     } = gated;
 
-    check_classic_fee_cap(
-        built.fee_per_op,
-        classic_fee_source(built.fee_choice, FeeSource::ProfileDefault),
-        profile,
-    )
-    .map_err(|error| Envelope::<()>::err(&error))?;
+    check_built_fee_cap(built.fee_per_op, built.fee_choice, profile)
+        .map_err(|error| Envelope::<()>::err(&error))?;
     let cross_check = obtain_classic_witness(
         profile,
         context,
@@ -806,15 +801,6 @@ struct BuiltTrustline {
     fee_per_op: u32,
 }
 
-/// The fee per operation a profile-default fee choice gives: the profile's
-/// configured fee, else [`DEFAULT_CLASSIC_FEE_STROOPS`], matching the MCP
-/// helper `resolve_classic_fee_per_op_stroops`.
-fn default_fee_per_op(profile: &Profile) -> u32 {
-    profile
-        .classic_fee_per_op_stroops
-        .unwrap_or(DEFAULT_CLASSIC_FEE_STROOPS)
-}
-
 /// Validates `--from` as a Stellar G-strkey.
 fn validate_from_address(from: &str) -> Result<(), Envelope<()>> {
     stellar_strkey::ed25519::PublicKey::from_string(from)
@@ -915,7 +901,7 @@ async fn build_change_trust(
     fee_choice: ClassicFeeChoice,
 ) -> Result<BuiltTrustline, Envelope<()>> {
     let fee_selection =
-        resolve_classic_fee_selection(rpc_client, default_fee_per_op(profile), fee_choice)
+        resolve_classic_fee_selection(rpc_client, default_classic_fee(profile), fee_choice)
             .await
             .map_err(|e| {
                 Envelope::<()>::err_raw("trustline.fee_resolution_failed", e.to_string())
@@ -1515,8 +1501,7 @@ where
         Ok(built) => built,
         Err(envelope) => return write_envelope(out, &envelope, 1),
     };
-    let candidate = operation.candidate(&built.envelope_xdr);
-    let total_fee = match envelope_total_fee(&candidate) {
+    let (total_fee, fee_source) = match operation.selected_fee(&built.envelope_xdr, profile) {
         Ok(fee) => fee,
         Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
     };
@@ -1577,8 +1562,8 @@ where
 
     let body = &policy.body;
     if let Err(e) = check_classic_fee_cap_signed(
-        signing.fee_per_op_stroops(),
-        classic_fee_source(built.fee_choice, FeeSource::ProfileDefault),
+        total_fee,
+        fee_source,
         profile,
         Some(body.classic_max_fee_per_op_stroops),
     ) {
@@ -1647,7 +1632,7 @@ where
             operation: signing.handle(),
             rebuild: signing.rebuild(
                 built.fee_choice,
-                (default_fee_per_op(profile), FeeSource::ProfileDefault),
+                default_classic_fee(profile),
                 inputs,
                 &thresholds,
             ),
@@ -3228,7 +3213,7 @@ pub(crate) mod tests {
             Unavailable,
             Invalid,
             Skipped,
-            Cap,
+            Cap(Option<u32>),
             Transport,
             Absent,
         }
@@ -3282,9 +3267,9 @@ pub(crate) mod tests {
             if matches!(case, Case::Invalid) {
                 profile.oracle_provider_url = Some(url::Url::parse("ftp://oracle.test").unwrap());
             }
-            if matches!(case, Case::Cap) {
-                profile.classic_fee_per_op_stroops = Some(101);
-                profile.classic_max_fee_per_op_stroops = Some(100);
+            if let Case::Cap(fee) = case {
+                profile.classic_fee_per_op_stroops = fee;
+                profile.classic_max_fee_per_op_stroops = Some(99);
             }
             let reads = Arc::new(AtomicUsize::new(0));
             let count = reads.clone();
@@ -3348,7 +3333,7 @@ pub(crate) mod tests {
             let refusal = match case {
                 Case::Source | Case::Issuer => Some("simulation.divergence"),
                 Case::Unavailable | Case::Invalid => Some("network.witness_unavailable"),
-                Case::Cap => Some("fees.percentile_exceeds_cap"),
+                Case::Cap(_) => Some("fees.percentile_exceeds_cap"),
                 Case::Transport => Some("network.rpc_unreachable"),
                 Case::Absent => Some("trustline.gate_refused"),
                 _ => None,
@@ -3371,14 +3356,14 @@ pub(crate) mod tests {
                 if matches!(case, Case::Issuer) {
                     assert!(message.contains("issuer account flags"), "{message}");
                 }
-                if matches!(case, Case::Cap) {
+                if let Case::Cap(fee) = case {
                     assert!(methods(&oracle).await.is_empty());
-                    assert!(
-                        value["error"]["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains("classic_fee_per_op_stroops must not exceed")
-                    );
+                    let expected = if fee.is_some() {
+                        "classic_fee_per_op_stroops must not exceed"
+                    } else {
+                        "the default per-operation fee 100 stroops exceeds"
+                    };
+                    assert!(message.contains(expected), "{message}");
                 }
                 if matches!(case, Case::Transport) {
                     let rendered = value.to_string();
@@ -3442,7 +3427,8 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial_test::serial]
         async fn profile_fee_cap_keeps_preview_before_witness() {
-            exercise(Case::Cap).await;
+            exercise(Case::Cap(Some(101))).await;
+            exercise(Case::Cap(None)).await;
         }
         #[tokio::test]
         #[serial_test::serial]
@@ -4250,10 +4236,10 @@ pub(crate) mod tests {
 
         /// The margin at which the trustline, which debits nothing, passes
         /// the reserve it opens alone and crosses it with any fee.
-        const FEE_CROSSING_MARGIN: i64 = BALANCE - RESERVE - ADDED_RESERVE;
+        pub(crate) const FEE_CROSSING_MARGIN: i64 = BALANCE - RESERVE - ADDED_RESERVE;
 
         /// The envelope fee of the one-operation trustline.
-        const TRUSTLINE_FEE: i64 = DEFAULT_CLASSIC_FEE_STROOPS as i64;
+        const TRUSTLINE_FEE: i64 = stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS as i64;
 
         /// The trustline opens a subentry on mainnet: at the raised reserve
         /// plus the fee it signs and sends, and one stroop under it refuses

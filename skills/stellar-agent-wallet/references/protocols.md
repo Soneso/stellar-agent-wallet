@@ -201,7 +201,7 @@ SEP-43 `signMessage` signs the same prefixed digest, so both tools return the sa
 
 ## x402 v2 Exact Stellar: agent payments
 
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 
 Payer-side construction and signing of a `PAYMENT-SIGNATURE` payload for the x402 v2 Exact Stellar scheme, wire-compatible with the published `@x402/stellar` package. The wallet is the **payer**; the MCP host performs the actual HTTP request/retry to the facilitator.
 
@@ -247,7 +247,7 @@ Runs the SEP-10 counterparty-identity gate BEFORE building the payment. Any iden
 | `chain_id` | string | yes | CAIP-2, as above |
 | `home_domain` | string | yes | operator-supplied domain for SEP-10 identity verification (e.g. `"testanchor.stellar.org"`); the gate resolves its `stellar.toml`, extracts `WEB_AUTH_ENDPOINT` + `SIGNING_KEY`, verifies the SSRF bind, and runs the SEP-10 ephemeral challenge/response |
 | `address` | string | no | signer G-strkey; must match the active signer if given |
-| `business_id` | string | on mainnet | as for `stellar_x402_create_payment` |
+| `business_id` | string | on protected profiles | as for `stellar_x402_create_payment` |
 | `approval_nonce` | string | no | as for `stellar_x402_create_payment` |
 | `approval_attestation` | string | no | as for `stellar_x402_create_payment` |
 
@@ -307,7 +307,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.

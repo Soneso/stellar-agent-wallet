@@ -133,18 +133,18 @@
 
 use clap::{ArgGroup, Args};
 use rand_core::OsRng;
+use stellar_agent_core::StellarAmount;
 use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{AuthError, FeeSource, NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{AuthError, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, StellarAmount};
 use stellar_agent_network::cross_check::{
     AccountObservation, CreateAccountWitnessInputs, CrossCheckView, obtain_classic_witness,
     obtain_classic_witness_bound,
 };
 use stellar_agent_network::fees::{
-    check_built_fee_cap, check_classic_fee_cap_signed, classic_fee_source,
+    check_built_fee_cap, check_classic_fee_cap_signed, default_classic_fee,
 };
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use zeroize::Zeroizing;
@@ -428,6 +428,8 @@ pub struct CreateArgs {
     friendbot_url: String,
 
     /// Classic fee per operation for sponsored mode: `<stroops>`, `auto`, or `auto:pNN`.
+    ///
+    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     pub fee: Option<String>,
 
@@ -1035,7 +1037,7 @@ where
 
     // The fee is selected and the envelope built before the gate, so the
     // policy counts the fee the envelope pays.
-    let (fee_choice, fee_selection) = match select_create_fee(&client, args).await {
+    let (fee_choice, fee_selection) = match select_create_fee(&client, profile, args).await {
         Ok(selection) => selection,
         Err(error) => {
             print_error(&Envelope::<()>::err(&error), args.output);
@@ -1351,11 +1353,12 @@ where
 /// Resolves the command's fee choice before the cap and witness.
 async fn select_create_fee(
     client: &StellarRpcClient,
+    profile: &Profile,
     args: &CreateArgs,
 ) -> Result<(ClassicFeeChoice, ClassicFeeSelection), WalletError> {
     let choice = parse_classic_fee_choice(args.fee.as_deref())?;
     let selection =
-        resolve_classic_fee_selection(client, DEFAULT_CLASSIC_FEE_STROOPS, choice).await?;
+        resolve_classic_fee_selection(client, default_classic_fee(profile), choice).await?;
     Ok((choice, selection))
 }
 
@@ -1600,7 +1603,7 @@ where
     )
     .await;
 
-    let (fee_choice, fee_selection) = match select_create_fee(&client, args).await {
+    let (fee_choice, fee_selection) = match select_create_fee(&client, profile, args).await {
         Ok(selection) => selection,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
@@ -1652,8 +1655,7 @@ where
         Ok(xdr) => xdr,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
-    let candidate = operation.candidate(&envelope_xdr);
-    let total_fee = match envelope_total_fee(&candidate) {
+    let (total_fee, fee_source) = match operation.selected_fee(&envelope_xdr, profile) {
         Ok(fee) => fee,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
@@ -1713,8 +1715,8 @@ where
 
     let body = &policy.body;
     if let Err(e) = check_classic_fee_cap_signed(
-        signing.fee_per_op_stroops(),
-        classic_fee_source(fee_choice, FeeSource::CommandDefault),
+        total_fee,
+        fee_source,
         profile,
         Some(body.classic_max_fee_per_op_stroops),
     ) {
@@ -1777,7 +1779,7 @@ where
         operation: signing.handle(),
         rebuild: signing.rebuild(
             fee_choice,
-            (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
+            default_classic_fee(profile),
             CreateAccountWitnessInputs { source },
             &thresholds,
         ),
@@ -1978,6 +1980,7 @@ pub(crate) mod tests {
         EnrolledPin, assert_enrolled_mainnet_signing_outcome, enrolled_mainnet_profile,
         enrolled_test_g,
     };
+    use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
     const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
@@ -2711,10 +2714,11 @@ pub(crate) mod tests {
 
         let context = flag_context(&args);
         let client = StellarRpcClient::new(&context.rpc_url).expect("mock client");
-        let (_, selection) = select_create_fee(&client, &args).await.unwrap();
+        let profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+        let (_, selection) = select_create_fee(&client, &profile, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
-            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &profile,
             SOURCE_G,
             0,
             DEST_G,
@@ -2803,7 +2807,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn accounts_create_cli_default_fee_surfaces_profile_default() {
+    async fn accounts_create_cli_default_fee_names_its_source() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2815,23 +2819,27 @@ pub(crate) mod tests {
 
         let context = flag_context(&args);
         let client = StellarRpcClient::new(&context.rpc_url).expect("mock client");
-        let (_, selection) = select_create_fee(&client, &args).await.unwrap();
-        let built = build_sponsored_unsigned_envelope(
-            &context,
-            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
-            SOURCE_G,
-            0,
-            DEST_G,
-            starting_balance,
-            selection.per_op_stroops,
-        )
-        .expect("default fee create-account build succeeds");
-        assert_eq!(selection.per_op_stroops, DEFAULT_CLASSIC_FEE_STROOPS);
-        assert_eq!(
-            tx_fee_from_envelope_xdr(&built),
-            DEFAULT_CLASSIC_FEE_STROOPS
-        );
-        assert_eq!(selection.selected_fee_percentile, "profile_default");
+        let mut profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+        for (stored, fee, label) in [
+            (None, DEFAULT_CLASSIC_FEE_STROOPS, "built_in_default"),
+            (Some(250), 250, "profile_default"),
+        ] {
+            profile.classic_fee_per_op_stroops = stored;
+            let (_, selection) = select_create_fee(&client, &profile, &args).await.unwrap();
+            let built = build_sponsored_unsigned_envelope(
+                &context,
+                &profile,
+                SOURCE_G,
+                0,
+                DEST_G,
+                starting_balance,
+                selection.per_op_stroops,
+            )
+            .expect("default fee create-account build succeeds");
+            assert_eq!(selection.per_op_stroops, fee);
+            assert_eq!(tx_fee_from_envelope_xdr(&built), fee);
+            assert_eq!(selection.selected_fee_percentile, label);
+        }
     }
 
     #[tokio::test]
@@ -2849,10 +2857,11 @@ pub(crate) mod tests {
 
         let context = flag_context(&args);
         let client = StellarRpcClient::new(&context.rpc_url).expect("mock client");
-        let (_, selection) = select_create_fee(&client, &args).await.unwrap();
+        let profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+        let (_, selection) = select_create_fee(&client, &profile, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
-            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &profile,
             SOURCE_G,
             0,
             DEST_G,
@@ -3437,7 +3446,7 @@ pub(crate) mod tests {
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
         let client = context.primary_client().expect("invalid-host client");
-        let (_, selection) = select_create_fee(&client, &args).await.unwrap();
+        let (_, selection) = select_create_fee(&client, &profile, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
             &profile,
@@ -3515,7 +3524,7 @@ pub(crate) mod tests {
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
         let client = context.primary_client().expect("invalid-host client");
-        let (_, selection) = select_create_fee(&client, &args).await.unwrap();
+        let (_, selection) = select_create_fee(&client, &profile, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
             &profile,
@@ -4776,7 +4785,7 @@ pub(crate) mod tests {
 
         /// The margin at which the 2 XLM starting balance alone passes the
         /// reserve and the debit plus any fee crosses it.
-        const FEE_CROSSING_MARGIN: i64 = BALANCE - STARTING_BALANCE - RESERVE;
+        pub(crate) const FEE_CROSSING_MARGIN: i64 = BALANCE - STARTING_BALANCE - RESERVE;
 
         /// Fee in the policy arguments, mainnet.
         #[tokio::test(flavor = "current_thread")]

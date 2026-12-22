@@ -841,9 +841,7 @@ pub(crate) mod consent_test {
         use stellar_agent_core::approval::witness::{
             ApprovalExpectation, ApprovedKind, verify_approval,
         };
-        use stellar_agent_network::policy_state::approvals::{
-            ConsentEvidenceDisableGuard, ConsentEvidenceEnforcementGuard,
-        };
+        use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
         let fixture = MainnetConsentFixture::new("delivery-delegate");
         let entry = fixture.payment(300_000);
         let policy = fixture.current_policy();
@@ -877,10 +875,11 @@ pub(crate) mod consent_test {
         let _hook = on_witness(fixture.name(), move |_, _| flag.set(true));
         consent_delivered(fixture.profile(), fixture.name(), None).unwrap();
         assert!(!observed.get(), "policy authority reads no witness");
-        let disabled = ConsentEvidenceDisableGuard::every_kind(fixture.name());
+        let mut fixture =
+            crate::common::unenforced_fixture::Unenforced::new(&fixture, fixture.name());
         consent_delivered(fixture.profile(), fixture.name(), Some(&witness)).unwrap();
         assert!(observed.get());
-        drop(disabled);
+        fixture.enforce_listed();
         let _enabled = ConsentEvidenceEnforcementGuard::new(fixture.name(), ApprovedKind::Payment);
         assert_eq!(
             consent_delivered(fixture.profile(), fixture.name(), Some(&witness))

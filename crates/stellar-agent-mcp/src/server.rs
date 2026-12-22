@@ -801,17 +801,16 @@ pub struct WalletServer {
     pub(crate) x402_identity_probe: Option<X402IdentityProbe>,
 
     /// Test-only transport of the authorized SEP-10 counterparty gate of
-    /// `stellar_x402_authenticated_payment` on mainnet: the stellar.toml
-    /// base URL, the HTTP client, and the web auth endpoint the gate uses
-    /// after its same-domain bind.
+    /// `stellar_x402_authenticated_payment` on a protected profile: the
+    /// stellar.toml base URL, the HTTP client, and the web auth endpoint the
+    /// gate uses after its same-domain bind.
     ///
     /// `None` in production, where the gate fetches the home domain's
     /// stellar.toml over HTTPS. Set via
     /// [`WalletServer::set_x402_identity_transport_for_test`].
     ///
-    /// Gated on the `mainnet-write` feature and on the `test-helpers` feature
-    /// or `#[cfg(test)]`.
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+    /// Gated on `test-helpers` feature or `#[cfg(test)]`.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) x402_identity_transport_override: Option<X402IdentityTransport>,
 }
 
@@ -824,7 +823,7 @@ pub type X402IdentityProbe = Arc<dyn Fn(&str) -> Result<(), String> + Send + Syn
 ///
 /// It holds transport configuration and no authority: the prepare step, the
 /// message authorization and the signature run unchanged under it.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Clone)]
 pub(crate) struct X402IdentityTransport {
     /// The base URL the stellar.toml is fetched from.
@@ -1053,7 +1052,7 @@ impl WalletServer {
             x402_identity_session_override: None,
             #[cfg(any(test, feature = "test-helpers"))]
             x402_identity_probe: None,
-            #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+            #[cfg(any(test, feature = "test-helpers"))]
             x402_identity_transport_override: None,
         })
     }
@@ -1202,9 +1201,8 @@ impl WalletServer {
     /// `profile.non_overlayable_field`; a value with credentials is refused on
     /// every chain. An absent value yields the context's secondary endpoint.
     ///
-    /// The DeFi tools refuse a mainnet context with
-    /// `network.mainnet_write_forbidden` before they call this method. Its
-    /// protected arm guards any other caller.
+    /// The DeFi signing tools refuse both mainnet and protected testnet
+    /// before they call this method. Its protected arm guards other callers.
     pub(crate) fn secondary_override(
         &self,
         requested: Option<&str>,
@@ -1506,9 +1504,7 @@ impl WalletServer {
     /// stellar.toml at `toml_base_url` over `http`, and the SEP-10 requests
     /// to `web_auth_override` after the same-domain bind.
     ///
-    /// Gated on the `mainnet-write` feature and on the `test-helpers` feature
-    /// or `#[cfg(test)]`.
-    #[cfg(feature = "mainnet-write")]
+    /// Gated on `test-helpers` feature or `#[cfg(test)]`.
     #[doc(hidden)]
     pub fn set_x402_identity_transport_for_test(
         &mut self,
@@ -3480,8 +3476,10 @@ pub(crate) mod tests {
     }
 
     async fn selected_profiles_startup(count_rpc: bool, only_case: Option<(bool, bool, bool)>) {
+        use crate::tools::sep10_double::{HOME, Sep10Double};
         use ed25519_dalek::SigningKey;
         use sha2::Digest as _;
+        use std::sync::atomic::Ordering;
         use stellar_agent_core::policy::v1::canonical::canonical_bytes;
         use stellar_agent_core::profile::{
             ProtectionSetting,
@@ -3504,6 +3502,10 @@ pub(crate) mod tests {
             image.sort();
             image
         }
+        const X402_TOOLS: [&str; 2] = [
+            "stellar_x402_create_payment",
+            "stellar_x402_authenticated_payment",
+        ];
         for (mainnet, identity_written, enabled) in [
             (false, true, true),
             (false, false, true),
@@ -3617,14 +3619,17 @@ pub(crate) mod tests {
                     .split_once("decision =")
                     .unwrap()
                     .0
-                    .replace("stellar_pay", "stellar_x402_create_payment")
+                    .replace("max_calls = 10", "max_calls = 20")
                     .replace(
                         "criteria = [",
                         r#"criteria = [
     { kind = "minimum_reserve", margin_stroops = 1 },
     { kind = "approval_above", asset = "native", max_stroops = "10" },"#,
                     );
-                body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                for tool in X402_TOOLS {
+                    let rule = rule.replace("stellar_pay", tool);
+                    body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                }
                 Some(wiremock::MockServer::start().await)
             } else {
                 None
@@ -3715,6 +3720,9 @@ pub(crate) mod tests {
                 .unwrap();
                 assert!(!server.settlement_allowed_for(standard).unwrap());
                 server.behind_write_latch = true;
+                let sep10 = Sep10Double::start().await;
+                sep10.control.testnet.store(true, Ordering::SeqCst);
+                sep10.install(&mut server);
                 use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
                 if !count_rpc {
                     let rpc = wiremock::MockServer::start().await;
@@ -3771,6 +3779,7 @@ pub(crate) mod tests {
                             | "stellar_pay_commit"
                             | "stellar_toolset_invoke"
                             | "stellar_x402_create_payment"
+                            | "stellar_x402_authenticated_payment"
                     ) {
                         let refusal = call_direct(&server, tool, args).await;
                         assert_eq!(
@@ -3784,9 +3793,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .set_password("installation-nonce")
                     .unwrap();
-                if let Some(rpc) = &rpc {
-                    use crate::tools::x402_create_payment::approval_tests::{mount_rpc, value};
-                    let simulations = mount_rpc(rpc, &account).await;
+                if rpc.is_some() {
                     let coord = &profile.mcp_signer_default;
                     keyring_core::Entry::new(&coord.service, &coord.account)
                         .unwrap()
@@ -3807,10 +3814,76 @@ pub(crate) mod tests {
                         )
                         .unwrap();
                     }
-                    let (tool, mut args) = startup_write_cases(chain)
+                }
+                let authorized = || {
+                    use stellar_agent_core::audit_log::{
+                        EventKind, test_helpers::verified_audit_entries_from_path,
+                    };
+                    verified_audit_entries_from_path(&profile.audit_log_path)
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                row.event_kind,
+                                EventKind::X402PaymentAuthorized {
+                                    policy_sequence: Some(7),
+                                    ..
+                                }
+                            )
+                        })
+                        .count()
+                };
+                let minted = |domain: &str| -> Vec<Value> {
+                    let store = server.window_store.path();
+                    let Some(state) = crate::tools::common::tests::window_state(store) else {
+                        return Vec::new();
+                    };
+                    let mut records = state["authorizations"].as_array().unwrap().clone();
+                    records.retain(|record| record["domain"] == domain);
+                    records
+                };
+                let used = |domain: &str| {
+                    let records = minted(domain);
+                    records
+                        .iter()
+                        .filter(|record| record["state"] == "used")
+                        .count()
+                };
+                let assert_paid = |paid: &Value, authenticated: bool| {
+                    assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                    if authenticated {
+                        let token = sep10.control.tokens.lock().unwrap().last().cloned();
+                        assert_eq!(
+                            paid["data"]["authorization"],
+                            format!("Bearer {}", token.unwrap())
+                        );
+                        assert_eq!(paid["data"]["home_domain"], HOME);
+                        assert_eq!(paid["data"]["payto_anchored"], "unknown");
+                        assert_eq!(
+                            minted("soroban").last().unwrap()["parent"],
+                            minted("message").last().unwrap()["id"],
+                            "the payment names its sign-in"
+                        );
+                    } else {
+                        assert!(paid["data"].get("authorization").is_none(), "{paid}");
+                    }
+                };
+                let mut earlier = 0;
+                for (rpc, tool) in rpc
+                    .iter()
+                    .flat_map(|rpc| X402_TOOLS.map(|tool| (rpc, tool)))
+                {
+                    use crate::tools::x402_create_payment::approval_tests::{mount_rpc, value};
+                    let authenticated = tool == "stellar_x402_authenticated_payment";
+                    rpc.reset().await;
+                    let simulations = mount_rpc(rpc, &account).await;
+                    let (_, mut args) = startup_write_cases(chain)
                         .into_iter()
-                        .find(|(name, _)| *name == "stellar_x402_create_payment")
+                        .find(|(name, _)| *name == tool)
                         .unwrap();
+                    args["business_id"] = tool.into();
+                    if authenticated {
+                        args["home_domain"] = HOME.into();
+                    }
                     let mut terms: Value =
                         serde_json::from_str(args["payment_required"].as_str().unwrap()).unwrap();
                     terms["amount"] = "10".into();
@@ -3843,32 +3916,82 @@ pub(crate) mod tests {
                     incomplete["business_id"] = Value::Null;
                     let missing = value(&call_direct(&server, tool, incomplete).await);
                     assert_eq!(missing["error"]["code"], "validation.business_id_required");
+                    if authenticated {
+                        // A failed sign-in authorizes, simulates and records no payment.
+                        let intents = minted("soroban").len();
+                        let control = &sep10.control;
+                        *control.other_account.lock().unwrap() = Some([0x77; 32]);
+                        for (n, code) in [
+                            "network.mainnet_authorization_refused",
+                            "identity.sep10_auth_failed",
+                            "identity.sep10_auth_failed",
+                            "identity.sep10_auth_failed",
+                            "network.mainnet_write_forbidden",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            control.post_fails.store(n == 1, Ordering::SeqCst);
+                            control.other_sub.store(n == 2, Ordering::SeqCst);
+                            control.expired_token.store(n == 3, Ordering::SeqCst);
+                            if n == 4 {
+                                // The enablement changes while the sign-in runs.
+                                let nonce = nonce.clone();
+                                *control.on_post.lock().unwrap() = Some(Box::new(move || {
+                                    keyring_core::Entry::new(&nonce.service, &nonce.account)
+                                        .unwrap()
+                                        .set_password("changed")
+                                        .unwrap();
+                                }));
+                            }
+                            let mut failing = args.clone();
+                            failing["business_id"] = format!("failed-sign-in-{n}").into();
+                            let failed = value(&call_direct(&server, tool, failing).await);
+                            assert_eq!(failed["error"]["code"], code, "{n}: {failed}");
+                            if n == 0 {
+                                assert_eq!(
+                                    failed["error"]["message"],
+                                    "the authorization for this SEP-10 authentication was \
+                                     refused; no signed challenge was submitted"
+                                );
+                                assert_eq!(sep10.posts().await, 0);
+                                *control.other_account.lock().unwrap() = None;
+                            }
+                            assert!(!failed.to_string().contains("paymentSignature"));
+                            assert_eq!(used("message"), n);
+                        }
+                        keyring_core::Entry::new(&nonce.service, &nonce.account)
+                            .unwrap()
+                            .set_password("installation-nonce")
+                            .unwrap();
+                        assert_eq!(minted("soroban").len(), intents);
+                        assert_eq!(simulations.load(Ordering::SeqCst), 0);
+                        assert_eq!(authorized(), earlier);
+                    }
+                    let counts = ["message", "soroban", "x402_submit"].map(used);
                     let paid = value(&call_direct(&server, tool, args.clone()).await);
-                    assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                    assert_paid(&paid, authenticated);
+                    assert_eq!(
+                        ["message", "soroban", "x402_submit"].map(used),
+                        [
+                            counts[0] + usize::from(authenticated),
+                            counts[1] + 1,
+                            counts[2] + 1
+                        ]
+                    );
+                    let requests = sep10.requests().await;
                     let replay = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(
+                        sep10.requests().await,
+                        requests,
+                        "a replay signs in to nothing"
+                    );
                     assert_eq!(
                         replay["data"]["operation"]["state"], "payload_released",
                         "{replay}"
                     );
                     assert!(replay["data"].get("paymentSignature").is_none());
-                    let authorized = || {
-                        use stellar_agent_core::audit_log::{
-                            EventKind, test_helpers::verified_audit_entries_from_path,
-                        };
-                        verified_audit_entries_from_path(&profile.audit_log_path)
-                            .iter()
-                            .filter(|row| {
-                                matches!(
-                                    row.event_kind,
-                                    EventKind::X402PaymentAuthorized {
-                                        policy_sequence: Some(7),
-                                        ..
-                                    }
-                                )
-                            })
-                            .count()
-                    };
-                    assert_eq!(authorized(), 1);
+                    assert_eq!(authorized(), earlier + 1);
                     terms["amount"] = "11".into();
                     args["payment_required"] = terms.to_string().into();
                     let conflict = value(&call_direct(&server, tool, args.clone()).await);
@@ -3881,7 +4004,7 @@ pub(crate) mod tests {
                         .chain(RECORD_FAILURES.map(Some))
                         .enumerate()
                     {
-                        let id = format!("approved-payment-{n}");
+                        let id = format!("{tool}-{n}");
                         let mut args = args.clone();
                         args["business_id"] = id.clone().into();
                         terms["amount"] = (11 + n).to_string().into();
@@ -3916,14 +4039,41 @@ pub(crate) mod tests {
                             check_record_fault(&server, &id, expected, payment).await;
                         } else {
                             let paid = payment.await;
-                            assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                            assert_paid(&paid, authenticated);
+                            // The id belongs to its tool and its home domain.
+                            let requests = rpc.received_requests().await.unwrap().len();
+                            let sign_ins = sep10.requests().await;
+                            for (other, domain) in [
+                                (X402_TOOLS[0], None),
+                                (X402_TOOLS[1], Some(HOME)),
+                                (X402_TOOLS[1], Some("other.example.com")),
+                            ] {
+                                if (other, domain) == (tool, authenticated.then_some(HOME)) {
+                                    continue;
+                                }
+                                let mut retry = args.clone();
+                                let fields = retry.as_object_mut().unwrap();
+                                fields.remove("approval_nonce");
+                                fields.remove("approval_attestation");
+                                fields.remove("home_domain");
+                                if let Some(domain) = domain {
+                                    fields.insert("home_domain".to_owned(), domain.into());
+                                }
+                                let refused = value(&call_direct(&server, other, retry).await);
+                                assert_eq!(
+                                    refused["error"]["code"], "operation.business_id_conflict",
+                                    "{tool} retried as {other} for {domain:?}: {refused}"
+                                );
+                            }
+                            assert_eq!(rpc.received_requests().await.unwrap().len(), requests);
+                            assert_eq!(sep10.requests().await, sign_ins);
                             let replay = value(&call_direct(&server, tool, args).await);
                             assert_eq!(
                                 replay["data"]["operation"]["state"], "payload_released",
                                 "{replay}"
                             );
                         }
-                        assert_eq!(authorized(), n + 2);
+                        assert_eq!(authorized(), earlier + n + 2);
                         assert_eq!(
                             ApprovalStatus::new(&server.window_store, server.security_profile())
                                 .find_by_nonce(nonce)
@@ -3934,6 +4084,7 @@ pub(crate) mod tests {
                             ApprovalState::Consumed
                         );
                     }
+                    earlier = authorized();
                 }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());

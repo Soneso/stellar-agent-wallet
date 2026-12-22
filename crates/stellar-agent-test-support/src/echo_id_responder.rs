@@ -14,6 +14,8 @@
 //! flows through a mocked Stellar RPC endpoint.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use wiremock::{Request, Respond, ResponseTemplate};
@@ -92,6 +94,8 @@ impl Respond for EchoIdResponder {
 #[derive(Clone, Debug, Default)]
 pub struct KeyedLedgerEntriesResponder {
     entries: Arc<std::collections::HashMap<String, serde_json::Value>>,
+    answered: Option<(usize, Duration)>,
+    seen: Arc<AtomicUsize>,
 }
 
 impl KeyedLedgerEntriesResponder {
@@ -120,6 +124,14 @@ impl KeyedLedgerEntriesResponder {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| panic!("ledger entry fixture has no string `key` field"));
         self.with_entry_for_key(key, entry)
+    }
+
+    /// Answers only the first `answered` requests. Every later request gets a
+    /// JSON-RPC error after `delay`.
+    #[must_use]
+    pub fn answering(mut self, answered: usize, delay: Duration) -> Self {
+        self.answered = Some((answered, delay));
+        self
     }
 
     /// Starts a wiremock server that answers every `POST` with this
@@ -151,6 +163,17 @@ impl Respond for KeyedLedgerEntriesResponder {
             .get("id")
             .cloned()
             .unwrap_or_else(|| serde_json::json!(1));
+
+        let seen = self.seen.fetch_add(1, Ordering::SeqCst);
+        if let Some((_, delay)) = self.answered.filter(|(answered, _)| seen >= *answered) {
+            return ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": "fixture fault"},
+                }));
+        }
 
         let payload =
             if body.get("method").and_then(serde_json::Value::as_str) == Some("getLedgerEntries") {

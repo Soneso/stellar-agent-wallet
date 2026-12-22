@@ -549,7 +549,7 @@ for build configuration, admitted operations, and exclusions. Per tool on
   `network.mainnet_write_forbidden` in every build, except both x402 payment
   tools and the four classic commits. Both rule creation actions refuse mainnet
   before the toolset policy gate. On protected testnet, rule proposal and commit,
-  all four SEP-43 signing tools and SEP-53 message signing return
+  all four SEP-43 signing tools, SEP-53 message signing, `stellar_dex_trade` and both vault tools return
   `profile.protected_writes_unavailable`.
   Default builds enable the `mainnet-write` feature. These builds admit the four classic commits and both x402
   payment tools after setup. With the feature off, these tools refuse mainnet
@@ -852,8 +852,8 @@ The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
 reads, capped by any persisted per-attempt `send_by_ms` (`maxTime - 30s`, capped
 by authority expiry and unchanged across restart). The profile's
-`submit_timeout_seconds` bounds only classic send/confirmation and x402 signed
-re-simulation.
+`submit_timeout_seconds` bounds only classic send/confirmation, x402 signed
+re-simulation, and each phase of vault calls and swaps.
 
 A standalone prepare or commit probe timeout returns
 `network.endpoint_identity_unavailable`. Before authorization resolution, a readiness
@@ -897,9 +897,9 @@ the check's time counts toward that expiry.
 The classic prepare tools check the per-operation fee against the effective
 signed/profile `classic_max_fee_per_op_stroops`. On protected profiles, commit
 checks require a signed cap even when the profile sets one, using
-the smaller value when both exist. Unsigned preparation checks the stored cap
-when no signed policy is loaded, and standard profiles keep stored-only or
-absent fallback. A higher profile value warns. The enabled-policy
+the smaller value when both exist. Protected profiles require a verified policy
+before preparation builds an envelope. Standard testnet uses the stored cap
+if present. A higher profile value warns. The enabled-policy
 minimum separately requires the signed field. The resolver independently
 checks effective fees and thresholds when authorizing the action. The commit tools
 `stellar_pay_commit`, `stellar_create_account_commit`,
@@ -915,7 +915,7 @@ Pay and create-account check fees before rebuilding; claim checks after equality
 The protected-testnet public write latch remains in place.
 The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
-`fee` argument, the profile's `classic_fee_per_op_stroops`, or the envelope.
+`fee` argument, the profile's `classic_fee_per_op_stroops`, the built-in default, or the envelope.
 On protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`.
 Resolver fee failures become `network.mainnet_authorization_refused`.
 
@@ -1509,14 +1509,16 @@ terms.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, upgradable-flag check, role and asset disclosure), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
+| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, role and asset disclosure, upgradable-flag check), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_defindex_vault_withdraw` | Withdraw from a DeFindex vault by redeeming shares, behind the same trust gate. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_trade` | Soroswap router-direct swap, behind a venue allowlist, router WASM-hash pin, and on-chain slippage re-verify, then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_quote` | On-chain Soroswap `router_get_amounts_out` quote for a token path. | Read-only. |
 
+The signing tools require standard testnet. `stellar_dex_trade` checks the source, amounts, path, any supplied deadline, network and both RPC targets before policy evaluation or any request. Its success response reports the effective Unix timestamp in `preview.deadline`, including the default set 300 seconds ahead after settling open reservations and before checking the router pin. The pin, quote and authorization count share one profile timeout. The wallet caps this timeout and the submission timeout at 500 seconds and the time left to the swap deadline. The send and confirmation poll share a fresh budget of that same capped duration. Near the swap deadline, a sent swap can return `submission.tx_timeout` before the full profile timeout elapses. Check the transaction hash before retrying.
+
 The three DeFi signing tools accept an optional `secondary_rpc_url`. On standard testnet, it overrides the secondary endpoint in the profile. If omitted, the tool uses the profile endpoint.
 Signing requires a secondary endpoint on the same network and on a host other than the primary's. Without one the tools refuse with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
-Credentialed input URLs are refused. On a mainnet profile the three tools refuse at entry with `network.mainnet_write_forbidden`, before this input, the lookups, and the gates.
+Credentialed input URLs are refused. On a mainnet profile the three tools refuse at entry with `network.mainnet_write_forbidden`, before this input, the lookups, and the gates. On protected testnet they refuse at entry with `profile.protected_writes_unavailable`.
 
 ### SEP-43 (wallet interface)
 
@@ -1725,7 +1727,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 
 ### x402
 
-Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On mainnet, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
 
 These approval steps apply to mainnet and standard testnet.
@@ -1740,7 +1742,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.

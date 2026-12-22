@@ -12,13 +12,13 @@
 //!   RebalanceManager, VaultFeeReceiver) plus self-managed vs delegated detection
 //!   and Blend-strategy detection by WASM hash.
 //! - **Upgradable** — ordered trust gate refuses when
-//!   `Upgradable:true`; opt-in override with distinct audit event.
+//!   `Upgradable:true`; opt-in override with one logged warning.
 //!
 //! # Behavior
 //!
 //! - Deposit into a DeFindex vault with role disclosure and
 //!   self-managed/delegated handling.
-//! - Upgradable-true refusal; named override → distinct audit event.
+//! - Upgradable-true refusal; named override → one logged warning.
 //!
 //! # Primary consumers
 //!
@@ -78,6 +78,7 @@
 pub mod abi;
 pub mod adapter;
 pub mod criteria;
+pub mod inspection;
 pub mod pins;
 pub mod preview;
 pub mod roles;

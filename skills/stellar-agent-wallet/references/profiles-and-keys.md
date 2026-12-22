@@ -319,9 +319,9 @@ secret.
 |-------|------|----------|---------|-------------|
 | `cross_check_threshold_stroops` | integer | no | `0` | Native threshold; see below. |
 | `[cross_check_thresholds]` | table | no | empty | Asset thresholds; standard-testnet-only overlay. |
-| `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, and `stellar_trustline` use it without a `fee` argument. MCP `stellar_claim` takes no `fee` argument and always uses it. CLI `trustline` uses it without `--fee`, and `pool init` uses it. CLI `pay`, `claim`, and sponsored `accounts create` do not read it and use their command default of 100. When unset, the readers use 100. |
+| `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, and `stellar_trustline` use it without a `fee` argument. MCP `stellar_claim` takes no `fee` argument and always uses it. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--fee`. `pool init` also uses it. The fallback is 100 stroops. Contract deployments and `smart-account multicall` always default to 100. |
 | `classic_max_fee_per_op_stroops` | integer | protected profiles, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
-| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
+| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
 `--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
@@ -332,12 +332,12 @@ Opaque, fee-bump, and multi-operation staged envelopes are outside this
 coverage. The two SEP-43 transaction tools check the fee the wallet account
 pays, rounded up per operation, against the classic cap.
 
-The cap applies to the resolved auto-selected, explicit, profile, or command
-fee, or the decoded envelope fee. A fee equal to the cap passes. A fee above
-it refuses with `fees.percentile_exceeds_cap`, naming the fee's source.
+The cap applies to the resolved auto-selected, explicit, profile, or
+built-in default fee, or the decoded envelope fee. A fee equal to the cap
+passes. A fee above it refuses with `fees.percentile_exceeds_cap`, naming the fee's source.
 Protected profiles require a signed classic fee cap for write and commit checks even when the profile sets one.
 When both exist, the smaller value governs, and a higher profile cap warns.
-Unsigned MCP preparation requires the profile cap when no signed policy is loaded, and standard profiles keep stored-only or absent fallback.
+On protected profiles, MCP preparation requires a verified policy before building an envelope. On standard testnet, the stored cap applies if present.
 The enabled-policy minimum requires the signed cap, and the resolver checks it independently.
 A missing required cap uses `validation.mainnet_fee_cap_required`; resolver fee failures use
 `network.mainnet_authorization_refused`. `profile init --network mainnet`

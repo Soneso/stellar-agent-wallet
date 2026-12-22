@@ -540,9 +540,9 @@ profile at entry with `network.mainnet_write_forbidden`, before any endpoint req
 On testnet and in builds with `mainnet-write`, they probe endpoint identity before
 action reads. Commits probe after admission and before consuming the envelope
 nonce. On protected profiles, commits require a signed classic fee cap even when
-the profile sets one, using the smaller value when both exist. Unsigned
-preparation checks the stored cap when no signed policy is loaded, and standard
-profiles keep stored-only or absent fallback. A higher profile value warns.
+the profile sets one, using the smaller value when both exist. Protected profiles require a verified policy
+before preparation builds an envelope. Standard testnet uses the stored cap
+if present. A higher profile value warns.
 The enabled-policy minimum requires the signed field. The resolver independently
 evaluates effective fees and thresholds for the bound action.
 See [fee precedence](profiles-and-keys.md#thresholds-and-fees).
@@ -759,8 +759,8 @@ Example simulate then commit:
 ```
 
 The classic prepare tools check the per-operation fee against the effective
-signed/profile `classic_max_fee_per_op_stroops`. Unsigned preparation checks
-the stored cap when no signed policy is loaded. The commit tools `stellar_pay_commit`,
+signed/profile `classic_max_fee_per_op_stroops`. Preparation requires a verified
+policy on protected profiles. The commit tools `stellar_pay_commit`,
 `stellar_create_account_commit`, `stellar_trustline_commit`, and
 `stellar_claim_commit` check the fee of the presented envelope before anything
 is signed or sent; on protected profiles they require a signed cap even when the
@@ -1099,7 +1099,7 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, upgradable-flag check, role and asset disclosure), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
+| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, role and asset disclosure, upgradable-flag check), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_defindex_vault_withdraw` | Withdraw from a DeFindex vault by redeeming shares, behind the same trust gate. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_trade` | Soroswap router-direct swap behind a venue allowlist, router WASM-hash pin, and on-chain slippage re-verify, then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_quote` | On-chain Soroswap `router_get_amounts_out` quote for a token path. | Read-only. |
@@ -1111,11 +1111,11 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 | `chain_id` | string | yes | |
 | `vault_address` | string | yes | DeFindex vault C-strkey. |
 | `from_address` | string | yes | Wallet smart-account address (C-strkey). |
-| `amounts_desired` | array (i128 decimal strings) | yes | One per vault asset, in declaration order. A raw JSON number is rejected. |
+| `amounts_desired` | array (i128 decimal strings) | yes | One per vault asset, in declaration order. No negative value, at least one positive. A raw JSON number is rejected. |
 | `amounts_min` | array (i128 decimal strings) | yes | Same length; zero = no slippage protection (not defaulted). A raw JSON number is rejected. |
 | `invest` | bool | no | Auto-invest after deposit; default `false`. |
 | `override_upgradable` | bool | no | Proceed on an upgradable vault; WASM-pin refusal stays non-overridable. |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. Protected testnet refuses at entry with `profile.protected_writes_unavailable`. |
 
 ### stellar_defindex_vault_withdraw arguments
 
@@ -1127,19 +1127,19 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 | `withdraw_shares` | i128 decimal string | yes | Vault shares to redeem. A raw JSON number is rejected. |
 | `min_amounts_out` | array (i128 decimal strings) | yes | One per asset in `total_managed_funds` order; zero = no slippage protection (not defaulted). A raw JSON number is rejected. |
 | `override_upgradable` | bool | no | |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. Protected testnet refuses at entry with `profile.protected_writes_unavailable`. |
 
 ### stellar_dex_trade arguments
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `chain_id` | string | yes | |
+| `chain_id` | string | yes | `stellar:testnet` on standard testnet. Protected testnet refuses with `profile.protected_writes_unavailable`. |
 | `from_address` | string | yes | Wallet smart-account address (C-strkey). |
-| `qty_in` | i128 decimal string | yes | Exact input amount, native base units (7-decimal). A raw JSON number is rejected. |
+| `qty_in` | i128 decimal string | yes | Positive input amount, native base units (7-decimal). A raw JSON number is rejected. |
 | `qty_out_min` | i128 decimal string | yes | Absolute minimum output (non-negative integer, not a percent). A raw JSON number is rejected. |
-| `path` | array (string) | yes | First element input token, last output token; each a C-strkey, `"native"`, or `"CODE:ISSUER"`. |
-| `deadline` | integer (u64) | no | Unix seconds; defaults to `now + 300s`. |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `path` | array (string) | yes | Two to five tokens. First element input token, last output token; each a C-strkey, `"native"`, or `"CODE:ISSUER"`. |
+| `deadline` | integer (u64) | no | Unix seconds, 1 to 3600 seconds ahead. The tool sets the default after settling open reservations and returns the effective value in `preview.deadline` even when omitted (default `now + 300s`). |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. The argument or the profile must supply a secondary on another host before policy evaluation. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
 
 ### stellar_dex_quote arguments
 
@@ -1289,7 +1289,7 @@ Arguments:
 
 ## x402
 
-Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On mainnet, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
 
 Both payment tools accept G, C, M and W payees and retain mux ids throughout
@@ -1458,7 +1458,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.

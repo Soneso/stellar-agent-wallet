@@ -41,18 +41,22 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::policy::v1::ValueClass;
-use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
-use stellar_agent_defi::pins::DefiContractPin;
+use stellar_agent_core::policy::v1::ValueEffects;
+use stellar_agent_defi::adapter::DefiAdapterCtx;
+
+use super::submission_record::defi_rpcs;
 use stellar_agent_dex::{
-    abi::TradeArgs, adapter::DexSwapAdapter, pins::pinned_router_for_network, quote::fetch_quote,
-    sac::canonicalise_path, value::dex_trade_value_leg,
+    abi::TradeArgs,
+    adapter::{
+        DexSwapAdapter, TradeArgError, resolve_deadline, validate_quote_args, validate_trade_args,
+    },
+    pins::{pinned_router_for_network, router_contract_pin},
+    quote::fetch_quote,
+    sac::canonicalise_path,
+    value::dex_trade_value_leg,
 };
-use stellar_agent_network::{StellarRpcClient, enrolled_keyring_signer};
 
 use crate::server::WalletServer;
-use crate::tools::common::DispatchOutcome;
 
 /// The refusal of a `chain_id` with no pinned Soroswap router. It names the
 /// accepted values and never the refused argument.
@@ -80,7 +84,7 @@ const QUOTE_UNRECOGNISED_NETWORK_TEXT: &str = "dex.quote.unrecognised_network: c
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct DexTradeArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    /// CAIP-2 chain identifier `stellar:testnet` on standard testnet.
     pub chain_id: String,
     /// Wallet smart-account address submitting the swap (C-strkey).
     pub from_address: String,
@@ -103,16 +107,17 @@ pub struct DexTradeArgs {
     /// Swap path: first element is the input token, last is the output token.
     ///
     /// Each element is a C-strkey, `"native"`, or `"CODE:ISSUER"` classic asset.
-    /// The path must be specified explicitly.
+    /// Supply 2 to 5 elements.
     pub path: Vec<String>,
     /// Swap deadline as a Unix timestamp (seconds).
     ///
-    /// When absent, defaults to `now + 300s`. The deadline is bounded.
+    /// Supply a time 1 to 3600 seconds ahead. The preview reports the effective
+    /// deadline, including the default set 300 seconds ahead after settling open reservations.
     #[serde(default)]
     pub deadline: Option<u64>,
     /// On standard testnet, this overrides the profile secondary endpoint.
     /// If omitted, the tool uses the profile endpoint.
-    /// Mainnet refuses an input value, including an equal value.
+    /// A secondary on a different host is required before policy evaluation.
     /// URL credentials are refused.
     #[serde(default)]
     pub secondary_rpc_url: Option<String>,
@@ -184,7 +189,8 @@ impl WalletServer {
         description = "Swap tokens via Soroswap ROUTER-DIRECT path. Enforces ordered trust gate: \
                        venue allowlist, router WASM-hash pin, on-chain slippage re-verify. \
                        Requires absolute qty_out_min floor (not a percent). Signs and submits \
-                       via smart-account. Testnet only. A mainnet profile refuses with \
+                       via smart-account. Standard testnet only. Protected testnet refuses with \
+                       profile.protected_writes_unavailable and mainnet with \
                        network.mainnet_write_forbidden at entry. destructive_hint=true, read_only_hint=false.",
         annotations(destructive_hint = true, read_only_hint = false)
     )]
@@ -192,8 +198,12 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<DexTradeArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Structural mainnet refusal, keyed on the server's profile context:
-        // before the policy gate, any key access, and any RPC request.
+        if let Some(refusal) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
+        }
+        // A divergent mainnet context must also refuse before endpoint overrides.
         if self.context.chain_id.is_mainnet() {
             return Ok(crate::tools::common::mainnet_write_forbidden_result());
         }
@@ -205,266 +215,113 @@ impl WalletServer {
         let qty_out_min =
             crate::tools::amount_wire::parse_i128_field("qty_out_min", &args.qty_out_min)?;
 
-        // ── Validate the smart-account address ───────────────────────────────
-        // Every later event names `from_address` by its first and last five
-        // characters, which is a safe rendering of a contract strkey only.
-        if stellar_strkey::Contract::from_string(&args.from_address).is_err() {
-            return Ok(crate::tools::common::business_error_result(
-                "dex.submit_failed",
-                "from_address must be a C-strkey (contract)",
-            ));
-        }
-
-        // ── Resolve network settings ──────────────────────────────────────────
-        let network_passphrase = self.context.network_passphrase();
-        let rpc_url = self.context.rpc_url.as_str();
-
-        // ── Resolve pinned router address and WASM hash for network ──────────
-        // Table lookup only (no RPC); safe to resolve ahead of the policy gate.
-        let (router_address, router_wasm_hash) = pinned_router_for_network(&args.chain_id)
-            .map_err(|_| rmcp::ErrorData::invalid_params(UNRECOGNISED_NETWORK_TEXT, None))?;
-
-        // ── Canonicalise path for display and TradeArgs ───────────────────────
-        // Surface canonicalisation errors (not swallowed): an unresolvable token
-        // address is a structural refusal, not a warning to ignore. Pure
-        // computation (no RPC); safe to resolve ahead of the policy gate.
-        let canonical_path = canonicalise_path(&args.path, network_passphrase).map_err(|e| {
-            rmcp::ErrorData::invalid_params(format!("dex.canonicalisation_failed: {e}"), None)
-        })?;
-
-        // ── Build TradeArgs for the adapter ──────────────────────────────────
-        let trade_args = TradeArgs {
+        let mut trade_args = TradeArgs {
             from_address: args.from_address.clone(),
             amount_in: qty_in,
             amount_out_min: qty_out_min,
-            path: canonical_path.clone(),
+            path: args.path,
             deadline: args.deadline,
         };
+        match validate_trade_args(&trade_args) {
+            Ok(()) => {}
+            Err(TradeArgError::Source) => {
+                return Ok(crate::tools::common::business_error_result(
+                    "dex.submit_failed",
+                    "from_address must be a C-strkey (contract)",
+                ));
+            }
+            Err(e) => {
+                return Ok(crate::tools::submission_record::defi_submit_error_result(
+                    &e.into(),
+                    "dex.submit_failed",
+                ));
+            }
+        };
+        let router_pin = router_contract_pin(&args.chain_id)
+            .map_err(|_| rmcp::ErrorData::invalid_params(UNRECOGNISED_NETWORK_TEXT, None))?;
+        let router_address = router_pin.contract_address.as_str();
+        let network_passphrase = self.context.network_passphrase();
+        trade_args.path = canonicalise_path(&trade_args.path, network_passphrase).map_err(|e| {
+            rmcp::ErrorData::invalid_params(format!("dex.canonicalisation_failed: {e}"), None)
+        })?;
+        stellar_agent_core::profile::caip2::validate_chain_id_matches_profile(
+            &args.chain_id,
+            self.security_profile(),
+        )
+        .map_err(|e| rmcp::ErrorData::invalid_params(format!("chain_id mismatch: {e}"), None))?;
+        let (primary_rpc, secondary_rpc) =
+            defi_rpcs("dex", &self.context.rpc_url, secondary_rpc_url.as_deref())?;
+        let ctx = DefiAdapterCtx::for_profile(
+            &router_pin,
+            &primary_rpc,
+            secondary_rpc.as_ref(),
+            &self.context,
+            &self.profile,
+        );
+        if let Err(e) = stellar_agent_defi::adapter::refuse_request(&ctx) {
+            return Ok(crate::tools::submission_record::defi_submit_error_result(
+                &e,
+                "dex.submit_failed",
+            ));
+        }
 
-        // ── Policy gate (value-carrying; dispatch_gate prerequisite) ──────────
-        // The debit leg is built from the SAME `qty_in` / `canonical_path` used
-        // to construct `trade_args` above (single-decode invariant). `qty_in`
-        // still rides through `args_value` as a decimal STRING (wire-faithful,
-        // deliberate; no criterion reads a decimal-string amount field
-        // numerically from `args_value`). `account_view` / `identity_view` are
-        // `None` and stay `None`: `from_address` is a smart-account contract
-        // (C-strkey), which has no classic `AccountEntry`. `minimum_reserve`'s
-        // classic reserve formula is inapplicable to this account model, and
-        // the DeFi counterparty (the router) is a contract, so home-domain
-        // identity is unanswerable. A rule that configures `minimum_reserve` or
-        // an identity-class criterion on this tool fails closed by design.
-        let value_leg = dex_trade_value_leg(qty_in, &canonical_path, router_address);
-        // Capture the gate-derived leg as an audit record before the descriptor
-        // moves into the gate (single-derivation invariant).
-        let audit_legs = vec![stellar_agent_core::audit_log::ValueLegRecord::from(
-            &value_leg,
-        )];
-        // Also retain an owned clone for the window-state record after
-        // confirmed submit (single-derivation invariant on the recording
-        // side too); `value_leg` itself moves into `ValueClass::single` below.
-        let value_leg_for_record = value_leg.clone();
+        let value_leg = dex_trade_value_leg(qty_in, &trade_args.path, router_address);
         let args_value = json!({
             "chain_id": args.chain_id,
             "from_address": args.from_address,
             "qty_in": args.qty_in,
         });
-        let dispatch_outcome = match self
-            .dispatch_gate_with_value(
+        let gate = match self
+            .defi_policy_gate(
                 "stellar_dex_trade",
                 &args_value,
                 &args.chain_id,
-                ValueClass::single(value_leg),
-                None,
-                None,
+                ValueEffects::new(vec![value_leg]),
             )
             .await
         {
-            Ok(o) => o,
+            Ok(gate) => gate,
             Err(e) => return e.into_result(),
         };
-
-        // Single-shot DeFi tool: RequireApproval is not supported (no two-phase split).
-        if matches!(dispatch_outcome, DispatchOutcome::RequireApproval(_)) {
-            return Ok(crate::tools::common::single_shot_require_approval_error());
-        }
-
-        // ── Build RPCs ────────────────────────────────────────────────────────
-        let primary_rpc = StellarRpcClient::new(rpc_url).map_err(|e| {
-            rmcp::ErrorData::internal_error(format!("dex.rpc_init_failed: {e}"), None)
-        })?;
-        let secondary_rpc: Option<StellarRpcClient> = secondary_rpc_url
-            .as_deref()
-            .map(|url| {
-                StellarRpcClient::new(url).map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("dex.secondary_rpc_init_failed: {e}"),
-                        None,
-                    )
-                })
-            })
-            .transpose()?;
-
+        let deadline = match resolve_deadline(trade_args.deadline) {
+            Ok(value) => value,
+            Err(e) => {
+                return Ok(crate::tools::submission_record::defi_submit_error_result(
+                    &e.into(),
+                    "dex.submit_failed",
+                ));
+            }
+        };
+        trade_args.deadline = Some(deadline);
         let from_redacted = redact_strkey_first5_last5(&args.from_address);
         let router_redacted = redact_strkey_first5_last5(router_address);
-        let path_redacted: Vec<String> = canonical_path
+        let path_redacted: Vec<String> = trade_args
+            .path
             .iter()
             .map(|a| redact_strkey_first5_last5(a))
             .collect();
 
-        // ── Audit pre-flight (fail-closed) ────────────────────────────────────
-        // Proves the profile's audit chain-root key is acquirable BEFORE the
-        // dispatch gate below is consumed, the signer is loaded, or the swap
-        // is submitted. Reused (not re-acquired) for `DefiAdapterCtx::audit_writer`.
-        let audit_profile_name = self.profile_name_for_approval();
-        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &audit_profile_name,
-            self.audit_binding,
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    err.code(),
-                    err.to_string(),
-                ));
-            }
-        };
-
-        // ── DeFi dispatch gate (capability-witness seam) ──────────────────────
-        // "trade" is a live verb, for which the gate always returns Allow.
-        let Ok(GateOutcome::Allow(witness)) = dispatch_gate("trade", router_address) else {
-            return Err(rmcp::ErrorData::internal_error("dex.gate_error", None));
-        };
-
-        tracing::info!(
-            verb = "trade",
-            router_redacted = %router_redacted,
-            from_redacted = %from_redacted,
-            qty_in,
-            qty_out_min,
-            request_id = witness.request_id(),
-            "Soroswap trade: policy gate passed, submitting via adapter"
-        );
-
-        // ── Load signer from keyring ──────────────────────────────────────────
-        let signer_entry_ref = &self.profile.mcp_signer_default;
-        let expected_g_strkey = signer_entry_ref.account.as_str();
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            expected_g_strkey,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(&err, stellar_agent_core::error::WalletError::Auth(_)) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                return Ok(crate::tools::common::business_error_result(
-                    "dex.signer_load_failed",
-                    "could not load signer from keyring",
-                ));
-            }
-        };
-
-        let timeout = self.profile.submit_timeout();
-
-        // ── Construct DefiAdapterCtx with full submit context ─────────────────
-        // The pin is a synthetic DefiContractPin carrying the router address and
-        // network; the actual WASM-hash pin is verified inside DexSwapAdapter::submit
-        // by `verify_soroswap_router_wasm`.  The hash is resolved from the pinned
-        // value for the network via `pinned_router_for_network`.
-        let router_pin = DefiContractPin::new(
-            "soroswap",
-            "router-direct",
-            "default",
-            &args.chain_id,
-            router_address,
-            router_wasm_hash, // resolved per-network from pinned_router_for_network
-            "soroswap-core",  // abi_source_provenance
-        );
-
-        let sequence_floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
-        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-            &router_pin,
-            &primary_rpc,
-            Some(&signer_handle as &(dyn stellar_agent_network::Signer + Send + Sync)),
-            Some(network_passphrase),
-            Some(args.chain_id.as_str()),
-            secondary_rpc.as_ref(),
-            Some(timeout),
-        );
-        // Thread the shared confirmed-sequence floor so this adapter's own
-        // account fetch benefits from the same bounded catch-up poll the
-        // classic commit verbs use, and its confirmed submit advances the
-        // same floor.
-        ctx.sequence_floor = Some(&sequence_floor_hook);
-        // Thread the pre-flight-acquired audit writer into the adapter
-        // context. The attached submission recorder owns the submission's
-        // audit rows, so a confirmed submit writes no ValueActionSubmitted
-        // row; the pre-flight above is what fails closed.
-        ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-
-        // Record the submission before the bytes leave: the receipt, the
-        // pending audit row and the spending-window reservation. The recorder
-        // records a reported success on the receipt and in the reservation
-        // when the policy made one, leaves them standing on every other
-        // answer, and writes no row for a reported success.
-        let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    format!("clock_error: {e}"),
-                    None,
-                ));
-            }
-        };
-        let recorder = match crate::tools::submission_record::build_recorder(
-            crate::tools::submission_record::CommitRecord {
-                policy_decision: dispatch_outcome.audit_decision(),
-                profile: &self.profile,
-                profile_name: audit_profile_name.clone(),
-                tool: "stellar_dex_trade",
-                chain_id: args.chain_id.to_string(),
-                legs: audit_legs.clone(),
-                engine: self.policy_engine.as_ref(),
-                registry: &self.tool_registry,
-                value_class: ValueClass::single(value_leg_for_record),
-                audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: None,
-                approval_nonce: None,
-                approval_dir: None,
-                now_ms,
-                provenance: None,
-            },
-            Some(&sequence_floor_hook),
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                return Ok(crate::tools::submission_record::submission_error_result(
-                    &err, "",
-                ));
-            }
-        };
-        ctx.submission_recorder = Some(&recorder);
-
-        // ── Delegate to DexSwapAdapter::submit (witness consumed inside) ──────
-        let adapter = DexSwapAdapter::new();
-        let submit_result = adapter
-            .submit(
-                &trade_args as &(dyn std::any::Any + Send + Sync),
-                &ctx,
-                witness,
+        match self
+            .submit_defi(
+                "stellar_dex_trade",
+                &DexSwapAdapter::new(),
+                &trade_args,
+                ctx,
+                gate,
+                |request_id| {
+                    tracing::info!(
+                        verb = "trade",
+                        router_redacted = %router_redacted,
+                        from_redacted = %from_redacted,
+                        qty_in,
+                        qty_out_min,
+                        request_id,
+                        "Soroswap trade: policy gate passed, submitting via adapter"
+                    )
+                },
             )
-            .await;
-
-        match submit_result {
+            .await
+        {
             Ok(()) => {
                 let resp = json!({
                     "status": "submitted",
@@ -474,13 +331,13 @@ impl WalletServer {
                         "qty_in": args.qty_in,
                         "qty_out_min": args.qty_out_min,
                         "path_redacted": path_redacted,
-                        "deadline": args.deadline,
+                        "deadline": deadline,
                     },
                     "summary": format!(
                         "Swap {} (min out: {}) via Soroswap ({}-hop) on {}",
                         args.qty_in,
                         args.qty_out_min,
-                        canonical_path.len().saturating_sub(1),
+                        trade_args.path.len().saturating_sub(1),
                         args.chain_id,
                     ),
                 });
@@ -488,10 +345,7 @@ impl WalletServer {
                     serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned());
                 Ok(CallToolResult::success(vec![Content::text(json_str)]))
             }
-            Err(e) => Ok(crate::tools::submission_record::defi_submit_error_result(
-                &e,
-                "dex.submit_failed",
-            )),
+            Err(e) => e.into_result(),
         }
     }
 
@@ -514,18 +368,15 @@ impl WalletServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // ── Parse and validate basic input ────────────────────────────────────
         let qty_in = crate::tools::amount_wire::parse_i128_field("qty_in", &args.qty_in)?;
-        if qty_in <= 0 {
-            return Err(rmcp::ErrorData::invalid_params(
-                "dex.quote.invalid_qty_in: qty_in must be positive",
+        validate_quote_args(qty_in, args.path.len()).map_err(|e| {
+            rmcp::ErrorData::invalid_params(
+                match e {
+                    TradeArgError::Input => "dex.quote.invalid_qty_in: qty_in must be positive",
+                    _ => "dex.quote.path_too_short: path must have at least 2 tokens",
+                },
                 None,
-            ));
-        }
-        if args.path.len() < 2 {
-            return Err(rmcp::ErrorData::invalid_params(
-                "dex.quote.path_too_short: path must have at least 2 tokens",
-                None,
-            ));
-        }
+            )
+        })?;
 
         // ── Resolve network settings ──────────────────────────────────────────
         let network_passphrase = self.context.network_passphrase();
@@ -825,14 +676,13 @@ mod secondary_rule_tests {
 
     fn trade_args(chain_id: &str, secondary: Option<&str>) -> DexTradeArgs {
         serde_json::from_value(serde_json::json!({
-            "chain_id": chain_id, "secondary_rpc_url": secondary, "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "qty_in": "1", "qty_out_min": "0", "path": ["native", "native"], "deadline": 9999999999_i64
+            "chain_id": chain_id, "secondary_rpc_url": secondary, "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "qty_in": "1", "qty_out_min": "0", "path": ["native", "native"]
         }))
         .unwrap()
     }
 
     /// A testnet profile under a mainnet context refuses with the canonical
-    /// code: the refusal keys on the context, not on the profile or the
-    /// argument.
+    /// code even when the profile check passes.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -864,6 +714,27 @@ mod secondary_rule_tests {
         let result = server.call_stellar_dex_trade(args).await;
         let result = result.expect("the mainnet refusal is a business envelope");
         crate::tools::common::assert_mainnet_write_forbidden(&result);
+        let profile = Profile::builder_testnet_named("secondary", "s", "default", "n", "a")
+            .rpc_url(rpc.uri())
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .with_noop_engine()
+            .build();
+        let server = WalletServer::new(profile).unwrap();
+        let result = server
+            .call_stellar_dex_trade(trade_args("stellar:testnet", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "profile.protected_writes_unavailable"
+        );
+        let server = testnet_server(&format!("{}/pubnet", rpc.uri()));
+        let secondary = stellar_agent_test_support::second_loopback_host(&rpc.uri());
+        let result = server
+            .call_stellar_dex_trade(trade_args("stellar:testnet", Some(&secondary)))
+            .await
+            .unwrap();
+        crate::tools::common::assert_mainnet_write_forbidden(&result);
         assert!(rpc.received_requests().await.unwrap().is_empty());
     }
 
@@ -886,8 +757,8 @@ mod secondary_rule_tests {
         assert!(rpc.received_requests().await.unwrap().is_empty());
     }
 
-    /// On testnet the handler still resolves the caller's secondary endpoint:
-    /// a credentialed URL is refused before any lookup or RPC.
+    /// Local refusals must win over the same policy that requires approval
+    /// for the valid control. None of these calls may reach the router.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -896,7 +767,9 @@ mod secondary_rule_tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let rpc = wiremock::MockServer::start().await;
-        let server = testnet_server(&rpc.uri());
+        let mut server = testnet_server(&rpc.uri());
+        server.policy_engine =
+            std::sync::Arc::new(crate::tools::vault::shared_step_tests::RequireApprovalEngine);
         let credentialed = format!("http://agent:secret@{}", rpc.address());
         let args = trade_args("stellar:testnet", Some(credentialed.as_str()));
         let result = server.call_stellar_dex_trade(args).await;
@@ -905,6 +778,55 @@ mod secondary_rule_tests {
             err.message
                 .contains(stellar_agent_core::redact::CREDENTIALED_URL_INPUT_REFUSAL),
             "{err:?}"
+        );
+        let other_host = stellar_agent_test_support::second_loopback_host(&rpc.uri());
+        for (case, expected) in [
+            ("amount", "must be positive"),
+            ("minimum", "must be >= 0"),
+            ("short", "path length"),
+            ("long", "path length"),
+            ("past", "in the past"),
+            ("future", "too far"),
+            ("missing", "no secondary"),
+            ("same", "on a host other"),
+            ("chain", "chain_id mismatch"),
+        ] {
+            let mut args = trade_args("stellar:testnet", Some(&other_host));
+            match case {
+                "amount" => args.qty_in = "0".into(),
+                "minimum" => args.qty_out_min = "-1".into(),
+                "short" => args.path.truncate(1),
+                "long" => args.path = vec!["native".into(); 6],
+                "past" => args.deadline = Some(0),
+                "future" => args.deadline = Some(u64::MAX),
+                "missing" => args.secondary_rpc_url = None,
+                "same" => args.secondary_rpc_url = Some(rpc.uri()),
+                _ => args.chain_id = "stellar:pubnet".into(),
+            }
+            let result = server.call_stellar_dex_trade(args).await;
+            if case == "chain" {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                assert!(err.message.contains(expected));
+            } else {
+                let (code, message, _) =
+                    crate::tools::common::assert_business_envelope(&result.unwrap());
+                let expected_code = if matches!(case, "missing" | "same") {
+                    "smart_account.ledger_witness_unavailable"
+                } else {
+                    "dex.submit_failed"
+                };
+                assert_eq!(code, expected_code, "{case}: {message}");
+                assert!(message.contains(expected), "{case}: {message}");
+            }
+        }
+        let result = server
+            .call_stellar_dex_trade(trade_args("stellar:testnet", Some(&other_host)))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_required_unsupported"
         );
         assert!(rpc.received_requests().await.unwrap().is_empty());
     }
@@ -948,7 +870,6 @@ mod secondary_rule_tests {
                 "qty_in": "1",
                 "qty_out_min": "0",
                 "path": ["native", "native"],
-                "deadline": 9_999_999_999_i64,
             });
             args[field] = serde_json::Value::String(CREDENTIAL_MARKER.to_owned());
             let args: DexTradeArgs = serde_json::from_value(args).unwrap();
@@ -985,6 +906,24 @@ mod secondary_rule_tests {
 
         let rpc = wiremock::MockServer::start().await;
         let server = testnet_server(&rpc.uri());
+        for (qty, message) in [
+            ("0", "dex.quote.invalid_qty_in: qty_in must be positive"),
+            (
+                "1",
+                "dex.quote.path_too_short: path must have at least 2 tokens",
+            ),
+        ] {
+            let err = server
+                .call_stellar_dex_quote(DexQuoteArgs {
+                    chain_id: CREDENTIAL_MARKER.into(),
+                    qty_in: qty.into(),
+                    path: vec!["native".into()],
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(err.message, message);
+        }
         let args: DexQuoteArgs = serde_json::from_value(serde_json::json!({
             "chain_id": CREDENTIAL_MARKER, "qty_in": "1", "path": ["native", "native"]
         }))

@@ -138,12 +138,12 @@
 //! signing window.
 
 use clap::{ArgGroup, Args};
+use stellar_agent_core::StellarAmount;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{AuthError, FeeSource, NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{AuthError, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::PolicyEngine;
 use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1};
-use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, StellarAmount};
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use stellar_xdr::Memo;
 
@@ -155,7 +155,7 @@ use stellar_agent_network::cross_check::{
     AccountObservation, CrossCheckOutcome, CrossCheckView, DestinationObservation, MemoObservation,
     PayWitnessInputs, TrustlineObservation, obtain_classic_witness, obtain_classic_witness_bound,
 };
-use stellar_agent_network::fees::{check_classic_fee_cap_signed, classic_fee_source};
+use stellar_agent_network::fees::{check_classic_fee_cap_signed, default_classic_fee};
 use stellar_agent_network::operational::read_within_readiness_deadline;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
@@ -388,6 +388,8 @@ pub(crate) struct PayArgs {
     memo_return_hex: Option<String>,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    ///
+    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     pub fee: Option<String>,
 
@@ -1780,7 +1782,7 @@ async fn build_unsigned_envelope(
         amount,
     } = inputs;
     let fee_selection =
-        resolve_classic_fee_selection(client, DEFAULT_CLASSIC_FEE_STROOPS, fee_choice).await?;
+        resolve_classic_fee_selection(client, default_classic_fee(profile), fee_choice).await?;
 
     // Fetch source account to get sequence number and verify it exists.
     // Pass empty slice: pay only needs the account sequence number (native balance
@@ -2539,8 +2541,7 @@ where
         Ok(built) => built,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
-    let candidate = operation.candidate(&built.envelope_xdr);
-    let total_fee = match envelope_total_fee(&candidate) {
+    let (total_fee, fee_source) = match operation.selected_fee(&built.envelope_xdr, profile) {
         Ok(fee) => fee,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
@@ -2604,8 +2605,8 @@ where
 
     let body = &policy.body;
     if let Err(e) = check_classic_fee_cap_signed(
-        signing.fee_per_op_stroops(),
-        classic_fee_source(built.fee_choice, FeeSource::CommandDefault),
+        total_fee,
+        fee_source,
         profile,
         Some(body.classic_max_fee_per_op_stroops),
     ) {
@@ -2678,7 +2679,7 @@ where
         operation: signing.handle(),
         rebuild: signing.rebuild(
             built.fee_choice,
-            (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
+            default_classic_fee(profile),
             witness.inputs,
             &thresholds,
         ),
@@ -2880,6 +2881,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -4056,7 +4058,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn pay_cli_default_fee_surfaces_profile_default() {
+    async fn pay_cli_default_fee_names_its_source() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4067,21 +4069,18 @@ pub(crate) mod tests {
         args.amount = "1 XLM".to_owned();
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(
-            &flag_context(&args),
-            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
-            &args,
-        )
-        .await
-        .expect("default fee build succeeds");
-        assert_eq!(
-            built.fee_selection.per_op_stroops,
-            DEFAULT_CLASSIC_FEE_STROOPS
-        );
-        assert_eq!(
-            built.fee_selection.selected_fee_percentile,
-            "profile_default"
-        );
+        let mut profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+        for (stored, fee, label) in [
+            (None, DEFAULT_CLASSIC_FEE_STROOPS, "built_in_default"),
+            (Some(250), 250, "profile_default"),
+        ] {
+            profile.classic_fee_per_op_stroops = stored;
+            let built = build_with_client(&flag_context(&args), &profile, &args)
+                .await
+                .expect("default fee build succeeds");
+            assert_eq!(built.fee_selection.per_op_stroops, fee);
+            assert_eq!(built.fee_selection.selected_fee_percentile, label);
+        }
     }
 
     #[tokio::test]
@@ -11264,7 +11263,7 @@ pub(crate) mod tests {
 
         /// The margin at which the 1 XLM debit alone passes the reserve and
         /// the debit plus any fee crosses it.
-        const FEE_CROSSING_MARGIN: i64 = BALANCE - AMOUNT - RESERVE;
+        pub(crate) const FEE_CROSSING_MARGIN: i64 = BALANCE - AMOUNT - RESERVE;
 
         /// Fee in the policy arguments, mainnet: the fee alone crosses the
         /// reserve, so the policy denies before the confirmation.

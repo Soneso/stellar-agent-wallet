@@ -1437,15 +1437,16 @@ impl WalletServer {
     }
 
     /// Opens the x402 record of a payment under its business id, with the
-    /// intent digest the x402 crate computes. Both protected callers have
-    /// already checked the chain.
+    /// intent digest the x402 crate computes. The caller has already checked
+    /// the chain.
     ///
     /// # Errors
     ///
     /// The call's whole answer as a tool result. It is a business-id
     /// refusal, the replay of a retained operation, or
-    /// `operation.business_id_conflict` for an id bound to another intent.
-    /// It is also `operation.capacity` or a refusal of the store.
+    /// `operation.business_id_conflict` for an id bound to another intent,
+    /// tool or home domain. It is also `operation.capacity` or a refusal of
+    /// the store.
     pub(super) fn x402_entry(
         &self,
         raw: Option<&str>,
@@ -2193,6 +2194,7 @@ mod tests {
                         payer: MainnetConsentFixture::x402_payer(),
                         pay_to: payee.clone(),
                         amount: amount.clone(),
+                        home_domain: None,
                     },
                 }
             } else {
@@ -3215,6 +3217,7 @@ mod tests {
                         payer: f.envelope.source().into(),
                         pay_to: requirements.pay_to,
                         amount: requirements.amount,
+                        home_domain: None,
                     },
                 )
                 .unwrap();

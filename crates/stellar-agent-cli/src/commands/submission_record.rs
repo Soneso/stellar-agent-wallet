@@ -20,6 +20,8 @@ use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
+use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_network::cross_check::CrossCheckWitness;
 use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 use stellar_agent_network::mainnet::authority::MainnetAuthority;
@@ -35,7 +37,136 @@ use stellar_agent_network::{
 
 pub(crate) use stellar_agent_network::submission_flow::StageMarkedRecorder;
 
+use super::policy_engine::{build_v1_policy_engine, evaluate_value_moving_policy_with_value};
 use crate::common::profile_access::ProfileOrigin;
+
+pub(super) fn defi_entry(
+    name: Option<&str>,
+    secondary_rpc_url: Option<&str>,
+    load: impl FnOnce(&str) -> Result<Profile, stellar_agent_core::profile::loader::ProfileLoadError>,
+) -> Result<(Profile, String, NetworkContext), Envelope<()>> {
+    use crate::common::network::{EndpointFlags, network_context_for_command};
+    use crate::common::profile_access::{ensure_cli_write_supported, reconcile_loaded_profile};
+    let resolved = crate::common::resolve_profile_name(name);
+    let profile = reconcile_loaded_profile(load(&resolved.name), &resolved)
+        .map_err(|e| Envelope::err_raw(e.code(), e.message()))?;
+    ensure_cli_write_supported(&profile, &resolved.name).map_err(|e| Envelope::err(&e))?;
+    let context = network_context_for_command(
+        &profile,
+        &resolved.name,
+        EndpointFlags {
+            network: None,
+            rpc_url: None,
+            secondary_rpc_url,
+        },
+    )
+    .map_err(|e| Envelope::err(&e))?;
+    Ok((profile, resolved.name, context))
+}
+
+pub(super) fn defi_rpcs(
+    context: &NetworkContext,
+) -> Result<(StellarRpcClient, Option<StellarRpcClient>), Envelope<()>> {
+    let primary = StellarRpcClient::new(&context.rpc_url)
+        .map_err(|e| Envelope::err_raw("rpc.init_failed", e.to_string()))?;
+    let secondary = context
+        .secondary_rpc_url
+        .as_deref()
+        .map(StellarRpcClient::new)
+        .transpose()
+        .map_err(|e| Envelope::err_raw("rpc.secondary_init_failed", e.to_string()))?;
+    Ok((primary, secondary))
+}
+
+/// The policy gate and recorder must see the same debit and tool, even when
+/// a vault guard runs between them.
+pub(super) struct DefiOperation<'a> {
+    pub profile: &'a Profile,
+    pub profile_name: String,
+    pub adapter: &'a dyn DefiAdapter,
+    pub ctx: DefiAdapterCtx<'a>,
+    pub tool: &'static str,
+    pub verb: &'static str,
+    pub effects: ValueEffects,
+}
+
+impl DefiOperation<'_> {
+    pub(super) async fn evaluate(&self, args: &serde_json::Value) -> Result<u64, Envelope<()>> {
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
+            .map_err(|e| Envelope::err_raw("wallet.clock_error", e.to_string()))?;
+        reconcile_open_reservations(
+            self.profile,
+            &self.profile_name,
+            ProfileOrigin::Persisted,
+            self.ctx.primary_rpc,
+            settlement_oracle(self.profile).as_ref(),
+            now_ms,
+            None,
+        )
+        .await;
+        observe_intents(self.profile, &self.profile_name).await;
+        let engine = build_v1_policy_engine(
+            self.adapter.verb(),
+            &self.profile.policy.engine,
+            self.profile,
+            &self.profile_name,
+        )
+        .map_err(|e| Envelope::err_raw(e.code(), e.to_string()))?;
+        evaluate_value_moving_policy_with_value(
+            engine.as_ref(),
+            self.profile,
+            self.tool,
+            &self.ctx.pin.network,
+            args,
+            ValueClass::Value(self.effects.clone()),
+            self.verb,
+        )?;
+        Ok(now_ms)
+    }
+
+    pub(super) async fn submit_defi(
+        self,
+        args: &(dyn std::any::Any + Send + Sync),
+        now_ms: u64,
+    ) -> Result<(), Envelope<()>> {
+        let mut ctx: DefiAdapterCtx<'_> = self.ctx;
+        let verb = self.adapter.verb();
+        let prefix = if verb == "trade" { "dex" } else { verb };
+        let GateOutcome::Allow(witness) = dispatch_gate(verb, &ctx.pin.contract_address)
+            .map_err(|e| Envelope::err_raw(format!("{prefix}.gate_error"), e.to_string()))?;
+        let audit =
+            super::value_audit::require_value_audit_writer(self.profile, &self.profile_name)
+                .map_err(|e| Envelope::err(&e))?;
+        let signer = stellar_agent_network::enrolled_keyring_signer(
+            &self.profile_name,
+            self.profile,
+            &self.profile.mcp_signer_default.account,
+            None,
+        )
+        .await
+        .map_err(|e| Envelope::err(&e))?;
+        ctx.signer = Some(&signer);
+        ctx.audit_writer = Some(Arc::clone(&audit));
+        let recorder = build_recorder(SubmitRecord {
+            unvalued: None,
+            policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+            profile: self.profile,
+            profile_name: self.profile_name,
+            verb: self.verb,
+            tool: self.tool,
+            chain_id: &ctx.pin.network,
+            effects: Some(&self.effects),
+            audit: Some(audit),
+            now_ms,
+        })
+        .map_err(|e| error_envelope(&e, "", verb))?;
+        ctx.submission_recorder = Some(&recorder);
+        self.adapter
+            .submit(args, &ctx, witness)
+            .await
+            .map_err(|e| defi_submit_error_envelope(&e, verb, &format!("{prefix}.submit_failed")))
+    }
+}
 
 /// Observes retained intents before the caller constructs its policy engine.
 pub(super) async fn observe_intents(profile: &Profile, profile_name: &str) {

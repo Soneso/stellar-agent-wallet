@@ -239,6 +239,7 @@ mod producers {
                             payer: payer.to_owned(),
                             pay_to: requirements.pay_to,
                             amount: requirements.amount,
+                            home_domain: authenticated.then(|| HOME.to_owned()),
                         },
                     )
                     .unwrap();
@@ -2051,7 +2052,7 @@ mod producers {
         }
     }
 
-    /// Off mainnet both x402 tools, dispatched with the x402 kind enabled,
+    /// On standard testnet both x402 tools, dispatched with the x402 kind enabled,
     /// queue their approvals through the direct write and call no approval
     /// facade.
     #[tokio::test]

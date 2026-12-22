@@ -2,7 +2,7 @@
 
 DeFindex vault adapter for the stellar-agent-wallet.
 
-This crate implements the `stellar-agent-defi` `DefiAdapter` trait for the DeFindex vault protocol. It provides typed deposit and withdraw preview and submit with no raw-vector or opaque-calldata signing; a minimum-output floor is required (`amounts_min` on deposit, `min_amounts_out` on withdraw), and its absence is a structural pre-sign refusal. It discloses the four vault roles (Manager, EmergencyManager, RebalanceManager, VaultFeeReceiver), detects self-managed versus delegated vaults, and detects Blend-strategy vaults by WASM hash. An ordered trust gate refuses an upgradable vault, with an opt-in override that logs a `vault.upgradable_override` warning. A self-managed vault, whose depositor controls every fund-affecting role, is exempt.
+This crate implements the `stellar-agent-defi` `DefiAdapter` trait for the DeFindex vault protocol. It provides typed deposit and withdraw preview and submit with no raw-vector or opaque-calldata signing; a minimum-output floor is required (`amounts_min` on deposit, `min_amounts_out` on withdraw), and its absence is a structural pre-sign refusal. It discloses the four vault roles (Manager, EmergencyManager, RebalanceManager, VaultFeeReceiver), detects self-managed versus delegated vaults, and detects Blend-strategy vaults by WASM hash. An ordered trust gate refuses an upgradable vault, with an opt-in override that logs one `vault.upgradable_override` warning. A self-managed vault, whose depositor controls every fund-affecting role, is exempt.
 
 Flash-loan, zapper, and rebalance operations are out of scope.
 

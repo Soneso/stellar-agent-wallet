@@ -33,8 +33,15 @@
 
 use crate::dispatch::SubmitWitness;
 use crate::pins::DefiContractPin;
+use std::time::Duration;
 pub use stellar_agent_core::error::DefiAdapterError;
-use stellar_agent_network::{Signer, StellarRpcClient};
+use stellar_agent_core::profile::caip2::Caip2;
+use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
+use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
+use stellar_agent_network::signing::ledger_witness::{
+    AUTH_VALIDITY_LEDGERS, checked_secondary_rpc_url,
+};
+use stellar_agent_network::{Signer, StellarRpcClient, refuse_mainnet_write};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DefiPreview (typed, serde, no escape hatch)
@@ -144,9 +151,9 @@ impl DefiPreview {
 /// timeout, and submission recorder supply the shared signing flow.
 /// The recorder provides checked admission before any signature.
 ///
-/// Preview calls can omit submission fields. A missing recorder refuses with
-/// [`DefiAdapterError::SigningRefusal`] before network access. Other missing
-/// required fields return [`DefiAdapterError::InvalidArguments`]. If the call has
+/// Preview calls can omit submission fields. A missing recorder or secondary
+/// refuses with [`DefiAdapterError::SigningRefusal`] before network access.
+/// Other missing required fields return [`DefiAdapterError::InvalidArguments`]. If the call has
 /// a second fault, in its arguments, its network or its mainnet target, `submit`
 /// can report that fault instead.
 #[non_exhaustive]
@@ -176,9 +183,8 @@ pub struct DefiAdapterCtx<'a> {
     /// the primary's and refuses with [`DefiAdapterError::SigningRefusal`]
     /// otherwise.
     pub secondary_rpc: Option<&'a StellarRpcClient>,
-    /// Submit polling timeout.
-    ///
-    /// `None` uses a caller-determined default inside the adapter (60s).
+    /// Phase timeout for vault and swap reads and submission. The default is
+    /// 60 seconds. Authorization lifetime and swap expiry can shorten it.
     pub timeout: Option<std::time::Duration>,
     /// Audit writer for the `sa_raw_invocation` row a failed submit writes.
     ///
@@ -210,6 +216,26 @@ pub struct DefiAdapterCtx<'a> {
 }
 
 impl<'a> DefiAdapterCtx<'a> {
+    /// Binds the operation's pin and endpoints to the selected network and profile timeout.
+    #[must_use]
+    pub fn for_profile(
+        pin: &'a DefiContractPin,
+        primary: &'a StellarRpcClient,
+        secondary: Option<&'a StellarRpcClient>,
+        network: &stellar_agent_network::NetworkContext,
+        profile: &stellar_agent_core::profile::Profile,
+    ) -> Self {
+        Self::new_with_submit_ctx(
+            pin,
+            primary,
+            None,
+            Some(network.network_passphrase()),
+            Some(&pin.network),
+            secondary,
+            Some(profile.submit_timeout()),
+        )
+    }
+
     /// Constructs a `DefiAdapterCtx` with optional submit context.
     ///
     /// Pass `None` for submit-only fields when building a preview-only context.
@@ -258,6 +284,77 @@ impl<'a> DefiAdapterCtx<'a> {
             submission_recorder: None,
         }
     }
+}
+
+/// How long the authorization of a call stays valid if every ledger takes the
+/// estimated close time. The authorization counts ledgers, so faster ledgers end
+/// it earlier. The envelope itself carries no time bound.
+const AUTHORIZATION_LIFETIME: Duration =
+    Duration::from_secs(AUTH_VALIDITY_LEDGERS as u64 * ESTIMATED_LEDGER_CLOSE_SECONDS as u64);
+
+/// Returns the signer, passphrase, chain id and bounded phase timeout.
+///
+/// # Errors
+/// Returns invalid arguments if a required submission field is absent.
+pub fn extract_submit_ctx<'a>(
+    ctx: &'a DefiAdapterCtx<'_>,
+) -> Result<(&'a (dyn Signer + Send + Sync), &'a str, &'a str, Duration), DefiAdapterError> {
+    let signer = ctx
+        .signer
+        .ok_or_else(|| DefiAdapterError::InvalidArguments {
+            reason: "submit ctx missing signer (use DefiAdapterCtx::new_with_submit_ctx)"
+                .to_owned(),
+        })?;
+    let network_passphrase =
+        ctx.network_passphrase
+            .ok_or_else(|| DefiAdapterError::InvalidArguments {
+                reason: "submit ctx missing network_passphrase".to_owned(),
+            })?;
+    let chain_id = ctx
+        .chain_id
+        .ok_or_else(|| DefiAdapterError::InvalidArguments {
+            reason: "submit ctx missing chain_id".to_owned(),
+        })?;
+    Ok((signer, network_passphrase, chain_id, phase_timeout(ctx)))
+}
+
+/// The time each phase of a call may take: the inspection, the second read, the
+/// steps before the send, and the send with the confirmation poll.
+///
+/// It is the context's timeout, at most the estimated authorization lifetime. Each phase
+/// counts from its own start, so the poll can wait beyond the end of the
+/// authorization.
+#[must_use]
+pub fn phase_timeout(ctx: &DefiAdapterCtx<'_>) -> Duration {
+    ctx.timeout
+        .unwrap_or(Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS))
+        .min(AUTHORIZATION_LIFETIME)
+}
+
+/// Checks the network binding and witness endpoints without a request.
+///
+/// # Errors
+/// Refuses a mainnet target, a foreign chain id or a missing, invalid or same-host witness.
+pub fn refuse_request(ctx: &DefiAdapterCtx<'_>) -> Result<(), DefiAdapterError> {
+    let passphrase = ctx.network_passphrase.unwrap_or_default();
+    refuse_mainnet_write(passphrase, ctx.primary_rpc.url())
+        .map_err(|_| DefiAdapterError::MainnetWriteForbidden)?;
+    let chain = ctx.chain_id.and_then(|chain_id| chain_id.parse().ok());
+    if chain.is_none() || chain != Caip2::from_passphrase(passphrase) {
+        return Err(DefiAdapterError::InvalidArguments {
+            reason: "chain_id does not belong to the network passphrase".to_owned(),
+        });
+    }
+    let secondary = checked_secondary_rpc_url(
+        ctx.primary_rpc.url(),
+        ctx.secondary_rpc.map(StellarRpcClient::url),
+        passphrase,
+    )
+    .map_err(|e| DefiAdapterError::SigningRefusal {
+        wire_code: "smart_account.ledger_witness_unavailable",
+        message: format!("ledger witness unavailable: {e}"),
+    })?;
+    refuse_mainnet_write(passphrase, secondary).map_err(|_| DefiAdapterError::MainnetWriteForbidden)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

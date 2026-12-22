@@ -42,6 +42,7 @@
 
 use stellar_agent_core::hex::decode_hex32_const;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_network::{StellarRpcClient, WasmHashFetch, fetch_contract_wasm_hash};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -89,12 +90,9 @@ const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
 /// Verifies a DeFindex vault's on-chain WASM hash against the pinned hash
 /// using a two-RPC cross-check.
 ///
-/// This is **step 1** of the ordered trust gate (pin-verify → read Upgradable
-/// → read roles → read assets), which must complete before any vault storage
+/// This is **step 1** of the ordered trust gate (pin-verify → read flag,
+/// roles and assets), which must complete before any vault storage
 /// value is consumed (ordered trust invariant).
-///
-/// The `secondary_rpc` is threaded at the gate call site, NOT via
-/// `DefiAdapterCtx` which carries only a single `primary_rpc`.
 ///
 /// # Errors
 ///
@@ -134,6 +132,20 @@ pub async fn verify_defindex_vault_wasm(
             reason: "unexpected WasmHashFetch variant (future extension)".to_owned(),
         }),
     }
+}
+
+/// The adapter-context pin of the vault at `vault_address` on `network`.
+#[must_use]
+pub fn vault_contract_pin(vault_address: &str, network: &str) -> DefiContractPin {
+    DefiContractPin::new(
+        "defindex",
+        "v1",
+        "default",
+        network,
+        vault_address,
+        DEFINDEX_VAULT_WASM_HASH,
+        "defindex-vault",
+    )
 }
 
 /// Returns `true` if the strategy WASM hash matches the pinned Blend strategy

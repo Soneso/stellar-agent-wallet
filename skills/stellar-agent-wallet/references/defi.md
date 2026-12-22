@@ -55,12 +55,12 @@ Before signing, each one:
    `profile.protected_writes_unavailable`.
 2. Refuses a mainnet profile with `network.mainnet_write_forbidden`, before the
    keyring, the signer, and any RPC call.
-3. Pins the target contract by WASM hash (a two-RPC cross-check when
-   `--secondary-rpc-url` or the profile's `secondary_rpc_url` supplies a
-   secondary) so the named address runs the code the wallet expects. `vault`
-   verifies the vault WASM hash before policy evaluation. `trade` verifies the
+3. Pins the target contract by WASM hash so the named address runs the code the
+   wallet expects. `--secondary-rpc-url` or the profile's `secondary_rpc_url`
+   supplies the secondary endpoint. `vault` requires it and verifies the vault
+   WASM hash on both endpoints before policy evaluation. `trade` verifies the
    router WASM hash inside the adapter, after policy evaluation and the signer
-   load.
+   load, and requires both endpoints for the cross-check.
 4. Evaluates the operator policy engine for the tool descriptor. A `Deny`
    refuses with `policy.deny.<code>`. A `RequireApproval` refuses with
    `policy.approval_required`. Neither the CLI nor the MCP server has an
@@ -87,9 +87,10 @@ Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
 never gate signing. `pool init` refuses mainnet and protected testnet before
 taking the lock. The DeFindex vault WASM hash is identical on testnet and mainnet; Soroswap resolves
-different pinned addresses per network. The MCP DeFi tools refuse a mainnet profile at
+different pinned addresses per network. The MCP DeFi signing tools refuse a mainnet profile at
 entry with `network.mainnet_write_forbidden`, before the policy gate and any RPC
-request.
+request. They refuse protected testnet at entry with
+`profile.protected_writes_unavailable`.
 
 ## Command and tool map
 
@@ -107,20 +108,43 @@ EmergencyManager, RebalanceManager, VaultFeeReceiver), self-managed versus
 delegated detection, and Blend-strategy detection by WASM hash. Flash-loan,
 zapper, and `rebalance` are out of scope. Per-network WASM pins.
 
+Before any request, both operations refuse an amount, a source address, a chain
+id or a secondary endpoint that cannot work. No amount may be negative, and at
+least one desired amount must be positive. A zero beside a positive amount goes
+to the vault, and the simulation decides. A secondary endpoint on a mainnet host
+refuses with `network.mainnet_write_forbidden`. The wallet knows a mainnet host
+by its URL pattern only.
+
 Ordered trust gate (both deposit and withdraw):
 
 1. Verify the vault WASM hash.
-2. Read the upgradable flag.
-3. Read the four vault role addresses; compute self-managed vs delegated mode.
-4. Read on-chain assets, validate the slippage-vector length against the pinned
-   asset count (else `vault.asset_count_mismatch`), detect Blend-backed
-   strategies.
+2. Read the upgradable flag, the four role addresses and the assets in one
+   request to the primary endpoint. Compute self-managed vs delegated mode, and
+   validate the amount lengths against the asset count (else
+   `vault.asset_count_mismatch`).
+3. Detect Blend-backed strategies.
+4. Evaluate the operator policy. The MCP withdrawal evaluates it before step 1,
+   because its value names no vault asset.
 5. Evaluate the upgradable flag in light of the management mode. A self-managed
    vault is exempt and ignores `--override-upgradable`: `--from` holds `Manager`,
    and no other address holds `EmergencyManager` or `RebalanceManager`. Any other
    vault with `upgradable:true` refuses with `vault.upgradable_refused`. Pass
-   `--override-upgradable` to proceed; the wallet then logs a
+   `--override-upgradable` to proceed; the submission then logs one
    `vault.upgradable_override` warning.
+
+The wallet reads the vault again before it signs, because its manager can change
+it in between. It refuses when the assets or their order differ from those of the
+first inspection, and the refusal names the assets that the second read reports.
+After this refusal, do not repeat the command with the same amounts, because each
+amount belongs to the asset at its position. Check the assets of the vault with a
+source other than this endpoint. Then get new amounts and a new consent for them.
+
+The profile's `submit_timeout_seconds` (60 seconds when unset) bounds each phase
+separately: the inspection, the second read, the steps before the send, and the
+send together with the confirmation poll. The wallet caps it at 500 seconds: the
+signed authorization lasts 100 ledgers of about 5 seconds. Faster ledgers end the
+authorization earlier. The send and the poll share one deadline, so a slow send
+leaves less time for the poll.
 
 A slippage floor is required. Its absence is a structural pre-sign refusal:
 there is no implicit "no minimum". A value of `0` per asset means no slippage
@@ -133,11 +157,11 @@ protection on that asset, opted into explicitly.
 | `--profile <NAME>` | Profile to load | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--vault <C-strkey>` | DeFindex vault contract address | Required | none |
 | `--from <C-strkey>` | Wallet smart-account address submitting the deposit | Required | none |
-| `--amounts-desired <i128>...` | Desired deposit amount per asset, in declaration order (one or more) | Required | none |
+| `--amounts-desired <i128>...` | Desired deposit amount per asset, in declaration order (no negative value, at least one positive) | Required | none |
 | `--amounts-min <i128>...` | Minimum accepted amount per asset (same length as `--amounts-desired`); `0` disables slippage protection on that asset | Required | none |
 | `--invest` | Auto-invest immediately after deposit | Optional | `false` |
 | `--override-upgradable` | Proceed on an `upgradable:true` vault that is not self-managed; logs a `vault.upgradable_override` warning | Optional | `false` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required to sign | profile `secondary_rpc_url`, else signing refuses |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 ```bash
 stellar-agent vault deposit \
@@ -150,9 +174,9 @@ stellar-agent vault deposit \
 
 ### `stellar-agent vault withdraw`
 
-Redeems shares. Same venue, signing posture, and five-step trust gate as
-`vault deposit`. `--min-amounts-out` is required; omitting it is a structural
-pre-sign refusal.
+Redeems shares. Same venue, signing posture, early refusals, time bounds, and
+five-step trust gate as `vault deposit`. `--min-amounts-out` is required; omitting
+it is a structural pre-sign refusal.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -162,7 +186,7 @@ pre-sign refusal.
 | `--shares <i128>` | Number of vault shares to redeem (raw on-chain value) | Required | none |
 | `--min-amounts-out <i128>...` | Minimum amount to receive per asset (one or more) | Required | none |
 | `--override-upgradable` | Proceed on an `upgradable:true` vault that is not self-managed | Optional | `false` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required to sign | profile `secondary_rpc_url`, else signing refuses |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 ```bash
 stellar-agent vault withdraw \
@@ -188,6 +212,8 @@ router WASM-hash pin, and an on-chain `router_get_amounts_out` slippage re-check
 immediately before signing. An absent quote or a quote below the floor refuses
 the swap. This re-check is a front-run floor using the swap's own routine, not an
 independent oracle.
+
+Swaps require standard testnet. Before the policy or any request, the wallet checks the source, amounts, path, any supplied deadline and both RPC targets. After settling open reservations, the wallet sets an omitted deadline 300 seconds ahead, before checking the router pin. The router pin, fresh quote and authorization count share one `submit_timeout_seconds` budget. The wallet bounds that budget and the submission timeout by 500 seconds and the remaining time to the swap deadline. The send and confirmation poll share a fresh budget of that same capped duration. Near the swap deadline, a sent swap can return `submission.tx_timeout` before the full profile timeout elapses. Check the transaction hash before retrying.
 
 `--amount-out-min` is an absolute minimum-output floor in base units, not a
 slippage percentage. A percent-string slippage is refused, fail-closed. Token
