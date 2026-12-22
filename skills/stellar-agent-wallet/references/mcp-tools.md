@@ -1099,7 +1099,7 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, upgradable-flag check, role and asset disclosure), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
+| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, role and asset disclosure, upgradable-flag check), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_defindex_vault_withdraw` | Withdraw from a DeFindex vault by redeeming shares, behind the same trust gate. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_trade` | Soroswap router-direct swap behind a venue allowlist, router WASM-hash pin, and on-chain slippage re-verify, then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_quote` | On-chain Soroswap `router_get_amounts_out` quote for a token path. | Read-only. |
@@ -1111,11 +1111,11 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 | `chain_id` | string | yes | |
 | `vault_address` | string | yes | DeFindex vault C-strkey. |
 | `from_address` | string | yes | Wallet smart-account address (C-strkey). |
-| `amounts_desired` | array (i128 decimal strings) | yes | One per vault asset, in declaration order. A raw JSON number is rejected. |
+| `amounts_desired` | array (i128 decimal strings) | yes | One per vault asset, in declaration order. No negative value, at least one positive. A raw JSON number is rejected. |
 | `amounts_min` | array (i128 decimal strings) | yes | Same length; zero = no slippage protection (not defaulted). A raw JSON number is rejected. |
 | `invest` | bool | no | Auto-invest after deposit; default `false`. |
 | `override_upgradable` | bool | no | Proceed on an upgradable vault; WASM-pin refusal stays non-overridable. |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. Protected testnet refuses at entry with `profile.protected_writes_unavailable`. |
 
 ### stellar_defindex_vault_withdraw arguments
 
@@ -1127,7 +1127,7 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 | `withdraw_shares` | i128 decimal string | yes | Vault shares to redeem. A raw JSON number is rejected. |
 | `min_amounts_out` | array (i128 decimal strings) | yes | One per asset in `total_managed_funds` order; zero = no slippage protection (not defaulted). A raw JSON number is rejected. |
 | `override_upgradable` | bool | no | |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. Protected testnet refuses at entry with `profile.protected_writes_unavailable`. |
 
 ### stellar_dex_trade arguments
 

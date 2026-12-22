@@ -61,7 +61,7 @@ use stellar_agent_defindex::{
     pins::verify_defindex_vault_wasm,
     preview::{VaultOperation, VaultOperationPreview},
     roles::{VaultManagementMode, read_vault_roles},
-    storage::read_vault_upgradable_flag,
+    storage::{fetch_vault_instance_storage, read_vault_upgradable_flag},
 };
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_test_support::retry_rpc;
@@ -138,14 +138,16 @@ async fn acceptance_2a_ordered_gate_wasm_pin_upgradable_roles() {
     // ── Step 2: read upgradable flag ──────────────────────────────────────────
     // Only reached AFTER the WASM pin passes (ordered trust invariant).
     // The flag value depends on live vault configuration.
-    let upgradable = retry_rpc!(read_vault_upgradable_flag(DEFINDEX_TESTNET_VAULT, &rpc))
+    let upgradable = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_upgradable_flag(&storage))
         .expect("Acceptance FAIL — could not read upgradable flag from testnet vault");
 
     eprintln!("Acceptance step 2 — upgradable flag read OK: upgradable={upgradable}");
 
     // ── Step 3: read vault roles ──────────────────────────────────────────────
     // Only reached AFTER the WASM pin passes (ordered trust invariant).
-    let roles = retry_rpc!(read_vault_roles(DEFINDEX_TESTNET_VAULT, &rpc))
+    let roles = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_roles(&storage))
         .expect("Acceptance FAIL — could not read vault roles from testnet vault");
 
     eprintln!(
@@ -199,10 +201,12 @@ async fn acceptance_2b_preview_role_disclosure_redaction() {
     ));
     wasm_result.expect("Acceptance FAIL — WASM pin failed; cannot proceed to preview test");
 
-    let upgradable = retry_rpc!(read_vault_upgradable_flag(DEFINDEX_TESTNET_VAULT, &rpc))
+    let upgradable = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_upgradable_flag(&storage))
         .expect("Acceptance FAIL — upgradable read failed");
 
-    let roles = retry_rpc!(read_vault_roles(DEFINDEX_TESTNET_VAULT, &rpc))
+    let roles = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_roles(&storage))
         .expect("Acceptance FAIL — roles read failed");
 
     // Build a deposit preview with no amounts (amounts are purely args-supplied;
@@ -335,7 +339,8 @@ async fn acceptance_2c_upgradable_refusal_and_override() {
     ));
     wasm_result.expect("Acceptance FAIL — WASM pin failed; cannot proceed to upgradable test");
 
-    let upgradable = retry_rpc!(read_vault_upgradable_flag(DEFINDEX_TESTNET_VAULT, &rpc))
+    let upgradable = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_upgradable_flag(&storage))
         .expect("Acceptance FAIL — upgradable read failed");
 
     // Part B tests the upgradable posture in non-self-managed context (NotManager).
@@ -402,7 +407,8 @@ async fn acceptance_2d_management_mode_classification() {
     ));
     wasm_result.expect("Acceptance FAIL — WASM pin failed");
 
-    let roles = retry_rpc!(read_vault_roles(DEFINDEX_TESTNET_VAULT, &rpc))
+    let roles = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_roles(&storage))
         .expect("Acceptance FAIL — roles read failed");
 
     // Assert the fake wallet is NOT the manager (structural: it's a dummy address).
@@ -476,23 +482,22 @@ async fn acceptance_2d_management_mode_classification() {
 /// Verifies the fail-safe: `upgradable=true` is assumed when the entry is
 /// absent (or unreadable), which causes refusal in the upgradable posture.
 ///
-/// This is a deterministic test (no testnet I/O).  It directly tests the
-/// `UpgradableEvalExt::evaluate` behaviour that downstream callers rely on
-/// when `read_vault_upgradable_flag` returns `true` for an absent entry.
+/// This is a deterministic test (no testnet I/O).  It evaluates what
+/// `read_vault_upgradable_flag` returns for a storage map without the entry.
 #[test]
 fn absent_upgradable_entry_fails_closed() {
-    // The read function returns `true` for absent entries (the absent-default fail-safe).
-    // Verify that `true` with no override → refuses (fail-closed).
+    let upgradable = read_vault_upgradable_flag(&stellar_xdr::ScMap::default())
+        .expect("an absent entry is no read failure");
     // NotManager mode: the upgradable refusal applies (self-managed exemption not in play).
     let mode = VaultManagementMode::NotManager;
-    let result = UpgradableEvalExt::evaluate(true, false, &mode);
+    let result = UpgradableEvalExt::evaluate(upgradable, false, &mode);
     assert!(
         result.is_err(),
         "absent upgradable entry (defaulting to true) must refuse without override; got Ok"
     );
 
     // With override: proceeds.
-    let result_override = UpgradableEvalExt::evaluate(true, true, &mode);
+    let result_override = UpgradableEvalExt::evaluate(upgradable, true, &mode);
     assert!(
         result_override.is_ok(),
         "absent upgradable entry with override must proceed; got Err"

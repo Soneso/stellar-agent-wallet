@@ -259,7 +259,7 @@ review of the rebuilt protocol.
 - Refusals and constraints:
   - No raw-vector or opaque-calldata signing; a minimum-output floor is required (`amounts_min` on deposit, `min_amounts_out` on withdraw), and its absence is a structural pre-sign refusal.
   - Per-network WASM pins.
-  - The ordered trust gate refuses an `Upgradable:true` vault by default; an opt-in override logs a `vault.upgradable_override` warning and writes no audit row. A self-managed vault, whose depositor controls every fund-affecting role, is exempt.
+  - The ordered trust gate refuses an `Upgradable:true` vault by default; an opt-in override logs one `vault.upgradable_override` warning and writes no audit row. A self-managed vault, whose depositor controls every fund-affecting role, is exempt.
   - Flash-loan, zapper, and `rebalance` are out of scope.
 
 ## Support matrix

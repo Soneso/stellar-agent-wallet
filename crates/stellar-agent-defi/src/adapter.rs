@@ -176,7 +176,8 @@ pub struct DefiAdapterCtx<'a> {
     /// the primary's and refuses with [`DefiAdapterError::SigningRefusal`]
     /// otherwise.
     pub secondary_rpc: Option<&'a StellarRpcClient>,
-    /// Submit polling timeout.
+    /// Submit polling timeout. The vault adapter also applies it to the reads of
+    /// the inspection and of the submission.
     ///
     /// `None` uses a caller-determined default inside the adapter (60s).
     pub timeout: Option<std::time::Duration>,

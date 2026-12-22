@@ -22,7 +22,7 @@ use stellar_agent_core::policy::v1::{ActionKind, ValueLeg};
 ///
 /// `amounts_desired` and `asset_addresses` are zipped 1:1 by index. The
 /// caller MUST have already confirmed (via
-/// [`crate::abi::VaultDepositArgs::validate_against_asset_count`])
+/// [`crate::abi::VaultCall::validate_against_asset_count`])
 /// that both slices carry the vault's on-chain asset count. Any length
 /// mismatch is truncated to the shorter slice by [`Iterator::zip`] rather
 /// than panicking (a defensive fallback only, since the caller-side length
@@ -33,7 +33,7 @@ use stellar_agent_core::policy::v1::{ActionKind, ValueLeg};
 ///
 /// Callers pass the SAME `amounts_desired` vector later placed into the
 /// `VaultDepositArgs` signed by the adapter, and `asset_addresses` derived
-/// from the SAME PIN-VERIFIED `read_vault_assets` result used to validate the
+/// from the SAME PIN-VERIFIED inspection used to validate the
 /// amounts length (the single-decode invariant). This is a pure function so
 /// it can be unit-tested directly without exercising the async handler.
 #[must_use]

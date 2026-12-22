@@ -82,6 +82,11 @@ landed = [
   "toolset-restriction-lease",
   "typed-authorization-header",
   "typed-signing-payloads",
+  "vault-deposit-composition",
+  "vault-deposit-inspection",
+  "vault-execution-bounds",
+  "vault-withdrawal-composition",
+  "vault-withdrawal-inspection",
   "witness-readiness-fee-caps",
   "x402-authority-hooks",
   "x402-identity-gate",
@@ -163,7 +168,7 @@ change = [
   {key = "x402-required-identity-interface", depends = ["execution-completion-core", "policy-dispatch-snapshot", "mcp-x402-create-execution", "x402-identity-gate", "mcp-x402-business-entry"], change = "Define the required identity interface in x402, inject it from MCP and convert the MCP authenticated-payment donor; a failed gate gives no payment."},
   {key = "vault-deposit-inspection", depends = ["policy-dispatch-snapshot"], change = "Share the vault deposit inspection of pins, roles, assets and strategies, with policy before the operation guard."},
   {key = "vault-withdrawal-inspection", depends = ["vault-deposit-inspection"], change = "Share the vault withdrawal inspection and limits with the same trust and guard order."},
-  {key = "vault-execution-bounds", depends = ["execution-completion-core", "vault-withdrawal-inspection"], change = "Bound vault execution by the profile timeout and share its audit and sequence hooks."},
+  {key = "vault-execution-bounds", depends = ["execution-completion-core", "vault-withdrawal-inspection"], change = "Bound vault execution by the profile timeout, shared by both surfaces; the audit pre-flight and the sequence hook stay on each surface."},
   {key = "dex-execution-checks", depends = ["execution-completion-core", "policy-dispatch-snapshot"], change = "Share the DEX source, deadline and execution checks: early invalid-source refusal and a bounded timeout."},
   {key = "mpp-prepare-policy", depends = ["policy-dispatch-snapshot"], change = "Evaluate MPP prepare policy with a commit lookahead before any preparation state opens."},
   {key = "mpp-commit-authority", depends = ["mpp-prepare-policy"], change = "Recheck the approval at every MPP commit and claim the checked charge atomically."},
@@ -235,7 +240,7 @@ scanner = [
   {suite = "crates/stellar-agent-cli/tests/cli/audit_path_discipline.rs", reads = ["commands/accounts/create.rs", "commands/claim.rs", "commands/pay.rs", "commands/pool/init.rs", "commands/smart_account/execute.rs", "commands/smart_account/multicall.rs", "commands/submission_record.rs", "commands/trustline.rs", "commands/tx/receipt.rs", "commands/tx/status.rs", "commands/value_audit.rs", "src/commands/accounts/deploy_c.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/consent_drain_source_order.rs", reads = ["../../src/commands/accounts/create.rs", "../../src/commands/claim.rs", "../../src/commands/mpp.rs", "../../src/commands/pay.rs", "../../src/commands/submission_record.rs", "../../src/commands/trustline.rs", "../../src/common/mainnet_confirm.rs", "../../src/common/mainnet_write.rs", "commands/accounts/create.rs", "commands/claim.rs", "commands/mpp.rs", "commands/pay.rs", "commands/submission_record.rs", "commands/trustline.rs", "common/mainnet_confirm.rs", "common/mainnet_write.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/friendbot_entry_discipline.rs", reads = ["stellar-agent-cli/src/broken.rs", "stellar-agent-cli/src/commands/accounts/create.rs", "stellar-agent-cli/src/commands/friendbot.rs", "stellar-agent-mcp/src/tools/friendbot.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-cli/tests/cli/halt_check_discipline.rs", reads = ["commands/accounts/create.rs", "commands/accounts/deploy_c.rs", "commands/claim.rs", "commands/mpp.rs", "commands/pay.rs", "commands/pool/init.rs", "commands/profile/enroll_owner_key.rs", "commands/profile/enroll_signer.rs", "commands/smart_account/common.rs", "commands/smart_account/deploy.rs", "commands/smart_account/migrate_verifier.rs", "commands/smart_account/rules.rs", "commands/smart_account/signers.rs", "commands/trustline.rs", "common/profile_access.rs", "common/signer_ceremony.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/halt_check_discipline.rs", reads = ["commands/accounts/create.rs", "commands/accounts/deploy_c.rs", "commands/claim.rs", "commands/mpp.rs", "commands/pay.rs", "commands/pool/init.rs", "commands/profile/enroll_owner_key.rs", "commands/profile/enroll_signer.rs", "commands/smart_account/common.rs", "commands/smart_account/deploy.rs", "commands/smart_account/migrate_verifier.rs", "commands/smart_account/rules.rs", "commands/smart_account/signers.rs", "commands/trustline.rs", "commands/vault.rs", "common/profile_access.rs", "common/signer_ceremony.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/keyring_classification_discipline.rs", reads = ["stellar-agent-core/src/keyring_errors.rs", "stellar-agent-network/src/counterparty/cache.rs", "stellar-agent-network/src/policy_state/store.rs", "stellar-agent-network/src/redact.rs"], allowlists = {ALLOW_SET = 4}},
   {suite = "crates/stellar-agent-cli/tests/cli/profile_flag_discipline.rs", reads = ["commands/accounts/create.rs", "commands/claim.rs", "commands/pay.rs", "commands/smart_account/common.rs", "commands/smart_account/execute.rs", "commands/approve/credential.rs", "commands/audit/bind_carriers.rs", "commands/audit/mod.rs", "commands/fees/stats.rs", "commands/mpp.rs", "commands/profile/add_counterparty.rs", "commands/profile/apply_fragment.rs", "commands/profile/bind_signer.rs", "commands/profile/enable_mainnet.rs", "commands/profile/enroll_owner_key.rs", "commands/profile/enroll_signer.rs", "commands/profile/halt.rs", "commands/profile/reset_mpp_state.rs", "commands/profile/reset_window_state.rs", "commands/profile/rotate_attestation_key.rs", "commands/profile/rotate_audit_key.rs", "commands/profile/rotate_counterparty_key.rs", "commands/profile/rotate_nonce_key.rs", "commands/profile/rotate_policy_state_key.rs", "common/signer_ceremony.rs", "stellar-agent-cli/commands/mpp.rs", "stellar-agent-cli/commands/profile/enroll_signer.rs", "stellar-agent-cli/common/signer_ceremony.rs", "stellar-agent-mcp/tools/mpp.rs", "stellar-agent-mcp/tools/submission_record.rs", "stellar-agent-mcp/tools/x402_authenticated_payment.rs", "stellar-agent-mcp/tools/x402_create_payment.rs"], allowlists = {ALLOW_SET = 0}},
   {suite = "crates/stellar-agent-cli/tests/cli/profile_reconciliation_discipline.rs", reads = ["common/signer_ceremony.rs", "stellar-agent-cli/src/commands/profile/show.rs", "stellar-agent-cli/src/common/profile_access.rs"], allowlists = {ALLOW_SET = 3}},
@@ -903,8 +908,13 @@ deletes = "vault-withdrawal-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/vault.rs:1-1093", "crates/stellar-agent-mcp/src/tools/vault.rs:1-1245"]
 symbols = []
-scope = ["crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-mcp/src/tools/vault.rs"]
-pending_expansion = "Unresolved: the local WASM, role and strategy inspection and the adapter-context construction, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+scope = ["crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-mcp/src/tools/vault.rs", "crates/stellar-agent-defindex/src/adapter.rs", "crates/stellar-agent-defindex/src/inspection.rs"]
+absent = ["run_ordered_trust_gate", "read_vault_gate", "check_upgradable"]
+sequences = [["verify_defindex_vault_wasm", "fetch_vault_instance_storage"]]
+single = "read_vault"
+retain = ["fn run_operation_with_dependencies", "fn inspect_for_tool"]
+delegates_to = "inspect_vault"
+reason = "Argument and result conversion, the policy gate, the audit pre-flight, the signer and the recorder stay on each surface. Each surface reads the vault through inspect_vault, and the adapter reads it again through read_vault before it signs."
 
 [[donor]]
 key = "dex-trade"

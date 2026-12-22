@@ -3,14 +3,13 @@
 //! # What this module does
 //!
 //! Provides:
-//! - [`read_vault_upgradable_flag`]: reads `DataKey::Upgradable` from the
-//!   contract instance via `getLedgerEntries` (step 2 of the ordered gate).
-//! - [`read_vault_assets`]: reads the asset+strategy set from the contract
-//!   instance via `getLedgerEntries` (step 4 of the ordered gate); shared by
-//!   MCP and CLI dispatch sites so Blend-strategy detection and asset-count
-//!   validation are NOT duplicated.
+//! - [`fetch_vault_instance_storage`]: reads the vault's contract instance via
+//!   `getLedgerEntries`.
+//! - [`read_vault_upgradable_flag`]: finds `DataKey::Upgradable` in it.
+//! - [`read_vault_assets`]: finds the asset+strategy set in it.
 //!
-//! All functions MUST be called ONLY after [`crate::pins::verify_defindex_vault_wasm`] passes.
+//! The storage MUST be fetched ONLY after
+//! [`crate::pins::verify_defindex_vault_wasm`] passes.
 //!
 //! # `DataKey::Upgradable` encoding
 //!
@@ -56,7 +55,7 @@ use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_strkey::Contract;
 use stellar_xdr::{
     ContractDataDurability, Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, ReadXdr,
-    ScAddress, ScSymbol, ScVal, ScVec, StringM, VecM,
+    ScAddress, ScMap, ScSymbol, ScVal, ScVec, StringM, VecM,
 };
 
 use crate::abi::{WalletAssetStrategySet, WalletStrategy};
@@ -147,41 +146,10 @@ pub enum VaultStorageFetchError {
 /// Returns `true` when the vault is upgradable (either explicitly set or
 /// absent; the contract's `.unwrap_or(true)` means "absent = upgradable").
 ///
-/// This is **step 2** of the ordered trust gate.  The dispatch site calls
-/// this ONLY after `verify_defindex_vault_wasm` passes.
-///
-/// # Algorithm
-///
-/// 1. Build a `LedgerKey::ContractData` with `ScVal::LedgerKeyContractInstance`.
-/// 2. Call `getLedgerEntries` via the primary RPC (returns base64 XDR entries).
-/// 3. Decode the returned `LedgerEntryData::ContractData`.
-/// 4. Extract the `ContractInstance.storage` map.
-/// 5. Find entry with key `ScVal::Vec([Symbol("Upgradable")])`.
-/// 6. If found: decode as `ScVal::Bool(b)`.
-/// 7. If absent: return `true` (fail-safe, mirroring the contract's `.unwrap_or(true)`).
-///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on any RPC or XDR failure.
-pub async fn read_vault_upgradable_flag(
-    vault_address: &str,
-    primary_rpc: &StellarRpcClient,
-) -> Result<bool, VaultStorageFetchError> {
-    let storage_map = match fetch_vault_instance_storage(
-        vault_address,
-        primary_rpc,
-        "expected ContractData entry",
-        "expected ScVal::ContractInstance in instance entry",
-    )
-    .await?
-    {
-        Some(map) => map,
-        None => {
-            // No storage map → key is absent → upgradable:true (fail-safe).
-            return Ok(true);
-        }
-    };
-
+/// Returns [`VaultStorageFetchError::XdrError`] when the value is not a bool.
+pub fn read_vault_upgradable_flag(storage_map: &ScMap) -> Result<bool, VaultStorageFetchError> {
     // Find DataKey::Upgradable in the instance storage map.
     let upgradable_key = build_unit_variant_scval_key("Upgradable")?;
 
@@ -214,15 +182,10 @@ pub async fn read_vault_upgradable_flag(
 /// by the caller after this function returns, to avoid coupling a network call
 /// to storage decoding.
 ///
-/// This is **step 4** of the ordered trust gate.  Called ONLY after steps 1-3
-/// pass (WASM-pin, upgradable-flag, roles).
-///
 /// # Algorithm
 ///
-/// All assets are stored in contract **instance** storage.  A single
-/// `getLedgerEntries` call (keyed by `LedgerKeyContractInstance`) fetches the
-/// full instance storage map.  The function then locates `DataKey::TotalAssets`
-/// (a `ScVal::U32`) and iterates `DataKey::AssetStrategySet(i)` for each index
+/// All assets are stored in contract **instance** storage.  The function
+/// locates `DataKey::TotalAssets` (a `ScVal::U32`) and iterates `DataKey::AssetStrategySet(i)` for each index
 /// `i` in `0..total`, decoding each value as an `AssetStrategySet` ScMap.
 ///
 /// `DataKey::TotalAssets` encodes as `ScVal::Vec([Symbol("TotalAssets")])`.
@@ -254,21 +217,11 @@ pub async fn read_vault_upgradable_flag(
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on RPC failure, missing `TotalAssets`,
-/// oversized asset count, or XDR decoding errors.
-pub async fn read_vault_assets(
-    vault_address: &str,
-    primary_rpc: &StellarRpcClient,
+/// Returns [`VaultStorageFetchError`] on missing `TotalAssets`, oversized asset
+/// count, or XDR decoding errors.
+pub fn read_vault_assets(
+    storage_map: &ScMap,
 ) -> Result<Vec<WalletAssetStrategySet>, VaultStorageFetchError> {
-    let storage_map = fetch_vault_instance_storage(
-        vault_address,
-        primary_rpc,
-        "expected ContractData entry",
-        "expected ScVal::ContractInstance",
-    )
-    .await?
-    .ok_or(VaultStorageFetchError::TotalAssetsAbsent)?;
-
     // ── Read TotalAssets count ───────────────────────────────────────────────
     let total_assets_key = build_unit_variant_scval_key("TotalAssets")?;
     let mut total: u32 = 0;
@@ -330,14 +283,16 @@ pub async fn read_vault_assets(
 
 /// Fetches and decodes a vault's contract-instance storage map from RPC.
 ///
-/// The error reasons for unexpected `LedgerEntryData` and `ScVal` variants are
-/// passed by the caller so each public reader preserves its existing error text.
-pub(crate) async fn fetch_vault_instance_storage(
+/// An instance without a storage map yields an empty one, in which every key
+/// is absent.
+///
+/// # Errors
+///
+/// Returns [`VaultStorageFetchError`] on any RPC or XDR failure.
+pub async fn fetch_vault_instance_storage(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
-    expected_contract_data_reason: &'static str,
-    expected_instance_reason: &'static str,
-) -> Result<Option<stellar_xdr::ScMap>, VaultStorageFetchError> {
+) -> Result<ScMap, VaultStorageFetchError> {
     let instance_key = build_instance_ledger_key(vault_address)?;
     let response = primary_rpc
         .get_ledger_entries(&[instance_key])
@@ -366,7 +321,7 @@ pub(crate) async fn fetch_vault_instance_storage(
         LedgerEntryData::ContractData(cd) => cd,
         _ => {
             return Err(VaultStorageFetchError::XdrError {
-                reason: expected_contract_data_reason.to_owned(),
+                reason: "expected ContractData entry".to_owned(),
             });
         }
     };
@@ -375,12 +330,12 @@ pub(crate) async fn fetch_vault_instance_storage(
         ScVal::ContractInstance(ci) => ci,
         _ => {
             return Err(VaultStorageFetchError::XdrError {
-                reason: expected_instance_reason.to_owned(),
+                reason: "expected ScVal::ContractInstance in instance entry".to_owned(),
             });
         }
     };
 
-    Ok(instance.storage)
+    Ok(instance.storage.unwrap_or_default())
 }
 
 fn build_instance_ledger_key(vault_address: &str) -> Result<LedgerKey, VaultStorageFetchError> {
@@ -636,6 +591,7 @@ pub(crate) mod tests {
     )]
 
     use super::*;
+    use stellar_agent_test_support::xdr_fixtures::{defindex_asset_scval, defindex_strategy_scval};
 
     /// A 10 KiB `ScVal::String` payload: an untrusted ledger value far larger
     /// than any error reason may be.
@@ -660,17 +616,16 @@ pub(crate) mod tests {
         assert!(!reason.contains("ZZZZ"));
     }
 
-    pub(crate) const TEST_VAULT_ADDR: &str =
-        "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
+    const TEST_VAULT_ADDR: &str = "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
 
-    pub(crate) fn non_contract_data_entry() -> LedgerEntryData {
+    fn non_contract_data_entry() -> LedgerEntryData {
         LedgerEntryData::Ttl(stellar_xdr::TtlEntry {
             key_hash: Hash([0u8; 32]),
             live_until_ledger_seq: 100,
         })
     }
 
-    pub(crate) fn non_instance_contract_data_entry() -> LedgerEntryData {
+    fn non_instance_contract_data_entry() -> LedgerEntryData {
         LedgerEntryData::ContractData(stellar_xdr::ContractDataEntry {
             ext: stellar_xdr::ExtensionPoint::V0,
             contract: ScAddress::Contract(stellar_xdr::ContractId(Hash([0u8; 32]))),
@@ -680,7 +635,7 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) async fn serve_single_ledger_entry<F, Fut, T>(entry: LedgerEntryData, run: F) -> T
+    async fn serve_single_ledger_entry<F, Fut, T>(entry: LedgerEntryData, run: F) -> T
     where
         F: FnOnce(StellarRpcClient) -> Fut,
         Fut: std::future::Future<Output = T>,
@@ -749,41 +704,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn read_vault_upgradable_flag_wrong_entry_kinds_preserve_reasons() {
-        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
-            read_vault_upgradable_flag(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractData entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ContractData entry");
-
-        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
-            read_vault_upgradable_flag(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractInstance entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ScVal::ContractInstance in instance entry");
-    }
-
-    #[tokio::test]
-    async fn read_vault_assets_wrong_entry_kinds_preserve_reasons() {
-        let err = serve_single_ledger_entry(non_contract_data_entry(), |rpc| async move {
-            read_vault_assets(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractData entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ContractData entry");
-
-        let err = serve_single_ledger_entry(non_instance_contract_data_entry(), |rpc| async move {
-            read_vault_assets(TEST_VAULT_ADDR, &rpc)
-                .await
-                .expect_err("non-ContractInstance entry must fail")
-        })
-        .await;
-        assert_bounded_reason(err, "expected ScVal::ContractInstance");
+    async fn fetch_vault_instance_storage_names_a_wrong_entry_kind() {
+        for (entry, reason) in [
+            (non_contract_data_entry(), "expected ContractData entry"),
+            (
+                non_instance_contract_data_entry(),
+                "expected ScVal::ContractInstance in instance entry",
+            ),
+        ] {
+            let err = serve_single_ledger_entry(entry, |rpc| async move {
+                fetch_vault_instance_storage(TEST_VAULT_ADDR, &rpc)
+                    .await
+                    .expect_err("a wrong entry kind must fail")
+            })
+            .await;
+            assert_bounded_reason(err, reason);
+        }
     }
 
     /// `decode_strategy_scval` names the variant of an unexpected strategy
@@ -907,73 +843,6 @@ pub(crate) mod tests {
 
     // ── decode_asset_strategy_set_scval ─────────────────────────────────────
 
-    /// Builds a minimal valid `AssetStrategySet` ScMap fixture for a contract address.
-    ///
-    /// Layout (alphabetically sorted, per soroban-sdk-macros 22.0.3):
-    /// ScMap([{ key: Symbol("address"), val: Address }, { key: Symbol("strategies"), val: Vec([...]) }])
-    fn make_asset_strategy_set_scval(
-        asset_addr_bytes: [u8; 32],
-        strategy_entries: Vec<ScVal>,
-    ) -> ScVal {
-        use stellar_xdr::{ContractId, ScAddress, ScMapEntry, ScVec, VecM};
-
-        let addr_key = ScVal::Symbol(ScSymbol("address".try_into().unwrap()));
-        let strat_key = ScVal::Symbol(ScSymbol("strategies".try_into().unwrap()));
-
-        let asset_sc_addr = ScVal::Address(ScAddress::Contract(ContractId(Hash(asset_addr_bytes))));
-
-        let strat_vec: VecM<ScVal> = strategy_entries.try_into().unwrap();
-        let strat_sc_val = ScVal::Vec(Some(ScVec(strat_vec)));
-
-        let map_entries: VecM<ScMapEntry> = vec![
-            ScMapEntry {
-                key: addr_key,
-                val: asset_sc_addr,
-            },
-            ScMapEntry {
-                key: strat_key,
-                val: strat_sc_val,
-            },
-        ]
-        .try_into()
-        .unwrap();
-
-        ScVal::Map(Some(stellar_xdr::ScMap(map_entries)))
-    }
-
-    /// Builds a `Strategy` ScMap fixture.
-    fn make_strategy_scval(strategy_addr_bytes: [u8; 32], name: &str, paused: bool) -> ScVal {
-        use stellar_xdr::{ContractId, ScAddress, ScMapEntry, ScString, StringM, VecM};
-
-        let addr_key = ScVal::Symbol(ScSymbol("address".try_into().unwrap()));
-        let name_key = ScVal::Symbol(ScSymbol("name".try_into().unwrap()));
-        let paused_key = ScVal::Symbol(ScSymbol("paused".try_into().unwrap()));
-
-        let sc_addr = ScVal::Address(ScAddress::Contract(ContractId(Hash(strategy_addr_bytes))));
-        let name_str: StringM = name.as_bytes().to_vec().try_into().unwrap();
-        let sc_name = ScVal::String(ScString(name_str));
-        let sc_paused = ScVal::Bool(paused);
-
-        let map_entries: VecM<ScMapEntry> = vec![
-            ScMapEntry {
-                key: addr_key,
-                val: sc_addr,
-            },
-            ScMapEntry {
-                key: name_key,
-                val: sc_name,
-            },
-            ScMapEntry {
-                key: paused_key,
-                val: sc_paused,
-            },
-        ]
-        .try_into()
-        .unwrap();
-
-        ScVal::Map(Some(stellar_xdr::ScMap(map_entries)))
-    }
-
     #[test]
     fn decode_asset_strategy_set_well_formed_fixture() {
         use stellar_xdr::{ContractId, ScAddress};
@@ -981,17 +850,21 @@ pub(crate) mod tests {
         let asset_bytes = [0x11u8; 32];
         let strat_bytes = [0x22u8; 32];
 
-        let strategy_scval = make_strategy_scval(strat_bytes, "blend_xlm_usdc", false);
-        let asset_scval = make_asset_strategy_set_scval(asset_bytes, vec![strategy_scval]);
+        let expected_addr = {
+            let c = stellar_strkey::Contract(asset_bytes);
+            format!("{}", stellar_strkey::Strkey::Contract(c))
+        };
+        let expected_strat_addr = {
+            let c = stellar_strkey::Contract(strat_bytes);
+            format!("{}", stellar_strkey::Strkey::Contract(c))
+        };
+        let strategy_scval = defindex_strategy_scval(&expected_strat_addr, "blend_xlm_usdc", false);
+        let asset_scval = defindex_asset_scval(&expected_addr, vec![strategy_scval]);
 
         let result = decode_asset_strategy_set_scval(&asset_scval)
             .expect("well-formed fixture must decode without error");
 
         // Address must round-trip to a C-strkey.
-        let expected_addr = {
-            let c = stellar_strkey::Contract(asset_bytes);
-            format!("{}", stellar_strkey::Strkey::Contract(c))
-        };
         assert_eq!(
             result.address, expected_addr,
             "asset address must match fixture"
@@ -1000,10 +873,6 @@ pub(crate) mod tests {
         assert_eq!(result.strategies.len(), 1, "must have exactly one strategy");
         let strat = &result.strategies[0];
 
-        let expected_strat_addr = {
-            let c = stellar_strkey::Contract(strat_bytes);
-            format!("{}", stellar_strkey::Strkey::Contract(c))
-        };
         assert_eq!(
             strat.address, expected_strat_addr,
             "strategy address must match fixture"

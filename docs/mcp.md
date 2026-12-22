@@ -549,7 +549,7 @@ for build configuration, admitted operations, and exclusions. Per tool on
   `network.mainnet_write_forbidden` in every build, except both x402 payment
   tools and the four classic commits. Both rule creation actions refuse mainnet
   before the toolset policy gate. On protected testnet, rule proposal and commit,
-  all four SEP-43 signing tools and SEP-53 message signing return
+  all four SEP-43 signing tools, SEP-53 message signing and both vault tools return
   `profile.protected_writes_unavailable`.
   Default builds enable the `mainnet-write` feature. These builds admit the four classic commits and both x402
   payment tools after setup. With the feature off, these tools refuse mainnet
@@ -852,8 +852,8 @@ The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
 reads, capped by any persisted per-attempt `send_by_ms` (`maxTime - 30s`, capped
 by authority expiry and unchanged across restart). The profile's
-`submit_timeout_seconds` bounds only classic send/confirmation and x402 signed
-re-simulation.
+`submit_timeout_seconds` bounds only classic send/confirmation, x402 signed
+re-simulation, and each phase of the two vault tools.
 
 A standalone prepare or commit probe timeout returns
 `network.endpoint_identity_unavailable`. Before authorization resolution, a readiness
@@ -1509,14 +1509,14 @@ terms.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, upgradable-flag check, role and asset disclosure), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
+| `stellar_defindex_vault_deposit` | Deposit into a DeFindex vault behind an ordered trust gate (vault WASM-hash pin, role and asset disclosure, upgradable-flag check), then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_defindex_vault_withdraw` | Withdraw from a DeFindex vault by redeeming shares, behind the same trust gate. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_trade` | Soroswap router-direct swap, behind a venue allowlist, router WASM-hash pin, and on-chain slippage re-verify, then a smart-account submit. | Signs via the smart account and submits; policy gate. |
 | `stellar_dex_quote` | On-chain Soroswap `router_get_amounts_out` quote for a token path. | Read-only. |
 
 The three DeFi signing tools accept an optional `secondary_rpc_url`. On standard testnet, it overrides the secondary endpoint in the profile. If omitted, the tool uses the profile endpoint.
 Signing requires a secondary endpoint on the same network and on a host other than the primary's. Without one the tools refuse with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
-Credentialed input URLs are refused. On a mainnet profile the three tools refuse at entry with `network.mainnet_write_forbidden`, before this input, the lookups, and the gates.
+Credentialed input URLs are refused. On a mainnet profile the three tools refuse at entry with `network.mainnet_write_forbidden`, before this input, the lookups, and the gates. On protected testnet they refuse at entry with `profile.protected_writes_unavailable`.
 
 ### SEP-43 (wallet interface)
 

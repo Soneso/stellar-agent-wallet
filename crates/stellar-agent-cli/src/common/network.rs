@@ -5,12 +5,12 @@
 //!
 //! # Two-layer mainnet defence
 //!
-//! Account deployment, smart-account writes and pool initialization refuse
-//! protected profiles before checking flags. Mainnet returns
+//! Account deployment, smart-account writes, pool initialization and vault
+//! writes refuse protected profiles before checking flags. Mainnet returns
 //! `network.mainnet_write_forbidden` and protected testnet returns
-//! `profile.protected_writes_unavailable`. Trade and vault writes refuse
-//! mainnet after building the network context. These refusals exit
-//! with code 1. Staged `pay` and `claim` refuse mainnet before endpoint flags.
+//! `profile.protected_writes_unavailable`. Trade refuses mainnet after
+//! building the network context. These refusals exit with code 1. Staged
+//! `pay` and `claim` refuse mainnet before endpoint flags.
 //! In a build without mainnet writes, full `pay` and `claim`, sponsored
 //! `accounts create` and `trustline` also refuse mainnet before endpoint
 //! flags and write halt admission.
@@ -153,7 +153,7 @@ pub(crate) fn network_context_for_command(
 /// The structural mainnet-write refusal for `chain`: `Some` on mainnet, `None`
 /// otherwise.
 ///
-/// Trade and vault writes check the context before signer access or RPC.
+/// Trade checks the context before signer access or RPC.
 pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
     if chain.is_mainnet() {
         Some(WalletError::Network(NetworkError::MainnetWriteForbidden))

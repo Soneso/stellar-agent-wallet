@@ -175,6 +175,11 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
             "run",
             WRITE_SUPPORTED,
         ),
+        (
+            "commands/vault.rs",
+            "run_operation_with_dependencies",
+            WRITE_SUPPORTED,
+        ),
     ] {
         let source = std::fs::read_to_string(root.join(file)).expect("caller source");
         let lines = production_lines(&source);

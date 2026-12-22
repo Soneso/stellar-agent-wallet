@@ -1202,9 +1202,9 @@ impl WalletServer {
     /// `profile.non_overlayable_field`; a value with credentials is refused on
     /// every chain. An absent value yields the context's secondary endpoint.
     ///
-    /// The DeFi tools refuse a mainnet context with
-    /// `network.mainnet_write_forbidden` before they call this method. Its
-    /// protected arm guards any other caller.
+    /// The DeFi tools refuse mainnet with `network.mainnet_write_forbidden`
+    /// before they call this method, and the vault tools also refuse protected
+    /// testnet. Its protected arm guards any other caller.
     pub(crate) fn secondary_override(
         &self,
         requested: Option<&str>,

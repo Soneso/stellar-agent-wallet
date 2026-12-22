@@ -194,6 +194,16 @@ pub(crate) async fn call_direct(
                 .call_stellar_toolset_invoke(serde_json::from_value(args).unwrap())
                 .await
         }
+        "stellar_defindex_vault_deposit" => {
+            server
+                .call_stellar_defindex_vault_deposit(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_defindex_vault_withdraw" => {
+            server
+                .call_stellar_defindex_vault_withdraw(serde_json::from_value(args).unwrap())
+                .await
+        }
         _ => panic!("not a census entry: {tool}"),
     };
     result.expect("entry refusal is a business result before semantic parsing")
@@ -357,6 +367,22 @@ async fn direct_entry_cases(only: Option<&str>) {
             cases.extend([
                 ("stellar_sep43_sign_message", message.clone()),
                 ("stellar_sep53_sign_message", message),
+                (
+                    "stellar_defindex_vault_deposit",
+                    json!({
+                        "chain_id": "stellar:testnet", "vault_address": "invalid",
+                        "from_address": "invalid", "amounts_desired": ["0"], "amounts_min": ["0"],
+                        "secondary_rpc_url": "https://secondary.example.invalid"
+                    }),
+                ),
+                (
+                    "stellar_defindex_vault_withdraw",
+                    json!({
+                        "chain_id": "stellar:testnet", "vault_address": "invalid",
+                        "from_address": "invalid", "withdraw_shares": "0", "min_amounts_out": ["0"],
+                        "secondary_rpc_url": "https://secondary.example.invalid"
+                    }),
+                ),
             ]);
             for (action, args) in [
                 ("stellar_rule_create", proposal),

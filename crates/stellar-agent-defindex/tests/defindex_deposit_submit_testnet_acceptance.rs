@@ -58,7 +58,7 @@ use stellar_agent_defindex::{
     abi::{VaultDepositArgs, VaultWithdrawArgs},
     adapter::DefindexVaultAdapter,
     pins::{DEFINDEX_VAULT_WASM_HASH, verify_defindex_vault_wasm},
-    storage::read_vault_assets,
+    storage::{fetch_vault_instance_storage, read_vault_assets},
 };
 use stellar_agent_network::{
     Signer, SoftwareSigningKey, StellarRpcClient, fetch_account,
@@ -390,7 +390,8 @@ async fn defindex_deposit_submit_and_confirm() {
         )
     });
 
-    let vault_assets = retry_rpc!(read_vault_assets(DEFINDEX_TESTNET_VAULT, &rpc))
+    let vault_assets = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_assets(&storage))
         .unwrap_or_else(|e| panic!("FAIL — could not read vault assets on-chain: {e:?}"));
 
     eprintln!(
@@ -522,7 +523,7 @@ async fn defindex_deposit_submit_and_confirm() {
     );
     deposit_ctx.submission_recorder = Some(&deposit_recorder);
 
-    let defindex_adapter = DefindexVaultAdapter::new();
+    let defindex_adapter = DefindexVaultAdapter::new(&vault_assets);
     let deposit_result = defindex_adapter
         .submit(&deposit_args, &deposit_ctx, deposit_witness)
         .await;
@@ -724,7 +725,8 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
         )
     });
 
-    let vault_assets = retry_rpc!(read_vault_assets(DEFINDEX_TESTNET_VAULT, &rpc))
+    let vault_assets = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_assets(&storage))
         .unwrap_or_else(|e| panic!("FAIL — could not read vault assets on-chain: {e:?}"));
 
     if vault_assets.is_empty() {
@@ -832,7 +834,7 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     );
     deposit_ctx.submission_recorder = Some(&deposit_recorder);
 
-    let defindex_adapter = DefindexVaultAdapter::new();
+    let defindex_adapter = DefindexVaultAdapter::new(&vault_assets);
     let deposit_result = defindex_adapter
         .submit(&deposit_args, &deposit_ctx, deposit_witness)
         .await;

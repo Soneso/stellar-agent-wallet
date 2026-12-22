@@ -702,7 +702,7 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "vault deposit (vault.rs, run_deposit)",
+            "vault deposit (vault.rs, run_deposit_with_dependencies)",
             owned(&[
                 "vault",
                 "deposit",
@@ -719,7 +719,7 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "vault withdraw (vault.rs, run_withdraw)",
+            "vault withdraw (vault.rs, run_withdraw_with_dependencies)",
             owned(&[
                 "vault",
                 "withdraw",

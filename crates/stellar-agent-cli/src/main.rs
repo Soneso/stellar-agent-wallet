@@ -204,10 +204,12 @@ enum Commands {
 
     /// Deposit or withdraw from a DeFindex vault.
     ///
-    /// Enforces the ordered trust gate: vault WASM-hash pin, upgradable-flag
-    /// check, role disclosure.  Signs and submits via the wallet's
-    /// smart-account. Testnet only. A mainnet profile refuses with
-    /// `network.mainnet_write_forbidden` before any key access or RPC request.
+    /// Enforces the ordered trust gate: vault WASM-hash pin, role
+    /// disclosure, upgradable-flag check.  Signs and submits via the wallet's
+    /// smart-account. Standard testnet only. A mainnet profile refuses with
+    /// `network.mainnet_write_forbidden` and a protected testnet profile with
+    /// `profile.protected_writes_unavailable`, before any key access or RPC
+    /// request.
     Vault(commands::vault::VaultArgs),
 
     /// Swap tokens via the Soroswap ROUTER-DIRECT path.
