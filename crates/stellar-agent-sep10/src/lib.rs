@@ -30,24 +30,56 @@
 //! | [`client`] | [`Sep10Client`] HTTP client |
 //! | [`ephemeral`] | per-request ephemeral-key signing flow |
 //!
-//! ## Feature `mainnet-write`
+//! ## Checked authentication
 //!
-//! `ephemeral::complete_ephemeral_auth_authorized`, the signature of a
-//! prepared mainnet challenge under a consumed message authorization, and its
-//! test hooks exist only in builds with the `mainnet-write` feature, which
-//! also enables it in `stellar-agent-core` and `stellar-agent-network`.
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_sep10::ephemeral::complete_ephemeral_auth_authorized;\n```"
-)]
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_sep10::ephemeral::take_authorized_signings_for_test;\n```"
-)]
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_sep10::ephemeral::corrupt_next_signature_for_test;\n```"
-)]
+//! [`ephemeral::complete_ephemeral_auth_authorized`] borrows a message-use
+//! receipt for either checked chain in both builds. The `mainnet-write`
+//! feature forwards to core and network. Creating a checked Mainnet context
+//! requires it.
+//!
+//! ```
+//! use stellar_agent_network::{CheckedChain, mainnet::{MainnetConsumer, message::MessageUseReceipt}};
+//! use stellar_agent_sep10::{PreparedEphemeralAuth, Sep10Client, Sep10Error, Sep10Session};
+//! use stellar_agent_sep10::ephemeral::complete_ephemeral_auth_authorized;
+//!
+//! async fn complete<C: CheckedChain>(
+//!     client: &Sep10Client, prepared: PreparedEphemeralAuth,
+//!     consumer: MainnetConsumer, receipt: &MessageUseReceipt<C>,
+//! ) -> Result<Sep10Session, Sep10Error> {
+//!     complete_ephemeral_auth_authorized(client, prepared, consumer, receipt).await
+//! }
+//! ```
+//!
+//! Each preparation can sign only once.
+//!
+//! ```compile_fail,E0382
+//! # use stellar_agent_network::mainnet::{MainnetConsumer, message::MessageUseReceipt};
+//! # use stellar_agent_sep10::{PreparedEphemeralAuth, Sep10Client, ephemeral::complete_ephemeral_auth_authorized};
+//! # async fn twice(client: &Sep10Client, prepared: PreparedEphemeralAuth, consumer: MainnetConsumer, receipt: &MessageUseReceipt) {
+//! let _ = complete_ephemeral_auth_authorized(client, prepared, consumer, receipt).await;
+//! let _ = complete_ephemeral_auth_authorized(client, prepared, consumer, receipt).await;
+//! # }
+//! ```
+//!
+//! The caller must consume the authorization to obtain a receipt.
+//!
+//! ```compile_fail,E0308
+//! # use stellar_agent_network::mainnet::{MainnetConsumer, authorization::MainnetMessageSignAuthorization};
+//! # use stellar_agent_sep10::{PreparedEphemeralAuth, Sep10Client, ephemeral::complete_ephemeral_auth_authorized};
+//! # async fn unconsumed(client: &Sep10Client, prepared: PreparedEphemeralAuth, consumer: MainnetConsumer, auth: &MainnetMessageSignAuthorization) {
+//! let _ = complete_ephemeral_auth_authorized(client, prepared, consumer, auth).await;
+//! # }
+//! ```
+//!
+//! A Mainnet receipt cannot authorize a Testnet completion.
+//!
+//! ```compile_fail,E0308
+//! # use stellar_agent_network::{Mainnet, Testnet, mainnet::{MainnetConsumer, message::MessageUseReceipt}};
+//! # use stellar_agent_sep10::{PreparedEphemeralAuth, Sep10Client, ephemeral::complete_ephemeral_auth_authorized};
+//! # async fn wrong_chain(client: &Sep10Client, prepared: PreparedEphemeralAuth, consumer: MainnetConsumer, receipt: &MessageUseReceipt<Mainnet>) {
+//! let _ = complete_ephemeral_auth_authorized::<Testnet>(client, prepared, consumer, receipt).await;
+//! # }
+//! ```
 
 pub mod challenge;
 pub mod client;

@@ -34,9 +34,12 @@
 //! Every ed25519 method of [`Signer`] takes a payload type of the
 //! [`payload`] module, never raw bytes. The public raw constructors refuse
 //! mainnet. Authorized transaction and Soroban payload construction binds the
-//! checked chain of an authorization, while execution remains specialized to
-//! mainnet and public protected-testnet execution remains latched. See the
-//! [`payload`] module for the domains and the compile-time contract.
+//! checked chain of an authorization; [`AuthorizedSorobanAuthPayload::sign`]
+//! signs checked Soroban payloads for testnet in both builds and for mainnet
+//! with `mainnet-write`, while public authorized transaction signing remains
+//! specialized to mainnet and public protected-testnet execution remains
+//! latched. See the [`payload`] module for the domains and the compile-time
+//! contract.
 
 pub mod envelope_signing;
 pub mod hardware;
@@ -47,6 +50,8 @@ pub mod software;
 pub mod source;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_doubles;
+#[cfg(any(test, all(feature = "test-helpers", feature = "test-hooks")))]
+pub mod test_support;
 pub(crate) mod verify_binding;
 pub mod wallet;
 
@@ -179,9 +184,9 @@ pub trait Signer: Send + Sync {
     /// It is built by [`SorobanAuthPayload::from_preimage`] for a network
     /// other than mainnet, or inside an [`AuthorizedSorobanAuthPayload`] under
     /// a checked Soroban intent authorization. Both checked chains construct
-    /// the opaque wrapper, while [`MainnetSorobanAuthPayload::sign`] remains
-    /// specialized to mainnet. A mainnet payload is borrowed only during that
-    /// consuming call, and an authorized payload binds the authorization's
+    /// and sign the opaque wrapper through
+    /// [`AuthorizedSorobanAuthPayload::sign`]. An authorized payload is
+    /// borrowed only during that consuming call and binds the authorization's
     /// agent signer key on either chain. The keyring, software, and hardware
     /// implementations refuse a binding to another key with
     /// `network.mainnet_authorization_refused`.
@@ -191,7 +196,8 @@ pub trait Signer: Send + Sync {
     /// - `stellar_agent_sep43::signing::sign_soroban_auth_entry`: the SEP-43
     ///   `signAuthEntry` G-key path. The x402 and MPP payment paths reach
     ///   this method through it.
-    /// - [`MainnetSorobanAuthPayload::sign`]: the mainnet path, reached from
+    /// - [`AuthorizedSorobanAuthPayload::sign`]: the checked-chain path,
+    ///   reached from
     ///   `stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized`.
     /// - `build_and_sign_delegated_g_key_entry` in
     ///   `stellar_agent_smart_account::managers::auth_entry`: the Delegated

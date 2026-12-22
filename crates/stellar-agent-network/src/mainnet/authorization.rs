@@ -1497,10 +1497,7 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
 }
 
 impl<C: CheckedChain> Authorization<C, SorobanIntent> {
-    #[allow(
-        dead_code,
-        reason = "Soroban signing entry consumers require mainnet-write"
-    )]
+    #[allow(dead_code, reason = "retained for Soroban intent entry inspection")]
     pub(in crate::mainnet) fn entries(
         &self,
     ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {

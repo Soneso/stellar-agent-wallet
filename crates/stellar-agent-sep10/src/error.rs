@@ -257,13 +257,13 @@ pub enum Sep10Error {
         detail: String,
     },
 
-    /// The mainnet authorization of this SEP-10 authentication was refused
+    /// The authorization of this SEP-10 authentication was refused
     /// before the signed challenge was submitted.
     ///
     /// The refused precondition is logged at the refusing path and is not
     /// part of the error.
     #[error(
-        "the mainnet authorization for this SEP-10 authentication was refused; \
+        "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
     )]
     MainnetAuthorizationRefused,
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(refused.wire_code(), "sep10.mainnet_authorization_refused");
         assert_eq!(
             refused.to_string(),
-            "the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
+            "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
         );
     }
 

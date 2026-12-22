@@ -1523,8 +1523,10 @@ is carried inside `data` on success. Protocol failures carry a `sep43.*` wire
 code derived from the SEP-43 error taxonomy (e.g.
 `sep43.wallet_unlock_failed`, `sep43.invalid_network_passphrase`); the
 structural mainnet refusal shares the canonical `network.mainnet_write_forbidden`
-code used by wallet entry guards. Library signing uses
-`sep43.mainnet_signing_forbidden` or `sep43.mainnet_authorization_refused`.
+code used by wallet entry guards. Ordinary library signing uses
+`sep43.mainnet_signing_forbidden` on mainnet. Authorized library signing uses
+`sep43.mainnet_authorization_refused` when a check of its authorization fails,
+except `sep43.invalid_address` for a type 10 entry bound to another address.
 A policy `RequireApproval` verdict that a tool cannot carry to an approval
 refuses fail-closed with `policy.approval_required_unsupported`. The SEP-43
 auth-entry and message tools always refuse it; the transaction tools refuse it

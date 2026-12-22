@@ -4,7 +4,7 @@
 //!
 //! Checked message use follows three steps on its actual chain: mint the bound
 //! record, consume it durably, and validate the prepared challenge against the
-//! receipt. The public authorized SEP-10 route remains Mainnet-only.
+//! receipt. SEP-10 completion accepts either checked chain in both builds.
 //! The message resolver mints a zero-value [`super::AuthorizationDomain::Message`]
 //! record over [`MessageFacts`]. Consumption makes that record durably used
 //! and returns a [`MessageUseReceipt`].
