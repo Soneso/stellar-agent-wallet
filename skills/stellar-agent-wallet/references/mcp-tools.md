@@ -540,9 +540,9 @@ profile at entry with `network.mainnet_write_forbidden`, before any endpoint req
 On testnet and in builds with `mainnet-write`, they probe endpoint identity before
 action reads. Commits probe after admission and before consuming the envelope
 nonce. On protected profiles, commits require a signed classic fee cap even when
-the profile sets one, using the smaller value when both exist. Unsigned
-preparation checks the stored cap when no signed policy is loaded, and standard
-profiles keep stored-only or absent fallback. A higher profile value warns.
+the profile sets one, using the smaller value when both exist. Protected profiles require a verified policy
+before preparation builds an envelope. Standard testnet uses the stored cap
+if present. A higher profile value warns.
 The enabled-policy minimum requires the signed field. The resolver independently
 evaluates effective fees and thresholds for the bound action.
 See [fee precedence](profiles-and-keys.md#thresholds-and-fees).
@@ -759,8 +759,8 @@ Example simulate then commit:
 ```
 
 The classic prepare tools check the per-operation fee against the effective
-signed/profile `classic_max_fee_per_op_stroops`. Unsigned preparation checks
-the stored cap when no signed policy is loaded. The commit tools `stellar_pay_commit`,
+signed/profile `classic_max_fee_per_op_stroops`. Preparation requires a verified
+policy on protected profiles. The commit tools `stellar_pay_commit`,
 `stellar_create_account_commit`, `stellar_trustline_commit`, and
 `stellar_claim_commit` check the fee of the presented envelope before anything
 is signed or sent; on protected profiles they require a signed cap even when the

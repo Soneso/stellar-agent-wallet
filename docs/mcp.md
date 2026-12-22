@@ -897,9 +897,9 @@ the check's time counts toward that expiry.
 The classic prepare tools check the per-operation fee against the effective
 signed/profile `classic_max_fee_per_op_stroops`. On protected profiles, commit
 checks require a signed cap even when the profile sets one, using
-the smaller value when both exist. Unsigned preparation checks the stored cap
-when no signed policy is loaded, and standard profiles keep stored-only or
-absent fallback. A higher profile value warns. The enabled-policy
+the smaller value when both exist. Protected profiles require a verified policy
+before preparation builds an envelope. Standard testnet uses the stored cap
+if present. A higher profile value warns. The enabled-policy
 minimum separately requires the signed field. The resolver independently
 checks effective fees and thresholds when authorizing the action. The commit tools
 `stellar_pay_commit`, `stellar_create_account_commit`,
@@ -915,7 +915,7 @@ Pay and create-account check fees before rebuilding; claim checks after equality
 The protected-testnet public write latch remains in place.
 The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
-`fee` argument, the profile's `classic_fee_per_op_stroops`, or the envelope.
+`fee` argument, the profile's `classic_fee_per_op_stroops`, the built-in default, or the envelope.
 On protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`.
 Resolver fee failures become `network.mainnet_authorization_refused`.
 

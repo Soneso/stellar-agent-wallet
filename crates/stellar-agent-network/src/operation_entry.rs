@@ -786,7 +786,10 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
         .ok_or(ValidationError::MainnetFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
-        request.default_fee_per_op_stroops,
+        (
+            request.default_fee_per_op_stroops,
+            request.default_fee_source.clone(),
+        ),
         request.fee_choice,
     )
     .await?

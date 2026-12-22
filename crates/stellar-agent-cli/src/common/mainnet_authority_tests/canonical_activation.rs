@@ -452,15 +452,20 @@ async fn a_rebuilt_fee_above_the_cap_refuses_before_any_side_effect() {
     ];
     for (verb, name) in Verb::ALL.into_iter().zip(names) {
         let moves = Moves::new();
-        moves.fee.store(FEE_ABOVE_CAP, Ordering::SeqCst);
         let (primary, oracle) = moves.endpoints(verb);
-        let fixture = verb
+        let mut fixture = verb
             .spec(name)
             .primary(primary)
             .oracle(oracle)
             .rules(rules(verb, true))
             .build()
             .await;
+        let fee = Arc::clone(&moves.fee);
+        let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+        fixture.present_with(move |ceremony| {
+            fee.store(FEE_ABOVE_CAP, Ordering::SeqCst);
+            answer(ceremony)
+        });
         let id = crate::common::business_entry::fresh_business_id();
         let (code, result) = run(verb, &fixture, &id).await;
         assert_eq!(code, 1, "{name}: {result}");
@@ -515,35 +520,54 @@ async fn a_rebuilt_fee_above_the_cap_refuses_before_any_side_effect() {
 /// The signed cap per operation below the verbs' 100-stroop default fee.
 const CAP_BELOW_DEFAULT: u32 = 50;
 
+/// Stores `fee` as the default fee of the fixture's profile.
+fn store_profile_fee(fixture: &MainnetFixture, fee: Option<u32>) {
+    let mut profile = fixture.profile();
+    profile.classic_fee_per_op_stroops = fee;
+    stellar_agent_core::profile::loader::save_to_dir(
+        fixture.name,
+        &profile,
+        &stellar_agent_core::profile::schema::default_profile_dir().unwrap(),
+    )
+    .unwrap();
+}
+
 /// A run without a fee whose default fee is above the signed cap refuses
 /// before any side effect, and the signed-cap check before the confirmation
-/// answers. The refusal names the verb's own default: the built-in fee of
-/// `pay`, `claim` and `accounts create`, the profile's fee of `trustline`. A
-/// run with an explicit fee above the cap names `--fee`.
+/// answers. The refusal names the profile's fee when the profile sets one,
+/// else the built-in default. A run with an explicit fee above the cap names
+/// `--fee`. Where the refusal leaves a canonical record, lowering the
+/// profile fee lets the same business id complete.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
     let names = [
-        ["canonical-source-pay", "canonical-source-pay-explicit"],
-        ["canonical-source-claim", "canonical-source-claim-explicit"],
+        [
+            "canonical-source-pay",
+            "canonical-source-pay-profile",
+            "canonical-source-pay-explicit",
+        ],
+        [
+            "canonical-source-claim",
+            "canonical-source-claim-profile",
+            "canonical-source-claim-explicit",
+        ],
         [
             "canonical-source-create",
+            "canonical-source-create-profile",
             "canonical-source-create-explicit",
         ],
         [
             "canonical-source-trustline",
+            "canonical-source-trustline-profile",
             "canonical-source-trustline-explicit",
         ],
     ];
-    for (verb, [default_name, explicit_name]) in Verb::ALL.into_iter().zip(names) {
-        let default_source = if matches!(verb, Verb::Trustline) {
-            FeeSource::ProfileDefault
-        } else {
-            FeeSource::CommandDefault
-        };
-        for (name, fee, per_op, fee_source) in [
-            (default_name, None, 100, default_source),
-            (explicit_name, Some("60"), 60, FeeSource::Explicit),
+    for (verb, [default_name, profile_name, explicit_name]) in Verb::ALL.into_iter().zip(names) {
+        for (name, stored, fee, per_op, fee_source) in [
+            (default_name, None, None, 100, FeeSource::CommandDefault),
+            (profile_name, Some(60), None, 60, FeeSource::ProfileDefault),
+            (explicit_name, Some(40), Some("60"), 60, FeeSource::Explicit),
         ] {
             let fixture = verb
                 .spec(name)
@@ -551,6 +575,7 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
                 .rules(rules(verb, true))
                 .build()
                 .await;
+            store_profile_fee(&fixture, stored);
             let id = crate::common::business_entry::fresh_business_id();
             let (code, result) = run_with_fee(verb, &fixture, &id, fee).await;
             assert_eq!(code, 1, "{name}: {result}");
@@ -570,69 +595,142 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             assert!(fixture.open_authorizations(now).is_empty(), "{name}");
             fixture.assert_no_consent_ceremony();
+
+            // Claim checks the cap before opening its record.
+            if name == profile_name && !matches!(verb, Verb::Claim) {
+                assert_eq!(operation(&fixture, &id).slot_kind, SlotKind::Canonical);
+                store_profile_fee(&fixture, Some(40));
+                let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
+                assert_eq!(code, 0, "{name}: {result}");
+                let sent = fixture.sent_envelopes().await;
+                assert_eq!(sent.len(), 1, "{name}");
+                assert_eq!(sequence_and_fee(&sent[0]).1, 40, "{name}");
+            }
         }
     }
 }
 
-/// A trustline record resumed after the profile's fee rose above the cap
-/// passes the check of its stored envelope, and its rebuild refuses before
-/// any side effect, naming the profile's fee as the source.
+/// The first fee of 100 fits the reserve. A retry bidding the full intent
+/// bound of 200 must fail policy before the oracle or another confirmation.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn resumed_canonical_policy_uses_the_higher_selected_fee() {
+    use crate::common::mainnet_write_fixture::minimum_reserve;
+
+    for (verb, name, margin) in [
+        (Verb::Pay, "pay-resume-policy-fee", pay::FEE_CROSSING_MARGIN),
+        (
+            Verb::Create,
+            "create-resume-policy-fee",
+            create::FEE_CROSSING_MARGIN,
+        ),
+        (
+            Verb::Trustline,
+            "trustline-resume-policy-fee",
+            trustline::FEE_CROSSING_MARGIN,
+        ),
+    ] {
+        let mut fixture = verb
+            .spec(name)
+            .profile_fee_cap(Some(200))
+            .rules(vec![
+                verb.rule("require_approval", &minimum_reserve(margin - 150)),
+            ])
+            .build()
+            .await;
+        fixture.present_with(|_| {
+            Err(stellar_agent_core::WalletError::Approval(
+                stellar_agent_core::error::ApprovalFailure::PresenceCanceled,
+            ))
+        });
+        let id = crate::common::business_entry::fresh_business_id();
+        let (_, first) = run_with_fee(verb, &fixture, &id, None).await;
+        assert_eq!(
+            first["error"]["code"], "approval.presence_canceled",
+            "{name}: {first}"
+        );
+        let records = fixture.window_body()["operations"]["records"].clone();
+        let oracle = fixture.oracle_methods().await.len();
+        let (_, second) = run_with_fee(verb, &fixture, &id, Some("200")).await;
+        assert_eq!(
+            second["error"]["code"], "policy.deny.minimum_reserve_breached",
+            "{name}: {second}"
+        );
+        assert_eq!(fixture.oracle_methods().await.len(), oracle, "{name}");
+        assert_eq!(
+            fixture.window_body()["operations"]["records"],
+            records,
+            "{name}"
+        );
+        assert!(fixture.sent_envelopes().await.is_empty(), "{name}");
+    }
+}
+
+/// A profile fee raised between runs refuses before confirmation on every
+/// verb. Once under the cap, the signed envelope pays the new profile fee.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn a_rebuilt_profile_fee_above_the_cap_names_the_profile() {
-    let name = "canonical-source-trustline-resumed";
-    // The rebuild's readiness check, the primary's second, finds the
-    // endpoint unhealthy; every later check finds it healthy.
-    let primary = Verb::Trustline.ledger().with_script(|method, index, _| {
-        (method == "getHealth" && index == 1).then(|| {
-            json!({
-                "status": "unhealthy",
-                "latestLedger": 2000,
-                "oldestLedger": 1,
-                "ledgerRetentionWindow": 1999,
+    let names = [
+        "canonical-source-pay-resumed",
+        "canonical-source-claim-resumed",
+        "canonical-source-create-resumed",
+        "canonical-source-trustline-resumed",
+    ];
+    for (verb, name) in Verb::ALL.into_iter().zip(names) {
+        // The rebuild's readiness check finds the
+        // endpoint unhealthy; every later check finds it healthy.
+        let primary = verb.ledger().with_script(move |method, index, _| {
+            (method == "getHealth" && index == rebuild_health_index(verb)).then(|| {
+                json!({
+                    "status": "unhealthy",
+                    "latestLedger": 2000,
+                    "oldestLedger": 1,
+                    "ledgerRetentionWindow": 1999,
+                })
             })
-        })
-    });
-    let fixture = Verb::Trustline
-        .spec(name)
-        .primary(primary)
-        .rules(rules(Verb::Trustline, false))
-        .build()
-        .await;
-    let id = crate::common::business_entry::fresh_business_id();
-    let (code, result) = run_with_fee(Verb::Trustline, &fixture, &id, None).await;
-    assert_eq!(
-        code, 1,
-        "the first rebuild finds the endpoint unready: {result}"
-    );
-    let mut profile = fixture.profile();
-    profile.classic_fee_per_op_stroops = Some(FEE_ABOVE_CAP);
-    stellar_agent_core::profile::loader::save_to_dir(
-        fixture.name,
-        &profile,
-        &stellar_agent_core::profile::schema::default_profile_dir().unwrap(),
-    )
-    .unwrap();
-    let (code, result) = run_with_fee(Verb::Trustline, &fixture, &id, None).await;
-    assert_eq!(code, 1, "{result}");
-    assert_eq!(
-        result["error"]["code"], "fees.percentile_exceeds_cap",
-        "{result}"
-    );
-    let message = result["error"]["message"].as_str().unwrap();
-    assert!(
-        message.ends_with("The signature was withheld and nothing was sent."),
-        "the rebuild refuses: {result}"
-    );
-    let expected = cap_text(FEE_ABOVE_CAP, 500, FeeSource::ProfileDefault);
-    assert!(
-        message.contains(&expected),
-        "the refusal names `{expected}`: {result}"
-    );
-    assert!(fixture.sent_envelopes().await.is_empty());
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    assert!(fixture.open_authorizations(now).is_empty());
-    assert_eq!(operation(&fixture, &id).attempts, 0);
+        });
+        let fixture = verb
+            .spec(name)
+            .primary(primary)
+            .rules(rules(verb, false))
+            .build()
+            .await;
+        let id = crate::common::business_entry::fresh_business_id();
+        let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
+        assert_eq!(
+            code, 1,
+            "the first rebuild finds the endpoint unready: {result}"
+        );
+        let oracle = fixture.oracle_methods().await.len();
+        store_profile_fee(&fixture, Some(FEE_ABOVE_CAP));
+        let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
+        assert_eq!(code, 1, "{result}");
+        assert_eq!(
+            result["error"]["code"], "fees.percentile_exceeds_cap",
+            "{result}"
+        );
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            !message.contains("The signature was withheld and nothing was sent."),
+            "{name}: the cap must refuse before confirmation: {result}"
+        );
+        assert_eq!(fixture.oracle_methods().await.len(), oracle, "{name}");
+        let expected = cap_text(FEE_ABOVE_CAP, 500, FeeSource::ProfileDefault);
+        assert!(
+            message.contains(&expected),
+            "the refusal names `{expected}`: {result}"
+        );
+        assert!(fixture.sent_envelopes().await.is_empty());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        assert!(fixture.open_authorizations(now).is_empty());
+        assert_eq!(operation(&fixture, &id).attempts, 0);
+        store_profile_fee(&fixture, Some(MOVED_FEE));
+        let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
+        assert_eq!(code, 0, "{result}");
+        let sent = fixture.sent_envelopes().await;
+        assert_eq!(sequence_and_fee(&sent[0]).1, MOVED_FEE, "{name}");
+    }
 }
 
 /// A run that refuses after its record opens and before the confirmation
@@ -780,18 +878,18 @@ async fn a_refused_canonical_begin_leaves_no_authorization() {
     assert_eq!(operation(&fixture, &id).attempts, 1);
 }
 
-/// Opens under `id` an envelope record of the payment the pay verb's
-/// arguments name, over an envelope whose deadline is `max_time_s`, as an
-/// earlier version prepared it, and returns that stored envelope.
-fn open_envelope_record(fixture: &MainnetFixture, id: &str, max_time_s: u64) -> String {
+/// Opens an earlier version's envelope record for the verb's arguments.
+fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time_s: u64) -> String {
+    use crate::common::mainnet_write_fixture::{DESTINATION, ISSUER, NEW_ACCOUNT};
     use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
     use stellar_agent_network::operation_entry::{
-        IntentBaseFacts, Preparation, classic_intent, intent_envelope,
+        IdentityFacts, IntentBaseFacts, Preparation, classic_intent, intent_envelope,
+        operation_identity,
     };
     use stellar_agent_network::policy_state::{OperationKind, OperationRecorder, OperationTool};
     let profile = fixture.profile();
     let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
-        "pay",
+        verb.name(),
         "policy.engine_unavailable",
         &crate::common::mainnet_write::checked_context(
             stellar_agent_network::NetworkContext::mainnet_write,
@@ -804,23 +902,60 @@ fn open_envelope_record(fixture: &MainnetFixture, id: &str, max_time_s: u64) -> 
         &crate::common::mainnet_write::mainnet_profiles_dir().unwrap(),
     )
     .unwrap();
-    let intent = classic_intent(
-        IntentBaseFacts::new(
-            &profile,
-            &fixture.agent.g,
-            &policy.verified,
-            stellar_agent_network::fees::ClassicFeeChoice::Auto(
-                stellar_agent_network::fees::FeePercentile::P95,
-            ),
-            MemoFact::None,
+    let base = IntentBaseFacts::new(
+        &profile,
+        &fixture.agent.g,
+        &policy.verified,
+        stellar_agent_network::fees::ClassicFeeChoice::Auto(
+            stellar_agent_network::fees::FeePercentile::P95,
         ),
-        IntentPayload::Pay {
-            destination: crate::common::mainnet_write_fixture::DESTINATION.to_owned(),
-            asset: IntentAsset::Native,
-            amount_stroops: 10_000_000,
-        },
-    )
-    .unwrap();
+        MemoFact::None,
+    );
+    let (tool, kind, payload) = match verb {
+        Verb::Pay => (
+            OperationTool::CliPay,
+            OperationKind::Pay,
+            IntentPayload::Pay {
+                destination: DESTINATION.to_owned(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10_000_000,
+            },
+        ),
+        Verb::Create => (
+            OperationTool::CliAccountsCreate,
+            OperationKind::CreateAccount,
+            IntentPayload::CreateAccount {
+                destination: NEW_ACCOUNT.to_owned(),
+                starting_balance_stroops: 20_000_000,
+            },
+        ),
+        Verb::Trustline => (
+            OperationTool::CliTrustline,
+            OperationKind::Trustline,
+            IntentPayload::Trustline {
+                issuer: ISSUER.to_owned(),
+                code: "USDC".to_owned(),
+                limit_stroops: i64::MAX,
+            },
+        ),
+        Verb::Claim => (
+            OperationTool::CliClaim,
+            OperationKind::Claim,
+            IntentPayload::Claim {
+                balance_id: stellar_agent_claimable::id::BalanceId::parse(
+                    &claim::mainnet_args(fixture).balance_id,
+                )
+                .unwrap()
+                .to_hex72(),
+                claimant: fixture.agent.g.clone(),
+                asset: IntentAsset::Native,
+                amount_stroops: 100_000_000,
+            },
+        ),
+    };
+    let identity =
+        operation_identity(base.clone(), IdentityFacts::Intent(payload.clone())).unwrap();
+    let intent = classic_intent(base, payload).unwrap();
     let stored = intent_envelope(
         &intent,
         profile.chain_id.network_passphrase(),
@@ -837,7 +972,7 @@ fn open_envelope_record(fixture: &MainnetFixture, id: &str, max_time_s: u64) -> 
         )
         .unwrap();
         let mut writer = writer.lock().unwrap();
-        Preparation::Envelope(*intent.digest().as_bytes())
+        Preparation::Envelope(identity)
             .open(
                 &mut OperationRecorder::new(
                     &PersistedWindowStore::for_profile(fixture.name),
@@ -846,13 +981,52 @@ fn open_envelope_record(fixture: &MainnetFixture, id: &str, max_time_s: u64) -> 
                     "legacy-open",
                 ),
                 BusinessId::parse(id).unwrap(),
-                OperationTool::CliPay,
-                OperationKind::Pay,
+                tool,
+                kind,
                 &stored,
             )
             .unwrap();
     }
     stored
+}
+
+/// The stored envelope bids 100 even though the current profile bids 40.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn resumed_envelope_above_the_cap_names_the_envelope() {
+    let names = [
+        "envelope-cap-pay",
+        "envelope-cap-claim",
+        "envelope-cap-create",
+        "envelope-cap-trustline",
+    ];
+    for (verb, name) in Verb::ALL.into_iter().zip(names) {
+        let fixture = verb
+            .spec(name)
+            .signed_fee_cap(CAP_BELOW_DEFAULT)
+            .rules(rules(verb, true))
+            .build()
+            .await;
+        store_profile_fee(&fixture, Some(40));
+        let id = crate::common::business_entry::fresh_business_id();
+        open_envelope_record(verb, &fixture, &id, now_s() + 90);
+        let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
+        assert_eq!(code, 1, "{name}: {result}");
+        assert_eq!(
+            result["error"]["code"], "fees.percentile_exceeds_cap",
+            "{name}: {result}"
+        );
+        let expected = cap_text(100, CAP_BELOW_DEFAULT, FeeSource::Envelope);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&expected),
+            "{name}: {result}"
+        );
+        fixture.assert_no_consent_ceremony();
+        assert!(fixture.sent_envelopes().await.is_empty(), "{name}");
+    }
 }
 
 /// The current wall clock in Unix seconds.
@@ -873,7 +1047,7 @@ async fn legacy_binding_is_never_promoted() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    let stored = open_envelope_record(&fixture, &id, now_s() + 90);
+    let stored = open_envelope_record(Verb::Pay, &fixture, &id, now_s() + 90);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 0, "{result}");
     let sent = fixture.sent_envelopes().await;
@@ -902,7 +1076,7 @@ async fn an_envelope_record_summary_names_the_ledger() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(&fixture, &id, now_s() + 90);
+    open_envelope_record(Verb::Pay, &fixture, &id, now_s() + 90);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 0, "{result}");
     let summaries = fixture.summaries();
@@ -938,7 +1112,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(&fixture, &id, now_s() - 10);
+    open_envelope_record(Verb::Pay, &fixture, &id, now_s() - 10);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 1, "{result}");
     assert_eq!(result["data"]["operation"]["state"], "expired", "{result}");
@@ -953,7 +1127,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
     let clock = PinnedClock::new(start_ms);
     fixture.present_past_the_deadline(Arc::clone(&clock.hand));
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(&fixture, &id, start_ms / 1000 + 60);
+    open_envelope_record(Verb::Pay, &fixture, &id, start_ms / 1000 + 60);
     let resolutions = signer_resolutions_on_this_thread();
     let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(None);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;

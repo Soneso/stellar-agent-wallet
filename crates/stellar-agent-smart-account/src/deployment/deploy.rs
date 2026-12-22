@@ -198,7 +198,7 @@ pub struct ResolvedFeePerOp {
     pub stroops: u32,
     /// Selection label for the `selected_fee_percentile` result field.
     ///
-    /// One of `"explicit"`, `"profile_default"`, or a percentile label like `"p95"`.
+    /// One of `"explicit"`, `"built_in_default"`, or a percentile label like `"p95"`.
     pub percentile_label: String,
 }
 
@@ -278,7 +278,7 @@ pub struct DeploymentResult {
     pub ledger: Option<u32>,
     /// Selected fee per op in stroops.
     pub selected_fee_per_op_stroops: u32,
-    /// Fee selection label (`"explicit"`, `"profile_default"`, or `"p50"`/`"p95"` etc.).
+    /// Fee selection label (`"explicit"`, `"built_in_default"`, or `"p50"`/`"p95"` etc.).
     pub selected_fee_percentile: String,
     /// Initial signer G-strkey installed by `__constructor`.
     pub initial_signer: String,

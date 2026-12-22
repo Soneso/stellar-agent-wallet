@@ -1,7 +1,7 @@
 //! Integration tests for the subentry-aware pre-flight balance checks.
 //!
 //! Verifies that `stellar_create_account` and `stellar_pay` correctly compute
-//! available native balance using the full Stellar protocol formula:
+//! available XLM for accounts without sponsorship or selling liabilities:
 //!
 //! ```text
 //! available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
@@ -462,8 +462,7 @@ async fn pay_nonnative_preflight_trustline_missing() {
     assert_tool_error(result, "ledger.trustline_missing");
 }
 
-/// Non-native payment: trustline balance insufficient → ledger.insufficient_balance
-/// with asset = USDC.
+/// An insufficient or unreadable USDC balance returns a typed tool error.
 #[tokio::test]
 #[serial(keyring)]
 #[serial]
@@ -481,43 +480,45 @@ async fn pay_nonnative_preflight_trustline_balance_insufficient() {
         .set_password(&nonce_key_b64)
         .expect("set_password");
 
-    let mock_server = MockServer::start().await;
+    for (balance, code) in [
+        (5_000_000, "ledger.insufficient_balance"),
+        (-1, "validation.amount_out_of_range"),
+    ] {
+        let mock_server = MockServer::start().await;
 
-    // Source has ample XLM (20 XLM, 0 subentries) but USDC trustline has only
-    // 5_000_000 stroops (0.5 USDC), while payment requests 10 USDC.
-    let account_xdr = account_entry_xdr(SOURCE_G, 200_000_000, 0);
-    let account_key = account_ledger_key_xdr(SOURCE_G);
-    // Trustline balance: 5_000_000 (below the 100_000_000 requested as "10 USDC").
-    let tl_xdr = trustline_entry_xdr(SOURCE_G, "USDC", USDC_ISSUER_G, 5_000_000);
-    let tl_key = trustline_ledger_key_xdr(SOURCE_G, "USDC", USDC_ISSUER_G);
+        let account_xdr = account_entry_xdr(SOURCE_G, 200_000_000, 0);
+        let account_key = account_ledger_key_xdr(SOURCE_G);
+        let tl_xdr = trustline_entry_xdr(SOURCE_G, "USDC", USDC_ISSUER_G, balance);
+        let tl_key = trustline_ledger_key_xdr(SOURCE_G, "USDC", USDC_ISSUER_G);
 
-    crate::common::mount_testnet_identity(&mock_server).await;
-    crate::common::mount_ready_endpoint(&mock_server).await;
-    Mock::given(method("POST"))
-        .respond_with(EchoIdResponder::new(mock_result_with_trustline(
-            &account_xdr,
-            &account_key,
-            &tl_xdr,
-            &tl_key,
-        )))
-        .up_to_n_times(1)
-        .mount(&mock_server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(EchoIdResponder::new(serde_json::json!({
-            "entries": [],
-            "latestLedger": 1001
-        })))
-        .mount(&mock_server)
-        .await;
+        crate::common::mount_testnet_identity(&mock_server).await;
+        crate::common::mount_ready_endpoint(&mock_server).await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(mock_result_with_trustline(
+                &account_xdr,
+                &account_key,
+                &tl_xdr,
+                &tl_key,
+            )))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [],
+                "latestLedger": 1001
+            })))
+            .mount(&mock_server)
+            .await;
 
-    let profile = testnet_profile_with_rpc(&mock_server.uri());
-    let server = WalletServer::new(profile).expect("WalletServer::new");
+        let profile = testnet_profile_with_rpc(&mock_server.uri());
+        let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    let result = server
-        .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
-        .await;
-    assert_tool_error(result, "ledger.insufficient_balance");
+        let result = server
+            .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
+            .await;
+        assert_tool_error(result, code);
+    }
 }
 
 /// Non-native payment: XLM fee insufficient (not enough XLM after reserves to
@@ -783,6 +784,10 @@ async fn pay_native_profile_fee_override_sets_envelope_total_fee() {
         .expect("data.envelope_xdr must be present");
     assert_eq!(tx_fee_from_envelope_xdr(envelope_xdr), 250);
     assert_eq!(data["simulation"]["fee_stroops"], "250");
+    assert_eq!(
+        data["simulation"]["selected_fee_percentile"],
+        "profile_default"
+    );
 }
 
 /// Missing profile fee override falls back to the protocol minimum per-op fee.
@@ -807,6 +812,10 @@ async fn pay_native_profile_fee_none_uses_default_envelope_total_fee() {
     assert_eq!(
         data["simulation"]["fee_stroops"],
         DEFAULT_CLASSIC_FEE_STROOPS.to_string()
+    );
+    assert_eq!(
+        data["simulation"]["selected_fee_percentile"],
+        "built_in_default"
     );
 }
 

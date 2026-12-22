@@ -1,12 +1,10 @@
 //! Steps every `smart-account deploy-*` verb shares: the preflight before the
 //! deployment call and the rendering of its result or refusal.
 
-use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
+use crate::common::network::deployment_fee;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
-use stellar_agent_network::{
-    NetworkContext, StellarRpcClient, parse_classic_fee_choice, resolve_classic_fee_selection,
-};
+use stellar_agent_network::NetworkContext;
 use stellar_agent_smart_account::SaError;
 use stellar_agent_smart_account::deployment::{DeployerKeypair, ResolvedFeePerOp};
 
@@ -104,22 +102,7 @@ pub(super) async fn preflight(flags: DeployFlags<'_>) -> Result<Preflight, Refus
         &resolved.name,
     )
     .await?;
-    let fee = if flags.dry_run {
-        ResolvedFeePerOp {
-            stroops: DEFAULT_CLASSIC_FEE_STROOPS,
-            percentile_label: "profile_default".to_owned(),
-        }
-    } else {
-        let fee_choice = parse_classic_fee_choice(flags.fee)?;
-        let fee_client = StellarRpcClient::new(&context.rpc_url)?;
-        let selection =
-            resolve_classic_fee_selection(&fee_client, DEFAULT_CLASSIC_FEE_STROOPS, fee_choice)
-                .await?;
-        ResolvedFeePerOp {
-            stroops: selection.per_op_stroops,
-            percentile_label: selection.selected_fee_percentile,
-        }
-    };
+    let fee = deployment_fee(&context, flags.fee, flags.dry_run).await?;
     Ok(Preflight {
         deployer,
         context,

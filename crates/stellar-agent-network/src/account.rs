@@ -25,7 +25,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub use stellar_agent_core::BASE_RESERVE_STROOPS;
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::error::{NetworkError, ProtocolError, ValidationError, WalletError};
+use stellar_agent_core::error::{
+    LedgerError, NetworkError, ProtocolError, ValidationError, WalletError,
+};
 pub(crate) use stellar_agent_core::observability::redact_strkey_first5_last5 as redact_account_id;
 use stellar_agent_core::policy::v1::ObservedAccount;
 use stellar_rpc_client::Error as RpcError;
@@ -209,9 +211,8 @@ pub struct AccountView {
     /// The number of subentries owned by this account (signers, trustlines,
     /// offers, data entries).
     ///
-    /// Per the Stellar protocol, each subentry requires an additional
-    /// [`BASE_RESERVE_STROOPS`] of native XLM to be held as a minimum reserve.
-    /// The total minimum reserve is `(2 + subentry_count) * BASE_RESERVE_STROOPS`.
+    /// Each subentry adds one [`BASE_RESERVE_STROOPS`] to the reserve before
+    /// sponsorship. Sponsored reserves count against the sponsor.
     ///
     /// XDR source: `AccountEntry.num_sub_entries` (`Uint32` / `u32`).
     pub subentry_count: u32,
@@ -252,6 +253,11 @@ pub struct AccountView {
     /// An asset here without an entry in `balances` has no trustline.
     #[serde(skip)]
     pub(crate) requested_trustlines: Vec<AssetView>,
+
+    /// Entries the account sponsors minus its own entries another account
+    /// sponsors, from `AccountEntryExtensionV2`. Each counts one base reserve.
+    #[serde(skip)]
+    pub(crate) net_sponsoring: i64,
 }
 
 /// A typed projection of `AccountEntry.flags` into named boolean fields.
@@ -362,13 +368,13 @@ impl AccountView {
             home_domain,
             account_flags,
             requested_trustlines: Vec::new(),
+            net_sponsoring: 0,
         }
     }
 
-    /// Computes the minimum native XLM reserve (in stroops) that this account
-    /// must hold and cannot spend.
-    ///
-    /// The Stellar protocol formula is `(2 + subentry_count) * base_reserve`.
+    /// Computes the reserve before sponsorship as `(2 + subentry_count) * base_reserve`.
+    /// [`Self::check_native_spendable`] also accounts for reserves this account
+    /// sponsors and those other accounts sponsor for it.
     /// The base reserve is a protocol-level constant; the `base_reserve_stroops`
     /// parameter exists so callers can pass a future operator-configured value
     /// without requiring a new method.  Pass [`BASE_RESERVE_STROOPS`] for the
@@ -416,6 +422,29 @@ impl AccountView {
     pub fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
         // i64::from(u32) is always safe; no `as` cast.
         (i64::from(self.subentry_count).saturating_add(2)).saturating_mul(base_reserve_stroops)
+    }
+
+    /// Refuses unless the native balance minus its selling liabilities and
+    /// the account's reserve, sponsorship included, covers `need_stroops`.
+    ///
+    /// # Errors
+    ///
+    /// `ledger.insufficient_balance` below `need_stroops`, and
+    /// `network.rpc_response_malformed` for an account answer without a
+    /// native balance or whose amounts give no valid reserve or balance.
+    pub fn check_native_spendable(&self, need_stroops: i64) -> Result<(), WalletError> {
+        let reserves = self
+            .net_sponsoring
+            .checked_mul(BASE_RESERVE_STROOPS)
+            .and_then(|sponsored| {
+                sponsored.checked_add(self.reserves_stroops(BASE_RESERVE_STROOPS))
+            })
+            .ok_or_else(|| account_malformed("the sponsorship counts give no valid reserve"))?;
+        self.balances
+            .first()
+            .filter(|b| b.asset.asset_type == AssetType::Native)
+            .ok_or_else(|| account_malformed("no native balance entry"))?
+            .check_spendable(reserves, need_stroops)
     }
 }
 
@@ -512,21 +541,52 @@ impl BalanceView {
     /// assert_eq!(b.balance_stroops().unwrap(), 99_999_999_999_999_999i64);
     /// ```
     pub fn balance_stroops(&self) -> Result<i64, WalletError> {
-        // Format as "NNN.NNNNNNN XLM" so parse_with_unit can accept it.
-        // self.balance is already 7-decimal (as_xlm_decimal_string) but lacks
-        // the unit suffix.
-        let with_unit = format!("{} XLM", self.balance);
-        let stroops = StellarAmount::parse_with_unit(&with_unit)
-            .map(|a| a.as_stroops())
-            .map_err(|e: ValidationError| WalletError::Validation(e))?;
-        // Defense against negative balances also covers caller-supplied strings.
-        if stroops < 0 {
-            return Err(WalletError::Validation(ValidationError::AmountOutOfRange {
-                field: "the negative account balance the RPC reported".into(),
+        reported_stroops(&self.balance)
+    }
+
+    /// Refuses unless the balance minus selling liabilities and reserves
+    /// covers `need_stroops`. Pass zero for credit since reserves are in XLM.
+    ///
+    /// # Errors
+    ///
+    /// `ledger.insufficient_balance` below `need_stroops`,
+    /// `network.rpc_response_malformed` for a negative reserve or overflow, and
+    /// the refusals of [`Self::balance_stroops`] for either amount.
+    pub fn check_spendable(
+        &self,
+        reserves_stroops: i64,
+        need_stroops: i64,
+    ) -> Result<(), WalletError> {
+        if reserves_stroops < 0 {
+            return Err(account_malformed("negative reserve"));
+        }
+        let spendable = self
+            .balance_stroops()?
+            .checked_sub(reported_stroops(&self.selling_liabilities)?)
+            .and_then(|rest| rest.checked_sub(reserves_stroops))
+            .ok_or_else(|| account_malformed("the balance and its liabilities overflow"))?;
+        if spendable < need_stroops {
+            return Err(WalletError::Ledger(LedgerError::InsufficientBalance {
+                asset: self.asset.code.clone().unwrap_or_else(|| "XLM".to_owned()),
+                have: spendable.to_string(),
+                need: need_stroops.to_string(),
             }));
         }
-        Ok(stroops)
+        Ok(())
     }
+}
+
+/// Parses a 7-decimal amount an account answer reported to stroops.
+fn reported_stroops(amount: &str) -> Result<i64, WalletError> {
+    // The amount lacks the unit suffix `parse_with_unit` requires.
+    let stroops = StellarAmount::parse_with_unit(&format!("{amount} XLM"))?.as_stroops();
+    // Defense against negative amounts also covers caller-supplied strings.
+    if stroops < 0 {
+        return Err(WalletError::Validation(ValidationError::AmountOutOfRange {
+            field: "the negative amount the RPC reported".into(),
+        }));
+    }
+    Ok(stroops)
 }
 
 /// Stellar asset kind for a balance entry.
@@ -1321,11 +1381,21 @@ pub(crate) fn project_account_entry(
     account_id: &str,
     entry: &AccountEntry,
 ) -> Result<AccountView, WalletError> {
-    // Native XLM balance from the account entry.
-    let native_balance = StellarAmount::from_stroops(entry.balance).as_xlm_decimal_string();
+    use stellar_xdr::{AccountEntryExt, AccountEntryExtensionV1Ext};
 
-    // Liabilities live in AccountEntryExt > V1.
-    let (buying_liabilities, selling_liabilities) = extract_liabilities(entry);
+    let native_balance = StellarAmount::from_stroops(entry.balance).as_xlm_decimal_string();
+    let (buying_liabilities, selling_liabilities, net_sponsoring) = match &entry.ext {
+        AccountEntryExt::V0 => (0, 0, 0),
+        AccountEntryExt::V1(v1) => {
+            let net = match &v1.ext {
+                AccountEntryExtensionV1Ext::V0 => 0,
+                AccountEntryExtensionV1Ext::V2(v2) => {
+                    i64::from(v2.num_sponsoring) - i64::from(v2.num_sponsored)
+                }
+            };
+            (v1.liabilities.buying, v1.liabilities.selling, net)
+        }
+    };
 
     let balances = vec![BalanceView {
         asset: AssetView::native(),
@@ -1375,19 +1445,8 @@ pub(crate) fn project_account_entry(
         home_domain,
         account_flags,
         requested_trustlines: Vec::new(),
+        net_sponsoring,
     })
-}
-
-/// Extracts buying and selling liabilities from the `AccountEntryExt`, if present.
-///
-/// `AccountEntryExt::V1` carries liabilities; `V0` (no extension) returns
-/// zero liabilities. This is safe because V0 accounts have no open offers.
-fn extract_liabilities(entry: &AccountEntry) -> (i64, i64) {
-    use stellar_xdr::AccountEntryExt;
-    match &entry.ext {
-        AccountEntryExt::V0 => (0, 0),
-        AccountEntryExt::V1(v1) => (v1.liabilities.buying, v1.liabilities.selling),
-    }
 }
 
 /// Projects an XDR `Signer` into a [`SignerView`].
@@ -3166,6 +3225,95 @@ mod tests {
             view.home_domain.as_deref(),
             Some("example.com"),
             "valid ASCII home_domain must be projected onto AccountView"
+        );
+    }
+
+    /// The spendable balance subtracts selling liabilities and a reserve that
+    /// counts sponsorship; equality passes and one stroop more refuses.
+    #[test]
+    fn native_spendable_subtracts_liabilities_and_sponsored_reserves() {
+        use stellar_xdr::{
+            AccountEntry, AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext,
+            AccountEntryExtensionV2, AccountEntryExtensionV2Ext, Liabilities, SequenceNumber,
+            Thresholds,
+        };
+
+        const OWNER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let view = |balance, selling, num_sponsored, num_sponsoring| {
+            let entry = AccountEntry {
+                account_id: test_account_id(OWNER),
+                balance,
+                seq_num: SequenceNumber(1),
+                num_sub_entries: 1,
+                inflation_dest: None,
+                flags: 0,
+                home_domain: Default::default(),
+                thresholds: Thresholds([1, 0, 0, 0]),
+                signers: Default::default(),
+                ext: AccountEntryExt::V1(AccountEntryExtensionV1 {
+                    liabilities: Liabilities { buying: 9, selling },
+                    ext: AccountEntryExtensionV1Ext::V2(AccountEntryExtensionV2 {
+                        num_sponsored,
+                        num_sponsoring,
+                        signer_sponsoring_i_ds: Default::default(),
+                        ext: AccountEntryExtensionV2Ext::V0,
+                    }),
+                }),
+            };
+            project_account_entry(OWNER, &entry).unwrap()
+        };
+        // One subentry: a reserve of 15_000_000 without sponsorship.
+        for (selling, sponsored, sponsoring, spendable) in [
+            (0, 0, 0, 85_000_000),
+            (7, 0, 0, 84_999_993),
+            (0, 0, 2, 75_000_000),
+            (0, 1, 0, 90_000_000),
+            (7, 3, 0, 99_999_993),
+        ] {
+            let view = view(100_000_000, selling, sponsored, sponsoring);
+            view.check_native_spendable(spendable).unwrap();
+            assert_eq!(
+                view.check_native_spendable(spendable + 1)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "insufficient balance: have {spendable} XLM, need {} XLM",
+                    spendable + 1
+                )
+            );
+        }
+        for (view, code) in [
+            (view(14_999_999, 0, 0, 0), "ledger.insufficient_balance"),
+            (view(0, i64::MAX, 0, 0), "network.rpc_response_malformed"),
+            (view(100, 0, 4, 0), "network.rpc_response_malformed"),
+            (view(100, -1, 0, 0), "validation.amount_out_of_range"),
+        ] {
+            assert_eq!(view.check_native_spendable(0).unwrap_err().code(), code);
+        }
+        let trustline = BalanceView::new(
+            AssetView::credit("USDC", OWNER),
+            "5.0000000".to_owned(),
+            None,
+            "0.0000000".to_owned(),
+            "1.0000000".to_owned(),
+        );
+        let mut missing = view(100, 0, 0, 0);
+        missing.balances.clear();
+        assert_eq!(
+            missing.check_native_spendable(0).unwrap_err().code(),
+            "network.rpc_response_malformed"
+        );
+        assert_eq!(
+            trustline.check_spendable(-1, 0).unwrap_err().code(),
+            "network.rpc_response_malformed"
+        );
+        trustline.check_spendable(0, 40_000_000).unwrap();
+        assert_eq!(
+            trustline
+                .check_spendable(0, 40_000_001)
+                .unwrap_err()
+                .to_string(),
+            "insufficient balance: have 40000000 USDC, need 40000001 USDC"
         );
     }
 

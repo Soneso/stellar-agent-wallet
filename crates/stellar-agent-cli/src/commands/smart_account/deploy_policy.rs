@@ -134,7 +134,7 @@ pub(super) struct DeployPolicyArgs {
     rpc_url: Option<String>,
 
     /// Base fee per operation in stroops, or `auto` / `auto:pNN` for `getFeeStats`
-    /// automatic selection.
+    /// automatic selection. Defaults to 100 stroops.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     fee: Option<String>,
 
@@ -354,6 +354,43 @@ mod tests {
                 .expect("requests")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn deployment_uses_the_builtin_fee_even_with_a_profile_fee() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let _guard = EnvGuard::set(TEST_DEPLOYER_ENV_VAR, &test_deployer_skey());
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            "deploy", "s", "a", "n", "a",
+        )
+        .build();
+        profile.classic_fee_per_op_stroops = Some(250);
+        stellar_agent_core::profile::loader::save_to_dir(
+            "deploy",
+            &profile,
+            &stellar_agent_core::profile::schema::default_profile_dir().unwrap(),
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let ready = preflight(DeployFlags {
+                verb: "deploy-policy",
+                profile: Some("deploy"),
+                deployer_secret_env: Some(TEST_DEPLOYER_ENV_VAR),
+                sign_with_ledger: false,
+                account_index: 0,
+                network: None,
+                rpc_url: None,
+                fee: None,
+                dry_run,
+            })
+            .await
+            .ok()
+            .expect("deployment preflight failed");
+            assert_eq!(ready.fee.stroops, 100);
+            assert_eq!(ready.fee.percentile_label, "built_in_default");
+        }
     }
 
     /// The dry-run path derives the policy address offline (no RPC, no

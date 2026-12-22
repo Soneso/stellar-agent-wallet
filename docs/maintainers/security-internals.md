@@ -2060,11 +2060,12 @@ Opaque, fee-bump, and multi-operation staged envelopes remain outside this
 coverage. The SEP-43 transaction tools check a wallet-paid fee in their
 effects gate.
 
-The checked fee is the resolved auto-selected, explicit, profile, or command
-fee, or the fee decoded from a presented or staged envelope. A fee equal to the cap
-passes. A fee above it refuses with `fees.percentile_exceeds_cap`, whose text
-names the fee's source. On a protected profile, `check_classic_fee_cap` requires
-a stored cap, refusing with `validation.mainnet_fee_cap_required` when unset;
+The checked fee is the resolved auto-selected, explicit, profile, or
+built-in default fee, or the fee decoded from a presented or staged envelope.
+A fee equal to the cap passes. A fee above it refuses with
+`fees.percentile_exceeds_cap`, whose text names the fee's source.
+On a protected profile, `check_classic_fee_cap` requires a stored cap,
+refusing with `validation.mainnet_fee_cap_required` when unset;
 `profile init --network mainnet` writes `10000`. The fee is not witnessed: the
 chain charges at most the bid.
 
@@ -2078,9 +2079,10 @@ Signed write, commit, and SEP-43 fee checks call `select_signed_classic_fee_cap`
 or `check_classic_fee_cap_signed`. On protected profiles, they require a signed
 classic cap even when the profile sets `classic_max_fee_per_op_stroops`, refusing
 with `validation.mainnet_fee_cap_required` when absent. When both exist, the
-smaller value applies and a higher profile value warns. Unsigned MCP preparation
-uses the signed cap when loaded and falls back to `check_classic_fee_cap` when
-no signed policy is loaded. Standard profiles keep stored-only or absent fallback.
+smaller value applies and a higher profile value warns. On protected profiles,
+unsigned MCP preparation requires a verified policy before building an envelope.
+Only standard profiles can fall back to `check_classic_fee_cap` without a signed
+policy, using the stored cap if present.
 `sep43_fee_check` calls `select_signed_classic_fee_cap` before narrowing `per_op`
 to `u32`, so wide fees cannot bypass a cap. Its protected branches are
 unreachable from the tools, whose sequence refuses protected profiles first.
@@ -3467,7 +3469,7 @@ A CLI run of a canonical record shows the stored intent at the confirmation, who
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After confirmation, the CLI checks endpoint readiness, then rebuilds using the current source sequence, the selected fee and a fresh deadline.
 It obtains the oracle witness over those final envelope bytes.
-Without `--fee`, `pay`, `claim`, and `accounts create` take 100 stroops per operation, and `trustline` takes the profile's `classic_fee_per_op_stroops`, else 100; a fee above the smaller of the intent's fee bound and the current cap refuses with `fees.percentile_exceeds_cap` before any side effect.
+Without `--fee`, `pay`, `claim`, sponsored `accounts create`, and `trustline` use the profile's current `classic_fee_per_op_stroops`, else 100. A fee above the smaller of the intent's fee bound and the current cap refuses with `fees.percentile_exceeds_cap` before any side effect.
 The rebuild uses the [canonical deadline rule](#operation-records), including its authority and retained execution bounds.
 It resolves signing authority before beginning the attempt; a refused begin leaves no minted authorization to invalidate.
 An envelope record signs its stored envelope without rebuilding.

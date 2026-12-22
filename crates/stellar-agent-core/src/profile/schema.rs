@@ -766,7 +766,8 @@ pub struct Profile {
     ///
     /// Stellar classic transaction builders take a per-operation base fee and
     /// multiply it by the operation count when producing `Transaction.fee`.
-    /// `None` means MCP classic tools use
+    /// With no explicit selection, classic CLI and MCP operations use this fee
+    /// or, for `None`,
     /// [`crate::DEFAULT_CLASSIC_FEE_STROOPS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic_fee_per_op_stroops: Option<u32>,

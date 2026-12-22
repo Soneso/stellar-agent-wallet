@@ -108,7 +108,7 @@ The `credentials` and `toolsets` groups use this same envelope; a `credentials.*
 
 - Amounts are decimal strings with an explicit unit, e.g. `"10 XLM"`, `"10.5 USDC"`, `"5 XLM"`. Bare numbers and raw stroop strings are rejected on user-facing amount flags. The DeFi commands `vault` and `trade` take raw integer base-unit amounts (`i128`, through `--amount-in`, `--amounts-desired`, `--shares`, and related flags) with no unit.
 - Assets are `native`, `XLM`, or `CODE:ISSUER_GSTRKEY` (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`). Contract addresses are C-strkeys; classic accounts are G-strkeys; secret keys are S-strkeys.
-- `--fee <STROOPS|auto[:pNN]>`: an integer sets explicit stroops; `auto` selects the p95 percentile from `getFeeStats`; `auto:pNN` selects an explicit percentile (`p50`, `p75`, `p95`, `p99`). When absent, `pay`, `claim`, `accounts create`, and `accounts deploy-c` use the command default of 100 stroops and do not read the profile fee. `trustline` reads the profile's `classic_fee_per_op_stroops`, or 100 when unset. Soroban resource fees are added by simulation. (`smart-account multicall` accepts only an integer `--fee`; `auto` is rejected there.)
+- `--fee <STROOPS|auto[:pNN]>`: an integer sets explicit stroops; `auto` selects the p95 percentile from `getFeeStats`; `auto:pNN` selects an explicit percentile (`p50`, `p75`, `p95`, `p99`). Without `--fee`, `pay`, `claim`, sponsored `accounts create`, and `trustline` use the profile's `classic_fee_per_op_stroops`, then 100 stroops. Contract deployments and `smart-account multicall` default to 100 stroops. Soroban resource fees are added by simulation. (`smart-account multicall` accepts only an integer `--fee`; `auto` is rejected there.)
 
 ### Shared flags
 
@@ -324,8 +324,7 @@ unset SPONSOR_SK
 ```
 
 Sponsored creation checks its selected fee against
-`classic_max_fee_per_op_stroops` before the witness. The default is the command's
-100 stroops; an explicit or automatic fee keeps its own source in a cap refusal.
+`classic_max_fee_per_op_stroops` before the witness. A cap refusal names the fee source.
 One sponsor observation on the primary feeds the witness and envelope
 sequence. Policy uses it unless a matched balance floor requires another
 observed sponsor read with retained reservations.
@@ -526,7 +525,7 @@ so the policy counts the fee. The fee cap applies after the preview gate on
 testnet and before the audit pre-flight on mainnet. After the gate proceeds,
 the command obtains an unvalued witness of the source and issuer flags before
 loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
-unset. Cap refusals identify that profile default.
+unset. Cap refusals distinguish the profile fee from the built-in default.
 Only an absent issuer produces `trustline.gate_refused`; other issuer read
 errors retain their own codes and scrubbed messages.
 The JSON result includes `cross_check`; the pending row carries a passed
@@ -541,7 +540,7 @@ and the mainnet fee cap run before the gate and carry no preview.
 | `--asset <ASSET>` (required) | `USDC` (bare, pin table), `CODE:ISSUER`, or a `C...` SAC address (deferred, typed error) | none |
 | `--limit-stroops <I64>` | Explicit limit; `0` removes the trustline | unlimited (`i64::MAX`) |
 | `--profile <NAME>` | Profile to load | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--fee` | shared | profile `classic_fee_per_op_stroops` |
+| `--fee` | shared | profile `classic_fee_per_op_stroops`, else 100 |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | profile `submit_timeout_seconds`, else `60` |
 
 One JSON envelope: once the clawback gate passes, the typed preview is in `data.preview` on success and in `error.details.preview` when a later step (witness, signing, submission, or the testnet fee cap) fails.
@@ -562,7 +561,7 @@ stellar-agent trustline --from GABC...WXYZ --asset USDC --profile default
 |---|---|---|
 | `<BALANCE_ID>` (positional) | A `B...` strkey, canonical 72-hex id, or bare 64-hex hash | none |
 | `--source <G_STRKEY>` (required) | Claiming account; also the transaction source | none |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic fee selector | command default (100 stroops) |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic fee selector | profile `classic_fee_per_op_stroops`, else 100 |
 | `--secret-env <VAR>` | Env-var name holding source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | none |
 | `--sign-with-ledger` / `--account-index <INDEX>` | Ledger signer / BIP index | `false` / `0` |
 | `--build-only` / `--sign-only <XDR>` / `--submit-only <XDR>` | Stage selection (at most one) | none |
@@ -1995,9 +1994,8 @@ Classic mainnet envelopes carry a deadline at most 120 seconds after
 construction. For a canonical record, consent covers the stored intent.
 After the confirmation, `pay`, `claim`, `trustline`, and sponsored
 `accounts create` rebuild its envelope with a fresh sequence, the fee their
-`--fee` choice gives now, and a new deadline. Without `--fee`, `pay`, `claim`,
-and `accounts create` take 100 stroops per operation, and `trustline` takes
-the profile's `classic_fee_per_op_stroops`, else 100; a rebuilt fee above the
+`--fee` choice gives now, and a new deadline. Without `--fee`, all four use the profile's current
+`classic_fee_per_op_stroops`, else 100. A rebuilt fee above the
 intent's fee bound or the current cap refuses with
 `fees.percentile_exceeds_cap` before any signature. The new deadline lies before
 the end of the approval's execution window or the policy decision's authority.

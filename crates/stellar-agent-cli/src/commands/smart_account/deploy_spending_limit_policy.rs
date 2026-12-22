@@ -116,7 +116,7 @@ pub(super) struct DeploySpendingLimitPolicyArgs {
     /// - `<integer>` — use that value as the explicit per-op fee in stroops.
     /// - `auto` — fetch `getFeeStats` and use the p95 percentile.
     /// - `auto:p50` / `auto:p75` / `auto:p95` / `auto:p99` — explicit percentile.
-    /// - absent — use the profile default (100 stroops; Soroban resource fees
+    /// - absent uses the built-in default (100 stroops; Soroban resource fees
     ///   are set by simulation and are additional to this base).
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     fee: Option<String>,

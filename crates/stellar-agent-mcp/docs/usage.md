@@ -190,8 +190,8 @@ Simulate step: builds a CreateAccount transaction envelope and mints a single-us
 **Fee cap:** The resolved per-operation fee is checked against the effective signed/profile
 `classic_max_fee_per_op_stroops`. A fee above the cap returns
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
-percentile, an explicit `fee` argument, or the profile's
-`classic_fee_per_op_stroops`. A mainnet action without an effective cap returns
+percentile, an explicit `fee` argument, the profile's
+`classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
 `validation.mainnet_fee_cap_required`.
 
 ## stellar_create_account_commit
@@ -281,8 +281,8 @@ Without `mainnet-write`, both refuse mainnet at entry with
 **Fee cap:** The resolved per-operation fee is checked against the effective signed/profile
 `classic_max_fee_per_op_stroops`. A fee above the cap returns
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
-percentile, an explicit `fee` argument, or the profile's
-`classic_fee_per_op_stroops`. A mainnet action without an effective cap returns
+percentile, an explicit `fee` argument, the profile's
+`classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
 `validation.mainnet_fee_cap_required`.
 
 ## stellar_pay_commit

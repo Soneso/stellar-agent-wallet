@@ -132,9 +132,7 @@ use std::io::Write;
 
 use clap::{ArgGroup, Args};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{
-    AuthError, FeeSource, InternalError, LedgerError, ValidationError, WalletError,
-};
+use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 
 use stellar_agent_claimable::entry::{fetch_claimable_balance_entry, fetch_trustline_state};
@@ -152,14 +150,14 @@ use stellar_agent_network::cross_check::{
     CrossCheckView, claim_trustline_observation, obtain_classic_witness,
     obtain_classic_witness_bound,
 };
-use stellar_agent_network::fees::{check_classic_fee_cap_signed, classic_fee_source};
+use stellar_agent_network::fees::{check_classic_fee_cap_signed, default_classic_fee};
 use stellar_agent_network::operational::OperationalReport;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
 use stellar_agent_network::{
-    BASE_RESERVE_STROOPS, CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection,
-    StellarRpcClient, SubmissionResult, SubmissionSignerKind, check_built_fee_cap,
-    check_classic_fee_cap, fetch_account, init_platform_keyring_store, parse_classic_fee_choice,
+    CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection, StellarRpcClient,
+    SubmissionResult, SubmissionSignerKind, check_built_fee_cap, check_classic_fee_cap,
+    fetch_account, init_platform_keyring_store, parse_classic_fee_choice,
     resolve_classic_fee_selection, submit_transaction_and_wait,
 };
 
@@ -201,9 +199,6 @@ use stellar_agent_network::policy_state::{
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Default fee per operation in stroops (100 stroops × 1 op = 100 stroops).
-const DEFAULT_FEE_STROOPS: u32 = 100;
 
 /// Leading base64 characters of `envelope_xdr` shown in `--output table` for
 /// non-submitted claim stages (matches the `pay` table preview width).
@@ -384,6 +379,8 @@ pub(crate) struct ClaimArgs {
     source: String,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    ///
+    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     pub fee: Option<String>,
 
@@ -635,15 +632,7 @@ where
         Ok(client) => client,
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
-    let built = match build_unsigned_envelope(
-        &client,
-        context,
-        profile.protection_requirements(),
-        args,
-        id,
-    )
-    .await
-    {
+    let built = match build_unsigned_envelope(&client, context, profile, args, id).await {
         Ok(built) => built,
         Err(failure) => return ClaimOutcome::from_build_failure(failure),
     };
@@ -1249,15 +1238,7 @@ where
     };
 
     // 1. Build (endpoint check, fetch entry, preview, guards).
-    let built = match build_unsigned_envelope(
-        &client,
-        context,
-        profile.protection_requirements(),
-        args,
-        id,
-    )
-    .await
-    {
+    let built = match build_unsigned_envelope(&client, context, profile, args, id).await {
         Ok(built) => built,
         Err(failure) => return ClaimOutcome::from_build_failure(failure),
     };
@@ -1427,17 +1408,17 @@ where
 async fn build_unsigned_envelope(
     client: &StellarRpcClient,
     context: &NetworkContext,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    profile: &Profile,
     args: &ClaimArgs,
     id: BalanceId,
 ) -> Result<BuiltClaimEnvelope, ClaimBuildFailure> {
-    let checked = check_claim_endpoint(client, context, requirements)
+    let checked = check_claim_endpoint(client, context, profile.protection_requirements())
         .await
         .map_err(|error| ClaimBuildFailure {
             error: error.into(),
             preview: None,
         })?;
-    build_on_checked_endpoint(client, context, requirements, args, id, checked).await
+    build_on_checked_endpoint(client, context, profile, args, id, checked).await
 }
 
 /// [`build_unsigned_envelope`] through `client`, whose endpoint `checked`
@@ -1449,7 +1430,7 @@ async fn build_unsigned_envelope(
 async fn build_on_checked_endpoint(
     client: &StellarRpcClient,
     context: &NetworkContext,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    profile: &Profile,
     args: &ClaimArgs,
     id: BalanceId,
     checked: CheckedEndpoint,
@@ -1460,7 +1441,7 @@ async fn build_on_checked_endpoint(
             error,
             preview: None,
         })?;
-    match guard_and_build(client, context, requirements, args, &previewed).await {
+    match guard_and_build(client, context, profile, args, &previewed).await {
         Ok(guarded) => Ok(BuiltClaimEnvelope {
             envelope_xdr: guarded.envelope_xdr,
             balance_id_hex72: previewed.id.to_hex72(),
@@ -1592,7 +1573,7 @@ struct GuardedClaim {
 async fn guard_and_build(
     client: &StellarRpcClient,
     context: &NetworkContext,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    profile: &Profile,
     args: &ClaimArgs,
     previewed: &PreviewedClaim,
 ) -> Result<GuardedClaim, ClaimError> {
@@ -1619,32 +1600,12 @@ async fn guard_and_build(
     // ── Fee resolution + affordability ────────────────────────────────────────
     let fee_choice = parse_classic_fee_choice(args.fee.as_deref())?;
     let fee_selection =
-        resolve_classic_fee_selection(client, DEFAULT_FEE_STROOPS, fee_choice).await?;
+        resolve_classic_fee_selection(client, default_classic_fee(profile), fee_choice).await?;
     let fee_per_op = fee_selection.per_op_stroops;
     // Single-operation transaction: the total fee equals the per-operation fee.
     let fee_stroops = i64::from(fee_per_op);
 
-    let native_balance_stroops = account_view
-        .balances
-        .first()
-        .filter(|b| b.asset.asset_type == stellar_agent_network::AssetType::Native)
-        .map(stellar_agent_network::BalanceView::balance_stroops)
-        .transpose()?
-        .unwrap_or(0);
-    let reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-    // Signed saturating_sub: under-reserved accounts yield a negative i64
-    // (clamping at i64::MIN instead of overflowing), which is less than
-    // fee_stroops and refuses with InsufficientBalance.
-    let available = native_balance_stroops.saturating_sub(reserves);
-    if available < fee_stroops {
-        return Err(ClaimError::from(WalletError::Ledger(
-            LedgerError::InsufficientBalance {
-                asset: "XLM".to_owned(),
-                have: available.to_string(),
-                need: fee_stroops.to_string(),
-            },
-        )));
-    }
+    account_view.check_native_spendable(fee_stroops)?;
 
     // ── Build the unsigned envelope ───────────────────────────────────────────
     // Pass the current on-chain sequence directly; the builder increments it
@@ -1657,7 +1618,7 @@ async fn guard_and_build(
     );
     builder.claim_claimable_balance(&id.to_hex64())?;
     // Effective protection selects fresh bounds; the context retains the actual network.
-    builder.with_protection_deadline(requirements)?;
+    builder.with_protection_deadline(profile.protection_requirements())?;
     let envelope_xdr = builder.build()?;
 
     Ok(GuardedClaim {
@@ -2163,23 +2124,15 @@ where
         operational,
         readiness_deadline,
     };
-    let built = match build_on_checked_endpoint(
-        &client,
-        &net_context,
-        profile.protection_requirements(),
-        args,
-        id,
-        checked,
-    )
-    .await
-    {
-        Ok(built) => built,
-        Err(failure) => return ClaimOutcome::from_build_failure(failure),
-    };
+    let built =
+        match build_on_checked_endpoint(&client, &net_context, profile, args, id, checked).await {
+            Ok(built) => built,
+            Err(failure) => return ClaimOutcome::from_build_failure(failure),
+        };
     let preview = built.preview.clone();
     let failed = |envelope: Envelope<()>| ClaimOutcome::failed_after_preview(preview, envelope);
 
-    let total_fee = match operation.selected_fee(&built.envelope_xdr) {
+    let (total_fee, fee_source) = match operation.selected_fee(&built.envelope_xdr, profile) {
         Ok(fee) => fee,
         Err(e) => return failed(Envelope::<()>::err(&e)),
     };
@@ -2218,7 +2171,7 @@ where
     let body = &policy.body;
     if let Err(e) = check_classic_fee_cap_signed(
         total_fee,
-        classic_fee_source(built.fee_choice, FeeSource::CommandDefault),
+        fee_source,
         profile,
         Some(body.classic_max_fee_per_op_stroops),
     ) {
@@ -2245,7 +2198,7 @@ where
         &net_context,
         stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
         inputs.clone(),
-        operation.witness_envelope(&built.envelope_xdr),
+        operation.stored_envelope().unwrap_or(&built.envelope_xdr),
         &thresholds,
         "stellar_claim",
     )
@@ -2306,7 +2259,7 @@ where
         operation: signing.handle(),
         rebuild: signing.rebuild(
             built.fee_choice,
-            (DEFAULT_FEE_STROOPS, FeeSource::CommandDefault),
+            default_classic_fee(profile),
             inputs,
             &thresholds,
         ),
@@ -3095,18 +3048,6 @@ pub(crate) mod tests {
         let err = check_trustline(&state, Some("USDC"), Some(ISSUER_G), 100)
             .expect_err("amount over headroom must refuse");
         assert_eq!(err.code(), "claim.trustline_limit");
-    }
-
-    // ── Fee-affordability error mapping ───────────────────────────────────────
-
-    #[test]
-    fn fee_unaffordable_maps_to_insufficient_balance() {
-        let err = ClaimError::from(WalletError::Ledger(LedgerError::InsufficientBalance {
-            asset: "XLM".to_owned(),
-            have: "0".to_owned(),
-            need: "100".to_owned(),
-        }));
-        assert_eq!(err.code(), "ledger.insufficient_balance");
     }
 
     // ── Invalid balance id maps to the claim wire code ────────────────────────
@@ -3911,11 +3852,7 @@ pub(crate) mod tests {
         let built = build_unsigned_envelope(
             &client,
             &build_context,
-            stellar_agent_core::profile::ProtectionRequirements::derive(
-                build_context.chain_id,
-                None,
-            )
-            .unwrap(),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
             &args,
             id,
         )
@@ -3999,11 +3936,7 @@ pub(crate) mod tests {
         let built = build_unsigned_envelope(
             &client,
             &build_context,
-            stellar_agent_core::profile::ProtectionRequirements::derive(
-                build_context.chain_id,
-                None,
-            )
-            .unwrap(),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
             &args,
             id,
         )
@@ -4134,33 +4067,26 @@ pub(crate) mod tests {
         let mut args = minimal_args();
         args.source = source;
         args.balance_id = CLAIM_RPC_BALANCE_HEX64.into();
-        args.fee = Some("137".into());
+        profile.classic_fee_per_op_stroops = Some(u32::MAX);
         let id = claim_inputs(&args).unwrap();
-        let standard = build_unsigned_envelope(
-            &client,
-            &context,
-            profile.protection_requirements(),
-            &args,
-            id,
-        )
-        .await
-        .ok()
-        .unwrap();
+        let refused = build_unsigned_envelope(&client, &context, &profile, &args, id)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.error.code(), "ledger.insufficient_balance");
+        args.fee = Some("137".into());
+        let standard = build_unsigned_envelope(&client, &context, &profile, &args, id)
+            .await
+            .ok()
+            .unwrap();
         profile = bounds::profile(true, &args.source, &context.rpc_url);
         let checked = check_claim_endpoint(&client, &context, profile.protection_requirements())
             .await
             .unwrap();
-        let protected = build_on_checked_endpoint(
-            &client,
-            &context,
-            profile.protection_requirements(),
-            &args,
-            id,
-            checked,
-        )
-        .await
-        .ok()
-        .unwrap();
+        let protected = build_on_checked_endpoint(&client, &context, &profile, &args, id, checked)
+            .await
+            .ok()
+            .unwrap();
         bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
         stellar_agent_test_support::keyring_mock::install().unwrap();
         args.build_only = true;
@@ -4185,17 +4111,10 @@ pub(crate) mod tests {
         let checked = check_claim_endpoint(&client, &context, profile.protection_requirements())
             .await
             .unwrap();
-        let failure = build_on_checked_endpoint(
-            &client,
-            &context,
-            profile.protection_requirements(),
-            &args,
-            id,
-            checked,
-        )
-        .await
-        .err()
-        .unwrap();
+        let failure = build_on_checked_endpoint(&client, &context, &profile, &args, id, checked)
+            .await
+            .err()
+            .unwrap();
         assert!(failure.preview.is_some());
         assert!(failure.error.to_string().contains("clock"));
         assert!(
@@ -4434,7 +4353,7 @@ pub(crate) mod tests {
             .0;
         let entry = AccountEntry {
             account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-            balance: 100_000_000_000,
+            balance: 4_000_000_000,
             seq_num: SequenceNumber(100),
             num_sub_entries: 0,
             inflation_dest: None,
@@ -5018,26 +4937,15 @@ pub(crate) mod tests {
             args.balance_id = "ab".repeat(32);
             args.fee = Some("137".into());
             let id = claim_inputs(&args).unwrap();
-            let standard = build_unsigned_envelope(
-                &client,
-                &context,
-                standard_profile.protection_requirements(),
-                &args,
-                id,
-            )
-            .await
-            .ok()
-            .unwrap();
-            let protected = build_unsigned_envelope(
-                &client,
-                &context,
-                protected_profile.protection_requirements(),
-                &args,
-                id,
-            )
-            .await
-            .ok()
-            .unwrap();
+            let standard = build_unsigned_envelope(&client, &context, &standard_profile, &args, id)
+                .await
+                .ok()
+                .unwrap();
+            let protected =
+                build_unsigned_envelope(&client, &context, &protected_profile, &args, id)
+                    .await
+                    .ok()
+                    .unwrap();
             bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
             assert!(!sent(&rpc).await);
         }

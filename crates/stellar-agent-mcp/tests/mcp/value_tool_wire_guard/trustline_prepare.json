@@ -33,7 +33,7 @@
         "type": "change_trust"
       },
       "selected_fee_per_op_stroops": "100",
-      "selected_fee_percentile": "profile_default",
+      "selected_fee_percentile": "built_in_default",
       "source_account_id": "GDWVOIOECNU3NRXPBS4NNCGFXDNZBA25EK6UY7VBRCG2NS2CGKQ7LPLQ",
       "source_sequence": "42"
     }

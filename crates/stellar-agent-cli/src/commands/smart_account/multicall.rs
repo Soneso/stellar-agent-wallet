@@ -86,6 +86,7 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Args};
 use serde::{Deserialize, Serialize};
+use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{IoSource, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::PolicyEngineKind;
@@ -117,9 +118,6 @@ use crate::common::signer_ceremony::record_mlock_degradation;
 /// The bundle check refuses it as an invalid C-strkey; it holds none of the
 /// invocation string because the refusal is for that string.
 const MISSING_FIELDS_SENTINEL: &str = "<parse_error: missing fields>";
-
-/// Default per-op base fee in stroops.
-const DEFAULT_FEE_STROOPS: u32 = 100;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI Args
@@ -190,7 +188,8 @@ pub(super) struct MulticallArgs {
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
     timeout_seconds: u64,
 
-    /// Per-op base fee in stroops. `auto[:pNN]` is rejected during CLI parsing.
+    /// Per-op base fee in stroops. Defaults to 100 stroops.
+    /// `auto[:pNN]` is rejected during CLI parsing.
     #[arg(
         long,
         value_name = "STROOPS",
@@ -517,7 +516,7 @@ fn parse_multicall_fee_choice(raw: &str) -> Result<u32, String> {
 /// The per-op base fee of a bundle: the `--fee` stroops, else the default.
 fn resolve_multicall_fee(fee_stroops: Option<u32>) -> ResolvedFeePerOp {
     ResolvedFeePerOp {
-        base_stroops: fee_stroops.unwrap_or(DEFAULT_FEE_STROOPS),
+        base_stroops: fee_stroops.unwrap_or(DEFAULT_CLASSIC_FEE_STROOPS),
     }
 }
 
@@ -662,7 +661,7 @@ mod tests {
         assert_eq!(fee.base_stroops, 250);
         assert_eq!(
             resolve_multicall_fee(None).base_stroops,
-            DEFAULT_FEE_STROOPS
+            DEFAULT_CLASSIC_FEE_STROOPS
         );
     }
 

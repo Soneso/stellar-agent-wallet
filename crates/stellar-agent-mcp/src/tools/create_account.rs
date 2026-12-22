@@ -437,10 +437,8 @@ impl WalletServer {
     /// - `chain_id` does not match the profile's configured chain.
     /// - `source` or `destination` are not valid G-strkeys.
     /// - The source account cannot be fetched (not found or RPC error).
-    /// - The source account's available native balance (raw balance minus its
-    ///   own minimum reserve: `balance - (2 + subentry_count) * base_reserve`)
-    ///   is below `starting_balance + recipient_base_reserve + fee`.  The
-    ///   check uses the full subentry-aware available balance formula.
+    /// - The source balance after selling liabilities and the reserve adjusted
+    ///   for sponsorship falls below `starting_balance + recipient_base_reserve + fee`.
     /// - `NonceMint::mint` fails (keyring unavailable, TTL out of range, etc.).
     ///
     /// # Examples
@@ -639,36 +637,20 @@ impl WalletServer {
             })?
             .unwrap_or(0_i64);
 
-        // Full subentry-aware pre-flight balance check.
-        //
-        // Available native balance = raw balance minus the source account's own
-        // minimum reserve: (2 + subentry_count) * BASE_RESERVE_STROOPS.
         // Required = starting_balance (transferred) + recipient's first
         // base_reserve (new account creation) + fee.
-        let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
         let starting_balance_stroops = args.starting_balance.as_stroops();
 
         let fee_stroops = i64::from(total_fee_stroops);
 
-        // saturating_sub: under-reserved accounts (balance < reserves) yield
-        // available = 0, which then fails the available < required check and
-        // surfaces InsufficientBalance correctly instead of internal_error.
-        let available = native_balance_stroops.saturating_sub(source_reserves);
-
         // BASE_RESERVE_STROOPS here is the recipient's first reserve unit (single
         // subentry equivalent for new account creation), distinct from the
-        // `(2 + n) * base_reserve` source-account formula above.
+        // source account's own reserve, which the check below subtracts.
         let required =
             required_create_account_balance_stroops(starting_balance_stroops, fee_stroops)?;
 
-        if available < required {
-            return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                stellar_agent_core::LedgerError::InsufficientBalance {
-                    asset: "XLM".to_owned(),
-                    have: available.to_string(),
-                    need: required.to_string(),
-                },
-            )));
+        if let Err(err) = account_view.check_native_spendable(required) {
+            return Ok(ledger_err_result(&err));
         }
 
         // ── Build unsigned envelope ───────────────────────────────────────────

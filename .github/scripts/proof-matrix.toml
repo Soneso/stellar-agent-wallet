@@ -2949,6 +2949,8 @@ tests = [
 claim = "sizing.protected_classic_fee_caps"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_fee_above_the_cap_names_the_verbs_fee_source", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_rebuilt_profile_fee_above_the_cap_names_the_profile", builds = "feature-on" },
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },

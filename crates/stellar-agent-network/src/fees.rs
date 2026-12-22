@@ -10,6 +10,7 @@ use stellar_agent_core::error::{
 };
 use stellar_agent_core::profile::schema::{Profile, ProviderRole};
 use stellar_agent_core::{
+    DEFAULT_CLASSIC_FEE_STROOPS,
     mainnet::verified_policy::VerifiedPolicy,
     policy::v1::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS,
     profile::{ProtectionRequirements, caip2::Caip2},
@@ -236,9 +237,13 @@ pub struct ClassicFeeSelection {
     /// Serialized as a decimal string; the Rust field remains `u32`.
     #[serde(with = "stellar_agent_core::wire_stroops::u32")]
     pub per_op_stroops: u32,
-    /// Selection label (`explicit`, `profile_default`, or percentile label).
+    /// Selection label (`explicit`, `profile_default`,
+    /// [`BUILT_IN_DEFAULT_LABEL`], or percentile label).
     pub selected_fee_percentile: String,
 }
+
+/// The selection label of the built-in default fee.
+pub const BUILT_IN_DEFAULT_LABEL: &str = "built_in_default";
 
 /// The argument a refused fee choice names; the rejected text never appears.
 const FEE_FIELD: &str = "--fee";
@@ -270,20 +275,36 @@ pub fn parse_classic_fee_choice(raw: Option<&str>) -> Result<ClassicFeeChoice, W
         })
 }
 
-/// Resolves a parsed fee choice.
+/// The fee per operation a [`ClassicFeeChoice::ProfileDefault`] choice gives,
+/// with its source: the profile's `classic_fee_per_op_stroops`, else the
+/// built-in [`DEFAULT_CLASSIC_FEE_STROOPS`].
+#[must_use]
+pub fn default_classic_fee(profile: &Profile) -> (u32, FeeSource) {
+    profile.classic_fee_per_op_stroops.map_or(
+        (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
+        |fee| (fee, FeeSource::ProfileDefault),
+    )
+}
+
+/// Resolves a parsed fee choice. The pair supplies the fee and source for
+/// [`ClassicFeeChoice::ProfileDefault`].
 ///
 /// # Errors
 ///
 /// Returns a typed validation error when a percentile does not fit in `u32`.
 pub async fn resolve_classic_fee_selection(
     client: &StellarRpcClient,
-    default_per_op_stroops: u32,
+    (default_per_op_stroops, default_source): (u32, FeeSource),
     choice: ClassicFeeChoice,
 ) -> Result<ClassicFeeSelection, WalletError> {
     match choice {
         ClassicFeeChoice::ProfileDefault => Ok(ClassicFeeSelection {
             per_op_stroops: default_per_op_stroops,
-            selected_fee_percentile: "profile_default".to_owned(),
+            selected_fee_percentile: match default_source {
+                FeeSource::ProfileDefault => "profile_default",
+                _ => BUILT_IN_DEFAULT_LABEL,
+            }
+            .to_owned(),
         }),
         ClassicFeeChoice::Explicit(per_op_stroops) => Ok(ClassicFeeSelection {
             per_op_stroops,
@@ -310,11 +331,9 @@ pub async fn resolve_classic_fee_selection(
 /// [`rebuild_canonical`](crate::operation_entry::rebuild_canonical).
 ///
 /// `default_source` is the source of the fee a [`ClassicFeeChoice::ProfileDefault`]
-/// choice resolves to: [`FeeSource::ProfileDefault`] for a stage that reads
-/// `classic_fee_per_op_stroops`, [`FeeSource::CommandDefault`] for a stage
-/// that uses its built-in default fee, [`FeeSource::Envelope`] for a stage
-/// that pays a prepared envelope's fee. The rebuild takes it from the
-/// request's `default_fee_source`.
+/// choice resolves to. This comes from [`default_classic_fee`] or from
+/// [`FeeSource::Envelope`] when paying a prepared envelope's fee.
+/// A rebuild uses the request's `default_fee_source`.
 #[must_use]
 pub fn classic_fee_source(choice: ClassicFeeChoice, default_source: FeeSource) -> FeeSource {
     match choice {
@@ -344,9 +363,8 @@ pub fn classic_fee_source_for_argument(
 
 /// Checks a built CLI envelope's resolved fee against the profile cap.
 ///
-/// A [`ClassicFeeChoice::ProfileDefault`] choice is reported as
-/// [`FeeSource::CommandDefault`], because the CLI build uses its built-in fee
-/// and does not read `classic_fee_per_op_stroops`.
+/// A [`ClassicFeeChoice::ProfileDefault`] choice is reported with the source
+/// [`default_classic_fee`] names.
 ///
 /// # Errors
 ///
@@ -358,7 +376,7 @@ pub fn check_built_fee_cap(
 ) -> Result<(), WalletError> {
     check_classic_fee_cap(
         per_op,
-        classic_fee_source(choice, FeeSource::CommandDefault),
+        classic_fee_source(choice, default_classic_fee(profile).1),
         profile,
     )
 }

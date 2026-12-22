@@ -28,6 +28,37 @@ pub(crate) use stellar_agent_core::profile::caip2::TESTNET_RPC_URL;
 use stellar_agent_network::operational::{OperationalReport, operational_check};
 use stellar_agent_network::{NetworkContext, StellarRpcClient};
 
+/// Deployments use the built-in inclusion fee. Dry runs skip fee flags and RPC.
+pub(crate) async fn deployment_fee(
+    context: &NetworkContext,
+    fee: Option<&str>,
+    dry_run: bool,
+) -> Result<stellar_agent_smart_account::deployment::ResolvedFeePerOp, WalletError> {
+    use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, error::FeeSource};
+    use stellar_agent_network::{
+        BUILT_IN_DEFAULT_LABEL, parse_classic_fee_choice, resolve_classic_fee_selection,
+    };
+    use stellar_agent_smart_account::deployment::ResolvedFeePerOp;
+
+    if dry_run {
+        return Ok(ResolvedFeePerOp {
+            stroops: DEFAULT_CLASSIC_FEE_STROOPS,
+            percentile_label: BUILT_IN_DEFAULT_LABEL.to_owned(),
+        });
+    }
+    let choice = parse_classic_fee_choice(fee)?;
+    let selection = resolve_classic_fee_selection(
+        &StellarRpcClient::new(&context.rpc_url)?,
+        (DEFAULT_CLASSIC_FEE_STROOPS, FeeSource::CommandDefault),
+        choice,
+    )
+    .await?;
+    Ok(ResolvedFeePerOp {
+        stroops: selection.per_op_stroops,
+        percentile_label: selection.selected_fee_percentile,
+    })
+}
+
 /// The network context of `profile` for a verb that reads its endpoints
 /// without a mainnet write context, such as `tx receipt clear`. In a test
 /// that routed hosts on this thread, the context's clients follow those

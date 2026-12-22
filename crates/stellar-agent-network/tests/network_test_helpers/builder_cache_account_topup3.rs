@@ -173,10 +173,6 @@ fn unique_profile(label: &str) -> String {
 /// When the RPC returns an `AccountEntry` with `AccountEntryExt::V1` carrying
 /// non-zero buying and selling liabilities, `fetch_account` must surface them
 /// in `balances[0].buying_liabilities` and `balances[0].selling_liabilities`.
-///
-/// The Stellar XDR `AccountEntryExt::V1` branch in `extract_liabilities`
-/// returns `(v1.liabilities.buying, v1.liabilities.selling)`.  The V0 path
-/// returns `(0, 0)`.  This test exercises the V1 arm.
 #[tokio::test]
 async fn fetch_account_v1_extension_surfaces_liabilities() {
     let mock_server = MockServer::start().await;

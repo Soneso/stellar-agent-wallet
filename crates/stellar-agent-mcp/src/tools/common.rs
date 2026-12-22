@@ -682,17 +682,7 @@ pub(super) fn validate_plain_account(
 // Classic-op fee constant (re-exported from stellar-agent-core)
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
-
 pub(crate) use stellar_agent_network::CLASSIC_SINGLE_OPERATION_COUNT;
-
-/// Resolves the per-operation classic fee for MCP classic-operation handlers.
-#[must_use]
-fn resolve_classic_fee_per_op_stroops(profile: &Profile) -> u32 {
-    profile
-        .classic_fee_per_op_stroops
-        .unwrap_or(DEFAULT_CLASSIC_FEE_STROOPS)
-}
 
 /// Computes the total classic transaction fee from per-operation fee semantics.
 ///
@@ -5139,23 +5129,18 @@ impl WalletServer {
             ))
         };
         let choice = stellar_agent_network::parse_classic_fee_choice(raw).map_err(invalid)?;
-        let selection = stellar_agent_network::resolve_classic_fee_selection(
-            client,
-            resolve_classic_fee_per_op_stroops(self.security_profile()),
-            choice,
-        )
-        .await
-        .map_err(|error| match error {
-            stellar_agent_core::WalletError::Network(_) => {
-                ToolError::Business(ledger_err_result(&error))
-            }
-            _ => invalid(error),
-        })?;
-        let source = stellar_agent_network::classic_fee_source_for_argument(
-            choice,
-            stellar_agent_core::error::FeeSource::ProfileDefault,
-            "fee",
-        );
+        let default = stellar_agent_network::default_classic_fee(self.security_profile());
+        let selection =
+            stellar_agent_network::resolve_classic_fee_selection(client, default.clone(), choice)
+                .await
+                .map_err(|error| match error {
+                    stellar_agent_core::WalletError::Network(_) => {
+                        ToolError::Business(ledger_err_result(&error))
+                    }
+                    _ => invalid(error),
+                })?;
+        let source =
+            stellar_agent_network::classic_fee_source_for_argument(choice, default.1, "fee");
         let cap_check = match self.signed_classic_fee_cap() {
             Some(signed) => stellar_agent_network::fees::check_classic_fee_cap_signed(
                 selection.per_op_stroops,

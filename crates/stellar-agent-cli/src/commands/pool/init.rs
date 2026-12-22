@@ -22,7 +22,6 @@ use stellar_agent_core::audit_log::{
 };
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::FeeSource;
 use stellar_agent_core::error::{
     AuthError, InternalError, NetworkError, SubmissionError, WalletError,
 };
@@ -39,7 +38,7 @@ use stellar_agent_network::NetworkContext;
 use stellar_agent_network::cross_check::{
     AccountObservation, CrossCheckView, PoolInitWitnessInputs, obtain_classic_witness,
 };
-use stellar_agent_network::fees::check_classic_fee_cap;
+use stellar_agent_network::fees::{check_classic_fee_cap, default_classic_fee};
 use stellar_agent_network::{
     SoftwareSigningKey, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, fetch_account,
@@ -420,9 +419,7 @@ where
     )?;
     init_keyring()?;
     let audit = crate::commands::value_audit::require_value_audit_writer(&profile, name)?;
-    let fee_per_op = profile
-        .classic_fee_per_op_stroops
-        .unwrap_or(stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS);
+    let (fee_per_op, _) = default_classic_fee(&profile);
     let (mut pending, generated) = match profile.pool_initialization.clone() {
         Some(pending) => (pending, None),
         None => {
@@ -443,7 +440,7 @@ where
             let size = args
                 .size
                 .ok_or_else(|| unavailable("pool size is required"))?;
-            precheck_init_fee(fee_per_op, size, &profile, name)?;
+            precheck_init_fee(size, &profile, name)?;
             let signer =
                 enrolled_keyring_signer(name, &profile, &profile.mcp_signer_default.account, None)
                     .await?;
@@ -538,7 +535,7 @@ where
         }
     }
     if args.resume {
-        precheck_init_fee(fee_per_op, pending.channels.len(), &profile, name)?;
+        precheck_init_fee(pending.channels.len(), &profile, name)?;
     }
     if pending.submission.is_some() {
         pending.attempt = pending
@@ -640,13 +637,9 @@ where
     )
 }
 
-fn precheck_init_fee(
-    per_op: u32,
-    count: usize,
-    profile: &Profile,
-    name: &str,
-) -> Result<(), WalletError> {
-    check_classic_fee_cap(per_op, FeeSource::ProfileDefault, profile)?;
+fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), WalletError> {
+    let (per_op, source) = default_classic_fee(profile);
+    check_classic_fee_cap(per_op, source, profile)?;
     total_init_fee(per_op, count).map_err(|error| map_init_error(error, name))?;
     Ok(())
 }
@@ -1470,11 +1463,12 @@ mod tests {
         let produced = total_init_fee(u32::MAX, 1).unwrap_err();
         assert_no_marker(&produced, OVERFLOWING_FEE);
         let profile = Profile::builder_testnet_named("pool-fee-test", "s", "a", "n", "a")
+            .classic_fee_per_op_stroops(Some(u32::MAX))
             .with_noop_engine()
             .build();
         let mut mapped = None;
         let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
-            mapped = precheck_init_fee(u32::MAX, 1, &profile, "pool-fee-test").err();
+            mapped = precheck_init_fee(1, &profile, "pool-fee-test").err();
         });
         let mapped = mapped.expect("the fee overflows");
         assert_eq!(mapped.code(), "validation.fee_total_overflow");
@@ -1526,17 +1520,27 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut profile = Profile::builder_testnet("fee", "default", "nonce", "default")
             .with_noop_engine()
+            .classic_fee_per_op_stroops(Some(u32::MAX))
             .build();
         profile.classic_max_fee_per_op_stroops = Some(100);
-        let error = precheck_init_fee(u32::MAX, 2, &profile, "fee").unwrap_err();
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
         assert_eq!(error.code(), "fees.percentile_exceeds_cap");
         assert!(
             error
                 .to_string()
                 .contains("classic_fee_per_op_stroops must not exceed")
         );
+        profile.classic_fee_per_op_stroops = None;
+        profile.classic_max_fee_per_op_stroops = Some(99);
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the default per-operation fee 100 stroops exceeds")
+        );
+        profile.classic_fee_per_op_stroops = Some(u32::MAX);
         profile.classic_max_fee_per_op_stroops = None;
-        let error = precheck_init_fee(u32::MAX, 2, &profile, "fee").unwrap_err();
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
         assert_eq!(error.code(), "validation.fee_total_overflow");
     }
 
