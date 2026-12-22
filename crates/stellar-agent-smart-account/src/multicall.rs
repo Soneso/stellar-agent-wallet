@@ -1431,6 +1431,8 @@ fn invalid_call_refusal(idx: usize, check: InvalidCall, error: SaError) -> (&'st
 ///
 /// # Errors
 ///
+/// After a signed request, match these errors through [`SaError::inner`].
+///
 /// - `SaError::MainnetWriteForbidden`: the bundle was declared for mainnet,
 ///   aimed at a mainnet-pattern endpoint, or sent to an endpoint that reports
 ///   the mainnet passphrase. Only a refusal discovered during submission
@@ -1832,7 +1834,7 @@ pub async fn submit_multicall_bundle(
                         "post_submit_verification",
                         inner_count,
                     );
-                    return Err(sa_err);
+                    return Err(submit_ok.confirmed_error(sa_err));
                 }
             };
 
@@ -2232,8 +2234,7 @@ struct SubmitDeniedRow {
 /// - [`SaError::MainnetWriteForbidden`], [`SaError::LedgerWitnessUnavailable`]
 ///   and [`SaError::LedgerWitnessMismatch`] pass through unwrapped and keep
 ///   their codes. Each row has phase `policy_gate` and deny code
-///   `multicall.<wire code>`: the wallet refused, nothing was signed after the
-///   refusal, and no transaction was sent.
+///   `multicall.<wire code>`: a signed simulation can precede this refusal.
 /// - A nested [`SaError::MulticallFailed`] keeps its phase, reason, and
 ///   post-submit kind, and writes a denied row at that phase.
 /// - Every other error writes a row at the phase of
@@ -2241,6 +2242,10 @@ struct SubmitDeniedRow {
 ///   in that phase.
 fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError) {
     match sa_err {
+        SaError::AfterSignedRequest(source, ledger) => {
+            let (row, error) = classify_submit_failure(*source);
+            (row, SaError::AfterSignedRequest(Box::new(error), ledger))
+        }
         SaError::SubmissionUnresolved { .. } => (None, sa_err),
         SaError::PolicyDenied { .. }
         | SaError::IntentRecordUnavailable { .. }
@@ -4669,10 +4674,15 @@ wasm_sha256 = "{drifted_sha}"
     /// returns wrapped in `MulticallFailed`.
     #[test]
     fn classify_submit_failure_still_wraps_another_failure() {
-        let (row, returned) = classify_submit_failure(SaError::DeploymentFailed {
+        let failure = SaError::DeploymentFailed {
             phase: "submit",
             redacted_reason: "endpoint refused the bytes".to_owned(),
-        });
+        };
+        let wire = serde_json::to_value(&failure).unwrap();
+        let signed = failure.after_signed_request(Some(456));
+        assert_eq!(serde_json::to_value(&signed).unwrap(), wire);
+        let (row, returned) = classify_submit_failure(signed);
+        assert!(returned.to_string().contains("ledger 456"), "{returned}");
         assert_eq!(
             row,
             Some(SubmitDeniedRow {
@@ -4682,7 +4692,7 @@ wasm_sha256 = "{drifted_sha}"
         );
         assert!(
             matches!(
-                returned,
+                returned.inner(),
                 SaError::MulticallFailed {
                     phase: "submit",
                     ..

@@ -86,7 +86,6 @@ use stellar_agent_smart_account::deployment::{
     deploy_ed25519_verifier, deploy_smart_account, deploy_spending_limit_policy,
 };
 use stellar_agent_smart_account::ed25519_verifier::ED25519_VERIFIER_WASM_SHA256;
-use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRuleSignerInput, RuleContext,
     decode_context_type_from_scval, parse_c_strkey_to_smart_account,
@@ -97,7 +96,9 @@ use stellar_agent_smart_account::spending_limit_policy::build_spending_limit_ins
 use stellar_agent_smart_account::submit::{
     Ed25519RuleSigner, PinCheck, SubmitInvokeArgs, submit_signed_invoke,
 };
-use stellar_agent_smart_account::test_helpers::managers_for_tests;
+use stellar_agent_smart_account::test_helpers::{
+    assert_spending_limit_exceeded, managers_for_tests, signed_simulation_refusal,
+};
 use stellar_agent_test_support::testnet_helpers::fund_sac_balance;
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
@@ -501,25 +502,7 @@ async fn agent_delegation_full_flow_testnet_acceptance() {
     .await
     .expect_err("a transfer that pushes cumulative spend over the limit must fail on-chain");
 
-    match over_err {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:SpendingLimitExceeded]"),
-                "expected SpendingLimitExceeded (3221); got: {redacted_reason}"
-            );
-            assert!(
-                !redacted_reason.contains("[OZ:NotAllowed]"),
-                "must not be misclassified as NotAllowed (3223): {redacted_reason}"
-            );
-        }
-        other => panic!(
-            "expected DeploymentFailed {{ phase: \"simulate\" }} carrying \
-             SpendingLimitExceeded; got {other:?}"
-        ),
-    }
+    assert_spending_limit_exceeded(&over_err);
 
     // ── Step 7: scope proof — same signer, DIFFERENT contract — MUST fail ───
     //
@@ -571,21 +554,11 @@ async fn agent_delegation_full_flow_testnet_acceptance() {
     .await
     .expect_err("a call to a contract outside the rule's CallContract scope must fail on-chain");
 
-    match scope_err {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:UnvalidatedContext]"),
-                "expected UnvalidatedContext (3002, CallContract scope mismatch); got: {redacted_reason}"
-            );
-        }
-        other => panic!(
-            "expected DeploymentFailed {{ phase: \"simulate\" }} carrying \
-             UnvalidatedContext; got {other:?}"
-        ),
-    }
+    let redacted_reason = signed_simulation_refusal(&scope_err);
+    assert!(
+        redacted_reason.contains("[OZ:UnvalidatedContext]"),
+        "expected UnvalidatedContext (3002, CallContract scope mismatch); got: {redacted_reason}"
+    );
 
     // ── Step 8: CreateContract-rule variant — install + simulate-only proof ──
     let wasm_hash_bytes: [u8; 32] = {

@@ -518,7 +518,7 @@ where
     // The withheld row names the side of the signed re-simulation send the
     // error came from. `pre_signing` is before the sign call, `signing` from
     // the sign call to just before the send, and `resimulation` at or after it.
-    let credential = match crate::sponsored::commit_sponsored_staged(
+    let (credential, request) = match crate::sponsored::commit_sponsored_staged(
         prepared,
         now_unix,
         network_passphrase,
@@ -540,64 +540,70 @@ where
             return Err(error);
         }
     };
-    let credential_bytes = match serde_json::to_vec(&credential) {
-        Ok(bytes) => bytes,
-        Err(_error) => {
+    (|| {
+        let credential_bytes = match serde_json::to_vec(&credential) {
+            Ok(bytes) => bytes,
+            Err(_error) => {
+                notify_withheld(
+                    &record,
+                    state_store.mark_indeterminate(authorization_id, now_unix),
+                    "credential_encoding",
+                    true,
+                    true,
+                    &mut on_withheld,
+                );
+                return Err(MppError::state_unavailable());
+            }
+        };
+        let digest: [u8; 32] = Sha256::digest(&credential_bytes).into();
+        drop(credential_bytes);
+        record = match state_store.mark_delivery_pending(authorization_id, digest, now_unix) {
+            Ok(record) => record,
+            Err(error) => {
+                notify_withheld(
+                    &record,
+                    state_store.mark_indeterminate(authorization_id, now_unix),
+                    "delivery_state",
+                    true,
+                    true,
+                    &mut on_withheld,
+                );
+                return Err(error);
+            }
+        };
+
+        if let Err(error) = before_delivery(&AuthorizedCharge {
+            record: &record,
+            payer: &payer,
+            value_effects: &effects,
+        }) {
             notify_withheld(
                 &record,
-                state_store.mark_indeterminate(authorization_id, now_unix),
-                "credential_encoding",
-                true,
-                true,
-                &mut on_withheld,
-            );
-            return Err(MppError::state_unavailable());
-        }
-    };
-    let digest: [u8; 32] = Sha256::digest(&credential_bytes).into();
-    drop(credential_bytes);
-    record = match state_store.mark_delivery_pending(authorization_id, digest, now_unix) {
-        Ok(record) => record,
-        Err(error) => {
-            notify_withheld(
-                &record,
-                state_store.mark_indeterminate(authorization_id, now_unix),
-                "delivery_state",
+                state_store.mark_authorized_withheld(authorization_id, now_unix),
+                "authorization_audit",
                 true,
                 true,
                 &mut on_withheld,
             );
             return Err(error);
         }
-    };
-
-    if let Err(error) = before_delivery(&AuthorizedCharge {
-        record: &record,
-        payer: &payer,
-        value_effects: &effects,
-    }) {
-        notify_withheld(
-            &record,
-            state_store.mark_authorized_withheld(authorization_id, now_unix),
-            "authorization_audit",
-            true,
-            true,
-            &mut on_withheld,
-        );
-        return Err(error);
-    }
-    if let Err(error) = state_store.mark_authorized(authorization_id, now_unix) {
-        notify_withheld(
-            &record,
-            state_store.mark_authorized_withheld(authorization_id, now_unix),
-            "final_state",
-            true,
-            true,
-            &mut on_withheld,
-        );
-        return Err(error);
-    }
-    Ok(credential)
+        if let Err(error) = state_store.mark_authorized(authorization_id, now_unix) {
+            notify_withheld(
+                &record,
+                state_store.mark_authorized_withheld(authorization_id, now_unix),
+                "final_state",
+                true,
+                true,
+                &mut on_withheld,
+            );
+            return Err(error);
+        }
+        Ok(credential)
+    })()
+    .map_err(|mut error: MppError| {
+        error.request = Some(request);
+        error
+    })
 }
 
 /// Reports a withheld charge once, with the record its terminal `transition`
@@ -638,6 +644,18 @@ pub enum CommitError {
     /// MPP lifecycle, approval, signing, simulation, or state refusal.
     #[error(transparent)]
     Mpp(MppError),
+}
+
+impl CommitError {
+    fn from_service(error: MppError, refusal: Option<WalletError>) -> Self {
+        match refusal {
+            Some(wallet) => CommitError::Wallet(match error.request {
+                Some(request) => WalletError::AfterSignedRequest(Box::new(wallet), request),
+                None => wallet,
+            }),
+            None => CommitError::Mpp(error),
+        }
+    }
 }
 
 fn authorization_id_hash(authorization_id: &str) -> String {
@@ -761,13 +779,7 @@ pub async fn commit_with_audit(
         },
     )
     .await
-    .map_err(|error| {
-        wallet_refusal
-            .into_inner()
-            .ok()
-            .flatten()
-            .map_or(CommitError::Mpp(error), CommitError::Wallet)
-    })
+    .map_err(|error| CommitError::from_service(error, wallet_refusal.into_inner().ok().flatten()))
 }
 
 /// Writes the strict `mpp_receipt_observed` audit row for a recorded receipt.
@@ -1617,6 +1629,23 @@ mod tests {
         .await
         .expect_err("audit failure must withhold");
         assert_eq!(error.code(), "mpp.state_unavailable");
+        let reply = match CommitError::from_service(error, Some(sign_refused())) {
+            CommitError::Wallet(wallet) => stellar_agent_core::Envelope::err(&wallet),
+            CommitError::Mpp(error) => error.envelope(),
+        }
+        .error
+        .expect("audit refusal");
+        assert_eq!(reply.code, sign_refused().code());
+        let details = reply.details.expect("signed request");
+        let ledger = details["signature_expiration_ledger"]
+            .as_u64()
+            .expect("expiration ledger");
+        assert!(
+            reply
+                .message
+                .contains(&format!("expiration ledger {ledger}"))
+        );
+        assert!(details["envelope_hash"].is_string());
         assert_eq!(
             state
                 .load(&preview.authorization_id)
@@ -2171,6 +2200,16 @@ mod tests {
             signed_requests: std::sync::atomic::AtomicUsize::new(0),
         };
         let (events, status, error) = commit_with("resimulation", &signer, &rpc, prepared).await;
+        let reply = error.envelope().error.expect("charge failure");
+        let details = reply.details.expect("signed request");
+        let ledger = details["signature_expiration_ledger"]
+            .as_u64()
+            .expect("expiration ledger");
+        assert!(
+            reply
+                .message
+                .contains(&format!("expiration ledger {ledger}"))
+        );
         assert_eq!(error.code(), "mpp.simulation_failed");
         assert_eq!(events, vec![("resimulation", true, true)]);
         assert_eq!(

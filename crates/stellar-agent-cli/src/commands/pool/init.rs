@@ -347,24 +347,32 @@ where
             0
         }
         Err(error) => {
-            let resolved = resolve_profile_name(args.profile.as_deref());
-            let envelope = match load_profile_reconciled(&resolved) {
-                Ok(profile) if profile.pool_initialization.is_some() => {
-                    Envelope::<()>::err_with_details(
-                        &error,
-                        serde_json::json!({
-                            "resume_with": format!(
-                                "stellar-agent pool init --resume --profile {}", resolved.name,
-                            ),
-                        }),
-                    )
-                }
-                _ => Envelope::<()>::err(&error),
-            };
-            render_json(&envelope);
+            render_json(&init_error_envelope(args, &error));
             1
         }
     }
+}
+
+fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
+    let resolved = resolve_profile_name(args.profile.as_deref());
+    let mut envelope = match load_profile_reconciled(&resolved) {
+        Ok(profile) if profile.pool_initialization.is_some() => Envelope::<()>::err_with_details(
+            error,
+            serde_json::json!({
+                "resume_with": format!(
+                    "stellar-agent pool init --resume --profile {}", resolved.name,
+                ),
+            }),
+        ),
+        _ => Envelope::<()>::err(error),
+    };
+    if let (WalletError::AfterSignedRequest(..), Some(detail)) = (error, &mut envelope.error) {
+        detail.message.push_str(&format!(
+            " Run `stellar-agent pool init --resume --profile {}`.",
+            resolved.name
+        ));
+    }
+    envelope
 }
 
 async fn execute<InitKeyring>(
@@ -380,18 +388,59 @@ where
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
     let resolved = resolve_profile_name(args.profile.as_deref());
-    let load_supported = || -> Result<Profile, WalletError> {
-        let profile =
-            load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
-        ensure_cli_write_supported(&profile, &resolved.name)?;
-        Ok(profile)
-    };
-    // Refuse before creating the sidecar, then recheck in case the profile changed.
-    load_supported()?;
-    let _lock = lifecycle_lock(&resolved.name)?;
-    let profile = load_supported()?;
-    let context = NetworkContext::from_profile(&profile);
-    let name = &resolved.name;
+    let mut sent = None;
+    let result = async {
+        let mut load_supported = || -> Result<Profile, WalletError> {
+            let profile =
+                load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
+            if args.resume
+                && let Some(submission) = profile
+                    .pool_initialization
+                    .as_ref()
+                    .and_then(|state| state.submission.as_ref())
+                    .filter(|submission| submission.send_started)
+            {
+                sent = Some(submission.envelope_hash.clone());
+            }
+            ensure_cli_write_supported(&profile, &resolved.name)?;
+            Ok(profile)
+        };
+        // Refuse before creating the sidecar, then recheck in case the profile changed.
+        load_supported()?;
+        let _lock = lifecycle_lock(&resolved.name)?;
+        let profile = load_supported()?;
+        let context = NetworkContext::from_profile(&profile);
+        initialize(
+            args,
+            init_keyring,
+            profile,
+            context,
+            &resolved.name,
+            &mut sent,
+        )
+        .await
+    }
+    .await;
+    result.map_err(|error| match sent {
+        Some(hash) => WalletError::AfterSignedRequest(
+            Box::new(error),
+            stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                envelope_hash: Some(hash),
+            },
+        ),
+        _ => error,
+    })
+}
+
+async fn initialize(
+    args: &PoolInitArgs,
+    init_keyring: impl Fn() -> Result<(), WalletError>,
+    profile: Profile,
+    context: NetworkContext,
+    name: &str,
+    sent: &mut Option<String>,
+) -> Result<serde_json::Value, WalletError> {
     if profile.pool_initialization.is_some() && !args.resume {
         return Err(unavailable(format!(
             "pool initialization is pending; run 'stellar-agent pool init --resume --profile {name}'; --force cannot replace its seed"
@@ -568,7 +617,7 @@ where
         unvalued: None,
         policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
         profile: &profile,
-        profile_name: name.clone(),
+        profile_name: name.to_owned(),
         verb: "pool init",
         tool: "pool init",
         chain_id: context.chain_id.caip2_str(),
@@ -619,11 +668,33 @@ where
         },
     )
     .await
-    .map_err(|error| map_init_error(error, name))?;
+    .map_err(|error| {
+        let error = match error {
+            PoolError::Wallet(wallet) => {
+                if let WalletError::AfterSignedRequest(_, request) = &wallet {
+                    *sent = request.envelope_hash.clone();
+                }
+                let reason = if sent.is_some() {
+                    wallet.signed_request_message()
+                } else {
+                    wallet.to_string()
+                };
+                PoolError::InitFailed {
+                    detail: format!("sandwich submission failed: {reason}"),
+                }
+            }
+            other => other,
+        };
+        map_init_error(error, sent.is_none().then_some(name))
+    })?;
     pending = recorder
         .pending
         .into_inner()
         .map_err(|_| unavailable("pool checkpoint mutex is poisoned"))?;
+    *sent = pending
+        .submission
+        .as_ref()
+        .map(|submission| submission.envelope_hash.clone());
     pending.completion_ledger = Some(result.ledger);
     persist(name, &master, &pending)?;
     complete(
@@ -640,18 +711,23 @@ where
 fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), WalletError> {
     let (per_op, source) = default_classic_fee(profile);
     check_classic_fee_cap(per_op, source, profile)?;
-    total_init_fee(per_op, count).map_err(|error| map_init_error(error, name))?;
+    total_init_fee(per_op, count).map_err(|error| map_init_error(error, Some(name)))?;
     Ok(())
 }
 
-fn map_init_error(error: PoolError, name: &str) -> WalletError {
+fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     match error {
         // Nothing was built, signed, or sent: the operator lowers the fee.
         PoolError::FeeOverflow { op_count } => WalletError::Validation(
             stellar_agent_core::error::ValidationError::FeeTotalOverflow { op_count },
         ),
         other => WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!("{other}; run 'stellar-agent pool init --resume --profile {name}'"),
+            detail: match resume {
+                Some(name) => {
+                    format!("{other}; run 'stellar-agent pool init --resume --profile {name}'")
+                }
+                None => other.to_string(),
+            },
         }),
     }
 }
@@ -1483,7 +1559,10 @@ mod tests {
 
     #[test]
     fn fee_overflow_maps_to_validation() {
-        let error = map_init_error(PoolError::FeeOverflow { op_count: 3 }, "pool-fee-test");
+        let error = map_init_error(
+            PoolError::FeeOverflow { op_count: 3 },
+            Some("pool-fee-test"),
+        );
         assert_eq!(error.code(), "validation.fee_total_overflow");
         assert_eq!(
             error.to_string(),
@@ -1596,6 +1675,7 @@ mod tests {
         #[derive(Debug)]
         enum Case {
             Pass,
+            LostCheckpoint,
             FreshDivergence,
             RetryDivergence,
             Channel,
@@ -1800,6 +1880,43 @@ mod tests {
                     .mount(&oracle)
                     .await;
             }
+            if matches!(case, Case::LostCheckpoint) {
+                use wiremock::{Mock, Request, Respond, matchers::body_partial_json};
+                let path = profile_path.clone();
+                Mock::given(body_partial_json(
+                    serde_json::json!({"method":"getTransaction"}),
+                ))
+                .respond_with(move |request: &Request| {
+                    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+                    primary_rpc.respond(request)
+                })
+                .with_priority(1)
+                .mount(&primary)
+                .await;
+                let error = execute(&args, || Ok(())).await.unwrap_err();
+                assert!(sent(&primary).await);
+                let check = |args: &PoolInitArgs, error: WalletError| {
+                    let reply = init_error_envelope(args, &error).error.unwrap();
+                    assert_eq!(reply.code, "submission.record_unavailable");
+                    assert!(
+                        reply.message.contains("A signed object left the wallet"),
+                        "{reply:?}"
+                    );
+                    assert!(reply.message.contains("pool init --resume"));
+                    assert!(reply.details.unwrap()["envelope_hash"].is_string());
+                };
+                check(&args, error);
+                std::fs::rename(profile_path.with_extension("saved"), &profile_path).unwrap();
+                args.resume = true;
+                args.size = None;
+                check(
+                    &args,
+                    execute(&args, || Err(unavailable("resume probe")))
+                        .await
+                        .unwrap_err(),
+                );
+                return;
+            }
             let rc = run_with_dependencies(&args, || Ok(())).await;
             let value = crate::test_rpc::last_rendered();
             if incomplete {
@@ -1927,6 +2044,7 @@ mod tests {
         #[serial_test::serial]
         async fn pool_send_records_witness_and_rows() {
             exercise(Case::Pass).await;
+            exercise(Case::LostCheckpoint).await;
         }
         #[tokio::test]
         #[serial_test::serial]

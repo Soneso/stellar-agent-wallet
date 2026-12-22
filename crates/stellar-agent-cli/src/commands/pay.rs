@@ -9259,9 +9259,10 @@ pub(crate) mod tests {
 
         /// Consumed record: a receipt mark that fails or a send refused after
         /// the consume finds the record used; the helper logs that once and the
-        /// submit's code stays. The failed mark sent nothing, so its answer
-        /// carries no details.
+        /// submit's code stays. A failed mark identifies the envelope by hash
+        /// without claiming an unknown outcome.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_refused_send_after_the_consume_keeps_the_submit_code() {
             let fixture = Spec::new("mainnet-pay-consumed")
@@ -9279,7 +9280,18 @@ pub(crate) mod tests {
             assert!(run.code().starts_with("submission."), "{}", run.envelope);
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
 
-            let fixture = Spec::new("mainnet-pay-mark-failed").build().await;
+            use crate::commands::tx::receipt::{self, ClearArgs, ReceiptArgs, ReceiptSubcommand};
+            use stellar_agent_core::profile::receipt::ReceiptStore;
+            let rpc = accounts().with_script(|method, _, _| {
+                (method == "getTransaction")
+                    .then(|| json!({"status":"NOT_FOUND","latestLedger":1006,"oldestLedger":1}))
+            });
+            let fixture = Spec::new("mainnet-pay-mark-failed")
+                .primary(rpc.clone())
+                .oracle(rpc)
+                .build()
+                .await;
+            let clock = PinnedClock::new(now());
             let (capture, _guard) = WarningCapture::capture(None);
             let run = {
                 let _failed_mark = stellar_agent_test_support::AtomicBoolGuard::set(
@@ -9294,12 +9306,46 @@ pub(crate) mod tests {
                 run.envelope
             );
             assert!(
-                run.envelope["error"].get("details").is_none(),
-                "{}",
-                run.envelope
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nothing was sent")
             );
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
             assert!(fixture.sent_envelopes().await.is_empty());
+            let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            let [held] = receipts.as_slice() else {
+                panic!("expected one retained receipt")
+            };
+            assert!(!held.submitted);
+            assert_eq!(
+                run.envelope["error"]["details"]["envelope_hash"],
+                held.envelope_hash
+            );
+            clock.hand.set((held.max_time + 1) * 1000);
+            let code = receipt::run(&ReceiptArgs {
+                subcommand: ReceiptSubcommand::Clear(ClearArgs {
+                    envelope_hash: held.envelope_hash.clone(),
+                    profile: Some(fixture.name.to_owned()),
+                    acknowledge: true,
+                    acknowledge_unbounded: false,
+                    output: stellar_agent_core::envelope::OutputFormat::Json,
+                }),
+            })
+            .await;
+            assert_eq!(code, 0, "{}", last_rendered());
+            assert_eq!(
+                fixture.window_body()["operations"]["records"][0]["state"],
+                "cancelled"
+            );
+            let release = &fixture.authorization_records()[0]["native_release"];
+            assert_eq!(release["class"], "unknown");
+            assert_eq!(release["bound"]["close_time"], held.max_time * 1000);
+            assert_eq!(
+                fixture.pending_reservations(),
+                1,
+                "bounded spending keeps its horizon"
+            );
         }
 
         /// Tombstone and holds: a send the primary refuses is a claim no

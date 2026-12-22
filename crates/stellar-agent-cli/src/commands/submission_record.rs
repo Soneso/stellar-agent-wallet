@@ -20,7 +20,7 @@ use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 use stellar_agent_network::mainnet::authority::MainnetAuthority;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
-    self, PreparedRecorder, UnresolvedSubmission, audit_legs, open_receipts, submission_details,
+    self, PreparedRecorder, UnresolvedSubmission, audit_legs, open_receipts,
 };
 use stellar_agent_network::{
     ApprovalTombstone, CheckedChain, CheckedWriteContext, NetworkContext, StellarRpcClient,
@@ -325,7 +325,7 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
 /// reported the same way: the criterion's own wire code, and the wording
 /// `policy_engine`'s deny arm uses for `verb`.
 pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
-    let WalletError::PolicyDenied { reason } = err else {
+    let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
     };
     let message = match reason.as_ref() {
@@ -334,23 +334,25 @@ pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
         }
         _ => format!("{verb} operation denied by operator policy"),
     };
-    Some(Envelope::<()>::err_raw(reason.wire_code(), message))
+    let envelope = Envelope::<()>::err_raw(reason.wire_code(), message);
+    Some(envelope.after_signed_request(err.signed_request()))
 }
 
 /// Reads an unresolved submission out of a smart-account error, or `None`.
 pub(super) fn unresolved_from_sa(
     error: &stellar_agent_smart_account::SaError,
 ) -> Option<UnresolvedSubmission<'_>> {
-    match error {
+    match error.inner() {
         stellar_agent_smart_account::SaError::SubmissionUnresolved {
             kind,
-            message,
+            message: _,
             tx_hash,
             envelope_hash,
             timeout_seconds,
         } => Some(UnresolvedSubmission {
             wire_code: kind.wire_code(),
-            message,
+            message: error.inner(),
+            request: error.signed_request(),
             tx_hash: tx_hash.as_deref(),
             envelope_hash: envelope_hash.as_deref(),
             timeout_seconds: *timeout_seconds,
@@ -371,6 +373,7 @@ fn unresolved_from_defi(
             envelope_hash,
             timeout_seconds,
         } => Some(UnresolvedSubmission {
+            request: None,
             wire_code,
             message,
             tx_hash: tx_hash.as_deref(),
@@ -409,6 +412,11 @@ fn defi_submit_error_envelope(
     verb: &str,
     fallback_code: &str,
 ) -> Envelope<()> {
+    if let stellar_agent_defi::adapter::DefiAdapterError::AfterSignedRequest(inner, request) = error
+    {
+        return defi_submit_error_envelope(inner, verb, fallback_code)
+            .after_signed_request(Some(request));
+    }
     if let stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied { reason } = error {
         return Envelope::<()>::err_raw(
             reason.wire_code(),
@@ -447,13 +455,20 @@ pub(super) fn error_envelope_with_fallback(
     verb: &str,
     fallback_code: &str,
 ) -> Envelope<()> {
-    if let Some(envelope) = policy_denial_envelope(err, verb) {
-        return envelope;
+    let mut envelope = error_envelope(err, signed_xdr, verb);
+    if !matches!(
+        err.inner(),
+        WalletError::PolicyDenied { .. }
+            | WalletError::Submission(
+                SubmissionError::TxAlreadySubmitted { .. }
+                    | SubmissionError::TxTimeout { .. }
+                    | SubmissionError::HashMismatch { .. }
+            )
+    ) && let Some(error) = &mut envelope.error
+    {
+        fallback_code.clone_into(&mut error.code);
     }
-    match submission_details(err, signed_xdr, RECONCILE_VERB) {
-        Some(details) => Envelope::<()>::err_with_details(err, details),
-        None => Envelope::<()>::err_raw(fallback_code, err.message()),
-    }
+    envelope
 }
 
 #[cfg(test)]
@@ -1071,7 +1086,8 @@ mod tests {
             tx_hash: Some(tx_hash.clone()),
             envelope_hash: Some(envelope_hash.clone()),
             timeout_seconds: Some(2),
-        };
+        }
+        .after_signed_request(Some(456));
         let rendered = serde_json::to_value(
             unresolved_from_sa(&error)
                 .expect("typed multicall timeout")
@@ -1079,8 +1095,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered["error"]["code"], "submission.tx_timeout");
+        assert!(
+            rendered["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ledger 456")
+        );
         assert_eq!(rendered["error"]["details"]["tx_hash"], tx_hash);
         assert_eq!(rendered["error"]["details"]["envelope_hash"], envelope_hash);
+        assert_eq!(
+            rendered["error"]["details"]["signature_expiration_ledger"],
+            456
+        );
         assert_eq!(rendered["error"]["details"]["timeout_seconds"], 2);
         assert_eq!(
             rendered["error"]["details"]["reconcile_with"],
@@ -1299,7 +1325,21 @@ mod tests {
         let envelope = error_envelope(&err, SIGNED_XDR, "pay");
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.record_unavailable");
-        assert!(rendered.details.is_none());
+        assert_eq!(
+            rendered.details.as_ref().unwrap()["envelope_hash"],
+            stellar_agent_network::envelope_hash_hex(SIGNED_XDR)
+        );
+        let fallback = error_envelope_with_fallback(
+            &err.after_signed_request(None),
+            SIGNED_XDR,
+            "trustline",
+            "trustline.submit_failed",
+        )
+        .error
+        .unwrap();
+        assert_eq!(fallback.code, "trustline.submit_failed");
+        assert_eq!(fallback.details, rendered.details);
+        assert!(fallback.message.contains("A signed object left"));
     }
 
     /// A profile whose policy engine cannot be built refuses no-value
@@ -1346,7 +1386,10 @@ mod tests {
             "{}",
             rendered.message
         );
-        assert!(rendered.details.is_none());
+        assert_eq!(
+            rendered.details.as_ref().unwrap()["envelope_hash"],
+            stellar_agent_network::envelope_hash_hex(SIGNED_XDR)
+        );
     }
 
     /// Only verified approval authority contributes a tombstone.
@@ -1711,7 +1754,7 @@ mod tests {
         drop(fixture);
     }
 
-    /// A submission that was never sent carries no `details`.
+    /// A pre-send refusal without a known envelope hash carries no `details`.
     ///
     /// There is no transaction to reconcile, and `outcome: "unknown"` would
     /// say the opposite of what happened.

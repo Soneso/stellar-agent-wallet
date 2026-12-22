@@ -962,10 +962,11 @@ async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
     answers(&c, "PENDING", "SUCCESS").await;
     tokio::time::pause();
     let _hold = stellar_agent_test_support::timing::ClockHold::new();
+    let envelope = signed(&c).await;
     let error = submit_authorized_transaction_and_wait(
         &c.client,
         None,
-        &signed(&c).await,
+        &envelope,
         Duration::ZERO,
         TESTNET_PASSPHRASE,
         None,
@@ -976,9 +977,16 @@ async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
     .await
     .unwrap_err();
     assert_eq!(error.code(), "submission.tx_timeout");
+    assert_eq!(
+        error.signed_request(),
+        Some(&stellar_agent_core::error::SignedRequest {
+            ledger: None,
+            envelope_hash: Some(envelope_hash_hex(&envelope)),
+        })
+    );
     assert_eq!(rec.intents.lock().unwrap().len(), 1);
     assert!(matches!(
-        error,
+        error.inner(),
         WalletError::Submission(SubmissionError::TxTimeout { seconds: 0, .. })
     ));
     assert_eq!(
@@ -2754,7 +2762,11 @@ impl Observed {
     /// The negative answer stayed an unknown outcome naming `reason`, after
     /// `lookups` oracle transaction reads, and the oracle sent nothing.
     fn unconfirmed(&self, reason: &str, lookups: usize) {
-        match &self.result {
+        let error = self.result.as_ref().unwrap_err();
+        let reply = stellar_agent_core::Envelope::err(error).error.unwrap();
+        assert!(reply.message.contains("A signed object left the wallet"));
+        assert!(reply.details.unwrap()["envelope_hash"].is_string());
+        match self.result.as_ref().map_err(WalletError::inner) {
             Err(WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. })) => {
                 assert_eq!(tx_hash, &self.local_hash, "{reason}");
             }

@@ -535,10 +535,8 @@ impl<'a> StageMarkedRecorder<'a> {
     /// attach or submit refusal. Inside the hook the recorder ends the
     /// attempt itself.
     ///
-    /// The mark belongs to this recorder. A second recorder of the same
-    /// authorization does not see that the first one has sent: ending the
-    /// attempt through it releases the native reservation of a transaction
-    /// that can still apply.
+    /// The mark belongs to this recorder. The store rejects a stale
+    /// recorder's non-send report once another recorder commits exposure.
     pub fn end_refused_attempt(&self, code: &str) {
         if !self.pre_send_entered() {
             self.inner.end_unsent_attempt(code);
@@ -739,9 +737,9 @@ where
 
 /// Structured recovery details for a submission with an unknown outcome.
 ///
-/// Returns `None` for every error other than a submission timeout, an
-/// already-submitted transaction and a hash mismatch: those are the
-/// submissions whose outcome the wallet does not know. For
+/// A recording failure carries the signed envelope hash when available.
+/// A timeout, an already-submitted transaction and a hash mismatch also
+/// carry recovery information. For
 /// `TxAlreadySubmitted`, `envelope_hash` and the retry bound are populated
 /// only when `signed_xdr` is a signed envelope whose local transaction hash
 /// matches the blocking hash; sequence conflicts emit only `tx_hash` and
@@ -752,7 +750,7 @@ pub fn submission_details(
     signed_xdr: &str,
     reconcile_with: &str,
 ) -> Option<serde_json::Value> {
-    let WalletError::Submission(submission) = err else {
+    let WalletError::Submission(submission) = err.inner() else {
         return None;
     };
     let mut details = serde_json::Map::new();
@@ -767,6 +765,9 @@ pub fn submission_details(
         SubmissionError::HashMismatch { local, server } => {
             details.insert("tx_hash".to_owned(), local.clone().into());
             details.insert("server_tx_hash".to_owned(), server.clone().into());
+        }
+        SubmissionError::RecordUnavailable { .. } if !signed_xdr.is_empty() => {
+            return Some(serde_json::json!({"envelope_hash":envelope_hash_hex(signed_xdr)}));
         }
         _ => return None,
     }
@@ -865,8 +866,7 @@ pub fn submission_error_envelope(
     }
 }
 
-/// The wire code a submission that was never sent reports. A pre-send
-/// refusal, so it carries no `details`.
+/// A recording failure can follow a signed simulation.
 const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
 
 /// An unresolved submission reported by a surface that holds the typed DeFi
@@ -879,8 +879,10 @@ const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
 pub struct UnresolvedSubmission<'a> {
     /// The stable `submission.*` code for the condition.
     pub wire_code: &'static str,
+    /// Signed-request evidence retained across the smart account mapping.
+    pub request: Option<&'a stellar_agent_core::error::SignedRequest>,
     /// The redacted operator-facing message.
-    pub message: &'a str,
+    pub message: &'a dyn std::fmt::Display,
     /// The transaction to reconcile, in full.
     pub tx_hash: Option<&'a str>,
     /// The submission record's identity, when the surface holds it.
@@ -892,13 +894,13 @@ pub struct UnresolvedSubmission<'a> {
 impl UnresolvedSubmission<'_> {
     /// The `details` object the recovery protocol reads, or `None`.
     ///
-    /// Only the three codes that describe a transaction whose outcome is
-    /// unknown carry one. `submission.record_unavailable` is a pre-send
-    /// refusal: nothing was sent, there is no transaction to reconcile, and an
-    /// `outcome: "unknown"` on it would say the opposite of what happened.
+    /// A recording refusal can identify the envelope without implying that
+    /// the transaction itself has an unknown outcome.
     fn details(&self, reconcile_with: &str) -> Option<serde_json::Value> {
         if self.wire_code == RECORD_UNAVAILABLE_CODE {
-            return None;
+            return self
+                .envelope_hash
+                .map(|hash| serde_json::json!({"envelope_hash":hash}));
         }
         let mut details = serde_json::Map::new();
         if let Some(tx_hash) = self.tx_hash {
@@ -919,12 +921,13 @@ impl UnresolvedSubmission<'_> {
     /// the tool or verb that resolves the outcome.
     #[must_use]
     pub fn envelope(&self, reconcile_with: &str) -> Envelope<()> {
-        match self.details(reconcile_with) {
+        let envelope = match self.details(reconcile_with) {
             Some(details) => {
-                Envelope::err_raw_with_details(self.wire_code, self.message.to_owned(), details)
+                Envelope::err_raw_with_details(self.wire_code, self.message.to_string(), details)
             }
-            None => Envelope::err_raw(self.wire_code, self.message.to_owned()),
-        }
+            None => Envelope::err_raw(self.wire_code, self.message.to_string()),
+        };
+        envelope.after_signed_request(self.request)
     }
 }
 

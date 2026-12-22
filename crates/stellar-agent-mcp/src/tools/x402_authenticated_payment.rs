@@ -71,12 +71,14 @@
 //! - `cross_check`: the witness outcome, which is `passed` with the oracle and
 //!   its ledger, `skipped` with the reason, or `not_required`.
 //!
+use super::x402_create_payment::{payment_error_result, signed_result};
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_core::audit_log::ValueLegRecord;
 use stellar_agent_core::cross_check::CrossCheckValue;
+use stellar_agent_core::error::SignedRequest;
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::CheckedChain;
@@ -293,6 +295,13 @@ impl std::fmt::Debug for X402AuthenticatedPaymentArgs {
 /// profile, which answers it with [`authorization_refusal`].
 pub(super) fn identity_error_to_tool_result(err: &IdentityError) -> CallToolResult {
     match err {
+        IdentityError::Sep10AuthFailed { posted: true, .. } => {
+            super::x402_create_payment::payment_error_result(
+                err.wire_code(),
+                err.to_string(),
+                Some(&Default::default()),
+            )
+        }
         IdentityError::MainnetSigningForbidden { .. } => {
             crate::tools::common::x402_mainnet_signing_forbidden_result()
         }
@@ -312,30 +321,24 @@ fn mainnet_word<C: CheckedChain>() -> &'static str {
 /// Answers a refused authorization of `action` with
 /// `network.mainnet_authorization_refused` and a text that ends with
 /// `outcome` and names no precondition.
-fn authorization_refusal<C: CheckedChain>(action: &str, outcome: &str) -> CallToolResult {
+fn authorization_refusal<C: CheckedChain>(
+    action: &str,
+    outcome: &str,
+    request: Option<&SignedRequest>,
+) -> CallToolResult {
     let chain = mainnet_word::<C>();
-    crate::tools::common::business_error_result(
+    payment_error_result(
         stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code(),
         format!("the {chain}authorization for this {action} was refused; {outcome}"),
+        request,
     )
 }
 
-/// Answers a refused intent, submission or release authorization of the
-/// payment after the SEP-10 authentication.
-fn payment_authorization_refusal<C: CheckedChain>(transmitted: Option<u32>) -> CallToolResult {
-    let transmitted = crate::tools::x402_create_payment::transmitted_authorization(transmitted);
-    authorization_refusal::<C>(
-        "payment",
-        &format!("the payment payload was withheld{transmitted}"),
-    )
-}
-
-/// Builds the standard business-error envelope for a payment-build failure that
-/// occurs AFTER the identity gate has passed, carrying the
-/// `x402.payment_build_failed` wire code; `detail` comes from a redaction-safe
-/// error `Display`.
-fn payment_build_error_result(detail: &str) -> CallToolResult {
-    crate::tools::common::business_error_result("x402.payment_build_failed", detail)
+/// Answers a refused intent, submission or release authorization after sign-in.
+fn payment_authorization_refusal<C: CheckedChain>(
+    transmitted: Option<&SignedRequest>,
+) -> CallToolResult {
+    authorization_refusal::<C>("payment", "the payment payload was withheld", transmitted)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -849,7 +852,7 @@ impl WalletServer {
             "stellar_x402_authenticated_payment",
             &value_for_record,
         ) {
-            return Ok(refusal);
+            return Ok(signed_result(refusal, &SignedRequest::default()));
         }
 
         // The transmit gate writes `x402_payment_authorized` before the signed
@@ -893,47 +896,7 @@ impl WalletServer {
                 tracing::warn!(
                     "x402_authenticated_payment: create_payment failed after identity gate",
                 );
-                // An audit refusal at the transmit gate answers its own
-                // `audit.*` code; it is not a payment-build failure.
-                if let Some(refusal) = approval_refusal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    return Ok(refusal);
-                }
-                if let Some(refusal) = audit.refusal_result() {
-                    return Ok(refusal);
-                }
-                // An endpoint that fails the identity check answers its own
-                // `network.*` code: only a configuration change fixes it.
-                if let stellar_agent_x402::X402Error::EndpointIdentity(refusal) = &source {
-                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
-                }
-                // A cross-check refusal answers the witness's own code: a
-                // disagreement, an unavailable witness, or a refused oracle
-                // credential is not a payment-build failure.
-                if let stellar_agent_x402::X402Error::CrossCheck(refusal) = &source {
-                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
-                }
-                audit.record_withheld(X402Failure::CreatePayment(&source));
-                // Typed readiness, clock, deadline, margin, and W-protocol
-                // refusals keep their canonical codes rather than collapsing
-                // into `x402.payment_build_failed`.
-                if let stellar_agent_x402::X402Error::Readiness(refusal) = &source {
-                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
-                }
-                if matches!(
-                    source,
-                    stellar_agent_x402::X402Error::MuxedContractProtocolUnsupported { .. }
-                        | stellar_agent_x402::X402Error::Deadline
-                        | stellar_agent_x402::X402Error::Margin
-                ) {
-                    return Ok(x402_error_to_tool_result(&source));
-                }
-                // Surface a uniform single-pipeline error envelope. The
-                // X402Error Display is redaction-safe (authority-only, no secrets).
-                return Ok(payment_build_error_result(&source.to_string()));
+                return Ok(audit.payment_failure(&source, &approval_refusal, true));
             }
         };
 
@@ -947,7 +910,11 @@ impl WalletServer {
             Ok(response) => response,
             Err(source) => {
                 audit.record_withheld(X402Failure::Encoding);
-                return Ok(payment_build_error_result(&source.to_string()));
+                return Ok(payment_error_result(
+                    "x402.payment_build_failed",
+                    source.to_string(),
+                    audit.signed_request(true).as_ref(),
+                ));
             }
         };
 
@@ -1051,6 +1018,7 @@ impl WalletServer {
                 return authorization_refusal::<C>(
                     "SEP-10 authentication",
                     "no signed challenge was submitted",
+                    None,
                 );
             }
             // The home domain stays out of the event: it is the refused
@@ -1075,22 +1043,19 @@ impl WalletServer {
 /// refusal keeps its own code, and every other failure is
 /// `x402.payment_build_failed`.
 ///
-/// `transmitted` is the signature expiration ledger of an authorization the
-/// transmit gate let through. The denial, refusal and build-failure texts
-/// then end with the sentence of
-/// [`crate::tools::x402_create_payment::transmitted_authorization`]. The
-/// endpoint identity and cross-check refusals arise only
-/// before anything is signed and keep their texts.
+/// After sign-in the failure carries the challenge, then the signed simulation's ledger when sent.
 pub(super) fn authenticated_payment_error<C: CheckedChain>(
     error: &stellar_agent_x402::X402Error,
     withheld: &str,
-    transmitted: Option<u32>,
+    transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
-    use crate::tools::x402_create_payment::{protected_x402_error, transmitted_authorization};
+    use crate::tools::x402_create_payment::protected_x402_error;
     use stellar_agent_network::mainnet::MainnetAuthorizationError;
     use stellar_agent_x402::X402Error;
     match error {
-        X402Error::MuxedContractProtocolUnsupported { .. } => x402_error_to_tool_result(error),
+        X402Error::MuxedContractProtocolUnsupported { .. } => {
+            payment_error_result(error.wire_code(), error.to_string(), transmitted)
+        }
         X402Error::MainnetAuthorization(
             MainnetAuthorizationError::PolicyDenied(_) | MainnetAuthorizationError::TotalEpoch(_),
         )
@@ -1101,12 +1066,13 @@ pub(super) fn authenticated_payment_error<C: CheckedChain>(
             payment_authorization_refusal::<C>(transmitted)
         }
         X402Error::EndpointIdentity(refusal) | X402Error::CrossCheck(refusal) => {
-            crate::tools::common::endpoint_refusal_result(refusal)
+            payment_error_result(
+                refusal.code(),
+                refusal.signed_request_message(),
+                transmitted,
+            )
         }
-        other => payment_build_error_result(&format!(
-            "{other}{}",
-            transmitted_authorization(transmitted)
-        )),
+        other => payment_error_result("x402.payment_build_failed", other.to_string(), transmitted),
     }
 }
 
@@ -1119,19 +1085,19 @@ pub(super) fn authenticated_payment_error<C: CheckedChain>(
 pub(super) fn authenticated_terminal_error<C: CheckedChain>(
     error: &stellar_agent_core::WalletError,
     withheld: &str,
-    transmitted: Option<u32>,
+    transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
     let code = error.code();
     if code == stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code() {
         return payment_authorization_refusal::<C>(transmitted);
     }
-    crate::tools::common::business_error_result(
+    payment_error_result(
         code,
         format!(
-            "payment withheld {withheld}: {}{}",
-            error.message(),
-            crate::tools::x402_create_payment::transmitted_authorization(transmitted)
+            "payment withheld {withheld}: {}",
+            error.signed_request_message()
         ),
+        transmitted,
     )
 }
 
@@ -1870,12 +1836,12 @@ mod tests {
         let outcome = "no signed challenge was submitted";
         for (refused, expected) in [
             (
-                authorization_refusal::<Mainnet>("SEP-10 authentication", outcome),
+                authorization_refusal::<Mainnet>("SEP-10 authentication", outcome, None),
                 "the mainnet authorization for this SEP-10 authentication was refused; no signed \
                  challenge was submitted",
             ),
             (
-                authorization_refusal::<Testnet>("SEP-10 authentication", outcome),
+                authorization_refusal::<Testnet>("SEP-10 authentication", outcome, None),
                 "the authorization for this SEP-10 authentication was refused; no signed \
                  challenge was submitted",
             ),
@@ -2012,7 +1978,10 @@ mod tests {
             let after = authenticated_payment_error::<Mainnet>(
                 error,
                 "after intent authorization",
-                Some(1060),
+                Some(&SignedRequest {
+                    ledger: Some(1060),
+                    envelope_hash: None,
+                }),
             );
             let (code, message, _) = crate::tools::common::assert_business_envelope(&after);
             assert_eq!(code, *expected, "{error:?}");
@@ -2039,8 +2008,14 @@ mod tests {
                 "payment withheld at terminal approval: ".to_owned(),
             ),
         ] {
-            let result =
-                authenticated_terminal_error::<Mainnet>(&error, "at terminal approval", Some(1060));
+            let result = authenticated_terminal_error::<Mainnet>(
+                &error,
+                "at terminal approval",
+                Some(&SignedRequest {
+                    ledger: Some(1060),
+                    envelope_hash: None,
+                }),
+            );
             let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
             assert_eq!(code, expected);
             assert!(message.starts_with(&prefix), "{message}");
@@ -2154,8 +2129,14 @@ mod tests {
                 "network.mainnet_authorization_refused",
             ),
         ] {
-            let rendered =
-                authenticated_payment_error::<Mainnet>(err, "at payload release", Some(1060));
+            let rendered = authenticated_payment_error::<Mainnet>(
+                err,
+                "at payload release",
+                Some(&SignedRequest {
+                    ledger: Some(1060),
+                    envelope_hash: None,
+                }),
+            );
             let (code, _, _) = crate::tools::common::assert_business_envelope(&rendered);
             assert_eq!(code, expected_code, "{err:?}");
         }

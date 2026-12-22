@@ -397,8 +397,8 @@ impl crate::server::WalletServer {
 ///
 /// Under a guard with an operation record, the record's next attempt is
 /// committed as `Sending` after the mint and before the signature; a canonical
-/// record's attempt commits in the same write as its mint. Every refusal
-/// before any send ends it as `NotSent`.
+/// record's attempt commits in the same write as its mint. A refusal ends
+/// it as `NotSent` before exposure and `SentOutcomeUnknown` after exposure.
 ///
 /// A toolset `restriction` holds its grant lease through the outcome report.
 /// Under a guard it moves into the resolved authorization, and the
@@ -686,10 +686,13 @@ pub(super) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> Ca
 /// it is reported the same way, down to the redaction the reason passes
 /// through on its way to the wire.
 pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> {
-    let WalletError::PolicyDenied { reason } = err else {
+    let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
     };
-    Some(crate::tools::common::policy_denial_error_result(reason))
+    let envelope = super::common::policy_denial_envelope(reason);
+    Some(super::common::envelope_error_result(
+        &envelope.after_signed_request(err.signed_request()),
+    ))
 }
 
 /// Reads an unresolved submission out of a DeFi adapter error, or `None`.
@@ -704,6 +707,7 @@ fn unresolved_from_defi(
             envelope_hash,
             timeout_seconds,
         } => Some(UnresolvedSubmission {
+            request: None,
             wire_code,
             message,
             tx_hash: tx_hash.as_deref(),
@@ -725,26 +729,26 @@ pub(super) fn defi_submit_error_result(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     fallback_code: &str,
 ) -> CallToolResult {
-    if let stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied { reason } = error {
-        return crate::tools::common::policy_denial_error_result(reason);
-    }
-    if matches!(
-        error,
-        stellar_agent_defi::adapter::DefiAdapterError::MainnetWriteForbidden
-    ) {
-        return crate::tools::common::mainnet_write_forbidden_result();
-    }
-    if let stellar_agent_defi::adapter::DefiAdapterError::SigningRefusal { wire_code, message } =
-        error
-    {
-        return crate::tools::common::business_error_result(*wire_code, message.clone());
-    }
-    match unresolved_from_defi(error) {
-        Some(unresolved) => {
-            super::common::envelope_error_result(&unresolved.envelope(RECONCILE_TOOL))
+    use stellar_agent_core::Envelope;
+    use stellar_agent_defi::adapter::DefiAdapterError;
+    let (inner, request) = match error {
+        DefiAdapterError::AfterSignedRequest(inner, request) => (inner.as_ref(), Some(request)),
+        other => (other, None),
+    };
+    let envelope = match inner {
+        DefiAdapterError::PolicyDenied { reason } => super::common::policy_denial_envelope(reason),
+        DefiAdapterError::MainnetWriteForbidden => Envelope::err(&WalletError::Network(
+            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+        )),
+        DefiAdapterError::SigningRefusal { wire_code, message } => {
+            Envelope::err_raw(*wire_code, message.clone())
         }
-        None => crate::tools::common::business_error_result(fallback_code, error.to_string()),
-    }
+        _ => match unresolved_from_defi(inner) {
+            Some(unresolved) => unresolved.envelope(RECONCILE_TOOL),
+            None => Envelope::err_raw(fallback_code, inner.to_string()),
+        },
+    };
+    super::common::envelope_error_result(&envelope.after_signed_request(request))
 }
 
 #[cfg(test)]
@@ -1145,15 +1149,15 @@ mod tests {
     /// code and carries the transaction to reconcile.
     #[test]
     fn a_defi_unresolved_submission_reports_the_submission_code_and_details() {
-        let error = stellar_agent_defi::adapter::DefiAdapterError::SubmissionUnresolved {
-            wire_code: "submission.tx_timeout",
+        let error = stellar_agent_smart_account::SaError::SubmissionUnresolved {
+            kind: stellar_agent_smart_account::SubmissionUnresolvedKind::Timeout,
             message: "transaction 'aaaaaaaa...bbbbbbbb' was not confirmed within 30s".to_owned(),
             tx_hash: Some("ab".repeat(32)),
             envelope_hash: Some("cd".repeat(32)),
             timeout_seconds: Some(30),
-        };
-
-        let result = defi_submit_error_result(&error, "vault.submit_failed");
+        }
+        .after_signed_request(Some(456));
+        let result = defi_submit_error_result(&(&error).into(), "vault.submit_failed");
         assert_eq!(result.is_error, Some(true));
         let text = match &result.content[0].raw {
             rmcp::model::RawContent::Text(t) => t.text.clone(),
@@ -1161,11 +1165,18 @@ mod tests {
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["error"]["code"], "submission.tx_timeout");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ledger 456")
+        );
         assert_eq!(
             json["error"]["details"],
             serde_json::json!({
                 "tx_hash": "ab".repeat(32),
                 "envelope_hash": "cd".repeat(32),
+                "signature_expiration_ledger":456,
                 "timeout_seconds": 30,
                 "outcome": "unknown",
                 "reconcile_with": "stellar_transaction_status",
@@ -1177,15 +1188,34 @@ mod tests {
     /// fallback.
     #[test]
     fn a_defi_mainnet_refusal_reports_the_canonical_code() {
-        let error = stellar_agent_defi::adapter::DefiAdapterError::MainnetWriteForbidden;
-
+        use stellar_agent_defi::adapter::DefiAdapterError::{
+            AfterSignedRequest, MainnetWriteForbidden,
+        };
+        let hash = "ab".repeat(32);
+        let sent = AfterSignedRequest(
+            Box::new(MainnetWriteForbidden),
+            stellar_agent_core::error::SignedRequest {
+                ledger: Some(456),
+                envelope_hash: Some(hash.clone()),
+            },
+        );
         for fallback in ["vault.submit_failed", "dex.submit_failed"] {
-            let result = defi_submit_error_result(&error, fallback);
-            let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(
-                code, "network.mainnet_write_forbidden",
-                "fallback {fallback}"
-            );
+            for (error, exposed) in [(&MainnetWriteForbidden, false), (&sent, true)] {
+                let result = defi_submit_error_result(error, fallback);
+                let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
+                assert_eq!(
+                    code, "network.mainnet_write_forbidden",
+                    "fallback {fallback}"
+                );
+                assert_eq!(message.contains("A signed object left"), exposed);
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let expected = if exposed {
+                    serde_json::json!({"signature_expiration_ledger":456,"envelope_hash":hash})
+                } else {
+                    serde_json::Value::Null
+                };
+                assert_eq!(json["error"]["details"], expected);
+            }
         }
     }
 
@@ -1237,7 +1267,7 @@ mod tests {
         assert!(json["error"]["details"].is_null());
     }
 
-    /// A submission that was never sent carries no `details`.
+    /// A pre-send refusal without a known envelope hash carries no `details`.
     #[test]
     fn a_pre_send_refusal_carries_no_details() {
         let error = stellar_agent_defi::adapter::DefiAdapterError::SubmissionUnresolved {
@@ -1346,8 +1376,20 @@ mod tests {
         let err = WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: "the spending-window reservation could not be written".to_owned(),
         });
-        let (code, _message) = rendered(&submission_error_result(&err, SIGNED_XDR));
+        let error = err.after_signed_request(Some(456));
+        let result = submission_error_result(&error, SIGNED_XDR);
+        let (code, message, text) = super::super::common::assert_business_envelope(&result);
         assert_eq!(code, "submission.record_unavailable");
+        assert!(message.contains("expiration ledger 456") && !message.contains("nothing was sent"));
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply["error"]["details"]["envelope_hash"],
+            envelope_hash_hex(SIGNED_XDR)
+        );
+        assert_eq!(
+            reply["error"]["details"]["signature_expiration_ledger"],
+            456
+        );
     }
 
     /// A total-budget overflow the recorder reports keeps its code, and a

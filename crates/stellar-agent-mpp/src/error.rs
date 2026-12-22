@@ -85,10 +85,11 @@ impl MppErrorCode {
 
 /// Bounded error returned by the MPP library.
 #[derive(Debug, Error)]
-#[error("{code}: {message}")]
+#[error("{code}: {}", self.message())]
 pub struct MppError {
     code: &'static str,
     message: &'static str,
+    pub(crate) request: Option<stellar_agent_core::error::SignedRequest>,
 }
 
 impl MppError {
@@ -98,6 +99,7 @@ impl MppError {
         Self {
             code: code.as_str(),
             message,
+            request: None,
         }
     }
 
@@ -109,8 +111,22 @@ impl MppError {
 
     /// Returns the bounded, redacted diagnostic.
     #[must_use]
-    pub const fn message(&self) -> &'static str {
-        self.message
+    pub fn message(&self) -> String {
+        match &self.request {
+            Some(request) => format!(
+                "{}. {}",
+                self.message,
+                stellar_agent_core::error::signed_retry(request.ledger)
+            ),
+            None => self.message.to_owned(),
+        }
+    }
+
+    /// Preserves the public identifiers of a withheld charge on both surfaces.
+    #[must_use]
+    pub fn envelope(&self) -> stellar_agent_core::Envelope<()> {
+        let envelope = stellar_agent_core::Envelope::err_raw(self.code, self.message);
+        envelope.after_signed_request(self.request.as_ref())
     }
 
     /// The uniform refusal for an identifier the profile holds no

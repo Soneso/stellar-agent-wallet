@@ -322,6 +322,7 @@ pub async fn commit_sponsored(
 ) -> Result<CredentialOutput, MppError> {
     commit_sponsored_staged(prepared, now_unix, network_passphrase, signer, rpc)
         .await
+        .map(|(credential, _)| credential)
         .map_err(|(error, _stage)| error)
 }
 
@@ -373,7 +374,7 @@ pub(crate) async fn commit_sponsored_staged(
     network_passphrase: &str,
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
-) -> Result<CredentialOutput, (MppError, CommitStage)> {
+) -> Result<(CredentialOutput, stellar_agent_core::error::SignedRequest), (MppError, CommitStage)> {
     use CommitStage::{PreSigning, Resimulation, Signing};
 
     // ── Before the sign call ─────────────────────────────────────────────────
@@ -466,9 +467,17 @@ pub(crate) async fn commit_sponsored_staged(
     // ── At and after the send ────────────────────────────────────────────────
     // Every error from here on, a transport error included, follows a request
     // that carried the signed entry or may have.
-    finish_after_send(prepared, rpc, &resim_envelope, signed_entries)
-        .await
-        .map_err(at(Resimulation))
+    let mut request = stellar_agent_core::error::SignedRequest {
+        ledger: Some(expiration_ledger),
+        envelope_hash: None,
+    };
+    match finish_after_send(prepared, rpc, &resim_envelope, signed_entries, &mut request).await {
+        Ok(credential) => Ok((credential, request)),
+        Err(mut error) => {
+            error.request = Some(request);
+            Err((error, Resimulation))
+        }
+    }
 }
 
 /// The send of the signed re-simulation and everything after it.
@@ -477,6 +486,7 @@ async fn finish_after_send(
     rpc: &(dyn SponsoredRpc + Send + Sync),
     resim_envelope: &TransactionEnvelope,
     signed_entries: Vec<SorobanAuthorizationEntry>,
+    request: &mut stellar_agent_core::error::SignedRequest,
 ) -> Result<CredentialOutput, MppError> {
     let response = rpc.simulate(resim_envelope).await?;
     validate_simulation_response(&response)?;
@@ -515,6 +525,7 @@ async fn finish_after_send(
     let transaction_xdr = final_envelope
         .to_xdr_base64(Limits::none())
         .map_err(|_error| simulation_error())?;
+    request.envelope_hash = Some(stellar_agent_network::envelope_hash_hex(&transaction_xdr));
     build_credential(&prepared.selected, &prepared.payer, &transaction_xdr)
 }
 

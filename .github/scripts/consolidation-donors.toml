@@ -255,6 +255,7 @@ scanner = [
   {suite = "crates/stellar-agent-cli/tests/cli/toolset_resolution_discipline.rs", reads = ["../../../stellar-agent-mcp/src/tools/toolsets.rs", "../../../stellar-agent-toolsets-runtime/src/lib.rs", "../../src/commands/toolsets/list.rs", "../../src/commands/toolsets/mod.rs", "../../src/commands/toolsets/run.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/unified_dispatch.rs", reads = ["../../../stellar-agent-mcp/src/entry.rs", "../../src/main.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-core/src/audit_log/writer.rs", reads = ["writer.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-core/src/error.rs", reads = ["error.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-core/src/observability/tests.rs", reads = ["src/my.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-core/src/profile/loader.rs", reads = ["loader.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-headless-keyring/src/lib.rs", reads = ["../../stellar-agent-core/src/profile/schema.rs", "lib.rs"], allowlists = {}},

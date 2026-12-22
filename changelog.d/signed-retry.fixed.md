@@ -1,0 +1,1 @@
+- Errors could claim that nothing was sent after a signed request left the wallet. They now warn about retries. An attempt with recorded exposure stays unresolved until recovery or an operator closes it. Reusing the same approval under another business ID while the receipt is retained returns `policy.approval_consumed` instead of `policy.approval_required`.

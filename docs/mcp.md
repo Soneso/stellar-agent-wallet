@@ -748,10 +748,10 @@ A revoked approval returns the wallet error `approval.revoked` with
 `isError` set. A verified approval of another operation, such as a commit
 under another `business_id`, uses `policy.approval_consumed`. The inbox is
 read only to report a live rejection after the proof has failed.
-Authorization consumption followed by a pre-send recording failure consumes
-the durable approval record and ends the operation unsent. A retry under the
-same `business_id` returns that stored outcome; a retry under another
-`business_id` refuses with `policy.approval_required`.
+If recording fails after authorization consumption, the wallet keeps the
+receipt and reports an unknown outcome. The same `business_id` returns the
+stored outcome. Reusing the approval under another `business_id` returns
+`policy.approval_consumed`. Check the receipt before retrying.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public
@@ -2049,9 +2049,11 @@ the mainnet authorization for this payment was refused; the payment payload was 
 
 A withheld payment payload does not establish that no signature exists. The
 configured RPC can already have received the signed authorization during
-re-simulation. Every mainnet x402 error reply after the transmit gate passes
+re-simulation. After the signed simulation starts, each mainnet x402 error reply
 appends this sentence, where `<L>` is the `signature_expiration_ledger` of the
-audit row of step 10:
+audit row of step 10. The row can precede a failed exposure write. Only the
+error details identify a transmitted payment authorization. A signed sign-in
+challenge alone triggers retry advice without a payment ledger.
 
 ```text
 ; the signed authorization may have reached the configured RPC and is valid through ledger <L>

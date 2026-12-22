@@ -107,7 +107,9 @@ use stellar_agent_smart_account::spending_limit_policy::build_spending_limit_ins
 use stellar_agent_smart_account::submit::{
     Ed25519RuleSigner, PinCheck, SubmitInvokeArgs, submit_signed_invoke,
 };
-use stellar_agent_smart_account::test_helpers::{managers_for_tests, signers_manager_for_tests};
+use stellar_agent_smart_account::test_helpers::{
+    assert_spending_limit_exceeded, managers_for_tests, signers_manager_for_tests,
+};
 use stellar_agent_test_support::keyring_mock;
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
@@ -995,25 +997,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
         "a transfer after the squeeze must fail: the preserved history (A) already exceeds L3",
     );
 
-    match squeeze_err {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:SpendingLimitExceeded]"),
-                "expected SpendingLimitExceeded (3221); got: {redacted_reason}"
-            );
-            assert!(
-                !redacted_reason.contains("[OZ:NotAllowed]"),
-                "must not be misclassified as NotAllowed (3223): {redacted_reason}"
-            );
-        }
-        other => panic!(
-            "expected DeploymentFailed {{ phase: \"simulate\" }} carrying \
-             SpendingLimitExceeded; got {other:?}"
-        ),
-    }
+    assert_spending_limit_exceeded(&squeeze_err);
 
     // ── Step 6: MCP read tools THROUGH REAL SERVER DISPATCH ──────────────────
     keyring_mock::install().expect("mock keyring store init");

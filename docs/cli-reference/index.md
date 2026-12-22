@@ -280,7 +280,7 @@ The submit layer does not take the declared network on trust. Before sending, it
 - the ordinary submit path sees mainnet: `network.mainnet_write_forbidden`;
 - the endpoint reports a different network than the one declared: `network.endpoint_network_mismatch`;
 - the endpoint's identity cannot be established: `network.endpoint_identity_unavailable`;
-- the identity probe or the signer-set read does not answer within the 30-second pre-send budget: `network.pre_send_timeout`, whose message names the read; nothing is sent;
+- the identity probe or the signer-set read does not answer within the 30-second pre-send budget: `network.pre_send_timeout`, whose message names the read. A signed simulation may already have reached the endpoint;
 - the endpoint answers the identity request with HTTP 401 or 403: `network.rpc_credential_refused`, which is not retried;
 - a protected profile probe reports a protocol version outside the supported range: `network.unsupported_protocol_version`.
 

@@ -156,7 +156,7 @@ use stellar_agent_smart_account::signers::SignerSetView;
 use stellar_agent_smart_account::signers::policy_identification::THRESHOLD_POLICY_WASM;
 use stellar_agent_smart_account::submit::{PinCheck, SubmitInvokeArgs, submit_signed_invoke};
 use stellar_agent_smart_account::test_helpers::{
-    rule_manager_for_tests, signers_manager_for_tests,
+    rule_manager_for_tests, signed_simulation_refusal, signers_manager_for_tests,
 };
 use stellar_agent_smart_account::verifiers::VerifierRegistry;
 use stellar_agent_smart_account::weighted_threshold_policy::{
@@ -1170,19 +1170,12 @@ async fn weighted_threshold_enforcement_proof_testnet_acceptance() {
     )
     .await
     .expect_err("single-signer auth (weight 1) must fail once threshold is 2");
-    match single_signer_result_2 {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:NotAllowed]")
-                    || redacted_reason.contains("Error(Contract, #3213)"),
-                "expected NotAllowed (3213); got: {redacted_reason}"
-            );
-        }
-        other => panic!("expected DeploymentFailed{{phase:\"simulate\"}}; got {other:?}"),
-    }
+    let redacted_reason = signed_simulation_refusal(&single_signer_result_2);
+    assert!(
+        redacted_reason.contains("[OZ:NotAllowed]")
+            || redacted_reason.contains("Error(Contract, #3213)"),
+        "expected NotAllowed (3213); got: {redacted_reason}"
+    );
 
     // ── dual-signer auth via AuthorizationInfo/plan_quorum_signatures succeeds ──
     let signer_a_pk = stellar_strkey::ed25519::PublicKey::from_string(&signer_a_g)

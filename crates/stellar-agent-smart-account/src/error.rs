@@ -2537,6 +2537,10 @@ pub enum SaError {
         /// Carries no secret material (see [`AuthMismatchReason`] type docs).
         reason: AuthMismatchReason,
     },
+    /// A signed request preceded this failure.
+    #[serde(untagged, serialize_with = "serialize_signed")]
+    #[error("{}. {}", .0, stellar_agent_core::error::signed_retry(.1.ledger))]
+    AfterSignedRequest(Box<Self>, stellar_agent_core::error::SignedRequest),
 }
 
 /// Lifts an [`stellar_agent_core::audit_log::AuditLogIntegrityError`] into
@@ -2646,12 +2650,12 @@ pub enum SubmissionUnresolvedKind {
     /// within the submission timeout. It may still apply.
     Timeout,
     /// A pending record already holds this transaction's source account and
-    /// sequence, so the submission was refused before anything was sent.
+    /// sequence, so this transaction submission was refused.
     AlreadySubmitted,
     /// The endpoint reported a transaction hash that does not describe the
     /// transaction that was sent.
     HashMismatch,
-    /// The submission could not be durably recorded, so nothing was sent.
+    /// Recording failed before transaction submission, possibly after signed simulation.
     RecordUnavailable,
 }
 
@@ -2994,7 +2998,58 @@ where
     serializer.serialize_str(&value.to_string())
 }
 
+fn serialize_signed<S: serde::Serializer>(
+    error: &SaError,
+    _: &stellar_agent_core::error::SignedRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(error, serializer)
+}
+
 impl SaError {
+    /// The error to classify, without retry guidance.
+    #[must_use]
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::AfterSignedRequest(source, _) => source,
+            _ => self,
+        }
+    }
+
+    /// Changes the diagnostic without losing the request that preceded it.
+    pub(crate) fn with_inner(mut self, mapped: Self) -> Self {
+        if let Self::AfterSignedRequest(inner, _) = &mut self {
+            **inner = mapped;
+            self
+        } else {
+            mapped
+        }
+    }
+
+    /// The signed request whose identifiers and retry guidance belong to this error.
+    #[must_use]
+    pub fn signed_request(&self) -> Option<&stellar_agent_core::error::SignedRequest> {
+        match self {
+            Self::AfterSignedRequest(_, request) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Preserves the first signed request across later failures.
+    #[must_use]
+    pub fn after_signed_request(self, ledger: Option<u32>) -> Self {
+        match self {
+            Self::AfterSignedRequest(..) => self,
+            _ => Self::AfterSignedRequest(
+                Box::new(self),
+                stellar_agent_core::error::SignedRequest {
+                    ledger,
+                    envelope_hash: None,
+                },
+            ),
+        }
+    }
+
     /// Returns the stable wire-code identifier for this error variant.
     ///
     /// Wire codes are part of the public JSON envelope contract. Changes require
@@ -3022,6 +3077,7 @@ impl SaError {
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
+            Self::AfterSignedRequest(source, _) => source.wire_code(),
             Self::TotalEpochUnavailable { .. } => "policy.total_epoch_unavailable",
             Self::TotalEpochStale => "policy.total_epoch_stale",
             Self::TotalEpochRetired => "policy.total_epoch_retired",
@@ -3165,24 +3221,26 @@ impl SaError {
 /// code, so the caller reads a refused cap rather than an endpoint failure.
 /// A mainnet refusal keeps the canonical `network.mainnet_write_forbidden`
 /// code. Total-budget epoch, intent, and ledger witness refusals keep their
-/// own wire codes, and no transaction was sent. Every other failure becomes
-/// [`DefiAdapterError::Network`], which means that nothing moved.
+/// own wire codes. Other failures become [`DefiAdapterError::Network`].
 impl From<&SaError> for DefiAdapterError {
     fn from(error: &SaError) -> Self {
         match error {
+            SaError::AfterSignedRequest(inner, request) => {
+                Self::AfterSignedRequest(Box::new(Self::from(inner.as_ref())), request.clone())
+            }
             SaError::MainnetWriteForbidden => Self::MainnetWriteForbidden,
             SaError::PolicyDenied { reason } => Self::PolicyDenied {
                 reason: reason.clone(),
             },
             SaError::SubmissionUnresolved {
                 kind,
-                message,
+                message: _,
                 tx_hash,
                 envelope_hash,
                 timeout_seconds,
             } => Self::SubmissionUnresolved {
                 wire_code: kind.wire_code(),
-                message: message.clone(),
+                message: error.to_string(),
                 tx_hash: tx_hash.clone(),
                 envelope_hash: envelope_hash.clone(),
                 timeout_seconds: *timeout_seconds,
@@ -3195,10 +3253,10 @@ impl From<&SaError> for DefiAdapterError {
             | SaError::LedgerWitnessUnavailable { .. }
             | SaError::LedgerWitnessMismatch { .. }) => Self::SigningRefusal {
                 wire_code: refusal.wire_code(),
-                message: refusal.to_string(),
+                message: error.to_string(),
             },
-            other => Self::Network {
-                reason: format!("submit_signed_invoke failed: {other}"),
+            _ => Self::Network {
+                reason: format!("submit_signed_invoke failed: {error}"),
             },
         }
     }
@@ -3226,7 +3284,7 @@ mod tests {
 
     /// Every class a failed submission reaches the DeFi surface under: an
     /// unknown outcome keeps its code and identifiers, a decision of the wallet
-    /// keeps its code, and everything else moved nothing.
+    /// keeps its code, and every other failure maps to a network error.
     #[test]
     fn a_failed_submission_keeps_its_class_on_the_defi_surface() {
         for (kind, timeout) in [

@@ -237,10 +237,10 @@ delivered evidence returns `approval.consent_undelivered`. On mainnet a
 repeated proof of a completed payment answers `policy.approval_required`; only a
 submission receipt or a proof of another operation answers
 `policy.approval_consumed`.
-Authorization consumption followed by a pre-send recording failure consumes
-the durable approval record and ends the operation unsent. A retry under the
-same `business_id` returns that stored outcome; a retry under another
-`business_id` refuses with `policy.approval_required`.
+If recording fails after authorization consumption, the wallet keeps the
+receipt and reports an unknown outcome. The same `business_id` returns the
+stored outcome. Reusing the approval under another `business_id` returns
+`policy.approval_consumed`. Check the receipt before retrying.
 CLI approval errors use `approval.*` codes.
 
 The x402 payment tools report these mainnet refusals:
@@ -294,10 +294,10 @@ The x402 payment tools report these mainnet refusals:
 
 ### Mainnet refusal order
 
-A mainnet write passes four states in this order: nothing sent or signed,
-unsigned requests sent, signed locally, signed material sent. The states refer
-to the transaction or payment signature. Authenticated x402 also signs and
-submits a SEP-10 challenge with an ephemeral key inside the second state. Each
+The four states below describe the transaction or payment signature.
+Authenticated x402 also sends a signed SEP-10 challenge during the second state.
+Once that happens, the server holds a signed object even if the payment stays local.
+Check the challenge expiration before repeating authentication. Each
 item names the checks that can refuse in that state, grouped by class, and the
 codes they report. Inside an item, the order of the checks differs by command and
 tool.
@@ -319,7 +319,7 @@ tool.
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
    - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
    - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.mainnet_authorization_refused`.
-3. Signed locally, no signed material sent.
+3. The transaction or payment is signed locally and remains in the wallet.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
    - x402: the entry signature, the post-sign `getLatestLedger` headroom check (protected/mainnet), wall-clock `send_by_ms` recheck, the audit row, intent consumption, and the exposure write before signed re-simulation.
@@ -338,23 +338,25 @@ does not mean the configured RPC saw no signed authorization. For authenticated
 x402, a refusal after the identity exchange does not mean the web-auth server
 saw nothing: the wallet can already have submitted the signed SEP-10 challenge.
 
-Every mainnet x402 error reply after the transmit gate passes appends
+After the signed simulation starts, each mainnet x402 error reply appends
 `; the signed authorization may have reached the configured RPC and is valid
-through ledger <L>`. The `x402_payment_authorized` row records the same ledger
-as `signature_expiration_ledger`. The authorization can still settle until ledger
+through ledger <L>`. The error details name `signature_expiration_ledger`.
+The `x402_payment_authorized` row alone proves only that the gate recorded the authorization. The authorization can still settle until ledger
 `L`, so a new payment for the same resource before then can pay twice. Wait
 until the network passes ledger `L`, or ask the resource server whether the
 payment settled, before paying again.
 
-The boundary key maps what the plain x402 tool reports to the state of the
-call. The message prefix is in the error message. The `failure_stage` label is
-in the `x402_authorization_withheld` audit row.
+Both x402 tools report these message prefixes. For authenticated payments,
+the signed SEP-10 challenge can leave before the wallet signs the payment.
+The `failure_stage` in the `x402_authorization_withheld` audit row describes
+only the payment.
 
 | Reported marker | Kind | State when the check refused |
 |---|---|---|
 | `payment withheld before signed transmission` | message prefix | Nothing sent or signed, unsigned requests sent, or signed locally |
-| `payment withheld at intent transmit gate` | message prefix | Signed locally, no signed material sent |
-| `payment withheld after intent authorization` | message prefix | Signed locally, no signed material sent, or signed material sent |
+| `payment withheld before payment transmission` | message prefix | The signed sign-in challenge left the wallet. No signed payment left. |
+| `payment withheld at intent transmit gate` | message prefix | The wallet signed the payment locally and withheld it. The authenticated tool already sent the signed challenge. |
+| `payment withheld after intent authorization` | message prefix | The signed simulation started. |
 | `payment withheld at payload encoding` | message prefix | Signed material sent |
 | `payment withheld at payload release` | message prefix | Signed material sent |
 | `payment withheld at terminal approval` | message prefix | Signed material sent |
@@ -504,22 +506,30 @@ and claim commit tools ask it before the single-use nonce is burned, so a
 refusal at that check leaves the nonce usable. A refusal by the submit layer's
 own check comes after the nonce is consumed.
 
+Look for "A signed object left the wallet" after a failed transaction send,
+smart-account write, deployment, `pool init`, MPP charge or x402 payment.
+Use `stellar_transaction_status` with the business ID or `stellar-agent tx status`
+with the transaction hash when available. Without a status, check the
+signature expiration ledger or time before retrying. For an
+authenticated x402 payment, also check whether the sign-in server received
+the signed SEP-10 challenge. A payment refusal alone cannot tell you that.
+
 | Code | Meaning | Agent action |
 |---|---|---|
 | `network.endpoint_network_mismatch` | The endpoint serves a different network than the one declared (an RPC URL and a `chain_id` / network passphrase that disagree). | Do not retry as-is. Report to the operator: the profile's `rpc_url` and its network do not name the same chain. |
-| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | No transaction or payment was sent. Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
-| `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise retry once the endpoint answers promptly; report a persistent refusal to the operator. Do not switch endpoints on your own. |
-| `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. Classic MCP prepares and commits, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, and both x402 payment tools run this check before operating reads, SEP-10/admission, and signing; protected/mainnet x402 can also return it on an in-budget endpoint failure during the post-sign `getLatestLedger` headroom read (before transmission or exposure). | No classic transaction or payment payload was sent. On protected/mainnet x402, the post-sign headroom check can return this code after local signing (before transmission or exposure, invalidating the unconsumed authorization); on authenticated x402, a post-SEP-10 refusal can occur after the SEP-10 challenge was signed. Retry once the endpoint is current; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
+| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
+| `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise check signature expiry before retrying; report a persistent refusal to the operator. Do not switch endpoints on your own. |
+| `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. Classic MCP prepares and commits, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, and both x402 payment tools run this check before operating reads, SEP-10/admission, and signing; protected/mainnet x402 can also return it on an in-budget endpoint failure during the post-sign `getLatestLedger` headroom read (before transmission or exposure). | No classic transaction or payment payload was sent. On protected/mainnet x402, the post-sign headroom check can return this code after local signing (before transmission or exposure, invalidating the unconsumed authorization); on authenticated x402, a post-SEP-10 refusal can occur after the server received the signed challenge. Check its expiration before retrying; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
 | `network.rpc_credential_refused` | RPC credential invalid or rejected. | See below. |
-| `network.unsupported_protocol_version` | A protected profile probe reports a version outside this release's supported range, protocols 29 and 30. The message names the version and range. Standard testnet and matching custom-passphrase probes warn outside the range. Ordinary submission refuses mainnet before this check. | No transaction or payment was sent. Report the version to the operator; do not switch to a different endpoint on your own. |
+| `network.unsupported_protocol_version` | A protected profile probe reports a version outside this release's supported range, protocols 29 and 30. The message names the version and range. Standard testnet and matching custom-passphrase probes warn outside the range. Ordinary submission refuses mainnet before this check. | Report the version to the operator; do not switch to a different endpoint on your own. |
 | `network.envelope_signed_for_mainnet` | A signature fails under the endpoint network and verifies under mainnet. | Do not retry; the envelope cannot be relayed onto this chain. Re-run the simulate step for the intended network. |
 | `network.envelope_signature_unverifiable` | A signature verifies under neither the endpoint's network nor mainnet, or no eligible ed25519 signer accounts for it (hash-x and pre-auth-tx signers contribute no ed25519 key). | Do not retry the same envelope. Re-run the simulate step and sign with a key the source account lists as a signer. |
 | `network.envelope_unsigned` | The envelope carries no signature, or on a fee-bump the outer or the inner transaction carries none; typically a build-only envelope handed straight to a submit step. | Sign the envelope first, then submit. On a fee-bump, both the inner transaction and the fee source must sign. |
-| `network.account_not_found` | A transaction-source or operation-source account on the envelope is absent from the ledger, so its signer set cannot be read. Both SEP-43 transaction tools read it before the policy decision. The SEP-43 transaction and auth-entry tools also refuse with it when the wallet account of a payment decision is absent. An absent recipient does not refuse. | Nothing was signed or sent. Confirm the account exists and is funded on the target network. |
+| `network.account_not_found` | A transaction-source or operation-source account on the envelope is absent from the ledger, so its signer set cannot be read. Both SEP-43 transaction tools read it before the policy decision. The SEP-43 transaction and auth-entry tools also refuse with it when the wallet account of a payment decision is absent. An absent recipient does not refuse. | For SEP-43, these checks precede signing. Confirm the account exists and is funded on the target network. |
 
 `network.rpc_credential_refused` means the credential is empty, exceeds 1024 bytes,
 holds a control character, or an endpoint answers a request with HTTP 401 or 403.
-A rejected request is not retried. No transaction was sent.
+A rejected request is not retried. A signed request may already have reached the endpoint.
 Report it to the operator, who reruns
 `stellar-agent profile enroll-rpc-credential --role <role> --force` and checks the
 placement against the provider's documentation.
@@ -573,9 +583,9 @@ transaction again.
 | `submission.intent_record_unavailable` | Intent recording is unavailable for a smart-account signing. Existing exposed charges remain. | Report it to the operator. Retry after the repair. |
 | `submission.intent_binding_mismatch` | A signing request or final transaction differs from its admitted intent. Existing exposed charges remain. | Report it to the operator. Do not resubmit that transaction. |
 | `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a refusal the primary endpoint reported, and a failure the primary reported that the oracle at the signed oracle host did not confirm for the same transaction hash. Protected-Testnet library submission applies the same rule; public protected-Testnet writes stay unavailable. It may still apply; the message says to settle it by its transaction hash and not to resubmit. `details` carries `tx_hash`, `timeout_seconds`, `outcome: "unknown"`, `reconcile_with`, and `envelope_hash` where the reporting surface holds the signed bytes. | Call `stellar_transaction_status` with `details.tx_hash` (CLI: `stellar-agent tx status <HASH>`). Do not re-simulate, rebuild, or resubmit. |
-| `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. Nothing was sent. `details.tx_hash` names the transaction to reconcile. | Reconcile `details.tx_hash` first. On mainnet only checked evidence for that receipt identity releases its source and sequence. A terminal display status or operator clear does not release the pair. Standard testnet retains the pending-only rule. A fresh simulate-and-commit must still pass the spending window's duplicate and cap checks. |
+| `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. A signed simulation can precede a testnet refusal. `details.tx_hash` names the transaction to reconcile. | Reconcile `details.tx_hash` first. On mainnet only checked evidence for that receipt identity releases its source and sequence. A terminal display status or operator clear does not release the pair. Standard testnet retains the pending-only rule. A fresh simulate-and-commit must still pass the spending window's duplicate and cap checks. |
 | `submission.hash_mismatch` | The endpoint reported a transaction hash that does not describe the transaction that was sent. `details` carries both hashes. | Reconcile `details.tx_hash`. Report the mismatch to the operator: the endpoint is not describing what it was handed. |
-| `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. Before submission, this means that attempt sent nothing; a pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure precedes exposure and every send. |
+| `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. A signed simulation can precede this error. A pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure precedes exposure and every send. |
 | `submission.tx_malformed` | The endpoint refused the transaction outright, reporting a validation error for the envelope (for example the fee was below the current floor). The wallet never sends those bytes again. A reported failure or missing transaction does not release possible spending: the record stays `pending`. Unlinked window entries keep counting through their accounting horizon or, without a time bound, until the operator clears them with both acknowledgement flags. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely. On a mainnet profile a refusal is reported as `submission.tx_timeout` instead, because no second endpoint confirms it. | The error carries no `details` object. Report it to the operator. Once the accounting horizon has passed or the operator has cleared the record, a fresh attempt must still pass the spending window's duplicate and cap checks. Do not resubmit the same bytes. |
 | `policy.approval_consumed` | The approval presented was already spent. A classic approval was spent on a submission. A `stellar_sep43_sign_transaction` approval is spent before the signature is returned; a tombstone write failure after the protected marker is written withholds the signature (`submission.record_unavailable`) while leaving the approval spent. A `stellar_rule_create_commit` approval stays unspent on refusals of the audit outbox drain, signer load, manager build, and local install checks (run without taking a rule lock), and is spent before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend refusal (including `rule_lock`, `baseline_read`, signer, or RPC failures) leaves it spent. A consumed x402 approval cannot be replayed. Its stored digest identifies the final envelope for protected payments or signed authorization entries on standard testnet. It is not a chain transaction hash. On mainnet the code also answers a proof of another operation, such as a call under another `business_id`. | Do not re-present the same approval. For another operation, present it only under the `business_id` of the call that prepared it. For a classic approval, check that transaction's status before asking for the action again. For `stellar_sep43_sign_transaction`, request a new approval if the signature was withheld. For `stellar_rule_create_commit`, list the account's rules before proposing again. For an x402 payment, request a new payment intent with call 1 and a fresh approval. |
 
@@ -1222,10 +1232,12 @@ query authorization status and reconcile any known server transaction.
   `network.endpoint_identity_unavailable`, `network.rpc_credential_refused`,
   `network.unsupported_protocol_version`, `network.envelope_signed_for_mainnet`,
   `network.envelope_signature_unverifiable`, `network.envelope_unsigned`,
-  `network.account_not_found`): nothing was sent. Do not resubmit the same
+  `network.account_not_found`): follow the [signed request guidance](#network-binding-codes-submit-layer). Do not resubmit the same
   envelope against the same endpoint; report the mismatch to the operator.
-- Endpoint not ready (`network.endpoint_not_ready`): nothing was signed or
-  sent. Re-run the simulate step once the endpoint is current; if the refusal
+- Endpoint not ready (`network.endpoint_not_ready`) stops classic writes before
+  the wallet signs or sends a transaction. On authenticated x402 a signed SEP-10 challenge
+  may already have reached the server. Check its expiration before retrying
+  once the endpoint is current; if the refusal
   persists, report the reason to the operator.
 - Environment or key problems (`keyring.*`, `mcp.disabled_per_profile`,
   `audit.chain_key_unavailable`, other startup exits with code 1 or 2): operator-side;

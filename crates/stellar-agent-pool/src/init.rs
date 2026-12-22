@@ -138,8 +138,8 @@ pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, Pool
 /// count does not fit the transaction's `u32` fee field; nothing is built,
 /// signed, or sent.
 ///
-/// Returns [`PoolError::InitFailed`] if the transaction is rejected or times
-/// out.
+/// Returns [`PoolError::Wallet`] for a submission failure, preserving the
+/// signed request and its envelope hash.
 ///
 /// # Panics
 ///
@@ -248,10 +248,7 @@ pub async fn init_pool(
         None,
         Some(params.recorder),
     )
-    .await
-    .map_err(|e| PoolError::InitFailed {
-        detail: format!("sandwich submission failed: {e}"),
-    })?;
+    .await?;
 
     // Build channel records (public keys + indices).
     let channel_records: Vec<ChannelRecord> = params

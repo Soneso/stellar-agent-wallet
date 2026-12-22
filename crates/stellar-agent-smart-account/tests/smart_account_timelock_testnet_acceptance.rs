@@ -945,31 +945,20 @@ async fn t6_cross_confirm_event_divergence_rejection() {
     eprintln!("[T-6] cancel result: {cancel_result:?}");
 
     // Assert: NetworkRpcDivergence returned (not Ok, not EventConfirmationMissing).
-    match cancel_result {
-        Err(SaError::NetworkRpcDivergence {
-            rule_id,
-            request_id: err_request_id,
-            ..
-        }) => {
-            assert_eq!(
-                rule_id, None,
-                "NetworkRpcDivergence on a timelock query carries no rule id"
-            );
-            assert_eq!(
-                err_request_id, request_id_cancel,
-                "NetworkRpcDivergence request_id must match cancel request_id"
-            );
-            eprintln!(
-                "[T-6] PASS: cancel() returned NetworkRpcDivergence as expected \
-                 when secondary RPC strips events from getTransaction"
-            );
-        }
-        Err(other) => panic!("expected SaError::NetworkRpcDivergence, got: {other:?}"),
-        Ok(()) => panic!(
-            "expected SaError::NetworkRpcDivergence but cancel succeeded — \
-             secondary-RPC divergence check was not enforced"
-        ),
-    }
+    let error = cancel_result.expect_err("the secondary RPC stripped the cancellation event");
+    let request = error.signed_request().expect("cancel was submitted");
+    assert!(request.ledger.is_some());
+    assert_eq!(request.envelope_hash.as_ref().map(String::len), Some(64));
+    let SaError::NetworkRpcDivergence {
+        rule_id,
+        request_id: err_request_id,
+        ..
+    } = error.inner()
+    else {
+        panic!("expected SaError::NetworkRpcDivergence, got: {error:?}");
+    };
+    assert_eq!(*rule_id, None);
+    assert_eq!(err_request_id, &request_id_cancel);
 }
 
 // ── schedule → execute using surfaced salt ───────────────────────────────

@@ -301,11 +301,7 @@ impl<T: Serialize> Envelope<T> {
         Self {
             ok: false,
             data: Some(data),
-            error: Some(EnvelopeError {
-                code: err.code().to_owned(),
-                message: err.message(),
-                details: None,
-            }),
+            error: Envelope::err_with_request_id(err, request_id.clone()).error,
             request_id,
         }
     }
@@ -377,7 +373,27 @@ impl Envelope<()> {
     /// ```
     #[must_use]
     pub fn err_with_request_id(err: &WalletError, request_id: String) -> Self {
-        Self::err_raw_with_request_id(err.code(), err.message(), request_id)
+        Self::err_raw_with_request_id(err.code(), err.message(), request_id).with_identifiers(err)
+    }
+
+    fn with_identifiers(mut self, err: &WalletError) -> Self {
+        if let (Some(request), Some(error)) = (err.signed_request(), &mut self.error) {
+            request.add_details(&mut error.details);
+        }
+        self
+    }
+
+    /// Retains signed-request evidence across a change of error code or redaction.
+    #[must_use]
+    pub fn after_signed_request(mut self, request: Option<&crate::error::SignedRequest>) -> Self {
+        if let (Some(error), Some(request)) = (&mut self.error, request) {
+            error.message.push_str(". ");
+            error
+                .message
+                .push_str(&crate::error::signed_retry(request.ledger));
+            request.add_details(&mut error.details);
+        }
+        self
     }
 
     /// Constructs an error envelope from a [`WalletError`] carrying a
@@ -456,6 +472,7 @@ impl Envelope<()> {
             }),
             request_id,
         }
+        .with_identifiers(err)
     }
 
     /// Constructs an error envelope from a raw code string and message.
@@ -1017,6 +1034,27 @@ mod tests {
             "message must contain destination; got: {}",
             e.message
         );
+        assert!(err.signed_request().is_none());
+        let sent = err.after_signed_request(Some(555));
+        let redacted = Envelope::err_raw(sent.code(), "redacted")
+            .after_signed_request(sent.signed_request())
+            .error
+            .expect("error");
+        assert!(
+            redacted
+                .message
+                .starts_with("redacted. A signed object left")
+        );
+        assert_eq!(
+            redacted.details.expect("details")["signature_expiration_ledger"],
+            555
+        );
+        let rendered = Envelope::err(&sent).error.expect("error");
+        assert_eq!(
+            rendered.details.expect("details")["signature_expiration_ledger"],
+            555
+        );
+        assert!(rendered.message.contains("ledger 555"));
     }
 
     // ── 7. Empty data case: Envelope<()> ─────────────────────────────────────

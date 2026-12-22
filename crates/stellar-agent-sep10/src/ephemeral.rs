@@ -157,14 +157,11 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 ///   and `web_auth_endpoint` has no host.
 /// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`] on
 ///   challenge fetch/validation failure.
-/// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status on
-///   either the GET or POST step.
+/// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status on GET.
 /// - [`Sep10Error::XdrDecodeError`] if the challenge XDR cannot be re-decoded
 ///   (should not occur if `fetch_challenge` succeeded).
-/// - Any [`Sep10Error`] from [`Sep10Client::submit_signed_challenge`] on POST
-///   failure or JWT parse failure.
-/// - [`Sep10Error::SessionAccountMismatch`] if the JWT `sub` does not match
-///   the ephemeral G-key that signed the challenge.
+/// - [`Sep10Error::ChallengePosted`] around a POST failure, JWT parse failure or
+///   [`Sep10Error::SessionAccountMismatch`] after the signed challenge left.
 ///
 /// # Panics
 ///
@@ -513,38 +510,42 @@ async fn submit_and_check_session(
     account_id: &str,
     signed_xdr: &str,
 ) -> Result<Sep10Session, Sep10Error> {
-    let session = client
-        .submit_signed_challenge(web_auth_endpoint, signed_xdr)
-        .await?;
+    async {
+        let session = client
+            .submit_signed_challenge(web_auth_endpoint, signed_xdr)
+            .await?;
 
-    // The JWT sub must be the same account that signed the challenge. A
-    // mismatch means the server issued a session for a different account,
-    // and the call fails closed.
-    let session_account = session.account_id();
-    if session_account != account_id {
-        // Redact: show only first-5/last-5 chars of each key to aid diagnosis
-        // without echoing full key bytes in error detail.
-        let redact = |s: &str| {
-            let chars: Vec<char> = s.chars().collect();
-            if chars.len() <= 10 {
-                s.to_owned()
-            } else {
-                format!(
-                    "{}...{}",
-                    chars[..5].iter().collect::<String>(),
-                    chars[chars.len() - 5..].iter().collect::<String>()
-                )
-            }
-        };
-        return Err(Sep10Error::SessionAccountMismatch {
-            detail: format!(
-                "JWT sub {} does not match ephemeral account {}",
-                redact(session_account),
-                redact(account_id),
-            ),
-        });
+        // The JWT sub must be the same account that signed the challenge. A
+        // mismatch means the server issued a session for a different account,
+        // and the call fails closed.
+        let session_account = session.account_id();
+        if session_account != account_id {
+            // Redact: show only first-5/last-5 chars of each key to aid diagnosis
+            // without echoing full key bytes in error detail.
+            let redact = |s: &str| {
+                let chars: Vec<char> = s.chars().collect();
+                if chars.len() <= 10 {
+                    s.to_owned()
+                } else {
+                    format!(
+                        "{}...{}",
+                        chars[..5].iter().collect::<String>(),
+                        chars[chars.len() - 5..].iter().collect::<String>()
+                    )
+                }
+            };
+            return Err(Sep10Error::SessionAccountMismatch {
+                detail: format!(
+                    "JWT sub {} does not match ephemeral account {}",
+                    redact(session_account),
+                    redact(account_id),
+                ),
+            });
+        }
+        Ok(session)
     }
-    Ok(session)
+    .await
+    .map_err(|error| Sep10Error::ChallengePosted(Box::new(error)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -980,7 +981,7 @@ mod tests {
         .expect_err("must fail with SessionAccountMismatch");
 
         assert!(
-            matches!(err, Sep10Error::SessionAccountMismatch { .. }),
+            matches!(&err, Sep10Error::ChallengePosted(inner) if matches!(inner.as_ref(),Sep10Error::SessionAccountMismatch { .. })),
             "expected SessionAccountMismatch, got {err:?}"
         );
         assert_eq!(err.wire_code(), "sep10.session_account_mismatch");

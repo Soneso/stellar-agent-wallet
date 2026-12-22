@@ -57,6 +57,7 @@ use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
     ED25519_VERIFIER_ADDRESS_INVALID, VERIFIER_REGISTRY_ADDRESS_INVALID, open_verifier_registry,
+    smart_account_error,
 };
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
@@ -454,16 +455,7 @@ where
             0
         }
         Err(e) => {
-            // Map SaError to WalletError::SmartAccount, preserving the typed
-            // wire code in the JSON envelope. WalletError::SmartAccount carries
-            // wire_code: &'static str from SaError::wire_code(), so the envelope
-            // emits "sa.deployment_failed" (or any other sa.* code) in the
-            // "error.code" field.
-            let err = WalletError::SmartAccount {
-                wire_code: e.wire_code(),
-                message: e.to_string(),
-            };
-            let envelope = Envelope::<()>::err(&err);
+            let envelope = Envelope::err(&smart_account_error(&e));
             print_error(&envelope, args.output);
             1
         }

@@ -684,7 +684,7 @@ pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
 }
 
 fn mpp_error_result(error: &MppError) -> CallToolResult {
-    business_error_result(error.code(), error.message())
+    super::common::envelope_error_result(&error.envelope())
 }
 
 fn mpp_state_error() -> CallToolResult {

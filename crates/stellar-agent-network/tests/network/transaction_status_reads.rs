@@ -131,8 +131,9 @@ async fn get_transaction_requests(server: &MockServer) -> usize {
         .count()
 }
 
-fn assert_undecodable_result_op_failed(err: &WalletError) {
-    match err {
+fn assert_undecodable_result_op_failed(err: &WalletError, envelope: &SignedTestEnvelope) {
+    super::assert_sent(err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Ledger(LedgerError::OpFailed { op, result_code }) => {
             assert_eq!(op, "unknown");
             assert_eq!(
@@ -203,7 +204,7 @@ async fn submit_and_wait_failed_with_undecodable_result_is_op_failed() {
     .await
     .expect_err("a FAILED answer is a failure");
 
-    assert_undecodable_result_op_failed(&err);
+    assert_undecodable_result_op_failed(&err, &envelope);
     assert_eq!(
         get_transaction_requests(&server).await,
         1,
@@ -235,9 +236,10 @@ async fn submit_and_wait_failed_with_valid_result_keeps_typed_mapping() {
     .await
     .expect_err("a FAILED answer is a failure");
 
+    super::assert_sent(&err, envelope.envelope_xdr());
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "txBadSeq must map to SequenceNumberStale, got {err:?}"
@@ -313,7 +315,7 @@ async fn idempotent_receipt_failed_with_undecodable_result_finalizes_failed() {
     .await
     .expect_err("a FAILED answer is a failure");
 
-    assert_undecodable_result_op_failed(&err);
+    assert_undecodable_result_op_failed(&err, &envelope);
     assert_eq!(get_transaction_requests(&server).await, 1);
     let receipt = store
         .get(&stellar_agent_network::envelope_hash_hex(

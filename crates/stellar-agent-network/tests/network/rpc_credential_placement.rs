@@ -319,7 +319,8 @@ async fn credential_is_scrubbed_from_json_rpc_transport_and_simulate_errors() {
         .await
         .err()
         .unwrap();
-        let WalletError::Submission(SubmissionError::TxMalformed { detail }) = &err else {
+        super::assert_sent(&err, envelope.envelope_xdr());
+        let WalletError::Submission(SubmissionError::TxMalformed { detail }) = err.inner() else {
             panic!("{case}: expected a malformed transaction, got {err:?}");
         };
         assert!(detail.contains("bad key [redacted]"), "{case}: {detail}");

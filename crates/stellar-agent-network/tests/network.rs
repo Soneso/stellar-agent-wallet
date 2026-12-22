@@ -81,6 +81,18 @@ mod window_admission;
 #[path = "network/window_reconcile.rs"]
 mod window_reconcile;
 
+fn assert_sent(error: &stellar_agent_core::WalletError, envelope_xdr: &str) {
+    assert_eq!(
+        error.signed_request(),
+        Some(&stellar_agent_core::error::SignedRequest {
+            ledger: None,
+            envelope_hash: Some(stellar_agent_test_support::signed_envelope::envelope_hash(
+                envelope_xdr
+            )),
+        })
+    );
+}
+
 /// Mounts the two reads every submit performs before it sends: the endpoint
 /// identity probe and the signer-set fetch for the envelope's source accounts.
 pub(crate) async fn mount_probe_and_signers(

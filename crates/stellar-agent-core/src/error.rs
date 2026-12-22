@@ -159,6 +159,10 @@ impl IoSource {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WalletError {
+    /// An endpoint received a signed object before this failure.
+    #[error("{}. {}", .0.signed_request_message(), signed_retry(.1.ledger))]
+    AfterSignedRequest(Box<Self>, SignedRequest),
+
     /// User-supplied input failed a validation check.
     #[error(transparent)]
     Validation(#[from] ValidationError),
@@ -329,6 +333,7 @@ impl WalletError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::AfterSignedRequest(error, _) => error.code(),
             Self::Validation(e) => e.code(),
             Self::Network(e) => e.code(),
             Self::Approval(e) => e.code(),
@@ -364,6 +369,7 @@ impl WalletError {
     #[must_use]
     pub fn category(&self) -> ErrorCategory {
         match self {
+            Self::AfterSignedRequest(error, _) => error.category(),
             Self::Validation(_) => ErrorCategory::Validation,
             Self::Network(_) => ErrorCategory::Network,
             Self::Approval(_) => ErrorCategory::Approval,
@@ -376,6 +382,68 @@ impl WalletError {
             Self::Io { .. } => ErrorCategory::Io,
             Self::SmartAccount { .. } => ErrorCategory::SmartAccount,
             Self::PolicyDenied { .. } => ErrorCategory::Policy,
+        }
+    }
+
+    /// The error to classify, without retry guidance.
+    #[must_use]
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::AfterSignedRequest(error, _) => error,
+            _ => self,
+        }
+    }
+
+    /// The signed request whose identifiers and retry guidance belong to this error.
+    #[must_use]
+    pub fn signed_request(&self) -> Option<&SignedRequest> {
+        match self {
+            Self::AfterSignedRequest(_, request) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Preserves the first signed request across later failures.
+    #[must_use]
+    pub fn after_signed_request(self, ledger: Option<u32>) -> Self {
+        match self {
+            Self::AfterSignedRequest(..) => self,
+            _ => Self::AfterSignedRequest(
+                Box::new(self),
+                SignedRequest {
+                    ledger,
+                    envelope_hash: None,
+                },
+            ),
+        }
+    }
+
+    /// The diagnostic before the shared advice, including across error mappings.
+    #[must_use]
+    pub fn signed_request_message(&self) -> String {
+        match self.inner() {
+            Self::Network(NetworkError::WitnessDivergence {
+                entry,
+                field,
+                sequence_delta,
+            }) => witness_disagreement(*entry, *field, *sequence_delta),
+            Self::Network(NetworkError::IntentDivergence) => INTENT_DIVERGENCE.into(),
+            Self::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::EnvelopeMismatch { part },
+            }) => envelope_mismatch(part),
+            Self::Network(NetworkError::MainnetAuthorizationRefused) => {
+                "the mainnet write was refused".into()
+            }
+            Self::Network(NetworkError::PreSendTimeout { read, budget_secs }) => {
+                format!("the {read} did not answer within the pre-send budget of {budget_secs} s")
+            }
+            Self::Submission(SubmissionError::RecordUnavailable { detail }) => {
+                format!("the submission could not be durably recorded: {detail}")
+            }
+            Self::Submission(SubmissionError::ReceiptStoreUnreadable { detail }) => {
+                format!("the submission receipt store could not be read: {detail}")
+            }
+            other => other.to_string(),
         }
     }
 
@@ -2845,6 +2913,36 @@ impl ValidationError {
 // Network errors
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// Public identifiers known at the first signed request or a subsequent send.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignedRequest {
+    /// Last ledger at which the authorization can be used.
+    pub ledger: Option<u32>,
+    /// Local hash of the signed transaction envelope, when available.
+    pub envelope_hash: Option<String>,
+}
+
+impl SignedRequest {
+    /// Adds the known identifiers without replacing recovery details.
+    pub fn add_details(&self, details: &mut Option<serde_json::Value>) {
+        if let Some(ledger) = self.ledger {
+            details.get_or_insert_default()["signature_expiration_ledger"] = ledger.into();
+        }
+        if let Some(hash) = &self.envelope_hash {
+            details.get_or_insert_default()["envelope_hash"] = hash.clone().into();
+        }
+    }
+}
+
+/// Retry guidance common to every signed request.
+#[must_use]
+pub fn signed_retry(ledger: Option<u32>) -> String {
+    let bound = ledger.map_or_else(String::new, |n| format!(" {n}"));
+    format!(
+        "A signed object left the wallet, so check the operation or receipt status before retrying, or check the signature expiration ledger{bound} or time if neither status is available."
+    )
+}
+
 /// Errors arising from network connectivity failures or protocol-level
 /// rejection from Stellar RPC or Horizon endpoints.
 ///
@@ -2865,10 +2963,9 @@ pub enum NetworkError {
     /// The oracle disagrees with a ledger observation or with the primary
     /// simulation the action used.
     #[error(
-        "cross-check refused: the primary RPC and the oracle disagree on the {entry} \
-         {field}{delta}; the wallet did not sign or send. Retry the action; \
+        "{diagnostic}; the wallet did not sign or send. Retry the action; \
          if the disagreement persists, investigate both endpoints",
-        delta = witness_delta(*entry, *field, *sequence_delta)
+        diagnostic = witness_disagreement(*entry, *field, *sequence_delta)
     )]
     WitnessDivergence {
         /// Kind of ledger entry or simulation that disagrees.
@@ -2884,8 +2981,7 @@ pub enum NetworkError {
     /// its operation record stores. The reread state is the claimable balance
     /// of a claim: its asset or amount differs, or the entry is gone.
     #[error(
-        "the transaction or the ledger state it reads differs from the intent its operation \
-         stored; the wallet did not sign or send. Prepare the action again under its business id"
+        "{INTENT_DIVERGENCE}; the wallet did not sign or send. Prepare the action again under its business id"
     )]
     IntentDivergence,
 
@@ -3098,8 +3194,7 @@ pub enum NetworkError {
     /// signer-set read among them, share one fixed budget that starts with
     /// the first of them. The submission's own timeout bounds only the send
     /// and the confirmation poll. A read the budget cuts, or one that fails
-    /// at or after the budget's end, refuses with this error, and nothing is
-    /// sent.
+    /// at or after the budget's end prevents this transaction submission.
     ///
     /// `read` is the wallet's fixed name for the read and never carries
     /// endpoint text.
@@ -3343,8 +3438,8 @@ pub enum WitnessUnavailableReason {
     /// read, or its economic value differs from the value the requirement rule
     /// decides on.
     #[error(
-        "cross-check refused: the transaction's {part} does not match the observations the \
-         witness compares; the wallet did not sign or send. Build the action again"
+        "{diagnostic}; the wallet did not sign or send. Build the action again",
+        diagnostic = envelope_mismatch(part)
     )]
     EnvelopeMismatch {
         /// `source`, `sequence`, `operation`, `memo`, `value`, `envelope`, or
@@ -3353,21 +3448,34 @@ pub enum WitnessUnavailableReason {
     },
 }
 
-fn witness_delta(
+const INTENT_DIVERGENCE: &str =
+    "the transaction or the ledger state it reads differs from the intent its operation stored";
+
+fn envelope_mismatch(part: &str) -> String {
+    format!(
+        "cross-check refused: the transaction's {part} does not match the observations the witness compares"
+    )
+}
+
+fn witness_disagreement(
     entry: crate::cross_check::WitnessEntry,
     field: crate::cross_check::WitnessField,
     delta: Option<u64>,
 ) -> String {
     use crate::cross_check::{WitnessEntry, WitnessField};
-    if matches!(
+    let delta = if matches!(
         entry,
         WitnessEntry::SourceAccount | WitnessEntry::FunderAccount
     ) && field == WitnessField::Sequence
         && let Some(n) = delta
     {
-        return format!(" (sequence delta {n})");
-    }
-    String::new()
+        format!(" (sequence delta {n})")
+    } else {
+        String::new()
+    };
+    format!(
+        "cross-check refused: the primary RPC and the oracle disagree on the {entry} {field}{delta}"
+    )
 }
 
 /// The class of a network passphrase an endpoint reported: the testnet
@@ -4638,6 +4746,9 @@ impl InternalError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DefiAdapterError {
+    /// The adapter retains the smart account's signed request across protocol mappings.
+    #[error("{}. {}", .0, signed_retry(.1.ledger))]
+    AfterSignedRequest(Box<Self>, SignedRequest),
     /// The supplied arguments are invalid or malformed.
     #[error("invalid adapter arguments: {reason}")]
     InvalidArguments {
@@ -4663,8 +4774,7 @@ pub enum DefiAdapterError {
     /// The submission was sent and its outcome is not known, or it was refused
     /// before the send because the wallet could not record it.
     ///
-    /// Distinct from [`Self::Network`], which reports a failure that moved
-    /// nothing: this one may have. The caller reconciles `tx_hash` against the
+    /// The caller reconciles `tx_hash` against the
     /// chain and reports `wire_code` unchanged, so an agent reads the same
     /// `submission.*` vocabulary a classic verb would give it. A classic verb is a
     /// wallet command that sends a classic Stellar operation, such as a payment.
@@ -4685,7 +4795,7 @@ pub enum DefiAdapterError {
     /// Operator policy refused the operation.
     ///
     /// Distinct from [`Self::Network`] and [`Self::SubmissionUnresolved`]: the
-    /// refusal is a decision, not a failure, and nothing was sent. The surface
+    /// refusal is a policy decision. The surface
     /// reports the criterion's own `policy.deny.*` code so an agent reads a
     /// refused cap as a refused cap.
     #[error("this operation was denied by operator policy ({})", reason.wire_code())]
@@ -7359,7 +7469,8 @@ mod tests {
     /// The two mainnet refusals keep distinct codes: a build without mainnet
     /// writes refuses before any authorization exists, a refused
     /// authorization reports its own code, and the latter's text names no
-    /// precondition, proof fact, or endpoint detail.
+    /// precondition, proof fact, or endpoint detail. Every refusal that
+    /// denies transmission must keep only its diagnostic after a signed request.
     #[test]
     fn mainnet_authorization_refusal_is_distinct_and_generic() {
         let refused = WalletError::Network(NetworkError::MainnetAuthorizationRefused);
@@ -7368,6 +7479,90 @@ mod tests {
         assert_eq!(forbidden.code(), "network.mainnet_write_forbidden");
         assert_eq!(refused.category(), ErrorCategory::Network);
         let text = refused.to_string();
+        let denies = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            [
+                "did not sign",
+                "did not send",
+                "nothing was sent",
+                "nothing was signed",
+                "not sent",
+                "not submitted",
+                "not signed",
+                "nothing was submitted",
+                "no transaction",
+                "withheld",
+                "no signed challenge",
+                "before submission;",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+        };
+        let mut cases = vec![
+            (refused, "the mainnet write was refused"),
+            (
+                WalletError::Network(NetworkError::PreSendTimeout {
+                    read: "probe".into(),
+                    budget_secs: 30,
+                }),
+                "the probe did not answer within the pre-send budget of 30 s",
+            ),
+            (
+                WalletError::Submission(SubmissionError::RecordUnavailable {
+                    detail: "disk".into(),
+                }),
+                "the submission could not be durably recorded: disk",
+            ),
+            (
+                WalletError::Submission(SubmissionError::ReceiptStoreUnreadable {
+                    detail: "disk".into(),
+                }),
+                "the submission receipt store could not be read: disk",
+            ),
+            (
+                WalletError::Network(NetworkError::IntentDivergence),
+                "the transaction or the ledger state it reads differs from the intent its operation stored",
+            ),
+        ];
+        for error in witness_errors() {
+            let diagnostic = match error {
+                NetworkError::WitnessDivergence { .. } => {
+                    "cross-check refused: the primary RPC and the oracle disagree on the source account sequence (sequence delta 5)"
+                }
+                NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::EnvelopeMismatch { .. },
+                } => {
+                    "cross-check refused: the transaction's sequence does not match the observations the witness compares"
+                }
+                _ => continue,
+            };
+            cases.push((WalletError::Network(error), diagnostic));
+        }
+        // A new denial in an error attribute needs a case on both sides of transmission.
+        let declarations = include_str!("error.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let denials: Vec<_> = declarations
+            .split("#[error(")
+            .skip(1)
+            .filter_map(|attr| attr.split_once(")]"))
+            .filter(|(message, _)| denies(message))
+            .filter_map(|(_, rest)| rest.trim_start().lines().next())
+            .collect();
+        assert_eq!(denials.len(), cases.len(), "{denials:?}");
+        for (error, diagnostic) in cases {
+            assert!(denies(&error.to_string()), "{error}");
+            let (code, category) = (error.code(), error.category());
+            let exposed = error.after_signed_request(None).after_signed_request(None);
+            assert_eq!(exposed.code(), code);
+            assert_eq!(exposed.category(), category);
+            assert_eq!(
+                exposed.message(),
+                format!("{diagnostic}. {}", signed_retry(None)),
+                "{code}"
+            );
+        }
         assert_eq!(
             text,
             "the mainnet write was refused before submission; nothing was sent"

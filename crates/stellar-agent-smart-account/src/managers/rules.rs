@@ -943,7 +943,8 @@ impl ContextRuleManager {
     ///
     /// # Statuses after confirmation
     ///
-    /// The rule exists on chain in each of these cases, without a baseline:
+    /// Match these errors through [`SaError::inner`]. The rule exists on chain
+    /// without a baseline in each case.
     ///
     /// - [`SaError::InstallStateMismatch`] without a rule id: the return
     ///   value did not carry the new rule's id, so no override row and no
@@ -1126,14 +1127,14 @@ impl ContextRuleManager {
                     cause = %cause,
                     "install_rule: the confirmed install's return value carries no rule id"
                 );
-                let e = SaError::InstallStateMismatch {
+                let e = submitted.confirmed_error(SaError::InstallStateMismatch {
                     rule_id: None,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         &smart_account_redacted,
                     ),
                     tx_hash: submitted.tx_hash.clone(),
                     request_id: request_id.clone(),
-                };
+                });
                 self.write_failure_row(
                     audit_writer.as_deref_mut(),
                     &smart_account_redacted,
@@ -1800,6 +1801,8 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
+    /// After a signed request, match these errors through [`SaError::inner`].
+    ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
     ///   before any signer key access and any request.
@@ -2160,6 +2163,8 @@ impl ContextRuleManager {
     /// `SaRawInvocation` row.
     ///
     /// # Errors
+    ///
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
@@ -5483,6 +5488,14 @@ impl From<SaError> for SimulationFailure {
 }
 
 impl SimulationFailure {
+    pub(crate) fn after_simulation(mut self, ledger: Option<u32>) -> Self {
+        if ledger.is_some() {
+            self.error = self.error.after_signed_request(ledger);
+            self.shown = self.shown.map(|e| e.after_signed_request(ledger));
+        }
+        self
+    }
+
     /// The error built from the class of the error text; every decision
     /// reads this error.
     pub(crate) fn text_error(&self) -> &SaError {
@@ -6022,6 +6035,7 @@ pub(crate) fn sa_error_to_invocation_result(
 ) -> stellar_agent_core::audit_log::schema::SaInvocationResult {
     use stellar_agent_core::audit_log::schema::SaInvocationResult;
     match err {
+        SaError::AfterSignedRequest(source, _) => sa_error_to_invocation_result(source),
         SaError::DeploymentFailed { .. } => crate::deployment::failed_invocation_result(err),
         SaError::AuthEntryConstructionFailed { .. }
         | SaError::RuleIdMismatch { .. }
@@ -8575,7 +8589,7 @@ mod tests {
             ),
             (
                 "signer_set_diverged_with_tx_hash",
-                diverged(Some("ab".repeat(32))),
+                diverged(Some("ab".repeat(32))).after_signed_request(Some(456)),
                 SaInvocationResult::PostSubmitVerificationFailed,
             ),
             (
@@ -8594,7 +8608,8 @@ mod tests {
                     smart_account_redacted: redacted(),
                     tx_hash: "ab".repeat(32),
                     request_id: "req".to_owned(),
-                },
+                }
+                .after_signed_request(Some(456)),
                 SaInvocationResult::PostSubmitVerificationFailed,
             ),
             (
@@ -8604,7 +8619,8 @@ mod tests {
                     smart_account_redacted: redacted(),
                     tx_hash: "ab".repeat(32),
                     request_id: "req".to_owned(),
-                },
+                }
+                .after_signed_request(Some(456)),
                 SaInvocationResult::PostSubmitVerificationFailed,
             ),
             (
@@ -8614,7 +8630,7 @@ mod tests {
             ),
             (
                 "baseline_write_failed_with_tx_hash",
-                baseline_write_failed(Some("cd".repeat(32))),
+                baseline_write_failed(Some("cd".repeat(32))).after_signed_request(Some(456)),
                 SaInvocationResult::PostSubmitVerificationFailed,
             ),
             (

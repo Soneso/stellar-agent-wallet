@@ -87,8 +87,7 @@ use stellar_xdr::{
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-#[path = "../smart-account-fixtures/adversarial/rpc_mock_helpers.rs"]
-mod rpc_mock_helpers;
+use crate::rpc_mock_helpers;
 
 use rpc_mock_helpers::KNOWN_WASM_HASH;
 
@@ -610,8 +609,8 @@ enum Unconfirmed {
     /// Every `getTransaction` answers `SUCCESS`.
     #[default]
     Off,
-    /// The next send switches to [`Unconfirmed::Blocking`].
-    NextSend,
+    /// Withhold confirmation of the numbered send.
+    Send(usize),
     /// Every `getTransaction` answers `NOT_FOUND`, so a confirmation poll
     /// runs until its timeout.
     Blocking,
@@ -622,19 +621,6 @@ enum Unconfirmed {
 struct Poison {
     at: &'static str,
     audit: Arc<Mutex<AuditWriter>>,
-}
-
-impl Poison {
-    /// Panics inside a thread that holds the writer lock, which poisons it.
-    fn fire(self) {
-        let audit = self.audit;
-        let joined = std::thread::spawn(move || {
-            let _guard = audit.lock().unwrap();
-            panic!("poisoning the audit writer from the mock RPC");
-        })
-        .join();
-        assert!(joined.is_err(), "the poisoning thread panicked");
-    }
 }
 
 struct Rpc {
@@ -707,7 +693,7 @@ impl Rpc {
     fn poison_at(&self, name: &str) {
         let poison = self.poison.lock().unwrap().take_if(|p| p.at == name);
         if let Some(poison) = poison {
-            poison.fire();
+            rpc_mock_helpers::poison_audit_writer(poison.audit);
         }
     }
 }
@@ -932,7 +918,7 @@ impl Respond for Rpc {
                 }
             }
             "sendTransaction" => {
-                self.log.sends.fetch_add(1, Ordering::SeqCst);
+                let number = self.log.sends.fetch_add(1, Ordering::SeqCst) + 1;
                 let (_, invoke) =
                     envelope_invocation(body["params"]["transaction"].as_str().unwrap());
                 let function = invoke.function_name.0.to_utf8_string().unwrap();
@@ -946,7 +932,7 @@ impl Respond for Rpc {
                 self.sent.store(true, Ordering::SeqCst);
                 {
                     let mut unconfirmed = self.unconfirmed.lock().unwrap();
-                    if *unconfirmed == Unconfirmed::NextSend {
+                    if *unconfirmed == Unconfirmed::Send(number) {
                         *unconfirmed = Unconfirmed::Blocking;
                     }
                 }
@@ -1268,13 +1254,6 @@ impl Harness {
             .insert(rule_id, (n, value));
     }
 
-    /// Makes every `getTransaction` after the next send answer `NOT_FOUND`,
-    /// so that send's confirmation poll ends at its timeout with the
-    /// outcome unknown.
-    fn never_confirm_next_send(&self) {
-        *self.unconfirmed.lock().unwrap() = Unconfirmed::NextSend;
-    }
-
     /// Delays the primary's answer to its `nth` `getLedgerEntries` request
     /// naming `key` by `delay`. The primary keeps answering other requests
     /// during the delay.
@@ -1321,15 +1300,6 @@ impl Harness {
             .unwrap()
             .returns
             .insert(function, values.into());
-    }
-
-    /// Poisons the audit writer now, before the next submission.
-    fn poison_audit_writer_now(&self) {
-        Poison {
-            at: "now",
-            audit: Arc::clone(&self.audit),
-        }
-        .fire();
     }
 
     /// Delays every simulation of `function` on both endpoints by `delay`.
@@ -1515,6 +1485,26 @@ impl Harness {
             .into_iter()
             .filter(|e| matches!(e.event_kind, EventKind::SaContextRulePinsUpdatedV2 { .. }))
             .collect()
+    }
+
+    async fn confirmed_error<'a>(&self, error: &'a SaError) -> &'a SaError {
+        rpc_mock_helpers::assert_sent_request(&self.primary, error, Some(PRE_SEND_LEDGER + 100))
+            .await;
+        error.inner()
+    }
+
+    async fn assert_failed_write<'a>(&self, error: &'a SaError) -> &'a str {
+        let SaError::BaselineWriteFailed {
+            rule_id: 1,
+            tx_hash: Some(hash),
+            stage: "write",
+            ..
+        } = self.confirmed_error(error).await
+        else {
+            panic!("expected BaselineWriteFailed at stage write; got {error:?}");
+        };
+        assert_eq!(hash.len(), 64);
+        hash
     }
 
     fn sends(&self) -> usize {
@@ -3355,8 +3345,11 @@ async fn an_add_refused_after_the_removal_returns_the_pending_add_that_completes
     )
     .await;
 
-    match &result.failed_step_error {
-        Some(SaError::VerifierMigrationFailed { phase, detail, .. }) => {
+    match h
+        .confirmed_error(result.failed_step_error.as_ref().unwrap())
+        .await
+    {
+        SaError::VerifierMigrationFailed { phase, detail, .. } => {
             assert_eq!(*phase, "submit_simulate");
             assert!(
                 detail.contains("add_signer: expected ScVal::U32 return, got Void"),
@@ -3442,17 +3435,11 @@ async fn a_removal_whose_row_is_refused_stops_the_pair_with_the_pending_add() {
 
     assert_eq!(h.sends(), 1, "the add was not submitted");
     let pending = result.pending_add.as_ref().expect("the pending add");
-    match &result.failed_step_error {
-        Some(SaError::BaselineWriteFailed {
-            stage,
-            tx_hash: Some(hash),
-            ..
-        }) => {
-            assert_eq!(*stage, "write");
-            assert_eq!(hash, &pending.remove_tx_hash);
-        }
-        other => panic!("expected BaselineWriteFailed at stage write; got {other:?}"),
-    }
+    assert_eq!(
+        h.assert_failed_write(result.failed_step_error.as_ref().unwrap())
+            .await,
+        pending.remove_tx_hash
+    );
     assert!(pending.remove_confirmed);
     assert!(h.manager.audit_writer_degraded());
 }
@@ -3479,14 +3466,8 @@ async fn the_refresh_drops_the_dead_source_pin_and_the_recovery_add_signs() {
         "req-pair-unrecorded",
     )
     .await;
-    assert!(
-        matches!(
-            result.failed_step_error,
-            Some(SaError::BaselineWriteFailed { stage: "write", .. })
-        ),
-        "{:?}",
-        result.failed_step_error
-    );
+    h.assert_failed_write(result.failed_step_error.as_ref().unwrap())
+        .await;
     let pending = result.pending_add.clone().expect("the pending add");
     assert!(
         row_kinds(&h.rows(), "req-pair-unrecorded").is_empty(),
@@ -3646,14 +3627,8 @@ async fn the_dead_pin_drop_keeps_the_policy_pins_references_and_override_flags()
         "req-pair-references",
     )
     .await;
-    assert!(
-        matches!(
-            result.failed_step_error,
-            Some(SaError::BaselineWriteFailed { stage: "write", .. })
-        ),
-        "{:?}",
-        result.failed_step_error
-    );
+    h.assert_failed_write(result.failed_step_error.as_ref().unwrap())
+        .await;
     h.audit.clear_poison();
 
     let refresh = |request_id: &'static str| {
@@ -3831,11 +3806,14 @@ async fn a_removal_whose_confirmed_state_is_wrong_stops_with_the_record_repointe
 
     assert_eq!(h.sends(), 1, "the add was not submitted");
     let pending = result.pending_add.as_ref().expect("the pending add");
-    match &result.failed_step_error {
-        Some(SaError::SignerSetDiverged {
+    match h
+        .confirmed_error(result.failed_step_error.as_ref().unwrap())
+        .await
+    {
+        SaError::SignerSetDiverged {
             tx_hash: Some(hash),
             ..
-        }) => assert_eq!(hash, &pending.remove_tx_hash),
+        } => assert_eq!(hash, &pending.remove_tx_hash),
         other => panic!("expected SignerSetDiverged with the removal's hash; got {other:?}"),
     }
     assert!(pending.remove_confirmed);
@@ -3886,13 +3864,13 @@ async fn a_change_after_the_removal_refuses_the_add_before_it_is_sent() {
     )
     .await;
 
+    let error = result.failed_step_error.as_ref().unwrap();
     assert!(
         matches!(
-            result.failed_step_error,
-            Some(SaError::SignerSetDiverged { tx_hash: None, .. })
+            h.confirmed_error(error).await,
+            SaError::SignerSetDiverged { tx_hash: None, .. }
         ),
-        "{:?}",
-        result.failed_step_error
+        "{error:?}"
     );
     assert_eq!(h.sends(), 1, "the add was not sent");
     assert!(
@@ -3936,7 +3914,7 @@ async fn an_add_whose_confirmed_state_is_wrong_refuses_without_a_pending_add() {
     .await;
 
     let err = result.failed_step_error.as_ref().expect("the pair failed");
-    match err {
+    match h.confirmed_error(err).await {
         SaError::SignerSetDiverged {
             tx_hash: Some(hash),
             ..
@@ -4225,68 +4203,73 @@ async fn a_secondary_behind_the_removal_is_read_again_and_the_pair_completes() {
     );
 }
 
-/// A removal whose confirmation never arrives stops the pair with the
-/// unknown outcome and its hash. The pin record already names the
-/// destination, no state row is written, and the pending add carries the
-/// hash with the removal unconfirmed.
+/// Either migration transaction can time out. The pending add identifies
+/// the transaction to reconcile, and the pins already name the destination.
 #[tokio::test]
 #[serial_test::serial]
-async fn an_unresolved_removal_repoints_the_record_and_returns_the_pending_add() {
+async fn an_unresolved_migration_step_repoints_the_record_and_returns_the_pending_add() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
-    let h = Harness::with_timeout(signer_add_chain(), Duration::from_secs(2)).await;
-    h.baseline_v2(1);
-    h.pin_created(
-        1,
-        vec![full(&webauthn_hash())],
-        vec![full(&KNOWN_WASM_HASH)],
-        vec![],
-        vec![],
-    );
-    h.never_confirm_next_send();
-    let result = migrate(
-        &h,
-        &migration_plan(webauthn_hash(), ed25519_hash()),
-        "req-remove-unresolved",
-    )
-    .await;
-
-    let hash = match &result.failed_step_error {
-        Some(SaError::SubmissionUnresolved {
-            kind: stellar_agent_smart_account::SubmissionUnresolvedKind::Timeout,
+    for number in [1, 2] {
+        let h = Harness::with_timeout(signer_add_chain(), Duration::from_secs(2)).await;
+        h.baseline_v2(1);
+        h.pin_created(
+            1,
+            vec![full(&webauthn_hash())],
+            vec![full(&KNOWN_WASM_HASH)],
+            vec![],
+            vec![],
+        );
+        on_send_one_pair(&h);
+        *h.unconfirmed.lock().unwrap() = Unconfirmed::Send(number);
+        let result = migrate(
+            &h,
+            &migration_plan(webauthn_hash(), ed25519_hash()),
+            "req-unresolved",
+        )
+        .await;
+        let error = result.failed_step_error.as_ref().unwrap();
+        assert_eq!(error.wire_code(), "submission.tx_timeout", "{error:?}");
+        let request = error.signed_request().expect("the signed transaction");
+        let SaError::SubmissionUnresolved {
             tx_hash: Some(hash),
+            envelope_hash,
             ..
-        }) => hash.clone(),
-        other => panic!("expected SubmissionUnresolved (timeout) with a hash; got {other:?}"),
-    };
-    assert_eq!(h.sends(), 1);
-    assert_eq!(
-        result.pending_add,
-        Some(PendingAddStep::new_for_test(
-            1,
-            1,
-            verifier_w(),
-            vec![0x11; 32],
-            hash,
-            false,
-            None,
-        ))
-    );
-    assert!(result.failed_step_remove_tx_hash.is_none());
-    assert_eq!(
-        row_kinds(&h.rows(), "req-remove-unresolved"),
-        vec!["sa_context_rule_pins_updated_v2"]
-    );
-    let pins = the_row(
-        &h,
-        "req-remove-unresolved",
-        "sa_context_rule_pins_updated_v2",
-    );
-    let (verifiers, _, _, reason) = pins_updated_fields(&pins);
-    assert_eq!(verifiers, vec![full(&ed25519_hash())]);
-    assert_eq!(reason, PinsUpdateReason::VerifierMigrated);
+        } = error.inner()
+        else {
+            panic!("{error:?}")
+        };
+        assert!(request.ledger.is_some());
+        assert!(request.envelope_hash.is_some());
+        assert_eq!(request.envelope_hash, *envelope_hash);
+        assert_eq!(h.sends(), number);
+        let confirmed = result.failed_step_remove_tx_hash.as_ref();
+        assert_eq!(confirmed.is_some(), number == 2);
+        assert_eq!(
+            result.pending_add,
+            Some(PendingAddStep::new_for_test(
+                1,
+                1,
+                verifier_w(),
+                vec![0x11; 32],
+                confirmed.unwrap_or(hash).clone(),
+                number == 2,
+                (number == 2).then(|| hash.clone())
+            ))
+        );
+        if number == 1 {
+            assert_eq!(
+                row_kinds(&h.rows(), "req-unresolved"),
+                vec!["sa_context_rule_pins_updated_v2"]
+            );
+        }
+        let pins = the_row(&h, "req-unresolved", "sa_context_rule_pins_updated_v2");
+        let (verifiers, _, _, reason) = pins_updated_fields(&pins);
+        assert_eq!(verifiers, vec![full(&ed25519_hash())]);
+        assert_eq!(reason, PinsUpdateReason::VerifierMigrated);
+    }
 }
 
 // ── Rule manager without a signers manager ────────────────────────────────────
@@ -5610,7 +5593,7 @@ async fn a_confirmed_state_that_is_not_the_intended_change_refuses_each_signer_v
         let h = verb_harness().await;
         h.after_send_state(&verb.unintended());
         let err = verb.run(&h, "req-wrong-delta").await.unwrap_err();
-        match &err {
+        match h.confirmed_error(&err).await {
             SaError::SignerSetDiverged {
                 rule_id: 1,
                 tx_hash: Some(hash),
@@ -5651,7 +5634,7 @@ async fn an_add_the_chain_assigns_another_id_refuses_with_the_hash() {
     h.after_send(1, verb_rule(signers));
 
     let err = Verb::Add.run(&h, "req-other-id").await.unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::SignerSetDiverged {
             tx_hash: Some(_),
             expected: SignerSetView::V2(expected),
@@ -5799,7 +5782,7 @@ async fn a_secondary_that_stays_behind_fails_at_stage_observe() {
     *h.secondary_ledgers.after_send.lock().unwrap() = Some(PRE_SEND_LEDGER);
 
     let err = Verb::Add.run(&h, "req-behind").await.unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::BaselineWriteFailed {
             rule_id: 1,
             tx_hash: Some(hash),
@@ -5838,7 +5821,7 @@ async fn a_slow_secondary_behind_the_confirmation_is_named_when_the_budget_ends(
     *h.secondary_ledgers.delay_after_send.lock().unwrap() = Some(Duration::from_millis(1200));
 
     let err = Verb::Add.run(&h, "req-slow-behind").await.unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::BaselineWriteFailed {
             tx_hash: Some(_),
             stage,
@@ -5935,7 +5918,7 @@ async fn a_policy_list_changed_during_a_repeated_observation_refuses_at_stage_ob
         .run(&h, "req-policy-list")
         .await
         .unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::BaselineWriteFailed {
             tx_hash: Some(_),
             stage,
@@ -5982,7 +5965,7 @@ async fn endpoints_that_disagree_after_a_repeated_observation_refuse_at_stage_ob
         .run(&h, "req-repeated-disagree")
         .await
         .unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::BaselineWriteFailed {
             tx_hash: Some(_),
             stage,
@@ -6145,12 +6128,12 @@ async fn a_confirmed_passkey_add_that_fails_to_record_still_pins_its_verifier() 
                 .await
                 .map(|_| ())
         };
-        match &added {
-            Err(SaError::BaselineWriteFailed {
+        match h.confirmed_error(added.as_ref().unwrap_err()).await {
+            SaError::BaselineWriteFailed {
                 tx_hash: Some(_),
                 stage,
                 ..
-            }) => assert_eq!(*stage, "observe", "batch {batch}"),
+            } => assert_eq!(*stage, "observe", "batch {batch}"),
             other => panic!("batch {batch}: expected stage observe; got {other:?}"),
         }
         assert_eq!(h.sends(), 1, "batch {batch}");
@@ -6283,17 +6266,7 @@ async fn a_signer_add_whose_row_is_refused_fails_at_stage_write() {
     h.poison_audit_writer_at("sendTransaction");
 
     let err = Verb::Add.run(&h, "req-poisoned-add").await.unwrap_err();
-    match &err {
-        SaError::BaselineWriteFailed {
-            tx_hash: Some(hash),
-            stage,
-            ..
-        } => {
-            assert_eq!(*stage, "write");
-            assert_eq!(hash.len(), 64);
-        }
-        other => panic!("expected BaselineWriteFailed at stage write; got {other:?}"),
-    }
+    h.assert_failed_write(&err).await;
     assert!(h.manager.audit_writer_degraded());
     assert!(row_kinds(&h.rows(), "req-poisoned-add").is_empty());
     assert_eq!(h.sends(), 1);
@@ -7129,8 +7102,8 @@ async fn an_install_with_the_simple_threshold_policy_baselines_its_threshold() {
 /// Asserts the outcome of a confirmed install whose served rule is not the
 /// definition: `sa.install_state_mismatch` naming rule 1 and the
 /// transaction, the created row and the refusal's raw row, no baseline.
-fn assert_mismatch_without_baseline(h: &Harness, err: &SaError, request_id: &str) {
-    let (rule_id, tx_hash) = install_state_mismatch(err);
+async fn assert_mismatch_without_baseline(h: &Harness, err: &SaError, request_id: &str) {
+    let (rule_id, tx_hash) = install_state_mismatch(h.confirmed_error(err).await);
     assert_eq!(rule_id, Some(1));
     assert_eq!(tx_hash.len(), 64);
     assert_eq!(err.wire_code(), "sa.install_state_mismatch");
@@ -7168,7 +7141,7 @@ async fn an_install_whose_served_threshold_differs_refuses_with_the_rule_id() {
     )
     .await
     .unwrap_err();
-    assert_mismatch_without_baseline(&h, &err, "req-install-value");
+    assert_mismatch_without_baseline(&h, &err, "req-install-value").await;
 }
 
 /// A served simple-threshold policy other than the definition's, at the
@@ -7198,7 +7171,7 @@ async fn an_install_whose_served_threshold_policy_differs_refuses() {
     )
     .await
     .unwrap_err();
-    assert_mismatch_without_baseline(&h, &err, "req-install-policy");
+    assert_mismatch_without_baseline(&h, &err, "req-install-policy").await;
 }
 
 /// Served signers that differ from the definition in one identity, at an
@@ -7231,7 +7204,7 @@ async fn an_install_whose_served_signers_differ_in_one_identity_refuses() {
     )
     .await
     .unwrap_err();
-    assert_mismatch_without_baseline(&h, &err, "req-install-signers");
+    assert_mismatch_without_baseline(&h, &err, "req-install-signers").await;
 }
 
 /// An install whose simulated return value carries no rule id is refused
@@ -7297,18 +7270,7 @@ async fn an_install_whose_baseline_row_is_refused_fails_at_stage_write() {
     )
     .await
     .unwrap_err();
-    match &err {
-        SaError::BaselineWriteFailed {
-            rule_id: 1,
-            tx_hash: Some(hash),
-            stage,
-            ..
-        } => {
-            assert_eq!(*stage, "write");
-            assert_eq!(hash.len(), 64);
-        }
-        other => panic!("expected BaselineWriteFailed at stage write; got {other:?}"),
-    }
+    h.assert_failed_write(&err).await;
     assert!(h.manager.audit_writer_degraded());
     assert_eq!(
         row_kinds(&h.rows(), "req-install-poisoned"),
@@ -7338,7 +7300,7 @@ async fn an_install_whose_secondary_stays_behind_fails_at_stage_observe() {
     )
     .await
     .unwrap_err();
-    match &err {
+    match h.confirmed_error(&err).await {
         SaError::BaselineWriteFailed {
             rule_id: 1,
             tx_hash: Some(hash),
@@ -7840,7 +7802,7 @@ async fn a_confirmed_threshold_attach_whose_threshold_differs_refuses_with_the_h
     .unwrap_err();
     assert!(
         matches!(
-            err,
+            h.confirmed_error(&err).await,
             SaError::SignerSetDiverged {
                 rule_id: 1,
                 tx_hash: Some(_),
@@ -8117,7 +8079,7 @@ async fn a_confirmed_threshold_detach_whose_threshold_stays_refuses_with_the_has
     let err = remove_policy(&h, 0, "req-detach-stays").await.unwrap_err();
     assert!(
         matches!(
-            err,
+            h.confirmed_error(&err).await,
             SaError::SignerSetDiverged {
                 rule_id: 1,
                 tx_hash: Some(_),
@@ -8290,7 +8252,7 @@ async fn a_repair_detach_whose_confirmed_state_is_not_the_remaining_policy_refus
     let err = remove_policy(&h, 0, "req-repair-wrong").await.unwrap_err();
     assert!(
         matches!(
-            err,
+            h.confirmed_error(&err).await,
             SaError::SignerSetDiverged {
                 rule_id: 1,
                 tx_hash: Some(_),
@@ -8678,7 +8640,7 @@ async fn rpc_disagreement_and_a_poisoned_writer_refuse_distinctly() {
 
     let h = Harness::new(two_rule_chain()).await;
     h.baseline_v2(2);
-    h.poison_audit_writer_now();
+    rpc_mock_helpers::poison_audit_writer(Arc::clone(&h.audit));
     let corruption = h.submit(&[2], Some("req-poisoned")).await.unwrap_err();
     assert!(matches!(corruption, SaError::AuditLog(_)), "{corruption:?}");
     assert_eq!(corruption.wire_code(), "sa.audit_log");

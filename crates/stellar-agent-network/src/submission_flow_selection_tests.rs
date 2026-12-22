@@ -153,7 +153,11 @@ fn seed_exposed(
             Some(10),
         )
         .unwrap();
-    if state != OperationState::Sending {
+    if state == OperationState::NotSent {
+        fx.recorder()
+            .seed_legacy_not_sent(handle.id(), started.attempt_index)
+            .unwrap();
+    } else if state != OperationState::Sending {
         fx.recorder()
             .transition(
                 handle.id(),
@@ -724,7 +728,8 @@ async fn scheduling_keeps_each_targets_retained_requirements() {
 }
 
 /// Under a protected profile, paired recovery releases only the retained
-/// protected terminal obligation of a mixed Testnet window.
+/// protected terminal obligation of a mixed Testnet window. Both attempts
+/// were closed as not sent by a version that allowed this after exposure.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]

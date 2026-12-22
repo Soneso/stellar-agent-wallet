@@ -348,6 +348,7 @@ impl ToolError {
     ///
     /// Diagnostics log this code because a message can carry caller-supplied
     /// values. A business result without a readable code yields an empty string.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(super) fn code(&self) -> String {
         match self {
             ToolError::Business(result) => result
@@ -2048,7 +2049,7 @@ pub(super) fn redacted_wallet_error_envelope(
     err: &stellar_agent_core::WalletError,
 ) -> stellar_agent_core::Envelope<()> {
     use stellar_agent_core::error::{LedgerError, NetworkError};
-    match err {
+    let envelope = match err.inner() {
         stellar_agent_core::WalletError::Network(NetworkError::AccountNotFound { account_id }) => {
             stellar_agent_core::Envelope::err_raw(
                 err.code(),
@@ -2077,8 +2078,9 @@ pub(super) fn redacted_wallet_error_envelope(
                 redact_account_id_value(destination)
             ),
         ),
-        _ => stellar_agent_core::Envelope::err(err),
-    }
+        _ => return stellar_agent_core::Envelope::err(err),
+    };
+    envelope.after_signed_request(err.signed_request())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2340,9 +2342,13 @@ pub(crate) fn build_tool_registry()
 /// spending-window reservation write decided, so one refusal reads the same
 /// whichever step of the call made it.
 pub(super) fn policy_denial_error_result(reason: &DenyReason) -> rmcp::model::CallToolResult {
+    envelope_error_result(&policy_denial_envelope(reason))
+}
+
+pub(super) fn policy_denial_envelope(reason: &DenyReason) -> stellar_agent_core::Envelope<()> {
     let redacted = redact_deny_reason(reason);
     let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| reason.code().to_owned());
-    business_error_result(
+    stellar_agent_core::Envelope::err_raw(
         reason.wire_code(),
         format!("policy denied this operation: {detail}"),
     )
@@ -2657,9 +2663,7 @@ pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolR
 /// DeFi trades, vault deposits and withdrawals, rule proposal and commit,
 /// and non-payment signing actions in toolsets return it on mainnet
 /// before the policy gate, any key
-/// access, and any RPC request. The DeFi submit-error renderer
-/// `defi_submit_error_result` returns it for
-/// `DefiAdapterError::MainnetWriteForbidden`. It is the business-error envelope
+/// access, and any RPC request. It is the business-error envelope
 /// (`is_error = true`) of
 /// [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`], with the
 /// code `network.mainnet_write_forbidden` that the CLI and the submit layer
@@ -9744,9 +9748,11 @@ pub(crate) mod tests {
                 account_id: account_id.clone(),
             },
         );
+        let err = err.after_signed_request(Some(456));
         let envelope = redacted_wallet_error_envelope(&err);
         let wire = envelope.to_json_compact().unwrap();
 
+        assert!(wire.contains("expiration ledger 456"));
         assert!(!wire.contains(&account_id), "full strkey leaked: {wire}");
         assert!(
             wire.contains("GAQAA...QSTVY"),
@@ -20323,14 +20329,18 @@ pub(crate) mod tests {
                     "{tool:?}: {result}"
                 );
                 assert!(
-                    result["error"].get("details").is_none(),
+                    result["error"]["details"]["envelope_hash"].is_string()
+                        && result["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("nothing was sent"),
                     "{tool:?}: nothing was sent: {result}"
                 );
                 capture.assert_cleanup_warning("not_open", "PreSendRefused");
                 let records = authorizations(&run.f);
                 assert_eq!(records.len(), 1, "{tool:?}");
                 assert_eq!(records[0]["state"], "used", "{tool:?}");
-                assert!(window_records(&run.f).is_empty(), "{tool:?}");
+                assert!(!window_records(&run.f).is_empty(), "{tool:?}");
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
                 assert!(
                     !is_consumed(&stored_approval(&run.f, &run.entry.approval_nonce).unwrap()),
@@ -20357,27 +20367,24 @@ pub(crate) mod tests {
                 retry_args["nonce"] = retry["nonce"].clone();
                 retry_args["expires_at_unix_ms"] = retry["expires_at_unix_ms"].clone();
                 retry_args["business_id"] = serde_json::json!(run.bind_new_business_id());
-                // The failed commit ended its operation, which released the
-                // approval's consent, so a retry under another business id
-                // that binds the same envelope refuses at the approval gate,
-                // before the resolver runs.
+                // Consumption spent the approval before the receipt mark failed.
                 let result = run.commit_with(retry_args.clone()).await;
                 assert_eq!(
                     result["error"],
-                    wire(&approval_required_indistinguishable("operator"))["error"],
+                    wire(&crate::tools::common::approval_consumed_error())["error"],
                     "{tool:?}: {result}"
                 );
                 assert_eq!(authorizations(&run.f).len(), 1, "{tool:?}");
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
 
-                // A retry under the ended operation's business id answers its
+                // A retry under the same business id answers its
                 // stored outcome before any authorization is minted.
                 retry_args["business_id"] = run.args["business_id"].clone();
                 let result = run.commit_with(retry_args).await;
                 assert_eq!(result["ok"], true, "{tool:?}: {result}");
                 assert_eq!(result["data"]["status"], "replayed", "{tool:?}: {result}");
                 assert_eq!(
-                    result["data"]["operation"]["state"], "not_sent",
+                    result["data"]["operation"]["state"], "sent_outcome_unknown",
                     "{tool:?}: {result}"
                 );
                 assert_eq!(
@@ -21525,7 +21532,12 @@ pub(crate) mod tests {
                     message.starts_with("payment withheld after intent authorization"),
                     "{result}"
                 );
-                assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+                let ledger = assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+                assert_eq!(
+                    result["error"]["details"]["signature_expiration_ledger"],
+                    ledger
+                );
+                assert!(message.contains("A signed object left"));
                 assert!(result["data"].get("paymentSignature").is_none());
                 let records = authorizations(&run.f);
                 assert_eq!(records.len(), 1, "no child");
@@ -21603,7 +21615,12 @@ pub(crate) mod tests {
                 message.starts_with("payment withheld at terminal approval"),
                 "{result}"
             );
-            assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+            let ledger = assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+            assert_eq!(
+                result["error"]["details"]["signature_expiration_ledger"],
+                ledger
+            );
+            assert!(message.contains("A signed object left"));
             assert!(result["data"].get("paymentSignature").is_none());
             let records = authorizations(&run.f);
             assert_eq!(records.len(), 2);

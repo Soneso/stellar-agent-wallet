@@ -270,9 +270,10 @@ async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
         "getTransaction FAILED must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Ledger(LedgerError::InsufficientBalance { .. })
         ),
         "FAILED+Underfunded must yield InsufficientBalance; got: {err:?}"
@@ -349,9 +350,10 @@ async fn get_failed_with_no_trust_xdr_returns_trustline_missing_destination() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
             if account == "destination"
         ),
@@ -423,9 +425,10 @@ async fn get_failed_with_src_no_trust_xdr_returns_trustline_missing_source() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
             if account == "source"
         ),
@@ -496,9 +499,10 @@ async fn get_failed_with_no_destination_yields_destination_invalid() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Ledger(LedgerError::DestinationInvalid { .. })
         ),
         "NoDestination must yield DestinationInvalid; got: {err:?}"
@@ -565,9 +569,10 @@ async fn get_failed_with_op_bad_auth_yields_op_failed_bad_auth() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code == "op_bad_auth"
         ),
@@ -635,9 +640,10 @@ async fn get_failed_with_op_no_account_yields_op_failed_no_account() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code == "op_no_account"
         ),
@@ -705,9 +711,10 @@ async fn get_failed_with_empty_ops_yields_op_failed_no_ops() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code.contains("TxFailed") && result_code.contains("no op results")
         ),
@@ -781,8 +788,9 @@ async fn get_failed_with_tx_success_result_maps_to_defensive_op_failed() {
         "FAILED status with TxSuccess result must return Err (defensive); got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
-        matches!(&err, WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
+        matches!(err.inner(), WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code.contains("FAILED_with_TxSuccess_result")),
         "TxSuccess in FAILED branch must map to OpFailed(FAILED_with_TxSuccess_result); got: {err:?}"
     );
@@ -846,9 +854,10 @@ async fn unexpected_get_transaction_status_returns_rpc_unreachable() {
         "unexpected getTransaction status must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Network(NetworkError::RpcUnreachable { .. })
         ),
         "unexpected status must map to RpcUnreachable; got: {err:?}"
@@ -1038,9 +1047,10 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
         "TransactionSubmissionFailed must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::TxMalformed { .. })
         ),
         "TransactionSubmissionFailed must map to TxMalformed; got: {err:?}"
@@ -1126,7 +1136,8 @@ async fn get_failed_fee_bump_inner_rejected_carries_inner_result_code() {
         "FAILED fee-bump must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    let (inner_result_code, inner_tx_hash_redacted) = match &err {
+    super::assert_sent(&err, signed_xdr);
+    let (inner_result_code, inner_tx_hash_redacted) = match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             inner_tx_hash_redacted,
@@ -1218,7 +1229,8 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
     .await;
 
     let err = result.unwrap_err();
-    match &err {
+    super::assert_sent(&err, signed_xdr);
+    match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             ..
@@ -1236,7 +1248,7 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
     // Must NOT be SequenceNumberStale (that is the outer TxBadSeq mapping).
     assert!(
         !matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "inner TxBadSeq must NOT map to outer SequenceNumberStale; got: {err:?}"
@@ -1363,9 +1375,10 @@ async fn get_failed_outer_tx_bad_seq_yields_sequence_number_stale() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "outer TxBadSeq must map to SequenceNumberStale; got: {err:?}"
@@ -1430,6 +1443,7 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
         "FAILED with null resultXdr must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     // Must NOT be a transport error (RpcUnreachable); it must be a ledger or submission code.
     assert_ne!(
         err.code(),

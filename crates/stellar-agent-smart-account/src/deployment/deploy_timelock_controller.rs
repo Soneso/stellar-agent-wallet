@@ -276,95 +276,97 @@ pub async fn deploy_timelock_controller(
 
     // ── Step 6: Fetch deployer account and conditional WASM upload ────────────
     let mut deployer_account = fetch_deployer_account(&clients, &deployer_pubkey, false).await?;
-    let _ = ensure_wasm_uploaded(
-        &mut deployer_account,
-        UploadWasmParams {
-            profile: DeployTxProfile::TIMELOCK,
-            clients: &clients,
-            deployer: &args.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &args.network_passphrase,
-            timeout: args.timeout,
-            base_fee: args.fee.stroops,
-            wasm: TIMELOCK_CONTROLLER_WASM,
-            wasm_hash_bytes,
-            wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
-        },
-    )
-    .await?;
+    async {
+        let _ = ensure_wasm_uploaded(
+            &mut deployer_account,
+            UploadWasmParams {
+                profile: DeployTxProfile::TIMELOCK,
+                clients: &clients,
+                deployer: &args.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &args.network_passphrase,
+                timeout: args.timeout,
+                base_fee: args.fee.stroops,
+                wasm: TIMELOCK_CONTROLLER_WASM,
+                wasm_hash_bytes,
+                wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
+            },
+        )
+        .await?;
 
-    // ── Step 7: Build constructor args ─────────────────────────────────────────
-    //
-    // OZ __constructor(e, min_delay: u32, proposers: Vec<Address>,
-    //                  executors: Vec<Address>, admin: Option<Address>)
-    // examples/timelock-controller/src/contract.rs:242-265 (SHA a9c4216).
-    let proposers_scval = encode_address_vec_scval(&args.proposers, "proposer")?;
-    let executors_scval = encode_address_vec_scval(&args.executors, "executor")?;
+        // ── Step 7: Build constructor args ─────────────────────────────────────────
+        //
+        // OZ __constructor(e, min_delay: u32, proposers: Vec<Address>,
+        //                  executors: Vec<Address>, admin: Option<Address>)
+        // examples/timelock-controller/src/contract.rs:242-265 (SHA a9c4216).
+        let proposers_scval = encode_address_vec_scval(&args.proposers, "proposer")?;
+        let executors_scval = encode_address_vec_scval(&args.executors, "executor")?;
 
-    // admin: Option<Address>
-    // Soroban stdlib Option<T> ABI: Some(v) = raw inner ScVal, None = ScVal::Void
-    let admin_scval = match &args.admin {
-        Some(g) => {
-            let pk = stellar_strkey::ed25519::PublicKey::from_string(g).map_err(|e| {
-                SaError::DeploymentFailed {
-                    phase: "build",
-                    redacted_reason: format!("admin strkey parse failed: {e:?}"),
-                }
-            })?;
-            ScVal::Address(ScAddress::Account(AccountId(
-                XdrPublicKey::PublicKeyTypeEd25519(Uint256(pk.0)),
-            )))
-        }
-        None => ScVal::Void,
-    };
+        // admin: Option<Address>
+        // Soroban stdlib Option<T> ABI: Some(v) = raw inner ScVal, None = ScVal::Void
+        let admin_scval = match &args.admin {
+            Some(g) => {
+                let pk = stellar_strkey::ed25519::PublicKey::from_string(g).map_err(|e| {
+                    SaError::DeploymentFailed {
+                        phase: "build",
+                        redacted_reason: format!("admin strkey parse failed: {e:?}"),
+                    }
+                })?;
+                ScVal::Address(ScAddress::Account(AccountId(
+                    XdrPublicKey::PublicKeyTypeEd25519(Uint256(pk.0)),
+                )))
+            }
+            None => ScVal::Void,
+        };
 
-    let constructor_args: VecM<ScVal> = vec![
-        ScVal::U32(args.min_delay),
-        proposers_scval,
-        executors_scval,
-        admin_scval,
-    ]
-    .try_into()
-    .map_err(|e| SaError::DeploymentFailed {
-        phase: "build",
-        redacted_reason: format!("constructor_args VecM encoding failed: {e:?}"),
-    })?;
+        let constructor_args: VecM<ScVal> = vec![
+            ScVal::U32(args.min_delay),
+            proposers_scval,
+            executors_scval,
+            admin_scval,
+        ]
+        .try_into()
+        .map_err(|e| SaError::DeploymentFailed {
+            phase: "build",
+            redacted_reason: format!("constructor_args VecM encoding failed: {e:?}"),
+        })?;
 
-    // ── Step 8: Build, simulate, sign, and submit CreateContractV2 ───────────
-    let submission = execute_create_contract_v2(
-        &mut deployer_account,
-        CreateContractParams {
-            profile: DeployTxProfile::TIMELOCK,
-            clients: &clients,
-            deployer: &args.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &args.network_passphrase,
-            timeout: args.timeout,
-            base_fee: args.fee.stroops,
-            salt,
-            salt_hex: &salt_hex,
-            wasm_hash_bytes,
-            wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
-            constructor_args,
-        },
-    )
-    .await?;
+        // ── Step 8: Build, simulate, sign, and submit CreateContractV2 ───────────
+        let submission = execute_create_contract_v2(
+            &mut deployer_account,
+            CreateContractParams {
+                profile: DeployTxProfile::TIMELOCK,
+                clients: &clients,
+                deployer: &args.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &args.network_passphrase,
+                timeout: args.timeout,
+                base_fee: args.fee.stroops,
+                salt,
+                salt_hex: &salt_hex,
+                wasm_hash_bytes,
+                wasm_hash_hex: TIMELOCK_CONTROLLER_WASM_SHA256,
+                constructor_args,
+            },
+        )
+        .await?;
 
-    info!(
-        contract = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_address),
-        tx_hash = %stellar_agent_network::redact_tx_hash(&submission.tx_hash),
-        ledger = submission.ledger,
-        "deploy_timelock_controller: deployment confirmed"
-    );
+        info!(
+            contract = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_address),
+            tx_hash = %stellar_agent_network::redact_tx_hash(&submission.tx_hash),
+            ledger = submission.ledger,
+            "deploy_timelock_controller: deployment confirmed"
+        );
 
-    Ok(TimelockControllerDeployResult {
-        contract_address: derived_address,
-        wasm_sha256: TIMELOCK_CONTROLLER_WASM_SHA256.to_owned(),
-        network_passphrase: args.network_passphrase,
-        tx_hash: Some(submission.tx_hash),
-        ledger: Some(submission.ledger),
-        status: "deployed",
-    })
+        Ok(TimelockControllerDeployResult {
+            contract_address: derived_address,
+            wasm_sha256: TIMELOCK_CONTROLLER_WASM_SHA256.to_owned(),
+            network_passphrase: args.network_passphrase,
+            tx_hash: Some(submission.tx_hash),
+            ledger: Some(submission.ledger),
+            status: "deployed",
+        })
+    }.await.map_err(|error| clients.failure(error))
 }
 
 /// Encodes a slice of C-strkeys or G-strkeys as `ScVal::Vec(Some(ScVec([ScVal::Address(..)])))`.

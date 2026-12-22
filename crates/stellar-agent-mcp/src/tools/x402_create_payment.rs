@@ -71,6 +71,7 @@ use stellar_agent_core::audit_log::{
     AuditEntry, AuditWriter, PolicyDecision, ValueLegRecord, audit_writer_refusal,
 };
 use stellar_agent_core::cross_check::CrossCheckValue;
+use stellar_agent_core::error::SignedRequest;
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::cross_check::{CrossCheckWitness, SorobanCrossCheck};
@@ -640,27 +641,7 @@ impl WalletServer {
                     error_class = %classify_x402_error(err),
                     "x402_create_payment: create_payment failed",
                 );
-                if let Some(refusal) = approval_refusal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    return Ok(refusal);
-                }
-                if let Some(refusal) = audit.refusal_result() {
-                    return Ok(refusal);
-                }
-                if let stellar_agent_x402::X402Error::EndpointIdentity(refusal) = err {
-                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
-                }
-                // A cross-check refusal precedes the transmit gate, so no row
-                // is written; readiness, deadline, and margin errors preserve
-                // their typed wire codes and record withholding if post-gate.
-                audit.record_withheld(X402Failure::CreatePayment(err));
-                if let stellar_agent_x402::X402Error::Readiness(refusal) = err {
-                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
-                }
-                return Ok(x402_error_to_tool_result(err));
+                return Ok(audit.payment_failure(err, &approval_refusal, false));
             }
         };
 
@@ -668,7 +649,11 @@ impl WalletServer {
             Ok(response) => Ok(response),
             Err(error) => {
                 audit.record_withheld(X402Failure::Encoding);
-                Ok(x402_error_to_tool_result(&error))
+                Ok(payment_error_result(
+                    error.wire_code(),
+                    error.to_string(),
+                    audit.signed_request(false).as_ref(),
+                ))
             }
         }
     }
@@ -999,26 +984,41 @@ impl WalletServer {
                 // The sign-in waits for a foreign server, so the startup
                 // proofs are checked again before the payment is authorized.
                 if let Err(result) = self.verify_mainnet_freshness(&guard) {
-                    return Ok(result);
+                    return Ok(signed_result(result, &SignedRequest::default()));
                 }
                 Some((verified.into_parts(), report.latest_ledger))
             }
             None => None,
         };
+        let after_identity = |result| {
+            if signed_in.is_some() {
+                signed_result(result, &SignedRequest::default())
+            } else {
+                result
+            }
+        };
         let readiness = match audit_readiness(profile, name) {
             Ok(readiness) => readiness,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            Err(error) => {
+                return Ok(after_identity(
+                    crate::tools::common::endpoint_refusal_result(&error),
+                ));
+            }
         };
         let handle = match stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
             &payer,
         ) {
             Ok(handle) => handle,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            Err(error) => {
+                return Ok(after_identity(
+                    crate::tools::common::endpoint_refusal_result(&error),
+                ));
+            }
         };
         let asset = match x402_canonical_asset(&requirements) {
             Ok(asset) => asset,
-            Err(result) => return Ok(result),
+            Err(result) => return Ok(after_identity(result)),
         };
         let mut audit = X402AuthorizationAudit::new(self, tool, &args.chain_id, audit_leg)
             .with_dispatch(&dispatch);
@@ -1036,7 +1036,11 @@ impl WalletServer {
         .with_operation(steps.link());
         let client = match primary.get() {
             Ok(client) => client,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            Err(error) => {
+                return Ok(after_identity(
+                    crate::tools::common::endpoint_refusal_result(&error),
+                ));
+            }
         };
         // The resolver refuses the consumer of an authenticated payment without
         // the receipt, so a payment that lacks its sign-in is never signed.
@@ -1076,7 +1080,9 @@ impl WalletServer {
             };
         let created = match created {
             Ok(created) => created,
-            Err(error) => return Ok(audit.creation_failure(&steps, &error, render_error)),
+            Err(error) => {
+                return Ok(audit.creation_failure(&steps, session.is_some(), &error, render_error));
+            }
         };
         Ok(self.finalize_x402_release(
             context,
@@ -1113,12 +1119,12 @@ impl WalletServer {
         render_release_error: impl Fn(
             &stellar_agent_x402::X402Error,
             &'static str,
-            Option<u32>,
+            Option<&SignedRequest>,
         ) -> CallToolResult,
         render_terminal_error: impl Fn(
             &stellar_agent_core::WalletError,
             &'static str,
-            Option<u32>,
+            Option<&SignedRequest>,
         ) -> CallToolResult,
     ) -> CallToolResult {
         use stellar_agent_network::mainnet::authority::MainnetAuthority;
@@ -1126,7 +1132,8 @@ impl WalletServer {
         // Copy the fixed wall-clock send-by bound before moving authorization.
         let send_by_ms = created.send_by_ms;
         let id = created.authorization.id();
-        let transmitted = audit.transmitted_ledger();
+        let request = audit.signed_request(false);
+        let transmitted = request.as_ref();
         let withhold = |failure: ReleaseFailure| {
             let decision = release_decision(failure);
             steps.withheld();
@@ -1202,12 +1209,12 @@ impl WalletServer {
                     stellar_agent_core::error::SubmissionError::RecordUnavailable { .. }
                 )
             ) {
-                return business_error_result(
+                return payment_error_result(
                     error.code(),
                     format!(
-                        "payment withheld {withheld}: the release of the payment could not be confirmed{}",
-                        transmitted_authorization(transmitted),
+                        "payment withheld {withheld}: the release of the payment could not be confirmed"
                     ),
+                    transmitted,
                 );
             }
             return render_terminal_error(&error, withheld, transmitted);
@@ -1806,14 +1813,39 @@ pub(super) fn require_terminal_consumption(
     }
 }
 
-/// Every protected x402 error reply after the transmit gate passes appends this
-/// sentence, which names `signature_expiration_ledger`; before the gate it is
-/// empty.
-///
-/// After the gate the signed authorization goes to the configured RPC in the
-/// re-simulation, and the host accepts it through its signature expiration
-/// ledger whatever the wallet does next. A retry before that ledger can pay
-/// twice, so every error reply after the gate names it.
+/// Adds signed-request advice to payment failures, keeping the authorization's validity notice.
+pub(super) fn payment_error_result(
+    code: &str,
+    message: String,
+    request: Option<&SignedRequest>,
+) -> CallToolResult {
+    let mut envelope =
+        stellar_agent_core::Envelope::err_raw(code, message).after_signed_request(request);
+    if let Some(ledger) = request.and_then(|r| r.ledger)
+        && let Some(error) = &mut envelope.error
+    {
+        error.message.push_str(" A retry could pay twice");
+        error
+            .message
+            .push_str(&transmitted_authorization(Some(ledger)));
+    }
+    super::common::envelope_error_result(&envelope)
+}
+
+/// Some gates already return a complete, redacted MCP error. Keep its code, details and request ID.
+pub(super) fn signed_result(result: CallToolResult, request: &SignedRequest) -> CallToolResult {
+    let Some(envelope) = result
+        .content
+        .first()
+        .and_then(|part| part.as_text())
+        .and_then(|text| serde_json::from_str::<stellar_agent_core::Envelope<()>>(&text.text).ok())
+    else {
+        return result;
+    };
+    super::common::envelope_error_result(&envelope.after_signed_request(Some(request)))
+}
+
+/// Names the ledger only after the signed simulation started.
 pub(super) fn transmitted_authorization(signature_expiration_ledger: Option<u32>) -> String {
     signature_expiration_ledger.map_or_else(String::new, |ledger| {
         format!(
@@ -1826,10 +1858,10 @@ pub(super) fn transmitted_authorization(signature_expiration_ledger: Option<u32>
 /// Renders a payment failure of one tool: the error, where the payment was
 /// withheld, and the ledger of a transmitted authorization.
 type PaymentErrorText =
-    fn(&stellar_agent_x402::X402Error, &'static str, Option<u32>) -> CallToolResult;
+    fn(&stellar_agent_x402::X402Error, &'static str, Option<&SignedRequest>) -> CallToolResult;
 /// The same for a failure of the approval or release record.
 type TerminalErrorText =
-    fn(&stellar_agent_core::WalletError, &'static str, Option<u32>) -> CallToolResult;
+    fn(&stellar_agent_core::WalletError, &'static str, Option<&SignedRequest>) -> CallToolResult;
 
 /// Renders an approval or release record failure after consumption
 /// under the error's own code, with a message that starts with
@@ -1838,7 +1870,7 @@ type TerminalErrorText =
 fn terminal_approval_error<C: CheckedChain>(
     error: &stellar_agent_core::WalletError,
     withheld: &str,
-    transmitted: Option<u32>,
+    transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
     if !C::CHAIN.is_mainnet()
         && error.code()
@@ -1850,39 +1882,36 @@ fn terminal_approval_error<C: CheckedChain>(
             transmitted,
         );
     }
-    business_error_result(
+    payment_error_result(
         error.code(),
         format!(
-            "payment withheld {withheld}: {}{}",
-            error.message(),
-            transmitted_authorization(transmitted),
+            "payment withheld {withheld}: {}",
+            error.signed_request_message()
         ),
+        transmitted,
     )
 }
 
 /// Renders a protected payment failure under its own code, with a message that
 /// starts with "payment withheld" followed by `withheld`, which says where.
 ///
-/// `transmitted` is the signature expiration ledger of an authorization the
-/// transmit gate let through, and the message then ends with
-/// [`transmitted_authorization`]'s sentence.
+/// A posted challenge adds retry advice. A signed simulation also names the
+/// payment authorization's expiration ledger.
 pub(super) fn protected_x402_error<C: CheckedChain>(
     error: &stellar_agent_x402::X402Error,
     withheld: &str,
-    transmitted: Option<u32>,
+    transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
-    let transmitted = transmitted_authorization(transmitted);
     if let stellar_agent_x402::X402Error::MainnetAuthorization(
         stellar_agent_network::mainnet::MainnetAuthorizationError::PolicyDenied(reason),
     ) = error
     {
         let redacted = crate::tools::common::redact_deny_reason(reason);
         let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| reason.code().to_owned());
-        return business_error_result(
+        return payment_error_result(
             reason.wire_code(),
-            format!(
-                "payment withheld {withheld}: policy denied this operation: {detail}{transmitted}"
-            ),
+            format!("payment withheld {withheld}: policy denied this operation: {detail}"),
+            transmitted,
         );
     }
     let network = match error {
@@ -1894,9 +1923,10 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
         }
         _ => "",
     };
-    business_error_result(
+    payment_error_result(
         error.wire_code(),
-        format!("payment withheld {withheld}: {network}{error}{transmitted}"),
+        format!("payment withheld {withheld}: {network}{error}"),
+        transmitted,
     )
 }
 
@@ -2009,9 +2039,8 @@ pub(super) struct X402AuthorizationAudit<'a> {
     request_id: String,
     network: String,
     scheme: String,
-    /// The signature expiration ledger of the authorization the gate let
-    /// through; `None` until the gate passes.
-    transmitted_ledger: Option<u32>,
+    /// The gate provides a handle before the signed RPC starts.
+    transmission: Option<std::sync::Arc<stellar_agent_x402::exact::PaymentTransmission>>,
     decision: PolicyDecision,
     /// The provenance of the governing protected decision, which the
     /// authorized row records; `None` for standard payments.
@@ -2039,7 +2068,7 @@ impl<'a> X402AuthorizationAudit<'a> {
             request_id: uuid::Uuid::new_v4().to_string(),
             network: String::new(),
             scheme: String::new(),
-            transmitted_ledger: None,
+            transmission: None,
             decision: PolicyDecision::Allow,
             provenance: None,
             refusal: None,
@@ -2069,37 +2098,102 @@ impl<'a> X402AuthorizationAudit<'a> {
         self
     }
 
-    /// The signature expiration ledger of the authorization the transmit
-    /// gate let through, which the authorized row records; `None` before the
-    /// gate passed.
-    pub(super) fn transmitted_ledger(&self) -> Option<u32> {
-        self.transmitted_ledger
+    pub(super) fn signed_request(&self, signed_in: bool) -> Option<SignedRequest> {
+        self.transmission
+            .as_ref()
+            .and_then(|sent| sent.request())
+            .or_else(|| signed_in.then(SignedRequest::default))
+    }
+
+    /// Approval and audit gates have their own error codes. For other build
+    /// failures only the authenticated tool uses a single payment error code.
+    pub(super) fn payment_failure(
+        &mut self,
+        error: &stellar_agent_x402::X402Error,
+        approval_refusal: &std::sync::Mutex<Option<CallToolResult>>,
+        signed_in: bool,
+    ) -> CallToolResult {
+        use stellar_agent_x402::X402Error;
+        let refusal = approval_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .or_else(|| self.approval_refusal.take());
+        if let Some(result) = refusal {
+            return if signed_in {
+                signed_result(result, &SignedRequest::default())
+            } else {
+                result
+            };
+        }
+        let sent = self.signed_request(signed_in);
+        let request = sent.as_ref();
+        if let Some(error) = self.refusal.take() {
+            return payment_error_result(
+                error.code(),
+                if signed_in {
+                    error.signed_request_message()
+                } else {
+                    error.message()
+                },
+                request,
+            );
+        }
+        self.record_withheld(X402Failure::CreatePayment(error));
+        let code = match error {
+            X402Error::EndpointIdentity(refusal)
+            | X402Error::CrossCheck(refusal)
+            | X402Error::Readiness(refusal) => {
+                return match request {
+                    Some(request) => payment_error_result(
+                        refusal.code(),
+                        refusal.signed_request_message(),
+                        Some(request),
+                    ),
+                    None => crate::tools::common::endpoint_refusal_result(refusal),
+                };
+            }
+            X402Error::MuxedContractProtocolUnsupported { .. }
+            | X402Error::Deadline
+            | X402Error::Margin => error.wire_code(),
+            _ if signed_in => "x402.payment_build_failed",
+            _ => error.wire_code(),
+        };
+        payment_error_result(code, error.to_string(), request)
     }
 
     pub(super) fn creation_failure(
         &mut self,
         steps: &crate::tools::business_entry::X402Steps<'_>,
+        signed_in: bool,
         error: &stellar_agent_x402::X402Error,
-        render: impl FnOnce(&stellar_agent_x402::X402Error, &'static str, Option<u32>) -> CallToolResult,
+        render: PaymentErrorText,
     ) -> CallToolResult {
         steps.failed(error.wire_code());
         self.record_withheld(X402Failure::CreatePayment(error));
-        let ledger = self.transmitted_ledger();
-        if let Some(result) = steps.refusal_result(ledger) {
+        let request = self.signed_request(signed_in);
+        if let Some(result) = steps.refusal_result(signed_in) {
             return result;
         }
         if let Some(error) = self.refusal.take() {
+            let error = if signed_in {
+                error.after_signed_request(None)
+            } else {
+                error
+            };
             return business_error_result(
                 error.code(),
                 format!("payment withheld at intent transmit gate: {error}"),
             );
         }
-        let withheld = if ledger.is_some() {
+        let withheld = if request.as_ref().is_some_and(|sent| sent.ledger.is_some()) {
             "after intent authorization"
+        } else if signed_in {
+            "before payment transmission"
         } else {
             "before signed transmission"
         };
-        render(error, withheld, ledger)
+        render(error, withheld, request.as_ref())
     }
 
     /// The transmit gate: writes the authorized row, or refuses.
@@ -2108,7 +2202,7 @@ impl<'a> X402AuthorizationAudit<'a> {
     ///
     /// [`stellar_agent_x402::X402Error::TransmitGateRefused`] when the row
     /// or its tip anchor cannot be written. The wallet error that refused is
-    /// kept for [`X402AuthorizationAudit::refusal_result`].
+    /// kept for the payment error response.
     pub(super) fn before_transmit(
         &mut self,
         authorization: &stellar_agent_x402::exact::AuthorizationToTransmit<'_>,
@@ -2154,7 +2248,7 @@ impl<'a> X402AuthorizationAudit<'a> {
                 if self.spend.is_some() {
                     x402_crash_boundary("audit");
                 }
-                self.transmitted_ledger = Some(authorization.signature_expiration_ledger);
+                self.transmission = Some(authorization.transmission.clone());
                 Ok(())
             }
             Err(error) => {
@@ -2191,24 +2285,13 @@ impl<'a> X402AuthorizationAudit<'a> {
         }
     }
 
-    /// The tool result for the gate's own refusal, carrying the wallet error's
-    /// code, or `None` when the gate did not refuse.
-    pub(super) fn refusal_result(&mut self) -> Option<CallToolResult> {
-        if let Some(refusal) = self.approval_refusal.take() {
-            return Some(refusal);
-        }
-        self.refusal
-            .take()
-            .map(|error| business_error_result(error.code(), error.to_string()))
-    }
-
     /// Writes the `x402_authorization_withheld` row for `failure` when the gate
     /// wrote the authorized row.
     ///
     /// The caller returns its primary error unchanged whatever happens here; a
     /// row that cannot be written is logged at `error` with its code.
     pub(super) fn record_withheld(&self, failure: X402Failure<'_>) {
-        let Some(stage) = x402_withheld_stage(self.transmitted_ledger.is_some(), failure) else {
+        let Some(stage) = x402_withheld_stage(self.transmission.is_some(), failure) else {
             return;
         };
         if let Err(error) = emit_value_audit_row_strict(
@@ -2589,23 +2672,45 @@ pub(crate) mod approval_tests {
         let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path(
             &profile.audit_log_path,
         );
-        let (request, ledger) = rows
+        let (request, ledger, authenticated) = rows
             .iter()
             .rev()
             .find_map(|row| match row.event_kind {
                 EventKind::X402PaymentAuthorized {
                     signature_expiration_ledger: Some(ledger),
                     ..
-                } => Some((&row.request_id, ledger)),
+                } => Some((
+                    &row.request_id,
+                    ledger,
+                    row.tool == "stellar_x402_authenticated_payment",
+                )),
                 _ => None,
             })
             .unwrap();
         let message = result["error"]["message"].as_str().unwrap();
-        assert!(
-            message.ends_with(&transmitted_authorization(Some(ledger))),
-            "{result}"
-        );
-        if expected != OperationState::NotSent {
+        if expected == OperationState::NotSent {
+            assert_eq!(
+                message.contains("nothing was sent"),
+                !authenticated,
+                "{result}"
+            );
+            assert_eq!(
+                message.contains("A signed object left"),
+                authenticated,
+                "{result}"
+            );
+            assert!(!message.contains("valid through ledger"), "{result}");
+            assert!(result["error"]["details"].is_null());
+        } else {
+            assert!(
+                message.ends_with(&transmitted_authorization(Some(ledger))),
+                "{result}"
+            );
+            assert_eq!(
+                result["error"]["details"]["signature_expiration_ledger"],
+                ledger
+            );
+            assert!(result["error"]["details"]["envelope_hash"].is_string());
             assert!(!message.contains("nothing was sent"), "{result}");
             assert!(
                 message.contains("the release of the payment could not be confirmed"),
@@ -4555,7 +4660,7 @@ mod tests {
         }
     }
 
-    /// A reply before the transmit gate names no transmitted authorization.
+    /// A reply before the signed RPC names no transmitted authorization.
     /// Every error reply after it, at each stage, ends with the sentence
     /// naming the signature expiration ledger and keeps its code and its
     /// prefix.
@@ -4584,7 +4689,14 @@ mod tests {
         assert!(!before.contains("valid through ledger"), "{before}");
 
         let mut stages = vec![(
-            protected_x402_error::<Mainnet>(&refused, "after intent authorization", Some(1060)),
+            protected_x402_error::<Mainnet>(
+                &refused,
+                "after intent authorization",
+                Some(&SignedRequest {
+                    ledger: Some(1060),
+                    envelope_hash: None,
+                }),
+            ),
             "network.mainnet_authorization_refused",
             "payment withheld after intent authorization: ",
         )];
@@ -4613,7 +4725,14 @@ mod tests {
         ] {
             let withheld_at = release_decision(failure).withheld_at;
             stages.push((
-                protected_x402_error::<Mainnet>(error, withheld_at, Some(1060)),
+                protected_x402_error::<Mainnet>(
+                    error,
+                    withheld_at,
+                    Some(&SignedRequest {
+                        ledger: Some(1060),
+                        envelope_hash: None,
+                    }),
+                ),
                 code,
                 match failure {
                     ReleaseFailure::Encoding => "payment withheld at payload encoding: ",
@@ -4628,7 +4747,10 @@ mod tests {
             terminal_approval_error::<Mainnet>(
                 &terminal,
                 release_decision(ReleaseFailure::TerminalApproval).withheld_at,
-                Some(1060),
+                Some(&SignedRequest {
+                    ledger: Some(1060),
+                    envelope_hash: None,
+                }),
             ),
             "network.mainnet_authorization_refused",
             "payment withheld at terminal approval: ",
@@ -4636,17 +4758,22 @@ mod tests {
         let (_, text) = message(&terminal_approval_error::<Testnet>(
             &terminal,
             release_decision(ReleaseFailure::TerminalApproval).withheld_at,
-            Some(1060),
+            Some(&SignedRequest {
+                ledger: Some(1060),
+                envelope_hash: None,
+            }),
         ));
         assert_eq!(
             text,
             format!(
-                "payment withheld at terminal approval: payment authorization refused{SENTENCE}"
+                "payment withheld at terminal approval: payment authorization refused. {} A retry could pay twice{SENTENCE}",
+                stellar_agent_core::error::signed_retry(Some(1060))
             )
         );
         for (result, expected_code, prefix) in &stages {
             let (code, text) = message(result);
             assert_eq!(code, *expected_code, "{text}");
+            assert!(!text.contains("nothing was sent"), "{text}");
             assert!(text.starts_with(prefix), "{text}");
             assert!(text.ends_with(SENTENCE), "{text}");
         }

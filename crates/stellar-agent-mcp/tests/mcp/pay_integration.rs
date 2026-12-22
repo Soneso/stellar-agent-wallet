@@ -4706,9 +4706,10 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     assert_eq!(json["error"]["code"], "submission.tx_timeout");
     let message = json["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.ends_with(
-            "; its outcome is unknown: settle it by its transaction hash and do not resubmit"
-        ),
+        message.ends_with(&format!(
+            "; its outcome is unknown: settle it by its transaction hash and do not resubmit. {}",
+            stellar_agent_core::error::signed_retry(None)
+        )),
         "the agent-facing message names the recovery: {json}"
     );
     assert_eq!(

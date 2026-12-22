@@ -803,7 +803,8 @@ On the authorized mainnet path, an anchor that still does not cover the
 pending row refuses with `network.mainnet_authorization_refused`, and the
 closing row carries that code.
 A resend that the reservation's duplicate check refuses after its row leaves
-that row open for the original submission's settlement. Nothing is sent.
+that row open for the original submission's settlement. The refusal prevents
+a new transaction send. A signed simulation can precede the refusal.
 On standard testnet, an x402 refusal keeps the admitted spend. For mainnet x402 payments, an anchor
 refusal follows the signature and precedes intent consumption, so the claimed
 intent keeps its capacity reserved until consumption records the debit or expiry converts the claim to spend.

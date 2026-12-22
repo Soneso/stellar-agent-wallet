@@ -863,11 +863,12 @@ On the ordinary path, the tool prepares the cross-check witness before the signe
 The checked Soroban library retains an oracle ledger observation below threshold and returns `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
-That ledger bounds the signed authorization's validity. Every mainnet x402 error reply after the transmit gate passes appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
+That ledger bounds the signed authorization's validity. After the signed simulation starts, each mainnet x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
 A failure to consume a pending approval after child consumption uses `terminal_approval`.
 The withheld row is best-effort. The wallet logs a write failure at `error`.
 
-On mainnet, a failed exposure write leaves the signed request in the wallet.
+On mainnet, a failed exposure write leaves the payment authorization in the wallet.
+The authenticated tool has already posted its signed sign-in challenge.
 The wallet tries to record `not_sent` and reports `response_processing` in the withheld row.
 After exposure a failure normally leaves `sent_outcome_unknown`.
 The wallet must confirm `payload_released` before returning a signature.
@@ -1441,7 +1442,7 @@ An exposed intent requires a recorder before these checks.
 9. `sendTransaction`, then poll `getTransaction`.
 
 The reads in steps 5 and 6 share `PRE_SEND_BUDGET` (30 s) from the first read's start, clipped by an earlier send-by instant.
-A read that exhausts that budget refuses with `network.pre_send_timeout`, whose message names the read; nothing is sent.
+A read that exhausts that budget refuses with `network.pre_send_timeout`, whose message names the read. A signed simulation may already have reached the endpoint.
 On authorized submission, an earlier signed send-by deadline ends the budget with `network.mainnet_authorization_refused`.
 The caller's timeout starts after recording and bounds the send and confirmation poll in step 9.
 
@@ -2265,7 +2266,7 @@ A standalone identity check, the one a command or tool runs before its first rea
 
 Without `mainnet-write`, the four classic MCP prepares, their commits, and both x402 payment tools refuse a mainnet profile at entry, before any endpoint request. Otherwise, each classic MCP prepare shares one 30-second deadline between its probe, readiness check, and source-account reads with sequence catch-up. Payment starts it at call entry; create-account, claim, and trustline start it just before the probe. Payment's destination and memo reads, claim's balance-entry and separate trustline reads, trustline's issuer read, and every prepare's fee selection are outside that deadline. Trustline's requested source trustline shares the source-account deadline. Each classic commit runs its entry identity probe before operation lookup under a fixed 30-second budget; after operation lookup, entry operational readiness and the source-account read with sequence catch-up (including `stellar_trustline_commit`'s requested trustline) share that same 30-second entry deadline on both supplied-envelope and canonical routes, while other ancillary reads are outside it. Mainnet classic commits also enforce a fresh readiness check immediately before signing, followed by post-mint oracle observation bounded to `min(2 s, remaining_authority / 2)`. Testnet classic commits run neither, so their last readiness check is the entry check after operation lookup. Both x402 tools thread one lazily started early 30-second readiness deadline through W-payee eligibility, payer preparation, and execution entry. On mainnet, a matching `balance_floor` rule for a payee other than W runs payer preparation first, so the payment's first request is `getHealth`, not `getNetwork`. Library preparation (identity, readiness, unsigned simulation, witness, later readiness, and pre-mint headroom read) ends at the earlier of 30 seconds after its start and the deadline the tool passes, independent of `submit_timeout_seconds`; mainnet `stellar_x402_create_payment` passes the shared early deadline. On testnet and mainnet, a matched classic balance-floor rule gets its own deadline for readiness and its observed operating-account read. There is no single timer for all work before signing, and ancillary reads are not all timed.
 
-Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before any send. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
+Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before transaction submission. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
 
 The wallet has no automatic failover: the secondary and oracle endpoints verify reads and never send a transaction. It has no circuit breaker either, because the CLI runs one command per process.
 
@@ -2814,10 +2815,10 @@ the first and last eight characters.
 A live consumed testnet approval, an approval held by a submission receipt, or a
 mainnet proof of another operation reports `policy.approval_consumed`. A
 repeated mainnet proof of a completed payment reports `policy.approval_required`.
-Consumption followed by a pre-send recording failure consumes the durable
-approval record and ends the operation unsent. A retry under the same
-`business_id` returns that stored outcome; a retry under another `business_id`
-refuses with `policy.approval_required`.
+If recording fails after authorization consumption, the wallet keeps the
+receipt and reports an unknown outcome. The same `business_id` returns the
+stored outcome. Reusing the approval under another `business_id` returns
+`policy.approval_consumed`. Check the receipt before retrying.
 `submission.record_unavailable` retains its own meaning. Existing ownership of
 signed bytes refuses with `submission.tx_already_submitted`.
 Authorization operations share `stellar_agent_network::clock::now_ms`. Clock failure reports
@@ -3083,6 +3084,8 @@ Without an `ExposedIntent` or a signing claim, a refusal before any send ends th
 `not_sent`, with its code and a `proved_unspent` release row.
 After a signing claim, `not_sent` neither classifies the authorization unused nor releases its pair.
 The consumption's durable exposure record alone does not establish a send.
+It rules out a new `not_sent` transition. A failed receipt mark or a missed first send deadline leaves the attempt in `sent_outcome_unknown`.
+Existing closed attempts keep their outcome.
 A crash after receipt and exposure persistence while still `sending` recovers through `sent_outcome_unknown`, keeping pair ownership and budget holds until checked finality.
 A send or a recorder-marked exposed intent ends as `sent_outcome_unknown`
 with its transaction hash. Only recovery settles what the network did. An x402
