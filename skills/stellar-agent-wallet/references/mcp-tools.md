@@ -1144,6 +1144,10 @@ decimal strings, not JSON numbers.
 | `stellar_sep43_sign_message` | Sign an arbitrary UTF-8 message via `SHA-256("Stellar Signed Message:\n" + message)` then ed25519; return `signedMessage` (base64) and `signerAddress`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
 | `stellar_sep43_sign_and_submit_transaction` | Sign a `TransactionEnvelope` XDR, submit, poll until confirmed; return `signedTxXdr`, `txHash`, `status`. | Signs and submits; policy gate. Each payment decided by its payment tool's rule and charged before signing; another source's operations count only when its signer set lists the wallet key; the pending row carries the allowed legs. Approval: first call returns `approval`; the attested repeat submits and spends it. |
 
+The transaction and auth-entry tools refuse a mainnet profile with
+`network.mainnet_write_forbidden` and a protected testnet profile with
+`profile.protected_writes_unavailable` before anything else.
+
 Both transaction tools decide every payment, path payment, claimant, account
 creation, trustline, claim and wallet-authorized token transfer under the rule
 of its payment tool, with the signed asset, amount, recipient and memo. Offers,
@@ -1151,10 +1155,8 @@ pool deposits, sponsorship, wallet clawbacks and contract calls the wallet
 cannot value need `allow_opaque_signing = true` on the tool's own rule. Account
 merges and signer or threshold changes always refuse with
 `policy.deny.unsizable_value_effect`. A wallet-paid fee passes the classic
-per-operation cap, and protected profiles require a signed cap even for wide fees.
-A resource transaction's full fee passes the contract transfer fee cap: standard
-testnet defaults to 1,000,000 stroops without a signed cap, and protected profiles
-refuse with `validation.contract_transfer_fee_cap_required`. A larger fee
+per-operation cap. A resource transaction's full fee passes the contract
+transfer fee cap, 1,000,000 stroops without a signed cap. A larger fee
 refuses with `validation.contract_transfer_fee_exceeded`. The usage is charged before the signer loads and stays
 charged through a signer, signing or send failure; each sign-only call charges
 again.
@@ -1182,8 +1184,10 @@ Arguments:
   `approve`, `burn` or `burn_from` the signing account authorizes is a payment
   of the contract asset under the `stellar_pay_commit` rule, without a memo.
   Another call in the tree needs `allow_opaque_signing = true` on the tool's
-  rule. A profile signer that is not a G-strkey refuses with
-  `policy.engine_required`.
+  rule. The address forms of the preimage are checked before the policy, the
+  rest of the preimage after it. A profile signer that is not a G-strkey
+  refuses with `sep43.invalid_address` only when the call gives an `address`,
+  and with `policy.engine_required` without one.
 - `stellar_sep43_sign_message`: required `chain_id`, required `message` (UTF-8
   string); optional `network_passphrase`, optional `address`.
 

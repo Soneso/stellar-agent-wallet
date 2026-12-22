@@ -380,6 +380,7 @@ Setup and policy cannot admit excluded signing surfaces.
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
+| `sep43.protected_signing_forbidden` | The SEP-43 library transaction and auth-entry methods refuse a protected testnet profile. |
 | `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound checked Testnet or Mainnet authority. Public SEP-43 tools are excluded on mainnet, and protected testnet writes remain unavailable. |
 | `sep45.mainnet_signing_forbidden` | SEP-45 refuses mainnet signing in either build. |
 | `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse mainnet. |
@@ -847,7 +848,7 @@ the signed policy names the asset, so the operator signs it there. Retry after a
 | `fees.percentile_exceeds_cap` | Fee exceeds cap. | Follow the remedy below. |
 | `validation.mainnet_fee_cap_required` | Protected classic fee cap missing. | Operator sets the signed cap. |
 | `validation.fee_total_overflow` | Pool fee overflows. | Lower the profile fee. |
-| `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. Without a signed cap on standard testnet, the bound is 1,000,000 stroops; protected profiles require a signed cap. | Prepare the transaction again with a lower fee. |
+| `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. Without a signed cap, the bound is 1,000,000 stroops. | Prepare the transaction again with a lower fee. |
 
 ## Memo codes
 
@@ -868,7 +869,7 @@ operator decision.
 
 `validation.mainnet_fee_cap_required` means a protected action lacks its required
 classic fee cap. Nothing was sent. This is not agent-recoverable. On protected
-profiles, write, commit, and SEP-43 checks require a signed cap even when the
+profiles, write and commit checks require a signed cap even when the
 profile sets one. When both exist, the smaller value governs, and a higher
 profile cap warns. Unsigned MCP preparation checks the stored cap when no signed
 policy is loaded, and the resolver independently reevaluates the signed cap.

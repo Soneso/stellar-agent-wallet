@@ -62,6 +62,7 @@ landed = [
   "rule-proposal-install",
   "rule-read-source",
   "sep43-checked-soroban-signing",
+  "sep43-supplied-envelope-workflow",
   "sep10-checked-sessions",
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
@@ -1169,24 +1170,29 @@ reason = "read_balances constructs its read client through build_read_client aft
 key = "sep43-transaction-signing"
 summary = "SEP-43 transaction signing beside staged classic signing."
 owner = "sep43-supplied-envelope-workflow"
-deletes = "claim-cli-staged-composition"
+deletes = "sep43-supplied-envelope-workflow"
 kind = "remove"
 spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_transaction.rs:1-384"]
 symbols = []
-scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_transaction.rs"]
+scope = ["crates/stellar-agent-mcp/src/tools/sep43_effects.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_auth_entry.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_transaction.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs"]
+single = "sep43_sign_supplied"
+retain = ["fn stellar_sep43_sign_transaction", "fn stellar_sep43_sign_auth_entry"]
+delegates_to = "sep43_sign_supplied"
+sequences = [["sep43_admit", "load_sep43_module"]]
 reason = "Supplied-envelope authority remains an explicit artifact kind."
-pending_expansion = "Unresolved: the local policy, audit and signer orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
 
 [[donor]]
 key = "sep43-sign-and-submit"
 summary = "SEP-43 sign-and-submit."
 owner = "sep43-supplied-envelope-workflow"
-deletes = "claim-cli-staged-composition"
+deletes = "sep43-supplied-envelope-workflow"
 kind = "remove"
 spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs:1-684"]
 symbols = []
 scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs"]
-pending_expansion = "Unresolved: the local recorder, sign and send orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+retain = ["fn stellar_sep43_sign_and_submit_transaction"]
+delegates_to = "sep43_sign_supplied"
+absent = ["StellarRpcClient :: new", "load_sep43_module", "dispatch_gate"]
 
 [[donor]]
 key = "audit-acquisition"

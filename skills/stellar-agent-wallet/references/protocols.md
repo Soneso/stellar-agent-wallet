@@ -142,12 +142,13 @@ SEP-43 wire codes (`error.code` under the standard envelope, from `Sep43Error::w
 | `sep43.invalid_xdr`, `sep43.invalid_address`, `sep43.invalid_network_passphrase`, `sep43.missing_address`, `sep43.malformed_auth_entry`, `sep43.invalid_message` | Client-invalid request |
 | `sep43.user_rejected` | User rejected |
 | `sep43.mainnet_signing_forbidden` | Ordinary library signing path refused mainnet |
+| `sep43.protected_signing_forbidden` | Library `signTransaction` or `signAuthEntry` refused a protected testnet profile |
 | `sep43.mainnet_authorization_refused` | Authorized library signing path refused a checked Testnet or Mainnet authorization |
 
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.
 
-Every SEP-43 signing tool, the sign-and-submit tool included, refuses a mainnet profile before any key access. This structural refusal carries the canonical `network.mainnet_write_forbidden` code shared with every other signing surface, not a `sep43.*` code.
+Every SEP-43 signing tool, the sign-and-submit tool included, refuses a mainnet profile before any key access. This structural refusal carries the canonical `network.mainnet_write_forbidden` code shared with every other signing surface, not a `sep43.*` code. The transaction and auth-entry tools refuse a protected testnet profile at the same point with `profile.protected_writes_unavailable`.
 
 `sign_message` refusals before key load (an overlaid or out-of-scope signer, an unusable signer binding, or an unavailable audit writer) carry `profile.*`, `auth.*`, and `audit.*` codes, not `sep43.*` codes. An enrolled-signer mismatch at key load also keeps its `auth.*` code.
 

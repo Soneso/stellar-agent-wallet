@@ -880,7 +880,7 @@ the check's time counts toward that expiry.
 
 The classic prepare tools check the per-operation fee against the effective
 signed/profile `classic_max_fee_per_op_stroops`. On protected profiles, commit
-and SEP-43 checks require a signed cap even when the profile sets one, using
+checks require a signed cap even when the profile sets one, using
 the smaller value when both exist. Unsigned preparation checks the stored cap
 when no signed policy is loaded, and standard profiles keep stored-only or
 absent fallback. A higher profile value warns. The enabled-policy
@@ -1523,8 +1523,12 @@ is carried inside `data` on success. Protocol failures carry a `sep43.*` wire
 code derived from the SEP-43 error taxonomy (e.g.
 `sep43.wallet_unlock_failed`, `sep43.invalid_network_passphrase`); the
 structural mainnet refusal shares the canonical `network.mainnet_write_forbidden`
-code used by wallet entry guards. Ordinary library signing uses
-`sep43.mainnet_signing_forbidden` on mainnet. Authorized library signing uses
+code used by wallet entry guards, and the transaction and auth-entry tools
+refuse a protected testnet profile with
+`profile.protected_writes_unavailable`. Ordinary library signing uses
+`sep43.mainnet_signing_forbidden` on mainnet, and its transaction and
+auth-entry methods use `sep43.protected_signing_forbidden` on a protected
+testnet profile. Authorized library signing uses
 `sep43.mainnet_authorization_refused` when a check of its authorization fails,
 except `sep43.invalid_address` for a type 10 entry bound to another address.
 A policy `RequireApproval` verdict that a tool cannot carry to an approval
@@ -1538,8 +1542,11 @@ SEP-53 and x402 use the same standard envelope for every business error.
 #### SEP-43 transaction effects
 
 After the tool's own rule allows, both transaction tools decode what the
-signature authorizes. The order is: mainnet refusal, address forms, own rule,
-effects decision, audit pre-flight, admission, signer, signature.
+signature authorizes. The order is: protected-profile refusal, address forms,
+own rule, caller `address`, caller `network_passphrase`, effects decision, RPC
+client of a submission, audit pre-flight, admission, signer, signature. A
+wrong caller value charges nothing. An `address` that is not the signer names
+the signer account only when that account is a G-strkey.
 
 - Each payment, path payment, claimable-balance claimant, account creation,
   trustline, claim and wallet-authorized token transfer is decided by the rule
@@ -1570,13 +1577,9 @@ effects decision, audit pre-flight, admission, signer, signature.
   `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does, so
   that memo refuses both.
 - A fee the wallet account pays passes the classic per-operation cap, rounded
-  up. Protected profiles require a signed classic cap even for wide fees,
-  refusing with `validation.mainnet_fee_cap_required` when absent. A transaction
-  with a resource fee also passes its full total through the contract transfer
-  fee cap. Without a signed cap, standard testnet bounds the total at
-  1,000,000 stroops; protected profiles refuse with
-  `validation.contract_transfer_fee_cap_required`. A larger total refuses with
-  `validation.contract_transfer_fee_exceeded`.
+  up. A transaction with a resource fee also passes its full total through the
+  contract transfer fee cap, 1,000,000 stroops without a signed cap. A larger
+  total refuses with `validation.contract_transfer_fee_exceeded`.
 - A transaction with a payment reads the wallet account and each recipient
   account over RPC. Each muxed recipient is read once per call at its base
   account.
@@ -1620,17 +1623,25 @@ later tombstone failure still leaves the approval spent. Its
 #### SEP-43 auth-entry effects
 
 After the tool's own rule allows, `stellar_sep43_sign_auth_entry` decides the
-invocation tree of the preimage. The order is: mainnet refusal, address forms,
-own rule, preimage checks, effects decision, audit pre-flight, admission,
-signer, signature.
+invocation tree of the preimage. The order is: protected-profile refusal,
+address forms, own rule, caller `address`, caller `network_passphrase`,
+approval refusal, preimage checks, effects decision, audit pre-flight,
+admission, signer, signature.
 
-- The preimage passes the signing checks for the profile signer's G-key before
-  any read: base64 and bounded XDR (`sep43.invalid_xdr`), envelope type 9 or
-  10 (`sep43.malformed_auth_entry`), the profile network
-  (`sep43.invalid_network_passphrase`), a type 10 binding to that account
-  (`sep43.invalid_address`), and a caller `address` that is not that G-key
-  (`sep43.invalid_address`). A profile signer that is not a G-strkey refuses
-  with `policy.engine_required`, since the debited account is unknown.
+- A caller `address` that is not the profile signer answers first
+  (`sep43.invalid_address`), then a wrong caller `network_passphrase`
+  (`sep43.invalid_network_passphrase`), also for a malformed or foreign
+  preimage.
+- The address forms of the preimage are checked before the policy
+  (`sep43.invalid_xdr`). The rest of the preimage is checked after it, for the
+  profile signer's G-key and before any account read: base64 and bounded XDR
+  (`sep43.invalid_xdr`), envelope type 9 or 10 (`sep43.malformed_auth_entry`),
+  the profile network (`sep43.invalid_network_passphrase`) and a type 10
+  binding to that account (`sep43.invalid_address`).
+- A profile signer account that is not a G-strkey refuses with
+  `sep43.invalid_address` only when the caller gives an `address`. Without one
+  it refuses with `policy.engine_required`, since the debited account is
+  unknown.
 - Each `transfer`, `transfer_from`, `approve` and `burn` or `burn_from` call
   the signer's account authorizes, at any depth, is a payment of the contract
   asset decided by the `stellar_pay_commit` rule. Each decision uses the signed

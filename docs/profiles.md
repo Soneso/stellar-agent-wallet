@@ -431,7 +431,7 @@ up per operation, against the cap.
 The cap applies to the resolved auto-selected, explicit, profile, or command
 fee, or the decoded envelope fee. A fee equal to the cap passes. A fee above
 it refuses with `fees.percentile_exceeds_cap`, naming the fee's source.
-Protected profiles require a signed classic fee cap for write, commit, and SEP-43 checks even when the profile sets one.
+Protected profiles require a signed classic fee cap for write and commit checks even when the profile sets one.
 When both exist, the smaller value governs, and a higher profile value warns.
 Unsigned MCP preparation requires the profile cap when no signed policy is loaded, and standard profiles keep stored-only or absent fallback.
 The enabled-policy minimum requires the signed cap, and the resolver checks it independently when authorizing the action.
@@ -726,11 +726,10 @@ A standard testnet environment overlay of the role's URL keeps the credential, b
 
 These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats --profile`.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
-The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads.
+The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 The cross-check witness sends the oracle credential.
 `balances` takes `--rpc-url` without a profile and sends none.
 The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account, DeFi, and MPP commands and tools send none either.
-`stellar_sep43_sign_and_submit_transaction` sends no credential with its submission.
 
 A missing entry reports `auth.keyring_not_found`.
 A stored value that is empty, longer than 1024 bytes, or holds a control character reports `network.rpc_credential_refused`.

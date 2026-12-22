@@ -23,6 +23,19 @@ use stellar_agent_network::signing::Signer;
 use crate::address::validate_strkey;
 use crate::error::Sep43Error;
 
+/// Refuses a profile whose protections are mainnet-equivalent, before the
+/// signer is asked for its key.
+///
+/// # Errors
+///
+/// [`Sep43Error::ProtectedSigningForbidden`] for a protected profile.
+fn refuse_protected(profile: &Profile) -> Result<(), Sep43Error> {
+    if profile.protection_requirements().is_protected() {
+        return Err(Sep43Error::ProtectedSigningForbidden);
+    }
+    Ok(())
+}
+
 /// Validates the optional caller `address`, then fetches the signing key and
 /// returns it with its G-strkey.
 ///
@@ -280,6 +293,34 @@ mod tests {
     use stellar_agent_network::signing::SoftwareSigningKey;
 
     use super::*;
+
+    /// A mainnet and a protected testnet profile, each with the error
+    /// variant a signing dispatch refuses it with and its wire code.
+    pub(super) fn refused_profiles() -> [(Profile, Sep43Error, &'static str); 2] {
+        [
+            (
+                Profile::builder_mainnet(
+                    "https://rpc.example",
+                    "svc",
+                    "acct",
+                    "nonce-svc",
+                    "nonce-acct",
+                )
+                .build(),
+                Sep43Error::MainnetSigningForbidden {
+                    detail: String::new(),
+                },
+                "sep43.mainnet_signing_forbidden",
+            ),
+            (
+                Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct")
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                    .build(),
+                Sep43Error::ProtectedSigningForbidden,
+                "sep43.protected_signing_forbidden",
+            ),
+        ]
+    }
 
     fn test_module() -> StellarAgentModule {
         // Account is empty so that get_address returns MissingAddress.
