@@ -156,8 +156,8 @@ See the [payment flow](../architecture.md#one-agent-payment-end-to-end) for the 
 It shares receipt claiming, pending append, accounting completion, submitted marking and refusal dispatch.
 Named accounting actions preserve reservation ownership and checked grant consumption.
 Only the authorized adapter returns a consumption proof, after completion.
-Both surfaces prepare one `PreparedRecorder` before the mint. Its `bind_authorized` attaches the minted window entries, the operation attempt and the ledger observation, and cannot fail.
-Both surfaces sign and submit through `sign_and_submit_authorized`. It first refuses a recorder or context of another authorization, without signing or cleanup. Before the pre-send hook, a refusal invalidates the authorization and then ends the attempt; inside the hook the recorder ends the attempt, and the invalidation follows.
+Both surfaces prepare one `PreparedRecorder` before the mint. Its `bind_authorized` takes the minted window entries and the operation attempt from the authorization, attaches the ledger observation, and cannot fail.
+Both surfaces sign and submit through `sign_and_submit_authorized`. It first refuses a recorder or context of another authorization, without signing or cleanup. The recorder's own pre-send hook refuses the grant of another authorization before any effect, so it ends no attempt and releases no spend. Before the pre-send hook, a refusal invalidates the authorization and then ends the attempt; inside the hook the recorder ends the attempt, and the invalidation follows.
 The forwarding recorders preserve exposed outcome translation and the authorized entry mark.
 
 Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and triggers stage-specific cleanup or exposure retention. Cleanup is best effort; failures are logged.

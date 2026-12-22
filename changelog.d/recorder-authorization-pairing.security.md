@@ -1,0 +1,1 @@
+- The wallet's submission recorder refuses a grant of another authorization before any effect, so a mispaired library call can no longer end a sent attempt as never sent or free its spend.

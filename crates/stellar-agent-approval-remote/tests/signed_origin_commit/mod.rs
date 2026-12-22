@@ -406,6 +406,7 @@ pub(super) async fn commit(f: &Fixture) {
             authority::MainnetAuthority,
             resolve::{TxSignRequest, resolve_tx_sign},
         },
+        operation_entry::{begin_classic_attempt, next_attempt_link},
         policy_state::PersistedWindowStore,
         signing::envelope_signing::attach_signature_authorized,
         submission_record::{ApprovalTombstone, WalletSubmissionRecorder},
@@ -500,13 +501,13 @@ pub(super) async fn commit(f: &Fixture) {
     let writer = audit.writer().clone();
     // Every approval mint names its durable record: the producer opens it
     // for the payment's operation and the consent step commits the consent.
-    let link = {
+    let handle = {
         use stellar_agent_network::operation_entry::{
             commit_consent, consent_completion, pending_approval_facts, unsigned_envelope_sha256,
         };
         use stellar_agent_network::policy_state::{
             ApprovalRecorder, BusinessId, ConsentRow, IntentSlot, OpenOutcome, OpenRequest,
-            OperationKind, OperationLink, OperationRecorder, OperationTool,
+            OperationKind, OperationRecorder, OperationTool,
         };
         let subject = stellar_agent_core::approval::mainnet_consent_subject(
             &entry,
@@ -561,10 +562,7 @@ pub(super) async fn commit(f: &Fixture) {
         drop(store);
         drop(admission);
         commit_consent(&window, profile, &completion).unwrap();
-        OperationLink {
-            operation_id: handle.id(),
-            attempt_index: 1,
-        }
+        handle
     };
     let decision = payment_decision(current.policy(), profile, unsigned);
     let authorization = resolve_tx_sign(TxSignRequest {
@@ -580,11 +578,20 @@ pub(super) async fn commit(f: &Fixture) {
         authority: &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
         audit,
         store: &window,
-        operation: Some(link),
+        operation: Some(next_attempt_link(&handle)),
         restriction: None,
         sac_payment_context: None,
     })
     .await
+    .unwrap();
+    begin_classic_attempt(
+        &window,
+        profile,
+        &writer,
+        "signed-origin-commit",
+        &handle,
+        unsigned,
+    )
     .unwrap();
     let signed = attach_signature_authorized(
         unsigned,

@@ -1441,21 +1441,20 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         self.header.claim()
     }
 
-    /// Requires `recorder` and `context` to belong to this authorization: its
-    /// id, its operation attempt or the absence of one, its claim store, its
-    /// profile, and the protections it was minted under.
+    /// Requires `recorder` to belong to this authorization: its id when the
+    /// recorder is bound to one, its operation attempt or the absence of one,
+    /// its claim store, its profile, and the protections it was minted under.
     ///
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub(crate) fn check_submission(
+    pub(crate) fn check_recorder(
         &self,
         recorder: &crate::WalletSubmissionRecorder<'_>,
-        context: &CheckedWriteContext<C>,
     ) -> Result<(), MainnetAuthorizationError> {
         let header = &self.header;
         require(
-            recorder.authorization == Some(header.id),
+            recorder.authorization.is_none_or(|id| id == header.id),
             P::BindingMismatch,
         )?;
         require(
@@ -1469,11 +1468,29 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         )?;
         header.check_store(&recorder.window)?;
         header.check_profile(&recorder.profile_name)?;
-        header.check_profile(context.profile_name())?;
-        let protections = header.claim.profile.protection_requirements();
         require(
-            recorder.profile.protection_requirements() == protections
-                && context.profile().protection_requirements() == protections,
+            recorder.profile.protection_requirements()
+                == header.claim.profile.protection_requirements(),
+            P::ProfileMismatch,
+        )
+    }
+
+    /// Requires `recorder`, as [`Self::check_recorder`] does, and `context` to
+    /// belong to this authorization.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub(crate) fn check_submission(
+        &self,
+        recorder: &crate::WalletSubmissionRecorder<'_>,
+        context: &CheckedWriteContext<C>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.check_recorder(recorder)?;
+        self.header.check_profile(context.profile_name())?;
+        require(
+            context.profile().protection_requirements()
+                == self.header.claim.profile.protection_requirements(),
             P::ProfileMismatch,
         )
     }

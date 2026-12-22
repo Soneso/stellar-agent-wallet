@@ -41,10 +41,10 @@ use crate::signing::envelope_signing::attach_signature_authorized;
 use crate::submission_record::repair_approval_consumption;
 use crate::{
     ApprovalTombstone, AuditWriterHandle, CheckedChain, IntentBinding, IntentProof,
-    MainnetSubmitGrant, MainnetWriteContext, NetworkContext, OperationAttempt, SequenceFloorHook,
-    SignedIntentPlan, Signer, StellarRpcClient, SubmissionIntent, SubmissionOutcome,
-    SubmissionRecorder, SubmissionResult, SubmissionSignerKind, WalletSubmissionRecorder,
-    envelope_hash_hex, submit_authorized_transaction_and_wait,
+    MainnetSubmitGrant, MainnetWriteContext, NetworkContext, SequenceFloorHook, SignedIntentPlan,
+    Signer, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    SubmissionResult, SubmissionSignerKind, WalletSubmissionRecorder, envelope_hash_hex,
+    submit_authorized_transaction_and_wait,
 };
 
 /// Opens the submission receipt store for a profile.
@@ -103,9 +103,6 @@ pub struct RecorderInputs<'a> {
     /// The mainnet policy provenance the pending row records, when the
     /// submission proceeds under a mainnet decision.
     pub provenance: Option<MainnetProvenance>,
-    /// The operation attempt the submission sends, opened before the
-    /// signature; `None` for a submission without an operation record.
-    pub operation: Option<OperationAttempt>,
     /// The independently observed lower bound before exposure.
     pub pre_exposure_ledger: Option<u32>,
     /// The primary readiness observation persisted by the recorder.
@@ -141,7 +138,6 @@ pub fn assemble_recorder(
     let recorder = attach_submission(
         recorder,
         inputs.provenance,
-        inputs.operation,
         SubmissionObservation {
             pre_exposure_ledger: inputs.pre_exposure_ledger,
             observation: inputs.observation,
@@ -153,19 +149,17 @@ pub fn assemble_recorder(
     }
 }
 
-/// Attaches the policy provenance, operation attempt and ledger observation
-/// that a sized and an authorized recorder both carry.
+/// Attaches the policy provenance and ledger observation that a sized and an
+/// authorized recorder both carry.
 fn attach_submission(
     recorder: WalletSubmissionRecorder<'_>,
     provenance: Option<MainnetProvenance>,
-    operation: Option<OperationAttempt>,
     observation: SubmissionObservation,
 ) -> WalletSubmissionRecorder<'_> {
     match provenance {
         Some(provenance) => recorder.with_provenance(provenance),
         None => recorder,
     }
-    .with_operation(operation)
     .with_pre_exposure_ledger(observation.pre_exposure_ledger)
     .with_observation(observation.observation)
 }
@@ -215,17 +209,16 @@ pub struct PreparedRecorder<'a> {
 
 impl<'a> PreparedRecorder<'a> {
     /// Binds the prepared facts to the minted `authorization`, whose window
-    /// entries the recorder takes, and to the attempt and ledger observation
-    /// that exist only after the mint.
+    /// entries and operation attempt the recorder takes, and to the ledger
+    /// observation that exists only after the mint.
     ///
     /// The prepared profile must be the one the authorization was minted
-    /// under, which [`sign_and_submit_authorized`] checks: without an
-    /// operation, the consumption does not compare the protection settings.
+    /// under, which [`sign_and_submit_authorized`] and the recorder's
+    /// authorized pre-send hook check.
     #[must_use]
     pub fn bind_authorized<C: CheckedChain>(
         self,
         authorization: &Authorization<C, Transaction>,
-        operation: Option<OperationAttempt>,
         observation: SubmissionObservation,
     ) -> StageMarkedRecorder<'a> {
         let recorder = WalletSubmissionRecorder::new_authorized(
@@ -247,12 +240,7 @@ impl<'a> PreparedRecorder<'a> {
         .with_approval(self.tombstone)
         .with_sequence_floor(self.sequence_floor)
         .with_deferred_approval(self.deferred_approval);
-        StageMarkedRecorder::new(attach_submission(
-            recorder,
-            self.provenance,
-            operation,
-            observation,
-        ))
+        StageMarkedRecorder::new(attach_submission(recorder, self.provenance, observation))
     }
 }
 
@@ -267,7 +255,7 @@ pub struct StageMarkedRecorder<'a> {
 
 impl<'a> StageMarkedRecorder<'a> {
     /// Wraps a recorder with an unset authorized pre-send mark.
-    pub fn new(inner: WalletSubmissionRecorder<'a>) -> Self {
+    pub(crate) fn new(inner: WalletSubmissionRecorder<'a>) -> Self {
         Self {
             inner,
             pre_send_entered: AtomicBool::new(false),
@@ -284,6 +272,11 @@ impl<'a> StageMarkedRecorder<'a> {
     /// code `code` that came before the authorized pre-send hook: a signer,
     /// attach or submit refusal. Inside the hook the recorder ends the
     /// attempt itself.
+    ///
+    /// The mark belongs to this recorder. A second recorder of the same
+    /// authorization does not see that the first one has sent: ending the
+    /// attempt through it releases the native reservation of a transaction
+    /// that can still apply.
     pub fn end_refused_attempt(&self, code: &str) {
         if !self.pre_send_entered() {
             self.inner.end_unsent_attempt(code);

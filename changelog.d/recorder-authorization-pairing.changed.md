@@ -1,0 +1,1 @@
+- `PreparedRecorder::bind_authorized` and `WalletSubmissionRecorder::new_authorized` take the operation attempt from the authorization. `RecorderInputs::operation` is removed. `WalletSubmissionRecorder::with_operation`, `StageMarkedRecorder::new`, `end_operation_attempt` and `AttemptEnd` are no longer public.

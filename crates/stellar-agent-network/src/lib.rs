@@ -153,8 +153,8 @@ pub use signed_intent::{
     SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind,
 };
 pub use submission_record::{
-    ApprovalTombstone, AttemptEnd, AuditWriterHandle, OperationAttempt, SubmissionIntent,
-    SubmissionOutcome, SubmissionRecorder, WalletSubmissionRecorder, end_operation_attempt,
+    ApprovalTombstone, AuditWriterHandle, OperationAttempt, SubmissionIntent, SubmissionOutcome,
+    SubmissionRecorder, WalletSubmissionRecorder,
 };
 pub use submit::{
     MainnetSubmitGrant, PRE_SEND_BUDGET, PreSendBudget, PreSendStage, RecorderSubmitGrant,
