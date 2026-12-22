@@ -1,0 +1,1 @@
+- Use the stored fee for cap, policy and balance checks when resuming an MCP payment, including toolset payments. Check the winning fee before issuing approval or a nonce.

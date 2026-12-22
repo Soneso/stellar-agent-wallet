@@ -657,13 +657,14 @@ pub(super) async fn run_payment(
     }
     let name = &resolved.name;
     let verb = request.verb();
-    args.session(context, profile, name, origin)
-        .run(
+    Box::pin(
+        // Keep the ordinary and staged paths out of protected command futures.
+        args.session(context, profile, name, origin).run(
             request,
             || init_keyring_for_origin(resolved, origin, &init_keyring),
             || load_policy_engine(verb, &profile.policy.engine, profile, name),
             dispatch_pay_gate,
-            async || payment_signer(args, profile, name, verb).await,
+            async || payment_signer(args, profile, name, request.signer_purpose()).await,
             async || {
                 if profile.chain_id.is_mainnet() {
                     run_checked(
@@ -687,8 +688,9 @@ pub(super) async fn run_payment(
                     .await
                 }
             },
-        )
-        .await
+        ),
+    )
+    .await
 }
 
 pub(super) fn payment_error(error: PaymentError, verb: &str) -> Envelope<()> {
@@ -740,7 +742,7 @@ pub(super) async fn payment_signer(
     args: &PaymentFlags<'_>,
     profile: &Profile,
     profile_name: &str,
-    verb: &str,
+    purpose: &'static str,
 ) -> Result<(Box<dyn Signer + Send + Sync>, SubmissionSignerKind), WalletError> {
     let source = args.source.ok_or_else(|| {
         WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
@@ -760,16 +762,8 @@ pub(super) async fn payment_signer(
         }
         (false, Some(var_name)) => {
             let identity = runtime_env_signer_preflight(profile)?;
-            let SignerCeremonyOutcome { signer, .. } = software_signer_after_preflight(
-                &identity,
-                var_name,
-                if verb == "claim" {
-                    "claim-commit"
-                } else {
-                    "pay-commit"
-                },
-            )
-            .await?;
+            let SignerCeremonyOutcome { signer, .. } =
+                software_signer_after_preflight(&identity, var_name, purpose).await?;
             let derived = signer.public_key().await?.to_string().to_string();
             if derived != source {
                 return Err(AuthError::SignerKeyMismatch {
@@ -934,7 +928,7 @@ fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     }
 }
 
-/// The caller must enforce the halt marker (except ordinary build-only),
+/// The caller must enforce the halt marker,
 /// the protected testnet write latch, the mainnet refusal in builds without
 /// `mainnet-write` and endpoint flag validation before dispatch.
 async fn run_checked<C: CheckedChain>(
@@ -973,8 +967,9 @@ where
         init_keyring()?;
     }
     let profiles_dir = mainnet_profiles_dir()?;
-    payment
-        .checked(
+    Box::pin(
+        // Keep the shared checked workflow out of each command future.
+        payment.checked(
             &context,
             || {
                 if !claim {
@@ -1043,8 +1038,9 @@ where
                     submitted: Some(submitted.result),
                 })
             },
-        )
-        .await
+        ),
+    )
+    .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3023,7 +3019,7 @@ pub(crate) mod tests {
                     args.sign_with_ledger = hardware;
                     args.secret_env = variable.map(str::to_owned);
                     args.source = Some(source.into());
-                    payment_signer(&args.flags(), profile, "enrolled", "pay")
+                    payment_signer(&args.flags(), profile, "enrolled", "pay-commit")
                         .await
                         .map(|_| ())
                 })
@@ -4217,7 +4213,8 @@ pub(crate) mod tests {
             .await
             .expect("build against mock");
         let result = async {
-            let (signer, _) = payment_signer(&args.flags(), &profile, "enrolled", "pay").await?;
+            let (signer, _) =
+                payment_signer(&args.flags(), &profile, "enrolled", "pay-commit").await?;
             stellar_agent_network::signing::envelope_signing::attach_signature(
                 &built.envelope_xdr,
                 signer.as_ref(),
@@ -4295,7 +4292,8 @@ pub(crate) mod tests {
             .expect("build against mock");
         args.source = Some(DEST_G.into());
         let result = async {
-            let (signer, _) = payment_signer(&args.flags(), &profile, "enrolled", "pay").await?;
+            let (signer, _) =
+                payment_signer(&args.flags(), &profile, "enrolled", "pay-commit").await?;
             stellar_agent_network::signing::envelope_signing::attach_signature(
                 &built.envelope_xdr,
                 signer.as_ref(),
@@ -5167,7 +5165,9 @@ pub(crate) mod tests {
                             || Ok(()),
                             || load_policy_engine("pay", &profile.policy.engine, &profile, name),
                             dispatch_pay_gate,
-                            async || payment_signer(&args.flags(), &profile, name, "pay").await,
+                            async || {
+                                payment_signer(&args.flags(), &profile, name, "pay-commit").await
+                            },
                             async || panic!("standard testnet requested checked execution"),
                         )
                         .await

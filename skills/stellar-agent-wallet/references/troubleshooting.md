@@ -124,7 +124,7 @@ Every mainnet value call names its operation with a business id: the MCP
 | `operation.business_id_mismatch` | A commit names an id other than its preparation's. Nothing signs or sends. | Commit with the id the preparation used. |
 | `operation.capacity` | The profile's operation store holds no room for a new record. | Finish or reconcile waiting operations, then retry. |
 
-A retry under a retained id succeeds with `status: "replayed"` and the stored
+A matching retry under a retained id succeeds with `status: "replayed"` and the stored
 `operation` instead of new work. Follow its `next`. `none` means the
 operation ended, and `wait` means it is in flight or of unknown outcome:
 reconcile with `stellar_transaction_status` or `stellar-agent tx status`.

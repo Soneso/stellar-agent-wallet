@@ -131,6 +131,7 @@ impl WalletServer {
         guard: &ClassicWriteGuard<'_>,
         business_id: BusinessId,
         source: &str,
+        kind: stellar_agent_network::policy_state::OperationKind,
         matches_compacted: impl FnOnce([u8; 32]) -> bool,
         matches: impl FnOnce(&ClassicIntent) -> bool,
     ) -> Result<
@@ -154,6 +155,7 @@ impl WalletServer {
                 guard.policy,
                 business_id,
                 source,
+                kind,
                 matches_compacted,
                 matches,
             )

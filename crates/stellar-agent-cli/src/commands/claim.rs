@@ -1216,7 +1216,7 @@ pub(crate) mod tests {
                     args.sign_with_ledger = hardware;
                     args.secret_env = variable.map(str::to_owned);
                     args.source = source.into();
-                    payment_signer(&args.flags(), profile, "enrolled", "claim")
+                    payment_signer(&args.flags(), profile, "enrolled", "claim-commit")
                         .await
                         .map(|_| ())
                 })
@@ -2269,7 +2269,7 @@ pub(crate) mod tests {
         .expect("build against mock");
         let result = async {
             let (signer, kind) =
-                payment_signer(&args.flags(), &profile, "enrolled", "claim").await?;
+                payment_signer(&args.flags(), &profile, "enrolled", "claim-commit").await?;
             assert_eq!(kind, stellar_agent_network::SubmissionSignerKind::Hardware);
             attach_signature(
                 &built.envelope_xdr,
@@ -2396,7 +2396,7 @@ pub(crate) mod tests {
         args.source = other.clone();
         let result = async {
             let (signer, kind) =
-                payment_signer(&args.flags(), &profile, "enrolled", "claim").await?;
+                payment_signer(&args.flags(), &profile, "enrolled", "claim-commit").await?;
             assert_eq!(kind, stellar_agent_network::SubmissionSignerKind::Hardware);
             attach_signature(
                 &built.envelope_xdr,
@@ -3397,7 +3397,7 @@ pub(crate) mod tests {
         }
 
         /// The claimant's account, a USD balance, and the claimant's USD
-        /// trustline with `balance`.
+        /// trustline with `trustline_balance` and one base unit of buying liabilities.
         fn credit_ledger(claimant: &str, trustline_balance: i64) -> ClassicRpc {
             let (key, entry) = record(claimant, usd(), 50_000_000);
             let (tl_key, tl_entry) = trustline_xdr(
@@ -3555,6 +3555,13 @@ pub(crate) mod tests {
                 run.envelope["data"]["cross_check"],
                 serde_json::json!({"status": "skipped", "reason": "oracle_not_configured"})
             );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn policy_edit_before_recording_refuses_full_and_submit_on_testnet() {
+            let _isolation = zero_config();
+            let claimant = EnvSigner::new([0xa5; 32], "CLAIM_POLICY_EDIT_SK");
             for (name, tool, supplied) in [
                 ("claim-edit", "stellar_claim", None),
                 (
@@ -6168,8 +6175,7 @@ decision = "allow"
         .unwrap();
         let err = staged_policy_result(&profile, name)
             .await
-            .err()
-            .expect("unreadable owner keyring must fail closed");
+            .expect_err("unreadable owner keyring must fail closed");
         let detail = err.error.unwrap();
         assert_eq!(detail.code, "auth.keyring_platform_error");
         assert!(
@@ -6196,8 +6202,7 @@ decision = "allow"
         profile.policy.engine = PolicyEngineKind::Noop;
         let err = staged_policy_result(&profile, name)
             .await
-            .err()
-            .expect("wrong network must fail checked_client");
+            .expect_err("wrong network must fail checked_client");
         assert_eq!(err.error.unwrap().code, "network.endpoint_network_mismatch");
     }
 

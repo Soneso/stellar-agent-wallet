@@ -101,7 +101,7 @@ impl WalletServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -125,7 +125,7 @@ mod tests {
 
     const PROFILE_RPC: &str = "https://rpc.profile.example/v1";
 
-    fn fee_stats_payload(latest_ledger: u64) -> serde_json::Value {
+    pub(crate) fn fee_stats_payload(latest_ledger: u64) -> serde_json::Value {
         let fees = serde_json::json!({
             "max": "1000", "min": "100", "mode": "100",
             "p10": "100", "p20": "110", "p30": "120", "p40": "130",

@@ -315,6 +315,7 @@ impl WalletServer {
             guard,
             business_id,
             &source,
+            stellar_agent_network::policy_state::OperationKind::Claim,
             |_| true,
             |intent| {
                 matches!(

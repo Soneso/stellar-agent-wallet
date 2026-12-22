@@ -5126,40 +5126,19 @@ impl WalletServer {
         client: &stellar_agent_network::StellarRpcClient,
         raw: Option<&str>,
     ) -> Result<stellar_agent_network::fees::ClassicFeeSelection, ToolError> {
-        let invalid = |error: stellar_agent_core::WalletError| {
-            ToolError::Protocol(ErrorData::invalid_params(
-                format!("invalid fee: {}", error.code()),
-                None,
-            ))
-        };
-        let choice = stellar_agent_network::parse_classic_fee_choice(raw).map_err(invalid)?;
-        let default = stellar_agent_network::default_classic_fee(self.security_profile());
-        let selection =
-            stellar_agent_network::resolve_classic_fee_selection(client, default.clone(), choice)
-                .await
-                .map_err(|error| match error {
-                    stellar_agent_core::WalletError::Network(_) => {
-                        ToolError::Business(ledger_err_result(&error))
-                    }
-                    _ => invalid(error),
-                })?;
-        let source =
-            stellar_agent_network::classic_fee_source_for_argument(choice, default.1, "fee");
-        let cap_check = match self.signed_classic_fee_cap() {
-            Some(signed) => stellar_agent_network::fees::check_classic_fee_cap_signed(
-                selection.per_op_stroops,
-                source,
-                self.security_profile(),
-                Some(signed),
-            ),
-            None => stellar_agent_network::fees::check_classic_fee_cap(
-                selection.per_op_stroops,
-                source,
-                self.security_profile(),
-            ),
-        };
-        cap_check.map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
-        Ok(selection)
+        use stellar_agent_network::payment::{PreparationError, resolve_preparation_fee};
+        let choice =
+            stellar_agent_network::parse_classic_fee_choice(raw).map_err(PreparationError::Fee)?;
+        resolve_preparation_fee(
+            client,
+            self.security_profile(),
+            self.signed_classic_fee_cap(),
+            choice,
+            "fee",
+            None,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     pub(super) fn check_write_fee(

@@ -195,7 +195,7 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
         "network.mainnet_write_forbidden",
         format!(
             "{verb} on a protected profile requires the v1 policy engine; the profile's engine is {kind:?}; \
-             set policy.engine to v1, then run profile sign-policy and profile enable-mainnet"
+             set policy.engine to v1, then run profile sign-policy and profile enable-protections (alias enable-mainnet)"
         ),
     ))
 }

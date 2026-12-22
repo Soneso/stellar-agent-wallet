@@ -3694,6 +3694,7 @@ pub(crate) mod tests {
                 )
                 .protections(ProtectionSetting::MainnetEquivalent)
                 .rpc_url("https://rpc.example.invalid")
+                .classic_max_fee_per_op_stroops(Some(600))
                 .build()
             };
             stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
@@ -3763,6 +3764,7 @@ pub(crate) mod tests {
             }
             body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
             let rpc = if !mainnet && enabled && identity_written && !count_rpc {
+                body = body.replace("max_calls = 10", "max_calls = 20");
                 let rule = body
                     .split_once("[[rules]]")
                     .unwrap()
@@ -3770,17 +3772,22 @@ pub(crate) mod tests {
                     .split_once("decision =")
                     .unwrap()
                     .0
-                    .replace("max_calls = 10", "max_calls = 20")
                     .replace(
                         "criteria = [",
                         r#"criteria = [
     { kind = "minimum_reserve", margin_stroops = 1 },
     { kind = "approval_above", asset = "native", max_stroops = "10" },"#,
                     );
-                for tool in X402_TOOLS {
+                for tool in X402_TOOLS.into_iter().chain(["stellar_pay_commit"]) {
                     let rule = rule.replace("stellar_pay", tool);
                     body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
                 }
+                body = body.replacen(
+                    "criteria = [",
+                    r#"criteria = [
+    { kind = "minimum_reserve", margin_stroops = 1 },"#,
+                    1,
+                );
                 Some(wiremock::MockServer::start().await)
             } else {
                 None
@@ -3958,6 +3965,7 @@ pub(crate) mod tests {
                         &profile.policy_window_state_key_id,
                         &profile.audit_log_hash_chain_key_id,
                         &profile.attestation_key_id,
+                        &profile.mcp_nonce_key_alias,
                     ] {
                         stellar_agent_network::keyring::rotate_keyring_secret_32(
                             &key.service,
@@ -4236,6 +4244,187 @@ pub(crate) mod tests {
                         );
                     }
                     earlier = authorized();
+                }
+                if let Some(rpc) = &rpc {
+                    use crate::tools::x402_create_payment::approval_tests::{mount_rpc, value};
+                    rpc.reset().await;
+                    use stellar_agent_test_support::{
+                        EchoIdResponder, KeyedLedgerEntriesResponder, xdr_fixtures,
+                    };
+                    use wiremock::{Mock, Respond, matchers::body_partial_json};
+                    // Leave 160 stroops after reserve, enough for the debit and 100 but not 200.
+                    let balance = 2 * stellar_agent_core::BASE_RESERVE_STROOPS + 160;
+                    let entries = KeyedLedgerEntriesResponder::new().with_entry(serde_json::json!({
+                        "key": xdr_fixtures::account_ledger_key_xdr(&account),
+                        "xdr": xdr_fixtures::account_entry_xdr_with_seq(&account, balance, 0, 1),
+                        "lastModifiedLedgerSeq": 1
+                    }));
+                    let ledger_read = || {
+                        Mock::given(body_partial_json(
+                            serde_json::json!({"method":"getLedgerEntries"}),
+                        ))
+                    };
+                    ledger_read().respond_with(entries.clone()).mount(rpc).await;
+                    let mut fees = crate::tools::fee_stats::tests::fee_stats_payload(1000);
+                    fees["inclusionFee"]["p99"] = "600".into();
+                    Mock::given(body_partial_json(
+                        serde_json::json!({"method":"getFeeStats"}),
+                    ))
+                    .respond_with(EchoIdResponder::new(fees))
+                    .mount(rpc)
+                    .await;
+                    mount_rpc(rpc, &account).await;
+                    let args = serde_json::json!({"chain_id":chain, "source":account.as_str(),
+                        "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+                        "amount_in_stroops":"10","asset":"native","fee":"auto:p10","memo_id":7,"business_id":"protected-prepare"});
+                    let first = value(&call_direct(&server, "stellar_pay", args.clone()).await);
+                    assert_eq!(first["ok"], true, "{first}");
+                    let nonce = first["data"]["approval"]["approval_nonce"]
+                        .as_str()
+                        .unwrap();
+                    let mut retry_args = args.clone();
+                    retry_args["fee"] = "auto:p99".into();
+                    let (warnings, capture) =
+                        stellar_agent_test_support::log_capture::WarningCapture::capture(Some(
+                            "stellar_agent_network::fees",
+                        ));
+                    let retry =
+                        value(&call_direct(&server, "stellar_pay", retry_args.clone()).await);
+                    drop(capture);
+                    assert_eq!(warnings.seen().len(), 1, "check the stored fee once");
+                    assert_eq!(retry["data"]["simulation"]["fee_stroops"], "100", "{retry}");
+                    assert_eq!(
+                        retry["data"]["simulation"]["selected_fee_percentile"],
+                        "p99"
+                    );
+                    assert_eq!(
+                        retry["data"]["approval"]["approval_nonce"], nonce,
+                        "{retry}"
+                    );
+                    assert_eq!(server.prepared_payments.lock().await.len(), 2);
+
+                    retry_args["fee"] = "500".into();
+                    let explicit =
+                        value(&call_direct(&server, "stellar_pay", retry_args.clone()).await);
+                    let simulation = &explicit["data"]["simulation"];
+                    assert_eq!(simulation["fee_stroops"], "100", "{explicit}");
+                    assert_eq!(simulation["selected_fee_percentile"], "explicit");
+                    let issued = server.prepared_payments.lock().await.len();
+                    assert_eq!(issued, 3);
+
+                    retry_args["fee"] = "101".into();
+                    let conflict = value(&call_direct(&server, "stellar_pay", retry_args).await);
+                    assert_eq!(
+                        conflict["error"]["code"], "operation.business_id_conflict",
+                        "{conflict}"
+                    );
+                    use stellar_agent_network::{
+                        operation_entry::{
+                            Preparation, intent_envelope, operation_refusal, preparation_intent,
+                        },
+                        policy_state::{BusinessId, LookupOutcome, OperationKind, OperationTool},
+                    };
+                    let original = BusinessId::parse("protected-prepare").unwrap();
+                    let Some(LookupOutcome::Resumable(handle)) = server
+                        .operation_step(|recorder| {
+                            recorder.lookup(&original).map_err(operation_refusal)
+                        })
+                        .unwrap()
+                    else {
+                        unreachable!("expected a waiting payment")
+                    };
+                    let intent =
+                        preparation_intent(&handle, server.security_profile(), guard.policy)
+                            .unwrap()
+                            .unwrap();
+                    let envelope = |fee| {
+                        intent_envelope(
+                            &intent,
+                            profile.network_passphrase.as_str(),
+                            2,
+                            fee,
+                            stellar_agent_network::clock::now_ms().unwrap() / 1000 + 120,
+                        )
+                        .unwrap()
+                    };
+                    let open =
+                        |server: &WalletServer, id: &str, preparation: Preparation, xdr: &str| {
+                            server
+                                .operation_step(|recorder| {
+                                    preparation.open(
+                                        recorder,
+                                        BusinessId::parse(id).unwrap(),
+                                        OperationTool::StellarPay,
+                                        OperationKind::Pay,
+                                        xdr,
+                                    )
+                                })
+                                .unwrap();
+                        };
+                    let inbox = server.resolve_approval_dir().unwrap().join("operator.toml");
+                    let approvals = stellar_agent_network::policy_state::ApprovalStatus::new(
+                        &server.window_store,
+                        server.security_profile(),
+                    );
+                    let mut request = args;
+                    for (id, fee, code) in [
+                        (
+                            "legacy-reserve",
+                            200,
+                            "policy.deny.minimum_reserve_breached",
+                        ),
+                        ("legacy-cap", 501, "fees.percentile_exceeds_cap"),
+                        ("race", 501, "fees.percentile_exceeds_cap"),
+                    ] {
+                        let xdr = envelope(fee);
+                        if id == "race" {
+                            // Source lookup is after the id miss and before this candidate opens.
+                            let other = server.clone();
+                            let winner = Preparation::Canonical {
+                                intent: Box::new(intent.clone()),
+                                decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+                                rule_ttl_ms: None,
+                            };
+                            let entries = entries.clone();
+                            ledger_read()
+                                .respond_with(move |req: &wiremock::Request| {
+                                    open(&other, id, winner.clone(), &xdr);
+                                    entries.respond(req)
+                                })
+                                .with_priority(1)
+                                .up_to_n_times(1)
+                                .expect(1)
+                                .mount(rpc)
+                                .await;
+                        } else {
+                            open(
+                                &server,
+                                id,
+                                Preparation::Envelope(*intent.digest().as_bytes()),
+                                &xdr,
+                            );
+                        }
+                        request["business_id"] = id.into();
+                        let pending = std::fs::read(&inbox).unwrap();
+                        let durable = approvals.states_by_nonce().unwrap();
+                        let refused =
+                            value(&call_direct(&server, "stellar_pay", request.clone()).await);
+                        assert_eq!(refused["error"]["code"], code, "{id}: {refused}");
+                        if fee > 500 {
+                            assert!(
+                                refused["error"]["message"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("envelope")
+                            );
+                        }
+                        assert_eq!(server.prepared_payments.lock().await.len(), issued);
+                        assert_eq!(approvals.states_by_nonce().unwrap(), durable, "{id}");
+                        assert!(
+                            std::fs::read(&inbox).unwrap() == pending,
+                            "{id}: inbox changed"
+                        );
+                    }
                 }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());

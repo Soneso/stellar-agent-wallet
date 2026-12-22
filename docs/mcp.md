@@ -446,7 +446,16 @@ sign a fresh candidate from the stored intent under the exact grant.
 
 A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
-Repeated preparation of the same envelope under the same verified policy,
+On resume, `stellar_pay` uses the stored fee for the cap, policy and balance checks.
+Fee selection still runs and supplies the percentile label. A selection error
+still refuses the call. A high automatic bid alone cannot block a lower stored fee.
+After `auto`, an explicit fee equal to the effective cap resumes at the stored
+fee with the label `explicit`. Any other explicit fee conflicts with that ID.
+If the stored fee exceeds the cap, let the record's window end, then prepare
+under a new `business_id` with a fee within the cap.
+Before issuing approval or a nonce, the server checks the fee of the envelope
+that won the operation record.
+Repeated preparation of an eligible envelope under the same verified policy,
 profile, chain, and retained operation returns the original approval nonce and
 interval while the applicable approval interval is open. An attestation already
 recorded on that approval stays unchanged.
@@ -475,7 +484,7 @@ with `nonce.expired` when queueing has not completed. After queueing, complete
 approval proof can use the durable entry while the invocation proof remains live.
 A legacy envelope-only record needs the stored
 envelope, a live nonce and its expiry for the direct commit; a direct
-`stellar_pay` preparation under the same `business_id` returns them. Commit
+`stellar_pay` preparation under the same `business_id` returns them if the fee still meets the cap. Commit
 it, or let the record's window or, for such a record, its envelope's deadline
 end, before preparing again under a new `business_id`.
 Direct preparation needs a signed, verified policy to queue a new payment
@@ -950,8 +959,8 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
 
 - Two-phase signing verbs (`stellar_pay`, `stellar_create_account`,
   `stellar_trustline`, `stellar_claim`, each paired with a `*_commit`) split into a simulate step
-  and a commit step. The simulate step builds an envelope and mints a single-use
-  nonce. It records a pending approval when policy requires approval for either
+  and a commit step. A matching retry can return status alone. A simulation builds
+  or reuses an envelope and mints a single-use nonce. It records a pending approval when policy requires approval for either
   the simulate tool or its paired commit tool. On mainnet the simulate step
   also opens a durable approval record linked to the operation of its
   `business_id`. The envelope commit verifies the
@@ -1334,7 +1343,7 @@ the call.
 
 The preparation looks the id up once the endpoint is known to serve the
 profile's network and before it builds anything. An unknown id builds the
-envelope and opens the operation record. A record that still waits returns
+envelope and opens the operation record. An eligible waiting record returns
 the envelope it stores. A matching retained operation answers with its stored state
 and does no new work: no signature, mint, send or audit row. The same id with
 another intent refuses with `operation.business_id_conflict` and leaves the
