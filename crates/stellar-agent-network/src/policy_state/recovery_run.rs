@@ -31,7 +31,7 @@ const RECOVERY_BACKOFF_INITIAL_MS: u64 = 30_000;
 const RECOVERY_BACKOFF_MAX_MS: u64 = 3_600_000;
 
 /// Grace margin in seconds added after signed `max_time` for one Stellar ledger close.
-const RECOVERY_EXPIRY_MARGIN_SECS: u64 = 6;
+pub const RECOVERY_EXPIRY_MARGIN_SECS: u64 = 6;
 
 /// A contextual recovery stop, including reasons available only in read views.
 #[non_exhaustive]

@@ -1215,7 +1215,11 @@ pub(crate) mod tests {
 
         // Both endpoints report one chain: the sent envelope lands at once.
         let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let endpoint = |status: &'static str, landed_in: u32, sequences: i64, fee: i64| {
+        let endpoint = |status: &'static str,
+                        landed_in: u32,
+                        sequences: i64,
+                        fee: i64,
+                        reported: Option<Value>| {
             let sent = Arc::clone(&sent);
             let paid = [
                 (
@@ -1252,7 +1256,7 @@ pub(crate) mod tests {
                             "txHash": body["params"]["hash"],
                             "ledger": landed_in,
                             "createdAt": "1700000000",
-                            "envelopeXdr": envelope,
+                            "envelopeXdr": reported.as_ref().unwrap_or(envelope),
                             "resultXdr": result,
                             "latestLedger": landed_in + 1,
                             "oldestLedger": 1
@@ -1275,8 +1279,12 @@ pub(crate) mod tests {
                 }
             })
         };
-        let primary = endpoint("SUCCESS", 1005, 1, FEE_CHARGED).serve().await;
-        let oracle = endpoint("SUCCESS", 1005, 1, FEE_CHARGED).serve().await;
+        let primary = endpoint("SUCCESS", 1005, 1, FEE_CHARGED, None)
+            .serve()
+            .await;
+        let oracle = endpoint("SUCCESS", 1005, 1, FEE_CHARGED, None)
+            .serve()
+            .await;
         let _routes = set_test_routes(&[
             (ENDPOINT_HOST, &primary.uri()),
             (ORACLE_HOST, &oracle.uri()),
@@ -1423,11 +1431,17 @@ pub(crate) mod tests {
         // The proof opens the log as another process does after this one ends.
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
         let nonce = parked.nonce.as_str();
-        let proven = prove_payment(name, profile, endpoints, &expected, nonce, before)
-            .await
-            .unwrap();
+        let (proven, after, max_time) =
+            prove_payment(name, profile, endpoints, &expected, nonce, before)
+                .await
+                .unwrap();
         assert_eq!(paid["data"]["tx_hash"], proven.tx_hash);
         assert_eq!(proven.ledger, 1005);
+        assert_eq!(
+            crate::common::payment_proof::settled_payment(name, profile, BUSINESS_ID, &proven)
+                .unwrap_err(),
+            "operation_unsettled"
+        );
         assert_eq!(
             prove_payment(name, profile, endpoints, &expected, "another", before)
                 .await
@@ -1492,16 +1506,41 @@ pub(crate) mod tests {
                 category
             );
         }
-        for (status, landed_in, sequences, fee, category) in [
-            ("FAILED", 1005, 1, FEE_CHARGED, "chain_transaction_mismatch"),
-            ("SUCCESS", 0, 1, FEE_CHARGED, "chain_transaction_mismatch"),
-            ("SUCCESS", 1005, 0, FEE_CHARGED, "sequence_mismatch"),
-            ("SUCCESS", 1005, 1, 100, "source_balance_mismatch"),
-            ("SUCCESS", 1005, 1, 101, "chain_fee_invalid"),
-            ("SUCCESS", 1005, 1, -1, "chain_fee_invalid"),
-            ("SUCCESS", 1006, 1, FEE_CHARGED, "endpoints_disagree"),
+        use stellar_xdr::{Limits, Preconditions, TransactionEnvelope};
+        let original = sent.lock().unwrap()[0].clone();
+        let TransactionEnvelope::Tx(mut tx) =
+            crate::test_rpc::bounds::decode(original.as_str().unwrap())
+        else {
+            panic!("expected a classic payment");
+        };
+        let mut later = tx.clone();
+        let Preconditions::Time(bounds) = &mut later.tx.cond else {
+            panic!("expected a bounded payment");
+        };
+        bounds.max_time.0 += 1;
+        tx.signatures = Default::default();
+        let [later, unsigned] = [later, tx].map(|tx| {
+            json!(
+                TransactionEnvelope::Tx(tx)
+                    .to_xdr_base64(Limits::none())
+                    .unwrap()
+            )
+        });
+        let mismatch = "chain_transaction_mismatch";
+        for (status, landed_in, sequences, fee, reported, category) in [
+            ("FAILED", 1005, 1, FEE_CHARGED, None, mismatch),
+            ("SUCCESS", 0, 1, FEE_CHARGED, None, mismatch),
+            ("SUCCESS", 1005, 0, FEE_CHARGED, None, "sequence_mismatch"),
+            ("SUCCESS", 1005, 1, 100, None, "source_balance_mismatch"),
+            ("SUCCESS", 1005, 1, 101, None, "chain_fee_invalid"),
+            ("SUCCESS", 1005, 1, -1, None, "chain_fee_invalid"),
+            ("SUCCESS", 1006, 1, FEE_CHARGED, None, "endpoints_disagree"),
+            ("SUCCESS", 1005, 1, FEE_CHARGED, Some(later), mismatch),
+            ("SUCCESS", 1005, 1, FEE_CHARGED, Some(unsigned), mismatch),
         ] {
-            let server = endpoint(status, landed_in, sequences, fee).serve().await;
+            let server = endpoint(status, landed_in, sequences, fee, reported)
+                .serve()
+                .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let endpoints = [&primary_client, &client];
             assert_eq!(
@@ -1512,12 +1551,23 @@ pub(crate) mod tests {
             );
         }
 
-        let receipts = ReceiptStore::open(name).unwrap().file_path().unwrap();
+        let store = ReceiptStore::open(name).unwrap();
+        let receipt = store.all().unwrap().pop().unwrap();
+        assert_eq!(
+            crate::common::payment_proof::verify_envelope(
+                original.as_str().unwrap(),
+                &receipt.envelope_hash,
+                max_time + 1,
+            ),
+            Err(mismatch)
+        );
+        let receipts = store.file_path().unwrap();
         let stored = std::fs::read_to_string(&receipts).unwrap();
         let hash = proven.tx_hash.as_str();
         for (field, value, category) in [
             ("status", json!({ "state": "success" }), "receipt_mismatch"),
             ("submitted", json!(false), "receipt_mismatch"),
+            ("max_time", json!(max_time + 1), "reservation_mismatch"),
             (
                 "tx_hash",
                 json!(hash.to_uppercase()),
@@ -1560,11 +1610,18 @@ pub(crate) mod tests {
             prove_payment(name, profile, endpoints, &expected, nonce, before)
                 .await
                 .unwrap(),
-            proven
+            (proven, after, max_time)
         );
 
-        // The newest pending row of the envelope decides, so each changed copy
-        // replaces the one before it.
+        // The walk stops at the first mismatch. Start each append from the same valid chain.
+        let anchors = stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
+            chain_key,
+            &profile.audit_log_path,
+        );
+        let restore = crate::common::approval_fixture::audit_restore(
+            &profile.audit_log_path,
+            anchors.as_ref(),
+        );
         let changes: [fn(&mut AuditEntry); 3] = [
             |row| row.tool = "stellar_claim".to_owned(),
             |row| row.policy_decision = PolicyDecision::Allow,
@@ -1575,6 +1632,7 @@ pub(crate) mod tests {
             },
         ];
         for change in changes {
+            restore();
             let mut changed = row.clone();
             change(&mut changed);
             crate::common::approval_fixture::seed_writer(profile, name)
@@ -7969,6 +8027,34 @@ pub(crate) mod tests {
             assert!(fixture.open_authorizations(now()).is_empty());
             assert_no_invalidation(&fixture, &capture);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn pay_requires_an_independent_answer_before_signing() {
+            use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+            let fixture = Spec::new("pay-offline-oracle").build().await;
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let _routes = crate::common::mainnet_write::set_test_routes(&[
+                (PRIMARY_HOST, &fixture.primary.uri()),
+                (
+                    ORACLE_HOST,
+                    &format!("http://{}", socket.local_addr().unwrap()),
+                ),
+            ]);
+            let before = signer_resolutions_on_this_thread();
+            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(result.code, 1, "{}", result.envelope);
+            assert_eq!(
+                result.code(),
+                "network.witness_unavailable",
+                "{}",
+                result.envelope
+            );
+            assert_eq!(signer_resolutions_on_this_thread(), before);
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(!crate::test_rpc::sent(&fixture.oracle).await);
         }
 
         /// An enabled profile whose oracle was removed after enablement

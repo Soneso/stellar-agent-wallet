@@ -6,7 +6,7 @@
 
 use super::{
     approval_fixture, browser,
-    payment_proof::{ExpectedPayment, failed_field},
+    payment_proof::{ExpectedPayment, ProvenPayment, failed_field},
     platform::{self, Adapter, ChildContext},
     providers::Refusal,
 };
@@ -245,7 +245,8 @@ pub(crate) fn payment_limit(profile: &Profile) -> Duration {
 
 /// The refusal categories of the codes that end `pay`. No other text of a
 /// child reaches a report.
-const PAYMENT_CATEGORIES: [(&str, &str); 20] = [
+const PAYMENT_CATEGORIES: [(&str, &str); 21] = [
+    ("operation.business_id_conflict", "business_id_conflict"),
     (
         "approval.consent_undelivered",
         "approval_consent_undelivered",
@@ -295,6 +296,9 @@ const PAYMENT_CATEGORIES: [(&str, &str); 20] = [
 impl OneShotOutcome {
     /// The fixed category of the code a failed `pay` printed.
     pub(crate) fn payment_category(&self) -> Option<&'static str> {
+        if self.ok {
+            return None;
+        }
         let code = self.error_code.as_deref()?;
         PAYMENT_CATEGORIES
             .iter()
@@ -316,7 +320,7 @@ pub(crate) fn send_payment(
     profile_name: &str,
     surface: &ConsentSurface,
     limit: Duration,
-) -> Result<(), Refusal> {
+) -> Result<serde_json::Value, Refusal> {
     if adapter.cancelled() {
         return Err(platform::refused("payment", "cancelled"));
     }
@@ -327,7 +331,6 @@ pub(crate) fn send_payment(
         payment_category,
     )
     .and_then(|output| platform::response_data("payment", &output))
-    .map(drop)
     .map_err(|error| Refusal {
         // A child whose end is unconfirmed can still send.
         field: if error.cleanup_failed {
@@ -337,6 +340,104 @@ pub(crate) fn send_payment(
         },
         ..error
     })
+}
+
+/// Compare both retries with the state immediately after recovery. Any
+/// failure here ends the funded attempt, even if a store has disappeared.
+pub(crate) async fn settle_and_replay<T: Eq>(
+    adapter: &dyn Adapter,
+    context: &ChildContext<'_>,
+    name: &str,
+    payment: ExpectedPayment<'_>,
+    proven: &ProvenPayment,
+    limit: Duration,
+    snapshot: impl AsyncFn() -> Result<T, &'static str>,
+) -> Result<(), Refusal> {
+    let stop = |error: Refusal| Refusal {
+        field: "payment_sent",
+        ..error
+    };
+    let failed = |category| platform::refused("payment_sent", category);
+    let deadline = Instant::now() + PRE_SEND_BUDGET * 3;
+    let args = ["tx", "status", &proven.tx_hash, "--profile", name].map(str::to_owned);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| failed("status_timeout"))?;
+        let output = platform::child_output(
+            adapter,
+            context,
+            "payment_sent",
+            &args,
+            None,
+            None,
+            remaining,
+        )
+        .map_err(stop)?;
+        let data = platform::response_data("payment_sent", &output)?;
+        if data["tx_hash"] != proven.tx_hash {
+            return Err(failed("status_hash_mismatch"));
+        }
+        match data["chain_status"].as_str() {
+            Some("SUCCESS") if data["ledger"] == proven.ledger => break,
+            Some("UNKNOWN") => {
+                tokio::time::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(1)),
+                )
+                .await
+            }
+            _ => return Err(failed("status_mismatch")),
+        }
+    }
+    let observe = async || {
+        tokio::time::timeout(limit, snapshot())
+            .await
+            .map_err(|_| failed("snapshot_timeout"))?
+            .map_err(failed)
+    };
+    let settled = observe().await?;
+    let other = ExpectedPayment {
+        amount_stroops: if payment.amount_stroops == 1 {
+            2
+        } else {
+            payment.amount_stroops - 1
+        },
+        ..payment
+    };
+    for request in [payment, other] {
+        let conflict = request.amount_stroops != payment.amount_stroops;
+        match send_payment(
+            adapter,
+            context,
+            name,
+            &ConsentSurface::pay(&request),
+            PRE_SEND_BUDGET * 2 + Duration::from_secs(60),
+        ) {
+            Err(error)
+                if conflict
+                    && error.category == "business_id_conflict"
+                    && !error.cleanup_failed => {}
+            Err(error) => return Err(stop(error)),
+            Ok(_) if conflict => return Err(failed("conflict_accepted")),
+            Ok(data) => {
+                let operation = &data["operation"];
+                if data["status"] != "replayed"
+                    || data["business_id"] != payment.business_id
+                    || operation["state"] != "succeeded"
+                    || operation["tx_hash"] != proven.tx_hash
+                    || operation["ledger"] != proven.ledger
+                {
+                    return Err(failed("replay_mismatch"));
+                }
+            }
+        }
+        if observe().await? != settled {
+            return Err(failed("replay_changed_stores"));
+        }
+    }
+    Ok(())
 }
 
 /// Opens a fresh unregistered keyed, anchored writer using the strict constructor.
@@ -866,7 +967,9 @@ pub(crate) fn parse_oneshot_envelope(
 ) -> Result<OneShotOutcome, Refusal> {
     let envelope: serde_json::Value =
         serde_json::from_slice(stdout).map_err(|_| refused("oneshot", "invalid_envelope"))?;
-    let ok = envelope["ok"].as_bool().unwrap_or(false);
+    let ok = envelope["ok"]
+        .as_bool()
+        .ok_or_else(|| refused("oneshot", "invalid_envelope"))?;
     let error_code = envelope
         .get("error")
         .and_then(|e| e.get("code"))

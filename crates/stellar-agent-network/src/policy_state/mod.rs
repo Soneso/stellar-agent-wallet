@@ -225,6 +225,8 @@ pub use recovery::{
 };
 #[cfg(any(test, feature = "test-helpers"))]
 pub use recovery::{recover_outcomes, recover_sequences};
+#[cfg(feature = "test-helpers")]
+pub use recovery_run::RECOVERY_EXPIRY_MARGIN_SECS;
 pub(crate) use recovery_run::recovery_expiry;
 pub use recovery_run::{
     RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunState, RecoveryRunView,

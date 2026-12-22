@@ -33,7 +33,7 @@ use acceptance::{
     },
     payment_proof::{
         ExpectedPayment, ProvenPayment, funded_accounts, parked_payment, prove_payment,
-        read_accounts,
+        read_accounts, settled_payment,
     },
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{Environment, RealFactory, Refusal},
@@ -3005,16 +3005,60 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 &surface,
                 consent::payment_limit(profile),
             )?;
-            prove_payment(
+            let sent = |category| refused("payment_sent", category);
+            let endpoints = [&primary, &oracle];
+            let (proven, after, max_time) = prove_payment(
                 profile_name,
                 profile,
-                [&primary, &oracle],
+                endpoints,
                 &payment,
                 &parked.nonce,
                 before,
             )
             .await
-            .map_err(|category| refused("payment_sent", category))
+            .map_err(sent)?;
+
+            let now = stellar_agent_core::timefmt::now_unix_ms()
+                .map_err(|_| sent("clock_unavailable"))?;
+            let margin = stellar_agent_network::policy_state::RECOVERY_EXPIRY_MARGIN_SECS;
+            let wait = max_time.saturating_add(margin).saturating_sub(now / 1000);
+            if wait
+                > stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS + margin
+            {
+                return Err(sent("deadline_invalid"));
+            }
+            for _ in 0..wait {
+                if adapter.cancelled() {
+                    return Err(sent("cancelled"));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            consent::settle_and_replay(
+                adapter,
+                context,
+                profile_name,
+                payment,
+                &proven,
+                STEP_TIMEOUT,
+                async || {
+                    for endpoint in endpoints {
+                        if read_accounts(endpoint, &payment).await? != after {
+                            return Err("replay_changed_accounts");
+                        }
+                    }
+                    let name = profile_name.to_owned();
+                    let profile = profile.clone();
+                    let id = payment.business_id.to_owned();
+                    let proof = proven.clone();
+                    tokio::task::spawn_blocking(move || {
+                        settled_payment(&name, &profile, &id, &proof)
+                    })
+                    .await
+                    .map_err(|_| "snapshot_failed")?
+                },
+            )
+            .await?;
+            Ok(proven)
         })
     }
 

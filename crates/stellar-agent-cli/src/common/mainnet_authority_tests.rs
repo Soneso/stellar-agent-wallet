@@ -2144,6 +2144,27 @@ fn assert_one_revocation_row(context: &str, fixture: &MainnetFixture, nonce: &st
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn pay_with_expired_consent_withholds_the_signature() {
+    let mut fixture = Verb::Pay.spec("expired-pay").build().await;
+    let id = "expired-consent";
+    let nonce = consent_without_commit(Verb::Pay, &mut fixture, id).await;
+    let consent = durable_record(&fixture, &nonce).consent.unwrap();
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(consent.execution_expires_at_ms);
+    let before = signer_resolutions_on_this_thread();
+    let (exit, result) = Verb::Pay.run_as(&fixture, Some(id)).await;
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(signer_resolutions_on_this_thread(), before);
+    assert!(fixture.sent_envelopes().await.is_empty());
+    assert!(!crate::test_rpc::sent(&fixture.oracle).await);
+    assert_eq!(fixture.pending_reservations(), 0);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["data"]["status"], "replayed");
+    assert_eq!(result["data"]["operation"]["state"], "expired", "{result}");
+}
+
 /// On every mainnet value verb, a revoked approval refuses the commit, and
 /// its revocation leaves an audit row. The verb's run records a
 /// presence-verified consent and ends before its mint; `approve revoke`

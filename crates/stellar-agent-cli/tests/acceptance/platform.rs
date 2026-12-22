@@ -1248,7 +1248,15 @@ pub(crate) trait Adapter {
         seed: Option<(&str, &str)>,
         input: Option<&str>,
     ) -> Result<serde_json::Value, Refusal> {
-        let output = child_output(self, context, stage, args, seed, input)?;
+        let output = child_output(
+            self,
+            context,
+            stage,
+            args,
+            seed,
+            input,
+            std::time::Duration::from_secs(90),
+        )?;
         if stage == "child_build" {
             if !String::from_utf8_lossy(&output)
                 .lines()
@@ -1321,13 +1329,14 @@ pub(crate) fn validate_child(
     Ok(())
 }
 
-fn child_output(
+pub(crate) fn child_output(
     adapter: &(impl Adapter + ?Sized),
     context: &ChildContext<'_>,
     stage: &'static str,
     args: &[String],
     seed: Option<(&str, &str)>,
     input: Option<&str>,
+    timeout: std::time::Duration,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
     if adapter.cancelled() {
         return Err(refused(stage, "cancelled"));
@@ -1338,13 +1347,7 @@ fn child_output(
     if let Some((slot, value)) = seed {
         command.env(slot, value);
     }
-    execute_owned(
-        &mut command,
-        stage,
-        || adapter.cancelled(),
-        std::time::Duration::from_secs(90),
-        input,
-    )
+    execute_owned(&mut command, stage, || adapter.cancelled(), timeout, input)
 }
 
 /// Stops and reaps a child, returning every unconfirmed termination as cleanup failure.
@@ -1492,7 +1495,14 @@ fn execute_owned_with_cancellation(
                     break if status.success() {
                         Ok(())
                     } else {
-                        let error = refused(stage, "ceremony_failed");
+                        let error = refused(
+                            stage,
+                            if !kills && status.code() != Some(1) {
+                                "unexpected_exit"
+                            } else {
+                                "ceremony_failed"
+                            },
+                        );
                         Err(if stage == "worker" && status.code() == Some(3) {
                             error.teardown()
                         } else {

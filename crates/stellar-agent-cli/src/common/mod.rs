@@ -58,7 +58,8 @@ pub(crate) mod mainnet_write_fixture;
 pub(super) mod network;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod operation_replay_tests;
-#[cfg(all(test, feature = "testnet-acceptance"))]
+#[cfg(test)]
+#[allow(dead_code, reason = "shared across acceptance and process tests")]
 pub(crate) mod payment_proof;
 pub(crate) mod private_open;
 pub(super) mod profile_access;

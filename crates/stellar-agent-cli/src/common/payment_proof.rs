@@ -7,22 +7,18 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
-    audit_log::{
-        AuditEntry, EventKind, PolicyDecision,
-        reader::{ValueActionSettlement, try_value_action_settlement},
-        test_helpers::rotated_archives_newest_first,
-    },
+    audit_log::{AuditEntry, BindingCheck, EventKind, PolicyDecision, TipAnchor, verify_log},
     envelope_decode::{ClassicOperation, ClassicTransactionKind, classic_summary},
     profile::{
         Profile,
-        receipt::{ReceiptStatus, ReceiptStore},
+        receipt::{ReceiptStatus, ReceiptStore, SubmissionReceipt},
     },
 };
 use stellar_agent_network::{
     AccountView, StellarRpcClient, fetch_account,
     policy_state::{
-        ApprovalState, ApprovalStatus, BusinessId, OperationStatus, PersistedWindowStore,
-        WireApproval,
+        ApprovalState, ApprovalStatus, BusinessId, OperationState, OperationStatus, OperationView,
+        PersistedWindowStore, WireApproval,
     },
     submit::envelope_hash_hex,
 };
@@ -118,6 +114,18 @@ pub(crate) fn failed_field(name: &str) -> &'static str {
     }
 }
 
+fn operation(
+    store: &PersistedWindowStore,
+    profile: &Profile,
+    business_id: &str,
+) -> Result<OperationView, &'static str> {
+    let business_id = BusinessId::parse(business_id).map_err(|_| "business_id_invalid")?;
+    OperationStatus::new(store, profile)
+        .view(&business_id)
+        .map_err(|_| "window_unread")?
+        .ok_or("operation_missing")
+}
+
 /// The approval record of the expected operation, which made `attempts` attempts.
 fn operation_approval(
     name: &str,
@@ -126,11 +134,7 @@ fn operation_approval(
     attempts: u32,
 ) -> Result<WireApproval, &'static str> {
     let store = PersistedWindowStore::for_profile(name);
-    let business_id = BusinessId::parse(expected.business_id).map_err(|_| "business_id_invalid")?;
-    let operation = OperationStatus::new(&store, profile)
-        .view(&business_id)
-        .map_err(|_| "window_unread")?
-        .ok_or("operation_missing")?;
+    let operation = operation(&store, profile, expected.business_id)?;
     ensure(operation.attempts == attempts, "attempts_mismatch")?;
     ApprovalStatus::new(&store, profile)
         .find_by_operation(operation.operation_id)
@@ -157,6 +161,15 @@ pub(crate) fn parked_payment(
     Ok(approval)
 }
 
+fn only_receipt(name: &str) -> Result<SubmissionReceipt, &'static str> {
+    ReceiptStore::open(name)
+        .and_then(|store| store.all())
+        .map_err(|_| "receipts_unread")?
+        .try_into()
+        .map(|[receipt]: [SubmissionReceipt; 1]| receipt)
+        .map_err(|_| "receipt_count_invalid")
+}
+
 /// Checks that the receipt, the approval `nonce`, the window, the audit log,
 /// the two `endpoints` and the accounts agree on one signed and applied payment.
 pub(crate) async fn prove_payment(
@@ -166,7 +179,7 @@ pub(crate) async fn prove_payment(
     expected: &ExpectedPayment<'_>,
     nonce: &str,
     before: Accounts,
-) -> Result<ProvenPayment, &'static str> {
+) -> Result<(ProvenPayment, Accounts, u64), &'static str> {
     let approval = operation_approval(name, profile, expected, 1)?;
     ensure(approval.nonce == nonce, "approval_replaced")?;
     ensure(
@@ -174,12 +187,7 @@ pub(crate) async fn prove_payment(
         "approval_not_consumed",
     )?;
 
-    let receipts = ReceiptStore::open(name)
-        .and_then(|store| store.all())
-        .map_err(|_| "receipts_unread")?;
-    let [receipt] = receipts.as_slice() else {
-        return Err("receipt_count_invalid");
-    };
+    let receipt = only_receipt(name)?;
     ensure(
         receipt.approval_nonce.as_deref() == Some(nonce)
             && receipt.status == ReceiptStatus::Pending
@@ -202,7 +210,8 @@ pub(crate) async fn prove_payment(
         hold.id == receipt.envelope_hash
             && hold.tx_hash == receipt.tx_hash
             && hold.source == receipt.source
-            && hold.sequence == receipt.sequence,
+            && hold.sequence == receipt.sequence
+            && hold.max_time == receipt.max_time,
         "reservation_mismatch",
     )?;
 
@@ -211,16 +220,16 @@ pub(crate) async fn prove_payment(
     let reserved = OperationStatus::new(&window, profile)
         .native_reserved_stroops(None)
         .map_err(|_| "window_unread")?;
+    let mut balances = [before; 2];
     let mut ledgers = [0; 2];
-    for (client, ledger) in endpoints.into_iter().zip(&mut ledgers) {
+    for ((client, ledger), balance) in endpoints.into_iter().zip(&mut ledgers).zip(&mut balances) {
         let record = reported(client, &stellar_xdr::Hash(hash)).await?;
         let envelope = record.raw().envelope_xdr.as_deref().unwrap_or_default();
         ensure(
-            record.status() == "SUCCESS"
-                && record.tx_hash() == Some(receipt.tx_hash.as_str())
-                && envelope_hash_hex(envelope) == receipt.envelope_hash,
+            record.status() == "SUCCESS" && record.tx_hash() == Some(receipt.tx_hash.as_str()),
             "chain_transaction_mismatch",
         )?;
+        verify_envelope(envelope, &receipt.envelope_hash, hold.max_time)?;
         let summary = classic_summary(envelope, ClassicTransactionKind::Payment)
             .map_err(|_| "chain_terms_mismatch")?;
         ensure(
@@ -253,7 +262,10 @@ pub(crate) async fn prove_payment(
             (0..=i64::from(summary.fee_stroops)).contains(&fee_charged),
             "chain_fee_invalid",
         )?;
-        let after = read_accounts(client, expected).await?;
+        let after = tokio::time::timeout(REPORT_DEADLINE, read_accounts(client, expected))
+            .await
+            .map_err(|_| "accounts_timeout")??;
+        *balance = after;
         ensure(
             after.source_sequence == receipt.sequence,
             "sequence_mismatch",
@@ -267,11 +279,132 @@ pub(crate) async fn prove_payment(
             "destination_balance_mismatch",
         )?;
     }
-    ensure(ledgers[0] == ledgers[1], "endpoints_disagree")?;
-    Ok(ProvenPayment {
-        tx_hash: receipt.tx_hash.clone(),
-        ledger: ledgers[0],
+    ensure(
+        ledgers[0] == ledgers[1] && balances[0] == balances[1],
+        "endpoints_disagree",
+    )?;
+    Ok((
+        ProvenPayment {
+            tx_hash: receipt.tx_hash,
+            ledger: ledgers[0],
+        },
+        balances[0],
+        hold.max_time,
+    ))
+}
+
+pub(crate) fn verify_envelope(
+    envelope: &str,
+    hash: &str,
+    max_time: u64,
+) -> Result<(), &'static str> {
+    ensure(
+        envelope_hash_hex(envelope) == hash
+            && stellar_agent_network::operation_entry::envelope_max_time(envelope).ok()
+                == Some(max_time),
+        "chain_transaction_mismatch",
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SettledPayment {
+    receipt: SubmissionReceipt,
+    anchor: TipAnchor,
+    window: Vec<u8>,
+    inbox: Vec<u8>,
+}
+
+/// Settlement closes the single hold. Both retries must preserve this receipt
+/// and the authenticated audit tip, including non-payment rows.
+pub(crate) fn settled_payment(
+    name: &str,
+    profile: &Profile,
+    business_id: &str,
+    proven: &ProvenPayment,
+) -> Result<SettledPayment, &'static str> {
+    let store = PersistedWindowStore::for_profile(name);
+    let operation = operation(&store, profile, business_id)?;
+    let hash = stellar_agent_core::hex::decode_lower_hex32(&proven.tx_hash)
+        .map_err(|_| "receipt_hash_invalid")?;
+    ensure(
+        operation.attempts == 1
+            && operation.state == OperationState::Succeeded
+            && operation.result.is_some_and(|result| {
+                result.tx_hash == Some(hash) && result.ledger == Some(proven.ledger)
+            })
+            && store
+                .pending_reservations(profile)
+                .map_err(|_| "window_unread")?
+                .is_empty(),
+        "operation_unsettled",
+    )?;
+    let receipt = only_receipt(name)?;
+    ensure(
+        receipt.tx_hash == proven.tx_hash
+            && receipt.status == ReceiptStatus::Success
+            && receipt.ledger == Some(proven.ledger),
+        "receipt_unsettled",
+    )?;
+    let mut transitions = 0;
+    let anchor = verified_audit(name, profile, |entry| {
+        if let EventKind::OperationTransition {
+            operation_id,
+            step,
+            attempt_index,
+            from_state,
+            ..
+        } = entry.event_kind
+            && step == "succeeded"
+            && operation_id == operation.operation_id.to_hex()
+        {
+            ensure(
+                attempt_index == Some(1) && from_state.as_deref() == Some("sent_outcome_unknown"),
+                "transition_mismatch",
+            )?;
+            transitions += 1;
+        }
+        Ok(())
+    })?;
+    ensure(transitions == 1, "transition_count_invalid")?;
+    let inbox = stellar_agent_core::profile::schema::default_approval_dir()
+        .map_err(|_| "inbox_unread")?
+        .join(format!("{name}.toml"));
+    Ok(SettledPayment {
+        receipt,
+        anchor,
+        window: std::fs::read(store.path()).map_err(|_| "window_unread")?,
+        inbox: std::fs::read(inbox).map_err(|_| "inbox_unread")?,
     })
+}
+
+// A writer would repair a lagging anchor before the proof could detect it.
+fn verified_audit(
+    name: &str,
+    profile: &Profile,
+    mut visit: impl FnMut(AuditEntry) -> Result<(), &'static str>,
+) -> Result<TipAnchor, &'static str> {
+    let (key, anchors) =
+        stellar_agent_network::keyring::keyed_audit_access(profile, name, BindingCheck::CheckOnly)
+            .map_err(|_| "audit_unverified")?
+            .into_parts();
+    let anchor = anchors
+        .load_anchor()
+        .map_err(|_| "audit_unverified")?
+        .ok_or("anchor_missing")?;
+    let log = verify_log(&profile.audit_log_path, Some(&key)).map_err(|_| "audit_unverified")?;
+    ensure(log.entry_tags_verified, "audit_unverified")?;
+    let tip = log.active_tip.ok_or("audit_unverified")?;
+    ensure(
+        anchor.matches_tip(tip.entry_count, &tip.tip_hash, tip.end_offset),
+        "anchor_mismatch",
+    )?;
+    for file in log.per_file {
+        let text = std::fs::read_to_string(file.path).map_err(|_| "audit_unread")?;
+        for line in text.lines() {
+            visit(serde_json::from_str(line).map_err(|_| "audit_unread")?)?;
+        }
+    }
+    Ok(anchor)
 }
 
 /// One pending value row and no failed one, in a log its key verifies.
@@ -282,46 +415,45 @@ fn audited_once(
     nonce: &str,
     envelope_hash: &str,
 ) -> Result<(), &'static str> {
-    let writer =
-        super::approval_fixture::seed_writer(profile, name).map_err(|_| "audit_unverified")?;
-    let Ok(ValueActionSettlement::Owed(row)) = try_value_action_settlement(&writer, envelope_hash)
-    else {
-        return Err("audit_row_missing");
-    };
-    let [leg] = row.legs.as_slice() else {
-        return Err("audit_row_mismatch");
-    };
-    ensure(
-        row.approval_nonce.as_deref() == Some(nonce)
-            && row.tool == "stellar_pay"
-            && row.policy_decision == PolicyDecision::RequireApproval
-            && row.witness.is_some()
-            && row.chain_id.as_deref() == Some(profile.chain_id.caip2_str())
-            && leg.amount == Some(i128::from(expected.amount_stroops))
-            && leg.asset.as_deref() == Some("native")
-            && leg.destination_sha256.as_deref()
-                == Some(
-                    stellar_agent_core::hex::encode(&Sha256::digest(
-                        expected.destination.as_bytes(),
-                    ))
-                    .as_str(),
-                ),
-        "audit_row_mismatch",
-    )?;
-    let mut files = rotated_archives_newest_first(&profile.audit_log_path);
-    files.push(profile.audit_log_path.clone());
     let mut pending = 0;
-    for file in files {
-        let log = std::fs::read_to_string(file).map_err(|_| "audit_unread")?;
-        for line in log.lines() {
-            let entry: AuditEntry = serde_json::from_str(line).map_err(|_| "audit_unread")?;
-            match entry.event_kind {
-                EventKind::ValueActionPending { .. } => pending += 1,
-                EventKind::ValueActionFailed { .. } => return Err("audit_row_failed"),
-                _ => {}
+    verified_audit(name, profile, |row| {
+        match row.event_kind {
+            EventKind::ValueActionPending {
+                witness,
+                legs,
+                approval_nonce,
+                ..
+            } => {
+                pending += 1;
+                let [leg] = legs.as_slice() else {
+                    return Err("audit_row_mismatch");
+                };
+                ensure(
+                    row.envelope_hash.as_deref() == Some(envelope_hash)
+                        && approval_nonce.as_deref() == Some(nonce)
+                        && row.tool == "stellar_pay"
+                        && row.policy_decision == PolicyDecision::RequireApproval
+                        && witness.is_some()
+                        && row.chain_id.as_deref() == Some(profile.chain_id.caip2_str())
+                        && leg.amount == Some(i128::from(expected.amount_stroops))
+                        && leg.asset.as_deref() == Some("native")
+                        && leg.destination_sha256.as_deref()
+                            == Some(
+                                stellar_agent_core::hex::encode(&Sha256::digest(
+                                    expected.destination.as_bytes(),
+                                ))
+                                .as_str(),
+                            ),
+                    "audit_row_mismatch",
+                )?;
             }
+            EventKind::ValueActionFailed { .. } | EventKind::ValueActionSubmitted { .. } => {
+                return Err("audit_row_failed");
+            }
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
     ensure(pending == 1, "audit_row_count_invalid")
 }
 
@@ -332,7 +464,9 @@ async fn reported(
 ) -> Result<stellar_agent_network::TransactionRecord, &'static str> {
     let deadline = tokio::time::Instant::now() + REPORT_DEADLINE;
     loop {
-        if let Ok(record) = client.get_transaction_raw(hash).await
+        if let Ok(record) = tokio::time::timeout_at(deadline, client.get_transaction_raw(hash))
+            .await
+            .map_err(|_| "chain_unreported")?
             && record.status() != "NOT_FOUND"
         {
             return Ok(record);

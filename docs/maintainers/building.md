@@ -1563,7 +1563,8 @@ failures get one diagnostic retry after 60 seconds; browser suites can get
 a third attempt after 90 seconds. A build error, zero-test pass, or record setup
 failure gets no retry. A browser attempt gets none either when its log holds
 `field=payment_sent`: the `pay` child left a submitted receipt, its end is
-unconfirmed, or its success was not proven. An attempt that ends without that
+unconfirmed, or a payment, settlement or replay check failed.
+An attempt that ends without that
 report, or that fails in a later stage after a proven payment, is retried and
 pays again.
 Each attempt retains `<suite>.attempt-<n>.log` and
@@ -1815,7 +1816,7 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   A `pay` child waits for consent, is interrupted and must leave no signature.
   An `approve --id` child then delivers the consent through the browser, and a
   second `pay` child with the same business id signs and sends once. Only the
-  two `pay` children receive `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`. The harness
+  four `pay` children receive `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`. The harness
   reads the receipt, approval record, spending window and audit rows. It compares
   them with the transaction that both endpoints report. Both endpoints must agree
   on the balances before the payment. After it, the signer must have lost the amount
@@ -1825,6 +1826,13 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   that child runs, neither a cancellation nor its time limit ends it, because its
   payment may have left. The limit exceeds the sum of the waits inside `pay`, and
   an attempt whose child outlives it fails.
+- **Settlement and replay** use the same accounts. After the deadline and
+  recovery margin, the driver repeats `tx status` while the outcome is unknown.
+  Settlement must close the hold and record success for the proven hash. A retry under the same business id must exit zero. A changed
+  amount must produce `operation.business_id_conflict`. Both calls must preserve
+  the window and approval inbox bytes, receipt, anchored audit tip, source
+  sequence and balances at both endpoints. Separate offline runs stall the
+  RPC answer and lose the CLI output.
 
 Delivery checks distinguish queued CLI persistence (`audit.outbox_queued`) from
 verified delivered consent. Direct delivery confirms the reopened durable record

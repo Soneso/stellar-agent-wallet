@@ -227,7 +227,7 @@ test-loopback = ["stellar-agent-network/test-loopback"]
 #
 # `stellar-agent-core/protected-testnet-writes` lets the browser acceptance run
 # one payment from its protected testnet profile. The spawned binary also needs
-# `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`, which only the two `pay` children get.
+# `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`, which only `pay` children get.
 testnet-acceptance = [
     "test-helpers",
     "stellar-agent-core/test-helpers",

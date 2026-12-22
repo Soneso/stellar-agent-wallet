@@ -4340,7 +4340,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         );
     }
 
-    // The refusals of both `pay` children name a fixed category and no text of
+    // The refusals of `pay` children name a fixed category and no text of
     // the child.
     let write_cli = |body: &str| {
         let script = format!("#!/bin/sh\n# STELLAR_AGENT_TEST_STORAGE_ISOLATED\n{body}\n");
@@ -4353,7 +4353,8 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     };
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let surface = ConsentSurface::Pay { arguments: vec![] };
-    let send = |limit| consent::send_payment(&adapter, &cli_context, "prof", &surface, limit);
+    let send =
+        |limit| consent::send_payment(&adapter, &cli_context, "prof", &surface, limit).map(drop);
     let ample = std::time::Duration::from_secs(20);
     let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
     let readiness = OfflineReadiness::new(Arc::default());
@@ -4407,6 +4408,109 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         let expected = expected.map_err(|category| platform::refused("payment", category));
         assert_eq!(send(ample), expected, "{output}");
     }
+    let payment = ExpectedPayment {
+        business_id: "retry",
+        source: "source",
+        destination: "owner",
+        amount_stroops: 2,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let calls = Cell::new(0);
+    let retries = |change_at| {
+        calls.set(0);
+        runtime.block_on(consent::settle_and_replay(
+            &adapter,
+            &cli_context,
+            "prof",
+            payment,
+            &ProvenPayment {
+                tx_hash: "hash".into(),
+                ledger: 42,
+            },
+            ample,
+            async || {
+                calls.set(calls.get() + 1);
+                Ok(calls.get() == change_at)
+            },
+        ))
+    };
+    let script = r#"
+test "$1" = offline-grant || exit 2
+shift
+case "$*" in
+  "tx status hash --profile prof") test -z "$STELLAR_AGENT_TEST_PROTECTED_WRITES" || exit 2
+    echo '{"ok":true,"data":{"tx_hash":"hash","chain_status":"SUCCESS","ledger":42}}' ;;
+  "pay owner 0.0000002 XLM --source source --business-id retry --profile prof") echo '{"ok":true,"data":{"status":"replayed","business_id":"retry","operation":{"state":"succeeded","tx_hash":"hash","ledger":42}}}' ;;
+  "pay owner 0.0000001 XLM --source source --business-id retry --profile prof") echo '{"ok":false,"error":{"code":"operation.business_id_conflict"}}'; exit 1 ;;
+  *) exit 2 ;;
+esac"#;
+    for (old, new, category) in [
+        (
+            r#""tx_hash":"hash""#,
+            r#""tx_hash":"other""#,
+            "status_hash_mismatch",
+        ),
+        ("SUCCESS", "FAILED", "status_mismatch"),
+        ("true", "false", "ceremony_refused"),
+        ("42", "43", "status_mismatch"),
+        (
+            r#""hash","ledger":42"#,
+            r#""hash","ledger":43"#,
+            "replay_mismatch",
+        ),
+        ("replayed", "submitted", "replay_mismatch"),
+        (
+            r#""business_id":"retry""#,
+            r#""business_id":"other""#,
+            "replay_mismatch",
+        ),
+        ("succeeded", "expired", "replay_mismatch"),
+        (
+            r#""succeeded","tx_hash":"hash""#,
+            r#""succeeded","tx_hash":"other""#,
+            "replay_mismatch",
+        ),
+        ("exit 1", "exit 2", "unexpected_exit"),
+        ("exit 1", "exit 0", "ceremony_refused"),
+        ("false", "true", "ceremony_failed"),
+        ("business_id_conflict", "other", "ceremony_failed"),
+    ] {
+        write_cli(&script.replacen(old, new, 1));
+        let error = retries(0).unwrap_err();
+        assert_eq!(
+            (error.field, error.category),
+            ("payment_sent", category),
+            "{old}"
+        );
+    }
+    write_cli(&script.replace(
+        "shift",
+        r#"shift
+if [ "$1" = tx ] && [ ! -f "$STELLAR_AGENT_HOME/polled" ]; then
+  touch "$STELLAR_AGENT_HOME/polled"
+  echo '{"ok":true,"data":{"tx_hash":"hash","chain_status":"UNKNOWN"}}'
+  exit 0
+fi"#,
+    ));
+    retries(0).unwrap();
+    write_cli(script);
+    assert_eq!(calls.get(), 3);
+    for step in [2, 3] {
+        assert_eq!(
+            retries(step),
+            Err(platform::refused("payment_sent", "replay_changed_stores"))
+        );
+        assert_eq!(calls.get(), step);
+    }
+    write_cli(&script.replace(
+        r#"{"ok":false,"error":{"code":"operation.business_id_conflict"}}'; exit 1"#,
+        r#"{"ok":true,"data":{}}'"#,
+    ));
+    assert_eq!(retries(0).unwrap_err().category, "conflict_accepted");
+    failing("network.rpc_timeout");
+    assert_eq!(retries(0).unwrap_err().field, "payment_sent");
+    assert_eq!(calls.get(), 0);
+
     // Past its limit the child keeps running, and the refusal counts as sent.
     let ended = root.path().join("payment-ended");
     write_cli(&format!("sleep 1\n: > '{}'", ended.display()));
@@ -4440,7 +4544,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     assert!(!begun.exists(), "a cancelled attempt started a payment");
     let running = CancelledOnce(&adapter, &begun);
     assert_eq!(
-        consent::send_payment(&running, &cli_context, "prof", &surface, ample),
+        consent::send_payment(&running, &cli_context, "prof", &surface, ample).map(drop),
         Ok(())
     );
     assert!(running.cancelled() && ended.exists());
