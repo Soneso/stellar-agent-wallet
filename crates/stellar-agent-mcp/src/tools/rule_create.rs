@@ -5932,11 +5932,9 @@ mod tests {
     #[serial_test::serial]
     async fn rule_commit_and_sep43_share_one_lock_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
         struct ConcurrentRecord {
             inner: InMemoryRuleApprovalSpentStore,
             pending: std::path::PathBuf,
-            entered: std::sync::mpsc::Sender<()>,
             loads: AtomicUsize,
             stores: AtomicUsize,
         }
@@ -5946,10 +5944,7 @@ mod tests {
                     PendingApprovalStore::open(self.pending.clone()).is_ok(),
                     "the spent lock is acquired before the pending lock"
                 );
-                if self.loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.entered.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(30));
-                }
+                self.loads.fetch_add(1, Ordering::SeqCst);
                 self.inner.load()
             }
             fn store(&self, value: &str) -> Result<(), SpentSetError> {
@@ -5981,23 +5976,30 @@ mod tests {
             .unwrap()
             .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
             .unwrap();
-        let (entered, ready) = std::sync::mpsc::channel();
         let record = Arc::new(ConcurrentRecord {
             inner: InMemoryRuleApprovalSpentStore::default(),
             pending: path,
-            entered,
             loads: AtomicUsize::new(0),
             stores: AtomicUsize::new(0),
         });
         server.rule_approval_spent_store_override = Some(record.clone());
-        let (finished, results) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let finished_rule = finished.clone();
+            // Owned here, so a panic in either call drops its end and wakes the other.
+            let (prepared, ready) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
             let server_ref = &server;
-            scope.spawn(move || {
+            let rule = scope.spawn(move || {
                 CONSUME_REFUSAL.with(|fault| {
                     *fault.borrow_mut() =
                         Some(stellar_agent_core::approval::ApprovalError::NotFound);
+                });
+                // Between its two locked spans the rule commit waits for the
+                // whole SEP-43 call, so neither call meets a lock the other holds.
+                BEFORE_RULE_RELOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        prepared.send(()).unwrap();
+                        released.recv().expect("the SEP-43 call finishes");
+                    }));
                 });
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -6005,34 +6007,15 @@ mod tests {
                     .unwrap()
                     .block_on(server_ref.call_stellar_rule_create_commit(args))
                     .unwrap();
-                finished_rule
-                    .send((
-                        "rule",
-                        Some(crate::tools::common::assert_business_envelope(&result).0),
-                    ))
-                    .unwrap();
+                crate::tools::common::assert_business_envelope(&result).0
             });
-            ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            scope.spawn(|| {
-                let result = server.sep43_spend_approval(&nonce, &xdr);
-                finished
-                    .send((
-                        "sep43",
-                        result.err().map(|result| {
-                            crate::tools::common::assert_business_envelope(&result).0
-                        }),
-                    ))
-                    .unwrap();
-            });
-            let mut outcomes = std::collections::BTreeMap::new();
-            for _ in 0..2 {
-                let (name, result) = results
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("both calls finish within the bound");
-                outcomes.insert(name, result);
-            }
-            assert_eq!(outcomes["rule"].as_deref(), Some("approval.not_found"));
-            assert_eq!(outcomes["sep43"], None, "SEP-43 releases its signature");
+            ready.recv().expect("the rule commit prepares");
+            let sep43 = server
+                .sep43_spend_approval(&nonce, &xdr)
+                .map_err(|result| crate::tools::common::assert_business_envelope(&result).0);
+            release.send(()).unwrap();
+            assert_eq!(rule.join().unwrap(), "approval.not_found");
+            assert_eq!(sep43, Ok(()), "SEP-43 releases its signature");
         });
         assert_eq!(
             record.loads.load(Ordering::SeqCst),

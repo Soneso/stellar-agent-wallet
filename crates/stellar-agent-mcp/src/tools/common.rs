@@ -6065,11 +6065,6 @@ pub(crate) mod tests {
 
     // ── presented_classic_deadline ──────────────────────────────────────────────
 
-    /// How far a test's fixed mainnet clock runs ahead of the system clock:
-    /// an approval entry is created on the system clock, and the resolver
-    /// refuses an entry created after its own now.
-    const CLOCK_LEAD_MS: u64 = 5_000;
-
     /// A classic envelope whose time bounds are `min_time..=max_time`.
     fn timed_envelope(min_time: u64, max_time: u64) -> String {
         stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
@@ -6134,7 +6129,7 @@ pub(crate) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
         let untimed = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
@@ -6169,7 +6164,7 @@ pub(crate) mod tests {
     #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
         use stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let now = now - now % 1000;
         let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
@@ -13409,6 +13404,40 @@ pub(crate) mod tests {
             }
         }
 
+        /// Holds the wall, mainnet and policy clocks at one instant until
+        /// dropped. The wall clock also drives the RPC doubles the calling
+        /// thread mounted.
+        pub(crate) struct FrozenInstant {
+            wall_ms: Arc<std::sync::atomic::AtomicU64>,
+            _wall: WallClockGuard,
+            network: stellar_agent_network::clock::TestClockGuard,
+            policy: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
+        }
+
+        impl FrozenInstant {
+            pub(crate) fn at(now_ms: u64) -> Self {
+                let wall_ms = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+                let read = Arc::clone(&wall_ms);
+                Self {
+                    wall_ms,
+                    _wall: install_wall_clock(Arc::new(
+                        stellar_agent_core::timefmt::MockClock::new(move || {
+                            Ok(read.load(Ordering::SeqCst))
+                        }),
+                    )),
+                    network: stellar_agent_network::clock::set_now_ms_for_test(now_ms),
+                    policy: stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now_ms),
+                }
+            }
+
+            /// Moves every clock to `now_ms`.
+            pub(crate) fn set(&self, now_ms: u64) {
+                self.wall_ms.store(now_ms, Ordering::SeqCst);
+                self.network.set(now_ms);
+                self.policy.set(now_ms);
+            }
+        }
+
         /// A callback the RPC double runs before it answers a request.
         pub(crate) type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
         /// A callback the RPC double runs with the request method and JSON body.
@@ -16257,8 +16286,8 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _frozen = FrozenInstant::at(now);
             for tool in Tool::ALL {
                 let run = ClassicRun::new(tool).await;
                 let max_time =
@@ -16274,26 +16303,16 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let held = Arc::new(std::sync::atomic::AtomicU64::new(now));
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
-            let wall = Arc::clone(&held);
-            let _wall_clock =
-                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-                    move || Ok(wall.load(Ordering::SeqCst)),
-                )));
-            let set_now = |ms: u64| {
-                held.store(ms, Ordering::SeqCst);
-                clock.set(ms);
-            };
+            let clock = FrozenInstant::at(now);
             for tool in Tool::ALL {
-                set_now(now);
+                clock.set(now);
                 let run = ClassicRun::new(tool).await.envelope_route();
                 let approved = run.args["envelope_xdr"].as_str().unwrap();
                 assert_eq!(
                     presented_classic_deadline(approved).unwrap(),
                     now / 1000 + 120
                 );
-                set_now(now + 10_000);
+                clock.set(now + 10_000);
                 let result = run.commit().await;
                 assert_eq!(result["ok"], true, "{tool:?}: {result}");
                 let sent = run.control.sent();
@@ -16317,13 +16336,12 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
             use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = FrozenInstant::at(now);
             // An envelope record's operation ends at the envelope deadline,
             // which ends the payment approval's signed interval, so a proven
             // commit refuses at the approval gate. A commit under policy
             // authority reaches the deadline check itself.
-            clock.set(now);
             let run = ClassicRun::new(Tool::Pay).await.pay_envelope_record().await;
             clock.set(now + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             let result = run.commit().await;
@@ -17185,14 +17203,8 @@ pub(crate) mod tests {
                 Uint256, WriteXdr as _,
             };
 
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let wall = Arc::new(std::sync::atomic::AtomicU64::new(now));
-            let wall_read = Arc::clone(&wall);
-            let _wall_clock =
-                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-                    move || Ok(wall_read.load(Ordering::SeqCst)),
-                )));
-            let mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = FrozenInstant::at(now);
 
             let run = ClassicRun::allowed(Tool::Pay).await;
             let sent_a = run.commit().await;
@@ -17230,8 +17242,7 @@ pub(crate) mod tests {
 
             // Advance past Operation A's on-chain deadline so its recovery is due.
             let later = now + 180_000;
-            wall.store(later, Ordering::SeqCst);
-            mainnet_clock.set(later);
+            clock.set(later);
             run.control.clear();
             run.oracle_control.clear();
 
@@ -19388,8 +19399,8 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn deadline_refusals_keep_handler_nonce() {
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _frozen = FrozenInstant::at(now);
             for tool in Tool::ALL {
                 for (deadline, label) in [
                     (None, "deadline_missing"),

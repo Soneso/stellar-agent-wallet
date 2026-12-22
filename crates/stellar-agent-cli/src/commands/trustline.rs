@@ -3458,7 +3458,6 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod mainnet_full {
         use super::*;
-        use std::rc::Rc;
         use std::sync::Arc;
 
         use serde_json::Value;
@@ -3467,7 +3466,7 @@ pub(crate) mod tests {
         use stellar_agent_test_support::signed_envelope::get_network_result;
 
         use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, Spec, TRUSTLINE_ASSET,
+            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, TRUSTLINE_ASSET,
             assert_no_invalidation, balance_floor, minimum_reserve, refusal_warnings,
             trustline_rule,
         };
@@ -3611,8 +3610,8 @@ pub(crate) mod tests {
                 .rules(vec![trustline_rule("allow", "")])
                 .build()
                 .await;
-            let base_ms = now() + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let base_ms = now();
+            let clock = PinnedClock::new(base_ms);
             let first = run(&fixture, &mainnet_args(&fixture)).await;
             assert_eq!(first.code, 0, "{}", first.envelope);
             let a_tx_hash = first.envelope["data"]["tx_hash"]
@@ -3620,7 +3619,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_owned();
             primary.advance_sequence(&agent(), -1);
-            clock.set(base_ms + 5_000);
+            clock.hand.set(base_ms + 5_000);
             let signers_before = signer_resolutions_on_this_thread();
 
             let mut second = mainnet_args(&fixture);
@@ -3902,8 +3901,8 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_trustline() {
             let fixture = spec("mainnet-trustline-accept").build().await;
 
-            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = now();
+            let _clock = PinnedClock::new(built_at_ms);
             let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
@@ -3933,10 +3932,8 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-trustline-elapsed").build().await;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
-            fixture.present_past_the_deadline(Rc::clone(&clock));
+            let clock = PinnedClock::new(now());
+            fixture.present_past_the_deadline(Arc::clone(&clock.hand));
             let args = mainnet_args(&fixture);
             let resolutions = signer_resolutions_on_this_thread();
             let (capture, _guard) = WarningCapture::capture(None);
@@ -4209,23 +4206,12 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_submit_refusal_renders_the_after_signing_text() {
             let started_at = now();
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                started_at,
-            ));
-            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
-                stellar_agent_core::timefmt::MockClock::new(|| {
-                    Ok(stellar_agent_network::clock::now_ms().unwrap())
-                }),
-            ));
+            let clock = PinnedClock::new(started_at);
             // The script lives on in the pooled mock server after the test,
             // so it holds the clock weakly: the override ends with `clock`.
-            let advance = Arc::downgrade(&clock);
-            let endpoint = || {
-                ledger(true, 0)
-                    .with_close_clock(|| stellar_agent_network::clock::now_ms().unwrap() / 1000)
-            };
+            let advance = Arc::downgrade(&clock.hand);
             let fixture = Spec::new("mainnet-trustline-submit")
-                .primary(endpoint().with_script(move |method, index, _| {
+                .primary(ledger(true, 0).with_script(move |method, index, _| {
                     if method == "getNetwork"
                         && index == 2
                         && let Some(clock) = advance.upgrade()
@@ -4234,12 +4220,12 @@ pub(crate) mod tests {
                     }
                     None
                 }))
-                .oracle(endpoint())
+                .oracle(ledger(true, 0))
                 .build()
                 .await;
 
             // Issuance and authorization share the clock after a delayed setup.
-            clock.set(started_at + 6_000);
+            clock.hand.set(started_at + 6_000);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(
@@ -4357,6 +4343,7 @@ pub(crate) mod tests {
         /// floor source, which requests the trustline too: removing the
         /// held trustline at 1.6 XLM against 1.5 XLM signs and sends.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn removing_a_held_trustline_under_a_floor_adds_no_reserve() {
             let agent = agent();
@@ -4409,6 +4396,7 @@ pub(crate) mod tests {
         /// trustline's fee takes the observed balance below a floor at that
         /// balance.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let fixture = Spec::new("mainnet-trustline-floor")

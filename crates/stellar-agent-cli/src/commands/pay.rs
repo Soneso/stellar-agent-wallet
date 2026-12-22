@@ -7900,7 +7900,7 @@ pub(crate) mod tests {
             bound_recorders_on_this_thread, submission_kinds_on_this_thread,
         };
         use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, AGENT_VAR, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, Spec,
+            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec,
             assert_no_invalidation, balance_floor, install_ledger_double, minimum_reserve,
             open_authorizations_of, pay_rule, pay_rule_capped, refusal_warnings,
         };
@@ -8161,8 +8161,8 @@ pub(crate) mod tests {
                 .rules(vec![pay_rule("allow", "")])
                 .build()
                 .await;
-            let base_ms = now() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let base_ms = now();
+            let clock = PinnedClock::new(base_ms);
             let first = run(&fixture, &memo_args(&fixture)).await;
             assert_eq!(first.code, 0, "{}", first.envelope);
             let a_tx_hash = first.envelope["data"]["tx_hash"]
@@ -8172,7 +8172,7 @@ pub(crate) mod tests {
             // Keep primary reading stale sequence S so B targets the same S+1.
             primary.advance_sequence(&agent, -1);
             // Advance clock so B builds with a distinct max_time.
-            clock.set(base_ms + 5_000);
+            clock.hand.set(base_ms + 5_000);
             let receipts_before = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
             assert_eq!(receipts_before.len(), 1);
             assert_eq!(receipts_before[0].status, ReceiptStatus::Pending);
@@ -8215,56 +8215,15 @@ pub(crate) mod tests {
             }
         }
 
-        #[tokio::test(flavor = "current_thread")]
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn cli_primary_success_sequence_counterexample() {
-            use std::sync::{
-                Arc, Mutex,
-                atomic::{AtomicU64, Ordering},
-            };
+            use std::sync::{Arc, Mutex};
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
             use stellar_agent_network::policy_state::PersistedWindowStore;
-            // Pin both the mainnet authorization clock and the thread-local wall
-            // clock together while holding Tokio time still, so slow hosts cannot
-            // let `policy_now_ms()` or `operational_check` drift past the fixed
-            // mainnet clock or expire runtime deadlines.
-            struct PinnedClock {
-                mainnet: stellar_agent_network::clock::TestClockGuard,
-                wall_ms: Arc<AtomicU64>,
-                _wall: stellar_agent_core::timefmt::test_clock::Guard,
-                tokio_hold: Option<stellar_agent_test_support::timing::ClockHold>,
-            }
-            impl PinnedClock {
-                fn new(now_ms: u64) -> Self {
-                    let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
-                    let wall_ms = Arc::new(AtomicU64::new(now_ms));
-                    let read_ms = Arc::clone(&wall_ms);
-                    let wall = stellar_agent_core::timefmt::test_clock::install(Arc::new(
-                        stellar_agent_core::timefmt::MockClock::new(move || {
-                            Ok(read_ms.load(Ordering::SeqCst))
-                        }),
-                    ));
-                    tokio::time::pause();
-                    let tokio_hold = Some(stellar_agent_test_support::timing::ClockHold::new());
-                    Self {
-                        mainnet,
-                        wall_ms,
-                        _wall: wall,
-                        tokio_hold,
-                    }
-                }
-                fn set(&self, now_ms: u64) {
-                    self.mainnet.set(now_ms);
-                    self.wall_ms.store(now_ms, Ordering::SeqCst);
-                }
-            }
-            impl Drop for PinnedClock {
-                fn drop(&mut self) {
-                    drop(self.tokio_hold.take());
-                    tokio::time::resume();
-                }
-            }
+            // Holds Tokio time still, so a slow host expires no runtime deadline.
+            let _hold = stellar_agent_test_support::timing::ClockHold::new();
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
 
@@ -8287,15 +8246,15 @@ pub(crate) mod tests {
                 let answers: Arc<Mutex<[Option<Value>; 2]>> = Arc::default();
                 let make_rpc = |role: usize| {
                     let ans = Arc::clone(&answers);
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                        .with_close_clock(wallet_secs)
-                        .with_script(move |method, _, _| {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                        move |method, _, _| {
                             if method == "getTransaction" {
                                 ans.lock().unwrap()[role].clone()
                             } else {
                                 None
                             }
-                        })
+                        },
+                    )
                 };
                 let primary = make_rpc(0);
                 let oracle = make_rpc(1);
@@ -8311,7 +8270,7 @@ pub(crate) mod tests {
                     .rules(vec![pay_rule("allow", ""), status_rule.clone()])
                     .build()
                     .await;
-                let base_ms = now() + CLOCK_LEAD_MS;
+                let base_ms = now();
                 let clock = PinnedClock::new(base_ms);
 
                 // Step 2: submit A at S+1=101; primary reports SUCCESS, oracle nonconfirming.
@@ -8347,7 +8306,7 @@ pub(crate) mod tests {
 
                 // Step 4: both endpoints still report S=100; B targets S+1=101 -> refuses pre-sign.
                 primary.advance_sequence(&agent, -1);
-                clock.set(base_ms + 5_000);
+                clock.hand.set(base_ms + 5_000);
                 let signers_before = signer_resolutions_on_this_thread();
                 let mut b_args = memo_args(&fixture);
                 b_args.memo_text = Some("invoice-b".into());
@@ -8369,7 +8328,7 @@ pub(crate) mod tests {
 
                 // Step 6a: supply real agreeing inclusion through tx status at due time.
                 let due_ms = (a_max_time + 6) * 1_000;
-                clock.set(due_ms);
+                clock.hand.set(due_ms);
                 let agreed_body = json!({
                     "status": "SUCCESS",
                     "txHash": a_tx_hash,
@@ -8406,7 +8365,7 @@ pub(crate) mod tests {
                     "succeeded"
                 );
                 // Fresh independent B now proceeds and signs cleanly.
-                clock.set(due_ms + CLOCK_LEAD_MS);
+                clock.hand.set(due_ms + 5_000);
                 *answers.lock().unwrap() = [None, None];
                 let mut b_ok_args = memo_args(&fixture);
                 b_ok_args.memo_text = Some("invoice-after-checked".into());
@@ -8422,9 +8381,8 @@ pub(crate) mod tests {
                 let make_seq_rpc = |role: usize| {
                     let mode = Arc::clone(&mode);
                     let agent_id = agent.clone();
-                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                        .with_close_clock(wallet_secs)
-                        .with_script(move |method, _, body| {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                        move |method, _, body| {
                             let m = mode.load(std::sync::atomic::Ordering::SeqCst);
                             if method == "getTransaction" {
                                 if m == 0 && role == 1 {
@@ -8483,7 +8441,8 @@ pub(crate) mod tests {
                                 }));
                             }
                             None
-                        })
+                        },
+                    )
                 };
                 let primary = make_seq_rpc(0);
                 let oracle = make_seq_rpc(1);
@@ -8493,7 +8452,7 @@ pub(crate) mod tests {
                     .rules(vec![pay_rule("allow", ""), status_rule])
                     .build()
                     .await;
-                let base_ms = now() + CLOCK_LEAD_MS;
+                let base_ms = now();
                 let clock = PinnedClock::new(base_ms);
                 let first = run(&fixture, &memo_args(&fixture)).await;
                 assert_eq!(first.code, 0, "{}", first.envelope);
@@ -8509,7 +8468,7 @@ pub(crate) mod tests {
 
                 // Trigger real paired post-expiry sequence-only release via tx status.
                 let recovery_ms = (a_max_time + 20) * 1_000;
-                clock.set(recovery_ms);
+                clock.hand.set(recovery_ms);
                 mode.store(1, std::sync::atomic::Ordering::SeqCst);
                 crate::common::render::take_rendered_for_test();
                 let status_rc =
@@ -8541,7 +8500,7 @@ pub(crate) mod tests {
                 );
 
                 // Restore normal endpoint mode at sequence S=100; fresh independent B at S+1=101 signs & sends!
-                clock.set(recovery_ms + CLOCK_LEAD_MS);
+                clock.hand.set(recovery_ms + 5_000);
                 mode.store(2, std::sync::atomic::Ordering::SeqCst);
                 let mut b_args = memo_args(&fixture);
                 b_args.memo_text = Some("invoice-seq-released".into());
@@ -8779,8 +8738,8 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = now();
+            let clock = PinnedClock::new(built_at_ms);
             let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &memo_args(&fixture)).await;
 
@@ -8843,10 +8802,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .execution_expires_at_ms;
             let status_at = execution_end - 100_000;
-            clock.set(status_at);
-            let system_secs = now() / 1000;
+            clock.hand.set(status_at);
             for endpoint in &endpoints {
-                endpoint.close_health_ahead(status_at / 1000 + 1 - system_secs);
+                endpoint.close_health_ahead(1);
             }
             let status = || async {
                 crate::common::render::take_rendered_for_test();
@@ -9870,24 +9828,8 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope() {
             let mut fixture = Spec::new("mainnet-pay-slow-confirm").build().await;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
-            let advance = Rc::clone(&clock);
-            let mut answer = driver::fixture_credential();
-            fixture.present_with(move |ceremony| {
-                // The operator answers one second past the envelope's
-                // on-chain deadline, chosen when the envelope was built.
-                let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
-                advance.set(
-                    prompted_at
-                        + (stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
-                            + 1)
-                            * 1000,
-                );
-                answer(ceremony)
-            });
-
+            let clock = PinnedClock::new(now());
+            fixture.present_past_the_deadline(Arc::clone(&clock.hand));
             let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
             let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &ledger_args(&fixture)).await;
@@ -10270,18 +10212,21 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn an_expired_authorization_refuses_at_the_attach() {
             let name = "mainnet-pay-expired-attach";
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
-            let advance = Arc::downgrade(&clock);
+            let clock = PinnedClock::new(now());
+            let advance = Arc::downgrade(&clock.hand);
             let minted = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let minted_at = Arc::clone(&minted);
             let fixture = Spec::new(name)
                 .oracle(accounts().with_script(move |method, _, _| {
-                    if method == "getLatestLedger" {
-                        let open = open_authorizations_of(name, mainnet_now());
-                        minted_at.store(open[0].minted_at_ms, std::sync::atomic::Ordering::SeqCst);
-                        advance.upgrade().unwrap().set(open[0].expires_at_ms + 1);
+                    if method == "getLatestLedger"
+                        && let Some(clock) = advance.upgrade()
+                    {
+                        clock.update(|| {
+                            let open = open_authorizations_of(name, mainnet_now());
+                            minted_at
+                                .store(open[0].minted_at_ms, std::sync::atomic::Ordering::SeqCst);
+                            open[0].expires_at_ms + 1
+                        });
                     }
                     None
                 }))
@@ -10390,10 +10335,8 @@ pub(crate) mod tests {
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
                 .build()
                 .await;
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
-            let advance = Arc::clone(&clock);
+            let clock = PinnedClock::new(now());
+            let advance = Arc::clone(&clock.hand);
             let name = fixture.name;
             let (_ledger, _calls) = install_ledger_double(
                 || Ok(()),
@@ -10429,12 +10372,11 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn an_expiry_inside_the_pre_send_hook_is_the_hooks_refusal() {
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
+            let started_at = now();
+            let clock = PinnedClock::new(started_at);
             // The script lives on in the pooled mock server after the test,
             // so it holds the clock weakly: the override ends with `clock`.
-            let advance = Arc::downgrade(&clock);
+            let advance = Arc::downgrade(&clock.hand);
             let fixture = Spec::new("mainnet-pay-hook-expiry")
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
                 .primary(accounts().with_script(move |method, index, _| {
@@ -10442,7 +10384,7 @@ pub(crate) mod tests {
                         && index == 2
                         && let Some(clock) = advance.upgrade()
                     {
-                        clock.set(now() + 3_600_000);
+                        clock.set(started_at + 3_600_000);
                     }
                     None
                 }))
@@ -11403,6 +11345,7 @@ pub(crate) mod tests {
         /// confirms, records, nor sends. A funded one signs and sends once,
         /// through the resolver's locked floor admission.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             for (name, min_stroops, code) in [

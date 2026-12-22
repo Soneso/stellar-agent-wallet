@@ -519,8 +519,19 @@ fn ledger_close_now() -> String {
     now_secs().to_string()
 }
 
+/// The wall clock of a test that pins it, in milliseconds, for the endpoints'
+/// own threads; 0 keeps the host clock. Every test that pins the clock and
+/// every test that builds a [`ClassicRpc`] shares the plain `serial` lock, so
+/// no other test reads a pinned value.
+pub(crate) static PINNED_WALL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The current Unix time in seconds.
 fn now_secs() -> u64 {
+    let pinned_ms = PINNED_WALL_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if pinned_ms != 0 {
+        return pinned_ms / 1_000;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
