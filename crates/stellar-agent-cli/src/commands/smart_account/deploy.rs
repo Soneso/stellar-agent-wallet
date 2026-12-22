@@ -38,18 +38,12 @@ pub(super) struct Preflight {
     pub(super) fee: ResolvedFeePerOp,
 }
 
-/// The wire code and message of a `deploy-*` refusal.
-pub(super) struct Refusal {
-    code: &'static str,
-    message: String,
-}
+/// The error envelope of a `deploy-*` refusal.
+pub(super) struct Refusal(Envelope<()>);
 
 impl From<WalletError> for Refusal {
     fn from(error: WalletError) -> Self {
-        Self {
-            code: error.code(),
-            message: error.message(),
-        }
+        Self(Envelope::err(&error))
     }
 }
 
@@ -63,10 +57,7 @@ impl Refusal {
     /// Prints the refusal through [`print_error`]: an error envelope, or one
     /// line under `--output table`. Returns exit code `1`.
     pub(super) fn print(&self, format: OutputFormat) -> i32 {
-        print_error(
-            &Envelope::<()>::err_raw(self.code, self.message.as_str()),
-            format,
-        );
+        print_error(&self.0, format);
         1
     }
 }
@@ -78,11 +69,8 @@ impl Refusal {
 /// only through the warning `Wallet::unlock` emits.
 pub(super) async fn preflight(flags: DeployFlags<'_>) -> Result<Preflight, Refusal> {
     let resolved = resolve_profile_name(flags.profile);
-    let (profile, _origin) =
-        load_profile_or_synthesize_testnet(&resolved).map_err(|e| Refusal {
-            code: e.code(),
-            message: e.message(),
-        })?;
+    let (profile, _origin) = load_profile_or_synthesize_testnet(&resolved)
+        .map_err(|e| Refusal(Envelope::err_raw(e.code(), e.message())))?;
     ensure_cli_write_supported(&profile, &resolved.name)?;
     let context = network_context_for_command(
         &profile,
@@ -178,11 +166,22 @@ mod tests {
             valid_until: 10,
             current: 11,
         };
-        let refusal = Refusal::from(&error);
-        assert_eq!(refusal.code, "sa.rule_expired");
-        assert_eq!(
-            refusal.message,
-            format!("smart-account operation failed (sa.rule_expired): {error}")
+        let message = format!("smart-account operation failed (sa.rule_expired): {error}");
+        let hash = "ab".repeat(32);
+        let sent = SaError::AfterSignedRequest(
+            Box::new(error),
+            stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                envelope_hash: Some(hash.clone()),
+            },
         );
+        let local = Refusal::from(sent.inner()).0;
+        assert!(
+            matches!(local.error, Some(e) if e.code == "sa.rule_expired" && e.message == message)
+        );
+        let reply = Refusal::from(&sent).0;
+        assert!(matches!(reply.error, Some(e) if e.code == "sa.rule_expired"
+            && e.message == format!("{message}. {}", stellar_agent_core::error::signed_retry(None))
+            && e.details.as_ref().is_some_and(|d| d["envelope_hash"] == hash)));
     }
 }

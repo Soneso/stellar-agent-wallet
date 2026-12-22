@@ -347,9 +347,8 @@ pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> 
 ///   continues past a failed attempt for a `ProfileOrigin::Synthesized`
 ///   profile. A host with no platform keyring store, such as a container
 ///   without a Secret Service, therefore never blocks the zero-config
-///   quickstart's signing. The sites are `pay::init_keyring_for_origin`, the
-///   analogous helper in `claim`, and the inline attempt in
-///   `accounts create`'s sponsored path.
+///   quickstart's signing. Both `pay` and `claim` call [`init_keyring_for_origin`].
+///   Sponsored `accounts create` handles the failure inline.
 /// - The smart-account signing opener
 ///   ([`crate::commands::smart_account::common::open_audit_writer`]) returns a
 ///   keyring store registration failure for a `ProfileOrigin::Persisted`
@@ -369,6 +368,33 @@ pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> 
 /// policy engine, is expected to have a working platform keyring and to have
 /// run `stellar-agent profile rotate-audit-key <name>`.
 pub(crate) use stellar_agent_core::profile::loader::ProfileOrigin;
+
+/// A persisted profile needs the platform keyring for audit and owner reads.
+/// Zero-config profiles tolerate the same failure here and at audit preflight.
+pub(crate) fn init_keyring_for_origin<InitKeyring>(
+    resolved: &ResolvedProfileName,
+    origin: ProfileOrigin,
+    init_keyring: InitKeyring,
+) -> Result<(), WalletError>
+where
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
+    if let Err(e) = init_keyring() {
+        match origin {
+            ProfileOrigin::Persisted => return Err(e),
+            ProfileOrigin::Synthesized => {
+                tracing::warn!(
+                    profile = %resolved.name,
+                    error = %e,
+                    "platform keyring store unavailable for the synthesized zero-config \
+                     profile; continuing warn-only — the audit pre-flight below already \
+                     tolerates this for a synthesized profile"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Loads the resolved profile, falling back to an in-memory `Noop`-engine
 /// testnet profile only when no profile was named and no `<name>.toml` file

@@ -946,7 +946,7 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// Raised by the entry and returned unchanged:
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::SignerSetMissingBaseline`] /
     ///   [`SaError::SignerSetBaselineLegacy`]: the rule has no state row, or
@@ -1078,7 +1078,7 @@ impl SignersManager {
         let removed = match removal {
             Ok(removed) => removed,
             Err(error) => {
-                let pending_add = match &error {
+                let pending_add = match error.inner() {
                     // The removal was sent and may land: the record names the
                     // destination before the pair stops.
                     SaError::SubmissionUnresolved {
@@ -1099,9 +1099,15 @@ impl SignersManager {
             }
         };
         let pending_add = pending(&removed.tx_hash, true);
-        let stopped = |error: SaError| PairFailure {
-            error,
-            pending_add: Some(pending_add.clone()),
+        let stopped = |error: SaError| {
+            let add_tx_hash = match error.inner() {
+                SaError::SubmissionUnresolved { tx_hash, .. } => tx_hash.clone(),
+                _ => None,
+            };
+            PairFailure {
+                error: removed.confirmed_error(error),
+                pending_add: Some(pending_add.clone().with_add_tx_hash(add_tx_hash)),
+            }
         };
 
         let recorded = self
@@ -1146,16 +1152,7 @@ impl SignersManager {
                 Some(ExpectedReturn::U32),
             )
             .await
-            .map_err(|error| {
-                let add_tx_hash = match &error {
-                    SaError::SubmissionUnresolved { tx_hash, .. } => tx_hash.clone(),
-                    _ => None,
-                };
-                PairFailure {
-                    error,
-                    pending_add: Some(pending_add.clone().with_add_tx_hash(add_tx_hash)),
-                }
-            })?;
+            .map_err(stopped)?;
 
         // The add confirmed: a failure from here on returns no pending add,
         // since the add is on chain and the refresh records the chain state.
@@ -1176,7 +1173,7 @@ impl SignersManager {
         self.write_confirmed_state_row(
             rule_id,
             &smart_account_redacted,
-            &mutation.tx_hash,
+            &mutation.submitted,
             request_id,
             |_| {
                 AuditEntry::new_sa_signer_added_v2(
@@ -1198,13 +1195,13 @@ impl SignersManager {
             &smart_account_redacted,
             from_hash,
             to_hash,
-            &mutation.tx_hash,
+            &mutation.submitted.tx_hash,
             request_id,
         );
 
         Ok(MigratedPair {
             remove_tx_hash: removed.tx_hash,
-            add_tx_hash: mutation.tx_hash,
+            add_tx_hash: mutation.submitted.tx_hash,
             new_signer_id,
         })
     }
@@ -1251,27 +1248,21 @@ impl SignersManager {
             smart_account_redacted,
             without_signer(before, signer_id),
             observation,
-            &removed.tx_hash,
+            removed,
             request_id,
         )?;
         let account = account_digest(&self.network_passphrase, smart_account_strkey);
-        self.write_confirmed_state_row(
-            rule_id,
-            smart_account_redacted,
-            &removed.tx_hash,
-            request_id,
-            |_| {
-                AuditEntry::new_sa_signer_removed_v2(
-                    rule_id,
-                    signer_id,
-                    &resulting,
-                    account,
-                    RedactedStrkey::from_already_redacted(smart_account_redacted),
-                    self.chain_id.as_str(),
-                    request_id,
-                )
-            },
-        )
+        self.write_confirmed_state_row(rule_id, smart_account_redacted, removed, request_id, |_| {
+            AuditEntry::new_sa_signer_removed_v2(
+                rule_id,
+                signer_id,
+                &resulting,
+                account,
+                RedactedStrkey::from_already_redacted(smart_account_redacted),
+                self.chain_id.as_str(),
+                request_id,
+            )
+        })
     }
 
     /// Repoints the pin record of rule `rule_id` to the destination verifier
@@ -1481,8 +1472,9 @@ impl SignersManager {
         // audit log, the transaction hash, or the profile's network, not the
         // migration. The step signs under the migrating rule alone, whose
         // verifier check is skipped, so no verifier finding reaches it.
+        let inner = e.inner();
         if matches!(
-            e,
+            inner,
             SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
                 | SaError::PinCheckUnavailable { .. }
@@ -1494,18 +1486,19 @@ impl SignersManager {
         }
         // `submit_signed_invoke` reports both phases as
         // `SaError::DeploymentFailed`; the migration names the phase.
-        let phase = match &e {
+        let phase = match inner {
             SaError::DeploymentFailed { phase, .. } if *phase == "simulate" => {
                 MIGRATION_PHASE_SUBMIT_SIMULATE
             }
             _ => MIGRATION_PHASE_SUBMIT_SEND,
         };
-        SaError::VerifierMigrationFailed {
+        let mapped = SaError::VerifierMigrationFailed {
             phase,
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
-            detail: format!("{entrypoint} migration step failed: {e}"),
+            detail: format!("{entrypoint} migration step failed: {inner}"),
             request_id: request_id.to_owned(),
-        }
+        };
+        e.with_inner(mapped)
     }
 
     /// Returns the verifier and policy `ScAddress`es registered in the on-chain
@@ -2306,6 +2299,8 @@ impl SignersManager {
     ///
     /// # Errors
     ///
+    /// After a signed request, match these errors through [`SaError::inner`].
+    ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
     ///   before any signer key access and any request.
@@ -2475,7 +2470,7 @@ impl SignersManager {
         self.write_confirmed_state_row(
             rule_id,
             &smart_account_redacted,
-            &confirmed.tx_hash,
+            &confirmed.submitted,
             &request_id,
             |_| {
                 AuditEntry::new_sa_signer_removed_v2(
@@ -2575,7 +2570,7 @@ impl SignersManager {
             rule_id,
             Some(previous),
             &confirmed.resulting,
-            &confirmed.tx_hash,
+            &confirmed.submitted,
             &request_id,
         )
     }
@@ -2600,6 +2595,8 @@ impl SignersManager {
     /// row with reason `confirmed_install`.
     ///
     /// # Errors
+    ///
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::BaselineWriteFailed`] with the transaction hash: the
     ///   rule's lock was not acquired within the manager's timeout or the
@@ -2633,7 +2630,7 @@ impl SignersManager {
                 observe_failed_after(
                     rule_id,
                     smart_account_redacted,
-                    &submitted.tx_hash,
+                    submitted,
                     &cause,
                     request_id,
                 )
@@ -2658,14 +2655,14 @@ impl SignersManager {
                 expected_signer_count = expected.signers.len(),
                 "baseline_confirmed_install: the confirmed rule is not the authorized definition"
             );
-            return Err(SaError::InstallStateMismatch {
+            return Err(submitted.confirmed_error(SaError::InstallStateMismatch {
                 rule_id: Some(rule_id),
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted,
                 ),
                 tx_hash: submitted.tx_hash.clone(),
                 request_id: request_id.to_owned(),
-            });
+            }));
         }
         self.emit_baseline(
             &observation,
@@ -2676,6 +2673,7 @@ impl SignersManager {
             Some(&submitted.tx_hash),
             request_id,
         )
+        .map_err(|error| submitted.confirmed_error(error))
     }
 
     /// Attaches `policy` to rule `rule_id` through `submit`, and writes the
@@ -2834,7 +2832,7 @@ impl SignersManager {
             Err(cause) => PolicyAttachOutcome::UnparsedReturn(observe_failed_after(
                 rule_id,
                 smart_account_redacted,
-                &submitted.tx_hash,
+                &submitted,
                 &cause,
                 request_id,
             )),
@@ -3470,7 +3468,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )?;
         self.write_threshold_changed(
@@ -3479,7 +3477,7 @@ impl SignersManager {
             rule_id,
             previous,
             &resulting,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )
     }
@@ -3533,7 +3531,7 @@ impl SignersManager {
                 smart_account_redacted,
                 baseline,
                 observation.snapshot,
-                &submitted.tx_hash,
+                submitted,
                 request_id,
             ));
         }
@@ -3543,7 +3541,7 @@ impl SignersManager {
             rule_id,
             None,
             &observation.snapshot,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )
     }
@@ -3567,21 +3565,27 @@ impl SignersManager {
         rule_id: u32,
         previous: Option<ThresholdObservation>,
         resulting: &SignerSetSnapshotV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> Result<(), SaError> {
         let account = account_digest(&self.network_passphrase, smart_account_strkey);
-        self.write_confirmed_state_row(rule_id, smart_account_redacted, tx_hash, request_id, |_| {
-            AuditEntry::new_sa_threshold_changed_v2(
-                rule_id,
-                previous,
-                resulting,
-                account,
-                RedactedStrkey::from_already_redacted(smart_account_redacted),
-                self.chain_id.as_str(),
-                request_id,
-            )
-        })
+        self.write_confirmed_state_row(
+            rule_id,
+            smart_account_redacted,
+            submitted,
+            request_id,
+            |_| {
+                AuditEntry::new_sa_threshold_changed_v2(
+                    rule_id,
+                    previous,
+                    resulting,
+                    account,
+                    RedactedStrkey::from_already_redacted(smart_account_redacted),
+                    self.chain_id.as_str(),
+                    request_id,
+                )
+            },
+        )
     }
 
     // ── set_spending_limit ─────────────────────────────────────────────────────
@@ -5222,7 +5226,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -5230,7 +5234,7 @@ impl SignersManager {
             added_ids,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
@@ -6307,7 +6311,7 @@ impl SignersManager {
         Err(observe_failed_after(
             rule_id,
             smart_account_redacted,
-            &submitted.tx_hash,
+            submitted,
             &cause,
             request_id,
         ))
@@ -6325,7 +6329,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         intended: SignerSetSnapshotV2,
         observation: ObservationV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> Result<SignerSetSnapshotV2, SaError> {
         let intended_digest = compute_signer_set_digest_v2(&intended).ok();
@@ -6338,7 +6342,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation.snapshot,
-            tx_hash,
+            submitted,
             request_id,
         ))
     }
@@ -6352,7 +6356,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         intended: SignerSetSnapshotV2,
         observed: SignerSetSnapshotV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> SaError {
         let expected = SignerSetView::V2(intended);
@@ -6364,14 +6368,14 @@ impl SignersManager {
             &observed,
             request_id,
         );
-        SaError::SignerSetDiverged {
+        submitted.confirmed_error(SaError::SignerSetDiverged {
             rule_id,
             expected,
             observed,
-            tx_hash: Some(tx_hash.to_owned()),
+            tx_hash: Some(submitted.tx_hash.clone()),
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
             request_id: request_id.to_owned(),
-        }
+        })
     }
 
     /// Writes a `SaSignerSetBaselinedV2` row recording `observation` as the
@@ -6512,17 +6516,20 @@ impl SignersManager {
     ///
     /// # Errors
     ///
+    /// After a signed request, match these errors through [`SaError::inner`].
+    ///
     /// [`SaError::BaselineWriteFailed`] at stage `write` with the transaction
     /// hash when the row is not written.
     fn write_confirmed_state_row(
         &self,
         rule_id: u32,
         smart_account_redacted: &str,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
         build: impl FnOnce(&AuditWriter) -> AuditEntry,
     ) -> Result<(), SaError> {
         self.write_state_row(build).map_err(|e| {
+            let tx_hash = submitted.tx_hash.as_str();
             warn!(
                 target: "stellar_agent::audit",
                 rule_id,
@@ -6532,7 +6539,7 @@ impl SignersManager {
                 request_id = %request_id,
                 "signer-set state row of a confirmed transaction not written"
             );
-            SaError::BaselineWriteFailed {
+            submitted.confirmed_error(SaError::BaselineWriteFailed {
                 rule_id,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted,
@@ -6541,7 +6548,7 @@ impl SignersManager {
                 stage: BASELINE_WRITE_STAGE_WRITE,
                 reason: baseline_write_reason(&e.to_string()),
                 request_id: request_id.to_owned(),
-            }
+            })
         })
     }
 
@@ -6578,7 +6585,7 @@ impl SignersManager {
                     self.write_confirmed_state_row(
                         rule_id,
                         smart_account_redacted,
-                        &mutation.tx_hash,
+                        &mutation.submitted,
                         request_id,
                         |_| {
                             AuditEntry::new_sa_signer_added_v2(
@@ -6857,13 +6864,7 @@ impl SignersManager {
     ) -> Result<(u32, ConfirmedMutation), SaError> {
         let simulated_id =
             extract_u32_return(&submitted.return_val, "add_signer").map_err(|e| {
-                observe_failed_after(
-                    rule_id,
-                    smart_account_redacted,
-                    &submitted.tx_hash,
-                    &e,
-                    request_id,
-                )
+                observe_failed_after(rule_id, smart_account_redacted, &submitted, &e, request_id)
             })?;
         let observation = self
             .observe_confirmed(
@@ -6889,7 +6890,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -6901,7 +6902,7 @@ impl SignersManager {
                 smart_account_redacted,
                 with_added_signers(before, [(simulated_id, identity)]),
                 resulting,
-                &submitted.tx_hash,
+                &submitted,
                 request_id,
             ));
         }
@@ -6910,7 +6911,7 @@ impl SignersManager {
             simulated_id,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
@@ -7106,13 +7107,13 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
         Ok(ConfirmedMutation {
             resulting,
-            tx_hash: submitted.tx_hash,
+            submitted,
         })
     }
 
@@ -7243,7 +7244,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -7251,7 +7252,7 @@ impl SignersManager {
             previous,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
@@ -7632,8 +7633,8 @@ enum Classified {
 struct ConfirmedMutation {
     /// The validated resulting snapshot.
     resulting: SignerSetSnapshotV2,
-    /// The confirmed transaction's hash.
-    tx_hash: String,
+    /// The transaction and the signed request that produced this state.
+    submitted: crate::submit::SubmitInvokeResult,
 }
 
 /// The verifier reconciliation a refresh plans for a rule's pin record.
@@ -7662,7 +7663,8 @@ pub(super) struct MigratedPair {
 /// A migration pair that stopped: the refusal or failure, and the add that
 /// completes the pair once its removal was sent.
 pub(super) struct PairFailure {
-    /// The error the pair stopped on, as the step raised it.
+    /// The error the pair stopped on. After a signed request, match it through
+    /// [`SaError::inner`].
     pub(super) error: SaError,
     /// The add that completes the pair; `None` when the removal was not
     /// sent or the add confirmed. See "Pending add" on
@@ -8009,25 +8011,25 @@ fn snapshot_of_rule(
 fn observe_failed_after(
     rule_id: u32,
     smart_account_redacted: &str,
-    tx_hash: &str,
+    submitted: &crate::submit::SubmitInvokeResult,
     cause: &SaError,
     request_id: &str,
 ) -> SaError {
     warn!(
         rule_id,
         smart_account_redacted = %smart_account_redacted,
-        tx_hash,
+        tx_hash = %submitted.tx_hash,
         cause = cause.wire_code(),
         "the confirmed signer-set state could not be observed"
     );
-    SaError::BaselineWriteFailed {
+    submitted.confirmed_error(SaError::BaselineWriteFailed {
         rule_id,
         smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
-        tx_hash: Some(tx_hash.to_owned()),
+        tx_hash: Some(submitted.tx_hash.clone()),
         stage: BASELINE_WRITE_STAGE_OBSERVE,
         reason: baseline_observe_reason(cause),
         request_id: request_id.to_owned(),
-    }
+    })
 }
 
 /// `before` with `added` signers inserted, in ascending id order, and the
@@ -9944,14 +9946,15 @@ pub(crate) mod tests {
             SaError::DeploymentFailed {
                 phase: "simulate",
                 redacted_reason: "simulation failed".to_owned(),
-            },
+            }
+            .after_signed_request(Some(456)),
             "remove_signer",
             "CAAAA...D2KM",
             "req-migrate",
         );
         assert!(
             matches!(
-                folded,
+                folded.inner(),
                 SaError::VerifierMigrationFailed {
                     phase: "submit_simulate",
                     ..
@@ -9960,6 +9963,13 @@ pub(crate) mod tests {
             "another failure must still be folded, got {folded:?}"
         );
 
+        assert_eq!(
+            folded.to_string().matches("A signed object left").count(),
+            1
+        );
+        assert!(
+            matches!(folded, SaError::AfterSignedRequest(_, request) if request.ledger == Some(456))
+        );
         let sent = SignersManager::migration_step_error(
             SaError::DeploymentFailed {
                 phase: "submit",

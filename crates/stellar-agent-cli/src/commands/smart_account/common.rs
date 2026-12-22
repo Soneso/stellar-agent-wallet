@@ -647,10 +647,15 @@ pub(in crate::commands) const ED25519_VERIFIER_ADDRESS_INVALID: &str = "--signer
 /// active profile name through the wire envelope (same class as the
 /// `WalletError::Io.message` path leak handled in [`wallet_io_error`]).
 fn build_sa_error_envelope(e: &SaError) -> WalletError {
-    sa_policy_denial(e).unwrap_or_else(|| WalletError::SmartAccount {
-        wire_code: e.wire_code(),
-        message: redact_path_in_message(&e.to_string()),
-    })
+    let mut error = wrap_sa_error(e);
+    let inner = match &mut error {
+        WalletError::AfterSignedRequest(inner, _) => inner.as_mut(),
+        other => other,
+    };
+    if let WalletError::SmartAccount { message, .. } = inner {
+        *message = redact_path_in_message(message);
+    }
+    error
 }
 
 /// Carries a policy refusal through as the typed denial it is, or `None` for
@@ -672,7 +677,13 @@ fn sa_policy_denial(e: &SaError) -> Option<WalletError> {
 /// Maps an [`SaError`] into the `WalletError::SmartAccount { wire_code, message }`
 /// envelope shape, with the message unredacted and every variant, a policy
 /// refusal included, under its `sa.*` wire code.
-pub(super) fn smart_account_error(err: &SaError) -> WalletError {
+pub(in crate::commands) fn smart_account_error(err: &SaError) -> WalletError {
+    if let SaError::AfterSignedRequest(inner, request) = err {
+        return WalletError::AfterSignedRequest(
+            Box::new(smart_account_error(inner)),
+            request.clone(),
+        );
+    }
     WalletError::SmartAccount {
         wire_code: err.wire_code(),
         message: err.to_string(),
@@ -688,6 +699,9 @@ pub(super) fn smart_account_error(err: &SaError) -> WalletError {
 /// `Display`. Call sites that do need path redaction use
 /// [`emit_sa_error`]/[`build_sa_error_envelope`] instead.
 pub(super) fn wrap_sa_error(err: &SaError) -> WalletError {
+    if let SaError::AfterSignedRequest(inner, request) = err {
+        return WalletError::AfterSignedRequest(Box::new(wrap_sa_error(inner)), request.clone());
+    }
     sa_policy_denial(err).unwrap_or_else(|| smart_account_error(err))
 }
 
@@ -1067,14 +1081,21 @@ mod tests {
             ),
         };
 
-        for wrapped in [wrap_sa_error(&err), build_sa_error_envelope(&err)] {
+        let sent = err.after_signed_request(Some(456));
+        for wrapped in [wrap_sa_error(&sent), build_sa_error_envelope(&sent)] {
+            let reply = Envelope::err(&wrapped).error.expect("policy refusal");
+            assert!(reply.message.contains("expiration ledger 456"));
+            assert_eq!(
+                reply.details.expect("signed request")["signature_expiration_ledger"],
+                456
+            );
             assert_eq!(
                 wrapped.code(),
                 "policy.deny.per_period_cap_exceeded",
                 "expected the criterion's own code, got {wrapped:?}"
             );
             assert!(
-                matches!(wrapped, WalletError::PolicyDenied { .. }),
+                matches!(wrapped.inner(), WalletError::PolicyDenied { .. }),
                 "expected a typed policy denial, got {wrapped:?}"
             );
         }

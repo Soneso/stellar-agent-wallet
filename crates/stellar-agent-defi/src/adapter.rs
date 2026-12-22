@@ -217,6 +217,8 @@ pub struct DefiAdapterCtx<'a> {
 
 impl<'a> DefiAdapterCtx<'a> {
     /// Binds the operation's pin and endpoints to the selected network and profile timeout.
+    ///
+    /// The caller refuses a protected profile before this call.
     #[must_use]
     pub fn for_profile(
         pin: &'a DefiContractPin,

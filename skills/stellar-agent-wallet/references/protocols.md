@@ -142,7 +142,7 @@ SEP-43 wire codes (`error.code` under the standard envelope, from `Sep43Error::w
 | `sep43.invalid_xdr`, `sep43.invalid_address`, `sep43.invalid_network_passphrase`, `sep43.missing_address`, `sep43.malformed_auth_entry`, `sep43.invalid_message` | Client-invalid request |
 | `sep43.user_rejected` | User rejected |
 | `sep43.mainnet_signing_forbidden` | Ordinary library signing path refused mainnet |
-| `sep43.protected_signing_forbidden` | Library `signTransaction` or `signAuthEntry` refused a protected testnet profile |
+| `sep43.protected_signing_forbidden` | Library `signTransaction`, `signAuthEntry`, or `signMessage` refused a protected testnet profile |
 | `sep43.mainnet_authorization_refused` | Authorized library signing path refused a checked Testnet or Mainnet authorization |
 
 The transaction and auth-entry tools refuse XDR containing a muxed contract

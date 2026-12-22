@@ -4184,7 +4184,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
             );
         }
 
@@ -4225,7 +4225,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the submission was refused after signing and \
+                "the protected write was refused; the submission was refused after signing and \
                  nothing was sent"
             );
             assert!(fixture.sent_envelopes().await.is_empty());

@@ -543,7 +543,7 @@ impl MigrationPlan {
     ///
     /// # Errors
     ///
-    /// The failed pair's error is returned as the step raised it:
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::SignerSetMissingBaseline`] /
     ///   [`SaError::SignerSetBaselineLegacy`]: the rule has no version-2

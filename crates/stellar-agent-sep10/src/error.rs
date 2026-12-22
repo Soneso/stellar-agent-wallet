@@ -29,6 +29,9 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep10Error {
+    /// A signed challenge was posted before this failure.
+    #[error(transparent)]
+    ChallengePosted(Box<Self>),
     // ── Challenge structure ──────────────────────────────────────────────────
     /// The challenge transaction's sequence number is not zero.
     ///
@@ -308,6 +311,7 @@ impl Sep10Error {
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
+            Self::ChallengePosted(inner) => inner.wire_code(),
             Self::InvalidSequenceNumber { .. } => "sep10.invalid_sequence_number",
             Self::InvalidTimeBounds { .. } => "sep10.invalid_time_bounds",
             Self::ChallengeExpired { .. } => "sep10.challenge_expired",

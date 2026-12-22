@@ -362,7 +362,7 @@ fn is_tx_bad_seq(e: &stellar_agent_core::WalletError) -> bool {
     // Primary typed match: SequenceNumberStale is the stable code emitted by
     // map_failed_result for TransactionResultResult::TxBadSeq.
     if matches!(
-        e,
+        e.inner(),
         WalletError::Submission(SubmissionError::SequenceNumberStale)
     ) {
         return true;
@@ -397,7 +397,7 @@ mod tests {
     fn is_tx_bad_seq_sequence_number_stale_returns_true() {
         let e = WalletError::Submission(SubmissionError::SequenceNumberStale);
         assert!(
-            is_tx_bad_seq(&e),
+            is_tx_bad_seq(&e.after_signed_request(None)),
             "SequenceNumberStale must be recognised as tx_bad_seq by the typed arm"
         );
     }

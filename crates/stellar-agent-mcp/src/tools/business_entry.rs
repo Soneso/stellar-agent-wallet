@@ -1610,22 +1610,21 @@ impl<'s> X402Steps<'s> {
     }
 
     /// The refusal a step kept, as the call's result.
-    pub(super) fn refusal_result(&self, ledger: Option<u32>) -> Option<CallToolResult> {
+    pub(super) fn refusal_result(&self, signed_in: bool) -> Option<CallToolResult> {
         use super::common::{envelope_error_result, redacted_wallet_error_envelope};
         let error = self
             .refusal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()?;
-        let mut envelope = redacted_wallet_error_envelope(&error);
-        if let Some(detail) = &mut envelope.error {
-            detail
-                .message
-                .push_str(&super::x402_create_payment::transmitted_authorization(
-                    ledger,
-                ));
-        }
-        Some(envelope_error_result(&envelope))
+        let error = if signed_in {
+            error.after_signed_request(None)
+        } else {
+            error
+        };
+        Some(envelope_error_result(&redacted_wallet_error_envelope(
+            &error,
+        )))
     }
 
     /// Ends the attempt as `PayloadReleased` before returning the payload.
@@ -1672,7 +1671,6 @@ impl<'s> X402Steps<'s> {
                 error_code: Some(code.to_owned()),
                 ..OperationResult::default()
             }),
-            send_never_started: code.is_some(),
             ..TransitionEvidence::default()
         };
         self.server

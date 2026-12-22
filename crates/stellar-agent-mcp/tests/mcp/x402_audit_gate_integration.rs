@@ -2654,8 +2654,8 @@ async fn authenticated_payment_resimulated_other_authorization_writes_a_paired_w
     .await;
 }
 
-/// An error before the gate ran: nothing was signed or sent signed, and no x402
-/// row is written.
+/// The first simulation fails before the payment is signed or either x402 row is written.
+/// The authenticated tool has already completed sign-in.
 async fn an_error_before_the_gate_writes_no_row(tool: Tool, profile_name: &str, seed: u8) {
     let fixture = fixture(profile_name, [seed; 32], |rpc| {
         rpc.first = FirstSimulate::Error;
@@ -2702,10 +2702,15 @@ async fn a_simulation_error_reaches_the_tool_result_scrubbed(
         r#"host leak.example said \"no\"\u{001b}[2J "#,
         "e".repeat(stellar_agent_network::MAX_SERVER_TEXT_CHARS - 41)
     );
-    assert!(
-        message.ends_with(&format!("simulate returned error: {quoted}")),
-        "{tool:?}: {message}"
-    );
+    let diagnostic = format!("RPC simulate failed: simulate returned error: {quoted}");
+    let expected = match tool {
+        Tool::CreatePayment => diagnostic,
+        Tool::AuthenticatedPayment => format!(
+            "{diagnostic}. {}",
+            stellar_agent_core::error::signed_retry(None)
+        ),
+    };
+    assert_eq!(message, expected, "{tool:?}: {text}");
     for leaked in ["PWSECRET", "QSECRET", "https:", "/rpc", "\u{1b}"] {
         assert!(
             !text.contains(leaked),
@@ -3349,7 +3354,7 @@ async fn mcp_resource_refusals_preserve_audit_stages() {
         let (authorized, withheld) = x402_rows(&fixture.profile);
         assert!(
             authorized.is_empty() && withheld.is_empty(),
-            "{tool:?}: nothing was signed, so no x402 row"
+            "{tool:?}: no payment was signed, so no x402 row"
         );
         assert_eq!(
             fixture.rpc.observed.lock().unwrap().signed,
@@ -3973,9 +3978,8 @@ impl stellar_agent_core::policy::v1::criteria::Criterion for CompetingAuthorizat
     }
 }
 
-/// An authorization that loses the atomic admission to a sibling refuses
-/// through both tools before any request, so nothing is signed or sent, and
-/// the window holds only the sibling's spend.
+/// Losing admission to a sibling stops payment signing. Only the authenticated
+/// tool has already posted a challenge. The window holds only the sibling's spend.
 #[tokio::test]
 #[serial]
 async fn window_admission_refusal_precedes_signing() {
@@ -4013,8 +4017,13 @@ async fn window_admission_refusal_precedes_signing() {
                 profile_name.into(),
             )));
         let result = call(&fixture, tool).await;
-        let (code, _message, text) = crate::common::assert_business_envelope(&result);
+        let (code, message, text) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, "policy.deny.per_period_cap_exceeded", "{tool:?}");
+        assert_eq!(
+            message.contains("A signed object left"),
+            matches!(tool, Tool::AuthenticatedPayment),
+            "{tool:?}: {text}"
+        );
         assert!(!text.contains("paymentSignature"), "{tool:?}: {text}");
         let observed = fixture.rpc.observed.lock().unwrap();
         assert_eq!(
@@ -4024,7 +4033,7 @@ async fn window_admission_refusal_precedes_signing() {
         );
         assert!(
             observed.signed.is_empty(),
-            "{tool:?}: nothing is simulated or signed"
+            "{tool:?}: no payment simulation"
         );
         drop(observed);
         let (authorized, withheld) = x402_rows(&fixture.profile);
@@ -4572,7 +4581,7 @@ async fn x402_authorized_row_carries_witness() {
 }
 
 /// Asserts that a witness refusal reached the tool result as `code` and
-/// `message` and nothing else, before the payer signed: one read of the
+/// `message` and nothing else, before payment signing: one read of the
 /// signer entry (its load), the primary's unsigned simulation only, and no
 /// x402 row.
 async fn assert_witness_refusal(
@@ -4580,10 +4589,14 @@ async fn assert_witness_refusal(
     tool: Tool,
     result: &rmcp::model::CallToolResult,
     code: &str,
-    message: &str,
+    mut message: String,
 ) {
     let (got_code, got_message, text) = crate::common::assert_business_envelope(result);
     assert_eq!(got_code, code, "{tool:?}: {text}");
+    if matches!(tool, Tool::AuthenticatedPayment) {
+        message.push_str(". ");
+        message.push_str(&stellar_agent_core::error::signed_retry(None));
+    }
     assert_eq!(got_message, message, "{tool:?}: {text}");
     let mut envelope = result_json(result);
     envelope
@@ -4597,7 +4610,11 @@ async fn assert_witness_refusal(
     );
     assert_eq!(witness.signer_reads(), 1, "{tool:?}: the signer load only");
     let observed = witness.fixture.rpc.observed.lock().unwrap();
-    assert_eq!(observed.signed, [false], "{tool:?}: nothing signed is sent");
+    assert_eq!(
+        observed.signed,
+        [false],
+        "{tool:?}: only the unsigned payment simulation"
+    );
     assert_eq!(
         observed.methods,
         witness_refusal_methods(tool),
@@ -4612,7 +4629,7 @@ async fn assert_witness_refusal(
 }
 
 /// An oracle whose simulation disagrees with the primary's refuses through
-/// both tools with `simulation.divergence`, before signing and without a row.
+/// both tools with `simulation.divergence`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_cross_check_refusal_writes_no_authorized_row() {
@@ -4629,21 +4646,21 @@ async fn x402_cross_check_refusal_writes_no_authorized_row() {
         )
         .await;
         let result = call(&witness.fixture, tool).await;
-        assert_witness_refusal(
-            &witness,
-            tool,
-            &result,
-            "simulation.divergence",
-            "cross-check refused: the primary RPC and the oracle disagree on the soroban \
-             simulation invocation; the wallet did not sign or send. Retry the action; if the \
-             disagreement persists, investigate both endpoints",
-        )
-        .await;
+        let diagnostic = "cross-check refused: the primary RPC and the oracle disagree on the soroban \
+                          simulation invocation";
+        let message = match tool {
+            Tool::CreatePayment => format!(
+                "{diagnostic}; the wallet did not sign or send. Retry the action; \
+                 if the disagreement persists, investigate both endpoints"
+            ),
+            Tool::AuthenticatedPayment => diagnostic.to_owned(),
+        };
+        assert_witness_refusal(&witness, tool, &result, "simulation.divergence", message).await;
     }
 }
 
 /// An oracle that serves another network refuses through both tools with
-/// `network.witness_unavailable`, before signing and without a row.
+/// `network.witness_unavailable`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_witness_unavailable_writes_no_authorized_row() {
@@ -4674,7 +4691,7 @@ async fn x402_witness_unavailable_writes_no_authorized_row() {
             tool,
             &result,
             "network.witness_unavailable",
-            &expected,
+            expected,
         )
         .await;
         assert_eq!(witness.oracle_methods().await, ["getNetwork"], "{tool:?}");
@@ -4682,7 +4699,7 @@ async fn x402_witness_unavailable_writes_no_authorized_row() {
 }
 
 /// An oracle that refuses the credential refuses through both tools with
-/// `network.rpc_credential_refused`, before signing and without a row.
+/// `network.rpc_credential_refused`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_oracle_credential_refusal_writes_no_authorized_row() {
@@ -4712,7 +4729,7 @@ async fn x402_oracle_credential_refusal_writes_no_authorized_row() {
             tool,
             &result,
             "network.rpc_credential_refused",
-            &format!(
+            format!(
                 "RPC endpoint '{}' answered a request with HTTP 401; check the credential \
                  the profile configures for this endpoint",
                 witness.oracle.uri()
@@ -4917,9 +4934,8 @@ fn queued_consent_row() -> stellar_agent_core::audit_log::AuditEntry {
     )
 }
 
-/// Asserts that `result` is the gate's anchor refusal and that the payment
-/// left nothing behind: no signature returned, no signed request sent, and
-/// neither x402 row written.
+/// The anchor refusal returns no payment signature, sends no signed payment
+/// and writes neither x402 row.
 fn assert_withheld_before_the_authorized_row(
     tool: Tool,
     fixture: &Fixture,

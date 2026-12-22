@@ -27,6 +27,44 @@ pub fn install_keyring() {
 }
 
 impl RecorderFixture {
+    #[allow(
+        dead_code,
+        clippy::panic,
+        reason = "only the init and submit tests exercise timeouts"
+    )]
+    pub fn assert_timeout<T>(
+        &self,
+        result: Result<T, stellar_agent_pool::PoolError>,
+        expected_seconds: u64,
+    ) -> stellar_agent_core::profile::receipt::SubmissionReceipt {
+        use stellar_agent_core::error::{SignedRequest, SubmissionError, WalletError};
+        let Err(stellar_agent_pool::PoolError::Wallet(error)) = result else {
+            panic!("expected a wallet timeout")
+        };
+        let [receipt] = <[_; 1]>::try_from(self.receipts.all().unwrap()).unwrap();
+        assert!(
+            matches!(
+                error.inner(),
+                WalletError::Submission(SubmissionError::TxTimeout { tx_hash, seconds })
+                    if tx_hash == &receipt.tx_hash && *seconds == expected_seconds
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.signed_request(),
+            Some(&SignedRequest {
+                ledger: None,
+                envelope_hash: Some(receipt.envelope_hash.clone()),
+            })
+        );
+        assert_eq!(
+            receipt.status,
+            stellar_agent_core::profile::receipt::ReceiptStatus::Pending
+        );
+        assert!(receipt.submitted);
+        receipt
+    }
+
     pub fn new() -> Self {
         install_keyring();
         let dir = tempfile::tempdir().unwrap();

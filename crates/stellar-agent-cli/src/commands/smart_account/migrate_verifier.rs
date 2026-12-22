@@ -911,7 +911,7 @@ fn partial_failure_recovery_line(
         }
         render_steps(&steps)
     };
-    let line = match (error, pending.add_tx_hash.as_deref()) {
+    let line = match (error.inner(), pending.add_tx_hash.as_deref()) {
         (SaError::BaselineWriteFailed { .. } | SaError::SignerSetDiverged { .. }, _) => {
             steps(Some(refresh()), true)
         }
@@ -1268,10 +1268,8 @@ mod tests {
         reason = "test-only; unwrap on expected-Ok is the assertion"
     )]
     fn partial_envelope(result: MigrateVerifierResult, error: &SaError) -> serde_json::Value {
-        let wrapped = WalletError::SmartAccount {
-            wire_code: error.wire_code(),
-            message: error.to_string(),
-        };
+        let has_pending_add = result.pending_add.is_some();
+        let wrapped = smart_account_error(error);
         let envelope =
             Envelope::partial_failure_with_request_id(result, &wrapped, "req-partial".to_owned());
         let json = serde_json::to_string(&envelope).unwrap();
@@ -1283,6 +1281,13 @@ mod tests {
         assert_eq!(value["ok"], false, "ok must be false for partial failure");
         assert!(value.get("error").is_some(), "error must be present");
         assert_eq!(value["request_id"], "req-partial");
+        if has_pending_add {
+            assert_eq!(value["error"]["details"]["envelope_hash"], "c".repeat(64));
+            assert_eq!(
+                value["error"]["details"]["signature_expiration_ledger"],
+                456
+            );
+        }
         value
     }
 
@@ -1290,15 +1295,14 @@ mod tests {
         stellar_agent_core::observability::RedactedStrkey::from_already_redacted("CAAAA...AD2KM")
     }
 
-    fn baseline_write_failed() -> SaError {
-        SaError::BaselineWriteFailed {
-            rule_id: 1,
-            smart_account_redacted: redacted(),
-            tx_hash: Some("a".repeat(64)),
-            stage: "write",
-            reason: "the audit writer is poisoned".to_owned(),
-            request_id: "req-partial".to_owned(),
-        }
+    fn sent(error: SaError) -> SaError {
+        SaError::AfterSignedRequest(
+            Box::new(error),
+            stellar_agent_core::error::SignedRequest {
+                ledger: Some(456),
+                envelope_hash: Some("c".repeat(64)),
+            },
+        )
     }
 
     /// A `SignerSetDiverged` of rule 1 carrying `tx_hash`: the removal's hash
@@ -1323,13 +1327,13 @@ mod tests {
     }
 
     fn unresolved(tx_hash: String) -> SaError {
-        SaError::SubmissionUnresolved {
+        sent(SaError::SubmissionUnresolved {
             kind: stellar_agent_smart_account::SubmissionUnresolvedKind::Timeout,
             message: "the transaction was not confirmed in time".to_owned(),
             tx_hash: Some(tx_hash),
             envelope_hash: Some("c".repeat(64)),
             timeout_seconds: Some(90),
-        }
+        })
     }
 
     /// The partial-failure envelope is one JSON root carrying the converted
@@ -1350,12 +1354,12 @@ mod tests {
         // (a) The removal confirmed and was recorded; the add failed.
         let pending = pending_step(true, None);
         let command = recovery_command(&args, &pending);
-        let error = SaError::VerifierMigrationFailed {
+        let error = sent(SaError::VerifierMigrationFailed {
             phase: "submit_simulate",
             smart_account_redacted: redacted(),
             detail: "add_signer migration step failed".to_owned(),
             request_id: "req-partial".to_owned(),
-        };
+        });
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
         assert_eq!(
             partial_failure_recovery_line(&args, &result, &error).as_deref(),
@@ -1387,7 +1391,14 @@ mod tests {
         );
 
         // (b) The removal's state row was not written: the refresh first.
-        let error = baseline_write_failed();
+        let error = sent(SaError::BaselineWriteFailed {
+            rule_id: 1,
+            smart_account_redacted: redacted(),
+            tx_hash: Some("a".repeat(64)),
+            stage: "write",
+            reason: "the audit writer is poisoned".to_owned(),
+            request_id: "req-partial".to_owned(),
+        });
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
         assert_eq!(
             partial_failure_recovery_line(&args, &result, &error).as_deref(),
@@ -1407,7 +1418,7 @@ mod tests {
         // and the chain changed between the steps (no hash): the newest
         // state row is not the chain's in both, so the refresh comes first.
         for tx_hash in [Some("a".repeat(64)), None] {
-            let error = diverged(tx_hash.clone());
+            let error = sent(diverged(tx_hash.clone()));
             let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
             assert_eq!(
                 partial_failure_recovery_line(&args, &result, &error).as_deref(),
@@ -1420,7 +1431,7 @@ mod tests {
 
         // A pair that stopped before its removal was sent prints no line:
         // the error's own Display names the refresh.
-        let error = baseline_write_failed();
+        let error = diverged(None);
         let result = partial_result(&args, None, None, 0);
         assert_eq!(partial_failure_recovery_line(&args, &result, &error), None);
         let value = partial_envelope(result, &error);

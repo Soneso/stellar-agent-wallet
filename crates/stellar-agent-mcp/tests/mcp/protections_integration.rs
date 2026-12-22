@@ -473,7 +473,9 @@ async fn every_tool_that_is_not_read_only_refuses_on_a_protected_testnet_profile
     }
 
     for action in [
+        "stellar_claim",
         "stellar_pay_commit",
+        "stellar_rule_create",
         "stellar_rule_create_commit",
         "stellar_pay",
     ] {

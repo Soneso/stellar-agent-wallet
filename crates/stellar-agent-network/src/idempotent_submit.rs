@@ -87,6 +87,8 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 ///
 /// # Errors
 ///
+/// After a signed request, match these errors through [`WalletError::inner`].
+///
 /// Decode and non-V1 input failures return [`ProtocolError::XdrCodecFailed`].
 /// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
 /// Mainnet guards, endpoint identity and signature checks can refuse before send.
@@ -777,6 +779,8 @@ async fn pre_send_checks(
 ///
 /// # Errors
 ///
+/// After a signed request, match these errors through [`WalletError::inner`].
+///
 /// Returns pre-send refusals, send errors, hash mismatch and nonretryable
 /// transaction-read errors. A failure to mark the receipt, before any send, or
 /// to finalize a confirmed success returns [`WalletError::Internal`]. Failures
@@ -947,7 +951,9 @@ where
     // The send phase begins here: `timeout` bounds the send and the
     // confirmation poll, and nothing before them.
     let send_deadline = tokio::time::Instant::now() + timeout;
-    send_phase(prepared, send_deadline).await
+    send_phase(prepared, send_deadline)
+        .await
+        .map_err(|error| crate::submit::after_envelope_send(error, envelope_hash))
 }
 
 /// The bound on the one retention check that runs after the submission
@@ -2972,13 +2978,21 @@ mod tests {
         let result = receipt.submit_confirmed(|| receipt.fail_next_write()).await;
 
         receipt.restore_file();
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.signed_request(),
+            Some(&stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                envelope_hash: Some(receipt.envelope_hash.clone()),
+            })
+        );
         assert!(
             matches!(
-                &result,
-                Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                error.inner(),
+                WalletError::Internal(InternalError::UnexpectedState { detail })
                     if detail.contains("receipt finalize failed")
             ),
-            "expected a storage error, got {result:?}"
+            "expected a storage error, got {error:?}"
         );
         let stored = receipt.reopened();
         assert_eq!(stored.status, ReceiptStatus::Pending);

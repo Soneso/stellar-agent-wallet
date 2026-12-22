@@ -53,7 +53,7 @@
 //! The reads before the send, the endpoint identity probe and the signer-set
 //! read, share [`PRE_SEND_BUDGET`], which starts when the first of them
 //! starts. A read the budget cuts refuses with `network.pre_send_timeout`,
-//! and nothing is sent. The caller's `timeout` is armed when the send phase
+//! preventing transaction submission. The caller's `timeout` is armed when the send phase
 //! begins, right after the pre-send record, and bounds exactly the send and
 //! the confirmation poll: each poll request is cut at the deadline, each
 //! sleep between polls ends at it at the latest, and an answer that completes
@@ -126,7 +126,7 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// send and the confirmation poll. A short timeout therefore cannot refuse a
 /// submission before its send. A read the budget cuts, or one that fails at
 /// or after its end, refuses with [`NetworkError::PreSendTimeout`], and
-/// nothing is sent. The CLI value verbs check their endpoint under the same
+/// no transaction send starts. The CLI value verbs check their endpoint under the same
 /// budget.
 pub const PRE_SEND_BUDGET: Duration = Duration::from_secs(30);
 
@@ -324,7 +324,7 @@ pub enum SentByError {
         /// The step the instant passed at.
         stage: PreSendStage,
         /// The hash of the transaction an earlier attempt sent, whose outcome
-        /// is unknown; `None` when nothing was sent.
+        /// is unknown. `None` excludes only an earlier transaction attempt.
         sent_tx_hash: Option<String>,
     },
     /// Every other failure, as [`submit_transaction_and_wait`] reports it.
@@ -339,7 +339,7 @@ impl From<WalletError> for SentByError {
 
 impl SentByError {
     /// The wallet error for this failure. A send-by instant that passed
-    /// before anything was sent reads as the submission's timeout at
+    /// before the first transaction send reads as the submission's timeout at
     /// `client`; one that passed after a send reads as the unresolved
     /// [`SubmissionError::TxTimeout`] of the transaction sent.
     fn into_wallet_error(self, client: &StellarRpcClient, timeout: Duration) -> WalletError {
@@ -391,7 +391,7 @@ fn send_by_elapsed(url: &RpcEndpoint, timeout: Duration) -> WalletError {
 ///   class `missing_recorder` when exposure has no recorder. This refusal
 ///   precedes envelope decoding and network access.
 /// - [`SentByError::Elapsed`] when `send_by` passes before a
-///   `sendTransaction` attempt. Before the first attempt nothing was sent.
+///   `sendTransaction` attempt. A signed simulation may already have reached the endpoint.
 ///   An exposed read refusal attempts binding and retention. After recording,
 ///   the recorder receives [`SubmissionOutcome::NotSent`] under
 ///   [`NetworkError::RpcTimeout`] for an unexposed submission, permitting
@@ -1347,12 +1347,11 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 /// The oracle is read only; it never sends. A primary `SUCCESS` is returned
 /// without an oracle request.
 ///
-/// A refusal of the consumption proof before the send is still reported as
-/// rejected: nothing was sent. A send-by instant that passes after the
-/// consumption and before the first attempt is reported as
-/// [`SubmissionOutcome::NotSent`]: the wallet's recorder releases the
-/// converted windowed records, closes the pending row and removes the receipt.
-/// Total-budget debits remain, and the used authorization stays used.
+/// A refused consumption proof prevents transaction submission. If the
+/// send-by instant passes after consumption but before the first attempt,
+/// the recorder receives [`SubmissionOutcome::NotSent`]. An attached
+/// operation with recorded exposure keeps its receipt and reservation until
+/// recovery or operator clear. The used authorization stays used.
 ///
 /// Checked Testnet authority is available in both builds. Mainnet authority
 /// is uninhabited without `mainnet-write`. Public protected-Testnet writes stay latched.
@@ -1478,7 +1477,7 @@ fn authorized_send_by_ms(envelope: &TransactionEnvelope) -> Result<u64, Authoriz
         .saturating_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000)))
 }
 
-/// The authorized path's form of a send-by refusal. Before anything was sent
+/// The authorized path's form of a send-by refusal. Before the first transaction send
 /// the send margin refused the send
 /// ([`MainnetPrecondition::DeadlineWithinMargin`]), not the timeout at
 /// `client`; every other error is the wallet error of
@@ -1591,8 +1590,18 @@ async fn send_and_confirm(
     witness: FailureWitness<'_>,
 ) -> Result<SubmissionResult, SentByError> {
     let tx_hash = stellar_xdr::Hash(local_hash_bytes);
+    let mut sent = false;
     send_and_confirm_through(
-        |envelope| client.send_transaction_response(envelope),
+        |envelope| {
+            sent = true;
+            if let Some(slot) = &client.sent_envelope {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(intent.envelope_hash.clone());
+            }
+            client.send_transaction_response(envelope)
+        },
         || client.get_transaction_record(&tx_hash),
         &client.url,
         SendPhase {
@@ -1607,6 +1616,26 @@ async fn send_and_confirm(
         },
     )
     .await
+    .map_err(|error| match error {
+        // The ordinary sent-by API returns the earlier transaction hash
+        // directly. Authorized resends report a wallet timeout instead.
+        SentByError::Elapsed { .. } if matches!(witness, FailureWitness::Primary) => error,
+        error if sent => SentByError::Failed(after_envelope_send(
+            error.into_wallet_error(client, timeout),
+            &intent.envelope_hash,
+        )),
+        other => other,
+    })
+}
+
+pub(crate) fn after_envelope_send(error: WalletError, envelope_hash: &str) -> WalletError {
+    WalletError::AfterSignedRequest(
+        Box::new(error),
+        stellar_agent_core::error::SignedRequest {
+            ledger: None,
+            envelope_hash: Some(envelope_hash.to_owned()),
+        },
+    )
 }
 
 /// What [`send_and_confirm_through`] sends and settles.
@@ -1780,8 +1809,7 @@ async fn refuse_past_send_by(
         (
             SubmissionOutcome::NotSent {
                 code: code.to_owned(),
-                error: "the send-by deadline passed before sendTransaction; nothing was sent"
-                    .to_owned(),
+                error: "the send-by deadline passed before sendTransaction".to_owned(),
             },
             None,
         )
@@ -5497,9 +5525,10 @@ mod tests {
             recorder: &CountingRecorder<'_>,
             result: Result<SubmissionResult, WalletError>,
         ) {
-            match result {
-                Err(WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. })) => {
-                    assert_eq!(tx_hash, case.envelope.tx_hash_hex());
+            let error = result.expect_err("an unresolved submission");
+            match error.inner() {
+                WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
+                    assert_eq!(tx_hash, &case.envelope.tx_hash_hex());
                 }
                 other => panic!("expected the timeout shape, got {other:?}"),
             }
@@ -6593,15 +6622,15 @@ mod tests {
                 let _ = release_tx.send(());
             })
             .await;
-            assert!(
-                matches!(
-                    &result,
-                    Err(AuthorizedPathError::Wallet(WalletError::Submission(
-                        SubmissionError::TxTimeout { tx_hash, .. }
-                    ))) if tx_hash == case.envelope.tx_hash_hex()
-                ),
-                "{result:?}"
-            );
+            let Err(AuthorizedPathError::Wallet(error)) = &result else {
+                panic!("{result:?}");
+            };
+            assert!(matches!(error.inner(), WalletError::Submission(
+                SubmissionError::TxTimeout { tx_hash, .. }
+            ) if tx_hash == case.envelope.tx_hash_hex()));
+            let reply = stellar_agent_core::Envelope::err(error).error.unwrap();
+            assert!(reply.message.contains("A signed object left"));
+            assert!(reply.details.unwrap()["envelope_hash"].is_string());
             assert_eq!(recorder.consumes(), 1);
             assert_eq!(recorder.outcomes(), ["transport_after_send"]);
             assert!(case.reservation_is_open());

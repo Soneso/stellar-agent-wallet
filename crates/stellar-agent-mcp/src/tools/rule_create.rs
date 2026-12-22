@@ -1846,8 +1846,15 @@ mod tests {
                     &error,
                 )
             {
-                let result = sa_error_result(&mapped);
-                let (actual, _, _) = crate::tools::common::assert_business_envelope(&result);
+                let result = sa_error_result(&mapped.after_signed_request(Some(456)));
+                let (actual, message, text) =
+                    crate::tools::common::assert_business_envelope(&result);
+                assert!(message.contains("expiration ledger 456"));
+                let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    reply["error"]["details"]["signature_expiration_ledger"],
+                    456
+                );
                 assert_eq!(actual, code, "{case}");
             }
         }

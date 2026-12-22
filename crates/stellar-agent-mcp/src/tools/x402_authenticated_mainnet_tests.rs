@@ -1275,6 +1275,8 @@ async fn call_two_refuses_a_lagging_oracle_below_the_threshold() {
     assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
     let message = result["error"]["message"].as_str().unwrap();
     assert!(!message.contains("valid through ledger"), "{result}");
+    assert!(message.contains("A signed object left"), "{result}");
+    assert!(result["error"]["details"].is_null());
     assert!(
         result
             .get("data")
@@ -1340,7 +1342,12 @@ async fn a_resimulation_failure_names_the_transmitted_authorization() {
         message.starts_with("RPC simulate failed: re-simulate returned error"),
         "{result}"
     );
-    assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+    let ledger = assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+    assert_eq!(
+        result["error"]["details"]["signature_expiration_ledger"],
+        ledger
+    );
+    assert!(message.contains("A signed object left"));
     assert!(
         result
             .get("data")
@@ -1382,7 +1389,12 @@ async fn a_terminal_approval_failure_names_the_transmitted_authorization() {
         message.starts_with("payment withheld at terminal approval"),
         "{result}"
     );
-    assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+    let ledger = assert_names_the_transmitted_ledger(&run.f, &run.control, message);
+    assert_eq!(
+        result["error"]["details"]["signature_expiration_ledger"],
+        ledger
+    );
+    assert!(message.contains("A signed object left"));
     assert!(
         result
             .get("data")
@@ -1410,35 +1422,78 @@ async fn call_two_accepts_a_witness_required_payment() {
         "{result}"
     );
     assert_accepted(&run, &approval, &result).await;
+    drop(run);
+
+    let run = Run::with(|raw| witness_required_policy(&raw)).await;
+    let approval = run.prepare().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method":"simulateTransaction"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(403))
+    .with_priority(1)
+    .mount(&run._oracle)
+    .await;
+    let capture = stellar_agent_test_support::CaptureWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    let failed = run.pay(HOME, &approval).await;
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert!(
+        capture
+            .captured_str()
+            .lines()
+            .any(|line| line.contains("oracle witness read failed") && line.contains(TOOL))
+    );
 }
 
-/// A rotated installation between the calls refuses call 2 with the restart
-/// message before any SEP-10 request.
+/// Rotation before or during sign-in refuses the payment. Only the latter posted a challenge.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn call_two_refuses_after_the_enablement_rotates() {
     use stellar_agent_core::profile::schema::mainnet_enablement_entry_ref;
-    let run = Run::new().await;
-    let approval = run.prepare().await;
-    put(
-        &mainnet_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id),
-        "rotated-installation",
-    );
-    let result = run.pay(HOME, &approval).await;
-    assert_eq!(
-        result["error"]["code"], "network.mainnet_write_forbidden",
-        "{result}"
-    );
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("enablement or policy changed, restart the server"),
-        "{result}"
-    );
-    assert_eq!(run.double.requests().await, 0);
-    assert!(authorizations(&run.f).is_empty());
+    for posted in [false, true] {
+        let run = Run::new().await;
+        let approval = run.prepare().await;
+        let nonce = mainnet_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id);
+        let rotate = move || put(&nonce, "rotated-installation");
+        if posted {
+            *run.double.control.on_post.lock().unwrap() = Some(Box::new(rotate));
+        } else {
+            rotate();
+        }
+        let result = run.pay(HOME, &approval).await;
+        assert_eq!(
+            result["error"]["code"], "network.mainnet_write_forbidden",
+            "{result}"
+        );
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("enablement or policy changed, restart the server"),
+            "{result}"
+        );
+        assert_eq!(run.double.posts().await, usize::from(posted));
+        assert_eq!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("A signed object left"),
+            posted
+        );
+        assert!(result["error"]["details"].is_null());
+        assert_eq!(run.simulations(), 0);
+        if !posted {
+            assert_eq!(run.double.requests().await, 0);
+            assert!(authorizations(&run.f).is_empty());
+        }
+    }
 }
 
 /// Call 2 for another home domain is refused before any SEP-10 request: the
@@ -1510,6 +1565,13 @@ async fn post_consume_sep10_failures_keep_the_message_record_used() {
             "{other_sub}: {result}"
         );
         assert!(result["data"].get("paymentSignature").is_none());
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("A signed object left")
+        );
+        assert!(result["error"]["details"].is_null());
         let message = used_message_record(&run.f);
         assert!(records(&run.f, "soroban").is_empty(), "{other_sub}");
         assert_eq!(signings(), [message["id"].clone()], "{other_sub}");
@@ -2933,6 +2995,13 @@ async fn x402_later_readiness_failure_blocks_signing() {
                 result["error"]["code"], "network.endpoint_not_ready",
                 "auth={authenticated} {mode}: {result}"
             );
+            let message = result["error"]["message"].as_str().unwrap();
+            assert_eq!(
+                message.contains("A signed object left"),
+                authenticated,
+                "{result}"
+            );
+            assert!(!message.contains("nothing was sent"), "{result}");
             assert_eq!(
                 run.control.count("simulateTransaction"),
                 1,

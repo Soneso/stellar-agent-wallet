@@ -846,21 +846,10 @@ async fn pooled_timeout_is_recorded_and_reconcilable() {
     )
     .await
     .unwrap();
-    assert!(matches!(
-        result,
-        Err(PoolError::Wallet(WalletError::Submission(
-            SubmissionError::TxTimeout { .. }
-        )))
-    ));
-    let records = fixture.receipts.all().unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(
-        records[0].status,
-        stellar_agent_core::profile::receipt::ReceiptStatus::Pending
-    );
+    let receipt = fixture.assert_timeout(result, 2);
     let rows = std::fs::read_to_string(&fixture.profile.audit_log_path).unwrap();
     assert!(rows.contains("value_action_pending"));
-    assert!(rows.contains(&stellar_agent_network::redact_tx_hash(&records[0].tx_hash)));
+    assert!(rows.contains(&stellar_agent_network::redact_tx_hash(&receipt.tx_hash)));
     drop(pending);
     Mock::given(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(SubmissionEchoResponder::new(
@@ -877,7 +866,7 @@ async fn pooled_timeout_is_recorded_and_reconcilable() {
         &client,
         None,
         Some(&fixture.receipts),
-        &records[0].envelope_hash,
+        &receipt.envelope_hash,
         1_700_000_002_000,
     )
     .await
@@ -885,7 +874,7 @@ async fn pooled_timeout_is_recorded_and_reconcilable() {
     assert_eq!(
         fixture
             .receipts
-            .get(&records[0].envelope_hash)
+            .get(&receipt.envelope_hash)
             .unwrap()
             .unwrap()
             .status,

@@ -133,6 +133,8 @@ pub enum IdentityError {
     /// query, or the JWT.
     #[error("x402-identity: SEP-10 counterparty authentication failed: {reason}")]
     Sep10AuthFailed {
+        /// Whether the exchange reached the signed challenge POST.
+        posted: bool,
         /// The [`stellar_agent_sep10::Sep10Error`] through `quote_server_text`
         /// or a fixed text, and the web-auth endpoint's host and port.
         reason: String,
@@ -307,6 +309,7 @@ mod tests {
             ),
             (
                 IdentityError::Sep10AuthFailed {
+                    posted: false,
                     reason: "challenge expired".to_owned(),
                 },
                 "identity.sep10_auth_failed",
@@ -361,6 +364,7 @@ mod tests {
     fn sep10_auth_failed_display_never_includes_jwt() {
         let jwt_like = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJHQUJDIn0.sig";
         let err = IdentityError::Sep10AuthFailed {
+            posted: false,
             reason: "challenge validation failed".to_owned(),
         };
         let msg = err.to_string();

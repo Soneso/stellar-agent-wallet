@@ -14,7 +14,7 @@ use stellar_agent_network::{IntentSubject, NoValueAdmission, SignedIntentPlan, S
 pub fn total_intent_error_routes(error: &stellar_agent_core::WalletError) -> Vec<crate::SaError> {
     let mut errors = vec![
         crate::submit::map_admission_error(error, "intent-total"),
-        crate::submit::map_submit_error(error, "intent-total", ""),
+        crate::submit::map_submit_error(error, "intent-total", "", false),
     ];
     errors.extend(crate::timelock::total_intent_error_routes(error));
     errors

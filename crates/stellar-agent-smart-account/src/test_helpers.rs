@@ -29,6 +29,47 @@ const TEST_CHAIN_ID: &str = "stellar:testnet";
 /// The profile label the builders configure.
 const TEST_PROFILE: &str = "test-profile";
 
+/// Returns the refusal from the simulation that checked the signed authorization.
+///
+/// # Panics
+///
+/// Panics if the request lacks an expiration ledger, an envelope was sent,
+/// or the inner error belongs to another phase.
+#[must_use]
+#[allow(clippy::panic, reason = "acceptance test assertion")]
+pub fn signed_simulation_refusal(error: &SaError) -> &str {
+    let Some(request) = error.signed_request() else {
+        panic!("expected a signed simulation: {error:?}");
+    };
+    assert!(request.ledger.is_some());
+    assert_eq!(request.envelope_hash, None);
+    let SaError::DeploymentFailed {
+        phase: "simulate",
+        redacted_reason,
+    } = error.inner()
+    else {
+        panic!("expected a simulation refusal: {error:?}");
+    };
+    redacted_reason
+}
+
+/// Checks the spending policy's refusal of an over-limit signed invocation.
+///
+/// # Panics
+///
+/// Panics if the simulation reports another refusal or omits the policy code.
+pub fn assert_spending_limit_exceeded(error: &SaError) {
+    let redacted_reason = signed_simulation_refusal(error);
+    assert!(
+        redacted_reason.contains("[OZ:SpendingLimitExceeded]"),
+        "expected SpendingLimitExceeded (3221); got: {redacted_reason}"
+    );
+    assert!(
+        !redacted_reason.contains("[OZ:NotAllowed]"),
+        "must not be misclassified as NotAllowed (3223): {redacted_reason}"
+    );
+}
+
 /// Builds a [`SignersManager`] over `primary_rpc_url` and `secondary_rpc_url`
 /// that writes to `audit_writer`, whose log file is `audit_log_path`.
 ///
@@ -199,4 +240,44 @@ pub async fn hold_rule_lock(
         .acquire_rule_lock(smart_account_strkey, rule_id, PreSubmitBudget::new(budget))
         .await
         .map(HeldRuleLock)
+}
+
+/// Encodes the controller event that the wallet looks for after confirmation.
+///
+/// # Panics
+///
+/// Panics for invalid fixture addresses, symbols or XDR.
+#[allow(clippy::expect_used, reason = "invalid event fixtures fail the test")]
+pub fn timelock_event_b64(
+    contract: &str,
+    topic: &str,
+    operation_id: &crate::timelock::TimelockOperationId,
+) -> String {
+    use stellar_xdr::{
+        ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractId,
+        ExtensionPoint, Hash, Limits, ScBytes, ScSymbol, ScVal, WriteXdr,
+    };
+    let contract = stellar_strkey::Contract::from_string(contract).expect("strkey");
+    ContractEvent {
+        ext: ExtensionPoint::V0,
+        contract_id: Some(ContractId(Hash(contract.0))),
+        type_: ContractEventType::Contract,
+        body: ContractEventBody::V0(ContractEventV0 {
+            topics: vec![
+                ScVal::Symbol(ScSymbol(topic.try_into().expect("symbol"))),
+                ScVal::Bytes(ScBytes(
+                    operation_id
+                        .as_bytes()
+                        .to_vec()
+                        .try_into()
+                        .expect("32 bytes"),
+                )),
+            ]
+            .try_into()
+            .expect("topics"),
+            data: ScVal::Void,
+        }),
+    }
+    .to_xdr_base64(Limits::none())
+    .expect("event XDR")
 }

@@ -487,17 +487,17 @@ async fn init_pool_n1_success_single_channel() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// RPC error → InitFailed
+// RPC error after dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When the RPC rejects the send, `init_pool` must return `InitFailed`.
+/// An HTTP 500 after dispatch leaves the submission outcome unknown.
 ///
 /// The endpoint answers the identity probe and the signer-set fetch so the
 /// submission reaches the send step; the 500 lands only on `sendTransaction`,
 /// which is the network rejection this test is about. A blanket 500 would be
 /// consumed by the probe and never exercise the send path at all.
 #[tokio::test]
-async fn init_pool_rpc_error_returns_init_failed() {
+async fn init_pool_rpc_error_keeps_the_pending_submission() {
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -544,11 +544,10 @@ async fn init_pool_rpc_error_returns_init_failed() {
         fee_per_op: FEE_PER_OP,
     };
 
-    match init_pool(&client, params).await {
-        Err(PoolError::InitFailed { .. }) => {}
-        Err(e) => panic!("expected InitFailed on RPC error, got Err: {e}"),
-        Ok(_) => panic!("expected InitFailed on RPC error, got Ok"),
-    }
+    recording.assert_timeout(
+        init_pool(&client, params).await,
+        TEST_SUBMIT_TIMEOUT.as_secs(),
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

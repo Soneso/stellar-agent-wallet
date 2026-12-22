@@ -1,5 +1,5 @@
 //! Source-scan pin: every CLI verb that builds a signer checks the profile's
-//! halt marker.
+//! halt marker and refuses a protected profile its route does not support.
 //!
 //! Each verb checks halt after loading the profile and applying its pure
 //! structural/build and endpoint checks, because
@@ -11,9 +11,10 @@
 //! the subprocess suite does not name yet:
 //!
 //! - every production file under `src/` that calls a signer constructor also
-//!   calls `halt::ensure_not_halted(`, either CLI write check, or the
-//!   smart-account `write_entry(`, which checks halt itself, except the files
-//!   that define those constructors;
+//!   calls `ensure_cli_write_supported(`, `defi_entry(` or the smart-account
+//!   `write_entry(`, which check halt first. The exceptions are the files in
+//!   `DEFINITION_FILES`, the two enrollment files, and the files that
+//!   `CHECKED_ENTRIES` names with `ensure_cli_write_admitted(`;
 //! - in the multi-verb files `smart_account/rules.rs` and
 //!   `smart_account/signers.rs`, every function that loads the command
 //!   profile also calls the check, except the named read verbs.
@@ -32,7 +33,9 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
     "resolve_software_signer_from_env(",
     "enrolled_keyring_signer(",
     "submit_defi(",
-    "lazy_signer_from_keyring(",
+    // Also matches `lazy_signer_from_keyring(`.
+    "signer_from_keyring(",
+    "mainnet_signer(",
     "resolve_signer(",
     "resolve_signer_for_role(",
     "resolve_rule_signer(",
@@ -45,27 +48,70 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
     "require_enrolled_signer(",
 ];
 
-// Direct and delegated halt checks.
+// Checks of the loaded profile; each checks the halt marker first.
 const WRITE_ADMITTED: &str = "ensure_cli_write_admitted(";
 const WRITE_SUPPORTED: &str = "ensure_cli_write_supported(";
-const HALT_CHECK: &str = "halt::ensure_not_halted(";
 
-/// The smart-account write entry, which checks the halt marker after the
+/// The smart-account write entry, which checks route support after the
 /// profile load and before the network context.
 const WRITE_ENTRY: &str = "write_entry(";
 
-/// Whether `line` checks the halt marker directly or through a helper that
-/// checks it.
-fn checks_halt(line: &str) -> bool {
-    line.contains(HALT_CHECK)
-        || line.contains(WRITE_ADMITTED)
-        || line.contains(WRITE_SUPPORTED)
-        || line.contains(WRITE_ENTRY)
+/// Whether `line` refuses a protected profile its route does not support.
+/// `.write_entry(` appends an audit row and is no check.
+fn refuses_unsupported(line: &str) -> bool {
+    line.contains(WRITE_SUPPORTED)
         || line.contains("defi_entry(")
+        || (line.contains(WRITE_ENTRY) && !line.contains(".write_entry("))
 }
 
-/// Files that define the signer constructors; their callers hold the check.
+/// Entries that delegate the halt check, as file, function and check.
+const CHECKED_ENTRIES: &[(&str, &str, &str)] = &[
+    ("commands/pay.rs", "run_loaded", WRITE_ADMITTED),
+    ("commands/claim.rs", "claim_outcome_loaded", WRITE_ADMITTED),
+    (
+        "commands/accounts/create.rs",
+        "run_with_dependencies",
+        WRITE_ADMITTED,
+    ),
+    (
+        "commands/trustline.rs",
+        "run_with_dependencies",
+        WRITE_ADMITTED,
+    ),
+    (
+        "commands/accounts/deploy_c.rs",
+        "run_with_dependencies",
+        WRITE_SUPPORTED,
+    ),
+    ("commands/mpp.rs", "authorize", WRITE_SUPPORTED),
+    ("commands/trade.rs", "run_with_dependencies", "defi_entry("),
+    ("commands/pool/init.rs", "execute", WRITE_SUPPORTED),
+    (
+        "commands/smart_account/deploy.rs",
+        "preflight",
+        WRITE_SUPPORTED,
+    ),
+    (
+        "commands/smart_account/migrate_verifier.rs",
+        "run",
+        WRITE_SUPPORTED,
+    ),
+    (
+        "commands/vault.rs",
+        "run_operation_with_dependencies",
+        "defi_entry(",
+    ),
+    (
+        "commands/submission_record.rs",
+        "defi_entry",
+        WRITE_SUPPORTED,
+    ),
+];
+
+/// Files that define the signer constructors or the shared mainnet pipeline;
+/// their callers hold the check.
 const DEFINITION_FILES: &[&str] = &[
+    "common/mainnet_write.rs",
     "commands/smart_account/common.rs",
     "common/signer_ceremony.rs",
 ];
@@ -147,48 +193,7 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
         "pub(crate) fn ensure_cli_write_supported(",
         &[WRITE_ADMITTED, "protections::refuse_unsupported_write("],
     );
-    for (file, entry, check) in [
-        ("commands/pay.rs", "run_loaded", WRITE_ADMITTED),
-        ("commands/claim.rs", "claim_outcome_loaded", WRITE_ADMITTED),
-        (
-            "commands/accounts/create.rs",
-            "run_with_dependencies",
-            WRITE_ADMITTED,
-        ),
-        (
-            "commands/trustline.rs",
-            "run_with_dependencies",
-            WRITE_ADMITTED,
-        ),
-        (
-            "commands/accounts/deploy_c.rs",
-            "run_with_dependencies",
-            WRITE_SUPPORTED,
-        ),
-        ("commands/mpp.rs", "authorize", WRITE_SUPPORTED),
-        ("commands/trade.rs", "run_with_dependencies", "defi_entry("),
-        ("commands/pool/init.rs", "execute", WRITE_SUPPORTED),
-        (
-            "commands/smart_account/deploy.rs",
-            "preflight",
-            WRITE_SUPPORTED,
-        ),
-        (
-            "commands/smart_account/migrate_verifier.rs",
-            "run",
-            WRITE_SUPPORTED,
-        ),
-        (
-            "commands/vault.rs",
-            "run_operation_with_dependencies",
-            "defi_entry(",
-        ),
-        (
-            "commands/submission_record.rs",
-            "defi_entry",
-            WRITE_SUPPORTED,
-        ),
-    ] {
+    for &(file, entry, check) in CHECKED_ENTRIES {
         let source = std::fs::read_to_string(root.join(file)).expect("caller source");
         let lines = production_lines(&source);
         let functions = top_level_functions(&lines);
@@ -240,13 +245,21 @@ fn every_signer_building_file_checks_the_halt_marker() {
         let builds_signer = lines
             .iter()
             .any(|line| SIGNER_CONSTRUCTORS.iter().any(|call| line.contains(call)));
-        if !builds_signer || DEFINITION_FILES.contains(&name.as_str()) {
+        if !builds_signer {
             continue;
         }
-        if matches!(
-            name.as_str(),
-            "commands/profile/enroll_signer.rs" | "commands/profile/enroll_owner_key.rs"
-        ) {
+        signer_files.push(name.clone());
+        if DEFINITION_FILES.contains(&name.as_str()) {
+            continue;
+        }
+        let enrollment: Option<&[&str]> = match name.as_str() {
+            "commands/profile/enroll_signer.rs" => {
+                Some(&["run_with_dependencies", "keyring_seed_public_key"])
+            }
+            "commands/profile/enroll_owner_key.rs" => Some(&["run_with_dependencies"]),
+            _ => None,
+        };
+        if let Some(expected) = enrollment {
             let authors: Vec<_> = top_level_functions(&lines)
                 .into_iter()
                 .filter(|(_, body)| {
@@ -256,21 +269,22 @@ fn every_signer_building_file_checks_the_halt_marker() {
                 .map(|(function, _)| function)
                 .collect();
             assert_eq!(
-                authors,
-                ["run_with_dependencies"],
-                "only the enrollment entry derives an authoring key: {name}"
+                authors, expected,
+                "only the enrollment entry and its stored-seed check derive a key: {name}"
             );
             continue;
         }
-        signer_files.push(name.clone());
-        if !lines.iter().any(|line| checks_halt(line)) {
+        let supports_protected = CHECKED_ENTRIES
+            .iter()
+            .any(|(file, _, check)| *file == name && *check == WRITE_ADMITTED);
+        if !supports_protected && !lines.iter().any(|line| refuses_unsupported(line)) {
             violations.push(format!(
-                "{name}: builds a signer and never checks the halt marker"
+                "{name}: builds a signer and does not refuse an unsupported protected profile"
             ));
         }
     }
     assert!(violations.is_empty(), "{}", violations.join("\n"));
-    for file in MULTI_VERB_FILES {
+    for file in MULTI_VERB_FILES.iter().chain(DEFINITION_FILES) {
         assert!(
             signer_files.iter().any(|seen| seen == file),
             "the scan must see {file} as a signer-building file"
@@ -298,9 +312,9 @@ fn every_write_verb_in_the_multi_verb_files_checks_the_halt_marker() {
                 continue;
             }
             checked += 1;
-            if !body.iter().any(|line| checks_halt(line)) {
+            if !body.iter().any(|line| refuses_unsupported(line)) {
                 violations.push(format!(
-                    "{file}::{function} loads the profile and never checks the halt marker"
+                    "{file}::{function} loads the profile and does not refuse an unsupported protected profile"
                 ));
             }
         }

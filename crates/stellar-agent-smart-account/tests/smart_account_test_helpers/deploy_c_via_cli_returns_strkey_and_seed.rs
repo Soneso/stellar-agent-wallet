@@ -975,6 +975,14 @@ enum InvokeHostFunctionKind {
     Other,
 }
 
+async fn assert_sent_failure(server: &MockServer, error: &SaError, expected_phase: &str) {
+    crate::rpc_mock_helpers::assert_sent_request(server, error, None).await;
+    assert!(
+        matches!(error.inner(), SaError::DeploymentFailed { phase, .. } if *phase == expected_phase),
+        "expected a deployment failure at {expected_phase}, got {error:?}"
+    );
+}
+
 /// Decode the transaction XDR from a JSON-RPC request body's `params.transaction`
 /// field and return the `InvokeHostFunctionKind` of the first operation.
 ///
@@ -1913,16 +1921,7 @@ async fn upload_get_transaction_timeout_returns_upload_phase() {
         .await
         .expect_err("upload getTransaction timeout must cause an upload-phase error");
 
-    assert!(
-        matches!(
-            err,
-            SaError::DeploymentFailed {
-                phase: "upload",
-                ..
-            }
-        ),
-        "upload polling timeout must map to DeploymentFailed {{ phase: \"upload\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "upload").await;
     assert!(
         upload_get_tx_count.load(Ordering::Acquire) >= 1,
         "upload hash must be polled at least once; count = {}; err = {err:?}",
@@ -2069,10 +2068,7 @@ async fn deploy_signing_failure_returns_build_phase_and_pre_submission_refused()
         .expect_err("deploy signing failure must cause a build-phase error");
     drop(writer);
 
-    assert!(
-        matches!(err, SaError::DeploymentFailed { phase: "build", .. }),
-        "deploy signing failure must map to DeploymentFailed {{ phase: \"build\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "build").await;
     assert_eq!(sign_calls.load(Ordering::Acquire), 2);
     assert!(
         wasm_uploaded.load(Ordering::Acquire),
@@ -2200,16 +2196,7 @@ async fn upload_jsonrpc_envelope_error_returns_submit_phase() {
         deploy_count.load(Ordering::Acquire)
     );
 
-    assert!(
-        matches!(
-            err,
-            SaError::DeploymentFailed {
-                phase: "submit",
-                ..
-            }
-        ),
-        "upload send error must map to DeploymentFailed {{ phase: \"submit\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "submit").await;
 }
 
 #[tokio::test]
@@ -2251,16 +2238,7 @@ async fn upload_status_error_with_tx_malformed_xdr_returns_submit_phase() {
         "no deploy sendTransaction must be issued after upload send failure; count = {}",
         deploy_count.load(Ordering::Acquire)
     );
-    assert!(
-        matches!(
-            err,
-            SaError::DeploymentFailed {
-                phase: "submit",
-                ..
-            }
-        ),
-        "upload txMalformed send error must map to DeploymentFailed {{ phase: \"submit\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "submit").await;
 }
 
 #[tokio::test]
@@ -2304,16 +2282,7 @@ async fn deploy_simulation_error_after_successful_upload_returns_simulate_phase(
         0,
         "deploy sendTransaction must not be issued when deploy simulation fails"
     );
-    assert!(
-        matches!(
-            err,
-            SaError::DeploymentFailed {
-                phase: "simulate",
-                ..
-            }
-        ),
-        "deploy simulate error must map to DeploymentFailed {{ phase: \"simulate\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "simulate").await;
 }
 
 #[tokio::test]
@@ -2357,16 +2326,7 @@ async fn deploy_send_error_after_successful_upload_returns_submit_phase() {
         1,
         "deploy sendTransaction must be issued exactly once"
     );
-    assert!(
-        matches!(
-            err,
-            SaError::DeploymentFailed {
-                phase: "submit",
-                ..
-            }
-        ),
-        "deploy send error must map to DeploymentFailed {{ phase: \"submit\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "submit").await;
 }
 
 #[tokio::test]
@@ -2411,8 +2371,5 @@ async fn sequence_refetch_failure_between_txs_returns_build_phase() {
         0,
         "deploy sendTransaction must not be issued when sequence re-fetch fails"
     );
-    assert!(
-        matches!(err, SaError::DeploymentFailed { phase: "build", .. }),
-        "post-upload sequence re-fetch error must map to DeploymentFailed {{ phase: \"build\" }}; got: {err:?}"
-    );
+    assert_sent_failure(&server, &err, "build").await;
 }

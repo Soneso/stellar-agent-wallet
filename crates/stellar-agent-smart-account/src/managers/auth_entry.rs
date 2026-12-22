@@ -1556,6 +1556,7 @@ pub(crate) async fn resimulate_with_signed_auth(
     function_name: ScSymbol,
     args: VecM<ScVal>,
     signed_auth_entries: Vec<SorobanAuthorizationEntry>,
+    sent: &mut bool,
     source_account_strkey: &str,
     network_passphrase: &str,
     budget: PreSubmitBudget,
@@ -1609,23 +1610,15 @@ pub(crate) async fn resimulate_with_signed_auth(
     let resim_envelope = resim_tx
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("re-simulate: to_envelope failed: {e:?}")))?;
-    let resim_response = bound_pre_submit_stage(
+    let resim_response = crate::submit::simulate_within_budget(
+        server,
+        &resim_envelope,
         budget,
         "simulate_resimulate",
-        "auth_payload",
-        stellar_agent_network::retry::retry_preflight_busy(Some(budget.deadline), || {
-            server.simulate_transaction_envelope(&resim_envelope, None)
-        }),
+        Some(sent),
+        |e| format!("re-simulate: simulate_transaction_envelope failed: {e}"),
     )
-    .await?
-    .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => auth_payload_err(format!(
-            "re-simulate: simulate_transaction_envelope failed: {e}"
-        )),
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            budget.elapsed("simulate_resimulate", "auth_payload")
-        }
-    })?;
+    .await?;
 
     if let Some(sim_error) = &resim_response.error {
         return Err(SaError::DeploymentFailed {
@@ -4003,6 +3996,7 @@ mod tests {
             ScSymbol::try_from("transfer").unwrap(),
             VecM::default(),
             vec![address_entry(address(SMART_ACCOUNT), &address(SAC), vec![])],
+            &mut false,
             &source,
             TESTNET_PASSPHRASE,
             PreSubmitBudget::new(std::time::Duration::from_secs(30)),
@@ -4037,6 +4031,7 @@ mod tests {
             ScSymbol::try_from("transfer").unwrap(),
             VecM::default(),
             vec![address_entry(address(SMART_ACCOUNT), &address(SAC), vec![])],
+            &mut false,
             &source,
             TESTNET_PASSPHRASE,
             budget,

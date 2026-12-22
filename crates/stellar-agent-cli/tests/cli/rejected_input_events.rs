@@ -220,8 +220,8 @@ fn timelock_events_hold_no_argument() {
     }
 }
 
-/// Answers as a testnet endpoint: every simulation with `simulation`, and
-/// every ledger read with the signer's account.
+/// Serves the configured testnet simulation and the signer's account,
+/// then rejects any transaction submitted to the endpoint.
 struct TimelockEndpoint {
     account_key: String,
     account_entry: String,
@@ -238,6 +238,9 @@ impl Respond for TimelockEndpoint {
                 "id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 27
             }),
             "simulateTransaction" => self.simulation.clone(),
+            "sendTransaction" => {
+                json!({"status":"ERROR","hash":"00".repeat(32),"latestLedger":1000,"latestLedgerCloseTime":"1234567890"})
+            }
             "getLedgerEntries" => json!({
                 "entries": [{
                     "key": self.account_key,
@@ -1138,36 +1141,32 @@ fn deploy_c_audit_event_holds_no_path() {
     }
 }
 
-/// `deploy-c --output table` prints a dry-run deployment as redacted lines
-/// and a refusal as one `Error:` line with the envelope's code and message.
-#[test]
+/// In table mode, `deploy-c` redacts the dry run and prints a local refusal
+/// on one line. After a rejected upload, JSON keeps the signed request
+/// warning and the envelope hash.
+#[tokio::test]
 #[serial]
-fn deploy_c_table_output_prints_the_result_and_the_refusal() {
+async fn deploy_c_table_output_prints_the_result_and_the_refusal() {
     use stellar_agent_core::hex::redact_hex_first8_last8;
     use stellar_agent_core::observability::redact_strkey_first5_last5;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
     save_profile(home.path(), "http://127.0.0.1:1");
     let signer = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+    let args = [
+        "accounts",
+        "deploy-c",
+        "--profile",
+        PROFILE,
+        "--initial-signer",
+        &signer,
+        "--deployer-secret-env",
+        SECRET_VAR,
+        "--salt-hex",
+    ];
     let deploy = |salt: &str, output: &str| {
-        run(
-            home.path(),
-            &[
-                "accounts",
-                "deploy-c",
-                "--profile",
-                PROFILE,
-                "--initial-signer",
-                signer.as_str(),
-                "--deployer-secret-env",
-                SECRET_VAR,
-                "--salt-hex",
-                salt,
-                "--dry-run",
-                "--output",
-                output,
-            ],
-            "pretty",
-        )
+        let mut command = args.to_vec();
+        command.extend([salt, "--dry-run", "--output", output]);
+        run(home.path(), &command, "pretty")
     };
     let salt = "11".repeat(32);
     let data = data_of(&deploy(&salt, "json"));
@@ -1202,6 +1201,32 @@ fn deploy_c_table_output_prints_the_result_and_the_refusal() {
             error["code"].as_str().expect("code"),
             error["message"].as_str().expect("message")
         )
+    );
+
+    use stellar_xdr::{Limits, ScVal, SorobanTransactionData};
+    let simulation = json!({
+        "latestLedger": 1000,
+        "minResourceFee": "1000",
+        "transactionData": SorobanTransactionData::default()
+            .to_xdr_base64(Limits::none()).expect("transaction data"),
+        "results": [{"auth": [], "xdr": ScVal::Void.to_xdr_base64(Limits::none()).expect("void")}]
+    });
+    let mut submit = args.map(str::to_owned).to_vec();
+    submit.push(salt);
+    let output = run_against_timelock(simulation, submit).await;
+    let error = error_of(&output);
+    assert_eq!(error["code"], "sa.deployment_failed", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("message")
+            .contains("A signed object left"),
+        "{error}"
+    );
+    assert_eq!(
+        error["details"]["envelope_hash"].as_str().map(str::len),
+        Some(64),
+        "{error}"
     );
 }
 

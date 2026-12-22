@@ -3173,59 +3173,211 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn protected_rule_creation_routes_refuse_before_handler_effects() {
-        use crate::tools::mainnet_entry_refusal_tests::{entry_read_hooks, entry_state};
-        use std::sync::atomic::Ordering;
+    async fn every_write_refuses_a_protected_testnet_profile_without_the_latch() {
+        use crate::tools::mainnet_entry_refusal_tests::{
+            SOURCE_G, entry_read_hooks, entry_state, latched_write_cases,
+        };
+        use crate::tools::{claim, x402_create_payment};
+        use stellar_agent_test_support::{EchoIdResponder, KeyedLedgerEntriesResponder};
+        use stellar_agent_toolsets_runtime::matrix;
+
+        // A group is its error code, whether it sends no request, and its members.
+        // `tool:action` names an action routed through the toolset dispatcher.
+        let groups: [(Option<&str>, bool, &[&str]); 4] = [
+            // The route refuses by itself.
+            (
+                Some("profile.protected_writes_unavailable"),
+                true,
+                &[
+                    "stellar_defindex_vault_deposit",
+                    "stellar_defindex_vault_withdraw",
+                    "stellar_dex_trade",
+                    "stellar_friendbot",
+                    "stellar_mpp_charge_commit",
+                    "stellar_mpp_charge_prepare",
+                    "stellar_mpp_reconcile_transaction",
+                    "stellar_mpp_record_receipt",
+                    "stellar_rule_create",
+                    "stellar_rule_create_commit",
+                    "stellar_sep43_sign_and_submit_transaction",
+                    "stellar_sep43_sign_auth_entry",
+                    "stellar_sep43_sign_message",
+                    "stellar_sep43_sign_transaction",
+                    "stellar_sep53_sign_message",
+                    "stellar_toolset_invoke:stellar_claim",
+                    "stellar_toolset_invoke:stellar_rule_create",
+                    "stellar_toolset_invoke:stellar_rule_create_commit",
+                ],
+            ),
+            // The route supports the profile and lacks the evidence of an enablement.
+            (
+                Some("network.mainnet_write_forbidden"),
+                true,
+                &[
+                    "stellar_pay",
+                    "stellar_pay_commit",
+                    "stellar_sep24_interactive_url",
+                    "stellar_toolset_invoke:stellar_pay",
+                    "stellar_toolset_invoke:stellar_pay_commit",
+                    "stellar_x402_authenticated_payment",
+                    "stellar_x402_create_payment",
+                ],
+            ),
+            // The route has no support yet and can send requests before it refuses.
+            (
+                Some("network.mainnet_write_forbidden"),
+                false,
+                &[
+                    "stellar_claim",
+                    "stellar_claim_commit",
+                    "stellar_create_account",
+                    "stellar_create_account_commit",
+                    "stellar_trustline",
+                    "stellar_trustline_commit",
+                ],
+            ),
+            // A lookup without a record to settle answers.
+            (None, false, &["stellar_transaction_status"]),
+        ];
+
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
+        // The context's clients reach `rpc`; a request to the endpoint or the
+        // anchor by any other client reaches `other`.
+        let rpc = wiremock::MockServer::start().await;
+        x402_create_payment::approval_tests::mount_rpc(&rpc, SOURCE_G).await;
+        let (balance, xdr) = claim::tests::claimable_balance_ledger(
+            [7; 32],
+            SOURCE_G,
+            stellar_xdr::ClaimPredicate::Unconditional,
+        );
+        let ledger = stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[
+            SOURCE_G,
+            stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER,
+        ])["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .chain([serde_json::json!({"key": balance, "xdr": xdr, "lastModifiedLedgerSeq": 1})])
+            .fold(
+                KeyedLedgerEntriesResponder::new(),
+                KeyedLedgerEntriesResponder::with_entry,
+            );
+        let calls = |method: &str| {
+            wiremock::Mock::given(wiremock::matchers::body_partial_json(
+                serde_json::json!({ "method": method }),
+            ))
+        };
+        calls("getLedgerEntries")
+            .respond_with(ledger)
+            .with_priority(1)
+            .mount(&rpc)
+            .await;
+        calls("getTransaction")
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "status": "NOT_FOUND", "latestLedger": 1000, "oldestLedger": 1,
+                "latestLedgerCloseTime": "1700000000", "oldestLedgerCloseTime": "1",
+            })))
+            .with_priority(1)
+            .mount(&rpc)
+            .await;
+        let other = stellar_agent_test_support::ConnectionCounter::start().unwrap();
         let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-            .rpc_url("https://127.0.0.1:1")
+            .rpc_url(other.https_uri())
+            .classic_max_fee_per_op_stroops(Some(1_000))
             .with_noop_engine()
             .build();
         let reads = entry_read_hooks(&profile);
-        let server = WalletServer::new(profile).unwrap();
-        let proposal = serde_json::json!({
-            "chain_id": "stellar:testnet",
-            "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-            "context": "default", "name": "operator-rule",
-            "signers": [{"kind": "delegated", "address": "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"}],
-            "policies": [], "auth_rule_ids": [0]
-        });
-        let commit =
-            serde_json::json!({"chain_id": "stellar:testnet", "approval_nonce": "pending-rule"});
-        for (action, arguments) in [
-            ("stellar_rule_create", proposal),
-            ("stellar_rule_create_commit", commit),
-        ] {
-            for toolset in [false, true] {
-                let (tool, arguments) = if toolset {
-                    (
-                        "stellar_toolset_invoke",
-                        serde_json::json!({"toolset": "fixture", "action": action, "chain_id": "stellar:testnet", "args": arguments}),
-                    )
-                } else {
-                    (action, arguments.clone())
-                };
-                reads.store(0, Ordering::SeqCst);
-                let state = entry_state(home.path());
-                let clients = stellar_agent_network::client::constructions_on_this_thread();
-                let response = call_over_transport(server.clone(), tool, arguments).await;
-                let result = serde_json::from_value(response["result"].clone()).unwrap();
-                assert_eq!(
-                    crate::tools::common::assert_business_envelope(&result).0,
-                    "profile.protected_writes_unavailable",
-                    "{action}: {response}"
-                );
-                assert_eq!(reads.load(Ordering::SeqCst), 0);
-                assert_eq!(entry_state(home.path()), state);
-                assert_eq!(
-                    stellar_agent_network::client::constructions_on_this_thread(),
-                    clients
-                );
+        let mut server = WalletServer::new(profile).unwrap();
+        server.behind_write_latch = true;
+        server.context = server
+            .context
+            .clone()
+            .with_test_transport_routes(&[("127.0.0.1", &rpc.uri())]);
+
+        let mut expected = std::collections::BTreeMap::new();
+        for (code, no_request, names) in groups {
+            for name in names {
+                let first = expected.insert((*name).to_owned(), (code, no_request));
+                assert!(first.is_none(), "{name} is in two groups");
             }
         }
+        let is_write = |name: &str| halt_check_applies(server.tool_registry.get(name));
+        let actions = matrix::ALL_MATRIX_ENTRIES
+            .iter()
+            .map(|(action, _)| *action)
+            .chain(
+                matrix::GATED_MATRIX_ENTRIES
+                    .iter()
+                    .flat_map(|(_, actions)| actions.iter().copied()),
+            )
+            .filter(|action| is_write(action))
+            .map(|action| format!("{ROUTED_HALT_CHECK_TOOL}:{action}"));
+        let writes: std::collections::BTreeSet<String> = WalletServer::router_tool_names()
+            .into_iter()
+            .filter(|tool| is_write(tool) && tool != ROUTED_HALT_CHECK_TOOL)
+            .chain(actions)
+            .collect();
+        assert_eq!(
+            writes,
+            expected.keys().cloned().collect(),
+            "every write is in one group"
+        );
+
+        let mut called = std::collections::BTreeSet::new();
+        reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let state = entry_state(home.path());
+        let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+        for (tool, args) in latched_write_cases("entry", &other.https_uri()) {
+            let name = match args["action"].as_str() {
+                Some(action) => format!("{tool}:{action}"),
+                None => tool.to_owned(),
+            };
+            let (code, no_request) = expected[&name];
+            let before = rpc.received_requests().await.unwrap().len();
+            let clients = stellar_agent_network::client::constructions_on_this_thread();
+            let response = call_over_transport(server.clone(), tool, args).await;
+            let result: rmcp::model::CallToolResult =
+                serde_json::from_value(response["result"].clone()).unwrap();
+            match code {
+                Some(code) => assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    code,
+                    "{name}: {response}"
+                ),
+                None => {
+                    assert_eq!(result.is_error, Some(false), "{name}: {response}");
+                    let body = x402_create_payment::approval_tests::value(&result);
+                    assert_eq!(body["ok"], true, "{name}: {body}");
+                    assert!(body.get("error").is_none(), "{name}: {body}");
+                }
+            }
+            if no_request {
+                assert_eq!(
+                    rpc.received_requests().await.unwrap().len(),
+                    before,
+                    "{name}"
+                );
+                assert_eq!(
+                    stellar_agent_network::client::constructions_on_this_thread(),
+                    clients,
+                    "{name} builds a client"
+                );
+            }
+            assert_eq!(other.accepted().unwrap(), 0, "{name}");
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{name} reads a signer"
+            );
+            assert_eq!(entry_state(home.path()), state, "{name} changes a file");
+            assert!(mutations.mutations().is_empty(), "{name}");
+            called.insert(name);
+        }
+        assert_eq!(called, writes, "every write is called");
     }
 
     #[tokio::test]
@@ -3330,14 +3482,13 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let source = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let seed_unlinked = |byte: u8, seq: i64| -> (String, String) {
             let tx_hash = stellar_agent_core::hex::encode(&[byte; 32]);
             let envelope_hash = stellar_agent_core::hex::encode(&[byte ^ 0xff; 32]);
             let receipts = ReceiptStore::open(name).unwrap();
             receipts
-                .try_begin(&envelope_hash, &tx_hash, source, seq, 0, 1_000)
+                .try_begin(&envelope_hash, &tx_hash, ACCOUNT_G, seq, 0, 1_000)
                 .unwrap();
             receipts.mark_submitted(&envelope_hash).unwrap();
             server
@@ -3359,7 +3510,7 @@ pub(crate) mod tests {
                         chain_scope: ChainScope::for_chain(standard.chain_id),
                         id: envelope_hash.clone(),
                         tx_hash: tx_hash.clone(),
-                        source: source.to_owned(),
+                        source: ACCOUNT_G.to_owned(),
                         sequence: seq,
                         max_time: 0,
                         pending_since_ms: now_ms.saturating_sub(600_000),
@@ -4325,7 +4476,7 @@ pub(crate) mod tests {
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    const SOURCE_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    const ACCOUNT_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 
     fn test_profile() -> Profile {
         Profile::builder_testnet(
@@ -4342,7 +4493,7 @@ pub(crate) mod tests {
     fn test_account_profile() -> Profile {
         Profile::builder_testnet(
             "stellar-agent-signer-alice",
-            SOURCE_G,
+            ACCOUNT_G,
             "stellar-agent-nonce-alice",
             "default",
         )
@@ -4594,17 +4745,17 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let uri = account_resource_uri(SOURCE_G);
-        assert_eq!(uri, format!("mcp-resource://accounts/{SOURCE_G}"));
-        assert_eq!(account_resource_id_from_uri(&uri).unwrap(), SOURCE_G);
+        let uri = account_resource_uri(ACCOUNT_G);
+        assert_eq!(uri, format!("mcp-resource://accounts/{ACCOUNT_G}"));
+        assert_eq!(account_resource_id_from_uri(&uri).unwrap(), ACCOUNT_G);
 
         let resources = enrolled_account_ids_from_profiles([&test_account_profile()]);
-        assert_eq!(resources, [SOURCE_G]);
-        let resource = account_resource_for_id(SOURCE_G);
+        assert_eq!(resources, [ACCOUNT_G]);
+        let resource = account_resource_for_id(ACCOUNT_G);
         assert_eq!(resource.raw.uri, uri);
         assert_eq!(
             resource.raw.name,
-            format!("Public account directory entry for `{SOURCE_G}`")
+            format!("Public account directory entry for `{ACCOUNT_G}`")
         );
     }
 
@@ -4623,7 +4774,7 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        let key = stellar_strkey::ed25519::PublicKey::from_string(SOURCE_G)
+        let key = stellar_strkey::ed25519::PublicKey::from_string(ACCOUNT_G)
             .unwrap()
             .0;
         for id in [0, 17] {
@@ -4633,9 +4784,9 @@ pub(crate) mod tests {
             );
             let uri = account_resource_uri(&muxed);
             assert_eq!(account_resource_id_from_uri(&uri).unwrap(), muxed);
-            assert_eq!(account_resource_base(&muxed).as_deref(), Some(SOURCE_G));
+            assert_eq!(account_resource_base(&muxed).as_deref(), Some(ACCOUNT_G));
         }
-        assert_eq!(account_resource_base(SOURCE_G).as_deref(), Some(SOURCE_G));
+        assert_eq!(account_resource_base(ACCOUNT_G).as_deref(), Some(ACCOUNT_G));
         for refused in [
             format!("{}", stellar_strkey::Contract(key)),
             format!(
@@ -4657,7 +4808,7 @@ pub(crate) mod tests {
         // Enrollment stays a plain G signing account.
         assert_eq!(
             enrolled_account_ids_from_profiles([&test_account_profile()]),
-            [SOURCE_G]
+            [ACCOUNT_G]
         );
     }
 
@@ -4685,13 +4836,13 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let profile = test_account_profile();
-        let text = account_directory_json(SOURCE_G, &profile).expect("account json serializes");
+        let text = account_directory_json(ACCOUNT_G, &profile).expect("account json serializes");
         let value: Value = serde_json::from_str(&text).expect("valid json");
         let object = value.as_object().expect("account metadata object");
         let mut keys = object.keys().map(String::as_str).collect::<Vec<_>>();
         keys.sort_unstable();
         assert_eq!(keys, ["account_id", "chain_id", "network_passphrase"]);
-        assert_eq!(value["account_id"], SOURCE_G);
+        assert_eq!(value["account_id"], ACCOUNT_G);
         assert_eq!(value["chain_id"], "stellar:testnet");
 
         assert!(!text.contains("stellar-agent-signer"));

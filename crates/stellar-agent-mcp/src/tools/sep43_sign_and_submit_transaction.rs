@@ -72,8 +72,7 @@ use stellar_agent_network::{AuditWriterHandle, StellarRpcClient, SubmissionSigne
 
 use crate::server::WalletServer;
 use crate::tools::common::{
-    SuppliedProof, ToolError, business_error_result, mainnet_signing_forbidden_result,
-    policy_clock_result,
+    SuppliedProof, ToolError, mainnet_signing_forbidden_result, policy_clock_result,
 };
 use crate::tools::mpp::success;
 use crate::tools::sep43_effects::{Sep43Effects, SuppliedCall, SuppliedMode};
@@ -317,13 +316,15 @@ impl WalletServer {
             Ok(result) => (result.tx_hash, "success", Some(result.ledger)),
             // The transaction may still apply. The hash comes from the
             // envelope, and `stellar_transaction_status` reconciles it.
-            Err(WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. })) => {
-                (tx_hash, "pending", None)
-            }
-            Err(WalletError::Network(NetworkError::MainnetWriteForbidden)) => {
-                return mainnet_signing_forbidden_result();
-            }
-            Err(error) => return submit_failure_result(&error, signed_xdr),
+            Err(error) => match error.inner() {
+                WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
+                    (tx_hash.clone(), "pending", None)
+                }
+                WalletError::Network(NetworkError::MainnetWriteForbidden) => {
+                    return mainnet_signing_forbidden_result();
+                }
+                _ => return submit_failure_result(&error, signed_xdr),
+            },
         };
         tracing::info!(
             tx_hash = %redact_tx_hash(&tx_hash),
@@ -361,7 +362,7 @@ fn submit_failure_result(err: &WalletError, signed_xdr: &str) -> CallToolResult 
         return result;
     }
     if matches!(
-        err,
+        err.inner(),
         WalletError::Submission(
             SubmissionError::TxAlreadySubmitted { .. }
                 | SubmissionError::HashMismatch { .. }
@@ -370,10 +371,12 @@ fn submit_failure_result(err: &WalletError, signed_xdr: &str) -> CallToolResult 
     ) {
         return submission_error_result(err, signed_xdr);
     }
-    let detail = submission_failed_detail(err);
+    let detail = submission_failed_detail(err.inner());
     tracing::warn!(detail = %detail, "sep43_sign_and_submit: submission failed");
     let sep43_err = stellar_agent_sep43::Sep43Error::RpcError { detail };
-    business_error_result(sep43_err.wire_code(), sep43_err.to_string())
+    let envelope =
+        stellar_agent_core::Envelope::err_raw(sep43_err.wire_code(), sep43_err.to_string());
+    super::common::envelope_error_result(&envelope.after_signed_request(err.signed_request()))
 }
 
 /// The failure text for the caller and the log. An `AccountNotFound` account is
@@ -485,6 +488,21 @@ mod tests {
             result_code(&submit_failure_result(&err, "AAAAAgAAAAA=")),
             "submission.tx_already_submitted"
         );
+        let mismatch = WalletError::Submission(SubmissionError::HashMismatch {
+            local: "ab".repeat(32),
+            server: "cd".repeat(32),
+        })
+        .after_signed_request(None);
+        let signed = "AAAAAgAAAAA=";
+        let result = submit_failure_result(&mismatch, signed);
+        let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, mismatch.code());
+        assert!(message.contains("A signed object left"));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json["error"]["details"]["envelope_hash"],
+            stellar_agent_network::envelope_hash_hex(signed)
+        );
     }
 
     /// Every other submit failure still reports the SEP-43 RPC-error code.
@@ -553,12 +571,21 @@ mod tests {
         ] {
             let mut answer = String::new();
             let logs = stellar_agent_test_support::with_captured_logs(|| {
-                let result = submit_failure_result(&WalletError::Network(error), "AAAAAgAAAAA=");
+                let result = submit_failure_result(
+                    &WalletError::Network(error).after_signed_request(None),
+                    "AAAAAgAAAAA=",
+                );
                 let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
                 assert_eq!(code, "sep43.rpc_error");
                 answer = message;
             });
-            assert_eq!(answer, format!("rpc error: {detail}"));
+            assert_eq!(
+                answer,
+                format!(
+                    "rpc error: {detail}. {}",
+                    stellar_agent_core::error::signed_retry(None)
+                )
+            );
             assert!(logs.contains("WARN") && logs.contains(detail), "{logs}");
             assert!(!logs.contains("rpc.example"), "{logs}");
         }

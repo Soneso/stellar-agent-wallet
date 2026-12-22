@@ -500,10 +500,10 @@ destination is not a canonical G account or M address, or whose payment
 recovery binding is inconsistent, returns `approval.entry_inconsistent`.
 `stellar_approval_status` takes `approval_id` and reports one approval's
 retained state. It consumes nothing and grants no signing authority.
-Authorization consumption followed by a pre-send recording failure consumes
-the durable approval record and ends the operation unsent. A retry under the
-same `business_id` returns that stored outcome; a retry under another
-`business_id` refuses with `policy.approval_required`.
+If recording fails after authorization consumption, the wallet keeps the
+receipt and reports an unknown outcome. The same `business_id` returns the
+stored outcome. Reusing the approval under another `business_id` returns
+`policy.approval_consumed`. Check the receipt before retrying.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public
@@ -804,7 +804,7 @@ and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `chain_id` | string | yes | Only `stellar:testnet` succeeds. On mainnet the dispatch gate answers first: the Noop engine returns `policy.engine_required`, and a V1 denial returns its `policy.deny.*` code. A call the policy allows without `friendbot_url` returns `invalid_params`. Only a call with an explicit allowlisted `friendbot_url` reaches `network.friendbot_mainnet_forbidden`. |
+| `chain_id` | string | yes | Only `stellar:testnet` succeeds. A protected testnet profile returns `profile.protected_writes_unavailable`. On mainnet the dispatch gate answers first: the Noop engine returns `policy.engine_required`, and a V1 denial returns its `policy.deny.*` code. A call the policy allows without `friendbot_url` returns `invalid_params`. Only a call with an explicit allowlisted `friendbot_url` reaches `network.friendbot_mainnet_forbidden`. |
 | `account_id` | string | yes | G-strkey to fund. |
 | `friendbot_url` | string | no | Friendbot endpoint override. Must be on the allowlist (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), else `invalid_params`. Defaults to `https://friendbot.stellar.org` on testnet; mainnet has no default URL. |
 
@@ -1550,7 +1550,7 @@ whose outcome never comes back keeps that record, and three codes report one:
 | Code | What happened |
 | --- | --- |
 | `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a refusal the primary endpoint reported, and a failure the primary reported that the oracle at the signed oracle host did not confirm for the same transaction hash. Protected-Testnet library submission applies the same rule; public protected-Testnet writes stay unavailable. It may still apply; settle it by transaction hash. |
-| `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. Nothing was sent. |
+| `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. A signed simulation can precede a testnet refusal. |
 | `submission.hash_mismatch` | The endpoint reported a hash that does not describe the transaction that was sent. |
 
 All three carry `error.details`:
@@ -1694,7 +1694,9 @@ An action the policy engine sized no value for takes no reservation at all, so
 whether the submission settled.
 
 `submission.record_unavailable` before submission means the wallet could not
-record the send or anchor its pending audit row, so that attempt sent nothing.
+record the send or anchor its pending audit row. A signed simulation can precede
+the refusal. Before retrying, check operation or receipt status, or signature
+expiry if neither status exists.
 An anchor failure carries `audit.tip_anchor_unavailable` in the message.
 The same code can report a receipt or spending-window failure during recovery
 of an existing submission. After the operator repairs that failure, call

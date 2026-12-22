@@ -897,7 +897,7 @@ fn print_json(value: &impl Serialize) {
 }
 
 fn render_error(error: &MppError) -> i32 {
-    print_json(&Envelope::<()>::err_raw(error.code(), error.message()));
+    print_json(&error.envelope());
     1
 }
 

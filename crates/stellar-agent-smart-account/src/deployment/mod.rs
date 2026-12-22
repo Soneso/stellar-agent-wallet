@@ -103,7 +103,7 @@ pub fn failed_invocation_result(
     err: &crate::SaError,
 ) -> stellar_agent_core::audit_log::schema::SaInvocationResult {
     use stellar_agent_core::audit_log::schema::SaInvocationResult;
-    match err {
+    match err.inner() {
         crate::SaError::DeploymentFailed {
             phase: "upload" | "deploy" | "submit" | "post_deploy_verification",
             ..

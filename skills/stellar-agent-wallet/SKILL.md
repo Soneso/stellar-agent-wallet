@@ -407,8 +407,9 @@ commit actions. See `references/toolsets-feature.md`.
   - `network.endpoint_identity_unavailable`: the endpoint identity cannot be
     established in time.
   - `network.pre_send_timeout`: the submit layer's identity probe or
-    signer-set read did not answer within the 30-second pre-send budget, and
-    nothing was sent.
+    signer-set read did not answer within the 30-second pre-send budget.
+    A signed simulation may already have reached the endpoint. Before retrying,
+    check operation or receipt status, or signature expiry if neither exists.
   - `network.rpc_credential_refused`: the endpoint answered a
     request with HTTP 401 or 403, or the stored RPC credential is unusable.
   - `network.unsupported_protocol_version`: a protected profile probe reports a
@@ -543,7 +544,7 @@ mismatch uses `network.endpoint_network_mismatch`; unavailable identity uses
 `network.endpoint_identity_unavailable`, including a standalone prepare or
 commit probe timeout. Inside submission, identity and signer-set reads share
 a fresh 30-second pre-send budget. Exhausting it returns
-`network.pre_send_timeout` before any send. On authorized mainnet submission,
+`network.pre_send_timeout` before transaction submission. On authorized mainnet submission,
 an earlier signed send-by deadline ends it first with
 `network.mainnet_authorization_refused`. The mainnet authorization resolver's
 separate probe timeout also returns `network.mainnet_authorization_refused`.

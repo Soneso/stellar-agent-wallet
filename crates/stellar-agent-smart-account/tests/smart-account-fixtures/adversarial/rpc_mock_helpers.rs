@@ -1210,3 +1210,42 @@ pub fn write_baseline(
 /// `stellar_strkey::Contract([0u8; 32]).to_string()` → `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4`
 /// redacted to first-5 / last-5: `CAAAA...ABSC4`.
 pub const ZERO_CONTRACT_REDACTED: &str = "CAAAA...ABSC4";
+
+pub async fn assert_sent_request(
+    server: &wiremock::MockServer,
+    error: &stellar_agent_smart_account::SaError,
+    ledger: Option<u32>,
+) {
+    let last_hash = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            (body["method"] == "sendTransaction").then(|| {
+                stellar_agent_test_support::signed_envelope::envelope_hash(
+                    body["params"]["transaction"].as_str().unwrap(),
+                )
+            })
+        })
+        .expect("a signed transaction");
+    assert_eq!(
+        error.signed_request(),
+        Some(&stellar_agent_core::error::SignedRequest {
+            ledger,
+            envelope_hash: Some(last_hash),
+        })
+    );
+}
+
+#[allow(clippy::panic, reason = "a panic under the lock poisons the writer")]
+pub fn poison_audit_writer(audit: Arc<Mutex<AuditWriter>>) {
+    let joined = std::thread::spawn(move || {
+        let _guard = audit.lock().unwrap();
+        panic!("poisoning the audit writer from the mock RPC");
+    })
+    .join();
+    assert!(joined.is_err(), "the poisoning thread panicked");
+}

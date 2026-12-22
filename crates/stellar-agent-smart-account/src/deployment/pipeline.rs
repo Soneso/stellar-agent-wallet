@@ -400,16 +400,30 @@ pub(super) struct DeployClients {
 }
 
 impl DeployClients {
+    pub(super) fn failure(&self, error: SaError) -> SaError {
+        match (error, self.network_client.sent_envelope()) {
+            (error @ SaError::AfterSignedRequest(..), _) | (error, None) => error,
+            (error, hash) => SaError::AfterSignedRequest(
+                Box::new(error),
+                stellar_agent_core::error::SignedRequest {
+                    ledger: None,
+                    envelope_hash: hash,
+                },
+            ),
+        }
+    }
+
     pub(super) fn new(rpc_url: &str, timeout: Duration) -> Result<Self, SaError> {
         let rpc_server = Client::new(rpc_url).map_err(|e| SaError::DeploymentFailed {
             phase: "build",
             redacted_reason: format!("rpc-server construction failed: {e}"),
         })?;
-        let network_client =
+        let mut network_client =
             StellarRpcClient::new(rpc_url).map_err(|e| SaError::DeploymentFailed {
                 phase: "build",
                 redacted_reason: format!("StellarRpcClient construction failed: {e}"),
             })?;
+        network_client.track_submissions();
         Ok(Self {
             rpc_server,
             network_client,
@@ -667,9 +681,13 @@ async fn simulate_prepare_sign_submit(
         // map to `SubmissionError::SequenceNumberStale`. Audited deployers map
         // both `TxMalformed` and `SequenceNumberStale` to phase "submit" on
         // both steps. Timelock keeps every error on the step's phase.
-        let reason = e.to_string();
+        let reason = if params.clients.network_client.sent_envelope().is_some() {
+            e.signed_request_message()
+        } else {
+            e.to_string()
+        };
         let phase = if params.profile.classify_submit_errors {
-            match &e {
+            match e.inner() {
                 WalletError::Submission(
                     SubmissionError::TxMalformed { .. } | SubmissionError::SequenceNumberStale,
                 ) => "submit",
@@ -678,10 +696,10 @@ async fn simulate_prepare_sign_submit(
         } else {
             step_label
         };
-        SaError::DeploymentFailed {
+        params.clients.failure(SaError::DeploymentFailed {
             phase,
             redacted_reason: format!("{step_label} submission failed: {reason}"),
-        }
+        })
     })
 }
 
@@ -1067,63 +1085,70 @@ async fn run_singleton_deploy_body(
     let mut deployer_account = fetch_deployer_account(&clients, &deployer_pubkey, false).await?;
     let profile = DeployTxProfile::singleton(spec.log_sink);
 
-    let _ = ensure_wasm_uploaded(
-        &mut deployer_account,
-        UploadWasmParams {
-            profile,
-            clients: &clients,
-            deployer: &input.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &input.network_passphrase,
-            timeout: input.timeout,
-            base_fee: input.fee.stroops,
-            wasm: spec.wasm,
-            wasm_hash_bytes,
-            wasm_hash_hex: &spec.wasm_sha256,
-        },
-    )
-    .await?;
+    async {
+        let _ = ensure_wasm_uploaded(
+            &mut deployer_account,
+            UploadWasmParams {
+                profile,
+                clients: &clients,
+                deployer: &input.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &input.network_passphrase,
+                timeout: input.timeout,
+                base_fee: input.fee.stroops,
+                wasm: spec.wasm,
+                wasm_hash_bytes,
+                wasm_hash_hex: &spec.wasm_sha256,
+            },
+        )
+        .await?;
 
-    let submission = execute_create_contract_v2(
-        &mut deployer_account,
-        CreateContractParams {
-            profile,
-            clients: &clients,
-            deployer: &input.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &input.network_passphrase,
-            timeout: input.timeout,
-            base_fee: input.fee.stroops,
-            salt,
-            salt_hex: &salt_hex,
-            wasm_hash_bytes,
-            wasm_hash_hex: &spec.wasm_sha256,
-            constructor_args: VecM::default(),
-        },
-    )
-    .await?;
+        let submission = execute_create_contract_v2(
+            &mut deployer_account,
+            CreateContractParams {
+                profile,
+                clients: &clients,
+                deployer: &input.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &input.network_passphrase,
+                timeout: input.timeout,
+                base_fee: input.fee.stroops,
+                salt,
+                salt_hex: &salt_hex,
+                wasm_hash_bytes,
+                wasm_hash_hex: &spec.wasm_sha256,
+                constructor_args: VecM::default(),
+            },
+        )
+        .await?;
 
-    verify_deployed_instance(&clients, &derived_address, &spec.wasm_sha256, profile).await?;
+        verify_deployed_instance(&clients, &derived_address, &spec.wasm_sha256, profile).await?;
 
-    spec.log_sink
-        .log_deployment_verified(&derived_address, &submission.tx_hash, submission.ledger);
+        spec.log_sink.log_deployment_verified(
+            &derived_address,
+            &submission.tx_hash,
+            submission.ledger,
+        );
 
-    let _ = (spec.record)(
-        &mut registry,
-        &input.network_passphrase,
-        derived_address.clone(),
-        spec.wasm_sha256.clone(),
-    )?;
-    registry.persist()?;
+        let _ = (spec.record)(
+            &mut registry,
+            &input.network_passphrase,
+            derived_address.clone(),
+            spec.wasm_sha256.clone(),
+        )?;
+        registry.persist()?;
 
-    Ok(SingletonDeployOutcome {
-        address: derived_address,
-        wasm_sha256: spec.wasm_sha256.clone(),
-        network_passphrase: input.network_passphrase,
-        tx_hash: Some(submission.tx_hash),
-        ledger: Some(submission.ledger),
-        status: "deployed",
-    })
+        Ok(SingletonDeployOutcome {
+            address: derived_address,
+            wasm_sha256: spec.wasm_sha256.clone(),
+            network_passphrase: input.network_passphrase,
+            tx_hash: Some(submission.tx_hash),
+            ledger: Some(submission.ledger),
+            status: "deployed",
+        })
+    }
+    .await
+    .map_err(|error| clients.failure(error))
 }
 
 #[cfg(test)]
@@ -1439,45 +1464,68 @@ mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
 
-            let server = wiremock::MockServer::start().await;
-            mount_deploy_rpc_mock(
-                &server,
-                DeployRpcMockConfig {
-                    wasm_on_chain: true,
-                    contract_data: MockContractDataBehavior::Entry(instance_xdr),
-                    simulate: MockSimBehavior::Normal {
-                        busy: 0,
-                        delayed: false,
-                        auth_b64: None,
-                        calls: Arc::new(AtomicUsize::new(0)),
+            for verify in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                mount_deploy_rpc_mock(
+                    &server,
+                    DeployRpcMockConfig {
+                        wasm_on_chain: verify,
+                        contract_data: if verify {
+                            MockContractDataBehavior::Entry(instance_xdr.clone())
+                        } else {
+                            MockContractDataBehavior::RpcError
+                        },
+                        simulate: MockSimBehavior::Normal {
+                            busy: 0,
+                            delayed: false,
+                            auth_b64: None,
+                            calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                        send: MockSendBehavior::Pending,
                     },
-                    send: MockSendBehavior::Pending,
-                },
-            )
-            .await;
+                )
+                .await;
 
-            let tmp = tempfile::tempdir().unwrap();
-            let registry_path = tmp.path().join("networks.toml");
-            let (addr, status) = kind
-                .deploy(server.uri(), registry_path.clone())
-                .await
-                .unwrap_or_else(|e| panic!("{kind:?} deploy must succeed: {e:?}"));
-            assert_eq!(status, "deployed", "{kind:?}");
+                let tmp = tempfile::tempdir().unwrap();
+                let registry_path = tmp.path().join("networks.toml");
+                let outcome = kind.deploy(server.uri(), registry_path.clone()).await;
+                if !verify {
+                    let error = outcome.unwrap_err();
+                    assert!(
+                        matches!(
+                            error.inner(),
+                            SaError::DeploymentFailed {
+                                phase: "post_deploy_verification",
+                                ..
+                            }
+                        ),
+                        "{error:?}"
+                    );
+                    assert!(error.to_string().contains("A signed object left"));
+                    assert!(
+                        matches!(error,SaError::AfterSignedRequest(_,request) if request.envelope_hash.is_some())
+                    );
+                    continue;
+                }
+                let (addr, status) =
+                    outcome.unwrap_or_else(|e| panic!("{kind:?} deploy must succeed: {e:?}"));
+                assert_eq!(status, "deployed", "{kind:?}");
 
-            let reg = VerifierRegistry::open_at(registry_path).unwrap();
-            for slot in ALL_SINGLETONS {
-                if slot == kind {
-                    assert_eq!(
-                        slot.read_slot(&reg, TESTNET_PASSPHRASE),
-                        Some((addr.clone(), expected_sha.clone())),
-                        "{kind:?} must record its own registry slot"
-                    );
-                } else {
-                    assert_eq!(
-                        slot.read_slot(&reg, TESTNET_PASSPHRASE),
-                        None,
-                        "{kind:?} must not write into {slot:?}'s slot"
-                    );
+                let reg = VerifierRegistry::open_at(registry_path).unwrap();
+                for slot in ALL_SINGLETONS {
+                    if slot == kind {
+                        assert_eq!(
+                            slot.read_slot(&reg, TESTNET_PASSPHRASE),
+                            Some((addr.clone(), expected_sha.clone())),
+                            "{kind:?} must record its own registry slot"
+                        );
+                    } else {
+                        assert_eq!(
+                            slot.read_slot(&reg, TESTNET_PASSPHRASE),
+                            None,
+                            "{kind:?} must not write into {slot:?}'s slot"
+                        );
+                    }
                 }
             }
         }
@@ -1559,15 +1607,19 @@ mod tests {
             .await
             .err()
             .expect("a stale upload sequence must fail");
-            match err {
+            assert!(err.to_string().contains("A signed object left the wallet"));
+            assert!(
+                matches!(&err,SaError::AfterSignedRequest(_,request) if request.envelope_hash.is_some() && request.ledger.is_none())
+            );
+            match err.inner() {
                 SaError::DeploymentFailed {
                     phase,
                     redacted_reason,
                 } => {
-                    assert_eq!(phase, upload_phase, "{name}: upload phase");
+                    assert_eq!(*phase, upload_phase, "{name}: upload phase");
                     assert_eq!(
                         redacted_reason,
-                        format!(
+                        &format!(
                             "upload submission failed: {}",
                             WalletError::Submission(SubmissionError::SequenceNumberStale)
                         ),
@@ -1597,15 +1649,19 @@ mod tests {
             )
             .await
             .unwrap_err();
-            match err {
+            assert!(err.to_string().contains("A signed object left the wallet"));
+            assert!(
+                matches!(&err,SaError::AfterSignedRequest(_,request) if request.envelope_hash.is_some() && request.ledger.is_none())
+            );
+            match err.inner() {
                 SaError::DeploymentFailed {
                     phase,
                     redacted_reason,
                 } => {
-                    assert_eq!(phase, deploy_phase, "{name}: deploy phase");
+                    assert_eq!(*phase, deploy_phase, "{name}: deploy phase");
                     assert_eq!(
                         redacted_reason,
-                        format!(
+                        &format!(
                             "deploy submission failed: {}",
                             WalletError::Submission(SubmissionError::SequenceNumberStale)
                         ),

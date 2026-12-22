@@ -1886,15 +1886,9 @@ fn release_linked_unused(
     unused.len()
 }
 
-/// Writes an unsent attempt's missing `proved_unspent` row. This requires no
-/// committed exposure or proof that no send starts.
-fn release_unsent_attempt(
-    wire: &mut WireFile,
-    auth_id: AuthorizationId,
-    commit: CommitId,
-    send_never_started: bool,
-) {
-    if exposed(wire, auth_id) && !send_never_started {
+/// Releases an unsent attempt only without committed exposure.
+fn release_unsent_attempt(wire: &mut WireFile, auth_id: AuthorizationId, commit: CommitId) {
+    if exposed(wire, auth_id) {
         return;
     }
     if let Some(auth) = wire
@@ -2288,7 +2282,7 @@ fn expire_records(
         if from == S::Sending
             && let Some(auth_id) = attempt_auth
         {
-            release_unsent_attempt(wire, auth_id, audit.commit, false);
+            release_unsent_attempt(wire, auth_id, audit.commit);
         }
         ended += 1;
     }
@@ -2841,8 +2835,8 @@ pub enum OpenOutcome {
     /// The id names a waiting record inside its window, or an `Authorized`
     /// or `NotIncluded` record inside its execution window.
     Resumable(OperationHandle),
-    /// The id names a record or tombstone with another intent digest or slot
-    /// kind; the caller refuses with `operation.business_id_conflict`.
+    /// The id names a record or tombstone with a different intent digest,
+    /// recorded operation kind or slot kind; the caller refuses with `operation.business_id_conflict`.
     Conflict,
 }
 
@@ -2932,11 +2926,6 @@ pub struct TransitionEvidence {
     /// The acknowledged operator clear that `SentOutcomeUnknown` to
     /// `Cancelled` requires.
     pub clear: Option<ClearForm>,
-    /// The submitter proved that no send of the attempt's payload started.
-    /// A `Sending` to `NotSent` transition then writes the attempt's `Always`
-    /// row of class `proved_unspent` also after a committed exposure; every
-    /// other transition ignores it.
-    pub send_never_started: bool,
 }
 
 /// How an operator clear of an unknown outcome releases the native
@@ -4363,6 +4352,9 @@ impl Session<'_> {
         let exposed_now = record
             .current_attempt()
             .is_some_and(|attempt| attempt.exposure.is_some());
+        if to == S::NotSent && exposed_now {
+            return Err(unexpected("an exposed attempt cannot end as not sent"));
+        }
         if record.state == S::Sending
             && matches!(to, S::SentOutcomeUnknown | S::PayloadReleased)
             && !exposed_now
@@ -4442,8 +4434,7 @@ impl Session<'_> {
         if matches!(to, S::NotSent | S::Expired)
             && let Some(auth_id) = attempt_auth
         {
-            let unsent = from == S::Sending && to == S::NotSent && evidence.send_never_started;
-            release_unsent_attempt(&mut self.wire, auth_id, commit, unsent);
+            release_unsent_attempt(&mut self.wire, auth_id, commit);
         }
         self.changed = true;
         Ok(commit)
@@ -5659,9 +5650,7 @@ impl<'a> OperationRecorder<'a> {
 
     /// Moves an operation along one edge of the state table and commits the
     /// attempt's outcome, its evidence and the release rows of an unexposed
-    /// end. An exposed `Sending` attempt that ends as `NotSent` gets its
-    /// release row too when `evidence.send_never_started` is set; the caller
-    /// is trusted for that claim. `Sending` reaches `SentOutcomeUnknown` and
+    /// end. Committed exposure rules out `NotSent`. `Sending` reaches `SentOutcomeUnknown` and
     /// `PayloadReleased` only with the attempt's committed exposure. `Cancelled` takes the
     /// operator's [`ClearForm`] in `evidence.clear` and writes the last
     /// exposed attempt's `unknown` release row in the same commit. A repeated
@@ -5690,6 +5679,51 @@ impl<'a> OperationRecorder<'a> {
     ) -> Result<CommitId, WindowStoreError> {
         self.run(None, |session| {
             session.transition(operation_id, attempt_index, to, evidence)
+        })
+    }
+
+    /// Recreates a closed legacy attempt without releasing its exposed authorization.
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_not_sent(
+        &mut self,
+        id: OperationId,
+        index: u32,
+    ) -> Result<(), WindowStoreError> {
+        self.run(None, |session| {
+            let slot = record_index(&session.wire, id)?;
+            let exposure = section_mut(&mut session.wire).records[slot]
+                .attempt_mut(index)?
+                .exposure
+                .take();
+            let commit = session.transition(
+                id,
+                Some(index),
+                OperationState::NotSent,
+                &TransitionEvidence {
+                    result: Some(OperationResult {
+                        error_code: Some("network.rpc_timeout".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?;
+            let attempt = section_mut(&mut session.wire).records[slot].attempt_mut(index)?;
+            let auth_id = attempt.authorization_id;
+            attempt.exposure = exposure;
+            // Hiding exposure for the transition also made the authorization look unspent.
+            if let Some(auth) = session
+                .wire
+                .authorizations
+                .iter_mut()
+                .find(|auth| auth.id == auth_id)
+                && auth
+                    .native_release
+                    .as_ref()
+                    .is_some_and(|row| row.commit_id == commit)
+            {
+                auth.native_release = None;
+            }
+            Ok(())
         })
     }
 
@@ -10879,6 +10913,16 @@ pub(crate) mod tests {
         let mut fx = Fx::new();
         let handle = fx.open_new(&request("order-1", canonical(1)));
         let auth_id = exposed_attempt(&mut fx, &handle, 1, &classic_exposure(1), vec![]);
+        assert!(
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::NotSent,
+                    &TransitionEvidence::default(),
+                )
+                .is_err()
+        );
         let now = fx.now();
         rewrite_auth(&fx, auth_id, |auth| {
             auth.state = AuthorizationState::Invalidated;
@@ -10892,6 +10936,18 @@ pub(crate) mod tests {
         assert_eq!(record.state, OperationState::Sending);
         assert_eq!(record.attempts[0].outcome, None);
         assert!(record.attempts[0].exposure.is_some());
+
+        fx.recorder().seed_legacy_not_sent(handle.id(), 1).unwrap();
+        let before = fx.record(handle.id());
+        fx.recorder()
+            .transition(
+                handle.id(),
+                Some(1),
+                OperationState::NotSent,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        assert_eq!(fx.record(handle.id()), before);
     }
 
     #[test]
@@ -17465,10 +17521,7 @@ pub(crate) mod tests {
                     &mut fx,
                     &handle,
                     OperationState::NotSent,
-                    &TransitionEvidence {
-                        send_never_started: true,
-                        ..TransitionEvidence::default()
-                    },
+                    &TransitionEvidence::default(),
                 )
                 .unwrap();
                 assert_eq!(fx.record(handle.id()).state, OperationState::NotSent);

@@ -9,7 +9,7 @@
 //! 3. **Submit** (`--submit-only <base64-xdr>`): submits a signed envelope and
 //!    polls until confirmation.
 //!
-//! Default (no stage flag): runs all three stages atomically.
+//! With no stage flag, one invocation builds, signs and submits the payment.
 //!
 //! # Stage flag mutual exclusivity
 //!
@@ -25,10 +25,11 @@
 //! variable are read earlier. Mainnet refuses with
 //! `network.mainnet_write_forbidden`, and testnet with mainnet protections
 //! with `profile.protected_writes_unavailable`.
-//! A build without the `mainnet-write` feature refuses every mainnet run with
-//! that code. With the feature, the run takes the stored profile of an
+//! The public write latch also refuses full protected testnet payments.
+//! Without `mainnet-write`, mainnet refuses with `network.mainnet_write_forbidden`.
+//! Checked execution uses the stored profile of an
 //! explicit `--profile` selection, a verified signed policy with a
-//! `[mainnet]` table and its enablement, the enrolled signer, and the
+//! `[protections]` or `[mainnet]` table and its enablement, the enrolled signer, and the
 //! independent witness the effective witness rule requires. Under `allow` the
 //! run signs with policy authority and no passkey ceremony. An
 //! `approval_above` escalation or a `require_approval` rule runs the passkey
@@ -57,10 +58,10 @@
 //! [`stellar_agent_core::wallet::Wallet::unlock`], and consumed by
 //! [`stellar_agent_network::signing::wallet::signer_from_wallet`].  The
 //! signer owns the wallet's stable seed home until drop, which zeroizes
-//! before unlocking and freeing it. Testnet retains the signer for the
-//! command, which can outlast the unlock TTL. A protected profile refuses
-//! `--secret-env` before identity preflight and the write context; mainnet
-//! signs with the enrolled seed in the keyring when no signer flag is given.
+//! before unlocking and freeing it. Standard testnet retains the signer
+//! through signature attachment. A protected profile refuses
+//! `--secret-env` before identity preflight and the write context. Both mainnet
+//! and protected testnet sign with the enrolled seed in the keyring when no signer flag is given.
 //!
 //! # mlock-protected signing window
 //!
@@ -108,9 +109,10 @@
 //! For the synthesized zero-config profile the pre-flight stays fail-open
 //! (warn-only, no refusal), so an unauthored profile never blocks signing on a
 //! key-rotation step the operator never opted into. `--build-only` is exempt:
-//! it neither signs nor submits. Where a writer was acquired, the submission
-//! recorder reuses it (not re-acquired) for the `value_action_pending` row it
-//! writes before the send.
+//! it neither signs nor submits. Ordinary submissions reuse the writer for
+//! `value_action_pending`. For sized effects the recorder reloads policy and
+//! refuses a changed digest before reserving or sending. A full payment has
+//! already signed at this point.
 //!
 //! # Fee cap and cross-check witness
 //!
@@ -124,8 +126,8 @@
 //! destination, the SEP-29 flag when it was read, and the source trustline of
 //! an issued send asset, valued on the source debit leg. A staged envelope's
 //! SEP-29 flag is read on the primary only when the decoded transaction
-//! carries no memo and pays a plain G destination. Off mainnet, both checks
-//! refuse before the audit pre-flight, the signer, and the send; on mainnet,
+//! carries no memo and pays a plain G destination. On standard testnet both checks
+//! precede audit preflight, signing and submission. For a protected payment,
 //! the signed fee cap precedes the audit pre-flight, which precedes the bound
 //! witness and signing. The outcome is the result's `cross_check` field and
 //! travels into the pending audit row. `--build-only` obtains no witness.
@@ -138,54 +140,41 @@
 //! signing window.
 
 use clap::{ArgGroup, Args};
-use stellar_agent_core::StellarAmount;
+use std::ops::ControlFlow;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{AuthError, NetworkError, ValidationError, WalletError};
-use stellar_agent_core::payment_accounts::PaymentAccount;
+use stellar_agent_core::error::{AuthError, ValidationError, WalletError};
 use stellar_agent_core::policy::PolicyEngine;
-use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1};
-use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
-use stellar_xdr::Memo;
+use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView};
+use stellar_agent_network::payment::{Mode, Payment, PaymentError, PaymentResult, PaymentSession};
+use stellar_agent_network::{
+    CheckedChain, MainnetEndpointFlags, NetworkContext, RecorderSubmitGrant, SubmitGrant,
+};
 
 use stellar_agent_core::profile::protections::refuse_unsupported_write;
-use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
-use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
-use stellar_agent_network::counterparty::{CounterpartyCacheSnapshot, resolver_for_profile};
-use stellar_agent_network::cross_check::{
-    AccountObservation, CrossCheckOutcome, CrossCheckView, DestinationObservation, MemoObservation,
-    PayWitnessInputs, TrustlineObservation, obtain_classic_witness, obtain_classic_witness_bound,
-};
-use stellar_agent_network::fees::{check_classic_fee_cap_signed, default_classic_fee};
-use stellar_agent_network::operational::read_within_readiness_deadline;
+use stellar_agent_core::profile::schema::Profile;
+
+use stellar_agent_network::counterparty::CounterpartyCacheSnapshot;
+use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::signing::envelope_signing::attach_signature;
-use stellar_agent_network::{
-    CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection, StellarRpcClient,
-    SubmissionResult, SubmissionSignerKind, check_built_fee_cap, check_classic_fee_cap,
-    init_platform_keyring_store, parse_classic_fee_choice, resolve_classic_fee_selection,
-    submit_transaction_and_wait,
-};
+
+use stellar_agent_network::{SubmissionSignerKind, init_platform_keyring_store};
 
 use crate::commands::policy_engine::{
-    classic_floor_source, effective_classic_fee_cap, envelope_total_fee, evaluate_mainnet_policy,
-    evaluate_opaque_signing_policy, evaluate_value_moving_policy, floor_error_envelope,
-    load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source, pay_policy_args,
-    reload_mainnet_policy_engine, with_total_fee,
+    evaluate_mainnet_policy, evaluate_opaque_signing_policy, evaluate_value_moving_policy,
+    floor_error_envelope, load_mainnet_policy_engine, load_policy_engine,
+    reload_mainnet_policy_engine,
 };
-use crate::common::business_entry::{
-    Bound, ClassicStart, Staging, bind_signing, classic_start, entry_business_id,
-    mainnet_business_id, print_replay,
-};
+use crate::common::business_entry::print_replay;
 use crate::common::mainnet_write::{
-    MainnetWriteRequest, authorize_and_submit, checked_context, mainnet_profiles_dir,
-    mainnet_write_build_refusal, require_v1_engine,
+    MainnetWriteRequest, SelectContext, authorize_and_submit, checked_context,
+    mainnet_profiles_dir, mainnet_write_build_refusal, require_v1_engine,
 };
 use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, check_endpoint_identity, check_endpoint_ready,
-    network_context_for_command, submit_timeout,
+    EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command, submit_timeout,
 };
 use crate::common::profile_access::{
-    ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
+    ProfileOrigin, init_keyring_for_origin, injected_profile_load,
+    load_profile_or_synthesize_testnet_with,
 };
 use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
@@ -195,7 +184,7 @@ use crate::common::signer_ceremony::{
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
-use stellar_agent_network::policy_state::{FloorSource, OperationKind, OperationTool};
+use stellar_agent_network::policy_state::OperationView;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -235,7 +224,7 @@ struct PayResult {
 
     /// Ledger sequence number reported by the endpoint.
     ///
-    /// On mainnet this is the primary transport observation while the receipt
+    /// On protected profiles this is the primary transport observation while the receipt
     /// remains pending without a final ledger until checked recovery.
     /// Absent for `--build-only` and `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,41 +267,46 @@ struct PayResult {
     business_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct BuiltPaymentEnvelope {
-    envelope_xdr: String,
-    memo: stellar_agent_core::envelope_decode::ClassicMemo,
-    fee_selection: ClassicFeeSelection,
-    /// The parsed `--fee` choice the selection came from; it names the fee's
-    /// source in a fee-cap refusal.
-    fee_choice: ClassicFeeChoice,
-    /// The parsed asset the payment sends; the source debit leg the witness
-    /// values and keys the source trustline to.
-    asset: Asset,
-    /// The SEP-29 observation of the build: the destination's flag when the
-    /// payment carries no memo.
-    memo_observation: MemoObservation,
-    /// Resolved payment amount in stroops. Feeds the policy gate's
-    /// `amount_stroops` field, the same key and value the `stellar_pay` MCP
-    /// tool's dispatch args carry.
-    amount_stroops: i64,
-    /// The asset string exactly as supplied on the CLI (`args.asset`,
-    /// unreformatted). The `stellar_pay` MCP tool's dispatch args also carry
-    /// the raw caller-supplied asset string; `asset_normalise` performs the
-    /// only normalisation either side applies, so passing the raw string here
-    /// keeps both sides identical.
-    asset_raw: String,
-    /// The destination G or M strkey exactly as supplied on the CLI.
-    destination: String,
-    /// The source account state used by the builder and witness.
-    /// Policy reuses it unless a matched balance floor supplies a separate
-    /// observed source read with retained reservations.
-    source_account_view: stellar_agent_network::AccountView,
-    /// The destination account's fetched state, if the destination exists on
-    /// chain, feeding the policy gate's `identity_view`. `None` when the
-    /// destination does not exist (a not-yet-created account); any other read
-    /// error refuses the build (see [`read_destination`]).
-    dest_account_view: Option<stellar_agent_network::AccountView>,
+impl PayArgs {
+    fn session<'a>(
+        &self,
+        context: &'a NetworkContext,
+        profile: &'a Profile,
+        name: &'a str,
+        origin: ProfileOrigin,
+    ) -> PaymentSession<'a> {
+        PaymentSession {
+            context,
+            profile,
+            name,
+            origin,
+            timeout: submit_timeout(self.timeout_seconds, profile),
+        }
+    }
+
+    fn payment(&self) -> Payment<'_> {
+        Payment {
+            mode: if self.build_only {
+                Mode::Build
+            } else if let Some(xdr) = &self.sign_only {
+                Mode::Sign(xdr)
+            } else if let Some(xdr) = &self.submit_only {
+                Mode::Submit(xdr)
+            } else {
+                Mode::Full
+            },
+            business_id: self.business_id.as_deref(),
+            source: self.source.as_deref(),
+            destination: &self.destination,
+            amount: &self.amount,
+            asset: &self.asset,
+            fee: self.fee.as_deref(),
+            memo_text: self.memo_text.as_deref(),
+            memo_id: self.memo_id,
+            memo_hash_hex: self.memo_hash_hex.as_deref(),
+            memo_return_hex: self.memo_return_hex.as_deref(),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -398,8 +392,8 @@ pub(crate) struct PayArgs {
     source: Option<String>,
 
     /// Name of the environment variable that holds the S-strkey secret key.
-    /// The value of the variable is never logged. Refused on a mainnet
-    /// profile, which signs with the enrolled seed in the keyring.
+    /// The value is never logged. Protected profiles refuse this flag.
+    /// Without a Ledger they use the enrolled keyring signer.
     #[arg(long, value_name = "VAR", group = "signer_group")]
     pub secret_env: Option<String>,
 
@@ -455,9 +449,9 @@ pub(crate) struct PayArgs {
     #[arg(long, default_value_t = false)]
     use_oz_relayer: bool,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on mainnet, where a retry with the
-    /// same id prints the stored operation instead of doing new work; on
-    /// another network it is validated and echoed.
+    /// characters, no space. Protected payments require an id. A retry
+    /// resumes a waiting operation or returns its retained state.
+    /// Standard testnet validates and echoes a supplied id.
     #[arg(long = "business-id", value_name = "ID")]
     pub business_id: Option<String>,
 }
@@ -486,7 +480,7 @@ pub(crate) async fn run(args: &PayArgs) -> i32 {
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
 /// a spy initialiser to assert the keyring store is registered before the V1
-/// policy gate's owner-key read (see `run_build_only` / `run_full_pipeline`)
+/// policy gate's owner-key read
 /// without touching the OS keychain.
 ///
 /// # The injected closure LOADS ONLY
@@ -565,774 +559,119 @@ where
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
-    // The resolved name and the input that supplied it are logged together:
-    // a report of a run signing against the wrong profile is diagnosable only
-    // if the log says which name was used and where it came from. Mirrors the
-    // MCP server's startup line.
+    run_admitted(args, resolved, profile, origin, &context, init_keyring).await
+}
+
+/// The caller must enforce the halt marker (except ordinary build-only),
+/// the protected testnet write latch, the mainnet refusal in builds without
+/// `mainnet-write` and endpoint flag validation before dispatch.
+pub(crate) async fn run_admitted(
+    args: &PayArgs,
+    resolved: &ResolvedProfileName,
+    profile: &Profile,
+    origin: ProfileOrigin,
+    context: &NetworkContext,
+    init_keyring: impl Fn() -> Result<(), WalletError>,
+) -> i32 {
     tracing::debug!(
         profile = %resolved.name,
         profile_source = resolved.source.as_str(),
         "pay: profile resolved"
     );
 
-    if context.chain_id.is_mainnet() {
-        return run_mainnet_pipeline(args, resolved, profile, init_keyring).await;
-    }
-
-    // ── OZ Relayer opt-in gate ────────────────────────────────────────────────
-    // Fires AFTER network-validation but BEFORE any keyring/signer touch or
-    // RPC client construction; the refuse path provably loads no secret and
-    // makes no network call.
-    if let Err(e) = check_relayer_opt_in(args) {
-        let envelope = Envelope::<()>::err(&e);
-        print_error(&envelope, args.output);
-        return 1;
-    }
-    // Off mainnet a supplied business id is validated and echoed, and no
-    // record exists.
-    if let Err(e) = entry_business_id(profile, args.business_id.as_deref()) {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-    // A built payment refuses a contract destination before the keyring and
-    // any request; a staged envelope is classified by its own content.
-    if args.sign_only.is_none()
-        && args.submit_only.is_none()
-        && let Err(e) = contract_destination_refusal(args)
+    if !profile.protection_requirements().is_protected()
+        && let Err(e) = check_relayer_opt_in(args)
     {
-        print_error(&Envelope::<()>::err(&e), args.output);
+        print_error(&Envelope::err(&e), args.output);
         return 1;
     }
-
-    // Every gated stage reads the owner key from the keyring through
-    // `load_policy_engine` when the resolved profile is V1, including
-    // `--sign-only` and `--submit-only`, which gate the decoded envelope before
-    // signing or broadcasting. All four stages therefore receive the loaded
-    // profile and the keyring initialiser.
-    if args.build_only {
-        run_build_only(&context, args, resolved, profile, init_keyring).await
-    } else if let Some(ref xdr) = args.sign_only {
-        run_sign_only(&context, args, resolved, xdr, profile, origin, init_keyring).await
-    } else if let Some(ref xdr) = args.submit_only {
-        run_submit_only(&context, args, resolved, xdr, profile, origin, init_keyring).await
-    } else {
-        run_full_pipeline(&context, args, resolved, profile, origin, init_keyring).await
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Stage implementations
-// ─────────────────────────────────────────────────────────────────────────────
-
-async fn run_build_only<InitKeyring>(
-    context: &NetworkContext,
-    args: &PayArgs,
-    resolved: &ResolvedProfileName,
-    profile: &Profile,
-    init_keyring: InitKeyring,
-) -> i32
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    // ── Conditionally initialise the platform keyring ─────────────────────────
-    // Must happen before any network build: `load_policy_engine` (invoked
-    // from `evaluate_pay_policy` below) reads the owner PUBLIC key from the
-    // OS keyring only when `profile.policy.engine == V1`, so the platform
-    // keyring store is registered here, and only then, ahead of that read.
-    // `--build-only` never calls the audit pre-flight (it neither signs nor
-    // submits), so the Noop-engine path genuinely never touches the keyring
-    // on this stage, unlike the signing/submitting stages below.
-    // `PolicyEngineKind` is `#[non_exhaustive]` (a foreign-crate enum), so this
-    // cannot be a wildcard-free exhaustive match. `Noop` is the only engine that
-    // reads no owner key; every other engine (`V1` and any future variant)
-    // needs the keyring store registered before the gate's owner-key read.
-    // Default to initialising (fail toward registering the store) so a
-    // newly-added engine is never silently left without it.
-    if !matches!(profile.policy.engine, PolicyEngineKind::Noop)
-        && let Err(e) = init_keyring()
-    {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-
-    let built =
-        match checked_client_and_build_inputs(context, profile.protection_requirements(), args)
-            .await
-        {
-            Ok((client, inputs)) => {
-                build_unsigned_envelope(&client, context, profile, args, inputs, None)
+    let payment = args.payment();
+    let name = &resolved.name;
+    let result = args
+        .session(context, profile, name, origin)
+        .run(
+            &payment,
+            || init_keyring_for_origin(resolved, origin, &init_keyring),
+            || load_policy_engine("pay", &profile.policy.engine, profile, name),
+            dispatch_pay_gate,
+            async || payment_signer(args, profile, name).await,
+            async || {
+                if profile.chain_id.is_mainnet() {
+                    run_checked(
+                        args,
+                        &payment,
+                        resolved,
+                        profile,
+                        &init_keyring,
+                        NetworkContext::mainnet_write,
+                    )
                     .await
-                    .map(|built| (client, built))
-            }
-            Err(e) => Err(e),
-        };
-    match built {
-        Ok((client, built)) => {
-            let chain_id = context.chain_id.caip2_str();
-            let total_fee = match envelope_total_fee(&built.envelope_xdr) {
-                Ok(fee) => fee,
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return 1;
-                }
-            };
-            // Build-only: gate but do not submit, so the gate-sized effects are
-            // not recorded (no confirmed on-chain action to attest).
-            if let Err(code) = evaluate_pay_policy(
-                &client,
-                args,
-                &built,
-                chain_id,
-                profile,
-                &resolved.name,
-                total_fee,
-            )
-            .await
-            {
-                return code;
-            }
-            if let Err(e) = check_built_fee_cap(
-                built.fee_selection.per_op_stroops,
-                built.fee_choice,
-                profile,
-            ) {
-                print_error(&Envelope::<()>::err(&e), args.output);
-                return 1;
-            }
-            let result = PayResult {
-                destinations: result_fields(&built.envelope_xdr),
-                envelope_xdr: built.envelope_xdr,
-                tx_hash: None,
-                ledger: None,
-                stage: "build".to_owned(),
-                selected_fee_per_op_stroops: Some(built.fee_selection.per_op_stroops),
-                selected_fee_percentile: Some(built.fee_selection.selected_fee_percentile),
-                cross_check: None,
-                business_id: args.business_id.clone(),
-            };
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
-            0
-        }
-        Err(e) => {
-            let envelope = Envelope::<()>::err(&e);
-            print_error(&envelope, args.output);
-            1
-        }
-    }
-}
-
-async fn run_sign_only<InitKeyring>(
-    context: &NetworkContext,
-    args: &PayArgs,
-    resolved: &ResolvedProfileName,
-    unsigned_xdr: &str,
-    profile: &Profile,
-    origin: ProfileOrigin,
-    init_keyring: InitKeyring,
-) -> i32
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    if let Err(e) =
-        stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(unsigned_xdr)
-            .and_then(|()| staged_contract_refusal(context, args, unsigned_xdr))
-    {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-    match init_keyring_for_origin(args, resolved, origin, init_keyring) {
-        Ok(()) => (),
-        Err(code) => return code,
-    };
-    let gate = match evaluate_staged_pay_policy(
-        None,
-        context,
-        args,
-        unsigned_xdr,
-        profile,
-        &resolved.name,
-    )
-    .await
-    {
-        Ok(gate) => gate,
-        Err(code) => return code,
-    };
-    // A decoded payment's fee is checked against the cap and the oracle
-    // re-reads what the gate read, before the audit pre-flight and the
-    // signer. An opaque envelope reads nothing and has no witness.
-    let cross_check = match &gate.payment {
-        Some(payment) => {
-            match witness_staged_payment(context, profile, unsigned_xdr, payment).await {
-                Ok(outcome) => Some(outcome),
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return 1;
-                }
-            }
-        }
-        None => None,
-    };
-    // Origin-aware pre-flight: prove the audit writer is acquirable AFTER the
-    // policy gate (a denial is a clean refusal that signs nothing and needs
-    // no audit setup) but BEFORE the signing key below is touched, for a
-    // persisted profile (fails closed). The synthesized zero-config profile
-    // stays fail-open. `--sign-only` never submits, so the returned writer
-    // (if any) is not threaded further here; its only purpose on this stage
-    // is the refusal.
-    if let Err(e) =
-        stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
-    {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-
-    match sign_envelope(context, args, unsigned_xdr, profile, &resolved.name).await {
-        Ok(signed_xdr) => {
-            let result = PayResult {
-                destinations: result_fields(&signed_xdr),
-                envelope_xdr: signed_xdr,
-                tx_hash: None,
-                ledger: None,
-                stage: "sign".to_owned(),
-                selected_fee_per_op_stroops: None,
-                selected_fee_percentile: None,
-                cross_check: cross_check.as_ref().map(CrossCheckOutcome::view),
-                business_id: args.business_id.clone(),
-            };
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
-            0
-        }
-        Err(e) => {
-            let envelope = Envelope::<()>::err(&e);
-            print_error(&envelope, args.output);
-            1
-        }
-    }
-}
-
-async fn run_submit_only<InitKeyring>(
-    context: &NetworkContext,
-    args: &PayArgs,
-    resolved: &ResolvedProfileName,
-    signed_xdr: &str,
-    profile: &Profile,
-    origin: ProfileOrigin,
-    init_keyring: InitKeyring,
-) -> i32
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    if let Err(e) =
-        stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(signed_xdr)
-            .and_then(|()| staged_contract_refusal(context, args, signed_xdr))
-    {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-    match init_keyring_for_origin(args, resolved, origin, init_keyring) {
-        Ok(()) => (),
-        Err(code) => return code,
-    };
-    // Establish which network `--rpc-url` actually serves before anything
-    // else runs, on the client that reconciles, reads the gate's account
-    // views, and sends. The staged gate evaluates under the chain id derived
-    // from `--network`, so that flag has to describe the endpoint the
-    // envelope will reach. The check makes it so, and a mismatch refuses here
-    // rather than after a policy decision taken for the wrong chain.
-    let client = match checked_client(context, profile.protection_requirements()).await {
-        Ok(client) => std::sync::Arc::new(client),
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
-
-    // Settle the spending-window reservations that have stood long enough to
-    // be settleable, before the gate below counts them. A reservation the
-    // chain has since answered for should not hold the operator's cap, and one
-    // the chain has not is counted as spend.
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            print_error(
-                &Envelope::<()>::err_raw("wallet.clock_error", e.to_string()),
-                args.output,
-            );
-            return 1;
-        }
-    };
-    crate::commands::submission_record::reconcile_open_reservations(
-        profile,
-        &resolved.name,
-        origin,
-        &client,
-        crate::commands::submission_record::settlement_oracle(profile).as_ref(),
-        now_ms,
-        None,
-    )
-    .await;
-
-    let chain_id = context.chain_id.caip2_str();
-    // The envelope arrives pre-signed, but broadcasting it still spends
-    // funds, so gate here even though signing already happened elsewhere.
-    let gate = match evaluate_staged_pay_policy(
-        Some(&client),
-        context,
-        args,
-        signed_xdr,
-        profile,
-        &resolved.name,
-    )
-    .await
-    {
-        Ok(gate) => gate,
-        Err(code) => return code,
-    };
-    let pay_effects = gate.effects;
-    // A decoded payment's fee is checked against the cap and the oracle
-    // re-reads what the gate read, before the audit pre-flight and the send.
-    let cross_check = match &gate.payment {
-        Some(payment) => {
-            match witness_staged_payment(context, profile, signed_xdr, payment).await {
-                Ok(outcome) => Some(outcome),
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return 1;
-                }
-            }
-        }
-        None => None,
-    };
-    // Origin-aware pre-flight: prove the audit writer is acquirable AFTER the
-    // policy gate (a denial is a clean refusal that submits nothing and
-    // needs no audit setup) but BEFORE the transaction below is submitted,
-    // for a persisted profile (fails closed). The synthesized zero-config
-    // profile stays fail-open, yielding `None` when no writer could be
-    // acquired. Where `Some`, the submission recorder reuses the writer (not
-    // re-acquired) for the pending row it writes before the send.
-    let audit_writer =
-        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
-        {
-            Ok(w) => w,
-            Err(e) => {
-                print_error(&Envelope::<()>::err(&e), args.output);
-                return 1;
-            }
-        };
-
-    let recorder = match crate::commands::submission_record::build_recorder(
-        crate::commands::submission_record::SubmitRecord {
-            unvalued: None,
-            policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-            profile,
-            profile_name: resolved.name.clone(),
-            verb: "pay",
-            tool: "stellar_pay_commit",
-            chain_id,
-            effects: pay_effects.as_ref(),
-            audit: audit_writer.clone(),
-            now_ms,
-        },
-    ) {
-        Ok(r) => r.with_witness(cross_check.as_ref().and_then(CrossCheckOutcome::witness)),
-        Err(e) => {
-            print_error(
-                &crate::commands::submission_record::error_envelope(&e, signed_xdr, "pay"),
-                args.output,
-            );
-            return 1;
-        }
-    };
-
-    match submit_envelope(
-        &client,
-        context,
-        args,
-        profile,
-        signed_xdr,
-        &recorder,
-        submit_transaction_and_wait,
-    )
-    .await
-    {
-        Ok(sub_result) => {
-            let result = PayResult {
-                destinations: result_fields(signed_xdr),
-                envelope_xdr: signed_xdr.to_owned(),
-                tx_hash: Some(sub_result.tx_hash.clone()),
-                ledger: Some(sub_result.ledger),
-                stage: "submit".to_owned(),
-                selected_fee_per_op_stroops: None,
-                selected_fee_percentile: None,
-                cross_check: cross_check.as_ref().map(CrossCheckOutcome::view),
-                business_id: args.business_id.clone(),
-            };
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
-            0
-        }
-        Err(e) => {
-            print_error(
-                &crate::commands::submission_record::error_envelope(&e, signed_xdr, "pay"),
-                args.output,
-            );
-            1
-        }
-    }
-}
-
-/// Attempts to initialise the platform keyring store, whatever the policy
-/// engine, and decides by the profile's origin whether a failure is fatal.
-///
-/// Unconditional (not gated on `profile.policy.engine`): the origin-aware
-/// audit pre-flight all stages calling this helper (`--sign-only`,
-/// `--submit-only`, and the full pipeline) run next reads the profile's audit
-/// chain-root HMAC key from the platform keyring regardless of the policy
-/// engine; a `Noop` engine reads no OWNER key, but the audit key is a
-/// separate, engine-independent requirement.
-///
-/// The outcome of a failed initialisation attempt is origin-aware:
-/// [`ProfileOrigin::Persisted`] treats it as fatal, because an operator who
-/// authored a profile file is expected to have a working platform keyring for
-/// both the fail-closed audit pre-flight and the keyring-backed owner-key read.
-/// [`ProfileOrigin::Synthesized`] (the zero-config quickstart, with no profile
-/// file and no keyring ceremony the operator opted into) logs a
-/// `tracing::warn!` and continues: the origin-aware audit pre-flight run next
-/// already tolerates the SAME acquisition failure for a synthesized profile
-/// (see [`stellar_agent_network::audit_acquisition::for_origin`]),
-/// so a host with no platform keyring store (e.g. a container without a
-/// Secret Service) never blocks the documented no-setup quickstart.
-fn init_keyring_for_origin<InitKeyring>(
-    args: &PayArgs,
-    resolved: &ResolvedProfileName,
-    origin: ProfileOrigin,
-    init_keyring: InitKeyring,
-) -> Result<(), i32>
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    if let Err(e) = init_keyring() {
-        match origin {
-            ProfileOrigin::Persisted => {
-                print_error(&Envelope::<()>::err(&e), args.output);
-                return Err(1);
-            }
-            ProfileOrigin::Synthesized => {
-                tracing::warn!(
-                    profile = %resolved.name,
-                    error = %e,
-                    "platform keyring store unavailable for the synthesized zero-config \
-                     profile; continuing warn-only — the audit pre-flight below already \
-                     tolerates this for a synthesized profile"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Gates a staged (`--sign-only` / `--submit-only`) envelope before it is
-/// signed or broadcast.
-///
-/// Decodes `envelope_xdr` via
-/// [`stellar_agent_core::envelope_decode::decode_pay_envelope`] (built on the
-/// same authoritative decoder the MCP `stellar_pay_commit` path uses), fetches
-/// the account views the decoded fields need, and delegates the decision to
-/// [`dispatch_staged_pay_gate`] (the pure, network-free dispatch this
-/// function's tests exercise directly). Returns `Ok(gate)` on allow: the
-/// gate-sized effects (`Some` when the envelope decoded into a sized shape,
-/// `None` for the no-op engine or an opaque allow) and, for an envelope the
-/// decoder classifies, the decoded payment with the original account views;
-/// returns `Err(exit_code)`, with the refusal envelope already rendered, on
-/// any refusal.
-///
-/// `sending_client` is the checked client `--submit-only` sends through, and
-/// the views are read on it. `--sign-only` passes `None`: it builds a client
-/// and checks its endpoint only when the envelope decodes, so an envelope the
-/// decoder cannot classify reaches the opaque-signing posture without any
-/// request. The built client travels in the returned payment, so the stage's
-/// witness reads go through it too.
-async fn evaluate_staged_pay_policy(
-    sending_client: Option<&std::sync::Arc<StellarRpcClient>>,
-    context: &NetworkContext,
-    args: &PayArgs,
-    envelope_xdr: &str,
-    profile: &Profile,
-    profile_name: &str,
-) -> Result<StagedPayGate, i32> {
-    let chain_id = context.chain_id.caip2_str();
-    let loaded = match load_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
-        Ok(loaded) => loaded,
-        Err(msg) => {
-            print_error(
-                &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
-                args.output,
-            );
-            return Err(1);
-        }
-    };
-
-    let decode_result = stellar_agent_core::envelope_decode::decode_pay_envelope(envelope_xdr);
-
-    // Views are populated only when the decode succeeded: a bounded fetch of
-    // the decoded `source` (feeds `minimum_reserve`) and the
-    // destination-derived `identity_view` (feeds `home_domain_resolved`),
-    // matching `pay`'s established posture (`evaluate_pay_policy`). Held in
-    // owned locals so their borrows outlive the `dispatch_staged_pay_gate`
-    // call below.
-    let mut source_view_holder = None;
-    let mut dest_view_holder = None;
-    let mut built_client = None;
-    if let Ok(ref decoded) = decode_result {
-        let client = built_client.insert(match sending_client {
-            Some(client) => std::sync::Arc::clone(client),
-            None => match checked_client(context, profile.protection_requirements()).await {
-                Ok(client) => std::sync::Arc::new(client),
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return Err(1);
+                } else {
+                    run_checked(
+                        args,
+                        &payment,
+                        resolved,
+                        profile,
+                        &init_keyring,
+                        NetworkContext::testnet_write,
+                    )
+                    .await
                 }
             },
-        });
-        source_view_holder =
-            match stellar_agent_network::fetch_account(client, &decoded.source, &[]).await {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return Err(1);
-                }
-            };
-        // An absent destination is not an error, matching
-        // `evaluate_pay_policy`; any other read error refuses.
-        dest_view_holder = match read_destination(client, &decoded.destination).await {
-            Ok(view) => view,
-            Err(e) => {
-                print_error(&Envelope::<()>::err(&e), args.output);
-                return Err(1);
-            }
-        };
-    }
-    let source_adapter = source_view_holder
-        .as_ref()
-        .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
-    let dest_adapter = dest_view_holder
-        .as_ref()
-        .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
-
-    if let Err(error) = crate::commands::submission_record::observe_and_refresh_intents(
-        profile,
-        profile_name,
-        loaded.engine.as_ref(),
-    )
-    .await
-    {
-        print_error(
-            &Envelope::<()>::err_raw(
-                if error.chain_validation_error().is_some() {
-                    error.submission_code()
-                } else {
-                    "policy.engine_unavailable"
-                },
-                error.to_string(),
-            ),
-            args.output,
-        );
-        return Err(1);
-    }
-    let floor = match (source_view_holder.as_ref(), built_client.as_deref()) {
-        (Some(source_view), Some(client)) => match classic_floor_source(
-            loaded.v1.as_deref(),
-            client,
-            profile,
-            profile_name,
-            chain_id,
-            "stellar_pay_commit",
-            &source_view.account_id,
         )
-        .await
-        {
-            Ok(floor) => floor,
-            Err(e) => {
-                print_error(&floor_error_envelope(&e, "pay"), args.output);
-                return Err(1);
+        .await;
+    match result {
+        Ok(ControlFlow::Break(view)) => print_replay(&view, args.output),
+        Ok(ControlFlow::Continue(result)) => {
+            print_success(
+                &Envelope::ok(args.result(payment.mode, result)),
+                args.output,
+            );
+            0
+        }
+        Err(error) => {
+            print_error(&payment_error(error), args.output);
+            1
+        }
+    }
+}
+
+impl PayArgs {
+    fn result(&self, mode: Mode<'_>, payment: PaymentResult) -> PayResult {
+        PayResult {
+            destinations: result_fields(&payment.envelope_xdr),
+            envelope_xdr: payment.envelope_xdr,
+            tx_hash: payment.submitted.as_ref().map(|s| s.tx_hash.clone()),
+            ledger: payment.submitted.map(|s| s.ledger),
+            stage: match mode {
+                Mode::Build => "build",
+                Mode::Sign(_) => "sign",
+                Mode::Submit(_) => "submit",
+                Mode::Full => "build+sign+submit",
             }
-        },
-        _ => None,
-    };
-    let (gate_decode, typed_payment) = match decode_result {
-        Ok(decoded) => (
-            Ok(decoded.args),
-            Some((
-                decoded.destination,
-                decoded.asset,
-                decoded.amount_stroops,
-                decoded.total_fee_stroops,
-            )),
-        ),
-        Err(err) => (Err(err), None),
-    };
-    let cache = destination_cache(loaded.v1.as_deref(), profile, dest_view_holder.as_ref()).await;
-    let effects = match dispatch_staged_pay_gate(
-        loaded.engine.as_ref(),
-        profile,
-        chain_id,
-        gate_decode,
-        source_adapter
-            .as_ref()
-            .map(|a| FloorSource::view_or(floor.as_ref(), a)),
-        dest_adapter
-            .as_ref()
-            .map(|a| (a as &dyn AccountIdentityView, cache.as_ref())),
-    ) {
-        Ok(effects) => effects,
-        Err(envelope) => {
-            print_error(&envelope, args.output);
-            return Err(1);
+            .to_owned(),
+            selected_fee_per_op_stroops: payment.fee.as_ref().map(|f| f.per_op_stroops),
+            selected_fee_percentile: payment.fee.map(|f| f.selected_fee_percentile),
+            cross_check: payment.cross_check.as_ref().map(CrossCheckOutcome::view),
+            business_id: self.business_id.clone(),
         }
-    };
-    let payment = match (typed_payment, source_view_holder, built_client) {
-        (
-            Some((destination, asset, amount_stroops, total_fee_stroops)),
-            Some(source_view),
-            Some(client),
-        ) => {
-            let asset = match Asset::parse(&asset) {
-                Ok(asset) => asset,
-                Err(e) => {
-                    print_error(&Envelope::<()>::err(&e), args.output);
-                    return Err(1);
-                }
-            };
-            Some(StagedPayment {
-                client,
-                source_view,
-                dest_view: dest_view_holder,
-                destination: payment_account_address(&destination),
-                asset,
-                amount_stroops,
-                total_fee_stroops,
-            })
+    }
+}
+
+fn payment_error(error: PaymentError) -> Envelope<()> {
+    match error {
+        PaymentError::Refusal(reply) => reply,
+        PaymentError::Wallet(e) => floor_error_envelope(&e, "pay"),
+        PaymentError::Submission(e, xdr) => {
+            crate::commands::submission_record::error_envelope(&e, &xdr, "pay")
         }
-        _ => None,
-    };
-    Ok(StagedPayGate { effects, payment })
+    }
 }
 
-/// The staged gate's decision and what it read.
-struct StagedPayGate {
-    /// The gate-sized effects (`None` for the no-op engine or an opaque allow).
-    effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
-    /// The decoded payment and its primary views; `None` for an opaque
-    /// envelope, which the gate reads nothing for.
-    payment: Option<StagedPayment>,
-}
-
-/// A decoded staged payment and the original primary views for its witness.
-/// A matched floor supplies a separate source view for policy evaluation.
-struct StagedPayment {
-    /// The client used for the gate's primary reads and the witness reads.
-    client: std::sync::Arc<StellarRpcClient>,
-    /// The source account view (decoded G account).
-    source_view: stellar_agent_network::AccountView,
-    /// The destination view, `None` when the destination does not exist.
-    dest_view: Option<stellar_agent_network::AccountView>,
-    /// The decoded destination G account.
-    destination: String,
-    /// The decoded send asset: the source debit leg.
-    asset: Asset,
-    /// The decoded source debit in the send asset's base units.
-    amount_stroops: i64,
-    /// The decoded transaction fee in stroops.
-    total_fee_stroops: u32,
-}
-
-/// Checks a staged payment's fee against the cap, reads the destination's
-/// SEP-29 flag when the envelope carries no memo, and obtains the witness.
-///
-/// The memo decision is taken from the decoded transaction: only `Memo::None`
-/// with a plain G destination reads the flag. A muxed destination carries
-/// its memo in the muxed id, so its flag is not read.
-///
-/// # Errors
-///
-/// Returns the fee-cap refusal, `validation.memo_required` when the
-/// destination requires a memo the envelope lacks, the primary read errors,
-/// and the refusals of [`witness_payment`].
-async fn witness_staged_payment(
-    context: &NetworkContext,
-    profile: &Profile,
-    envelope_xdr: &str,
-    payment: &StagedPayment,
-) -> Result<CrossCheckOutcome, WalletError> {
-    const TOOL: &str = "stellar_pay_commit";
-    let per_op = payment.total_fee_stroops / CLASSIC_SINGLE_OPERATION_COUNT;
-    check_classic_fee_cap(
-        per_op,
-        stellar_agent_core::error::FeeSource::Envelope,
-        profile,
-    )?;
-    let shape = stellar_agent_core::envelope_decode::payment_memo_shape(envelope_xdr, TOOL)
-        .map_err(|e| {
-            WalletError::Protocol(stellar_agent_core::error::ProtocolError::XdrCodecFailed {
-                detail: e.to_string(),
-            })
-        })?;
-    let memo = if shape.memo == stellar_agent_core::envelope_decode::MemoKind::None
-        && !shape.destination_muxed
-    {
-        stellar_agent_network::sep29::check_memo_required(
-            &payment.client,
-            &payment.destination,
-            false,
-        )
-        .await?
-    } else {
-        MemoObservation::NotRead
-    };
-    witness_payment(
-        &payment.client,
-        context,
-        profile,
-        PaymentObservations {
-            source_view: &payment.source_view,
-            destination: &payment.destination,
-            dest_view: payment.dest_view.as_ref(),
-            memo,
-            asset: &payment.asset,
-            amount_stroops: payment.amount_stroops,
-        },
-        TOOL,
-    )
-    .await
-}
-
-/// Pure post-decode dispatch for the staged `pay` gate: no network or
-/// keyring access, so it is exercised directly by tests with a hand-built
-/// [`PolicyEngineV1`] and a real (or absent) decode outcome.
-///
-/// `decode_result` is the `args` outcome of decoding the staged envelope via
-/// [`stellar_agent_core::envelope_decode::decode_pay_envelope`] (which decodes
-/// under `"stellar_pay_commit"`). `Ok` evaluates
-/// the decoded fields through [`evaluate_value_moving_policy`] under the same
-/// tool name (the same rule-matching scope and wire codes the commit-phase
-/// MCP twin uses, so sizing comes from the ENVELOPE, not caller-supplied
-/// args). `Err` (an envelope the decoder cannot classify: not a
-/// `TransactionV1`, wrong operation count, or an operation kind other than a
-/// payment) follows the opaque-signing posture via
-/// [`evaluate_opaque_signing_policy`]: denies
-/// `policy.deny.unsizable_value_effect` under a matched value rule unless it
-/// sets `allow_opaque_signing = true`.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` (a fully-rendered refusal envelope) on deny,
-/// approval-required, or an engine error.
-fn dispatch_staged_pay_gate(
+fn dispatch_pay_gate(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
-    chain_id: &str,
+    tool: &'static str,
     decode_result: Result<
         serde_json::Value,
         stellar_agent_core::envelope_decode::EnvelopeDecodeError,
@@ -1344,9 +683,9 @@ fn dispatch_staged_pay_gate(
         Ok(authoritative_args) => evaluate_value_moving_policy(
             policy_engine,
             profile,
-            "stellar_pay_commit",
+            tool,
             stellar_agent_core::policy::ToolValueKind::MovesValue,
-            chain_id,
+            profile.chain_id.caip2_str(),
             &authoritative_args,
             "pay",
             account_view,
@@ -1355,8 +694,8 @@ fn dispatch_staged_pay_gate(
         Err(_decode_err) => evaluate_opaque_signing_policy(
             policy_engine,
             profile,
-            "stellar_pay_commit",
-            chain_id,
+            tool,
+            profile.chain_id.caip2_str(),
             stellar_agent_core::policy::v1::OpaqueReason::RawTransactionSignature,
             "pay",
         )
@@ -1364,765 +703,16 @@ fn dispatch_staged_pay_gate(
     }
 }
 
-async fn run_full_pipeline<InitKeyring>(
-    context: &NetworkContext,
+async fn payment_signer(
     args: &PayArgs,
-    resolved: &ResolvedProfileName,
-    profile: &Profile,
-    origin: ProfileOrigin,
-    init_keyring: InitKeyring,
-) -> i32
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    // Require both source and a signer for the full pipeline.
-    if args.source.is_none() {
-        let err =
-            WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
-                "--source is required for signing",
-            ));
-        let envelope = Envelope::<()>::err(&err);
-        print_error(&envelope, args.output);
-        return 1;
-    }
-
-    let (asset, amount) = match parse_asset_and_amount(args) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            print_error(&Envelope::<()>::err(&error), args.output);
-            return 1;
-        }
-    };
-
-    // ── Unconditionally attempt to initialise the platform keyring ────────────
-    // Unconditional (see `init_keyring_for_origin`'s rustdoc). The
-    // origin-aware audit pre-flight below reads the profile's audit chain-root
-    // HMAC key from the platform keyring whatever the policy engine. The store
-    // must therefore be registered before that read, even on a `Noop`-engine
-    // profile. A failed attempt is fatal for a persisted profile and warn-only
-    // for the synthesized zero-config profile, matching the audit pre-flight's
-    // fail-open posture for that origin.
-    if let Err(code) = init_keyring_for_origin(args, resolved, origin, init_keyring) {
-        return code;
-    }
-
-    // Settle the spending-window reservations that have stood long enough to
-    // be settleable, before the gate below counts them. A reservation the
-    // chain has since answered for should not hold the operator's cap, and one
-    // the chain has not is counted as spend.
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            print_error(
-                &Envelope::<()>::err_raw("wallet.clock_error", e.to_string()),
-                args.output,
-            );
-            return 1;
-        }
-    };
-    // The endpoint check precedes the reconcile, the first request whose
-    // answer shapes the policy decision; the same client carries the build
-    // reads and the send. The asset and amount refuse before any request. The
-    // reconcile handles reservations whatever `--fee` says, so the `--fee`
-    // check follows it.
-    let client = match checked_client(context, profile.protection_requirements()).await {
-        Ok(client) => client,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
-    crate::commands::submission_record::reconcile_open_reservations(
-        profile,
-        &resolved.name,
-        origin,
-        &client,
-        crate::commands::submission_record::settlement_oracle(profile).as_ref(),
-        now_ms,
-        None,
-    )
-    .await;
-
-    // 1. Build (includes SEP-29 check).
-    let built = match build_inputs(args, asset, amount) {
-        Ok(inputs) => build_unsigned_envelope(&client, context, profile, args, inputs, None).await,
-        Err(e) => Err(e),
-    };
-    let built = match built {
-        Ok(built) => built,
-        Err(e) => {
-            let envelope = Envelope::<()>::err(&e);
-            print_error(&envelope, args.output);
-            return 1;
-        }
-    };
-    // ── Operator policy evaluation (before signing) ───────────────────────────
-    // Runs while `built` is still owned so its fields can be moved out (not
-    // cloned) once the gate allows.
-    let chain_id = context.chain_id.caip2_str();
-    let total_fee = match envelope_total_fee(&built.envelope_xdr) {
-        Ok(fee) => fee,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
-    crate::commands::submission_record::observe_intents(profile, &resolved.name).await;
-    let pay_effects = match evaluate_pay_policy(
-        &client,
-        args,
-        &built,
-        chain_id,
-        profile,
-        &resolved.name,
-        total_fee,
-    )
-    .await
-    {
-        Ok(effects) => effects,
-        Err(code) => return code,
-    };
-
-    // The fee is checked against the profile cap, then the oracle re-reads
-    // the entries the decision used. Both refuse before the audit pre-flight,
-    // the signer, and the send.
-    if let Err(e) = check_built_fee_cap(
-        built.fee_selection.per_op_stroops,
-        built.fee_choice,
-        profile,
-    ) {
-        print_error(&Envelope::<()>::err(&e), args.output);
-        return 1;
-    }
-    let cross_check = match witness_payment(
-        &client,
-        context,
-        profile,
-        PaymentObservations {
-            source_view: &built.source_account_view,
-            destination: &built.destination,
-            dest_view: built.dest_account_view.as_ref(),
-            memo: built.memo_observation,
-            asset: &built.asset,
-            amount_stroops: built.amount_stroops,
-        },
-        "stellar_pay",
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            print_error(&Envelope::<()>::err(&e), args.output);
-            return 1;
-        }
-    };
-
-    // Origin-aware pre-flight: prove the audit writer is acquirable AFTER the
-    // policy gate (a denial is a clean refusal that signs nothing and needs
-    // no audit setup) but BEFORE the signing key is touched below (step 2)
-    // and BEFORE the transaction is submitted (step 3), for a persisted
-    // profile (fails closed). The synthesized zero-config profile stays
-    // fail-open, yielding `None` when no writer could be acquired. Where
-    // `Some`, the submission recorder reuses the writer (not re-acquired) for
-    // the pending row it writes before the send.
-    let audit_writer =
-        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
-        {
-            Ok(w) => w,
-            Err(e) => {
-                print_error(&Envelope::<()>::err(&e), args.output);
-                return 1;
-            }
-        };
-
-    let unsigned_xdr = built.envelope_xdr;
-    let fee_selection = built.fee_selection;
-
-    // 2. Sign.
-    let signed_xdr =
-        match sign_envelope(context, args, &unsigned_xdr, profile, &resolved.name).await {
-            Ok(xdr) => xdr,
-            Err(e) => {
-                let envelope = Envelope::<()>::err(&e);
-                print_error(&envelope, args.output);
-                return 1;
-            }
-        };
-
-    // 3. Record, then submit. The recorder writes the receipt, the pending
-    // audit row and the spending-window reservation before the bytes leave.
-    // It records a reported success on the receipt and in the reservation,
-    // and every other answer leaves all three standing.
-    let recorder = match crate::commands::submission_record::build_recorder(
-        crate::commands::submission_record::SubmitRecord {
-            unvalued: None,
-            policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-            profile,
-            profile_name: resolved.name.clone(),
-            verb: "pay",
-            tool: "stellar_pay",
-            chain_id,
-            effects: pay_effects.as_ref(),
-            audit: audit_writer.clone(),
-            now_ms,
-        },
-    ) {
-        Ok(r) => r.with_witness(cross_check.witness()),
-        Err(e) => {
-            print_error(
-                &crate::commands::submission_record::error_envelope(&e, &signed_xdr, "pay"),
-                args.output,
-            );
-            return 1;
-        }
-    };
-
-    match submit_envelope(
-        &client,
-        context,
-        args,
-        profile,
-        &signed_xdr,
-        &recorder,
-        submit_transaction_and_wait,
-    )
-    .await
-    {
-        Ok(sub_result) => {
-            let result = PayResult {
-                destinations: result_fields(&signed_xdr),
-                envelope_xdr: signed_xdr,
-                tx_hash: Some(sub_result.tx_hash.clone()),
-                ledger: Some(sub_result.ledger),
-                stage: "build+sign+submit".to_owned(),
-                selected_fee_per_op_stroops: Some(fee_selection.per_op_stroops),
-                selected_fee_percentile: Some(fee_selection.selected_fee_percentile),
-                cross_check: Some(cross_check.view()),
-                business_id: args.business_id.clone(),
-            };
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
-            0
-        }
-        Err(e) => {
-            print_error(
-                &crate::commands::submission_record::error_envelope(&e, &signed_xdr, "pay"),
-                args.output,
-            );
-            1
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Build helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The parsed arguments needed to build a payment.
-#[derive(Debug)]
-struct BuildInputs<'a> {
-    /// The `--source` account.
-    source: &'a str,
-    /// The parsed `--fee` choice.
-    fee_choice: ClassicFeeChoice,
-    /// The parsed payment asset.
-    asset: Asset,
-    /// The amount validated against the asset's unit.
-    amount: StellarAmount,
-}
-
-/// Checks the build arguments that need no request: `--source` is present and
-/// `--fee` parses.
-///
-/// # Errors
-///
-/// Returns `validation.address_invalid` when `--source` is absent, or the
-/// refusal of [`parse_classic_fee_choice`].
-fn build_inputs(
-    args: &PayArgs,
-    asset: Asset,
-    amount: StellarAmount,
-) -> Result<BuildInputs<'_>, WalletError> {
-    let source = args.source.as_deref().ok_or_else(|| {
-        WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
-            "--source is required for building a transaction",
-        ))
-    })?;
-    let fee_choice = parse_classic_fee_choice(args.fee.as_deref())?;
-    Ok(BuildInputs {
-        source,
-        fee_choice,
-        asset,
-        amount,
-    })
-}
-
-/// Builds the client a stage reads and sends through, checks that its
-/// endpoint serves the network of `context`, then checks that the endpoint
-/// is healthy and current. Each check gets a fresh
-/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET).
-///
-/// # Errors
-///
-/// Returns the construction failure or the refusal of
-/// [`check_endpoint_identity`] or [`check_endpoint_ready`].
-async fn checked_client(
-    context: &NetworkContext,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<StellarRpcClient, WalletError> {
-    let client = context.primary_client()?;
-    let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    check_endpoint_identity(&client, context, requirements, budget).await?;
-    check_endpoint_ready(
-        &client,
-        stellar_agent_network::operational::readiness_deadline(),
-    )
-    .await?;
-    Ok(client)
-}
-
-/// Checks the build arguments, then builds and checks the client of
-/// `--build-only`.
-///
-/// The argument checks need no request, and `--build-only` has no reconcile,
-/// so they keep their place ahead of the endpoint check.
-///
-/// # Errors
-///
-/// Returns the refusal of [`parse_asset_and_amount`], [`build_inputs`], or [`checked_client`].
-async fn checked_client_and_build_inputs<'a>(
-    context: &NetworkContext,
-    requirements: stellar_agent_core::profile::ProtectionRequirements,
-    args: &'a PayArgs,
-) -> Result<(StellarRpcClient, BuildInputs<'a>), WalletError> {
-    let (asset, amount) = parse_asset_and_amount(args)?;
-    let inputs = build_inputs(args, asset, amount)?;
-    let client = checked_client(context, requirements).await?;
-    Ok((client, inputs))
-}
-
-/// Refuses a payment to a canonical C or W contract: an invalid asset or amount
-/// with its own code, then `validation.contract_payment_memo_unsupported`
-/// with a memo, otherwise `validation.contract_payment_unavailable`.
-fn contract_destination_refusal(args: &PayArgs) -> Result<(), WalletError> {
-    let memo = args.memo_text.is_some()
-        || args.memo_id.is_some()
-        || args.memo_hash_hex.is_some()
-        || args.memo_return_hex.is_some();
-    stellar_agent_core::sac_payment::refuse_contract_destination(&args.destination, memo)
-        .map_err(|reason| parse_asset_and_amount(args).err().unwrap_or(reason.into()))
-}
-
-/// Refuses a staged contract transfer, proven for the caller's asset on this
-/// network. Such a transfer is a payment, never an opaque envelope.
-fn staged_contract_refusal(
-    context: &NetworkContext,
-    args: &PayArgs,
-    envelope_xdr: &str,
-) -> Result<(), WalletError> {
-    let sac_context = Asset::parse(&args.asset).ok().and_then(|asset| {
-        stellar_agent_core::sac_payment::SacPaymentContext::new(
-            context.chain_id,
-            stellar_agent_network::operation_entry::intent_asset(&asset),
-        )
-        .ok()
-    });
-    Ok(stellar_agent_core::sac_payment::refuse_contract_transfer(
-        envelope_xdr,
-        sac_context.as_ref(),
-    )?)
-}
-
-/// Parses the asset and its human amount before constructing the payment.
-fn parse_asset_and_amount(args: &PayArgs) -> Result<(Asset, StellarAmount), WalletError> {
-    let asset = Asset::parse(&args.asset)?;
-    // A unit refusal names the expected unit; every other amount failure is
-    // the CLI's malformed-amount response. Both name `--amount`, never the
-    // supplied text.
-    let amount = asset
-        .parse_amount(&args.amount)
-        .map_err(|error| match error {
-            WalletError::Validation(ValidationError::AmountUnitMismatch { expected, .. }) => {
-                WalletError::Validation(ValidationError::AmountUnitMismatch {
-                    field: "--amount".into(),
-                    expected,
-                })
-            }
-            _ => WalletError::Validation(ValidationError::AmountMalformed {
-                field: "--amount".into(),
-            }),
-        })?;
-    Ok((asset, amount))
-}
-
-/// Constructs and returns the unsigned transaction envelope XDR.
-///
-/// Reads the fee, the source sequence, the SEP-29 data entry, and the
-/// destination view through `client`, whose endpoint the caller has checked.
-/// Runs SEP-29 memo-required check before building. With
-/// `readiness_deadline`, the deadline the caller's readiness check ran
-/// under, the source account read runs under that deadline too.
-///
-/// # Errors
-///
-/// Returns the first read or build refusal, and `network.endpoint_not_ready`
-/// when the source account read is still running at `readiness_deadline`.
-async fn build_unsigned_envelope(
-    client: &StellarRpcClient,
-    context: &NetworkContext,
-    profile: &Profile,
-    args: &PayArgs,
-    inputs: BuildInputs<'_>,
-    readiness_deadline: Option<tokio::time::Instant>,
-) -> Result<BuiltPaymentEnvelope, WalletError> {
-    let BuildInputs {
-        source,
-        fee_choice,
-        asset,
-        amount,
-    } = inputs;
-    let fee_selection =
-        resolve_classic_fee_selection(client, default_classic_fee(profile), fee_choice).await?;
-
-    // Fetch source account to get sequence number and verify it exists.
-    // Pass empty slice: pay only needs the account sequence number (native balance
-    // is sufficient); no trustlines are queried here.
-    let source_read = stellar_agent_network::fetch_account(client, source, &[]);
-    let source_account = match readiness_deadline {
-        Some(deadline) => read_within_readiness_deadline(deadline, source_read).await?,
-        None => source_read.await?,
-    };
-    // Pass the current on-chain sequence directly; `stellar_baselib::TransactionBuilder::build`
-    // calls `Account::increment_sequence_number` internally. An explicit +1
-    // here would produce CURRENT+2 → TxBadSeq.
-    let sequence_number = source_account.sequence_number;
-
-    // Parse memo.
-    let (memo, memo_fact) = parse_memo(args)?;
-    let memo_present = !matches!(memo, Memo::None);
-
-    // SEP-29: check memo-required BEFORE signing. The observation feeds the
-    // witness, which compares the flag on the oracle.
-    let memo_observation =
-        stellar_agent_network::sep29::check_memo_required(client, &args.destination, memo_present)
-            .await?;
-
-    // Build.
-    let mut builder = ClassicOpBuilder::new(
-        source,
-        sequence_number,
-        context.network_passphrase(),
-        fee_selection.per_op_stroops,
-    );
-
-    builder.payment(&args.destination, amount, &asset)?;
-    builder.memo(&memo)?;
-
-    // Effective protection selects fresh bounds; the context retains the actual network.
-    builder.with_protection_deadline(profile.protection_requirements())?;
-    let envelope_xdr = builder.build()?;
-
-    // Destination-derived identity view for the policy gate's
-    // `home_domain_resolved` criterion, read on the SAME client (same RPC
-    // timeout budget as the source fetch above). An absent destination is
-    // `None`: a not-yet-created destination has no on-chain state to resolve
-    // `home_domain` from.
-    let dest_account_view = read_destination(client, &args.destination).await?;
-
-    Ok(BuiltPaymentEnvelope {
-        envelope_xdr,
-        memo: memo_fact,
-        fee_selection,
-        fee_choice,
-        asset,
-        memo_observation,
-        amount_stroops: amount.as_stroops(),
-        asset_raw: args.asset.clone(),
-        destination: args.destination.clone(),
-        source_account_view: source_account,
-        dest_account_view,
-    })
-}
-
-/// Reads the destination account on the primary.
-///
-/// Only `AccountNotFound` means absence; any other read error refuses with
-/// its own code, so a transient primary failure is never taken for an absent
-/// destination and compared against the oracle as such.
-///
-/// # Errors
-///
-/// Returns every read error other than `network.account_not_found`.
-async fn read_destination(
-    client: &StellarRpcClient,
-    destination: &str,
-) -> Result<Option<stellar_agent_network::AccountView>, WalletError> {
-    match stellar_agent_network::fetch_account(client, &payment_account_address(destination), &[])
-        .await
-    {
-        Ok(view) => Ok(Some(view)),
-        Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Account reads and witnesses address the G account underlying an M destination.
-///
-/// Input that is neither G nor M passes unchanged, so the read refuses it.
-fn payment_account_address(destination: &str) -> String {
-    PaymentAccount::parse(destination).map_or_else(
-        |_| destination.to_owned(),
-        |address| address.base_account().to_owned(),
-    )
-}
-
-/// The primary observations a payment stage's witness compares.
-/// A matched floor supplies a separate source view for policy evaluation.
-struct PaymentObservations<'a> {
-    /// The source account view the build or the staged gate read.
-    source_view: &'a stellar_agent_network::AccountView,
-    /// The destination as built; the witness observes its G base account.
-    destination: &'a str,
-    /// The destination view, `None` when the destination does not exist.
-    dest_view: Option<&'a stellar_agent_network::AccountView>,
-    /// The SEP-29 observation.
-    memo: MemoObservation,
-    /// The asset the source sends.
-    asset: &'a Asset,
-    /// The source debit in the send asset's base units.
-    amount_stroops: i64,
-}
-
-/// Obtains the cross-check witness of a payment stage.
-///
-/// The witness is valued on the source debit leg, and for an issued send
-/// asset it reads the source's trustline on the primary and compares it with
-/// the oracle alongside the source, the destination, and the SEP-29 flag.
-///
-/// # Errors
-///
-/// Returns `validation.asset_invalid` for a send asset outside the canonical
-/// classic alphabet, the primary trustline read's refusal, and every refusal
-/// of [`obtain_classic_witness`].
-async fn witness_payment(
-    client: &StellarRpcClient,
-    context: &NetworkContext,
-    profile: &Profile,
-    observed: PaymentObservations<'_>,
-    tool: &'static str,
-) -> Result<CrossCheckOutcome, WalletError> {
-    let witness = payment_witness_inputs(client, observed).await?;
-    obtain_classic_witness(
-        profile,
-        context,
-        stellar_agent_core::cross_check::CrossCheckValue::Amount {
-            asset: &witness.asset,
-            base_units: witness.base_units,
-        },
-        witness.inputs,
-        tool,
-    )
-    .await
-}
-
-/// What a payment's witness is valued on and compares.
-struct PaymentWitness {
-    /// The send asset.
-    asset: stellar_agent_core::asset_id::CanonicalAsset,
-    /// The source debit in the send asset's base units.
-    base_units: i128,
-    /// The primary observations the oracle compares.
-    inputs: PayWitnessInputs,
-}
-
-/// Builds the witness inputs of a payment stage, reading the source's
-/// trustline of an issued send asset on the primary.
-///
-/// # Errors
-///
-/// Returns `validation.asset_invalid` for a send asset outside the canonical
-/// classic alphabet, and the primary trustline read's refusal.
-async fn payment_witness_inputs(
-    client: &StellarRpcClient,
-    observed: PaymentObservations<'_>,
-) -> Result<PaymentWitness, WalletError> {
-    let asset = observed.asset.to_canonical()?;
-    let source = AccountObservation::from_view(observed.source_view)?;
-    let trustline = TrustlineObservation::read_send_asset(
-        client,
-        &observed.source_view.account_id,
-        observed.asset,
-    )
-    .await?;
-    Ok(PaymentWitness {
-        asset,
-        base_units: i128::from(observed.amount_stroops),
-        inputs: PayWitnessInputs {
-            source,
-            destination: DestinationObservation::from_view(
-                &payment_account_address(observed.destination),
-                observed.dest_view,
-            ),
-            memo: observed.memo,
-            trustline,
-        },
-    })
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Operator policy gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Evaluates operator policy for the built payment leg, using the same
-/// engine path (and `stellar_pay` value descriptor contract) the
-/// `stellar_pay` MCP tool's dispatch gate uses.
-///
-/// Returns `Ok(effects)` when the policy allows the operation. On a refusal
-/// it renders the error envelope and returns `Err(exit_code)`.
-///
-/// `profile` is the profile `run_with_dependencies` loaded at entry and passed
-/// to `run_build_only` / `run_full_pipeline`. This function does not
-/// re-resolve it. The platform keyring store the caller initialised therefore
-/// stays registered for the `load_policy_engine` owner-key read below.
-/// `run_build_only` initialises the store only for a non-`Noop` engine;
-/// `run_full_pipeline` always does, ahead of its origin-aware audit pre-flight.
-async fn evaluate_pay_policy(
-    client: &StellarRpcClient,
-    args: &PayArgs,
-    built: &BuiltPaymentEnvelope,
-    chain_id: &str,
     profile: &Profile,
     profile_name: &str,
-    total_fee: u32,
-) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, i32> {
-    let loaded = match load_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
-        Ok(loaded) => loaded,
-        Err(msg) => {
-            print_error(
-                &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
-                args.output,
-            );
-            return Err(1);
-        }
-    };
-    let floor = match classic_floor_source(
-        loaded.v1.as_deref(),
-        client,
-        profile,
-        profile_name,
-        chain_id,
-        "stellar_pay",
-        &built.source_account_view.account_id,
-    )
-    .await
-    {
-        Ok(floor) => floor,
-        Err(e) => {
-            print_error(&floor_error_envelope(&e, "pay"), args.output);
-            return Err(1);
-        }
-    };
-    // The `stellar_pay` value descriptor args (resolved stroops, the raw
-    // unreformatted asset string, and the destination) plus the built
-    // envelope's total fee, which `minimum_reserve` counts with the debit.
-    // Both `--build-only` and the full pipeline gate the envelope they built,
-    // so the reserve check sees what that envelope spends once signed.
-    let mut policy_args = with_total_fee(
-        pay_policy_args(built.amount_stroops, &built.asset_raw, &built.destination),
-        total_fee,
-    );
-    built.memo.insert_policy_fields(&mut policy_args);
-    // A matched balance floor supplies the policy's observed source view.
-    // Otherwise, policy reuses the builder's source account for minimum_reserve.
-    // The destination account supplies identity_view when present.
-    let source_adapter =
-        stellar_agent_network::policy_view::AccountViewAdapter::new(&built.source_account_view);
-    let dest_adapter = built
-        .dest_account_view
-        .as_ref()
-        .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
-    let cache = destination_cache(
-        loaded.v1.as_deref(),
-        profile,
-        built.dest_account_view.as_ref(),
-    )
-    .await;
-    match evaluate_value_moving_policy(
-        loaded.engine.as_ref(),
-        profile,
-        "stellar_pay",
-        stellar_agent_core::policy::ToolValueKind::MovesValue,
-        chain_id,
-        &policy_args,
-        "pay",
-        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
-        dest_adapter
-            .as_ref()
-            .map(|a| (a as &dyn AccountIdentityView, cache.as_ref())),
-    ) {
-        Ok(effects) => Ok(effects),
-        Err(envelope) => {
-            print_error(&envelope, args.output);
-            Err(1)
-        }
-    }
-}
-
-/// The live counterparty bindings a v1 policy checks the home domain of
-/// `destination` against. `None` when no check can read them or the cache
-/// cannot be listed; criteria that need them then refuse.
-async fn destination_cache(
-    engine: Option<&PolicyEngineV1>,
-    profile: &Profile,
-    destination: Option<&stellar_agent_network::AccountView>,
-) -> Option<CounterpartyCacheSnapshot> {
-    engine?;
-    destination?.home_domain.as_ref()?;
-    CounterpartyCacheSnapshot::from_resolver(&*resolver_for_profile(profile))
-        .await
-        .ok()
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Sign helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs the given base64 XDR envelope using the configured signer.
-///
-/// # Signing path selection
-///
-/// - `--sign-with-ledger`: delegates to `signer_from_ledger` (hardware; no
-///   seed ever held in process memory).
-/// - `--secret-env VAR`: derives a `SoftwareSigningKey` via the shared
-///   [`crate::common::signer_ceremony::resolve_software_signer_from_env`]
-///   ceremony (mlock-protected `Wallet` unlock, `signer_from_wallet`, wallet
-///   dispose), then calls `attach_signature` once and drops the key.
-///
-/// # Public-key verification
-///
-/// For the `--secret-env` path, the public key derived from the seed is
-/// compared against `--source` BEFORE any signing or RPC call, mirroring
-/// the invariant in `signing::source::signer_from_s_strkey`.
-///
-/// # Errors
-///
-/// Propagates `WalletError` from seed parsing, `Wallet::unlock`, signing, or
-/// mlock failures. Returns `ValidationError::SignerSourceRequired` when neither
-/// signer flag is provided.
-async fn sign_envelope(
-    context: &NetworkContext,
-    args: &PayArgs,
-    unsigned_xdr: &str,
-    profile: &Profile,
-    profile_name: &str,
-) -> Result<String, WalletError> {
+) -> Result<(Box<dyn Signer + Send + Sync>, SubmissionSignerKind), WalletError> {
     let source = args.source.as_deref().ok_or_else(|| {
         WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
             "--source is required for signing",
         ))
     })?;
-
-    let passphrase = context.network_passphrase();
 
     let signer: Box<dyn Signer + Send + Sync> =
         match (args.sign_with_ledger, args.secret_env.as_deref()) {
@@ -2161,70 +751,14 @@ async fn sign_envelope(
             }
         };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
-    attach_signature(unsigned_xdr, signer.as_ref(), passphrase).await
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Submit helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Submits `signed_xdr` through `client`, the client the stage checked and
-/// read through, with the send and the confirmation poll under
-/// [`submit_timeout`].
-///
-/// `submit_and_wait` is the submission step, with the signature of
-/// [`submit_transaction_and_wait`], which production passes.
-async fn submit_envelope<S>(
-    client: &StellarRpcClient,
-    context: &NetworkContext,
-    args: &PayArgs,
-    profile: &Profile,
-    signed_xdr: &str,
-    recorder: &dyn stellar_agent_network::SubmissionRecorder,
-    submit_and_wait: S,
-) -> Result<SubmissionResult, WalletError>
-where
-    S: AsyncFnOnce(
-        &StellarRpcClient,
-        &str,
-        std::time::Duration,
-        &str,
-        Option<SubmissionSignerKind>,
-        Option<&dyn stellar_agent_network::SubmissionRecorder>,
-    ) -> Result<SubmissionResult, WalletError>,
-{
-    let timeout = submit_timeout(args.timeout_seconds, profile);
-    let passphrase = context.network_passphrase();
-    submit_and_wait(
-        client,
-        signed_xdr,
-        timeout,
-        passphrase,
-        Some(SubmissionSignerKind::Software),
-        Some(recorder),
-    )
-    .await
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Memo parsing
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses memo arguments into an XDR `Memo` and the policy fact of the same
-/// memo.
-///
-/// Delegates to [`stellar_agent_network::memo::parse_memo_with_fact`], the
-/// shared implementation for both the CLI pay command and the `stellar_pay`
-/// MCP tool.
-fn parse_memo(
-    args: &PayArgs,
-) -> Result<(Memo, stellar_agent_core::envelope_decode::ClassicMemo), WalletError> {
-    stellar_agent_network::memo::parse_memo_with_fact(
-        args.memo_text.as_deref(),
-        args.memo_id,
-        args.memo_hash_hex.as_deref(),
-        args.memo_return_hex.as_deref(),
-    )
+    Ok((
+        signer,
+        if args.sign_with_ledger {
+            SubmissionSignerKind::Hardware
+        } else {
+            SubmissionSignerKind::Software
+        },
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2361,49 +895,27 @@ fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mainnet pipeline
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the full pipeline on a mainnet profile.
-///
-/// The caller refuses builds without `mainnet-write` before invoking this
-/// pipeline. The signer choice from the flags runs first and refuses
-/// `--secret-env` before anything else runs. The stored profile of the
-/// explicit selection replaces the merged one at the write context, and every
-/// later step reads it from the context. The steps up to the witness are this
-/// verb's: the relayer gate, the engine kind, the asset and amount, the
-/// keyring, the checked client, the reconcile, the verified-policy reload,
-/// and the operation start. A fresh readiness check precedes the build.
-/// Policy evaluation with the built fee, the signed fee cap, the audit
-/// pre-flight and the bound witness follow.
-/// [`authorize_and_submit`] runs the rest.
-async fn run_mainnet_pipeline<InitKeyring>(
+/// The caller must enforce the halt marker (except ordinary build-only),
+/// the protected testnet write latch, the mainnet refusal in builds without
+/// `mainnet-write` and endpoint flag validation before dispatch.
+async fn run_checked<C: CheckedChain>(
     args: &PayArgs,
+    payment: &Payment<'_>,
     resolved: &ResolvedProfileName,
     profile: &Profile,
-    init_keyring: InitKeyring,
-) -> i32
+    init_keyring: impl Fn() -> Result<(), WalletError>,
+    select: SelectContext<C>,
+) -> Result<ControlFlow<OperationView, PaymentResult>, PaymentError>
 where
-    InitKeyring: Fn() -> Result<(), WalletError>,
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    let fail = |envelope: &Envelope<()>| {
-        print_error(envelope, args.output);
-        1
-    };
-    // The signer comes from the flags alone, before the write context, the
-    // keyring and any request, so a refused `--secret-env` writes and sends
-    // nothing.
-    let signer = match MainnetSignerChoice::from_flags(
+    let signer = MainnetSignerChoice::from_flags(
         args.sign_with_ledger,
         args.account_index,
         args.secret_env.as_deref(),
-    ) {
-        Ok(signer) => signer,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let context = match checked_context(
-        NetworkContext::mainnet_write,
+    )?;
+    let context = checked_context(
+        select,
         profile,
         resolved,
         MainnetEndpointFlags {
@@ -2411,300 +923,77 @@ where
             rpc_url: args.rpc_url.is_some(),
             secondary_rpc_url: false,
         },
-    ) {
-        Ok(context) => context,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let net_context = context.network_context();
+    )?;
     let profile = context.profile();
-    let name = context.profile_name();
-    if let Err(e) = check_relayer_opt_in(args) {
-        return fail(&Envelope::<()>::err(&e));
-    }
-    if let Err(envelope) = require_v1_engine("pay", &context) {
-        return fail(&envelope);
-    }
-    let (asset, amount) = match parse_asset_and_amount(args) {
-        Ok(parsed) => parsed,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    if let Err(e) = contract_destination_refusal(args) {
-        return fail(&Envelope::<()>::err(&e));
-    }
-    if let Err(e) = init_keyring() {
-        return fail(&Envelope::<()>::err(&e));
-    }
-    let profiles_dir = match mainnet_profiles_dir() {
-        Ok(dir) => dir,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    // The reconcile pass below can settle, so the enablement verifies the
-    // snapshot's primary and oracle hosts before any client is built; the
-    // engine reloads after the pass, so the evaluation reads the window
-    // state the pass left.
-    let enabled = match load_mainnet_policy_engine(
-        "pay",
-        "policy.engine_unavailable",
-        &context,
-        resolved.source,
-        &profiles_dir,
-    ) {
-        Ok(policy) => policy,
-        Err(envelope) => return fail(&envelope),
-    };
-
-    // One checked client serves every read, the resolver and the send;
-    // reconciliation runs only after the endpoint passes readiness.
-    let client = match checked_client(&net_context, profile.protection_requirements()).await {
-        Ok(client) => client,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            return fail(&Envelope::<()>::err_raw(
-                "wallet.clock_error",
-                e.to_string(),
-            ));
-        }
-    };
-    crate::commands::submission_record::reconcile_open_reservations(
-        profile,
-        name,
-        ProfileOrigin::Persisted,
-        &client,
-        crate::commands::submission_record::settlement_oracle_in(profile, &net_context).as_ref(),
-        now_ms,
-        args.business_id.as_deref(),
-    )
-    .await;
-
-    // The intent the business id binds needs the verified policy and the
-    // request facts only, so a retained operation answers before any
-    // account read.
-    let inputs = match build_inputs(args, asset, amount) {
-        Ok(inputs) => inputs,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let policy =
-        match reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, enabled) {
-            Ok(policy) => policy,
-            Err(envelope) => return fail(&envelope),
-        };
-    let memo = match parse_memo(args) {
-        Ok((memo, _)) => memo,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    // The id is checked where the run first needs it, after every refusal
-    // a run without one gives, so their codes stay.
-    let business_id = match mainnet_business_id(args.business_id.as_deref()) {
-        Ok(id) => id,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let payload = stellar_agent_core::approval::IntentPayload::Pay {
-        destination: args.destination.clone(),
-        asset: stellar_agent_network::operation_entry::intent_asset(&inputs.asset),
-        amount_stroops: inputs.amount.as_stroops(),
-    };
-    let operation = match classic_start(
-        &context,
-        &policy.verified,
-        business_id,
-        inputs.source,
-        inputs.fee_choice,
-        &memo,
-        stellar_agent_network::operation_entry::IdentityFacts::Intent(payload.clone()),
-    ) {
-        Ok(ClassicStart::Proceed(operation)) => operation,
-        Ok(ClassicStart::Replay(view)) => return print_replay(&view, args.output),
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-
-    // Keyring waits in reconciliation, policy reload and operation start
-    // precede this budget. The source read shares this check's deadline.
-    let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
-    let operational = match check_endpoint_ready(&client, readiness_deadline).await {
-        Ok(report) => report,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let source = inputs.source;
-    let built = match build_unsigned_envelope(
-        &client,
-        &net_context,
-        profile,
-        args,
-        inputs,
-        Some(readiness_deadline),
-    )
-    .await
-    {
-        Ok(built) => built,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let (total_fee, fee_source) = match operation.selected_fee(&built.envelope_xdr, profile) {
-        Ok(fee) => fee,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let mut policy_args = with_total_fee(
-        pay_policy_args(built.amount_stroops, &built.asset_raw, &built.destination),
-        total_fee,
-    );
-    built.memo.insert_policy_fields(&mut policy_args);
-    let floor = match mainnet_floor_source(
-        &context,
-        &client,
-        &policy.verified,
-        "stellar_pay",
-        &built.source_account_view.account_id,
-    )
-    .await
-    {
-        Ok(floor) => floor,
-        Err(e) => return fail(&floor_error_envelope(&e, "pay")),
-    };
-    let source_adapter =
-        stellar_agent_network::policy_view::AccountViewAdapter::new(&built.source_account_view);
-    let dest_adapter = built
-        .dest_account_view
-        .as_ref()
-        .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
-    let chain_id = context.chain().caip2_str();
-    let evaluation = match evaluate_mainnet_policy(
-        &policy.verified,
-        profile,
-        "stellar_pay",
-        stellar_agent_core::policy::ToolValueKind::MovesValue,
-        chain_id,
-        &policy_args,
-        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
-        dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
-    ) {
-        Ok(evaluation) => evaluation,
-        Err(refusal) => {
-            return fail(&crate::common::mainnet_confirm::render_authority_refusal(
-                "pay", refusal,
-            ));
-        }
-    };
-    let signing = match bind_signing(
-        &context,
-        operation,
-        Staging {
-            policy: &policy.verified,
-            tool: OperationTool::CliPay,
-            kind: OperationKind::Pay,
-            built: &built.envelope_xdr,
-            payload,
-            verdict: evaluation.verdict,
-        },
-    ) {
-        Ok(Bound::Sign(signing)) => signing,
-        Ok(Bound::Replay(view)) => return print_replay(&view, args.output),
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-
-    let body = &policy.body;
-    if let Err(e) = check_classic_fee_cap_signed(
-        total_fee,
-        fee_source,
-        profile,
-        Some(body.classic_max_fee_per_op_stroops),
-    ) {
-        return fail(&Envelope::<()>::err(&e));
-    }
-    let effective_cap = effective_classic_fee_cap(profile, body.classic_max_fee_per_op_stroops);
-    if let Err(e) = stellar_agent_network::audit_acquisition::for_origin(
-        profile,
-        name,
-        ProfileOrigin::Persisted,
-    ) {
-        return fail(&Envelope::<()>::err(&e));
-    }
-    let thresholds = stellar_agent_core::cross_check::ThresholdSet::from_profile_and_signed(
-        profile,
-        body.cross_check_thresholds.as_ref(),
-    );
-    let witness = match payment_witness_inputs(
-        &client,
-        PaymentObservations {
-            source_view: &built.source_account_view,
-            destination: &built.destination,
-            dest_view: built.dest_account_view.as_ref(),
-            memo: built.memo_observation,
-            asset: &built.asset,
-            amount_stroops: built.amount_stroops,
-        },
-    )
-    .await
-    {
-        Ok(witness) => witness,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-    let cross_check = match obtain_classic_witness_bound(
-        profile,
-        &net_context,
-        stellar_agent_core::cross_check::CrossCheckValue::Amount {
-            asset: &witness.asset,
-            base_units: witness.base_units,
-        },
-        witness.inputs.clone(),
-        signing.checked(),
-        &thresholds,
-        "stellar_pay",
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
-    };
-
-    match authorize_and_submit(MainnetWriteRequest {
-        context: &context,
-        profiles_dir: &profiles_dir,
-        verb: "pay",
-        tool: "stellar_pay",
-        consumer: crate::common::mainnet_confirm::ClassicCliConsumer::Pay,
-        unsigned_xdr: signing.stored(),
-        client: &client,
-        probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
-        submit_timeout: submit_timeout(args.timeout_seconds, profile),
-        source,
-        source_flag: "--source",
-        signer,
-        policy: &policy,
-        evaluation: &evaluation,
-        effective_cap,
-        witness: cross_check.witness(),
-        ledger: operational,
-        operation: signing.handle(),
-        rebuild: signing.rebuild(
-            built.fee_choice,
-            default_classic_fee(profile),
-            witness.inputs,
-            &thresholds,
-        ),
-    })
-    .await
-    {
-        Ok(submitted) => {
-            let result = PayResult {
-                destinations: result_fields(&submitted.signed_xdr),
-                selected_fee_per_op_stroops: Some(
-                    submitted.fee_per_op_stroops(signing.fee_per_op_stroops()),
-                ),
-                cross_check: Some(submitted.cross_check(&cross_check).view()),
-                envelope_xdr: submitted.signed_xdr,
-                tx_hash: Some(submitted.result.tx_hash.clone()),
-                ledger: Some(submitted.result.ledger),
-                stage: "build+sign+submit".to_owned(),
-                selected_fee_percentile: Some(built.fee_selection.selected_fee_percentile),
-                business_id: args.business_id.clone(),
-            };
-            print_success(&Envelope::ok(result), args.output);
-            0
-        }
-        Err(envelope) => fail(&envelope),
-    }
+    check_relayer_opt_in(args)?;
+    require_v1_engine("pay", &context)?;
+    let profiles_dir = mainnet_profiles_dir()?;
+    payment
+        .checked(
+            &context,
+            || {
+                init_keyring()?;
+                Ok(load_mainnet_policy_engine(
+                    "pay",
+                    "policy.engine_unavailable",
+                    &context,
+                    resolved.source,
+                    &profiles_dir,
+                )?)
+            },
+            |enabled| {
+                reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
+            },
+            |verified, facts, reserves, identity| {
+                evaluate_mainnet_policy(
+                    verified,
+                    profile,
+                    "stellar_pay",
+                    stellar_agent_core::policy::ToolValueKind::MovesValue,
+                    context.chain().caip2_str(),
+                    facts,
+                    Some(reserves),
+                    identity,
+                )
+                .map_err(|refusal| {
+                    crate::common::mainnet_confirm::render_authority_refusal("pay", refusal)
+                })
+            },
+            async |prepared| {
+                let submitted = authorize_and_submit(MainnetWriteRequest {
+                    context: &context,
+                    profiles_dir: &profiles_dir,
+                    verb: "pay",
+                    tool: "stellar_pay",
+                    consumer: crate::common::mainnet_confirm::ClassicCliConsumer::Pay,
+                    unsigned_xdr: prepared.signing.stored(),
+                    client: prepared.client,
+                    probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
+                    submit_timeout: submit_timeout(args.timeout_seconds, profile),
+                    source: prepared.source,
+                    source_flag: "--source",
+                    signer,
+                    policy: prepared.policy,
+                    evaluation: prepared.evaluation,
+                    effective_cap: prepared.effective_cap,
+                    witness: prepared.cross_check.witness(),
+                    ledger: prepared.ledger,
+                    operation: prepared.signing.handle(),
+                    rebuild: prepared.rebuild,
+                })
+                .await?;
+                let mut fee = prepared.fee;
+                fee.per_op_stroops =
+                    submitted.fee_per_op_stroops(prepared.signing.fee_per_op_stroops());
+                Ok(PaymentResult {
+                    fee: Some(fee),
+                    cross_check: Some(submitted.cross_check(prepared.cross_check).clone()),
+                    envelope_xdr: submitted.signed_xdr,
+                    submitted: Some(submitted.result),
+                })
+            },
+        )
+        .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2720,6 +1009,7 @@ pub(crate) mod tests {
         reason = "test-only; panics and unwraps are acceptable in unit tests"
     )]
 
+    use stellar_agent_network::payment::checked_client;
     #[tokio::test]
     #[serial_test::serial]
     async fn loaded_protection_survives_missing_or_downgraded_profile() {
@@ -2881,7 +1171,13 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use stellar_agent_core::{StellarAmount, error::NetworkError};
+    use stellar_agent_network::payment::BuiltPaymentEnvelope;
+    use stellar_xdr::Memo;
+
     use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
+    use stellar_agent_core::{policy::v1::PolicyEngineV1, profile::schema::PolicyEngineKind};
+    use stellar_agent_network::signing::envelope_signing::attach_signature;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2929,121 +1225,91 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_pay_rejects_unsupported_endpoint_protocol() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        };
+        let name = "probe";
+        let fixture = MainnetConsentFixture::on_chain(
+            name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        fixture.write_signed(&fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        ));
+        let profile = fixture.profile();
+        let resolved = ResolvedProfileName::from_flag(name);
+        let args = try_parse_pay(&[
+            "pay",
+            DEST_G,
+            "1 XLM",
+            "--profile",
+            name,
+            "--source",
+            SOURCE_G,
+            "--output",
+            "json",
+        ])
+        .unwrap();
+        let mut payment = args.payment();
+        for mode in [Mode::Build, Mode::Sign("invalid"), Mode::Submit("invalid")] {
+            payment.mode = mode;
+            let error = run_checked(
+                &args,
+                &payment,
+                &resolved,
+                profile,
+                || panic!("a staged mode reached policy load"),
+                NetworkContext::testnet_write,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(
+                payment_error(error).error.unwrap().code,
+                "profile.protected_writes_unavailable"
+            );
+        }
         for version in [29, 30, 31] {
             let rpc = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(wiremock::matchers::body_partial_json(serde_json::json!({"method": "getNetwork"})))
                 .respond_with(stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE, "protocolVersion": version})))
                 .mount(&rpc).await;
-            let profile = Profile::builder_testnet_named("probe", "s", "a", "n", "a")
-                .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-                .rpc_url("https://rpc.example")
-                .with_noop_engine()
-                .build();
-            let context = NetworkContext::from_profile(&profile)
-                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
-            let result = checked_client(&context, profile.protection_requirements()).await;
-            let methods = crate::test_rpc::methods(&rpc).await;
+            let uri = rpc.uri();
+            let routes = [(ENDPOINT_HOST, uri.as_str()), (ORACLE_HOST, uri.as_str())];
+            let context = NetworkContext::from_profile(profile);
             if version == 31 {
+                let _routes = crate::common::mainnet_write::set_test_routes(&routes);
+                let code = run_admitted(
+                    &args,
+                    &resolved,
+                    profile,
+                    ProfileOrigin::Persisted,
+                    &context,
+                    || Ok(()),
+                )
+                .await;
+                let response = crate::test_rpc::last_rendered();
+                assert_eq!(code, 1);
                 assert_eq!(
-                    result.err().unwrap().code(),
-                    "network.unsupported_protocol_version"
+                    response["error"]["code"], "network.unsupported_protocol_version",
+                    "{response}"
                 );
-                assert_eq!(methods, ["getNetwork"]);
+                assert_eq!(crate::test_rpc::methods(&rpc).await, ["getNetwork"]);
             } else {
-                assert!(methods.iter().any(|method| method == "getHealth"));
+                let _ = checked_client(
+                    &context.with_test_transport_routes(&routes),
+                    profile.protection_requirements(),
+                )
+                .await;
+                assert!(
+                    crate::test_rpc::methods(&rpc)
+                        .await
+                        .iter()
+                        .any(|method| method == "getHealth")
+                );
             }
-        }
-
-        let rpc = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({"method": "getNetwork"}),
-            ))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                serde_json::json!({
-                    "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                    "protocolVersion": 31,
-                }),
-            ))
-            .mount(&rpc)
-            .await;
-        let profile = Profile::builder_testnet_named("probe", "s", "a", "n", "a")
-            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-            .rpc_url("https://rpc.example")
-            .with_noop_engine()
-            .build();
-        let context = NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
-        let mut args = minimal_args();
-        args.source = Some(SOURCE_G.into());
-        args.destination = DEST_G.into();
-        args.amount = "1 XLM".into();
-        let resolved = ResolvedProfileName::from_flag("probe");
-        let envelope =
-            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([0x61; 32])
-                .build();
-        let xdr = envelope.envelope_xdr();
-
-        for stage in 0..3 {
-            let before = rpc.received_requests().await.unwrap().len();
-            crate::common::render::take_rendered_for_test();
-            let exit = match stage {
-                0 => {
-                    run_full_pipeline(
-                        &context,
-                        &args,
-                        &resolved,
-                        &profile,
-                        ProfileOrigin::Persisted,
-                        || Ok(()),
-                    )
-                    .await
-                }
-                1 => {
-                    run_sign_only(
-                        &context,
-                        &args,
-                        &resolved,
-                        xdr,
-                        &profile,
-                        ProfileOrigin::Persisted,
-                        || Ok(()),
-                    )
-                    .await
-                }
-                _ => {
-                    run_submit_only(
-                        &context,
-                        &args,
-                        &resolved,
-                        xdr,
-                        &profile,
-                        ProfileOrigin::Persisted,
-                        || Ok(()),
-                    )
-                    .await
-                }
-            };
-            assert_eq!(exit, 1, "stage {stage}");
-            assert_eq!(
-                crate::test_rpc::last_rendered()["error"]["code"],
-                "network.unsupported_protocol_version",
-                "stage {stage}"
-            );
-            let after = rpc.received_requests().await.unwrap();
-            let stage_methods: Vec<_> = after[before..]
-                .iter()
-                .map(|r| {
-                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
-            assert_eq!(stage_methods, vec!["getNetwork"], "stage {stage}");
         }
     }
 
@@ -3207,16 +1473,16 @@ pub(crate) mod tests {
         args: &PayArgs,
     ) -> Result<BuiltPaymentEnvelope, WalletError> {
         let client = context.primary_client()?;
-        let (asset, amount) = parse_asset_and_amount(args)?;
-        build_unsigned_envelope(
-            &client,
-            context,
-            profile,
-            args,
-            build_inputs(args, asset, amount)?,
-            None,
-        )
-        .await
+        let (asset, amount) = args.payment().parse_asset_and_amount()?;
+        args.payment()
+            .build_unsigned_envelope(
+                &client,
+                context,
+                profile,
+                args.payment().build_inputs(asset, amount)?,
+                None,
+            )
+            .await
     }
 
     async fn mount_pay_build_rpc(p95: &str) -> MockServer {
@@ -3253,28 +1519,30 @@ pub(crate) mod tests {
         args.destination = DEST_G.into();
         args.amount = "2 XLM".into();
         args.fee = Some("137".into());
-        let (asset, amount) = parse_asset_and_amount(&args).unwrap();
-        let standard = build_unsigned_envelope(
-            &client,
-            &context,
-            &profile,
-            &args,
-            build_inputs(&args, asset.clone(), amount).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
+        let (asset, amount) = args.payment().parse_asset_and_amount().unwrap();
+        let standard = args
+            .payment()
+            .build_unsigned_envelope(
+                &client,
+                &context,
+                &profile,
+                args.payment().build_inputs(asset.clone(), amount).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
         profile = bounds::profile(true, SOURCE_G, &context.rpc_url);
-        let protected = build_unsigned_envelope(
-            &client,
-            &context,
-            &profile,
-            &args,
-            build_inputs(&args, asset.clone(), amount).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
+        let protected = args
+            .payment()
+            .build_unsigned_envelope(
+                &client,
+                &context,
+                &profile,
+                args.payment().build_inputs(asset.clone(), amount).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
         bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
         let base = stellar_strkey::ed25519::PublicKey::from_string(DEST_G)
             .unwrap()
@@ -3301,44 +1569,50 @@ pub(crate) mod tests {
                 .into();
                 variant.fee = Some("137".into());
                 variant.memo_id = Some(45);
-                let (asset, amount) = parse_asset_and_amount(&variant).unwrap();
+                let (asset, amount) = variant.payment().parse_asset_and_amount().unwrap();
                 let standard_profile = bounds::profile(false, SOURCE_G, &context.rpc_url);
-                let standard = build_unsigned_envelope(
-                    &client,
-                    &context,
-                    &standard_profile,
-                    &variant,
-                    build_inputs(&variant, asset.clone(), amount).unwrap(),
-                    None,
-                )
-                .await
-                .unwrap();
-                let protected = build_unsigned_envelope(
-                    &client,
-                    &context,
-                    &profile,
-                    &variant,
-                    build_inputs(&variant, asset, amount).unwrap(),
-                    None,
-                )
-                .await
-                .unwrap();
+                let standard = variant
+                    .payment()
+                    .build_unsigned_envelope(
+                        &client,
+                        &context,
+                        &standard_profile,
+                        variant
+                            .payment()
+                            .build_inputs(asset.clone(), amount)
+                            .unwrap(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let protected = variant
+                    .payment()
+                    .build_unsigned_envelope(
+                        &client,
+                        &context,
+                        &profile,
+                        variant.payment().build_inputs(asset, amount).unwrap(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
                 bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
             }
         }
         drop(clock);
         let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-        let error = build_unsigned_envelope(
-            &client,
-            &context,
-            &profile,
-            &args,
-            build_inputs(&args, asset, amount).unwrap(),
-            None,
-        )
-        .await
-        .err()
-        .unwrap();
+        let error = args
+            .payment()
+            .build_unsigned_envelope(
+                &client,
+                &context,
+                &profile,
+                args.payment().build_inputs(asset, amount).unwrap(),
+                None,
+            )
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.code(), "wallet.clock_error");
         assert!(
             !crate::test_rpc::methods(&rpc)
@@ -3360,7 +1634,7 @@ pub(crate) mod tests {
     }
 
     /// Parse `PayArgs` from a vec of string slices via the Command interface.
-    fn try_parse_pay(args: &[&str]) -> Result<PayArgs, clap::Error> {
+    pub(crate) fn try_parse_pay(args: &[&str]) -> Result<PayArgs, clap::Error> {
         use clap::Parser;
 
         // We need a wrapper struct to act as the top-level parser.
@@ -3373,93 +1647,40 @@ pub(crate) mod tests {
         TestPay::try_parse_from(args).map(|t| t.args)
     }
 
-    /// The timeout the verb's submit step hands the submission for `flag`,
-    /// with the profile's `submit_timeout_seconds` set to `configured`.
-    async fn forwarded_submit_timeout(
-        flag: Option<u64>,
-        configured: Option<u64>,
-    ) -> std::time::Duration {
-        let mut profile = Profile::builder_testnet("pay-timeout", "s", "n", "a").build();
-        profile.submit_timeout_seconds = configured;
-        let mut args = minimal_args();
-        args.timeout_seconds = flag;
-        let context = NetworkContext::from_profile(&profile);
-        let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
-        struct NoopRecorder;
-        #[async_trait::async_trait]
-        impl stellar_agent_network::SubmissionRecorder for NoopRecorder {
-            async fn pre_send(
-                &self,
-                _intent: &stellar_agent_network::SubmissionIntent,
-            ) -> Result<(), WalletError> {
-                Ok(())
-            }
-            async fn outcome(
-                &self,
-                _intent: &stellar_agent_network::SubmissionIntent,
-                _outcome: &stellar_agent_network::SubmissionOutcome,
-            ) {
-            }
-        }
-        let recorder = NoopRecorder;
-        let seen = std::sync::Mutex::new(None);
-        let outcome = submit_envelope(
-            &client,
-            &context,
-            &args,
-            &profile,
-            "AAAA",
-            &recorder,
-            async |_client: &StellarRpcClient,
-                   _envelope: &str,
-                   timeout: std::time::Duration,
-                   _passphrase: &str,
-                   _signer_kind: Option<SubmissionSignerKind>,
-                   recorder: Option<&dyn stellar_agent_network::SubmissionRecorder>| {
-                assert!(recorder.is_some(), "submit_envelope must forward recorder");
-                *seen.lock().unwrap() = Some(timeout);
-                Err(WalletError::Network(
-                    stellar_agent_core::error::NetworkError::EndpointIdentityUnavailable {
-                        url: "http://127.0.0.1:9".to_owned(),
-                    },
-                ))
-            },
-        )
-        .await;
-        assert!(outcome.is_err(), "the submission step refused");
-        seen.into_inner()
-            .unwrap()
-            .expect("the submit step reaches the submission")
-    }
-
-    /// `--timeout-seconds` sets the timeout the submit step hands the
-    /// submission; without it the profile's `submit_timeout_seconds` applies,
-    /// then 60 seconds.
     #[tokio::test]
     #[serial_test::serial]
-    async fn timeout_flag_falls_back_to_the_profile_then_sixty() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    async fn timeout_flag_bounds_ordinary_submission() {
+        let _isolation = zero_config();
+        let audit = tempfile::tempdir().unwrap();
+        let signer = EnvSigner::new([0x73; 32], "PAY_TIMEOUT_SK");
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, DEST_G]);
+        rpc.stall_after("getTransaction", 0, std::time::Duration::from_secs(3));
+        let primary = rpc.serve().await;
+        let mut profile = witness_full::profile_for(&signer, &primary, None, &audit);
+        profile.submit_timeout_seconds = Some(17);
+        let args = try_parse_pay(&[
+            "pay",
+            DEST_G,
+            "1 XLM",
+            "--source",
+            &signer.g,
+            "--secret-env",
+            signer.var,
+            "--profile",
+            &crate::test_rpc::profile_name_for(&signer),
+            "--timeout-seconds",
+            "1",
+            "--output",
+            "json",
+        ])
+        .unwrap();
+        let run = witness_full::run_stage(&args, &profile).await;
         assert_eq!(
-            try_parse_pay(&[base_args(), vec!["--timeout-seconds", "5"]].concat())
-                .unwrap()
-                .timeout_seconds,
-            Some(5)
+            run.envelope["error"]["details"]["timeout_seconds"], 1,
+            "{}",
+            run.envelope
         );
-        assert_eq!(try_parse_pay(&base_args()).unwrap().timeout_seconds, None);
-        assert_eq!(
-            forwarded_submit_timeout(Some(5), Some(17)).await,
-            std::time::Duration::from_secs(5)
-        );
-        assert_eq!(
-            forwarded_submit_timeout(None, Some(17)).await,
-            std::time::Duration::from_secs(17)
-        );
-        assert_eq!(
-            forwarded_submit_timeout(None, None).await,
-            std::time::Duration::from_secs(60)
-        );
+        assert_eq!(run.code, 1);
     }
 
     #[test]
@@ -3904,7 +2125,7 @@ pub(crate) mod tests {
                 let mut args = minimal_args();
                 args.memo_text = Some(format!("a{}b", char::from_u32(point).unwrap()));
                 assert_eq!(
-                    parse_memo(&args).unwrap_err().code(),
+                    args.payment().parse_memo().unwrap_err().code(),
                     "validation.memo_control_character",
                     "U+{point:04X}"
                 );
@@ -3915,7 +2136,7 @@ pub(crate) mod tests {
     #[test]
     fn parse_memo_none() {
         let args = minimal_args();
-        let (memo, _) = parse_memo(&args).unwrap();
+        let (memo, _) = args.payment().parse_memo().unwrap();
         assert!(matches!(memo, Memo::None));
     }
 
@@ -3923,7 +2144,7 @@ pub(crate) mod tests {
     fn parse_memo_text() {
         let mut args = minimal_args();
         args.memo_text = Some("hello".to_owned());
-        let (memo, _) = parse_memo(&args).unwrap();
+        let (memo, _) = args.payment().parse_memo().unwrap();
         assert!(matches!(memo, Memo::Text(_)));
     }
 
@@ -3931,14 +2152,14 @@ pub(crate) mod tests {
     fn parse_memo_text_too_long() {
         let mut args = minimal_args();
         args.memo_text = Some("a".repeat(29));
-        assert!(parse_memo(&args).is_err());
+        assert!(args.payment().parse_memo().is_err());
     }
 
     #[test]
     fn parse_memo_id() {
         let mut args = minimal_args();
         args.memo_id = Some(42);
-        let (memo, _) = parse_memo(&args).unwrap();
+        let (memo, _) = args.payment().parse_memo().unwrap();
         assert!(matches!(memo, Memo::Id(_)));
     }
 
@@ -4102,25 +2323,16 @@ pub(crate) mod tests {
         .build();
         profile.rpc_url = primary.uri();
         let context = NetworkContext::from_profile(&profile);
-        let (client, inputs) =
-            checked_client_and_build_inputs(&context, profile.protection_requirements(), &args)
-                .await
-                .expect("the context endpoint passes the endpoint check");
-        build_unsigned_envelope(&client, &context, &profile, &args, inputs, None)
+        let client = checked_client(&context, profile.protection_requirements())
+            .await
+            .unwrap();
+        let (asset, amount) = args.payment().parse_asset_and_amount().unwrap();
+        let inputs = args.payment().build_inputs(asset, amount).unwrap();
+        args.payment()
+            .build_unsigned_envelope(&client, &context, &profile, inputs, None)
             .await
             .expect("context endpoint builds");
-        let methods: Vec<String> = primary
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
+        let methods = crate::test_rpc::methods(&primary).await;
         assert_eq!(
             methods.first().map(String::as_str),
             Some("getNetwork"),
@@ -4151,9 +2363,17 @@ pub(crate) mod tests {
             "--build-only",
         ])
         .expect("documented issued payment form parses");
-        let (asset, amount) = parse_asset_and_amount(&args).expect("matching asset unit");
+        let (asset, amount) = args
+            .payment()
+            .parse_asset_and_amount()
+            .expect("matching asset unit");
         let context = flag_context(&args);
-        let mut builder = ClassicOpBuilder::new(SOURCE_G, 100, context.network_passphrase(), 100);
+        let mut builder = stellar_agent_network::builder::ClassicOpBuilder::new(
+            SOURCE_G,
+            100,
+            context.network_passphrase(),
+            100,
+        );
         builder.payment(DEST_G, amount, &asset).unwrap();
         let envelope = builder.build().unwrap();
         let decoded = decode_authoritative_args(&envelope, "stellar_pay_commit").unwrap();
@@ -4167,7 +2387,7 @@ pub(crate) mod tests {
         args.asset = format!("TST:{DEST_G}");
         for unit in ["XLM", "tst"] {
             args.amount = format!("100 {unit}");
-            let error = parse_asset_and_amount(&args).unwrap_err();
+            let error = args.payment().parse_asset_and_amount().unwrap_err();
             assert_eq!(error.code(), "validation.amount_malformed");
             assert_eq!(
                 error.to_string(),
@@ -4255,9 +2475,7 @@ pub(crate) mod tests {
                     args.sign_with_ledger = hardware;
                     args.secret_env = variable.map(str::to_owned);
                     args.source = Some(source.into());
-                    sign_envelope(&flag_context(&args), &args, "", profile, "enrolled")
-                        .await
-                        .map(|_| ())
+                    payment_signer(&args, profile, "enrolled").await.map(|_| ())
                 })
             },
             true,
@@ -4352,8 +2570,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let args = minimal_args();
-        let context = flag_context(&args);
+        let mut args = minimal_args();
         let resolved = ResolvedProfileName::from_flag("operator");
         let profile = staged_test_profile();
         let encoded = stellar_agent_test_support::xdr_fixtures::muxed_contract_envelope();
@@ -4366,31 +2583,16 @@ pub(crate) mod tests {
                 },
             ))
         };
+        args.sign_only = Some(encoded.clone());
         assert_eq!(
-            run_sign_only(
-                &context,
-                &args,
-                &resolved,
-                &encoded,
-                &profile,
-                ProfileOrigin::Persisted,
-                init
-            )
-            .await,
+            run_loaded(&args, &resolved, &profile, ProfileOrigin::Persisted, init).await,
             1
         );
         assert_eq!(accesses.get(), 0);
+        args.sign_only = None;
+        args.submit_only = Some(encoded);
         assert_eq!(
-            run_submit_only(
-                &context,
-                &args,
-                &resolved,
-                &encoded,
-                &profile,
-                ProfileOrigin::Persisted,
-                init
-            )
-            .await,
+            run_loaded(&args, &resolved, &profile, ProfileOrigin::Persisted, init).await,
             1
         );
         assert_eq!(accesses.get(), 0);
@@ -4650,11 +2852,7 @@ pub(crate) mod tests {
         let loaded_reader = Arc::clone(&profile_loaded);
         let init_writer = Arc::clone(&init_invoked);
 
-        // `--build-only`: reaches `run_build_only`, which resolves the
-        // profile and conditionally initialises the keyring store BEFORE
-        // `build_unsigned_envelope` is called (`--source` is not consulted
-        // until then), so the injected initialiser's error bails the run
-        // before any network build.
+        // A V1 build initializes the store before validating the source.
         let mut args = minimal_args();
         args.build_only = true;
 
@@ -4787,9 +2985,9 @@ pub(crate) mod tests {
     /// `None` — the zero-config group), so the synthesis runs in the real
     /// choke point rather than being handed in ready-made: `Noop` engine, no
     /// audit chain-root key ever seeded at its keyring coordinate.
-    /// `run_sign_only`'s gate still performs its source/destination account
+    /// The sign-only gate still performs its source/destination account
     /// fetches (mocked here), so this exercises the real gate path, not merely
-    /// the pure `dispatch_staged_pay_gate`.
+    /// the pure `dispatch_pay_gate`.
     #[tokio::test]
     #[serial_test::serial]
     async fn zero_config_synthesized_profile_sign_only_succeeds_with_unminted_audit_key() {
@@ -4859,7 +3057,7 @@ pub(crate) mod tests {
     /// [`zero_config_synthesized_profile_sign_only_succeeds_with_unminted_audit_key`],
     /// but the injected `init_keyring` itself errors — modelling a host with
     /// no platform keyring store at all (e.g. a container without a Secret
-    /// Service), not merely an unminted audit key. `init_keyring_for_origin`
+    /// Service), not merely an unminted audit key. [`init_keyring_for_origin`]
     /// warns and continues for a synthesized profile, so the quickstart signs
     /// on a host without a platform keyring.
     #[tokio::test]
@@ -4930,10 +3128,9 @@ pub(crate) mod tests {
     /// the platform keyring store cannot be initialised. It is the counterpart
     /// of the two zero-config tests above. An operator who authored a profile
     /// file is expected to have a working platform keyring, so
-    /// `init_keyring_for_origin` treats this failure as fatal regardless
-    /// of the resolved engine. `init_keyring_for_origin` returns before
-    /// the injected `--sign-only` XDR is ever decoded, so the dummy value
-    /// below is never parsed and no RPC client is constructed.
+    /// [`init_keyring_for_origin`] treats this failure as fatal regardless
+    /// of the resolved engine. Address and contract checks precede keyring
+    /// initialization, but the policy gate and account reads never run.
     #[tokio::test]
     #[serial_test::serial]
     async fn persisted_profile_sign_only_fails_when_keyring_init_fails() {
@@ -4973,13 +3170,7 @@ pub(crate) mod tests {
 
     // ── staged sign/submit-only gate tests ───────────────────────────────────
     //
-    // `dispatch_staged_pay_gate` is network- and keyring-free, so these tests
-    // exercise it directly with hand-built XDR fixtures and a hand-built
-    // `PolicyEngineV1` — the same construction convention
-    // `commands::policy_engine`'s own gate-parity tests use. `run_sign_only`
-    // and `run_submit_only` both call this SAME function with the SAME
-    // arguments (only the subsequent sign-vs-submit action differs), so
-    // exercising it once here proves both staged stages gate identically.
+    // Both staged modes pass the decoded arguments to this policy gate.
 
     use stellar_agent_core::policy::Decision;
     use stellar_agent_core::policy::v1::criteria::Criterion;
@@ -5152,10 +3343,10 @@ pub(crate) mod tests {
                 "stellar_pay_commit",
             );
             assert_eq!(
-                dispatch_staged_pay_gate(
+                dispatch_pay_gate(
                     &engine,
                     &staged_test_profile(),
-                    "stellar:testnet",
+                    "stellar_pay_commit",
                     decoded,
                     None,
                     None
@@ -5196,10 +3387,10 @@ pub(crate) mod tests {
             &xdr,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5212,7 +3403,7 @@ pub(crate) mod tests {
 
     /// An over-cap envelope denies with the cap's wire code — proving the
     /// sizing came from the ENVELOPE (the decoded amount), not any
-    /// caller-supplied args (none are passed to `dispatch_staged_pay_gate`
+    /// caller-supplied args (none are passed to `dispatch_pay_gate`
     /// at all on the `Ok` branch other than the decoded fields).
     #[test]
     #[serial_test::serial]
@@ -5230,10 +3421,10 @@ pub(crate) mod tests {
             &xdr,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5264,10 +3455,10 @@ pub(crate) mod tests {
             &xdr,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             Some(&account_view),
             None,
@@ -5295,10 +3486,10 @@ pub(crate) mod tests {
             &xdr,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             Some(&account_view),
             None,
@@ -5331,10 +3522,10 @@ pub(crate) mod tests {
             decode_result.is_err(),
             "fixture must be undecodable as a payment"
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5365,10 +3556,10 @@ pub(crate) mod tests {
             &xdr,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5402,10 +3593,10 @@ pub(crate) mod tests {
             &decodable,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5420,10 +3611,10 @@ pub(crate) mod tests {
             &undecodable,
             "stellar_pay_commit",
         );
-        let result = dispatch_staged_pay_gate(
+        let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar:testnet",
+            "stellar_pay_commit",
             decode_result,
             None,
             None,
@@ -5434,20 +3625,28 @@ pub(crate) mod tests {
         );
     }
 
-    async fn enrolled_signing_case(pin: EnrolledPin) {
+    fn counted_ledger() -> (
+        crate::common::signer_ceremony::LedgerSignerFactoryGuard,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    ) {
         use crate::common::signer_ceremony::{
             set_ledger_signer_factory, test_fixtures::enrolled_test_ledger_factory,
         };
 
-        let g = enrolled_test_g();
-        let profile = enrolled_mainnet_profile(pin);
         let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let observed = calls.clone();
         let base = enrolled_test_ledger_factory();
-        let _ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
+        let ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
             observed.set(observed.get() + 1);
             base(idx, src)
         }));
+        (ledger, calls)
+    }
+
+    async fn enrolled_signing_case(pin: EnrolledPin) {
+        let g = enrolled_test_g();
+        let profile = enrolled_mainnet_profile(pin);
+        let (_ledger, calls) = counted_ledger();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(PayBuildRpcResponder::new(
@@ -5467,8 +3666,16 @@ pub(crate) mod tests {
         let built = build_with_client(&context, &profile, &args)
             .await
             .expect("build against mock");
-        let result =
-            sign_envelope(&context, &args, &built.envelope_xdr, &profile, "enrolled").await;
+        let result = async {
+            let (signer, _) = payment_signer(&args, &profile, "enrolled").await?;
+            stellar_agent_network::signing::envelope_signing::attach_signature(
+                &built.envelope_xdr,
+                signer.as_ref(),
+                context.network_passphrase(),
+            )
+            .await
+        }
+        .await;
         assert_eq!(
             calls.get(),
             usize::from(matches!(pin, EnrolledPin::Derived))
@@ -5508,10 +3715,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn signer_key_mismatch_names_source() {
-        use crate::common::signer_ceremony::{
-            set_ledger_signer_factory, signer_resolutions_on_this_thread,
-            test_fixtures::enrolled_test_ledger_factory,
-        };
+        use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 
         let resolutions = signer_resolutions_on_this_thread();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5519,13 +3723,7 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let g = enrolled_test_g();
         let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let observed = calls.clone();
-        let base = enrolled_test_ledger_factory();
-        let _ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
-            observed.set(observed.get() + 1);
-            base(idx, src)
-        }));
+        let (_ledger, calls) = counted_ledger();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(PayBuildRpcResponder::new(
@@ -5546,8 +3744,16 @@ pub(crate) mod tests {
             .await
             .expect("build against mock");
         args.source = Some(DEST_G.into());
-        let result =
-            sign_envelope(&context, &args, &built.envelope_xdr, &profile, "enrolled").await;
+        let result = async {
+            let (signer, _) = payment_signer(&args, &profile, "enrolled").await?;
+            stellar_agent_network::signing::envelope_signing::attach_signature(
+                &built.envelope_xdr,
+                signer.as_ref(),
+                context.network_passphrase(),
+            )
+            .await
+        }
+        .await;
         let err = result.expect_err("a source outside the enrolled evidence must be refused");
         assert_eq!(signer_resolutions_on_this_thread(), resolutions);
         assert_eq!(calls.get(), 0);
@@ -5778,6 +3984,27 @@ pub(crate) mod tests {
         });
     }
 
+    async fn evaluate_staged_pay_policy(
+        context: &NetworkContext,
+        args: &PayArgs,
+        xdr: &str,
+        profile: &Profile,
+        name: &str,
+    ) -> Result<(), i32> {
+        let result = async {
+            let loaded = load_policy_engine("pay", &profile.policy.engine, profile, name)
+                .map_err(Envelope::from)?;
+            args.session(context, profile, name, ProfileOrigin::Persisted)
+                .supplied(&loaded, None, xdr, dispatch_pay_gate)
+                .await
+        }
+        .await;
+        result.map(|_| ()).map_err(|error| {
+            print_error(&payment_error(error), args.output);
+            1
+        })
+    }
+
     /// An unsigned payment envelope from `signer`, built against an endpoint
     /// of its own so the endpoint under test sees only the stage's requests.
     async fn unsigned_payment_from(signer: &EnvSigner) -> String {
@@ -5794,7 +4021,60 @@ pub(crate) mod tests {
         .expect("fixture build")
         .envelope_xdr
     }
+    /// The base64 ledger keys of every `getLedgerEntries` `server` received.
+    async fn requested_keys(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter(|body| body["method"] == "getLedgerEntries")
+            .flat_map(|body| {
+                body["params"]["keys"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|k| k.as_str().map(str::to_owned))
+            })
+            .collect()
+    }
 
+    async fn assert_payment_reads(
+        server: &MockServer,
+        source: &str,
+        destination: &str,
+        built: bool,
+        auto: bool,
+        submits: bool,
+    ) {
+        use crate::test_rpc::{account_key, memo_required_xdr};
+        let mut methods = vec!["getNetwork", "getHealth", "getLedgers"];
+        if auto {
+            methods.push("getFeeStats");
+        }
+        methods.extend(["getLedgerEntries"; 3]);
+        let mut keys = vec![
+            account_key(source),
+            account_key(destination),
+            memo_required_xdr(destination).0,
+        ];
+        if built {
+            keys.swap(1, 2);
+        }
+        if submits {
+            methods.extend([
+                "getNetwork",
+                "getLedgerEntries",
+                "sendTransaction",
+                "getTransaction",
+            ]);
+            keys.push(account_key(source));
+        }
+        assert_eq!(crate::test_rpc::methods(server).await, methods);
+        assert_eq!(requested_keys(server).await, keys);
+    }
     /// The full pipeline builds one client: the endpoint check is its first
     /// request, and the build reads and the send go through it. The submit
     /// layer checks it again before the send, so two `getNetwork` requests.
@@ -5816,16 +4096,9 @@ pub(crate) mod tests {
                 || Ok(()),
             ))
             .await;
-            let methods = crate::test_rpc::methods(&server).await;
-
-            assert_eq!(code, 0, "fee {fee:?}: {methods:?}");
+            assert_eq!(code, 0, "fee {fee:?}");
             assert_eq!(built, 1, "fee {fee:?}: one client reads and sends");
-            assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
-            assert_eq!(crate::test_rpc::network_checks(&methods), 2, "{methods:?}");
-            assert!(
-                methods.iter().any(|m| m == "sendTransaction"),
-                "{methods:?}"
-            );
+            assert_payment_reads(&server, &signer.g, DEST_G, true, fee.is_some(), true).await;
         }
     }
 
@@ -5850,12 +4123,9 @@ pub(crate) mod tests {
                 || Ok(()),
             ))
             .await;
-            let methods = crate::test_rpc::methods(&server).await;
-
-            assert_eq!(code, 0, "fee {fee:?}: {methods:?}");
+            assert_eq!(code, 0, "fee {fee:?}");
             assert_eq!(built, 1, "fee {fee:?}");
-            assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
-            assert_eq!(crate::test_rpc::network_checks(&methods), 1, "{methods:?}");
+            assert_payment_reads(&server, &signer.g, DEST_G, true, fee.is_some(), false).await;
         }
     }
 
@@ -5879,12 +4149,9 @@ pub(crate) mod tests {
             || Ok(()),
         ))
         .await;
-        let methods = crate::test_rpc::methods(&server).await;
-
-        assert_eq!(code, 0, "{methods:?}");
+        assert_eq!(code, 0);
         assert_eq!(built, 1);
-        assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
-        assert_eq!(crate::test_rpc::network_checks(&methods), 1, "{methods:?}");
+        assert_payment_reads(&server, &signer.g, DEST_G, false, false, false).await;
     }
 
     /// `--sign-only` with an envelope the decoder cannot classify signs it
@@ -6104,16 +4371,17 @@ pub(crate) mod tests {
             || Ok(()),
         ))
         .await;
-        let methods = crate::test_rpc::methods(&server).await;
-
-        assert_eq!(code, 0, "{methods:?}");
+        assert_eq!(code, 0);
         assert_eq!(built, 1, "one client reads and sends");
-        assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
-        assert_eq!(crate::test_rpc::network_checks(&methods), 2, "{methods:?}");
-        assert!(
-            methods.iter().any(|m| m == "sendTransaction"),
-            "{methods:?}"
-        );
+        assert_payment_reads(
+            &server,
+            envelope.source(),
+            envelope.destination(),
+            false,
+            false,
+            true,
+        )
+        .await;
     }
 
     // ── Cross-check witness of the full pipeline ──────────────────────────────
@@ -6260,6 +4528,126 @@ pub(crate) mod tests {
             let pending = audit_rows(&profile, "value_action_pending");
             assert_eq!(pending.len(), 1);
             assert!(pending[0].get("witness").is_none(), "{}", pending[0]);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn changed_policy_before_record_refuses_full_and_submit_without_reserving() {
+            use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
+            let _isolation = zero_config();
+            let (_ledger, calls) = counted_ledger();
+            let source = enrolled_test_g();
+            let mut args = minimal_args();
+            args.source = Some(source.clone());
+            args.destination = DEST_G.into();
+            let mut signed = None;
+            for (name, changed, submit) in [
+                ("ledger-payment", false, false),
+                ("changed-payment", true, false),
+                ("changed-submit", true, true),
+            ] {
+                args.sign_with_ledger = !submit;
+                if submit {
+                    args.submit_only = signed.take();
+                }
+                let tool = if submit {
+                    "stellar_pay_commit"
+                } else {
+                    "stellar_pay"
+                };
+                let primary = ClassicRpc::testnet(&[&source, DEST_G]).serve().await;
+                let audit = tempfile::tempdir().unwrap();
+                let mut profile = witness_profile(name, &primary.uri(), None, audit.path());
+                profile.policy.engine = PolicyEngineKind::V1;
+                let body = format!(
+                    "version = 2\nsequence = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{tool = \"{tool}\", chain = \"*\"}}\ncriteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 2 }}]\ndecision = \"allow\"\n"
+                );
+                let context = NetworkContext::from_profile(&profile);
+                if changed {
+                    // Audit acquisition falls between the decision and record on both paths.
+                    let (path, _) = crate::test_rpc::install_signed_policy(
+                        &profile,
+                        name,
+                        &body.replace("sequence = 1", "sequence = 2"),
+                    );
+                    let replacement = path.with_extension("next");
+                    std::fs::rename(&path, &replacement).unwrap();
+                    let key = &profile.audit_log_hash_chain_key_id;
+                    install_with_read_hooks(vec![ReadHook::new(
+                        &key.service,
+                        &key.account,
+                        Arc::new(move || {
+                            if replacement.exists() {
+                                std::fs::rename(&replacement, &path).unwrap();
+                            }
+                        }),
+                    )])
+                    .unwrap();
+                    stellar_agent_network::keyring::rotate_keyring_secret_32(
+                        &key.service,
+                        &key.account,
+                    )
+                    .unwrap();
+                }
+                crate::test_rpc::install_signed_policy(&profile, name, &body);
+                if changed {
+                    let before = calls.get();
+                    let code = run_admitted(
+                        &args,
+                        &ResolvedProfileName::from_flag(name),
+                        &profile,
+                        ProfileOrigin::Persisted,
+                        &context,
+                        || Ok(()),
+                    )
+                    .await;
+                    let response = last_rendered();
+                    assert_eq!(code, 1, "{response}");
+                    let refusal = &response["error"];
+                    assert_eq!(
+                        refusal["code"], "submission.record_unavailable",
+                        "{response}"
+                    );
+                    assert!(
+                        refusal["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("the signed policy changed after pay evaluated it")
+                    );
+                    assert_eq!(calls.get() - before, usize::from(!submit));
+                    assert!(!sent(&primary).await);
+                    assert!(audit_rows(&profile, "value_action_pending").is_empty());
+                    assert!(
+                        stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
+                            name
+                        )
+                        .pending_reservations(&profile)
+                        .unwrap()
+                        .is_empty()
+                    );
+                } else {
+                    let result = args
+                        .session(&context, &profile, name, ProfileOrigin::Persisted)
+                        .run(
+                            &args.payment(),
+                            || Ok(()),
+                            || load_policy_engine("pay", &profile.policy.engine, &profile, name),
+                            dispatch_pay_gate,
+                            async || payment_signer(&args, &profile, name).await,
+                            async || panic!("standard testnet requested checked execution"),
+                        )
+                        .await
+                        .map_err(payment_error)
+                        .unwrap()
+                        .continue_value()
+                        .unwrap();
+                    signed = Some(result.envelope_xdr);
+                    assert_eq!(
+                        result.submitted.unwrap().signer_kind,
+                        Some(SubmissionSignerKind::Hardware)
+                    );
+                }
+            }
         }
 
         #[tokio::test]
@@ -6696,26 +5084,6 @@ pub(crate) mod tests {
             args.secret_env = None;
             args.submit_only = Some(xdr);
             run_stage(&args, profile).await
-        }
-
-        /// The base64 ledger keys of every `getLedgerEntries` `server` received.
-        async fn requested_keys(server: &MockServer) -> Vec<String> {
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
-                .filter(|body| body["method"] == "getLedgerEntries")
-                .flat_map(|body| {
-                    body["params"]["keys"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|k| k.as_str().map(str::to_owned))
-                })
-                .collect()
         }
 
         // ── --sign-only ──
@@ -7340,7 +5708,6 @@ pub(crate) mod tests {
         drop(lock);
         crate::common::render::take_rendered_for_test();
         let result = evaluate_staged_pay_policy(
-            None,
             &NetworkContext::from_profile(&profile),
             &minimal_args(),
             "unused",
@@ -7424,26 +5791,6 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(sends.len(), 1, "one send");
             payment_of(sends[0]["params"]["transaction"].as_str().unwrap())
-        }
-
-        /// Every ledger key `server` was asked to read.
-        async fn read_keys(server: &MockServer) -> Vec<String> {
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
-                .filter(|body| body["method"] == "getLedgerEntries")
-                .flat_map(|body| {
-                    body["params"]["keys"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|k| k.as_str().map(str::to_owned))
-                })
-                .collect()
         }
 
         /// A primary and an oracle that both report the signer, the
@@ -7558,7 +5905,7 @@ pub(crate) mod tests {
                     let full = run_stage(&full, &profile).await;
                     assert_passed(&full, &label);
                     assert_eq!(sent_payment(&primary).await.destination, emitted, "{label}");
-                    assert!(read_keys(&oracle).await.contains(&account_key(&base)));
+                    assert!(requested_keys(&oracle).await.contains(&account_key(&base)));
 
                     // Sign-only signs the built bytes; submit-only sends them.
                     let (primary, oracle) = endpoints(&signer, Some(&base)).await;
@@ -7572,7 +5919,7 @@ pub(crate) mod tests {
                         .unwrap()
                         .to_owned();
                     assert_eq!(payment_of(&signed_xdr).destination, emitted, "{label}");
-                    assert!(read_keys(&oracle).await.contains(&account_key(&base)));
+                    assert!(requested_keys(&oracle).await.contains(&account_key(&base)));
 
                     let (primary, oracle) = endpoints(&signer, Some(&base)).await;
                     let profile = witnessing(&once, &primary, &oracle, &audit);
@@ -7691,7 +6038,7 @@ pub(crate) mod tests {
                     let run = run_stage(&args, &profile).await;
                     assert_passed(&run, &format!("{destination} exists={exists}"));
                     for server in [&primary, &oracle] {
-                        assert!(read_keys(server).await.contains(&account_key(&base)));
+                        assert!(requested_keys(server).await.contains(&account_key(&base)));
                     }
                 }
                 let (primary, oracle) = endpoints(&signer, Some(&base)).await;
@@ -7727,7 +6074,7 @@ pub(crate) mod tests {
                 assert_passed(&run, &destination);
                 for server in [&primary, &oracle] {
                     assert!(
-                        !read_keys(server).await.contains(&data_key),
+                        !requested_keys(server).await.contains(&data_key),
                         "{destination}"
                     );
                 }
@@ -8001,7 +6348,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     guidance,
                     vec![format!(
-                        "Primary endpoint reported SUCCESS for {tx_hash}. The mainnet receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+                        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
                     )],
                     "{label}: CLI must emit primary-observation guidance naming tx status"
                 );
@@ -9973,7 +8320,7 @@ pub(crate) mod tests {
             .await;
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
             );
             let all: Vec<_> = capture
                 .seen()
@@ -10048,7 +8395,7 @@ pub(crate) mod tests {
             assert_eq!(run.code(), "network.mainnet_authorization_refused");
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
             );
             assert_eq!(signer_resolutions_on_this_thread(), before);
             assert!(fixture.sent_envelopes().await.is_empty());
@@ -10194,7 +8541,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 run_expired.message(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
             );
             assert!(calls.lock().unwrap().is_empty());
             capture.assert_cleanup_warning("not_open", "SignRefused");
@@ -10307,7 +8654,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
             );
             capture.assert_cleanup_warning("not_open", "SignRefused");
             assert_claim_keeps_spend(&fixture, "expired");
@@ -10351,7 +8698,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 run.message(),
-                "the mainnet write was refused; the submission was refused after signing and \
+                "the protected write was refused; the submission was refused after signing and \
                  nothing was sent"
             );
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
@@ -10912,9 +9259,10 @@ pub(crate) mod tests {
 
         /// Consumed record: a receipt mark that fails or a send refused after
         /// the consume finds the record used; the helper logs that once and the
-        /// submit's code stays. The failed mark sent nothing, so its answer
-        /// carries no details.
+        /// submit's code stays. A failed mark identifies the envelope by hash
+        /// without claiming an unknown outcome.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_refused_send_after_the_consume_keeps_the_submit_code() {
             let fixture = Spec::new("mainnet-pay-consumed")
@@ -10932,7 +9280,18 @@ pub(crate) mod tests {
             assert!(run.code().starts_with("submission."), "{}", run.envelope);
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
 
-            let fixture = Spec::new("mainnet-pay-mark-failed").build().await;
+            use crate::commands::tx::receipt::{self, ClearArgs, ReceiptArgs, ReceiptSubcommand};
+            use stellar_agent_core::profile::receipt::ReceiptStore;
+            let rpc = accounts().with_script(|method, _, _| {
+                (method == "getTransaction")
+                    .then(|| json!({"status":"NOT_FOUND","latestLedger":1006,"oldestLedger":1}))
+            });
+            let fixture = Spec::new("mainnet-pay-mark-failed")
+                .primary(rpc.clone())
+                .oracle(rpc)
+                .build()
+                .await;
+            let clock = PinnedClock::new(now());
             let (capture, _guard) = WarningCapture::capture(None);
             let run = {
                 let _failed_mark = stellar_agent_test_support::AtomicBoolGuard::set(
@@ -10947,12 +9306,46 @@ pub(crate) mod tests {
                 run.envelope
             );
             assert!(
-                run.envelope["error"].get("details").is_none(),
-                "{}",
-                run.envelope
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nothing was sent")
             );
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
             assert!(fixture.sent_envelopes().await.is_empty());
+            let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            let [held] = receipts.as_slice() else {
+                panic!("expected one retained receipt")
+            };
+            assert!(!held.submitted);
+            assert_eq!(
+                run.envelope["error"]["details"]["envelope_hash"],
+                held.envelope_hash
+            );
+            clock.hand.set((held.max_time + 1) * 1000);
+            let code = receipt::run(&ReceiptArgs {
+                subcommand: ReceiptSubcommand::Clear(ClearArgs {
+                    envelope_hash: held.envelope_hash.clone(),
+                    profile: Some(fixture.name.to_owned()),
+                    acknowledge: true,
+                    acknowledge_unbounded: false,
+                    output: stellar_agent_core::envelope::OutputFormat::Json,
+                }),
+            })
+            .await;
+            assert_eq!(code, 0, "{}", last_rendered());
+            assert_eq!(
+                fixture.window_body()["operations"]["records"][0]["state"],
+                "cancelled"
+            );
+            let release = &fixture.authorization_records()[0]["native_release"];
+            assert_eq!(release["class"], "unknown");
+            assert_eq!(release["bound"]["close_time"], held.max_time * 1000);
+            assert_eq!(
+                fixture.pending_reservations(),
+                1,
+                "bounded spending keeps its horizon"
+            );
         }
 
         /// Tombstone and holds: a send the primary refuses is a claim no
@@ -12041,7 +10434,7 @@ pub(crate) mod tests {
                 .as_str()
                 .unwrap_or_else(|| panic!("{}", run.envelope));
             assert_eq!(
-                i64::from(envelope_total_fee(xdr).unwrap()),
+                i64::from(crate::commands::policy_engine::envelope_total_fee(xdr).unwrap()),
                 ENVELOPE_FEE,
                 "the returned envelope carries the fee the margin leaves room for"
             );
@@ -12213,7 +10606,6 @@ pub(crate) mod tests {
                 crate::common::render::take_rendered_for_test();
                 if staged {
                     let result = evaluate_staged_pay_policy(
-                        None,
                         &NetworkContext::from_profile(&profile),
                         &args,
                         &pay_envelope_b64(10_000_000),
@@ -12270,7 +10662,6 @@ pub(crate) mod tests {
         let args = minimal_args();
         crate::common::render::take_rendered_for_test();
         let result = evaluate_staged_pay_policy(
-            None,
             &NetworkContext::from_profile(&profile),
             &args,
             &pay_envelope_b64(10_000_000),
@@ -12444,7 +10835,6 @@ pub(crate) mod tests {
                 }
                 crate::common::render::take_rendered_for_test();
                 let staged = evaluate_staged_pay_policy(
-                    None,
                     &NetworkContext::from_profile(&profile),
                     &args,
                     &pay_envelope_b64(10_000_000),
@@ -12553,7 +10943,6 @@ pub(crate) mod tests {
         args.rpc_url = Some(primary.uri());
         crate::common::render::take_rendered_for_test();
         let result = evaluate_staged_pay_policy(
-            None,
             &NetworkContext::from_profile(&profile),
             &args,
             &pay_envelope_b64(10_000_000),

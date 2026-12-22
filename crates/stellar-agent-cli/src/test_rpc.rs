@@ -296,7 +296,6 @@ impl ClassicRpc {
 
     /// Answers the next `prompt` requests of `rpc_method` at once and every
     /// later one after `delay`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn stall_after(&self, rpc_method: &str, prompt: usize, delay: std::time::Duration) {
         let asked = self
             .counts

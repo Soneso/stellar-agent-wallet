@@ -627,7 +627,8 @@ async fn a_timeout_reports_the_local_hash_and_leaves_the_record_standing() {
     .expect("submission must finish within the outer timeout bound")
     .expect_err("a submission that never confirms must report a timeout");
 
-    match &err {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
             assert_eq!(
                 tx_hash,
@@ -638,9 +639,11 @@ async fn a_timeout_reports_the_local_hash_and_leaves_the_record_standing() {
         other => panic!("expected submission.tx_timeout; got {other:?}"),
     }
     assert!(
-        err.message().ends_with(
+        err.inner().message().ends_with(
             "; its outcome is unknown: settle it by its transaction hash and do not resubmit"
-        ),
+        ) && err
+            .message()
+            .ends_with(&stellar_agent_core::error::signed_retry(None)),
         "the deadline exit names the recovery: {}",
         err.message()
     );
@@ -694,7 +697,8 @@ async fn a_hash_mismatch_reports_both_hashes_and_leaves_the_record_standing() {
     .await
     .expect_err("a hash that describes something else must be reported");
 
-    match &err {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Submission(SubmissionError::HashMismatch { local, server }) => {
             assert_eq!(local, envelope.tx_hash_hex());
             assert_eq!(server, &"9".repeat(64));
@@ -1244,7 +1248,8 @@ async fn an_unexpected_poll_status_reports_the_timeout_shape() {
         "submission.tx_timeout",
         "the outcome is unknown, and the caller is told which transaction to ask about: {err:?}"
     );
-    match &err {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
             assert_eq!(tx_hash, envelope.tx_hash_hex());
         }
@@ -2535,7 +2540,8 @@ async fn assert_timeout_at_the_deadline(
         elapsed < TIMEOUT_DEADLINE + DEADLINE_MARGIN,
         "the timeout is reported at its {TIMEOUT_DEADLINE:?} deadline; elapsed {elapsed:?}"
     );
-    match &err {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
             assert_eq!(tx_hash, envelope.tx_hash_hex());
         }

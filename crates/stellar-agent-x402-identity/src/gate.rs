@@ -592,6 +592,7 @@ fn sep10_client(network_passphrase: &str) -> Result<Sep10Client, IdentityError> 
     Sep10Client::new(network_passphrase).map_err(|e| {
         warn!("x402-identity: Sep10Client::new failed: {e}");
         IdentityError::Sep10AuthFailed {
+            posted: false,
             reason: quote_server_text(&e.to_string()),
         }
     })
@@ -603,6 +604,7 @@ fn sep10_client_for_test(network_passphrase: &str) -> Result<Sep10Client, Identi
     Sep10Client::new_for_unit_test(network_passphrase).map_err(|e| {
         warn!("x402-identity[test]: Sep10Client::new_for_unit_test failed: {e}");
         IdentityError::Sep10AuthFailed {
+            posted: false,
             reason: quote_server_text(&e.to_string()),
         }
     })
@@ -857,8 +859,13 @@ fn sep10_identity_error(
                 home_domain = %home_domain,
                 "x402-identity: SEP-10 auth failed",
             );
+            let (source, posted) = match other {
+                Sep10Error::ChallengePosted(inner) => (inner.as_ref(), true),
+                other => (other, false),
+            };
             IdentityError::Sep10AuthFailed {
-                reason: sep10_failure_reason(other, web_auth_endpoint),
+                posted,
+                reason: sep10_failure_reason(source, web_auth_endpoint),
             }
         }
     }
@@ -1308,7 +1315,7 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                IdentityError::Sep10AuthFailed { reason }
+                IdentityError::Sep10AuthFailed { reason, .. }
                     if reason.ends_with("(authority: auth.example.com)")
             ),
             "{failed:?}"

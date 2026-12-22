@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::profile::Profile;
+use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 use stellar_xdr::{
     AccountId, AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
     ClaimableBalanceId, CreateAccountOp, Hash, Limits, Memo, MuxedAccount, Operation,
@@ -34,7 +35,7 @@ use stellar_xdr::{
 use crate::server::WalletServer;
 use crate::tools::common::{AllowAllPolicyEngine, assert_mainnet_write_forbidden};
 
-const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+pub(crate) const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
 /// Arms read hooks before construction; callers reset the counter after startup.
 pub(crate) fn entry_read_hooks(profile: &Profile) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -553,10 +554,16 @@ fn payment_envelope() -> String {
 /// Structurally valid requests shared by the selected-startup regression.
 pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json::Value)> {
     use serde_json::json;
+    let usdc_issuer = if chain == "stellar:mainnet" {
+        USDC_MAINNET_ISSUER
+    } else {
+        USDC_TESTNET_ISSUER
+    };
     let pay = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "amount": "10 XLM", "asset": "native"});
     let create = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "starting_balance": "1 XLM"});
     let claim = json!({"chain_id": chain, "source_account": SOURCE_G, "balance_id": format!("00000000{}", "07".repeat(32))});
-    let trust = json!({"chain_id": chain, "from": SOURCE_G, "asset": format!("USDC:{DEST_G}")});
+    let trust =
+        json!({"chain_id": chain, "from": SOURCE_G, "asset": format!("USDC:{usdc_issuer}")});
     let commit = |mut args: serde_json::Value, xdr: String| {
         args["nonce"] = json!("dGVzdA");
         args["expires_at_unix_ms"] = json!(u64::MAX);
@@ -601,7 +608,7 @@ pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json:
                     line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
                         asset_code: AssetCode4(*b"USDC"),
                         issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g_bytes(
-                            DEST_G,
+                            usdc_issuer,
                         )))),
                     }),
                     limit: i64::MAX,
@@ -636,6 +643,153 @@ pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json:
     cases.extend([
         ("stellar_x402_create_payment", json!({"chain_id": chain, "payment_required": required, "business_id": "startup"})),
         ("stellar_x402_authenticated_payment", json!({"chain_id": chain, "payment_required": required, "business_id": "startup", "home_domain": "merchant.example.invalid"})),
+    ]);
+    cases
+}
+
+/// The trustline cases name the pinned issuer of their own chain: every test
+/// that sends the mainnet cases refuses before the denomination check.
+#[test]
+fn startup_trustline_cases_name_the_issuer_of_their_chain() {
+    for (chain, issuer) in [
+        ("stellar:mainnet", USDC_MAINNET_ISSUER),
+        ("stellar:testnet", USDC_TESTNET_ISSUER),
+    ] {
+        let cases = startup_write_cases(chain);
+        let args = |name: &str| &cases.iter().find(|(tool, _)| *tool == name).unwrap().1;
+        assert_eq!(
+            args("stellar_trustline")["asset"],
+            format!("USDC:{issuer}"),
+            "{chain}"
+        );
+        let xdr = args("stellar_trustline_commit")["envelope_xdr"]
+            .as_str()
+            .unwrap();
+        let commit = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            xdr,
+            "stellar_trustline_commit",
+        )
+        .unwrap();
+        assert_eq!(commit["asset_issuer"], issuer, "{chain}");
+    }
+}
+
+/// [`startup_write_cases`] on testnet with a valid request of every other tool
+/// and routed action the write latch covers, for a server that serves `profile`.
+/// `anchor` is the transfer server of the SEP-24 request.
+pub(crate) fn latched_write_cases(
+    profile: &str,
+    anchor: &str,
+) -> Vec<(&'static str, serde_json::Value)> {
+    use crate::tools::{dex_trade, mpp, sep43_effects, vault};
+    use serde_json::json;
+    const CHAIN: &str = "stellar:testnet";
+    let mut cases = startup_write_cases(CHAIN);
+    for (tool, args) in &mut cases {
+        if [
+            "stellar_claim",
+            "stellar_create_account",
+            "stellar_trustline",
+        ]
+        .iter()
+        .any(|entry| tool.starts_with(entry))
+        {
+            // A protected profile requires it.
+            args["business_id"] = json!("latched");
+        }
+    }
+    let [claim, rule_commit, transaction] = [
+        "stellar_claim",
+        "stellar_rule_create_commit",
+        "stellar_sep43_sign_and_submit_transaction",
+    ]
+    .map(|name| {
+        let (_, args) = cases.iter().find(|(tool, _)| *tool == name).unwrap();
+        args.clone()
+    });
+    let message = json!({"chain_id": CHAIN, "message": "hello"});
+    let proposal = json!({
+        "chain_id": CHAIN,
+        "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        "context": "default", "name": "operator-rule",
+        "signers": [{"kind": "delegated", "address": "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"}],
+        "policies": [], "auth_rule_ids": [0]
+    });
+    for (action, args) in [
+        ("stellar_claim", claim),
+        ("stellar_rule_create", proposal.clone()),
+        ("stellar_rule_create_commit", rule_commit),
+    ] {
+        cases.push((
+            "stellar_toolset_invoke",
+            json!({"toolset": "fixture", "action": action, "chain_id": CHAIN, "args": args}),
+        ));
+    }
+    cases.extend([
+        ("stellar_rule_create", proposal),
+        ("stellar_sep43_sign_message", message.clone()),
+        ("stellar_sep53_sign_message", message),
+        ("stellar_sep43_sign_transaction", transaction),
+        (
+            "stellar_sep43_sign_auth_entry",
+            json!({
+                "chain_id": CHAIN,
+                "auth_entry_xdr": sep43_effects::tests::auth_preimage(
+                    sep43_effects::tests::create_contract(),
+                ),
+            }),
+        ),
+        (
+            "stellar_dex_trade",
+            dex_trade::secondary_rule_tests::trade_json(CHAIN, None),
+        ),
+        (
+            "stellar_defindex_vault_deposit",
+            vault::secondary_rule_tests::deposit_json(CHAIN, None),
+        ),
+        (
+            "stellar_defindex_vault_withdraw",
+            vault::secondary_rule_tests::withdraw_json(CHAIN, None),
+        ),
+        (
+            "stellar_mpp_charge_prepare",
+            json!({"profile": profile, "challenge": mpp::tests::challenge(SOURCE_G)}),
+        ),
+        (
+            "stellar_mpp_charge_commit",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID, "nonce": "dGVzdA",
+                "expires_at_unix_ms": u64::MAX,
+            }),
+        ),
+        (
+            "stellar_mpp_record_receipt",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID,
+                "receipt": mpp::tests::parseable_receipt(),
+            }),
+        ),
+        (
+            "stellar_mpp_reconcile_transaction",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID, "transaction_hash": "b".repeat(64),
+            }),
+        ),
+        (
+            "stellar_friendbot",
+            json!({"chain_id": CHAIN, "account_id": SOURCE_G}),
+        ),
+        (
+            "stellar_sep24_interactive_url",
+            json!({
+                "chain_id": CHAIN, "transfer_server_sep0024": anchor,
+                "operation": "deposit", "asset_code": "USDC", "jwt": "fixture",
+            }),
+        ),
+        (
+            "stellar_transaction_status",
+            json!({"chain_id": CHAIN, "tx_hash": "b".repeat(64)}),
+        ),
     ]);
     cases
 }

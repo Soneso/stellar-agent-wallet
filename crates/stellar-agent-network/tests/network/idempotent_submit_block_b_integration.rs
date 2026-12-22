@@ -888,8 +888,12 @@ async fn winner_path_failed_with_decodable_xdr_finalises_failed_code() {
     );
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr);
     assert!(
-        matches!(err, WE::Ledger(LedgerError::InsufficientBalance { .. })),
+        matches!(
+            err.inner(),
+            WE::Ledger(LedgerError::InsufficientBalance { .. })
+        ),
         "FAILED+Underfunded must return WalletError::Ledger::InsufficientBalance; got: {err:?}"
     );
     assert_eq!(err.code(), "ledger.insufficient_balance");
@@ -1643,9 +1647,10 @@ async fn failed_arm_records_real_typed_code_not_op_failed() {
 
     // Must be WalletError::Ledger (InsufficientBalance), NOT RpcUnreachable.
     use stellar_agent_core::error::{LedgerError, WalletError};
+    super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Ledger(LedgerError::InsufficientBalance { .. })
         ),
         "FAILED getTransaction (txInsufficientBalance) must return \

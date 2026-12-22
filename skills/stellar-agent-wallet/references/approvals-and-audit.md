@@ -173,10 +173,10 @@ Expired tombstones without that evidence use `policy.approval_required`.
 On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
-Authorization consumption followed by a pre-send recording failure consumes
-the durable approval record and ends the operation unsent. A retry under the
-same `business_id` returns that stored outcome; a retry under another
-`business_id` refuses with `policy.approval_required`.
+If recording fails after authorization consumption, the wallet keeps the
+receipt and reports an unknown outcome. The same `business_id` returns the
+stored outcome. Reusing the approval under another `business_id` returns
+`policy.approval_consumed`. Check the receipt before retrying.
 After authorization refusal, obtain fresh preparation and approval. Unknown
 submission outcomes require reconciliation. Restart MCP after enablement or
 policy signing; a stale binding requires restart.

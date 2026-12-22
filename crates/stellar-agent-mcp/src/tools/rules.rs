@@ -203,10 +203,20 @@ fn profile_audit_writer(
     }
 }
 
-/// Maps an [`SaError`] to a business-error result (`is_error = true`) through
-/// `business_error_result`, carrying the error's wire code and its message.
+/// Keeps the smart account's wire code and public recovery identifiers.
 pub(super) fn sa_error_result(err: &SaError) -> CallToolResult {
-    crate::tools::common::business_error_result(err.wire_code(), err.to_string())
+    use stellar_agent_core::Envelope;
+    let message = err.inner().to_string();
+    let envelope = match err.inner() {
+        SaError::SubmissionUnresolved {
+            envelope_hash: Some(hash),
+            ..
+        } => {
+            Envelope::err_raw_with_details(err.wire_code(), message, json!({"envelope_hash":hash}))
+        }
+        _ => Envelope::err_raw(err.wire_code(), message),
+    };
+    super::common::envelope_error_result(&envelope.after_signed_request(err.signed_request()))
 }
 
 impl WalletServer {

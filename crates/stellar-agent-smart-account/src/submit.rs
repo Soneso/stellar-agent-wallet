@@ -612,6 +612,29 @@ pub struct SubmitInvokeResult {
     /// Sourced from `SubmissionResult.ledger`. Used by `submit_multicall_bundle`
     /// to populate `MulticallResult.ledger`.
     pub ledger: u32,
+
+    /// Identifiers for a failure while verifying the confirmed result.
+    pub request: stellar_agent_core::error::SignedRequest,
+}
+
+impl SubmitInvokeResult {
+    /// Retain this confirmation unless a later step already sent its own request.
+    pub(crate) fn confirmed_error(&self, error: SaError) -> SaError {
+        match error {
+            SaError::AfterSignedRequest(..) => error,
+            _ => SaError::AfterSignedRequest(Box::new(error), self.request.clone()),
+        }
+    }
+}
+
+pub(crate) fn signed_envelope_request(
+    ledger: u32,
+    signed_xdr: &str,
+) -> stellar_agent_core::error::SignedRequest {
+    stellar_agent_core::error::SignedRequest {
+        ledger: Some(ledger),
+        envelope_hash: Some(stellar_agent_network::envelope_hash_hex(signed_xdr)),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1147,6 +1170,7 @@ pub async fn submit_signed_invoke(
         &sim_envelope,
         pre_submit_budget,
         "simulate_initial",
+        None,
         simulate_failure,
     )
     .await?;
@@ -1172,6 +1196,7 @@ pub async fn submit_signed_invoke(
             &sim_envelope,
             pre_submit_budget,
             "simulate_recovery",
+            None,
             simulate_failure,
         )
         .await?;
@@ -1615,6 +1640,7 @@ pub async fn submit_signed_invoke(
         .await
         .map_err(|error| map_admission_error(&error, args.op_label))?;
     let gate = SigningGate::new(proof);
+    let mut sent = false;
     let signing_result = async {
         ledger_bound.ensure_fresh(pre_submit_budget)?;
         let auth_entries = match signing_plan {
@@ -1707,6 +1733,7 @@ pub async fn submit_signed_invoke(
             function_name.clone(),
             invoke_args_vecm.clone(),
             auth_entries.clone(),
+            &mut sent,
             &source_pubkey_strkey,
             args.network_passphrase,
             pre_submit_budget,
@@ -1766,7 +1793,11 @@ pub async fn submit_signed_invoke(
         Ok(value) => value,
         Err(error) => {
             cancel_unexposed_admission(&args.admission, &gate).await;
-            return Err(error);
+            return Err(if sent {
+                error.after_signed_request(Some(signature_expiration_ledger))
+            } else {
+                error
+            });
         }
     };
 
@@ -1809,6 +1840,12 @@ pub async fn submit_signed_invoke(
              between capture and submission)"
         );
         SaError::AuthMismatch { reason }
+    })
+    .map_err(|error| {
+        SaError::AfterSignedRequest(
+            Box::new(error),
+            signed_envelope_request(signature_expiration_ledger, &final_signed_xdr),
+        )
     })?;
 
     if args.emit_observability_logs {
@@ -1848,6 +1885,8 @@ pub async fn submit_signed_invoke(
             args.timeout,
             args.op_label,
             &final_signed_xdr,
+            signature_expiration_ledger,
+            true,
         )
     })?;
     tracing::debug!(
@@ -1881,6 +1920,7 @@ pub async fn submit_signed_invoke(
     // Audit emission is caller-side. The caller's Err(err) match arm emits the
     // appropriate audit row via sa_error_to_invocation_result + SaRawInvocation.
     Ok(SubmitInvokeResult {
+        request: signed_envelope_request(signature_expiration_ledger, &final_signed_xdr),
         return_val,
         tx_hash: submission.tx_hash,
         ledger: submission.ledger,
@@ -1899,6 +1939,7 @@ pub(crate) async fn simulate_within_budget(
     envelope: &stellar_xdr::TransactionEnvelope,
     budget: PreSubmitBudget,
     stage: &'static str,
+    mut sent: Option<&mut bool>,
     rpc_failure: impl FnOnce(stellar_rpc_client::Error) -> String,
 ) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
     bound_pre_submit_stage(
@@ -1906,6 +1947,9 @@ pub(crate) async fn simulate_within_budget(
         stage,
         "auth_payload",
         stellar_agent_network::retry::retry_preflight_busy(Some(budget.deadline), || {
+            if let Some(sent) = sent.as_deref_mut() {
+                *sent = true;
+            }
             server.simulate_transaction_envelope(envelope, None)
         }),
     )
@@ -2016,8 +2060,19 @@ pub(crate) fn map_sent_by_error(
     timeout: std::time::Duration,
     op_label: &'static str,
     signed_xdr: &str,
+    ledger: u32,
+    simulated: bool,
 ) -> SaError {
-    match error {
+    let sent = simulated
+        || matches!(
+            &error,
+            SentByError::Failed(stellar_agent_core::WalletError::AfterSignedRequest(..))
+                | SentByError::Elapsed {
+                    sent_tx_hash: Some(_),
+                    ..
+                }
+        );
+    let mapped = match error {
         SentByError::Elapsed {
             stage,
             sent_tx_hash: None,
@@ -2034,8 +2089,17 @@ pub(crate) fn map_sent_by_error(
             ),
             op_label,
             signed_xdr,
+            true,
         ),
-        SentByError::Failed(error) => map_submit_error(&error, op_label, signed_xdr),
+        SentByError::Failed(error) => map_submit_error(error.inner(), op_label, signed_xdr, sent),
+    };
+    if sent {
+        SaError::AfterSignedRequest(
+            Box::new(mapped),
+            signed_envelope_request(ledger, signed_xdr),
+        )
+    } else {
+        mapped
     }
 }
 
@@ -2045,7 +2109,7 @@ pub(crate) fn map_admission_error(
     error: &stellar_agent_core::WalletError,
     op_label: &'static str,
 ) -> SaError {
-    map_submit_error(error, op_label, "")
+    map_submit_error(error, op_label, "", false)
 }
 
 pub(crate) async fn cancel_unexposed_admission(
@@ -2082,6 +2146,7 @@ pub(crate) fn map_submit_error(
     error: &stellar_agent_core::error::WalletError,
     op_label: &'static str,
     signed_xdr: &str,
+    sent: bool,
 ) -> SaError {
     use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 
@@ -2107,17 +2172,12 @@ pub(crate) fn map_submit_error(
         }
         _ => {}
     }
-    // A refusal the wallet's own policy decided keeps the criterion's code:
-    // nothing was sent, and an agent told the deployment failed would rebuild
-    // and re-submit against a cap that has already refused it.
     if let WalletError::PolicyDenied { reason } = error {
         return SaError::PolicyDenied {
             reason: reason.clone(),
         };
     }
 
-    // A submit-layer mainnet refusal, such as an endpoint that reports the
-    // mainnet passphrase, sent nothing and carries the one cross-surface code.
     if matches!(
         error,
         WalletError::Network(NetworkError::MainnetWriteForbidden)
@@ -2149,17 +2209,22 @@ pub(crate) fn map_submit_error(
         _ => None,
     };
 
+    let message = if sent {
+        error.signed_request_message()
+    } else {
+        error.message()
+    };
     match unresolved {
         Some((kind, tx_hash, timeout_seconds)) => SaError::SubmissionUnresolved {
             kind,
-            message: error.message(),
+            message,
             tx_hash,
             timeout_seconds,
             envelope_hash: Some(stellar_agent_network::envelope_hash_hex(signed_xdr)),
         },
         None => SaError::DeploymentFailed {
             phase: "submit",
-            redacted_reason: format!("{op_label} submission failed: {error}"),
+            redacted_reason: format!("{op_label} submission failed: {message}"),
         },
     }
 }
@@ -2901,7 +2966,7 @@ mod tests {
                 },
             ),
         };
-        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=");
+        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false);
         assert_eq!(mapped.wire_code(), "policy.deny.per_period_cap_exceeded");
         assert!(
             matches!(mapped, SaError::PolicyDenied { .. }),
@@ -2918,7 +2983,7 @@ mod tests {
                 detail: "txINSUFFICIENT_FEE".to_owned(),
             });
         assert_eq!(
-            map_submit_error(&err, "multicall", "AAAAAgAAAAA=").wire_code(),
+            map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false).wire_code(),
             "sa.deployment_failed"
         );
     }
@@ -2929,7 +2994,7 @@ mod tests {
     fn a_submit_layer_mainnet_refusal_keeps_the_canonical_code() {
         let err =
             WalletError::Network(stellar_agent_core::error::NetworkError::MainnetWriteForbidden);
-        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=");
+        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false);
         assert!(
             matches!(mapped, SaError::MainnetWriteForbidden),
             "expected the mainnet refusal, got {mapped:?}"
@@ -2958,9 +3023,12 @@ mod tests {
             std::time::Duration::from_secs(30),
             "multicall",
             "AAAAAgAAAAA=",
+            500,
+            false,
         );
         assert_eq!(mapped.wire_code(), "submission.tx_timeout");
-        match &mapped {
+        assert!(mapped.to_string().contains("expiration ledger 500"));
+        match mapped.inner() {
             SaError::SubmissionUnresolved {
                 tx_hash: Some(reported),
                 timeout_seconds: Some(30),
@@ -2979,6 +3047,8 @@ mod tests {
             std::time::Duration::from_secs(30),
             "multicall",
             "AAAAAgAAAAA=",
+            500,
+            false,
         );
         match &refused {
             SaError::AuthEntryConstructionFailed {
@@ -6237,7 +6307,7 @@ mod tests {
         /// Asserts the pre-submit deadline refusal of `stage` with nothing
         /// sent.
         fn assert_deadline_refusal(outcome: &Outcome, stage: &str) {
-            match &outcome.result {
+            match outcome.result.as_ref().map_err(SaError::inner) {
                 Err(SaError::AuthEntryConstructionFailed {
                     stage: "auth_payload",
                     redacted_reason,
@@ -6264,6 +6334,15 @@ mod tests {
             let outcome = submit_with_late_send(Some(PAST_THE_DEADLINE), None).await;
 
             assert_deadline_refusal(&outcome, "sign_envelope");
+            assert!(
+                outcome
+                    .result
+                    .as_ref()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("A signed object left the wallet")
+            );
             assert_eq!(
                 outcome.signs, 2,
                 "the two authorization entries alone are signed"
@@ -6320,6 +6399,7 @@ mod tests {
             struct AdvancingBoundRecorder<'a> {
                 inner: WalletSubmissionRecorder<'a>,
                 advance: Duration,
+                refusal: Mutex<Option<WalletError>>,
                 seen: Mutex<Option<(String, String)>>,
             }
 
@@ -6346,6 +6426,9 @@ mod tests {
                 ) -> Result<(), WalletError> {
                     *self.seen.lock().unwrap() =
                         Some((intent.tx_hash.clone(), intent.envelope_hash.clone()));
+                    if let Some(error) = self.refusal.lock().unwrap().take() {
+                        return Err(error);
+                    }
                     self.inner.pre_send_bound(intent, binding).await?;
                     tokio::time::pause();
                     tokio::time::advance(self.advance).await;
@@ -6368,7 +6451,28 @@ mod tests {
                 }
             }
 
-            for bound in [true, false] {
+            for (bound, refusal) in [
+                (true, None),
+                (false, None),
+                (
+                    true,
+                    Some(WalletError::Submission(
+                        stellar_agent_core::SubmissionError::RecordUnavailable {
+                            detail: "receipt".into(),
+                        },
+                    )),
+                ),
+                (
+                    false,
+                    Some(WalletError::Network(
+                        stellar_agent_core::error::NetworkError::PreSendTimeout {
+                            read: "identity".into(),
+                            budget_secs: 30,
+                        },
+                    )),
+                ),
+            ] {
+                let refused = refusal.is_some();
                 stellar_agent_test_support::keyring_mock::install().unwrap();
                 let dir = tempfile::tempdir().unwrap();
                 let mut profile =
@@ -6450,6 +6554,7 @@ mod tests {
                         approval_nonce: approval_nonce.clone(),
                     })),
                     advance: Duration::from_secs(10),
+                    refusal: Mutex::new(refusal),
                     seen: Mutex::new(None),
                 };
                 let primary = endpoint(LEDGER).start().await;
@@ -6476,9 +6581,27 @@ mod tests {
                         .build(),
                 )
                 .await;
+                if refused {
+                    assert_eq!(primary.signed_simulations(), 1);
+                    let error = result.unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("A signed object left the wallet"),
+                        "{error}"
+                    );
+                    continue;
+                }
                 tokio::time::resume();
 
-                match &result {
+                let error = result.as_ref().err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("ledger {}", LEDGER + 100)),
+                    "{error}"
+                );
+                match result.as_ref().map_err(SaError::inner) {
                     Err(SaError::AuthEntryConstructionFailed {
                         stage: "auth_payload",
                         redacted_reason,

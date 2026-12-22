@@ -684,7 +684,7 @@ pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
 }
 
 fn mpp_error_result(error: &MppError) -> CallToolResult {
-    business_error_result(error.code(), error.message())
+    super::common::envelope_error_result(&error.envelope())
 }
 
 fn mpp_state_error() -> CallToolResult {
@@ -710,7 +710,7 @@ fn mpp_signing_error() -> CallToolResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         reason = "test fixtures use expect for concise setup"
@@ -723,6 +723,31 @@ mod tests {
     use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
     use super::*;
+    use crate::tools::mainnet_entry_refusal_tests::SOURCE_G;
+
+    /// A native challenge that pays `recipient` and expires in five minutes.
+    pub(crate) fn challenge(recipient: &str) -> ChallengeInput {
+        ChallengeInput::Mcp {
+            challenges: vec![serde_json::json!({
+                "id": "challenge", "realm": "merchant", "method": "stellar", "intent": "charge",
+                "expires": stellar_agent_core::timefmt::format_rfc3339_utc(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(300)),
+                "request": {
+                    "amount": "10", "currency": stellar_strkey::Contract([8; 32]).to_string().as_str(),
+                    "recipient": recipient,
+                    "methodDetails": {"network": "stellar:testnet", "feePayer": true}
+                }
+            })],
+            selected_challenge_id: None,
+            context: stellar_agent_mpp::McpRequestContext::from_params(
+                "merchant",
+                stellar_agent_mpp::McpOperationKind::Tool,
+                "charge",
+                None,
+            )
+            .expect("context"),
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -738,34 +763,10 @@ mod tests {
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         stellar_agent_test_support::keyring_mock::install().expect("keyring");
-        let input = stellar_agent_mpp::ChallengeInput::Mcp {
-            challenges: vec![serde_json::json!({
-                "id": "challenge", "realm": "merchant", "method": "stellar", "intent": "charge",
-                "expires": stellar_agent_core::timefmt::format_rfc3339_utc(
-                    std::time::SystemTime::now() + std::time::Duration::from_secs(300)),
-                "request": {
-                    "amount": "10", "currency": stellar_strkey::Contract([8; 32]).to_string().as_str(),
-                    "recipient": stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string(),
-                    "methodDetails": {"network": "stellar:testnet", "feePayer": true}
-                }
-            })],
-            selected_challenge_id: None,
-            context: stellar_agent_mpp::McpRequestContext::from_params(
-                "merchant",
-                stellar_agent_mpp::McpOperationKind::Tool,
-                "charge",
-                None,
-            )
-            .expect("context"),
-        };
-        let mut ordinary = input.clone();
-        if let stellar_agent_mpp::ChallengeInput::Mcp { challenges, .. } = &mut ordinary {
-            challenges[0]["request"]["recipient"] = serde_json::json!(
-                stellar_strkey::ed25519::PublicKey([1; 32])
-                    .to_string()
-                    .as_str()
-            );
-        }
+        let input = challenge(
+            &stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string(),
+        );
+        let ordinary = challenge(SOURCE_G);
         let now = i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1000)
             .expect("time");
         stellar_agent_mpp::select_and_validate(&ordinary, now).expect("valid ordinary challenge");
@@ -946,22 +947,11 @@ mod tests {
                 "mpp.authorization_not_found",
             ),
         ] {
-            let context = stellar_agent_mpp::McpRequestContext::from_params(
-                "merchant",
-                stellar_agent_mpp::McpOperationKind::Tool,
-                "charge",
-                None,
-            )
-            .expect("context");
             let results = [
                 server
                     .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
                         profile: server.profile_name_for_approval(),
-                        challenge: ChallengeInput::Mcp {
-                            challenges: Vec::new(),
-                            selected_challenge_id: None,
-                            context,
-                        },
+                        challenge: challenge(SOURCE_G),
                     }))
                     .await
                     .expect("business error"),
@@ -1022,14 +1012,14 @@ mod tests {
     const FIRST_RUN_PROFILE: &str = "mpp-first-run";
 
     /// A well-formed identifier no store in this suite holds.
-    const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
+    pub(crate) const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
 
     /// An identifier of the wrong shape, refused before any lookup.
     const MALFORMED_ID: &str = "mpp_not-a-valid-identifier";
 
     /// A receipt that parses, so `stellar_mpp_record_receipt` reaches its store
     /// open instead of refusing on its input.
-    fn parseable_receipt() -> ReceiptInput {
+    pub(crate) fn parseable_receipt() -> ReceiptInput {
         ReceiptInput::Mcp {
             receipt: serde_json::json!({
                 "method": "stellar",

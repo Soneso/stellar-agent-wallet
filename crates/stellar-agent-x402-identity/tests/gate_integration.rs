@@ -837,7 +837,7 @@ fn assert_sep10_reason(result: Result<impl std::fmt::Debug, IdentityError>, reas
     let err = result.expect_err("the gate must refuse");
     let rendered = format!("{err} {err:?}");
     match &err {
-        IdentityError::Sep10AuthFailed { reason: actual } => assert_eq!(actual, reason),
+        IdentityError::Sep10AuthFailed { reason: actual, .. } => assert_eq!(actual, reason),
         other => panic!("expected Sep10AuthFailed, got {other:?}"),
     }
     for leaked in [
@@ -921,7 +921,7 @@ async fn unreachable_web_auth_endpoint_reports_no_path_or_query() {
 
         let result = run_gate(&mock_server, &server_key, &endpoint).await;
 
-        if let Err(IdentityError::Sep10AuthFailed { reason }) = &result
+        if let Err(IdentityError::Sep10AuthFailed { reason, .. }) = &result
             && reason.contains(" returned HTTP ")
         {
             answered.push(reason.clone());
@@ -1291,6 +1291,7 @@ fn redaction_toml_fetch_failed_authority_only() {
 fn redaction_sep10_auth_failed_no_jwt() {
     let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJHQUJDIn0.SIG";
     let err = IdentityError::Sep10AuthFailed {
+        posted: false,
         reason: "challenge window expired".to_owned(),
     };
     let display = err.to_string();
@@ -1349,6 +1350,7 @@ fn all_identity_error_variants_have_stable_wire_codes() {
             home_domain: "x.com".to_owned(),
         },
         IdentityError::Sep10AuthFailed {
+            posted: false,
             reason: "expired".to_owned(),
         },
     ];

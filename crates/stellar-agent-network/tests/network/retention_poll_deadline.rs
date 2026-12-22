@@ -388,8 +388,10 @@ async fn assert_ambiguous_exit<F, Fut>(
     drop(guard);
     drop(inert);
 
-    match result {
-        Err(WalletError::Network(NetworkError::RpcUnreachable { reason: got, .. })) => {
+    let error = result.unwrap_err();
+    super::assert_sent(&error, envelope.envelope_xdr());
+    match error.inner() {
+        WalletError::Network(NetworkError::RpcUnreachable { reason: got, .. }) => {
             assert!(
                 got.contains(reason),
                 "expected a reason with {reason:?}: {got}"

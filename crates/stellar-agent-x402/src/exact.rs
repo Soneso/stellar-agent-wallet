@@ -187,6 +187,24 @@ const PROTECTED_SEND_MARGIN_MS: u64 = 30_000;
 // Transmit gate
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The gate can observe the signed RPC attempt and a later envelope build,
+/// even if payment construction fails before it can return the payload.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PaymentTransmission {
+    ledger: std::sync::OnceLock<u32>,
+    envelope_hash: std::sync::OnceLock<String>,
+}
+
+impl PaymentTransmission {
+    /// Returns evidence only once the signed simulation starts.
+    pub fn request(&self) -> Option<stellar_agent_core::error::SignedRequest> {
+        Some(stellar_agent_core::error::SignedRequest {
+            ledger: Some(*self.ledger.get()?),
+            envelope_hash: self.envelope_hash.get().cloned(),
+        })
+    }
+}
+
 /// The signed authorization [`create_payment`] is about to transmit, as its
 /// transmit gate sees it.
 ///
@@ -196,6 +214,8 @@ const PROTECTED_SEND_MARGIN_MS: u64 = 30_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuthorizationToTransmit<'a> {
+    /// Set at the first signed simulation, after the gate, exposure and deadline checks.
+    pub transmission: &'a std::sync::Arc<PaymentTransmission>,
     /// x402 wire network of the signed authorization, bound to the active profile.
     pub network: &'a str,
     /// x402 scheme of the signed authorization; always `exact`.
@@ -1828,7 +1848,9 @@ async fn create_payment_inner<M: PaymentMode>(
     // The authorized path consumes the intent before the request. Either refusal keeps
     // the signature local.
     let (operation, authorization_id) = M::transmit_metadata(&mut signed_state);
+    let transmission = std::sync::Arc::new(PaymentTransmission::default());
     let transmit = AuthorizationToTransmit {
+        transmission: &transmission,
         network: &requirements.network,
         scheme: &requirements.scheme,
         payer: &payer_strkey,
@@ -1865,7 +1887,11 @@ async fn create_payment_inner<M: PaymentMode>(
         .simulate_transaction_envelope_within(&resim_envelope, signed_phase_deadline, || {
             let attempt_now_ms =
                 stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
-            check_send_by_not_elapsed(final_send_by_ms, observed_at_ms, attempt_now_ms)
+            check_send_by_not_elapsed(final_send_by_ms, observed_at_ms, attempt_now_ms)?;
+            transmission
+                .ledger
+                .get_or_init(|| signature_expiration_ledger);
+            Ok::<_, X402Error>(())
         })
         .await?
         .ok_or(X402Error::Deadline)?
@@ -1947,6 +1973,9 @@ async fn create_payment_inner<M: PaymentMode>(
                 detail: format!("envelope to_xdr_base64 failed: {e}"),
             })?;
 
+    transmission
+        .envelope_hash
+        .get_or_init(|| stellar_agent_network::envelope_hash_hex(&transaction_xdr));
     let minted_state = M::mint_release(consumed_state, &transaction_xdr, &signed_entries)?;
 
     // Recheck the fixed wall-clock send-by bound before returning the signed

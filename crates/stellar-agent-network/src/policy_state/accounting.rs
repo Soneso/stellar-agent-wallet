@@ -15,7 +15,7 @@ use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriteri
 use stellar_agent_core::policy::v1::{
     AccountReservesView, FloorInput, ObservedAccount, PolicyEngineV1, PolicyRule,
 };
-use stellar_agent_core::policy::{DenyReason, ToolDescriptor};
+use stellar_agent_core::policy::{DenyReason, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
 
 use super::WindowStoreError;
@@ -568,6 +568,55 @@ pub fn refuse_uncovered_floor(
         }),
         None => Ok(decision),
     }
+}
+
+/// Inputs to the classic balance floor read.
+pub struct FloorRequest<'a> {
+    /// Primary account reader.
+    pub client: &'a crate::StellarRpcClient,
+    /// Policy and balance settings.
+    pub profile: &'a Profile,
+    /// Reservation store namespace.
+    pub profile_name: &'a str,
+    /// Tool chain identifier.
+    pub chain_id: &'a str,
+    /// Tool being evaluated.
+    pub tool_name: &'static str,
+    /// Account whose balance constrains the write.
+    pub source: &'a str,
+    /// Additional trustlines to observe in the same read.
+    pub trustline_assets: &'a [crate::Asset],
+}
+
+/// Reads the composed balance floor for an active V1 policy.
+///
+/// # Errors
+/// Returns the account, reservation or policy failure that prevented observation.
+pub async fn read_floor_source(
+    engine: Option<&PolicyEngineV1>,
+    request: FloorRequest<'_>,
+) -> Result<Option<FloorSource>, WalletError> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let tool = crate::policy_view::tool_descriptor(
+        request.tool_name,
+        ToolValueKind::MovesValue,
+        request.chain_id,
+    );
+    let store = super::PersistedWindowStore::for_profile(request.profile_name);
+    read_classic_floor(ClassicFloorRequest {
+        client: request.client,
+        source: request.source,
+        trustline_assets: request.trustline_assets,
+        store: &store,
+        profile: request.profile,
+        engine,
+        tools: &[tool],
+        deadline: crate::operational::readiness_deadline(),
+    })
+    .await
+    .map_err(WalletError::from)
 }
 
 /// Inputs for selecting and reading a classic operation's observed source floor.

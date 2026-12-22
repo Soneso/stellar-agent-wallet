@@ -684,7 +684,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod secondary_rule_tests {
+pub(crate) mod secondary_rule_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
     use super::*;
     use stellar_agent_core::profile::Profile;
@@ -719,18 +719,24 @@ mod secondary_rule_tests {
         format!("http://agent:secret@{}", rpc.address())
     }
 
-    fn deposit_args(chain_id: &str, secondary: Option<&str>) -> VaultDepositMcpArgs {
-        serde_json::from_value(serde_json::json!({
+    pub(crate) fn deposit_json(chain_id: &str, secondary: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
             "chain_id": chain_id, "secondary_rpc_url": secondary, "vault_address": "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN", "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "amounts_desired": ["1"], "amounts_min": ["0"]
-        }))
-        .unwrap()
+        })
+    }
+
+    fn deposit_args(chain_id: &str, secondary: Option<&str>) -> VaultDepositMcpArgs {
+        serde_json::from_value(deposit_json(chain_id, secondary)).unwrap()
+    }
+
+    pub(crate) fn withdraw_json(chain_id: &str, secondary: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "chain_id": chain_id, "secondary_rpc_url": secondary, "vault_address": "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN", "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "withdraw_shares": "1", "min_amounts_out": ["0"]
+        })
     }
 
     fn withdraw_args(chain_id: &str, secondary: Option<&str>) -> VaultWithdrawMcpArgs {
-        serde_json::from_value(serde_json::json!({
-            "chain_id": chain_id, "secondary_rpc_url": secondary, "vault_address": "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN", "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "withdraw_shares": "1", "min_amounts_out": ["0"]
-        }))
-        .unwrap()
+        serde_json::from_value(withdraw_json(chain_id, secondary)).unwrap()
     }
 
     /// A mainnet profile on the Noop engine refuses with the canonical code

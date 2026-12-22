@@ -213,19 +213,26 @@ fn the_wrapper_calls_the_ceremony_only_under_require_approval() {
 }
 
 /// The verb sources that carry a mainnet pipeline.
-const MAINNET_VERBS: &[(&str, &str)] = &[
-    ("commands/pay.rs", include_str!("../../src/commands/pay.rs")),
+const MAINNET_VERBS: &[(&str, &str, &str)] = &[
+    (
+        "payment.rs",
+        include_str!("../../../stellar-agent-network/src/payment.rs"),
+        "async fn checked<",
+    ),
     (
         "commands/claim.rs",
         include_str!("../../src/commands/claim.rs"),
+        MAINNET_PIPELINE,
     ),
     (
         "commands/trustline.rs",
         include_str!("../../src/commands/trustline.rs"),
+        MAINNET_PIPELINE,
     ),
     (
         "commands/accounts/create.rs",
         include_str!("../../src/commands/accounts/create.rs"),
+        MAINNET_PIPELINE,
     ),
 ];
 
@@ -393,17 +400,27 @@ fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
 
 #[test]
 fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
-    for (file, source) in MAINNET_VERBS {
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        "commands/pay.rs",
+        include_str!("../../src/commands/pay.rs"),
+        "async fn run_checked<",
+        &[
+            ".checked(",
+            "load_mainnet_policy_engine(",
+            "reload_mainnet_policy_engine(",
+            "authorize_and_submit(",
+        ],
+    );
+    for (file, source, pipeline) in MAINNET_VERBS {
         // `pay` performs its client creation and endpoint probe in
         // `checked_client`; verify that helper carries the underlying probe.
         // `claim` probes with `check_claim_endpoint` in the pipeline itself.
         let after = match *file {
             "commands/claim.rs" => "check_claim_endpoint(",
-            "commands/pay.rs" => {
+            "payment.rs" => {
                 assert!(
-                    item(file, source, "async fn checked_client(")
-                        .contains("check_endpoint_identity("),
-                    "{file}: checked_client must run check_endpoint_identity"
+                    item(file, source, "async fn checked_client(").contains(".probe_endpoint("),
+                    "{file}: checked_client must probe the endpoint"
                 );
                 "checked_client("
             }
@@ -413,21 +430,37 @@ fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
         assert_called_between(
             file,
             source,
-            MAINNET_PIPELINE,
+            pipeline,
             after,
-            "reconcile_open_reservations(",
-            "reload_mainnet_policy_engine(",
+            if *file == "payment.rs" {
+                ".reconcile("
+            } else {
+                "reconcile_open_reservations("
+            },
+            if *file == "payment.rs" {
+                "reload("
+            } else {
+                "reload_mainnet_policy_engine("
+            },
         );
     }
 }
 
 #[test]
 fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
-    for (file, source) in MAINNET_VERBS {
+    for (file, source, pipeline) in MAINNET_VERBS {
         // The pass settles, so the enablement verifies the snapshot's hosts
         // before the client that serves the probe and the pass is built.
         let client_call = match *file {
-            "commands/pay.rs" => {
+            "payment.rs" => {
+                let checked = item(file, source, "pub struct CheckedPayment");
+                let workflow = function_body(file, source, pipeline);
+                for local in ["profiles_dir", "timeout"] {
+                    assert!(
+                        !checked.contains(local) && !workflow.contains(local),
+                        "{local} belongs in run_checked"
+                    );
+                }
                 assert!(
                     item(file, source, "async fn checked_client(")
                         .contains("context.primary_client()"),
@@ -440,9 +473,17 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
         assert_called_between(
             file,
             source,
-            MAINNET_PIPELINE,
-            "mainnet_profiles_dir()",
-            "load_mainnet_policy_engine(",
+            pipeline,
+            if *file == "payment.rs" {
+                "self.contract_destination_refusal("
+            } else {
+                "mainnet_profiles_dir()"
+            },
+            if *file == "payment.rs" {
+                "load()?"
+            } else {
+                "load_mainnet_policy_engine("
+            },
             client_call,
         );
     }
@@ -450,7 +491,7 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
 
 #[test]
 fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
-    for (file, source) in MAINNET_VERBS {
+    for (file, source, pipeline) in MAINNET_VERBS {
         let audit_call = if *file == "commands/trustline.rs" {
             "require_value_audit_writer("
         } else {
@@ -459,7 +500,7 @@ fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_wit
         assert_called_between(
             file,
             source,
-            MAINNET_PIPELINE,
+            pipeline,
             "check_classic_fee_cap_signed(",
             audit_call,
             "obtain_classic_witness_bound(",
@@ -469,8 +510,8 @@ fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_wit
 
 #[test]
 fn no_mainnet_step_builds_a_context_from_the_profile() {
-    for (file, source) in MAINNET_VERBS {
-        let pipeline = item(file, source, MAINNET_PIPELINE);
+    for (file, source, pipeline) in MAINNET_VERBS {
+        let pipeline = item(file, source, pipeline);
         assert!(
             !pipeline.contains("NetworkContext::from_profile("),
             "{file}: the mainnet pipeline takes its context from the write context"

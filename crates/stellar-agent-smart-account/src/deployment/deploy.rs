@@ -802,102 +802,104 @@ async fn deploy_smart_account_body(
     let mut deployer_account = fetch_deployer_account(&clients, &deployer_pubkey, false).await?;
     let base_fee = args.fee.stroops;
 
-    let upload_outcome = ensure_wasm_uploaded(
-        &mut deployer_account,
-        UploadWasmParams {
-            profile: DeployTxProfile::SMART_ACCOUNT,
-            clients: &clients,
-            deployer: &args.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &args.network_passphrase,
-            timeout: args.timeout,
-            base_fee,
-            wasm,
-            wasm_hash_bytes,
-            wasm_hash_hex: &wasm_hash_hex,
-        },
-    )
-    .await?;
+    async {
+        let upload_outcome = ensure_wasm_uploaded(
+            &mut deployer_account,
+            UploadWasmParams {
+                profile: DeployTxProfile::SMART_ACCOUNT,
+                clients: &clients,
+                deployer: &args.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &args.network_passphrase,
+                timeout: args.timeout,
+                base_fee,
+                wasm,
+                wasm_hash_bytes,
+                wasm_hash_hex: &wasm_hash_hex,
+            },
+        )
+        .await?;
 
-    // Step 5: build constructor arguments and submit CreateContractV2.
-    let signer_scval = match &args.genesis_signer_scval_override {
-        Some(scval) => scval.clone(),
-        None => build_signer_delegated_scval(&args.initial_signer)?,
-    };
+        // Step 5: build constructor arguments and submit CreateContractV2.
+        let signer_scval = match &args.genesis_signer_scval_override {
+            Some(scval) => scval.clone(),
+            None => build_signer_delegated_scval(&args.initial_signer)?,
+        };
 
-    // signers: Vec<Signer> (wrap the single signer in an ScVec).
-    let signers_vec: VecM<ScVal> =
-        vec![signer_scval]
-            .try_into()
-            .map_err(|_| SaError::DeploymentFailed {
-                phase: "constructor",
-                redacted_reason: "VecM conversion for signers arg failed".to_owned(),
-            })?;
+        // signers: Vec<Signer> (wrap the single signer in an ScVec).
+        let signers_vec: VecM<ScVal> =
+            vec![signer_scval]
+                .try_into()
+                .map_err(|_| SaError::DeploymentFailed {
+                    phase: "constructor",
+                    redacted_reason: "VecM conversion for signers arg failed".to_owned(),
+                })?;
 
-    // policies: Map<Address, Val> (empty map).
-    let constructor_args: VecM<ScVal> = vec![
-        ScVal::Vec(Some(ScVec(signers_vec))),
-        ScVal::Map(Some(ScMap::default())),
-    ]
-    .try_into()
-    .map_err(|_| SaError::DeploymentFailed {
-        phase: "constructor",
-        redacted_reason: "VecM conversion for constructor_args failed".to_owned(),
-    })?;
+        // policies: Map<Address, Val> (empty map).
+        let constructor_args: VecM<ScVal> = vec![
+            ScVal::Vec(Some(ScVec(signers_vec))),
+            ScVal::Map(Some(ScMap::default())),
+        ]
+        .try_into()
+        .map_err(|_| SaError::DeploymentFailed {
+            phase: "constructor",
+            redacted_reason: "VecM conversion for constructor_args failed".to_owned(),
+        })?;
 
-    let submission = execute_create_contract_v2(
-        &mut deployer_account,
-        CreateContractParams {
-            profile: DeployTxProfile::SMART_ACCOUNT,
-            clients: &clients,
-            deployer: &args.deployer,
-            deployer_pubkey: &deployer_pubkey,
-            network_passphrase: &args.network_passphrase,
-            timeout: args.timeout,
-            base_fee,
-            salt: args.salt,
-            salt_hex: &salt_hex,
-            wasm_hash_bytes,
-            wasm_hash_hex: &wasm_hash_hex,
-            constructor_args,
-        },
-    )
-    .await?;
+        let submission = execute_create_contract_v2(
+            &mut deployer_account,
+            CreateContractParams {
+                profile: DeployTxProfile::SMART_ACCOUNT,
+                clients: &clients,
+                deployer: &args.deployer,
+                deployer_pubkey: &deployer_pubkey,
+                network_passphrase: &args.network_passphrase,
+                timeout: args.timeout,
+                base_fee,
+                salt: args.salt,
+                salt_hex: &salt_hex,
+                wasm_hash_bytes,
+                wasm_hash_hex: &wasm_hash_hex,
+                constructor_args,
+            },
+        )
+        .await?;
 
-    // Step 6: post-deploy WASM-hash verification.
-    verify_deployed_instance(
-        &clients,
-        &derived_smart_account,
-        wasm_sha256,
-        DeployTxProfile::SMART_ACCOUNT,
-    )
-    .await?;
+        // Step 6: post-deploy WASM-hash verification.
+        verify_deployed_instance(
+            &clients,
+            &derived_smart_account,
+            wasm_sha256,
+            DeployTxProfile::SMART_ACCOUNT,
+        )
+        .await?;
 
-    // Step 7: log and return result.
-    // Audit-log emission is handled by the public `deploy_smart_account` wrapper.
-    info!(
-        smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_smart_account),
-        deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&deployer_pubkey),
-        tx_hash = %stellar_agent_network::redact_tx_hash(&submission.tx_hash),
-        ledger = submission.ledger,
-        wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
-        wasm_uploaded = !upload_outcome.wasm_already_on_chain,
-        "deploy_smart_account: smart-account deployed successfully"
-    );
+        // Step 7: log and return result.
+        // Audit-log emission is handled by the public `deploy_smart_account` wrapper.
+        info!(
+            smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(&derived_smart_account),
+            deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&deployer_pubkey),
+            tx_hash = %stellar_agent_network::redact_tx_hash(&submission.tx_hash),
+            ledger = submission.ledger,
+            wasm_hash = %redact_wasm_hash(&wasm_hash_hex),
+            wasm_uploaded = !upload_outcome.wasm_already_on_chain,
+            "deploy_smart_account: smart-account deployed successfully"
+        );
 
-    Ok(DeploymentResult {
-        smart_account: derived_smart_account,
-        salt_hex,
-        deployer_pubkey,
-        wasm_hash: wasm_hash_hex,
-        wasm_uploaded: !upload_outcome.wasm_already_on_chain,
-        upload_tx_hash: upload_outcome.upload_tx_hash,
-        tx_hash: Some(submission.tx_hash),
-        ledger: Some(submission.ledger),
-        selected_fee_per_op_stroops: args.fee.stroops,
-        selected_fee_percentile: args.fee.percentile_label,
-        initial_signer: args.initial_signer,
-    })
+        Ok(DeploymentResult {
+            smart_account: derived_smart_account,
+            salt_hex,
+            deployer_pubkey,
+            wasm_hash: wasm_hash_hex,
+            wasm_uploaded: !upload_outcome.wasm_already_on_chain,
+            upload_tx_hash: upload_outcome.upload_tx_hash,
+            tx_hash: Some(submission.tx_hash),
+            ledger: Some(submission.ledger),
+            selected_fee_per_op_stroops: args.fee.stroops,
+            selected_fee_percentile: args.fee.percentile_label,
+            initial_signer: args.initial_signer,
+        })
+    }.await.map_err(|error| clients.failure(error))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1084,6 +1086,7 @@ pub(crate) mod tests {
             result_xdr: String,
         },
         ErrorResult {
+            delayed: bool,
             error_result_xdr: String,
             sent_tx: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         },
@@ -1236,9 +1239,13 @@ pub(crate) mod tests {
                             "latestLedgerCloseTime": "1234567890"
                         }),
                         MockSendBehavior::ErrorResult {
+                            delayed,
                             error_result_xdr,
                             sent_tx,
                         } => {
+                            if *delayed {
+                                delay = Some(Duration::from_secs(3));
+                            }
                             *sent_tx.lock().unwrap() = body["params"]["transaction"]
                                 .as_str()
                                 .map(str::to_owned);
@@ -1329,7 +1336,12 @@ pub(crate) mod tests {
         .to_xdr_base64(Limits::none())
         .unwrap();
         for upload in [true, false] {
-            for (busy, delayed) in [(1, false), (4, false), (1, true)] {
+            for (busy, delayed, slow_send) in [
+                (1, false, false),
+                (4, false, false),
+                (1, true, false),
+                (1, false, true),
+            ] {
                 let server = wiremock::MockServer::start().await;
                 let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let sent_tx_xdr: std::sync::Arc<std::sync::Mutex<Option<String>>> =
@@ -1346,36 +1358,44 @@ pub(crate) mod tests {
                             calls: calls.clone(),
                         },
                         send: MockSendBehavior::ErrorResult {
+                            delayed: slow_send,
                             error_result_xdr: tx_malformed_xdr.clone(),
                             sent_tx: sent_tx_xdr.clone(),
                         },
                     },
                 )
                 .await;
-                let timeout = Duration::from_secs(if delayed { 2 } else { 30 });
+                let timeout = Duration::from_secs(if delayed || slow_send { 2 } else { 30 });
                 let error = deploy(server.uri(), timeout).await.unwrap_err();
                 assert_eq!(
                     calls.load(std::sync::atomic::Ordering::SeqCst),
                     if busy == 4 { 4 } else { 2 },
                     "{error:?}"
                 );
-                if delayed {
+                if delayed || slow_send {
+                    let (stage, phase) = match (upload, slow_send) {
+                        (true, false) => ("upload_simulate", "simulate"),
+                        (false, false) => ("deploy_simulate", "simulate"),
+                        (true, true) => ("upload_submit_and_wait", "upload"),
+                        (false, true) => ("deploy_submit_and_wait", "deploy"),
+                    };
                     let expected = map_budget_elapsed(
                         SequentialRpcBudgetElapsed {
-                            stage: if upload {
-                                "upload_simulate"
-                            } else {
-                                "deploy_simulate"
-                            },
+                            stage,
                             total_secs: 2,
                         },
-                        "simulate",
+                        phase,
                     );
                     assert_eq!(
                         serde_json::to_value(&error).unwrap(),
                         serde_json::to_value(expected).unwrap()
                     );
-                } else if busy == 4 {
+                    if delayed {
+                        assert!(error.signed_request().is_none());
+                        continue;
+                    }
+                }
+                if busy == 4 {
                     assert!(
                         matches!(
                             error,
@@ -1393,23 +1413,32 @@ pub(crate) mod tests {
                         1,
                         "{error:?}"
                     );
-                    let expected_phase = if upload {
-                        expected_send_phases.0
-                    } else {
-                        expected_send_phases.1
-                    };
-                    assert!(
-                        matches!(
-                            error,
-                            SaError::DeploymentFailed { phase, .. } if phase == expected_phase
-                        ),
-                        "expected send-error phase {expected_phase:?}, got {error:?}"
-                    );
+                    if !slow_send {
+                        let expected_phase = if upload {
+                            expected_send_phases.0
+                        } else {
+                            expected_send_phases.1
+                        };
+                        assert!(
+                            matches!(
+                                error.inner(),
+                                SaError::DeploymentFailed { phase, .. } if *phase == expected_phase
+                            ),
+                            "expected send-error phase {expected_phase:?}, got {error:?}"
+                        );
+                    }
                     let raw_tx = sent_tx_xdr
                         .lock()
                         .unwrap()
                         .clone()
                         .expect("sendTransaction must carry a transaction envelope");
+                    assert_eq!(
+                        error
+                            .signed_request()
+                            .and_then(|r| r.envelope_hash.as_ref()),
+                        Some(&stellar_agent_network::envelope_hash_hex(&raw_tx))
+                    );
+                    assert!(error.to_string().contains("A signed object left"));
                     let env = TransactionEnvelope::from_xdr_base64(&raw_tx, Limits::none())
                         .expect("sent envelope must decode as TransactionEnvelope");
                     let TransactionEnvelope::Tx(tx_env) = env else {

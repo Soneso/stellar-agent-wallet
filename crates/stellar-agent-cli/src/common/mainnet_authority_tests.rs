@@ -1106,10 +1106,8 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
         include_str!("../commands/trustline.rs"),
         include_str!("../commands/accounts/create.rs"),
     ] {
-        let start = source
-            .find("let evaluation = match evaluate_mainnet_policy(")
-            .unwrap();
-        let boundary = &source[start..start + source[start..].find("\n    };").unwrap()];
+        let start = source.find("evaluate_mainnet_policy(").unwrap();
+        let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
         assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
     }
 }

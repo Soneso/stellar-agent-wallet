@@ -205,6 +205,7 @@ pub struct StellarRpcClient {
     pub(crate) inner: std::sync::Arc<Client>,
     pub(crate) url: std::sync::Arc<RpcEndpoint>,
     id: u64,
+    pub(crate) sent_envelope: Option<std::sync::Mutex<Option<String>>>,
     #[cfg(test)]
     identity_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -218,6 +219,22 @@ fn next_client_id() -> u64 {
 }
 
 impl StellarRpcClient {
+    /// Tracks the latest signed submission on a client dedicated to one operation,
+    /// even if an enclosing deadline cancels the submission future.
+    pub fn track_submissions(&mut self) {
+        self.sent_envelope = Some(std::sync::Mutex::default());
+    }
+
+    /// The local envelope hash of the latest tracked send.
+    #[must_use]
+    pub fn sent_envelope(&self) -> Option<String> {
+        self.sent_envelope
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Constructs a new `StellarRpcClient` connected to `url`.
     ///
     /// The URL is validated by the underlying JSON-RPC transport.
@@ -245,6 +262,7 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
@@ -255,6 +273,7 @@ impl StellarRpcClient {
             inner: self.inner.clone(),
             url: self.url.clone(),
             id: self.id,
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: self.identity_requests.clone(),
         }
@@ -288,6 +307,7 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
@@ -383,6 +403,7 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })

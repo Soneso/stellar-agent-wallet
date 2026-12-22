@@ -477,7 +477,7 @@ fn classify_execute_error(sim_error: &str) -> TimelockExecuteFailureReason {
 /// across timelock verbs so operators receive the same actionable reason.
 fn keeps_its_wire_code(e: &SaError) -> bool {
     matches!(
-        e,
+        e.inner(),
         SaError::MainnetWriteForbidden
             | SaError::TotalEpochUnavailable { .. }
             | SaError::TotalEpochStale
@@ -511,24 +511,31 @@ fn schedule_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) 
         return f.into_shown();
     }
 
-    let reason = format!("{}", f.text_error());
+    let reason = f.text_error().inner().to_string();
     let classified = classify_schedule_error(&reason);
-    SaError::TimelockScheduleFailed {
-        failure_reason: classified,
-        redacted_reason: shown_reason(f, &reason),
-        request_id: request_id.to_owned(),
-    }
+    shown_failure(f, &reason, |redacted_reason| {
+        SaError::TimelockScheduleFailed {
+            failure_reason: classified,
+            redacted_reason,
+            request_id: request_id.to_owned(),
+        }
+    })
 }
 
-/// The reason a timelock failure shows: the shown error's rendering
-/// unchanged when the failure is described, and the text error's rendering
-/// `reason` with its OZ name otherwise.
-fn shown_reason(f: TimelockSubmitFailure, reason: &str) -> String {
-    if f.is_described() {
-        format!("{}", f.into_shown())
+/// Classify the original error and carry its signed request through the timelock code change.
+fn shown_failure(
+    f: TimelockSubmitFailure,
+    reason: &str,
+    build: impl FnOnce(String) -> SaError,
+) -> SaError {
+    let described = f.is_described();
+    let shown = f.into_shown();
+    let mapped = build(if described {
+        shown.inner().to_string()
     } else {
         augment_with_oz_error_name(reason)
-    }
+    });
+    shown.with_inner(mapped)
 }
 
 /// Maps a failure of the `cancel` submission into the cancel error surface.
@@ -542,13 +549,15 @@ fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) ->
         return f.into_shown();
     }
 
-    let reason = format!("{}", f.text_error());
+    let reason = f.text_error().inner().to_string();
     let classified = classify_cancel_error(&reason);
-    SaError::TimelockCancelFailed {
-        failure_reason: classified,
-        redacted_reason: shown_reason(f, &reason),
-        request_id: request_id.to_owned(),
-    }
+    shown_failure(f, &reason, |redacted_reason| {
+        SaError::TimelockCancelFailed {
+            failure_reason: classified,
+            redacted_reason,
+            request_id: request_id.to_owned(),
+        }
+    })
 }
 
 /// Maps a failure of the `execute` submission into the execute error surface.
@@ -558,19 +567,21 @@ fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) ->
 /// classified from its text error.
 fn execute_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) -> SaError {
     let f = e.into();
-    if matches!(f.text_error(), SaError::SubmissionUnresolved { .. })
+    if matches!(f.text_error().inner(), SaError::SubmissionUnresolved { .. })
         || keeps_its_wire_code(f.text_error())
     {
         return f.into_shown();
     }
 
-    let reason = format!("{}", f.text_error());
+    let reason = f.text_error().inner().to_string();
     let classified = classify_execute_error(&reason);
-    SaError::TimelockExecuteFailed {
-        failure_reason: classified,
-        redacted_reason: shown_reason(f, &reason),
-        request_id: request_id.to_owned(),
-    }
+    shown_failure(f, &reason, |redacted_reason| {
+        SaError::TimelockExecuteFailed {
+            failure_reason: classified,
+            redacted_reason,
+            request_id: request_id.to_owned(),
+        }
+    })
 }
 
 /// Extracts the numeric error code from an OZ contract simulation error string.
@@ -1484,6 +1495,8 @@ const FN_EXECUTE: &str = "execute";
 ///
 /// # Errors
 ///
+/// After a signed request, match these errors through [`SaError::inner`].
+///
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
 ///   submit-layer refusal of an endpoint that reports mainnet.
 /// - [`SaError::TimelockScheduleFailed`]: authorisation, delay, or submission
@@ -1611,7 +1624,7 @@ pub async fn schedule_upgrade(
 
     if !matches!(&result.return_val, ScVal::Bytes(bytes) if bytes.as_slice() == operation_id.inner)
     {
-        return Err(SaError::IntentBindingMismatch { field: "purpose" });
+        return Err(result.confirmed_error(SaError::IntentBindingMismatch { field: "purpose" }));
     }
 
     // Cross-confirm OperationScheduled event on BOTH primary and secondary RPCs.
@@ -1651,27 +1664,27 @@ pub async fn schedule_upgrade(
             );
             sa_err
         }
-    })?;
-
-    info!(
-        operation_id = %operation_id.redacted(),
-        timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
-        "timelock: operation scheduled"
-    );
-
-    // Audit emission is fail-CLOSED; propagate mutex-poison error.
-    emit_scheduled_audit(
-        audit_writer,
-        &operation_id,
-        timelock_contract_strkey,
-        target_strkey,
-        function,
-        delay_ledgers,
-        &proposer_strkey,
-        &result.tx_hash,
-        request_id,
-    )?;
+    })
+    .and_then(|()| {
+        info!(
+            operation_id = %operation_id.redacted(),
+            timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
+            tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
+            "timelock: operation scheduled"
+        );
+        emit_scheduled_audit(
+            audit_writer,
+            &operation_id,
+            timelock_contract_strkey,
+            target_strkey,
+            function,
+            delay_ledgers,
+            &proposer_strkey,
+            &result.tx_hash,
+            request_id,
+        )
+    })
+    .map_err(|error| result.confirmed_error(error))?;
 
     Ok(ScheduledTimelockOperation {
         operation_id,
@@ -1699,6 +1712,8 @@ pub async fn schedule_upgrade(
 /// any request.
 ///
 /// # Errors
+///
+/// After a signed request, match these errors through [`SaError::inner`].
 ///
 /// - [`SaError::TimelockCancelFailed`]: authorisation, invalid state, or
 ///   submission failure; typed `failure_reason` from the OZ error code.
@@ -1840,26 +1855,24 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
             );
             sa_err
         }
-    })?;
-
-    info!(
-        operation_id = %operation_id.redacted(),
-        timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
-        "timelock: operation cancelled"
-    );
-
-    // Audit emission is fail-CLOSED; propagate mutex-poison error.
-    emit_cancelled_audit(
-        audit_writer,
-        operation_id,
-        timelock_contract_strkey,
-        &canceller_strkey,
-        &result.tx_hash,
-        request_id,
-    )?;
-
-    Ok(())
+    })
+    .and_then(|()| {
+        info!(
+            operation_id = %operation_id.redacted(),
+            timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
+            tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
+            "timelock: operation cancelled"
+        );
+        emit_cancelled_audit(
+            audit_writer,
+            operation_id,
+            timelock_contract_strkey,
+            &canceller_strkey,
+            &result.tx_hash,
+            request_id,
+        )
+    })
+    .map_err(|error| result.confirmed_error(error))
 }
 
 /// Executes a ready timelock operation.
@@ -1898,6 +1911,8 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 /// [`SaError::TimelockExecuteFailed`] with reason `EventConfirmationMissing`.
 ///
 /// # Errors
+///
+/// After a signed request, match these errors through [`SaError::inner`].
 ///
 /// - [`SaError::TimelockExecuteFailed`]: pre-check failure, invalid state,
 ///   operation-id mismatch, or submission failure.
@@ -2117,23 +2132,23 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
             );
             sa_err
         }
-    })?;
-
-    info!(
-        operation_id = %operation_id.redacted(),
-        timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
-        tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
-        "timelock: operation executed"
-    );
-
-    // Audit emission is fail-CLOSED; propagate mutex-poison error.
-    emit_executed_audit(
-        audit_writer,
-        &operation_id,
-        timelock_contract_strkey,
-        &result.tx_hash,
-        request_id,
-    )?;
+    })
+    .and_then(|()| {
+        info!(
+            operation_id = %operation_id.redacted(),
+            timelock = %redact_strkey_first5_last5(timelock_contract_strkey),
+            tx_hash = %&result.tx_hash[..result.tx_hash.len().min(TX_HASH_LOG_PREFIX_LEN)],
+            "timelock: operation executed"
+        );
+        emit_executed_audit(
+            audit_writer,
+            &operation_id,
+            timelock_contract_strkey,
+            &result.tx_hash,
+            request_id,
+        )
+    })
+    .map_err(|error| result.confirmed_error(error))?;
 
     Ok(result.tx_hash)
 }
@@ -3131,39 +3146,7 @@ mod tests {
     /// Base64 of an `OperationScheduled` event for `operation_id` emitted by
     /// [`EVENT_TIMELOCK`].
     fn scheduled_event_b64(operation_id: &TimelockOperationId) -> String {
-        event_b64("operation_scheduled", operation_id)
-    }
-
-    /// Base64 of an event with first topic `topic` for `operation_id` emitted
-    /// by [`EVENT_TIMELOCK`].
-    fn event_b64(topic: &str, operation_id: &TimelockOperationId) -> String {
-        use stellar_xdr::{
-            ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractId,
-            ExtensionPoint, Limits, ScBytes, ScSymbol, WriteXdr,
-        };
-        let contract = stellar_strkey::Contract::from_string(EVENT_TIMELOCK).expect("strkey");
-        ContractEvent {
-            ext: ExtensionPoint::V0,
-            contract_id: Some(ContractId(Hash(contract.0))),
-            type_: ContractEventType::Contract,
-            body: ContractEventBody::V0(ContractEventV0 {
-                topics: vec![
-                    ScVal::Symbol(ScSymbol(topic.try_into().expect("symbol"))),
-                    ScVal::Bytes(ScBytes(
-                        operation_id
-                            .as_bytes()
-                            .to_vec()
-                            .try_into()
-                            .expect("32 bytes"),
-                    )),
-                ]
-                .try_into()
-                .expect("topics"),
-                data: ScVal::Void,
-            }),
-        }
-        .to_xdr_base64(Limits::none())
-        .expect("event XDR")
+        crate::test_helpers::timelock_event_b64(EVENT_TIMELOCK, "operation_scheduled", operation_id)
     }
 
     /// Serves a SUCCESS `getTransaction` answer carrying `events` as its
@@ -3329,12 +3312,17 @@ mod tests {
         let mut outcomes = None;
         let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
             outcomes = Some(runtime.block_on(async {
-                let emitting =
-                    serve_events(serde_json::json!([[event_b64(topic, &operation_id)]])).await;
-                let other = serve_events(serde_json::json!([[event_b64(
-                    "operation_other",
-                    &operation_id
-                )]]))
+                let emitting = serve_events(serde_json::json!([[
+                    crate::test_helpers::timelock_event_b64(EVENT_TIMELOCK, topic, &operation_id)
+                ]]))
+                .await;
+                let other = serve_events(serde_json::json!([[
+                    crate::test_helpers::timelock_event_b64(
+                        EVENT_TIMELOCK,
+                        "operation_other",
+                        &operation_id
+                    )
+                ]]))
                 .await;
                 let (emitting, other) = (emitting.uri(), other.uri());
                 (

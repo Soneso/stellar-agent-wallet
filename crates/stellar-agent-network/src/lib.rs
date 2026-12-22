@@ -56,6 +56,7 @@ pub mod mainnet;
 pub mod memo;
 pub mod operation_entry;
 pub mod operational;
+pub mod payment;
 pub mod policy_engine;
 pub mod policy_state;
 pub mod policy_view;

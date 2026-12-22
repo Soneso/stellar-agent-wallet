@@ -315,10 +315,8 @@ pub enum SubmissionOutcome {
     /// This says nothing about signatures usable outside this send. The submit
     /// wrapper converts this to `Rejected` for any `ExposedIntent`. The wallet
     /// recorder also retains a direct report when it marks the envelope exposed.
-    /// The consumption of a grant commits an exposure without that mark. The
-    /// recorder then trusts this report without a check: while the attempt is
-    /// `Sending`, it ends as `NotSent`, and its native reservation and windowed
-    /// records are released.
+    /// Grant consumption commits operation exposure before the first send.
+    /// The attempt ends as `SentOutcomeUnknown` even if local cleanup succeeds.
     NotSent {
         /// Stable wire code of the refusal the caller receives.
         code: String,
@@ -456,6 +454,8 @@ enum AttemptEnd {
     },
     /// The payload was exposed and may have reached the network.
     SentOutcomeUnknown {
+        /// The refusal that stopped the attempt, if known.
+        code: Option<String>,
         /// The network transaction hash, when the payload is a transaction.
         tx_hash: Option<[u8; 32]>,
     },
@@ -483,7 +483,7 @@ fn end_operation_attempt(
     writer: &AuditWriterHandle,
     request_id: &str,
     attempt: OperationAttempt,
-    end: &AttemptEnd,
+    end: AttemptEnd,
 ) -> Result<(), WalletError> {
     end_operation_attempt_committed(
         window,
@@ -509,31 +509,22 @@ fn end_operation_attempt_committed(
     writer: &AuditWriterHandle,
     request_id: &str,
     attempt: OperationAttempt,
-    end: &AttemptEnd,
+    end: AttemptEnd,
     committed: &mut CommittedBatch,
 ) -> Result<(), WalletError> {
-    let (to, evidence) = match end {
-        AttemptEnd::NotSent { code } => (
-            OperationState::NotSent,
-            TransitionEvidence {
-                result: Some(OperationResult {
-                    error_code: Some(code.clone()),
-                    ..OperationResult::default()
-                }),
-                send_never_started: true,
-                ..TransitionEvidence::default()
-            },
-        ),
-        AttemptEnd::SentOutcomeUnknown { tx_hash } => (
-            OperationState::SentOutcomeUnknown,
-            TransitionEvidence {
-                result: Some(OperationResult {
-                    tx_hash: *tx_hash,
-                    ..OperationResult::default()
-                }),
-                ..TransitionEvidence::default()
-            },
-        ),
+    let (to, tx_hash, error_code) = match end {
+        AttemptEnd::NotSent { code } => (OperationState::NotSent, None, Some(code)),
+        AttemptEnd::SentOutcomeUnknown { tx_hash, code } => {
+            (OperationState::SentOutcomeUnknown, tx_hash, code)
+        }
+    };
+    let evidence = TransitionEvidence {
+        result: Some(OperationResult {
+            tx_hash,
+            error_code,
+            ..OperationResult::default()
+        }),
+        ..TransitionEvidence::default()
     };
     let mut guard = lock_audit(writer)?;
     let mut recorder = OperationRecorder::new(window, profile, &mut *guard, request_id);
@@ -823,9 +814,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// Attaches the operation attempt this submission sends.
     ///
     /// The consumption of the grant then commits the attempt's exposure in its
-    /// own commit. A refusal before any send and without an exposed intent
-    /// ends as `NotSent`. A send or an envelope marked exposed ends as
-    /// `SentOutcomeUnknown`, including a refusal before its first send.
+    /// own commit. Refusals before exposure end as `NotSent`. Later
+    /// refusals end as `SentOutcomeUnknown`, even before the first send.
     #[cfg(test)]
     pub(crate) fn with_operation(mut self, operation: Option<OperationAttempt>) -> Self {
         self.operation = operation;
@@ -853,7 +843,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// including a contract-fact mismatch in a pre-send callback. Without an operation
     /// attempt or an audit writer it does nothing.
     pub(crate) fn end_unsent_attempt(&self, code: &str) {
-        self.end_attempt(&AttemptEnd::NotSent {
+        self.end_attempt(AttemptEnd::NotSent {
             code: code.to_owned(),
         });
     }
@@ -861,7 +851,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// Records `end` for the recorder's operation attempt. The submission's
     /// own result stands either way, so a failure is logged; the attempt
     /// then stays `Sending` until recovery reads it.
-    fn end_attempt(&self, end: &AttemptEnd) {
+    fn end_attempt(&self, end: AttemptEnd) {
         let (Some(attempt), Some(writer)) = (self.operation, self.audit.as_ref()) else {
             return;
         };
@@ -1370,7 +1360,7 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         }
         match outcome {
             SubmissionOutcome::Success { ledger, created_at } => {
-                self.end_sent_attempt(intent);
+                self.end_sent_attempt(intent, None);
                 // A primary observation retains a protected receipt and any
                 // checked evidence already projected by recovery.
                 if !self.profile.protection_requirements().is_protected() {
@@ -1391,13 +1381,13 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
                 // ledger-witness horizon; an intent without an authenticated
                 // purpose or execution bound counts indefinitely.
                 // Total debits require their own checked release proof.
-                self.end_sent_attempt(intent);
+                self.end_sent_attempt(intent, None);
                 self.record_floor(intent).await;
                 self.tombstone_approval(intent);
             }
             SubmissionOutcome::NotSent { code, .. } => {
                 if self.is_exposed(&intent.envelope_hash) {
-                    self.end_sent_attempt(intent);
+                    self.end_sent_attempt(intent, Some(code));
                     self.record_floor(intent).await;
                     self.tombstone_approval(intent);
                 } else {
@@ -1409,10 +1399,11 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// The public report that no attempt carried `intent`'s bytes, under the
-    /// refusal `code`. It releases windowed records only.
+    /// An attached attempt needs its receipt for operator clear after consumption.
     fn report_not_sent(&self, intent: &SubmissionIntent, code: &str) {
-        self.end_unsent_attempt(code);
+        if self.operation.is_some() {
+            return self.end_sent_attempt(intent, Some(code));
+        }
         self.close_unsent_records(intent, UnwoundAfter::Reservation, code, None);
         self.remove_receipt(intent, ReceiptStore::abandon_unsent);
     }
@@ -1422,8 +1413,9 @@ impl WalletSubmissionRecorder<'_> {
     /// Ends a sent or exposed submission's attached operation attempt as
     /// `SentOutcomeUnknown` with its transaction hash: only the recovery
     /// passes settle what the network did with the bytes.
-    fn end_sent_attempt(&self, intent: &SubmissionIntent) {
-        self.end_attempt(&AttemptEnd::SentOutcomeUnknown {
+    fn end_sent_attempt(&self, intent: &SubmissionIntent, code: Option<&str>) {
+        self.end_attempt(AttemptEnd::SentOutcomeUnknown {
+            code: code.map(str::to_owned),
             tx_hash: stellar_agent_core::hex::decode_hex32(&intent.tx_hash).ok(),
         });
     }
@@ -1495,7 +1487,7 @@ impl WalletSubmissionRecorder<'_> {
                 "submission record: exposed receipt could not be marked submitted"
             );
         }
-        self.end_sent_attempt(intent);
+        self.end_sent_attempt(intent, None);
         self.tombstone_approval(intent);
     }
 
@@ -1512,6 +1504,7 @@ impl WalletSubmissionRecorder<'_> {
             drop(unsent);
             self.retain_exposed_refusal(intent);
         } else {
+            self.end_unsent_attempt(code);
             self.unwind_releasing(intent, reached, code, unsent);
         }
     }
@@ -1536,7 +1529,7 @@ impl WalletSubmissionRecorder<'_> {
         if let Err(error) = scope {
             let refusal = reservation_refusal(error, intent);
             if exposed {
-                self.end_sent_attempt(intent);
+                self.end_sent_attempt(intent, Some(refusal.code()));
                 self.tombstone_approval(intent);
             } else {
                 self.end_unsent_attempt(refusal.code());
@@ -1560,7 +1553,7 @@ impl WalletSubmissionRecorder<'_> {
                 {
                     let _ = self.write_pending_row(intent);
                 }
-                self.end_sent_attempt(intent);
+                self.end_sent_attempt(intent, None);
                 self.tombstone_approval(intent);
             } else {
                 self.end_unsent_attempt(error.code());
@@ -1630,9 +1623,12 @@ impl WalletSubmissionRecorder<'_> {
         if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
             let refusal = receipt_store_refusal(&error);
             if exposed {
-                self.end_sent_attempt(intent);
+                self.end_sent_attempt(intent, Some(refusal.code()));
                 self.tombstone_approval(intent);
+            } else if consuming && self.operation.is_some() {
+                self.end_sent_attempt(intent, Some(refusal.code()));
             } else {
+                self.end_unsent_attempt(refusal.code());
                 self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);
             }
             return Err(refusal.into());
@@ -2321,8 +2317,7 @@ impl WalletSubmissionRecorder<'_> {
 
     /// Undoes what `pre_send` wrote for a submission that was never sent.
     ///
-    /// The refusal tells the caller nothing left the wallet and invites a
-    /// retry. That retry rebuilds at the same sequence, so the records this
+    /// A retry rebuilds at the same sequence, so the records this
     /// attempt wrote have to go: a receipt left behind would refuse the retry
     /// as a duplicate, and a reservation left behind would count a spend that
     /// never happened against the operator's caps.
@@ -2344,7 +2339,6 @@ impl WalletSubmissionRecorder<'_> {
         code: &str,
         unsent: Option<crate::policy_state::UnsentReservation>,
     ) {
-        self.end_unsent_attempt(code);
         self.close_unsent_records(intent, reached, code, unsent);
         self.remove_receipt(intent, ReceiptStore::abandon_pre_submit);
     }
@@ -2577,7 +2571,8 @@ fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>,
     })
 }
 
-fn record_unavailable(detail: impl Into<String>) -> WalletError {
+/// Refuses a submission that cannot be recorded durably.
+pub fn record_unavailable(detail: impl Into<String>) -> WalletError {
     WalletError::Submission(SubmissionError::RecordUnavailable {
         detail: detail.into(),
     })
@@ -3606,6 +3601,7 @@ mod tests {
     #[allow(clippy::panic, reason = "checked fixture variant assertions")]
     fn checked_ledger_accounting_case(request_id: &str) {
         use crate::policy_state::ledger::AuthorizationState;
+        use stellar_agent_core::audit_log::schema::EventKind;
         use stellar_agent_core::profile::caip2::Caip2;
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -3626,11 +3622,13 @@ mod tests {
                     let _reset = Reset;
                     TEST_FAIL_MARK_SUBMITTED.set(failed_mark);
                     let result = fx.consume(&recorder);
-                    assert_eq!(
-                        result.is_err(),
-                        failed_mark,
-                        "{chain:?} entries={entries}: {result:?}"
-                    );
+                    let refusal = "submission.record_unavailable";
+                    if failed_mark {
+                        assert_eq!(result.unwrap_err().report("checked-mark").code(), refusal);
+                    } else {
+                        result.unwrap();
+                    }
+                    let retained = operation || !failed_mark;
                     let (state, consumption) = fx.ledger.consumed_record(fx.minted.id);
                     assert_eq!(state, AuthorizationState::Used);
                     let ConsumptionBinding::Transaction(bound) = consumption.unwrap() else {
@@ -3650,16 +3648,30 @@ mod tests {
                     let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
                         &fx.writer,
                     );
-                    assert!(
-                        rows.iter()
-                            .filter(|row| matches!(
-                                row.event_kind,
-                                stellar_agent_core::audit_log::schema::EventKind::OperationTransition { .. }
-                                    | stellar_agent_core::audit_log::schema::EventKind::ValueActionPending { .. }
-                            ))
-                            .all(|row| row.request_id == request_id),
-                        "one request identity across the stages"
-                    );
+                    let mut steps = Vec::new();
+                    for row in &rows {
+                        let step = match &row.event_kind {
+                            EventKind::OperationTransition { step, .. } => step.as_str(),
+                            EventKind::ValueActionPending { .. } => "pending",
+                            EventKind::ValueActionFailed { code, .. } => code.as_str(),
+                            _ => continue,
+                        };
+                        assert_eq!(row.request_id, request_id, "{step}");
+                        steps.push(step);
+                    }
+                    let mut expected = if operation {
+                        vec!["prepared", "authorized", "sending", "pending", "expose"]
+                    } else {
+                        vec!["pending"]
+                    };
+                    if failed_mark {
+                        expected.push(if operation {
+                            "sent_outcome_unknown"
+                        } else {
+                            refusal
+                        });
+                    }
+                    assert_eq!(steps, expected);
                     if let Some(attempt) = fx.attempt {
                         let bytes = std::fs::read(fx.ledger.store.path()).unwrap();
                         let wire: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
@@ -3670,10 +3682,20 @@ mod tests {
                             .iter()
                             .find(|r| r["id"] == id)
                             .unwrap();
-                        assert_eq!(
-                            record["state"],
-                            if failed_mark { "not_sent" } else { "sending" }
-                        );
+                        if failed_mark {
+                            assert_eq!(record["state"], "sent_outcome_unknown");
+                            assert_eq!(record["attempts"][0]["outcome"], "sent_outcome_unknown");
+                            assert_eq!(
+                                record["result"],
+                                serde_json::json!({
+                                    "tx_hash": fx.intent.tx_hash, "error_code": refusal,
+                                })
+                            );
+                        } else {
+                            assert_eq!(record["state"], "sending");
+                            assert!(record["attempts"][0]["outcome"].is_null());
+                            assert!(record["result"].is_null());
+                        }
                         let exposure = &record["attempts"][0]["exposure"];
                         assert_eq!(
                             exposure["identity"],
@@ -3691,24 +3713,40 @@ mod tests {
                         assert_eq!(record["attempts"][0]["pre_exposure_ledger"], 999);
                         assert_eq!(record["attempts"][0]["request_id"], request_id);
                     }
-                    assert_eq!(
-                        fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some(),
-                        !failed_mark
-                    );
-                    assert_eq!(
-                        fx.ledger
-                            .store
-                            .pending_reservations(&fx.ledger.profile)
-                            .unwrap()
-                            .len(),
-                        usize::from(entries && !failed_mark)
-                    );
+                    let receipt = fx.receipts.get(&fx.intent.envelope_hash).unwrap();
+                    if retained {
+                        let receipt = receipt.unwrap();
+                        assert_eq!(receipt.status, ReceiptStatus::Pending);
+                        assert_eq!(receipt.submitted, !failed_mark);
+                        assert_eq!(receipt.tx_hash, fx.intent.tx_hash);
+                        assert_eq!(receipt.envelope_hash, fx.intent.envelope_hash);
+                    } else {
+                        assert!(receipt.is_none());
+                    }
+                    let holds = fx
+                        .ledger
+                        .store
+                        .pending_reservations(&fx.ledger.profile)
+                        .unwrap();
+                    if entries && retained {
+                        assert_eq!(holds, [recorder.reservation(&fx.intent)]);
+                    } else {
+                        assert!(holds.is_empty());
+                    }
                     assert!(fx.writer.try_lock().is_ok(), "completion releases writer");
                     if failed_mark && entries {
-                        fx.ledger
+                        let retry = fx
+                            .ledger
                             .store
-                            .record_authorized(&fx.ledger.profile, &fx.request.holds)
-                            .expect("the failed mark releases the converted total debit even with empty recorder entries");
+                            .record_authorized(&fx.ledger.profile, &fx.request.holds);
+                        if operation {
+                            assert!(
+                                matches!(retry, Err(WindowStoreError::PolicyDenied { .. })),
+                                "{retry:?}"
+                            );
+                        } else {
+                            retry.expect("without exposure the converted total debit is released");
+                        }
                     }
                 }
             }
@@ -9194,7 +9232,11 @@ mod tests {
                     },
                 )
                 .await;
-            assert_not_sent(&fx, attempt, id, "submission.tx_rejected");
+            assert_eq!(
+                fx.operation_record(attempt)["state"],
+                "sent_outcome_unknown"
+            );
+            assert!(fx.authorization_record(id).get("native_release").is_none());
         }
 
         /// A rebuilt envelope with the same source and sequence and a different amount.
@@ -10009,10 +10051,7 @@ mod tests {
             assert_eq!(unknown.attempts, attempt.attempt_index);
         }
 
-        /// The recorder's outcome ends the attempt, after the exposure the
-        /// consumption committed. The `NotSent` arm ends it as `NotSent` with
-        /// an `Always` release row. Every other arm ends it as
-        /// `SentOutcomeUnknown` with the transaction hash.
+        /// Consumption commits exposure even when the first send misses its deadline.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -10083,17 +10122,23 @@ mod tests {
 
                 recorder.outcome(&sub.intent, &outcome).await;
 
+                let record = fx.operation_record(attempt);
+                assert_eq!(record["state"], "sent_outcome_unknown", "{label}: {record}");
+                assert_eq!(record["result"]["tx_hash"], tx_hash.as_str(), "{label}");
                 if let SubmissionOutcome::NotSent { code, .. } = &outcome {
-                    assert_not_sent(&fx, attempt, id, code);
-                } else {
-                    let record = fx.operation_record(attempt);
-                    assert_eq!(record["state"], "sent_outcome_unknown", "{label}: {record}");
-                    assert_eq!(record["result"]["tx_hash"], tx_hash.as_str(), "{label}");
                     assert!(
-                        fx.authorization_record(id).get("native_release").is_none(),
-                        "{label}: the spend stays counted"
+                        fx.receipts
+                            .get(&sub.intent.envelope_hash)
+                            .unwrap()
+                            .is_some()
                     );
+                    assert_eq!(record["result"]["error_code"], code.as_str());
+                    assert_mint_duplicate_sequence(&fx, &sub, &[], &tx_hash);
                 }
+                assert!(
+                    fx.authorization_record(id).get("native_release").is_none(),
+                    "{label}: the spend stays counted"
+                );
             }
         }
 
@@ -12156,7 +12201,7 @@ mod tests {
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
                 if end_not_sent {
-                    first.end_unsent_attempt("network.rpc_timeout");
+                    seed_legacy_not_sent(&fx, attempt, &first, &sub.intent);
                     assert_eq!(fx.operation_record(attempt)["state"], "not_sent", "{label}");
                 } else {
                     assert_eq!(fx.operation_record(attempt)["state"], "sending", "{label}");
@@ -12218,28 +12263,23 @@ mod tests {
             }
         }
 
-        async fn interrupt_not_sent_before_receipt_removal(
+        fn seed_legacy_not_sent(
             fx: &LedgerFixture,
+            attempt: OperationAttempt,
             recorder: &WalletSubmissionRecorder<'_>,
             intent: &SubmissionIntent,
         ) {
-            let held_lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(fx.receipts.lock_file_path().unwrap())
+            let mut guard = fx.writer.lock().unwrap();
+            OperationRecorder::new(&fx.window, &fx.profile, &mut *guard, "request")
+                .seed_legacy_not_sent(attempt.operation_id, attempt.attempt_index)
                 .unwrap();
-            held_lock.try_lock().unwrap();
-            recorder
-                .outcome(
-                    intent,
-                    &SubmissionOutcome::NotSent {
-                        code: "network.rpc_timeout".to_owned(),
-                        error: "send-by deadline passed before sendTransaction".to_owned(),
-                    },
-                )
-                .await;
-            drop(held_lock);
+            drop(guard);
+            recorder.close_unsent_records(
+                intent,
+                UnwoundAfter::Reservation,
+                "network.rpc_timeout",
+                None,
+            );
         }
 
         #[tokio::test]
@@ -12275,7 +12315,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            interrupt_not_sent_before_receipt_removal(&fx, &recorder, &sub.intent).await;
+            seed_legacy_not_sent(&fx, attempt, &recorder, &sub.intent);
 
             assert_eq!(fx.operation_record(attempt)["state"], "not_sent");
             assert_eq!(
@@ -12463,18 +12503,9 @@ mod tests {
                 )
                 .unwrap();
                 if sibling_not_sent {
-                    ops.transition(
+                    ops.seed_legacy_not_sent(
                         sibling_attempt.operation_id,
-                        Some(sibling_attempt.attempt_index),
-                        OperationState::NotSent,
-                        &crate::policy_state::TransitionEvidence {
-                            result: Some(crate::policy_state::OperationResult {
-                                error_code: Some("network.rpc_timeout".to_owned()),
-                                ..crate::policy_state::OperationResult::default()
-                            }),
-                            send_never_started: true,
-                            ..crate::policy_state::TransitionEvidence::default()
-                        },
+                        sibling_attempt.attempt_index,
                     )
                     .unwrap();
                 } else {
@@ -12559,7 +12590,7 @@ mod tests {
                 .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(first_auth).into())
                 .await
                 .unwrap();
-            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &sub.intent).await;
+            seed_legacy_not_sent(&setup.fx, first_attempt, &recorder, &sub.intent);
             assert_mint_duplicate_sequence(&setup.fx, &sub, &[], &sub.intent.tx_hash);
 
             // Load an authenticated legacy v21 snapshot carrying a second open grant
@@ -12784,7 +12815,7 @@ mod tests {
                 .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
-            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &intent).await;
+            seed_legacy_not_sent(&setup.fx, attempt, &recorder, &intent);
             assert_eq!(
                 setup.fx.operation_record(attempt)["attempts"][0]["outcome"],
                 "not_sent"

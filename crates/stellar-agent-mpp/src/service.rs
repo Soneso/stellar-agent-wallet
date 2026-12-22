@@ -16,7 +16,7 @@ use stellar_agent_core::{
         PolicyEngine, ToolDescriptor,
         v1::{ValueClass, ValueEffects},
     },
-    profile::schema::Profile,
+    profile::{protections::refuse_unsupported_write, schema::Profile},
 };
 use stellar_agent_network::{audit_acquisition, signing::Signer};
 
@@ -416,6 +416,8 @@ pub fn accounting_error(
 /// gate; its failure withholds the already-built credential. `on_withheld`
 /// runs exactly once for every failure after the claim.
 ///
+/// The caller refuses a protected profile before this call.
+///
 /// # Errors
 ///
 /// Returns `mpp.network_forbidden` for any passphrase other than testnet.
@@ -518,7 +520,7 @@ where
     // The withheld row names the side of the signed re-simulation send the
     // error came from. `pre_signing` is before the sign call, `signing` from
     // the sign call to just before the send, and `resimulation` at or after it.
-    let credential = match crate::sponsored::commit_sponsored_staged(
+    let (credential, request) = match crate::sponsored::commit_sponsored_staged(
         prepared,
         now_unix,
         network_passphrase,
@@ -540,64 +542,70 @@ where
             return Err(error);
         }
     };
-    let credential_bytes = match serde_json::to_vec(&credential) {
-        Ok(bytes) => bytes,
-        Err(_error) => {
+    (|| {
+        let credential_bytes = match serde_json::to_vec(&credential) {
+            Ok(bytes) => bytes,
+            Err(_error) => {
+                notify_withheld(
+                    &record,
+                    state_store.mark_indeterminate(authorization_id, now_unix),
+                    "credential_encoding",
+                    true,
+                    true,
+                    &mut on_withheld,
+                );
+                return Err(MppError::state_unavailable());
+            }
+        };
+        let digest: [u8; 32] = Sha256::digest(&credential_bytes).into();
+        drop(credential_bytes);
+        record = match state_store.mark_delivery_pending(authorization_id, digest, now_unix) {
+            Ok(record) => record,
+            Err(error) => {
+                notify_withheld(
+                    &record,
+                    state_store.mark_indeterminate(authorization_id, now_unix),
+                    "delivery_state",
+                    true,
+                    true,
+                    &mut on_withheld,
+                );
+                return Err(error);
+            }
+        };
+
+        if let Err(error) = before_delivery(&AuthorizedCharge {
+            record: &record,
+            payer: &payer,
+            value_effects: &effects,
+        }) {
             notify_withheld(
                 &record,
-                state_store.mark_indeterminate(authorization_id, now_unix),
-                "credential_encoding",
-                true,
-                true,
-                &mut on_withheld,
-            );
-            return Err(MppError::state_unavailable());
-        }
-    };
-    let digest: [u8; 32] = Sha256::digest(&credential_bytes).into();
-    drop(credential_bytes);
-    record = match state_store.mark_delivery_pending(authorization_id, digest, now_unix) {
-        Ok(record) => record,
-        Err(error) => {
-            notify_withheld(
-                &record,
-                state_store.mark_indeterminate(authorization_id, now_unix),
-                "delivery_state",
+                state_store.mark_authorized_withheld(authorization_id, now_unix),
+                "authorization_audit",
                 true,
                 true,
                 &mut on_withheld,
             );
             return Err(error);
         }
-    };
-
-    if let Err(error) = before_delivery(&AuthorizedCharge {
-        record: &record,
-        payer: &payer,
-        value_effects: &effects,
-    }) {
-        notify_withheld(
-            &record,
-            state_store.mark_authorized_withheld(authorization_id, now_unix),
-            "authorization_audit",
-            true,
-            true,
-            &mut on_withheld,
-        );
-        return Err(error);
-    }
-    if let Err(error) = state_store.mark_authorized(authorization_id, now_unix) {
-        notify_withheld(
-            &record,
-            state_store.mark_authorized_withheld(authorization_id, now_unix),
-            "final_state",
-            true,
-            true,
-            &mut on_withheld,
-        );
-        return Err(error);
-    }
-    Ok(credential)
+        if let Err(error) = state_store.mark_authorized(authorization_id, now_unix) {
+            notify_withheld(
+                &record,
+                state_store.mark_authorized_withheld(authorization_id, now_unix),
+                "final_state",
+                true,
+                true,
+                &mut on_withheld,
+            );
+            return Err(error);
+        }
+        Ok(credential)
+    })()
+    .map_err(|mut error: MppError| {
+        error.request = Some(request);
+        error
+    })
 }
 
 /// Reports a withheld charge once, with the record its terminal `transition`
@@ -632,12 +640,25 @@ fn notify_withheld<OnWithheld>(
 /// Failure returned by [`commit_with_audit`].
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
-    /// Policy accounting or audit refusal that keeps its wallet code.
+    /// Protected profile, policy accounting or audit refusal that keeps its
+    /// wallet code.
     #[error(transparent)]
     Wallet(WalletError),
     /// MPP lifecycle, approval, signing, simulation, or state refusal.
     #[error(transparent)]
     Mpp(MppError),
+}
+
+impl CommitError {
+    fn from_service(error: MppError, refusal: Option<WalletError>) -> Self {
+        match refusal {
+            Some(wallet) => CommitError::Wallet(match error.request {
+                Some(request) => WalletError::AfterSignedRequest(Box::new(wallet), request),
+                None => wallet,
+            }),
+            None => CommitError::Mpp(error),
+        }
+    }
 }
 
 fn authorization_id_hash(authorization_id: &str) -> String {
@@ -665,8 +686,11 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`CommitError::Wallet`] on a typed policy-accounting or audit-log
-/// refusal and [`CommitError::Mpp`] on any other commit failure.
+/// Returns [`CommitError::Wallet`] for a protected `profile` before any other
+/// check, with `network.mainnet_write_forbidden` on mainnet and
+/// `profile.protected_writes_unavailable` on testnet. It also returns it on a
+/// typed policy-accounting or audit-log refusal, and [`CommitError::Mpp`] on any
+/// other commit failure.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates and audit context stay explicit at the commit boundary"
@@ -687,6 +711,8 @@ pub async fn commit_with_audit(
     profile_name: &str,
     audit_binding: BindingCheck,
 ) -> Result<crate::CredentialOutput, CommitError> {
+    refuse_unsupported_write(profile_name, profile.protection_requirements())
+        .map_err(CommitError::Wallet)?;
     // Policy and audit refusals retain their wallet code while the MPP
     // service withholds the credential at its accounting or delivery gate.
     let wallet_refusal: Mutex<Option<WalletError>> = Mutex::new(None);
@@ -761,13 +787,7 @@ pub async fn commit_with_audit(
         },
     )
     .await
-    .map_err(|error| {
-        wallet_refusal
-            .into_inner()
-            .ok()
-            .flatten()
-            .map_or(CommitError::Mpp(error), CommitError::Wallet)
-    })
+    .map_err(|error| CommitError::from_service(error, wallet_refusal.into_inner().ok().flatten()))
 }
 
 /// Writes the strict `mpp_receipt_observed` audit row for a recorded receipt.
@@ -924,7 +944,10 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use serde_json::json;
-    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_core::{
+        policy::{McpToolRegistration, NoopPolicyEngine, ToolValueKind},
+        profile::{ProtectionSetting, caip2::TESTNET_PASSPHRASE},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -1617,6 +1640,23 @@ mod tests {
         .await
         .expect_err("audit failure must withhold");
         assert_eq!(error.code(), "mpp.state_unavailable");
+        let reply = match CommitError::from_service(error, Some(sign_refused())) {
+            CommitError::Wallet(wallet) => stellar_agent_core::Envelope::err(&wallet),
+            CommitError::Mpp(error) => error.envelope(),
+        }
+        .error
+        .expect("audit refusal");
+        assert_eq!(reply.code, sign_refused().code());
+        let details = reply.details.expect("signed request");
+        let ledger = details["signature_expiration_ledger"]
+            .as_u64()
+            .expect("expiration ledger");
+        assert!(
+            reply
+                .message
+                .contains(&format!("expiration ledger {ledger}"))
+        );
+        assert!(details["envelope_hash"].is_string());
         assert_eq!(
             state
                 .load(&preview.authorization_id)
@@ -1651,8 +1691,9 @@ mod tests {
     #[serial_test::serial]
     async fn ambiguous_policy_accounting_fails_before_signing() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let directory = TempDir::new().expect("tempdir");
-        let state = store(&directory);
+        let directory = stellar_agent_test_support::sandbox::StateSandbox::new().expect("tempdir");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(directory.path());
+        let state = crate::store::tests::test_store(directory.path().join("mpp.state"), [7; 32]);
         let (prepared, signer, rpc) = prepared_fixture(NOW).await;
         let preview = persist_prepared_authorization(
             "policy-failure",
@@ -1665,6 +1706,55 @@ mod tests {
             None,
         )
         .expect("persist");
+        let stored = std::fs::read(directory.path().join("mpp.state")).expect("stored state");
+        for (profile, code) in [
+            (
+                Profile::builder_mainnet("https://rpc.example.invalid", "svc", "acct", "n", "a"),
+                "network.mainnet_write_forbidden",
+            ),
+            (
+                Profile::builder_testnet("svc", "acct", "n", "a")
+                    .protections(ProtectionSetting::MainnetEquivalent),
+                "profile.protected_writes_unavailable",
+            ),
+        ] {
+            let counted =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1; 32]);
+            let error = commit_with_audit(
+                &state,
+                None,
+                None,
+                &AttestationBinding::new("default", "stellar:testnet"),
+                &preview.authorization_id,
+                NOW + 1,
+                TESTNET_PASSPHRASE,
+                &counted,
+                &rpc,
+                &NoopPolicyEngine,
+                &ToolDescriptor::from_registration(&McpToolRegistration {
+                    name: "stellar_mpp_charge_commit",
+                    destructive_hint: true,
+                    read_only_hint: false,
+                    chain_id_required: false,
+                    value_kind: ToolValueKind::MovesValue,
+                }),
+                &profile.with_noop_engine().build(),
+                "policy-failure",
+                BindingCheck::Enforce,
+            )
+            .await
+            .expect_err("a protected profile must be refused");
+            assert!(
+                matches!(&error, CommitError::Wallet(refusal) if refusal.code() == code),
+                "{error:?}"
+            );
+            assert_eq!(counted.key_accesses(), 0, "{code}");
+            assert_eq!(
+                std::fs::read(directory.path().join("mpp.state")).expect("stored state"),
+                stored,
+                "{code}"
+            );
+        }
         let mut event = None;
         commit_authorization(
             &state,
@@ -2171,6 +2261,16 @@ mod tests {
             signed_requests: std::sync::atomic::AtomicUsize::new(0),
         };
         let (events, status, error) = commit_with("resimulation", &signer, &rpc, prepared).await;
+        let reply = error.envelope().error.expect("charge failure");
+        let details = reply.details.expect("signed request");
+        let ledger = details["signature_expiration_ledger"]
+            .as_u64()
+            .expect("expiration ledger");
+        assert!(
+            reply
+                .message
+                .contains(&format!("expiration ledger {ledger}"))
+        );
         assert_eq!(error.code(), "mpp.simulation_failed");
         assert_eq!(events, vec![("resimulation", true, true)]);
         assert_eq!(

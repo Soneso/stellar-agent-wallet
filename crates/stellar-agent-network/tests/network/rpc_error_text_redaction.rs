@@ -142,7 +142,7 @@ impl EchoingEndpoint {
 }
 
 /// Splits an `RpcUnreachable` into its two fields.
-fn unreachable_parts(err: NetworkError) -> (String, String) {
+fn unreachable_parts(err: &NetworkError) -> (&str, &str) {
     match err {
         NetworkError::RpcUnreachable { url, reason } => (url, reason),
         other => panic!("expected RpcUnreachable, got {other:?}"),
@@ -163,13 +163,13 @@ async fn fetch_account_scrubs_the_server_text_from_its_reason() {
     let WalletError::Network(network) = err else {
         panic!("expected a network error, got {err:?}");
     };
-    let (url, reason) = unreachable_parts(network);
+    let (url, reason) = unreachable_parts(&network);
     assert_eq!(
         url,
         endpoint.server.uri(),
         "the endpoint keeps its authority"
     );
-    endpoint.assert_scrubbed(&reason);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -188,12 +188,12 @@ async fn get_ledger_entries_scrubs_the_server_text_from_its_reason() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(err);
+    let (_, reason) = unreachable_parts(&err);
     assert!(
         reason.starts_with("getLedgerEntries failed: "),
         "the prefix stays: {reason}"
     );
-    endpoint.assert_scrubbed(&reason);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -212,8 +212,8 @@ async fn get_fee_stats_scrubs_the_server_text_from_its_reason() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(err);
-    endpoint.assert_scrubbed(&reason);
+    let (_, reason) = unreachable_parts(&err);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -232,12 +232,12 @@ async fn get_health_scrubs_the_server_text_from_its_reason() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(err);
+    let (_, reason) = unreachable_parts(&err);
     assert!(
         reason.starts_with("getHealth failed: "),
         "the prefix stays: {reason}"
     );
-    endpoint.assert_scrubbed(&reason);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -308,7 +308,7 @@ async fn simulate_wrapper_preserves_request_and_scrubs_transport_errors() {
         .simulate_transaction_envelope(&envelope)
         .await
         .expect_err("the endpoint answers with an error object");
-    let (url, reason) = unreachable_parts(err);
+    let (url, reason) = unreachable_parts(&err);
     assert_eq!(
         url,
         endpoint.server.uri(),
@@ -318,7 +318,7 @@ async fn simulate_wrapper_preserves_request_and_scrubs_transport_errors() {
         reason.starts_with("simulateTransaction failed: "),
         "the prefix stays: {reason}"
     );
-    endpoint.assert_scrubbed(&reason);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -337,12 +337,12 @@ async fn get_transaction_status_scrubs_the_server_text_from_its_reason() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(err);
+    let (_, reason) = unreachable_parts(&err);
     assert!(
         reason.starts_with("getTransaction failed: "),
         "the prefix stays: {reason}"
     );
-    endpoint.assert_scrubbed(&reason);
+    endpoint.assert_scrubbed(reason);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -365,8 +365,8 @@ async fn wasm_hash_fetch_carries_the_scrubbed_network_error() {
     let FetchContractWasmHashError::Unavailable { source, .. } = err else {
         panic!("expected Unavailable, got {err:?}");
     };
-    let (_, reason) = unreachable_parts(source);
-    endpoint.assert_scrubbed(&reason);
+    let (_, reason) = unreachable_parts(&source);
+    endpoint.assert_scrubbed(reason);
     endpoint.assert_scrubbed(&display);
 }
 
@@ -412,14 +412,15 @@ async fn send_failure_reports_a_scrubbed_malformed_transaction() {
         .count();
     assert_eq!(sends, 1, "the send must reach the endpoint once");
     assert_eq!(err.code(), "submission.tx_malformed");
-    let WalletError::Submission(SubmissionError::TxMalformed { detail }) = err else {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    let WalletError::Submission(SubmissionError::TxMalformed { detail }) = err.inner() else {
         panic!("expected TxMalformed, got {err:?}");
     };
     assert!(
         detail.starts_with("\"No status yet: "),
         "the detail quotes the client's wording without a prefix: {detail}"
     );
-    endpoint.assert_scrubbed(&detail);
+    endpoint.assert_scrubbed(detail);
     assert!(
         !detail.contains("http://"),
         "no scheme survives in the detail: {detail}"
@@ -496,7 +497,8 @@ async fn unexpected_transaction_status_enters_the_reason_scrubbed() {
     .await
     .expect_err("the endpoint reports an unknown status");
 
-    let WalletError::Network(network) = err else {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    let WalletError::Network(network) = err.inner() else {
         panic!("expected a network error, got {err:?}");
     };
     let (_, reason) = unreachable_parts(network);
@@ -520,6 +522,7 @@ async fn unexpected_transaction_status_enters_the_reason_scrubbed() {
     .await
     .expect_err("the endpoint reports an unknown status");
 
+    super::assert_sent(&err, envelope.envelope_xdr());
     assert_eq!(
         err.code(),
         "submission.tx_timeout",
@@ -565,7 +568,8 @@ async fn idempotent_send_failure_reports_a_scrubbed_reason() {
     .await
     .expect_err("the endpoint answers the send with an error object");
 
-    let WalletError::Network(network) = err else {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    let WalletError::Network(network) = err.inner() else {
         panic!("expected a network error, got {err:?}");
     };
     let (url, reason) = unreachable_parts(network);
@@ -578,7 +582,7 @@ async fn idempotent_send_failure_reports_a_scrubbed_reason() {
         reason.starts_with("\"transaction submission failed: No status yet: "),
         "the reason quotes the send failure: {reason}"
     );
-    endpoint.assert_scrubbed_and_cut_before_the_data(&reason, true);
+    endpoint.assert_scrubbed_and_cut_before_the_data(reason, true);
     assert!(
         !reason.contains("http://"),
         "no scheme survives in the reason: {reason}"
@@ -607,7 +611,8 @@ async fn idempotent_unexpected_status_enters_the_reason_scrubbed() {
     .await
     .expect_err("the endpoint reports an unknown status");
 
-    let WalletError::Network(network) = err else {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    let WalletError::Network(network) = err.inner() else {
         panic!("expected a network error, got {err:?}");
     };
     let (_, reason) = unreachable_parts(network);
@@ -708,7 +713,7 @@ async fn rpc_unreachable_reason_is_bounded_and_quoted() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(err);
+    let (_, reason) = unreachable_parts(&err);
     let quoted = reason
         .strip_prefix("getHealth failed: ")
         .unwrap_or_else(|| panic!("the prefix stays: {reason}"));

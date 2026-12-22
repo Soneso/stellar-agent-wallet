@@ -96,8 +96,9 @@ use crate::signing::ledger_witness::{
     witness_signing_ledger,
 };
 use crate::submit::{
-    DeclaredSubInvocations, attribute_signed_tree_refusal, check_declared_sub_invocations,
-    check_simulated_root, map_sent_by_error, simulate_within_budget,
+    DeclaredSubInvocations, SubmitInvokeResult, attribute_signed_tree_refusal,
+    check_declared_sub_invocations, check_simulated_root, map_sent_by_error,
+    simulate_within_budget,
 };
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
@@ -109,18 +110,6 @@ use stellar_agent_network::{
 /// A failed timelock submission: the text error every classifier reads and
 /// the error the wallet shows.
 pub(crate) type TimelockSubmitFailure = SimulationFailure;
-
-/// Result returned by [`submit_timelock_invoke_described`].
-///
-/// Mirrors the shape of `SubmitInvokeResult` from `submit.rs` for consistency
-/// across the timelock call sites.
-#[derive(Debug)]
-pub(crate) struct TimelockSubmitResult {
-    /// Predicted return `ScVal` from the accepted unsigned simulation, including recovery.
-    pub(crate) return_val: ScVal,
-    /// Confirmed transaction hash (64-character hex string).
-    pub(crate) tx_hash: String,
-}
 
 // ── Arguments struct ──────────────────────────────────────────────────────────
 
@@ -284,7 +273,7 @@ fn validate_timelock_auth_entries(
 )]
 pub(crate) async fn submit_timelock_invoke_described(
     args: TimelockSubmitArgs<'_>,
-) -> Result<TimelockSubmitResult, TimelockSubmitFailure> {
+) -> Result<SubmitInvokeResult, TimelockSubmitFailure> {
     let host_function = HostFunction::InvokeContract(args.invocation.clone());
     crate::submit::check_invoke_address_forms(&host_function)?;
 
@@ -441,6 +430,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             &sim_envelope,
             pre_submit_budget,
             "simulate_recovery",
+            None,
             |e| format!("simulate_transaction_envelope failed: {e}"),
         )
         .await?;
@@ -553,6 +543,7 @@ pub(crate) async fn submit_timelock_invoke_described(
     } else {
         None
     };
+    let mut sent = false;
     let prepared = async {
         let signed_entries: Vec<SorobanAuthorizationEntry> = match &entry_gate {
             Some(gate) => {
@@ -718,6 +709,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             &resim_envelope,
             pre_submit_budget,
             "simulate_resim",
+            signs_entries.then_some(&mut sent),
             |e| {
                 format!(
                     "{}: re-simulate simulate_transaction_envelope failed: {e}",
@@ -867,7 +859,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             if let Some(gate) = &entry_gate {
                 crate::submit::cancel_unexposed_admission(&args.admission, gate).await;
             }
-            return Err(error);
+            return Err(error.after_simulation(sent.then_some(signature_expiration_ledger)));
         }
     };
 
@@ -924,7 +916,7 @@ pub(crate) async fn submit_timelock_invoke_described(
         Ok(signed) => signed,
         Err(error) => {
             crate::submit::cancel_unexposed_admission(&args.admission, &gate).await;
-            return Err(error);
+            return Err(error.after_simulation(sent.then_some(signature_expiration_ledger)));
         }
     };
     // ── Submit ────────────────────────────────────────────────────────────────
@@ -950,10 +942,14 @@ pub(crate) async fn submit_timelock_invoke_described(
             args.timeout,
             args.op_label,
             &final_signed_xdr,
+            final_expiration,
+            sent,
         )
     })?;
 
-    Ok(TimelockSubmitResult {
+    Ok(SubmitInvokeResult {
+        ledger: submission.ledger,
+        request: crate::submit::signed_envelope_request(final_expiration, &final_signed_xdr),
         return_val,
         tx_hash: submission.tx_hash,
     })
@@ -964,7 +960,7 @@ pub(crate) async fn submit_timelock_invoke_described(
 #[cfg(test)]
 pub(crate) async fn submit_timelock_invoke_with_g_key_auth(
     args: TimelockSubmitArgs<'_>,
-) -> Result<TimelockSubmitResult, SaError> {
+) -> Result<SubmitInvokeResult, SaError> {
     submit_timelock_invoke_described(args)
         .await
         .map_err(TimelockSubmitFailure::into_shown)
@@ -1159,17 +1155,6 @@ mod tests {
             !matches!(hf, HostFunction::InvokeContract(_)),
             "UploadContractWasm must not match InvokeContract"
         );
-    }
-
-    /// Verifies the `TimelockSubmitResult` struct is constructable with expected fields.
-    #[test]
-    fn timelock_submit_result_fields() {
-        let result = TimelockSubmitResult {
-            return_val: ScVal::Void,
-            tx_hash: "a".repeat(64),
-        };
-        assert_eq!(result.tx_hash.len(), 64);
-        assert!(matches!(result.return_val, ScVal::Void));
     }
 
     /// Verifies `TimelockSubmitArgs` compiles with expected field types.
@@ -1679,7 +1664,7 @@ mod tests {
 
         struct Outcome {
             sent: Option<TransactionEnvelope>,
-            result: Result<super::super::TimelockSubmitResult, SaError>,
+            result: Result<super::super::SubmitInvokeResult, SaError>,
             signs: usize,
             auth_signs: usize,
             source_signs: usize,
@@ -2384,7 +2369,7 @@ mod tests {
             use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
             use super::super::super::{
-                TimelockSubmitArgs, TimelockSubmitResult, submit_timelock_invoke_with_g_key_auth,
+                SubmitInvokeResult, TimelockSubmitArgs, submit_timelock_invoke_with_g_key_auth,
             };
             use super::{Chain, Rpc, SEED, assert_signed_at, leaf, schedule};
             use crate::SaError;
@@ -2476,7 +2461,7 @@ mod tests {
 
             struct Outcome {
                 sent: Option<stellar_xdr::TransactionEnvelope>,
-                result: Result<TimelockSubmitResult, SaError>,
+                result: Result<SubmitInvokeResult, SaError>,
                 signs: usize,
                 resimulated: Vec<stellar_xdr::SorobanAuthorizationEntry>,
             }
@@ -2569,13 +2554,33 @@ mod tests {
                 (failure, signer.sign_calls(), primary.sends().await)
             }
 
+            fn assert_simulation_request(error: &SaError, ledger: Option<u32>) -> &SaError {
+                let request = ledger.map(|ledger| stellar_agent_core::error::SignedRequest {
+                    ledger: Some(ledger),
+                    envelope_hash: None,
+                });
+                assert_eq!(error.signed_request(), request.as_ref());
+                error.inner()
+            }
+
+            fn auth_payload_reason(error: &SaError) -> &str {
+                match error.inner() {
+                    SaError::AuthEntryConstructionFailed {
+                        stage: "auth_payload",
+                        redacted_reason,
+                    } => redacted_reason,
+                    other => panic!("expected an auth payload refusal, got {other:?}"),
+                }
+            }
+
             /// Asserts that `failure` keeps the host class in its text error
             /// and shows the event code with the same variant and phase.
             fn assert_described(
                 failure: crate::timelock_submit::TimelockSubmitFailure,
                 prefix: &str,
+                ledger: Option<u32>,
             ) {
-                match failure.text_error() {
+                match assert_simulation_request(failure.text_error(), ledger) {
                     SaError::DeploymentFailed {
                         phase: "simulate",
                         redacted_reason,
@@ -2588,13 +2593,13 @@ mod tests {
                 assert!(failure.is_described());
                 let shown = failure.into_shown();
                 assert_eq!(shown.wire_code(), "sa.deployment_failed");
-                match shown {
+                match assert_simulation_request(&shown, ledger) {
                     SaError::DeploymentFailed {
                         phase: "simulate",
                         redacted_reason,
                     } => assert_eq!(
                         redacted_reason,
-                        format!("{prefix}: Error(Contract, #4004) [OZ:Unauthorized]")
+                        &format!("{prefix}: Error(Contract, #4004) [OZ:Unauthorized]")
                     ),
                     other => panic!("expected the simulate refusal, got {other:?}"),
                 }
@@ -2616,13 +2621,13 @@ mod tests {
                 let _guard_home =
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 let (failure, signs, sends) = refusal_at(1).await;
-                assert_described(failure, "schedule simulation returned error");
+                assert_described(failure, "schedule simulation returned error", None);
                 assert_eq!(signs, 0);
                 assert_eq!(sends, 0);
             }
 
             /// The signed re-simulation refusal shows the code the timelock's
-            /// event confirms, without sending.
+            /// event confirms, before the transaction send.
             #[tokio::test]
             #[serial_test::serial]
             async fn signed_timelock_refusal_uses_response_events() {
@@ -2637,7 +2642,11 @@ mod tests {
                 let _guard_home =
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 let (failure, signs, sends) = refusal_at(2).await;
-                assert_described(failure, "schedule re-simulate returned error");
+                assert_described(
+                    failure,
+                    "schedule re-simulate returned error",
+                    Some(LEDGER + 100),
+                );
                 assert!(signs >= 1, "the entries are signed before re-simulation");
                 assert_eq!(sends, 0);
             }
@@ -2657,6 +2666,7 @@ mod tests {
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 stellar_agent_test_support::keyring_mock::install().unwrap();
                 for stage in ["initial", "recovery", "resim"] {
+                    let ledger = (stage == "resim").then_some(LEDGER + 100);
                     for busy in [1, 4] {
                         let start = if stage == "initial" { 1 } else { 2 };
                         let primary = Endpoint::start(Chain {
@@ -2674,10 +2684,12 @@ mod tests {
                                 if stage == "recovery" { 4 } else { 3 }
                             );
                         } else {
+                            let error = outcome.result.as_ref().unwrap_err();
+                            assert_simulation_request(error, ledger);
                             assert!(
-                                matches!(outcome.result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if redacted_reason.contains("simulate_transaction_envelope failed: ")),
-                                "{stage}: {:?}",
-                                outcome.result
+                                auth_payload_reason(error)
+                                    .contains("simulate_transaction_envelope failed: "),
+                                "{stage}: {error:?}"
                             );
                             assert_eq!(primary.simulations.load(Ordering::SeqCst), start + 3);
                             assert_eq!(primary.sends().await, 0);
@@ -2707,6 +2719,7 @@ mod tests {
                             Duration::from_secs(2),
                         );
                         let error = outcome.result.unwrap_err();
+                        assert_simulation_request(&error, ledger);
                         assert_eq!(
                             serde_json::to_value(error).unwrap(),
                             serde_json::to_value(budget.elapsed(
@@ -2799,17 +2812,12 @@ mod tests {
 
             /// Asserts the pre-submit deadline refusal of `stage`.
             fn assert_deadline_refusal(outcome: &Outcome, stage: &str) {
-                match &outcome.result {
-                    Err(SaError::AuthEntryConstructionFailed {
-                        stage: "auth_payload",
-                        redacted_reason,
-                    }) => assert!(
-                        redacted_reason
-                            .starts_with(&format!("{stage} exceeded collective pre-submit budget")),
-                        "{stage}: {redacted_reason}"
-                    ),
-                    other => panic!("expected the deadline refusal of {stage}, got {other:?}"),
-                }
+                let error = outcome.result.as_ref().unwrap_err();
+                let reason = auth_payload_reason(error);
+                assert!(
+                    reason.starts_with(&format!("{stage} exceeded collective pre-submit budget")),
+                    "{stage}: {reason}"
+                );
             }
 
             async fn submit_at(primary: u32, secondary: u32) -> Outcome {
@@ -2976,9 +2984,13 @@ mod tests {
                         assert_eq!(signer.source.sign_calls(), 1);
                         assert_eq!(recorder.cancels.load(Ordering::SeqCst), 0);
                     } else {
+                        let error = result.as_ref().unwrap_err();
+                        assert_simulation_request(error, Some(LEDGER + 100));
                         assert!(
-                            matches!(result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if redacted_reason.starts_with("schedule: re-simulate simulate_transaction_envelope failed: ")),
-                            "{result:?}"
+                            auth_payload_reason(error).starts_with(
+                                "schedule: re-simulate simulate_transaction_envelope failed: "
+                            ),
+                            "{error:?}"
                         );
                         assert_eq!(signer.source.sign_calls(), 0);
                         assert_eq!(primary.sends().await, 0);
@@ -3254,8 +3266,11 @@ mod tests {
                     if predictions[0] != predictions[1] {
                         assert!(
                             matches!(
-                                result,
-                                Err(SaError::IntentBindingMismatch { field: "purpose" })
+                                assert_simulation_request(
+                                    result.as_ref().unwrap_err(),
+                                    (signatures == 1).then_some(LEDGER + 100)
+                                ),
+                                SaError::IntentBindingMismatch { field: "purpose" }
                             ),
                             "{result:?}"
                         );
@@ -3431,10 +3446,13 @@ mod tests {
                     } else if case.starts_with("sequence") {
                         assert!(
                             matches!(
-                                result,
-                                Err(SaError::IntentBindingMismatch {
+                                assert_simulation_request(
+                                    result.as_ref().unwrap_err(),
+                                    Some(LEDGER + 100)
+                                ),
+                                SaError::IntentBindingMismatch {
                                     field: "envelope_sequence"
-                                })
+                                }
                             ),
                             "{result:?}"
                         );
@@ -3883,18 +3901,8 @@ mod tests {
 
                 let outcome = submit(&primary, &secondary.witness_uri()).await;
 
-                match &outcome.result {
-                    Err(SaError::AuthEntryConstructionFailed {
-                        stage: "auth_payload",
-                        redacted_reason,
-                    }) => assert!(
-                        redacted_reason.starts_with(
-                            "fetch_account_submit exceeded collective pre-submit budget"
-                        ),
-                        "{redacted_reason}"
-                    ),
-                    other => panic!("expected the final fetch's deadline refusal, got {other:?}"),
-                }
+                assert_deadline_refusal(&outcome, "fetch_account_submit");
+                assert_simulation_request(outcome.result.as_ref().unwrap_err(), Some(LEDGER + 100));
                 assert_eq!(outcome.signs, 1, "the authorization entry alone is signed");
                 assert_eq!(
                     outcome.resimulated.len(),
@@ -3926,6 +3934,15 @@ mod tests {
                 .await;
 
                 assert_deadline_refusal(&outcome, "sign_envelope");
+                assert!(
+                    outcome
+                        .result
+                        .as_ref()
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("A signed object left the wallet")
+                );
                 assert_eq!(outcome.signs, 1, "the authorization entry alone is signed");
                 assert_eq!(primary.sends().await, 0, "nothing is sent");
             }
@@ -4058,7 +4075,7 @@ mod tests {
                     }
                 }
 
-                for bound in [true, false] {
+                for (bound, source_only) in [(true, false), (false, false), (true, true)] {
                     stellar_agent_test_support::keyring_mock::install().unwrap();
                     let dir = tempfile::tempdir().unwrap();
                     let mut profile =
@@ -4142,7 +4159,11 @@ mod tests {
                         advance: Duration::from_secs(10),
                         seen: Mutex::new(None),
                     };
-                    let primary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let primary = Endpoint::start(Chain {
+                        source_account_auth: source_only,
+                        ..Chain::at(LEDGER)
+                    })
+                    .await;
                     let secondary = Endpoint::start(Chain::at(LEDGER)).await;
                     let signer = super::AuthAndSourceSigner {
                         auth: CountingSigner::new(SEED),
@@ -4162,20 +4183,27 @@ mod tests {
                     .await;
                     tokio::time::resume();
 
-                    match &result {
-                        Err(SaError::AuthEntryConstructionFailed {
-                            stage: "auth_payload",
-                            redacted_reason,
-                        }) => assert!(
-                            redacted_reason.starts_with(
-                                "send_transaction exceeded collective pre-submit budget"
-                            ),
-                            "bound={bound}: {redacted_reason}"
-                        ),
-                        other => panic!(
-                            "bound={bound}: expected send_transaction budget refusal, got {other:?}"
-                        ),
+                    let error = result.as_ref().err().unwrap();
+                    assert_eq!(
+                        error
+                            .to_string()
+                            .contains("A signed object left the wallet"),
+                        !source_only,
+                        "{error}"
+                    );
+                    if !source_only {
+                        assert!(
+                            error
+                                .to_string()
+                                .contains(&format!("ledger {}", LEDGER + 100)),
+                            "{error}"
+                        );
                     }
+                    assert!(
+                        auth_payload_reason(error)
+                            .starts_with("send_transaction exceeded collective pre-submit budget"),
+                        "bound={bound}: {error:?}"
+                    );
                     let (tx_hash, envelope_hash) = recorder.seen.lock().unwrap().clone().unwrap();
                     assert_eq!(primary.sends().await, 0, "bound={bound}");
                     let receipt = receipts.get(&envelope_hash).unwrap().unwrap();

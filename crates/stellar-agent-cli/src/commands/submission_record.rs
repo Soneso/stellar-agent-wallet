@@ -1,19 +1,12 @@
-//! Building the durable-submission recorder, reconciling what stands open, and
-//! reporting what the submit layer refused.
+//! CLI policy loading and output for durable submissions.
 //!
-//! Every value verb that broadcasts records its submission before the
-//! transaction is sent; on standard testnet it records a reported success on
-//! the receipt, while on mainnet and protected testnet the receipt stays
-//! `Pending` until checked recovery projects the outcome. The construction is
-//! identical across the verbs, so it lives here once. So do the
-//! reconciliation pass each verb runs before its policy gate and the mapping
-//! of the three unresolved-submission refusals. That mapping turns each
-//! refusal into a response an operator or an agent can act on.
+//! The network submission flow owns ordinary recording and reconciliation.
+//! Standard testnet records primary success on the receipt. Protected
+//! receipts stay pending until checked recovery projects the outcome.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use stellar_agent_network::submission_record::record_unavailable;
 
-use stellar_agent_core::audit_log::schema::ValueLegRecord;
-use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 use stellar_agent_core::mainnet::decision::MainnetProvenance;
@@ -27,8 +20,7 @@ use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 use stellar_agent_network::mainnet::authority::MainnetAuthority;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
-    self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
-    checked_sizing, open_receipts, submission_details,
+    self, PreparedRecorder, UnresolvedSubmission, audit_legs, open_receipts,
 };
 use stellar_agent_network::{
     ApprovalTombstone, CheckedChain, CheckedWriteContext, NetworkContext, StellarRpcClient,
@@ -39,6 +31,12 @@ pub(crate) use stellar_agent_network::submission_flow::StageMarkedRecorder;
 
 use super::policy_engine::{build_v1_policy_engine, evaluate_value_moving_policy_with_value};
 use crate::common::profile_access::ProfileOrigin;
+pub(super) use stellar_agent_network::submission_flow::{
+    SubmitRecord, observe_and_refresh_intents, observe_intents, settlement_oracle_in,
+};
+pub(crate) use stellar_agent_network::submission_flow::{
+    accounting_audit_writer, reconcile_open_reservations,
+};
 
 pub(super) fn defi_entry(
     name: Option<&str>,
@@ -168,94 +166,9 @@ impl DefiOperation<'_> {
     }
 }
 
-/// Observes retained intents before the caller constructs its policy engine.
-pub(super) async fn observe_intents(profile: &Profile, profile_name: &str) {
-    PersistedWindowStore::for_profile(profile_name)
-        .observe_before_policy(profile)
-        .await;
-}
-
-/// Observes and replaces the state of an existing policy engine.
-///
-/// # Errors
-/// Refuses a state clear or verified refresh failure.
-pub(super) async fn observe_and_refresh_intents(
-    profile: &Profile,
-    profile_name: &str,
-    engine: &dyn stellar_agent_core::policy::PolicyEngine,
-) -> Result<(), stellar_agent_network::policy_state::WindowStoreError> {
-    let Some(state) = engine.window_state_store() else {
-        return Ok(());
-    };
-    let window = PersistedWindowStore::for_profile(profile_name);
-    window.observe_before_policy(profile).await;
-    state.clear().map_err(|error| {
-        stellar_agent_network::policy_state::WindowStoreError::Invalid {
-            detail: error.to_string(),
-        }
-    })?;
-    window.load_into(profile_name, profile, state)
-}
-
 /// The verb this binary names as the way to reconcile a submission whose
 /// outcome is not known.
 pub(crate) const RECONCILE_VERB: &str = "stellar-agent tx status";
-
-/// Everything a value verb knows about the submission it is about to make.
-pub(super) struct SubmitRecord<'a> {
-    /// The profile the submission is made under.
-    pub(super) profile: &'a Profile,
-    /// The operator's resolved profile name.
-    pub(super) profile_name: String,
-    /// The verb whose policy engine is rebuilt to size the action, as it
-    /// appears in `policy.toml` diagnostics.
-    pub(super) verb: &'static str,
-    /// The registered tool name, as it appears in the audit log.
-    pub(super) tool: &'static str,
-    /// The policy decision that admitted this submission.
-    pub(super) policy_decision: stellar_agent_core::audit_log::PolicyDecision,
-    /// CAIP-2 chain identifier for the audit rows.
-    pub(super) chain_id: &'a str,
-    /// The authenticated value effects the policy gate sizes.
-    /// Without effects, `unvalued` supplies checked count sizing when present.
-    pub(super) effects: Option<&'a ValueEffects>,
-    /// The reason a contract call has no measurable value effects.
-    pub(super) unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
-    /// The audit writer the origin-aware pre-flight acquired.
-    /// A synthesized profile attempts a keyed open and can return `None`
-    /// when the key or writer is unavailable; a changed audit binding refuses.
-    pub(super) audit: Option<Arc<Mutex<AuditWriter>>>,
-    /// The caller's clock in unix milliseconds.
-    pub(super) now_ms: u64,
-}
-
-/// The audit legs of `effects` for a submission of `tool`.
-///
-/// A destination-bearing leg of `stellar_pay` or `stellar_pay_commit`
-/// takes [`ValueLegRecord::from_payment_leg`], which records the SHA-256 of
-/// the complete destination. Every other leg takes the generic conversion.
-///
-/// # Errors
-///
-/// `validation.address_invalid` when such a payment destination is not a
-/// canonical G or M address.
-fn audit_legs(
-    tool: &str,
-    effects: Option<&ValueEffects>,
-) -> Result<Vec<ValueLegRecord>, WalletError> {
-    let pay = matches!(tool, "stellar_pay" | "stellar_pay_commit");
-    effects
-        .map_or(&[][..], ValueEffects::legs)
-        .iter()
-        .map(|leg| {
-            if pay && leg.destination.is_some() {
-                ValueLegRecord::from_payment_leg(leg)
-            } else {
-                Ok(leg.into())
-            }
-        })
-        .collect()
-}
 
 /// Builds the recorder for one submission.
 ///
@@ -272,12 +185,8 @@ fn audit_legs(
 pub(super) fn build_recorder(
     record: SubmitRecord<'_>,
 ) -> Result<WalletSubmissionRecorder<'_>, WalletError> {
-    let receipts = open_receipts(&record.profile_name)?;
-
-    let legs = audit_legs(record.tool, record.effects)?;
-
-    let engine = || {
-        crate::commands::policy_engine::build_v1_policy_engine(
+    submission_flow::build_recorder(record, |record| {
+        build_v1_policy_engine(
             record.verb,
             &record.profile.policy.engine,
             record.profile,
@@ -286,56 +195,7 @@ pub(super) fn build_recorder(
         .map_err(|error| {
             record_unavailable(format!("the policy engine cannot be rebuilt: {error}"))
         })
-    };
-    let sizing = match (record.effects, record.unvalued) {
-        (Some(effects), _) => Some(engine()?.record_confirmed_checked(
-            &crate::commands::policy_engine::tool_descriptor(
-                record.tool,
-                ToolValueKind::MovesValue,
-                record.chain_id,
-            ),
-            record.profile,
-            &ValueClass::Value(effects.clone()),
-        )),
-        (None, Some(reason)) => Some(engine()?.size_unvalued_call(
-            &crate::commands::policy_engine::tool_descriptor(
-                record.tool,
-                ToolValueKind::OpaqueSign,
-                record.chain_id,
-            ),
-            record.profile,
-            reason,
-            record.now_ms,
-        )),
-        (None, None) => None,
-    }
-    .map(|outcome| {
-        let outcome = outcome.map_err(|error| {
-            record_unavailable(format!(
-                "the policy engine cannot account for this action: {error}"
-            ))
-        })?;
-        checked_sizing(outcome, || record_unavailable("unsupported sizing outcome"))
     })
-    .transpose()?;
-    Ok(assemble_recorder(
-        RecorderInputs {
-            profile: record.profile,
-            profile_name: record.profile_name,
-            tool: record.tool,
-            chain_id: record.chain_id.to_owned(),
-            policy_decision: record.policy_decision,
-            legs,
-            audit: record.audit,
-            nonce_id: None,
-            now_ms: record.now_ms,
-            provenance: None,
-            pre_exposure_ledger: None,
-            observation: None,
-        },
-        receipts,
-        sizing,
-    ))
 }
 
 /// Builds checked count admission from the profile's policy engine.
@@ -351,13 +211,8 @@ pub(super) fn no_value_admission(
             class: "policy_unavailable",
         })
     };
-    let engine = crate::commands::policy_engine::build_v1_policy_engine(
-        tool,
-        &profile.policy.engine,
-        profile,
-        profile_name,
-    )
-    .map_err(|_| unavailable())?;
+    let engine = build_v1_policy_engine(tool, &profile.policy.engine, profile, profile_name)
+        .map_err(|_| unavailable())?;
     let sizing = engine
         .size_no_value(
             &crate::commands::policy_engine::tool_descriptor(
@@ -444,110 +299,6 @@ pub(super) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
     settlement_oracle_in(profile, &NetworkContext::from_profile(profile))
 }
 
-/// Builds the settlement oracle through `context` for retained checked outcome recovery alongside the primary RPC.
-///
-/// Recovery needs a currently protected profile and retained obligations.
-/// An absent oracle or a client construction refusal yields `None`.
-pub(super) fn settlement_oracle_in(
-    profile: &Profile,
-    context: &NetworkContext,
-) -> Option<StellarRpcClient> {
-    let name = stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)?;
-    submission_flow::settlement_oracle(&PersistedWindowStore::for_profile(name), profile, context)
-}
-
-/// Settles the reservations that have stood long enough to be settleable,
-/// before the policy gate counts them.
-///
-/// A reservation counts against the operator's caps while it stands, so a
-/// verb that is about to be gated asks the chain about the oldest few first.
-/// Reconciliation is not a gate of its own. A pass that cannot reach the
-/// endpoint leaves every reservation standing and the verb continues, because
-/// counting a reservation that may still apply is the safe direction. The
-/// exception is a reservation past its accounting horizon. For each selected
-/// reservation, accounting expiry runs before that reservation's endpoint
-/// reads.
-///
-/// Protected recovery checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
-/// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
-/// On testnet it keeps pending every hold whose exposure classification is
-/// protected or ambiguous, and asks the primary only about ordinary ones.
-///
-/// Every owed accounting obligation is then drained under the audit binding
-/// check of `origin`, so a synthesized profile records no binding. The drain
-/// runs whatever the pass reported, also after a refused pass, so obligations
-/// of earlier passes are delivered too.
-///
-/// A run passes the `business_id` it names, before its business-id lookup.
-/// [`submission_flow::reconcile_dispatch`] selects the stages: a run whose id
-/// is already stored replays or conflicts before it builds anything, so its
-/// pass runs the legacy stage alone and no recovery stage, and so does a run
-/// whose stored-id read fails, which is logged once. The stored-id read is
-/// local and sends no request.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the reconciliation arguments plus the run's business id"
-)]
-pub(crate) async fn reconcile_open_reservations(
-    profile: &Profile,
-    profile_name: &str,
-    origin: ProfileOrigin,
-    client: &StellarRpcClient,
-    oracle: Option<&StellarRpcClient>,
-    now_ms: u64,
-    business_id: Option<&str>,
-) {
-    let receipts = match open_receipts(profile_name) {
-        Ok(store) => Some(store),
-        Err(e) => {
-            tracing::debug!(
-                profile = %profile_name,
-                error = %e,
-                "window reconcile: receipt store unavailable; receipts are not updated by this pass"
-            );
-            None
-        }
-    };
-    let window = PersistedWindowStore::for_profile(profile_name);
-    let pass = submission_flow::reconcile_dispatch(
-        profile,
-        &window,
-        client,
-        oracle,
-        receipts.as_ref(),
-        now_ms,
-        business_id,
-        || accounting_audit_writer(profile, profile_name, origin),
-    )
-    .await;
-    let _ = submission_flow::finish_reconciliation(
-        profile,
-        profile_name,
-        &window,
-        receipts.as_ref(),
-        &pass,
-        || accounting_audit_writer(profile, profile_name, origin),
-    );
-}
-
-/// The writer accounting delivery appends through, acquired under the audit
-/// binding check of `origin`, for a caller that holds none.
-///
-/// # Errors
-///
-/// The acquisition refusal of
-/// [`stellar_agent_network::audit_acquisition::for_origin`],
-/// and `submission.record_unavailable` for a synthesized profile whose writer
-/// cannot be acquired. The obligations then stay owed.
-pub(crate) fn accounting_audit_writer(
-    profile: &Profile,
-    profile_name: &str,
-    origin: ProfileOrigin,
-) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
-    stellar_agent_network::audit_acquisition::for_origin(profile, profile_name, origin)?
-        .ok_or_else(|| record_unavailable("no audit writer is available for accounting delivery"))
-}
-
 /// Renders a submit-path error, attaching the structured detail the three
 /// unknown-outcome codes need.
 ///
@@ -574,7 +325,7 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
 /// reported the same way: the criterion's own wire code, and the wording
 /// `policy_engine`'s deny arm uses for `verb`.
 pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
-    let WalletError::PolicyDenied { reason } = err else {
+    let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
     };
     let message = match reason.as_ref() {
@@ -583,23 +334,25 @@ pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
         }
         _ => format!("{verb} operation denied by operator policy"),
     };
-    Some(Envelope::<()>::err_raw(reason.wire_code(), message))
+    let envelope = Envelope::<()>::err_raw(reason.wire_code(), message);
+    Some(envelope.after_signed_request(err.signed_request()))
 }
 
 /// Reads an unresolved submission out of a smart-account error, or `None`.
 pub(super) fn unresolved_from_sa(
     error: &stellar_agent_smart_account::SaError,
 ) -> Option<UnresolvedSubmission<'_>> {
-    match error {
+    match error.inner() {
         stellar_agent_smart_account::SaError::SubmissionUnresolved {
             kind,
-            message,
+            message: _,
             tx_hash,
             envelope_hash,
             timeout_seconds,
         } => Some(UnresolvedSubmission {
             wire_code: kind.wire_code(),
-            message,
+            message: error.inner(),
+            request: error.signed_request(),
             tx_hash: tx_hash.as_deref(),
             envelope_hash: envelope_hash.as_deref(),
             timeout_seconds: *timeout_seconds,
@@ -620,6 +373,7 @@ fn unresolved_from_defi(
             envelope_hash,
             timeout_seconds,
         } => Some(UnresolvedSubmission {
+            request: None,
             wire_code,
             message,
             tx_hash: tx_hash.as_deref(),
@@ -658,6 +412,11 @@ fn defi_submit_error_envelope(
     verb: &str,
     fallback_code: &str,
 ) -> Envelope<()> {
+    if let stellar_agent_defi::adapter::DefiAdapterError::AfterSignedRequest(inner, request) = error
+    {
+        return defi_submit_error_envelope(inner, verb, fallback_code)
+            .after_signed_request(Some(request));
+    }
     if let stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied { reason } = error {
         return Envelope::<()>::err_raw(
             reason.wire_code(),
@@ -696,19 +455,20 @@ pub(super) fn error_envelope_with_fallback(
     verb: &str,
     fallback_code: &str,
 ) -> Envelope<()> {
-    if let Some(envelope) = policy_denial_envelope(err, verb) {
-        return envelope;
+    let mut envelope = error_envelope(err, signed_xdr, verb);
+    if !matches!(
+        err.inner(),
+        WalletError::PolicyDenied { .. }
+            | WalletError::Submission(
+                SubmissionError::TxAlreadySubmitted { .. }
+                    | SubmissionError::TxTimeout { .. }
+                    | SubmissionError::HashMismatch { .. }
+            )
+    ) && let Some(error) = &mut envelope.error
+    {
+        fallback_code.clone_into(&mut error.code);
     }
-    match submission_details(err, signed_xdr, RECONCILE_VERB) {
-        Some(details) => Envelope::<()>::err_with_details(err, details),
-        None => Envelope::<()>::err_raw(fallback_code, err.message()),
-    }
-}
-
-fn record_unavailable(detail: impl Into<String>) -> WalletError {
-    WalletError::Submission(SubmissionError::RecordUnavailable {
-        detail: detail.into(),
-    })
+    envelope
 }
 
 #[cfg(test)]
@@ -721,6 +481,9 @@ mod tests {
     )]
 
     use super::*;
+    use std::sync::Mutex;
+    use stellar_agent_core::audit_log::writer::AuditWriter;
+
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, ReleaseEvidence};
     use stellar_agent_network::envelope_hash_hex;
     use stellar_agent_network::policy_state::DeliveryReport;
@@ -1323,7 +1086,8 @@ mod tests {
             tx_hash: Some(tx_hash.clone()),
             envelope_hash: Some(envelope_hash.clone()),
             timeout_seconds: Some(2),
-        };
+        }
+        .after_signed_request(Some(456));
         let rendered = serde_json::to_value(
             unresolved_from_sa(&error)
                 .expect("typed multicall timeout")
@@ -1331,8 +1095,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered["error"]["code"], "submission.tx_timeout");
+        assert!(
+            rendered["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ledger 456")
+        );
         assert_eq!(rendered["error"]["details"]["tx_hash"], tx_hash);
         assert_eq!(rendered["error"]["details"]["envelope_hash"], envelope_hash);
+        assert_eq!(
+            rendered["error"]["details"]["signature_expiration_ledger"],
+            456
+        );
         assert_eq!(rendered["error"]["details"]["timeout_seconds"], 2);
         assert_eq!(
             rendered["error"]["details"]["reconcile_with"],
@@ -1551,7 +1325,21 @@ mod tests {
         let envelope = error_envelope(&err, SIGNED_XDR, "pay");
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.record_unavailable");
-        assert!(rendered.details.is_none());
+        assert_eq!(
+            rendered.details.as_ref().unwrap()["envelope_hash"],
+            stellar_agent_network::envelope_hash_hex(SIGNED_XDR)
+        );
+        let fallback = error_envelope_with_fallback(
+            &err.after_signed_request(None),
+            SIGNED_XDR,
+            "trustline",
+            "trustline.submit_failed",
+        )
+        .error
+        .unwrap();
+        assert_eq!(fallback.code, "trustline.submit_failed");
+        assert_eq!(fallback.details, rendered.details);
+        assert!(fallback.message.contains("A signed object left"));
     }
 
     /// A profile whose policy engine cannot be built refuses no-value
@@ -1598,7 +1386,10 @@ mod tests {
             "{}",
             rendered.message
         );
-        assert!(rendered.details.is_none());
+        assert_eq!(
+            rendered.details.as_ref().unwrap()["envelope_hash"],
+            stellar_agent_network::envelope_hash_hex(SIGNED_XDR)
+        );
     }
 
     /// Only verified approval authority contributes a tombstone.
@@ -1815,7 +1606,7 @@ mod tests {
         name: &'static str,
         effects: &ValueEffects,
     ) -> (
-        Result<Vec<ValueLegRecord>, WalletError>,
+        Result<Vec<stellar_agent_core::audit_log::schema::ValueLegRecord>, WalletError>,
         stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
     ) {
         use crate::common::mainnet_confirm::{
@@ -1963,7 +1754,7 @@ mod tests {
         drop(fixture);
     }
 
-    /// A submission that was never sent carries no `details`.
+    /// A pre-send refusal without a known envelope hash carries no `details`.
     ///
     /// There is no transaction to reconcile, and `outcome: "unknown"` would
     /// say the opposite of what happened.
@@ -2543,13 +2334,8 @@ pub(crate) mod intent_gate_fixture {
             let policies = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
             std::fs::create_dir_all(&policies).unwrap();
             std::fs::write(policies.join(format!("{name}.toml")), signed).unwrap();
-            let engine = crate::commands::policy_engine::build_v1_policy_engine(
-                "fixture",
-                &profile.policy.engine,
-                profile,
-                name,
-            )
-            .unwrap();
+            let engine =
+                build_v1_policy_engine("fixture", &profile.policy.engine, profile, name).unwrap();
             let sizing = engine.size_no_value(descriptor, profile, 1000).unwrap();
             assert_eq!(sizing.entries().len(), 1);
             let key = sizing.entries()[0].key().clone();
@@ -2589,13 +2375,9 @@ pub(crate) mod intent_gate_fixture {
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].expiry_observed_at_ms, Some(2000));
             assert_eq!(views[0].accounting_horizon, "604802000");
-            let engine = crate::commands::policy_engine::build_v1_policy_engine(
-                "fixture",
-                &profile.policy.engine,
-                profile,
-                &self.name,
-            )
-            .unwrap();
+            let engine =
+                build_v1_policy_engine("fixture", &profile.policy.engine, profile, &self.name)
+                    .unwrap();
             assert_eq!(
                 engine
                     .window_state_store()
@@ -2626,13 +2408,8 @@ pub(crate) mod intent_gate_fixture {
         let mut profile =
             Profile::builder_testnet_named(name, "signer", "account", "nonce", name).build();
         let state = IntentGateState::seed(name, &mut profile).await;
-        let engine = crate::commands::policy_engine::build_v1_policy_engine(
-            "fixture",
-            &profile.policy.engine,
-            &profile,
-            name,
-        )
-        .unwrap();
+        let engine =
+            build_v1_policy_engine("fixture", &profile.policy.engine, &profile, name).unwrap();
         let memory = engine.window_state_store().unwrap();
         assert_eq!(memory.query_window(&state.key, 2000).unwrap(), (1, 1));
         for after in [false, false, true] {

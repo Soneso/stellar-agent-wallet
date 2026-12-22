@@ -591,7 +591,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod secondary_rule_tests {
+pub(crate) mod secondary_rule_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
     use super::*;
     use stellar_agent_core::profile::{Profile, caip2::Caip2};
@@ -674,11 +674,14 @@ mod secondary_rule_tests {
         WalletServer::new(profile).unwrap()
     }
 
-    fn trade_args(chain_id: &str, secondary: Option<&str>) -> DexTradeArgs {
-        serde_json::from_value(serde_json::json!({
+    pub(crate) fn trade_json(chain_id: &str, secondary: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
             "chain_id": chain_id, "secondary_rpc_url": secondary, "from_address": "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD", "qty_in": "1", "qty_out_min": "0", "path": ["native", "native"]
-        }))
-        .unwrap()
+        })
+    }
+
+    fn trade_args(chain_id: &str, secondary: Option<&str>) -> DexTradeArgs {
+        serde_json::from_value(trade_json(chain_id, secondary)).unwrap()
     }
 
     /// A testnet profile under a mainnet context refuses with the canonical

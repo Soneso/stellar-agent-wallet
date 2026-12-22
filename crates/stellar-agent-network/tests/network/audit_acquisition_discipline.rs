@@ -1134,9 +1134,9 @@ fn workspace_audit_acquisition_discipline_holds() {
             vec![
                 "crates/stellar-agent-cli/src/commands/accounts/create.rs".to_owned(),
                 "crates/stellar-agent-cli/src/commands/claim.rs".to_owned(),
-                "crates/stellar-agent-cli/src/commands/pay.rs".to_owned(),
-                "crates/stellar-agent-cli/src/commands/submission_record.rs".to_owned(),
                 "crates/stellar-agent-cli/src/commands/tx/receipt.rs".to_owned(),
+                "crates/stellar-agent-network/src/payment.rs".to_owned(),
+                "crates/stellar-agent-network/src/submission_flow.rs".to_owned(),
             ],
         ),
         (

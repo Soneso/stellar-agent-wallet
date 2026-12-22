@@ -4004,7 +4004,7 @@ fn preimage_xdr(
 }
 
 /// A type 9 preimage of `root` on the test network.
-fn auth_preimage(root: SorobanAuthorizedInvocation) -> String {
+pub(crate) fn auth_preimage(root: SorobanAuthorizedInvocation) -> String {
     preimage_xdr(
         stellar_agent_soroban_auth::AuthCredentialsVersion::V1,
         network_id().0,
@@ -4037,7 +4037,7 @@ fn unknown_call() -> SorobanAuthorizedInvocation {
 }
 
 /// A tree without a call: a contract creation.
-fn create_contract() -> SorobanAuthorizedInvocation {
+pub(crate) fn create_contract() -> SorobanAuthorizedInvocation {
     SorobanAuthorizedInvocation {
         function: SorobanAuthorizedFunction::CreateContractHostFn(Default::default()),
         sub_invocations: Default::default(),

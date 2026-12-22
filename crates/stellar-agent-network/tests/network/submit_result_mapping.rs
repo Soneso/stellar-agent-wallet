@@ -105,7 +105,10 @@ async fn failed_result_error_for_case(
     )
     .await
     {
-        Err(err) => err,
+        Err(err) => {
+            super::assert_sent(&err, envelope.envelope_xdr());
+            err
+        }
         Ok(ok) => {
             panic!("case {case}: expected submit_transaction_and_wait error, got Ok({ok:?})")
         }
@@ -273,7 +276,10 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
         let err = failed_result_error_for_case(case.name, &envelope, xdr_b64).await;
 
         assert!(
-            matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
+            matches!(
+                err.inner(),
+                WalletError::Ledger(LedgerError::OpFailed { .. })
+            ),
             "case {}: must map to OpFailed; got: {err:?}",
             case.name
         );
@@ -289,7 +295,7 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
             ForbiddenOuterMapping::SequenceNumberStale => {
                 assert!(
                     !matches!(
-                        err,
+                        err.inner(),
                         WalletError::Submission(SubmissionError::SequenceNumberStale)
                     ),
                     "case {}: must NOT map to SequenceNumberStale; got: {err:?}",
@@ -299,7 +305,7 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
             ForbiddenOuterMapping::TxMalformed => {
                 assert!(
                     !matches!(
-                        err,
+                        err.inner(),
                         WalletError::Submission(SubmissionError::TxMalformed { .. })
                     ),
                     "case {}: must NOT produce SubmissionError::TxMalformed; got: {err:?}",
@@ -386,11 +392,12 @@ async fn inner_code_for(
     .await
     .unwrap_err();
 
-    match err {
+    super::assert_sent(&err, envelope.envelope_xdr());
+    match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             ..
-        }) => inner_result_code,
+        }) => inner_result_code.clone(),
         other => panic!("expected FeeBumpInnerRejected; got: {other:?}"),
     }
 }
@@ -700,7 +707,7 @@ async fn get_failed_payment_line_full_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(LineFull) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -735,7 +742,7 @@ async fn get_failed_payment_no_issuer_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(NoIssuer) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -770,7 +777,7 @@ async fn get_failed_payment_src_not_authorized_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(SrcNotAuthorized) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -809,7 +816,7 @@ async fn get_failed_non_payment_op_inner_maps_to_op_failed_unknown() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "unknown"
         ),
         "non-Payment OpInner must map to OpFailed(op='unknown'); got: {err:?}"
@@ -844,7 +851,7 @@ async fn get_failed_change_trust_malformed_maps_to_op_failed_unknown() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, result_code })
                 if op == "unknown" && result_code == "OpInner(ChangeTrust(Malformed))"
         ),
