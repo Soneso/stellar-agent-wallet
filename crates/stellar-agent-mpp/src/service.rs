@@ -1,14 +1,29 @@
 //! Shared durable orchestration used by the CLI and MCP host boundaries.
 
+use std::sync::Mutex;
+
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::approval::store::{PendingApproval, PendingApprovalStore};
-use stellar_agent_core::policy::v1::ValueEffects;
-use stellar_agent_network::signing::Signer;
+use stellar_agent_core::{
+    approval::{
+        AttestationBinding,
+        store::{PendingApproval, PendingApprovalStore},
+    },
+    audit_log::{AuditEntry, BindingCheck, PolicyDecision, ValueLegRecord},
+    error::WalletError,
+    observability::RedactedStrkey,
+    policy::{
+        PolicyEngine, ToolDescriptor,
+        v1::{ValueClass, ValueEffects},
+    },
+    profile::schema::Profile,
+};
+use stellar_agent_network::{audit_acquisition, signing::Signer};
 
 use crate::{
-    AuthorizationRecord, AuthorizationStatus, MppAuthorizationStore, MppError,
-    PreparedSponsoredCharge, RequestContext, error::replay_error,
+    AuthorizationRecord, AuthorizationStatus, MppAuthorizationStore, MppError, PaymentReceipt,
+    PreparedSponsoredCharge, ReceiptInput, ReconciliationResult, RequestContext, TESTNET_NETWORK,
+    error::replay_error,
 };
 
 /// Policy result that controls whether a prepared authorization is immediately
@@ -609,6 +624,208 @@ fn notify_withheld<OnWithheld>(
         key_access_began,
         policy_budget_consumed,
     });
+}
+
+/// Failure returned by [`commit_with_audit`].
+#[derive(Debug, thiserror::Error)]
+pub enum CommitError {
+    /// Policy accounting or audit refusal that keeps its wallet code.
+    #[error(transparent)]
+    Wallet(WalletError),
+    /// MPP lifecycle, approval, signing, simulation, or state refusal.
+    #[error(transparent)]
+    Mpp(MppError),
+}
+
+fn authorization_id_hash(authorization_id: &str) -> String {
+    hex::encode(Sha256::digest(authorization_id.as_bytes()))
+}
+
+/// Claims, books policy usage, signs, audits, and releases one credential.
+///
+/// Wraps [`commit_authorization`] with policy-window booking, the mandatory
+/// pre-delivery authorization audit row, and the best-effort withheld audit
+/// row.
+///
+/// The caller is trusted to pair the arguments:
+///
+/// - `engine`, `state_store`, `binding`, `profile` and `profile_name` belong to
+///   one profile. The name selects the window file, so a wrong name books the
+///   charge into the window of another profile.
+/// - `descriptor` is the one of `stellar_mpp_charge_commit`, the tool the
+///   authorization row names.
+/// - `audit_binding` is [`BindingCheck::Enforce`] for a persisted profile and
+///   [`BindingCheck::CheckOnly`] for a synthesized one.
+///
+/// The caller drains the audit outbox before the call, so that a queued consent
+/// row is in the log before the signing key is used.
+///
+/// # Errors
+///
+/// Returns [`CommitError::Wallet`] on a typed policy-accounting or audit-log
+/// refusal and [`CommitError::Mpp`] on any other commit failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "security gates and audit context stay explicit at the commit boundary"
+)]
+pub async fn commit_with_audit(
+    state_store: &MppAuthorizationStore,
+    approval_store: Option<&PendingApprovalStore>,
+    approval_key: Option<&[u8; 32]>,
+    binding: &AttestationBinding<'_>,
+    authorization_id: &str,
+    now_unix: i64,
+    network_passphrase: &str,
+    signer: &(dyn Signer + Send + Sync),
+    rpc: &(dyn crate::SponsoredRpc + Send + Sync),
+    engine: &dyn PolicyEngine,
+    descriptor: &ToolDescriptor,
+    profile: &Profile,
+    profile_name: &str,
+    audit_binding: BindingCheck,
+) -> Result<crate::CredentialOutput, CommitError> {
+    // Policy and audit refusals retain their wallet code while the MPP
+    // service withholds the credential at its accounting or delivery gate.
+    let wallet_refusal: Mutex<Option<WalletError>> = Mutex::new(None);
+    commit_authorization(
+        state_store,
+        approval_store,
+        approval_key,
+        binding,
+        authorization_id,
+        now_unix,
+        network_passphrase,
+        signer,
+        rpc,
+        |_record, _prepared, effects| {
+            stellar_agent_network::policy_state::record_authorized_window_state(
+                engine,
+                descriptor,
+                profile,
+                profile_name,
+                &ValueClass::Value(effects.clone()),
+            )
+            .map_err(|error| accounting_error(error, &wallet_refusal))
+        },
+        |authorized| {
+            let entry = AuditEntry::new_mpp_charge_authorized(
+                "stellar_mpp_charge_commit",
+                TESTNET_NETWORK,
+                authorization_id_hash(authorized.record.authorization_id()),
+                hex::encode(authorized.record.fingerprint()),
+                authorized
+                    .value_effects
+                    .legs()
+                    .iter()
+                    .map(ValueLegRecord::from)
+                    .collect(),
+                RedactedStrkey::from_full(authorized.payer),
+                authorized.record.approval_nonce().is_some(),
+                PolicyDecision::Allow,
+                uuid::Uuid::new_v4().to_string(),
+            );
+            audit_acquisition::write_strict(profile, profile_name, audit_binding, entry).map_err(
+                |error| {
+                    if let Ok(mut slot) = wallet_refusal.lock() {
+                        *slot = Some(error);
+                    }
+                    MppError::state_unavailable()
+                },
+            )
+        },
+        |withheld| {
+            let entry = AuditEntry::new_mpp_authorization_withheld(
+                authorization_id_hash(withheld.record.authorization_id()),
+                hex::encode(withheld.record.fingerprint()),
+                withheld.failure_stage,
+                withheld.key_access_began,
+                withheld.policy_budget_consumed,
+                uuid::Uuid::new_v4().to_string(),
+            );
+            // The primary error is what the caller sees; a withheld row that
+            // cannot be written is logged and does not replace it.
+            if let Err(error) =
+                audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
+            {
+                tracing::error!(
+                    event_kind = "mpp_authorization_withheld",
+                    failure_stage = withheld.failure_stage,
+                    code = %error.code(),
+                    error = %error,
+                    "mpp: the withheld-authorization audit row was not written"
+                );
+            }
+        },
+    )
+    .await
+    .map_err(|error| {
+        wallet_refusal
+            .into_inner()
+            .ok()
+            .flatten()
+            .map_or(CommitError::Mpp(error), CommitError::Wallet)
+    })
+}
+
+/// Writes the strict `mpp_receipt_observed` audit row for a recorded receipt.
+///
+/// `receipt` is the result of [`crate::parse_receipt`] on the same `input`, and
+/// the caller has recorded it under `authorization_id` with
+/// [`MppAuthorizationStore::record_receipt`]. The row takes its transport from
+/// `input` and names `authorization_id` without a lookup. `profile`,
+/// `profile_name` and `audit_binding` pair as in [`commit_with_audit`].
+///
+/// # Errors
+///
+/// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+pub fn write_receipt_row(
+    profile: &Profile,
+    profile_name: &str,
+    audit_binding: BindingCheck,
+    authorization_id: &str,
+    receipt: &PaymentReceipt,
+    input: &ReceiptInput,
+) -> Result<(), WalletError> {
+    let source_transport = match input {
+        ReceiptInput::Http { .. } => "http",
+        ReceiptInput::Mcp { .. } => "mcp",
+    };
+    let entry = AuditEntry::new_mpp_receipt_observed(
+        authorization_id_hash(authorization_id),
+        hex::encode(receipt.digest()),
+        stellar_agent_network::redact_tx_hash(receipt.reference()),
+        source_transport,
+        receipt.status(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
+}
+
+/// Writes the strict `mpp_settlement_reconciled` audit row for a verified
+/// ledger reconciliation result.
+///
+/// `result` is the value [`crate::reconcile_transaction`] returned for this
+/// profile. Its fields are public, and this function does not prove them
+/// against the ledger or the store. `profile`, `profile_name` and
+/// `audit_binding` pair as in [`commit_with_audit`].
+///
+/// # Errors
+///
+/// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+pub fn write_settlement_row(
+    profile: &Profile,
+    profile_name: &str,
+    audit_binding: BindingCheck,
+    result: &ReconciliationResult,
+) -> Result<(), WalletError> {
+    let entry = AuditEntry::new_mpp_settlement_reconciled(
+        authorization_id_hash(&result.authorization_id),
+        result.transaction_reference_redacted.as_str(),
+        result.ledger,
+        result.outcome.as_str(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
 }
 
 /// Verifies a required dedicated approval and moves the authorization to

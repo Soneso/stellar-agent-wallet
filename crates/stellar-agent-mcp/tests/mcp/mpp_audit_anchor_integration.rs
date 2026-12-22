@@ -23,6 +23,10 @@ use stellar_agent_core::profile::ownership::mpp_state_absent;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mpp::{ChallengeInput, HttpRequestContext};
+use stellar_agent_test_support::signed_envelope::{
+    MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH, MPP_TX_HASH_REDACTED, mpp_server_envelope,
+    sha256_hex,
+};
 use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 use stellar_xdr::{
     AccountId, HostFunction, Limits, OperationBody, PublicKey, ReadXdr, ScAddress, ScVal,
@@ -429,6 +433,38 @@ async fn cli_and_mcp_authorization_fingerprint_and_preview_match() {
     );
 }
 
+/// Prepares one charge and returns the data of the prepare answer.
+async fn prepare(server: &WalletServer, profile_name: &str, round: u8) -> serde_json::Value {
+    let prepared = server
+        .call_stellar_mpp_charge_prepare(profile_name.to_owned(), challenge(round))
+        .await
+        .expect("prepare must not error at the protocol layer");
+    let mut envelope = result_json(&prepared);
+    assert_ne!(
+        prepared.is_error,
+        Some(true),
+        "prepare must succeed: {envelope}"
+    );
+    envelope["data"].take()
+}
+
+/// Commits the charge of one [`prepare`] answer.
+async fn commit(server: &WalletServer, data: &serde_json::Value) -> rmcp::model::CallToolResult {
+    server
+        .call_stellar_mpp_charge_commit(
+            data["authorization"]["authorization_id"]
+                .as_str()
+                .expect("authorization_id")
+                .to_owned(),
+            data["nonce"].as_str().expect("nonce").to_owned(),
+            data["nonce_expires_at_unix_ms"]
+                .as_u64()
+                .expect("nonce_expires_at_unix_ms"),
+        )
+        .await
+        .expect("commit must not error at the protocol layer")
+}
+
 /// Prepares one charge and commits it, returning the commit tool's result.
 ///
 /// Each commit needs its own authorization and its own process-bound nonce, so
@@ -438,31 +474,8 @@ async fn prepare_and_commit(
     profile_name: &str,
     round: u8,
 ) -> rmcp::model::CallToolResult {
-    let prepared = server
-        .call_stellar_mpp_charge_prepare(profile_name.to_owned(), challenge(round))
-        .await
-        .expect("prepare must not error at the protocol layer");
-    assert_ne!(
-        prepared.is_error,
-        Some(true),
-        "prepare must succeed: {}",
-        result_json(&prepared)
-    );
-    let prepared = result_json(&prepared);
-    let data = prepared.get("data").expect("prepare success carries data");
-    let authorization_id = data["authorization"]["authorization_id"]
-        .as_str()
-        .expect("authorization_id")
-        .to_owned();
-    let nonce = data["nonce"].as_str().expect("nonce").to_owned();
-    let expires_at_unix_ms = data["nonce_expires_at_unix_ms"]
-        .as_u64()
-        .expect("nonce_expires_at_unix_ms");
-
-    server
-        .call_stellar_mpp_charge_commit(authorization_id, nonce, expires_at_unix_ms)
-        .await
-        .expect("commit must not error at the protocol layer")
+    let data = prepare(server, profile_name, round).await;
+    commit(server, &data).await
 }
 
 /// Counts the rows in the audit log.
@@ -680,6 +693,10 @@ async fn mpp_accounting_cap_refusal_withholds_the_credential() {
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "policy.deny.per_period_cap_exceeded");
     assert!(result_json(&result)["data"]["credential"].is_null());
+    assert_eq!(
+        single_row(&profile, "mpp_authorization_withheld")["policy_budget_consumed"],
+        false
+    );
     let window = PolicyStateStore::new();
     PersistedWindowStore::for_profile(PROFILE)
         .load_into(PROFILE, &profile, &window)
@@ -889,12 +906,39 @@ async fn mpp_fixture(
     }
 }
 
-/// The single `mpp_authorization_withheld` row in the log.
-fn withheld_row(profile: &Profile) -> serde_json::Value {
+/// The single row of `kind` in the log.
+fn single_row(profile: &Profile, kind: &str) -> serde_json::Value {
     let rows = crate::common::audit_rows(profile);
-    let withheld = crate::common::rows_of_kind(&rows, "mpp_authorization_withheld");
-    assert_eq!(withheld.len(), 1, "one withheld row: {rows:?}");
-    withheld[0].clone()
+    let matching = crate::common::rows_of_kind(&rows, kind);
+    assert_eq!(matching.len(), 1, "one {kind} row: {rows:?}");
+    matching[0].clone()
+}
+
+/// Asserts the withheld row of a charge that failed after its booking.
+/// `authorization` is the preview the prepare answered.
+fn assert_withheld_after_booking(
+    profile: &Profile,
+    authorization: &serde_json::Value,
+    stage: &str,
+    key_access_began: bool,
+) {
+    let row = single_row(profile, "mpp_authorization_withheld");
+    assert_eq!(row["failure_stage"], stage);
+    assert_eq!(row["key_access_began"], key_access_began);
+    assert_eq!(row["policy_budget_consumed"], true);
+    assert_eq!(
+        row["authorization_id_hash"],
+        sha256_hex(
+            authorization["authorization_id"]
+                .as_str()
+                .expect("authorization_id")
+                .as_bytes()
+        )
+    );
+    assert_eq!(
+        row["fingerprint_hash"],
+        authorization["authorization_fingerprint"]
+    );
 }
 
 /// A failure at the sign call records `signing`: the key was used and the
@@ -903,7 +947,8 @@ fn withheld_row(profile: &Profile) -> serde_json::Value {
 #[serial]
 async fn mpp_commit_failure_at_the_sign_call_records_signing() {
     let fixture = mpp_fixture("mpp-stage-signing", [0x71; 32], false, |r, _| r).await;
-    let result = prepare_and_commit(&fixture.server, "mpp-stage-signing", 11).await;
+    let data = prepare(&fixture.server, "mpp-stage-signing", 11).await;
+    let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "mpp.signing_failed");
     assert_eq!(
@@ -913,9 +958,7 @@ async fn mpp_commit_failure_at_the_sign_call_records_signing() {
         0,
         "nothing signed reached the RPC"
     );
-    let row = withheld_row(&fixture.profile);
-    assert_eq!(row["failure_stage"], "signing");
-    assert_eq!(row["key_access_began"], true);
+    assert_withheld_after_booking(&fixture.profile, &data["authorization"], "signing", true);
 }
 
 /// A failure at the send records `resimulation`: the signed entry reached, or
@@ -927,7 +970,8 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
         r.failing_signed()
     })
     .await;
-    let result = prepare_and_commit(&fixture.server, "mpp-stage-resim", 12).await;
+    let data = prepare(&fixture.server, "mpp-stage-resim", 12).await;
+    let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "mpp.simulation_failed");
     assert_eq!(
@@ -936,9 +980,12 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    let row = withheld_row(&fixture.profile);
-    assert_eq!(row["failure_stage"], "resimulation");
-    assert_eq!(row["key_access_began"], true);
+    assert_withheld_after_booking(
+        &fixture.profile,
+        &data["authorization"],
+        "resimulation",
+        true,
+    );
 }
 
 /// A failure before the sign call records `pre_signing` with no key access.
@@ -949,31 +996,14 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
 #[serial]
 async fn mpp_commit_failure_before_the_sign_call_records_pre_signing() {
     let fixture = mpp_fixture("mpp-stage-pre", [0xa3; 32], true, |r, _| r).await;
-    let prepared = fixture
-        .server
-        .call_stellar_mpp_charge_prepare("mpp-stage-pre".to_owned(), challenge(13))
-        .await
-        .expect("prepare");
-    assert_ne!(prepared.is_error, Some(true), "{}", result_json(&prepared));
-    let prepared = result_json(&prepared);
-    let data = &prepared["data"];
+    let data = prepare(&fixture.server, "mpp-stage-pre", 13).await;
 
     // The same profile, the same audit log and state, another signer.
     let mut other = fixture.profile.clone();
     other.mcp_signer_default.account = gstrkey_for_seed([0x74; 32]);
     assert_ne!(other.mcp_signer_default.account, fixture.payer);
     let committing = WalletServer::new(other).expect("WalletServer::new");
-    let result = committing
-        .call_stellar_mpp_charge_commit(
-            data["authorization"]["authorization_id"]
-                .as_str()
-                .expect("authorization_id")
-                .to_owned(),
-            data["nonce"].as_str().expect("nonce").to_owned(),
-            data["nonce_expires_at_unix_ms"].as_u64().expect("expiry"),
-        )
-        .await
-        .expect("commit");
+    let result = commit(&committing, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "mpp.signing_failed");
     assert_eq!(
@@ -982,9 +1012,12 @@ async fn mpp_commit_failure_before_the_sign_call_records_pre_signing() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
-    let row = withheld_row(&fixture.profile);
-    assert_eq!(row["failure_stage"], "pre_signing");
-    assert_eq!(row["key_access_began"], false);
+    assert_withheld_after_booking(
+        &fixture.profile,
+        &data["authorization"],
+        "pre_signing",
+        false,
+    );
 }
 
 /// A withheld row that cannot be written is logged at `error` with its code,
@@ -1063,14 +1096,7 @@ async fn mpp_withheld_row_write_failure_is_logged_and_the_primary_error_returned
 #[serial]
 async fn mpp_policy_denial_without_an_audit_key_answers_the_policy_code() {
     let mut fixture = mpp_fixture("mpp-stage-deny", [0xa6; 32], true, |r, _| r).await;
-    let prepared = fixture
-        .server
-        .call_stellar_mpp_charge_prepare("mpp-stage-deny".to_owned(), challenge(15))
-        .await
-        .expect("prepare");
-    assert_ne!(prepared.is_error, Some(true), "{}", result_json(&prepared));
-    let prepared = result_json(&prepared);
-    let data = &prepared["data"];
+    let data = prepare(&fixture.server, "mpp-stage-deny", 15).await;
     let coord = &fixture.profile.audit_log_hash_chain_key_id;
     keyring_core::Entry::new(&coord.service, &coord.account)
         .expect("Entry::new")
@@ -1081,21 +1107,7 @@ async fn mpp_policy_denial_without_an_audit_key_answers_the_policy_code() {
         .set_policy_engine_for_test(std::sync::Arc::new(
             crate::common::policy_mock::MockPolicyEngine::deny_no_matching_rule(),
         ));
-    let result = fixture
-        .server
-        .call_stellar_mpp_charge_commit(
-            data["authorization"]["authorization_id"]
-                .as_str()
-                .expect("authorization_id")
-                .to_owned(),
-            data["nonce"].as_str().expect("nonce").to_owned(),
-            data["nonce_expires_at_unix_ms"].as_u64().expect("expiry"),
-        )
-        .await;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => panic!("the denial is a business envelope, got {error:?}"),
-    };
+    let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "policy.deny.no_matching_rule");
 }
@@ -1149,14 +1161,7 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     .set_password(&URL_SAFE_NO_PAD.encode(attestation_key))
     .expect("seed attestation key");
 
-    let prepared = fixture
-        .server
-        .call_stellar_mpp_charge_prepare(NAME.to_owned(), challenge(16))
-        .await
-        .expect("prepare");
-    assert_ne!(prepared.is_error, Some(true), "{}", result_json(&prepared));
-    let prepared = result_json(&prepared);
-    let data = &prepared["data"];
+    let data = prepare(&fixture.server, NAME, 16).await;
     let approval_id = data["authorization"]["approval_id"]
         .as_str()
         .expect("the charge requires approval")
@@ -1205,24 +1210,194 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
         "the row is queued, not yet in the log"
     );
 
-    let result = fixture
-        .server
-        .call_stellar_mpp_charge_commit(
-            data["authorization"]["authorization_id"]
-                .as_str()
-                .expect("authorization_id")
-                .to_owned(),
-            data["nonce"].as_str().expect("nonce").to_owned(),
-            data["nonce_expires_at_unix_ms"].as_u64().expect("expiry"),
-        )
-        .await
-        .expect("commit");
+    let result = commit(&fixture.server, &data).await;
     assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
     assert_eq!(
         *seen.lock().unwrap(),
         vec![true],
         "the consent row must be in the log when the signed entry reaches the RPC"
     );
+
+    let authorized = single_row(&fixture.profile, "mpp_charge_authorized");
+    assert_eq!(authorized["tool"], "stellar_mpp_charge_commit");
+    assert_eq!(authorized["chain_id"], "stellar:testnet");
+    assert_eq!(
+        authorized["authorization_id_hash"],
+        sha256_hex(
+            data["authorization"]["authorization_id"]
+                .as_str()
+                .expect("authorization_id")
+                .as_bytes()
+        )
+    );
+    assert_eq!(
+        authorized["fingerprint_hash"],
+        data["authorization"]["authorization_fingerprint"]
+    );
+    assert_eq!(
+        authorized["legs"],
+        serde_json::json!([{
+            "action": "mpp_charge",
+            "amount": "10000000",
+            "asset": CONTRACT,
+            "destination_redacted": stellar_agent_core::observability::RedactedStrkey::from_full(RECIPIENT).as_str(),
+        }])
+    );
+    assert_eq!(
+        authorized["payer_redacted"],
+        stellar_agent_core::observability::RedactedStrkey::from_full(&fixture.payer).as_str()
+    );
+    assert_eq!(authorized["approval_present"], true);
+    assert_eq!(authorized["policy_decision"], "allow");
+}
+
+// ── Receipt and settlement rows ──────────────────────────────────────────────
+
+/// Commits one charge and returns the data of the commit answer. The
+/// authorized row leaves an anchored log.
+async fn authorized_charge(fixture: &MppFixture, name: &str, round: u8) -> serde_json::Value {
+    let mut envelope = result_json(&prepare_and_commit(&fixture.server, name, round).await);
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    envelope["data"].take()
+}
+
+/// Calls `tool` once while the audit log is cut off, then again with the log
+/// restored, and returns the stored authorization as the refused call left it.
+async fn refused_then_repeated(
+    fixture: &MppFixture,
+    name: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> stellar_agent_mpp::AuthorizationRecord {
+    let log = &fixture.profile.audit_log_path;
+    let anchored = std::fs::read(log).expect("anchored log");
+    let mut client = crate::proof_rows::ProofClient::connect(fixture.server.clone()).await;
+    let call = serde_json::json!({ "name": tool, "arguments": arguments });
+
+    std::fs::write(log, b"").expect("cut the audit log off");
+    let refused = client.request("tools/call", call.clone()).await;
+    assert_eq!(
+        crate::proof_rows::business_code(&refused).as_deref(),
+        Ok("audit.tip_anchor_mismatch")
+    );
+    let record = stellar_agent_mpp::MppAuthorizationStore::open_for_read(
+        name,
+        &fixture.profile,
+        stellar_agent_core::audit_log::BindingCheck::Enforce,
+    )
+    .expect("state")
+    .expect("the commit created the state")
+    .load(
+        arguments["authorization_id"]
+            .as_str()
+            .expect("authorization_id"),
+    )
+    .expect("record");
+
+    std::fs::write(log, anchored).expect("restore the audit log");
+    let repeated = client.request("tools/call", call).await;
+    assert_ne!(repeated["result"]["isError"], true, "{repeated}");
+    record
+}
+
+/// A receipt whose row cannot be written answers the audit code and stays in
+/// the state; the repeated call writes the one row.
+#[tokio::test]
+#[serial]
+async fn mpp_receipt_row_failure_is_answered_and_a_repeat_writes_one_row() {
+    const NAME: &str = "mpp-receipt-row";
+    let fixture = mpp_fixture(NAME, [0xa9; 32], true, |r, _| r).await;
+    let charge = authorized_charge(&fixture, NAME, 17).await;
+    let id = charge["authorization_id"]
+        .as_str()
+        .expect("authorization_id");
+    let digest = sha256_hex(MPP_RECEIPT.as_bytes());
+
+    let record = refused_then_repeated(
+        &fixture,
+        NAME,
+        "stellar_mpp_record_receipt",
+        serde_json::json!({
+            "authorization_id": id,
+            "receipt": {"transport": "http", "value": URL_SAFE_NO_PAD.encode(MPP_RECEIPT)},
+        }),
+    )
+    .await;
+    assert_eq!(
+        record
+            .host_observation()
+            .map(|observed| hex::encode(observed.receipt_digest)),
+        Some(digest.clone())
+    );
+
+    let row = single_row(&fixture.profile, "mpp_receipt_observed");
+    assert_eq!(row["tool"], "stellar_mpp_record_receipt");
+    assert_eq!(row["chain_id"], "stellar:testnet");
+    assert_eq!(row["authorization_id_hash"], sha256_hex(id.as_bytes()));
+    assert_eq!(row["receipt_digest"], digest);
+    assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+    assert_eq!(row["source_transport"], "http");
+    assert_eq!(row["claimed_status"], "success");
+}
+
+/// A settlement whose row cannot be written answers the audit code and keeps
+/// its ledger outcome; the repeated call writes the one row.
+#[tokio::test]
+#[serial]
+async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+    use stellar_agent_network::signing::{SoftwareSigningKey, envelope_signing::attach_signature};
+
+    const NAME: &str = "mpp-settlement-row";
+    let fixture = mpp_fixture(NAME, [0xaa; 32], true, |r, _| r).await;
+    let charge = authorized_charge(&fixture, NAME, 18).await;
+    let id = charge["authorization_id"]
+        .as_str()
+        .expect("authorization_id");
+    let authorization = charge["credential"]["authorization"]
+        .as_str()
+        .expect("HTTP credential");
+    let signed = attach_signature(
+        &mpp_server_envelope(authorization),
+        &SoftwareSigningKey::new_from_bytes(MPP_SERVER_SEED),
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    )
+    .await
+    .expect("server signature");
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method": "getTransaction"}),
+        ))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            serde_json::json!({
+                "status": "SUCCESS",
+                "txHash": MPP_TX_HASH,
+                "ledger": 1_234,
+                "envelopeXdr": signed,
+            }),
+        ))
+        .with_priority(1)
+        .mount(&fixture._mock)
+        .await;
+
+    let record = refused_then_repeated(
+        &fixture,
+        NAME,
+        "stellar_mpp_reconcile_transaction",
+        serde_json::json!({"authorization_id": id, "transaction_hash": MPP_TX_HASH}),
+    )
+    .await;
+    assert!(matches!(
+        record.ledger_outcome(),
+        stellar_agent_mpp::state::LedgerOutcome::Settled { ledger: 1_234, .. }
+    ));
+
+    let row = single_row(&fixture.profile, "mpp_settlement_reconciled");
+    assert_eq!(row["tool"], "stellar_mpp_reconcile_transaction");
+    assert_eq!(row["chain_id"], "stellar:testnet");
+    assert_eq!(row["authorization_id_hash"], sha256_hex(id.as_bytes()));
+    assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+    assert_eq!(row["ledger"], 1_234);
+    assert_eq!(row["verified_outcome"], "settled");
 }
 
 fn profile_chain_cap_engine(profile_name: &str) -> stellar_agent_core::PolicyEngineV1 {

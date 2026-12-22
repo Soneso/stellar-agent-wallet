@@ -20,6 +20,10 @@
 //!   signature hints, extra or hash-x signers, and accounts deliberately
 //!   absent from the ledger.
 //! - [`get_network_result`] — the `getNetwork` result body for a passphrase.
+//! - [`mpp_server_envelope`]: the envelope an MPP server signs for a credential,
+//!   with [`MPP_SERVER_SEED`], [`MPP_TX_HASH`] and [`MPP_RECEIPT`] for the same
+//!   settlement.
+//! - [`sha256_hex`]: the digest form of the identifiers in audit rows.
 //!
 //! All helpers are test-only and panic on malformed input per each item's
 //! documented `# Panics` section.
@@ -819,6 +823,59 @@ fn payload_hash(
     Sha256::digest(&bytes).into()
 }
 
+/// Signing seed of the MPP server that settles a credential.
+pub const MPP_SERVER_SEED: [u8; 32] = [3; 32];
+
+/// Transaction hash of the settlement. Its first and last eight characters
+/// differ, so a swapped redaction shows.
+pub const MPP_TX_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The redacted form of [`MPP_TX_HASH`].
+pub const MPP_TX_HASH_REDACTED: &str = "01234567...89abcdef";
+
+/// Canonical JSON of a receipt that names [`MPP_TX_HASH`]. [`sha256_hex`] of
+/// it is the receipt digest.
+pub const MPP_RECEIPT: &str = r#"{"method":"stellar","reference":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","status":"success","timestamp":"2026-07-16T12:00:00Z"}"#;
+
+/// Returns the unsigned envelope an MPP server builds from an HTTP `Payment`
+/// credential, as base64 XDR.
+///
+/// The account of [`MPP_SERVER_SEED`] replaces the all-zero source of the
+/// credential's transaction, and the sequence becomes 2.
+///
+/// # Panics
+///
+/// Panics if `authorization` is not an HTTP `Payment` credential that carries a
+/// v1 transaction envelope.
+#[must_use]
+pub fn mpp_server_envelope(authorization: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use stellar_xdr::ReadXdr as _;
+
+    let token = authorization
+        .strip_prefix("Payment ")
+        .unwrap_or_else(|| panic!("an HTTP credential has the Payment scheme"));
+    let bytes = URL_SAFE_NO_PAD
+        .decode(token)
+        .unwrap_or_else(|err| panic!("credential base64url decode failed: {err}"));
+    let credential: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|err| panic!("credential JSON decode failed: {err}"));
+    let transaction = credential["payload"]["transaction"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the credential carries a transaction"));
+    let Ok(TransactionEnvelope::Tx(mut envelope)) =
+        TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
+    else {
+        panic!("the credential carries a v1 transaction envelope")
+    };
+    envelope.tx.source_account =
+        MuxedAccount::Ed25519(Uint256(public_key_for_seed(MPP_SERVER_SEED)));
+    envelope.tx.seq_num = SequenceNumber(2);
+    TransactionEnvelope::Tx(envelope)
+        .to_xdr_base64(Limits::none())
+        .unwrap_or_else(|err| panic!("TransactionEnvelope XDR encoding failed: {err}"))
+}
+
 /// Computes the transaction hash a Stellar endpoint reports for
 /// `envelope_xdr` under `passphrase`.
 ///
@@ -886,6 +943,12 @@ fn strkey_bytes(strkey: &str) -> [u8; 32] {
         Ok(pk) => pk.0,
         Err(err) => panic!("invalid G-strkey {strkey}: {err}"),
     }
+}
+
+/// Lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// Lowercase hex encoding.

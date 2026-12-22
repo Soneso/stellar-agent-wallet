@@ -1,7 +1,7 @@
 //! Single owner for keyed audit-writer acquisition and strict row delivery.
 //!
-//! Every surface (CLI, MCP server, and MPP store) acquires its per-profile
-//! keyed [`AuditWriter`] through this module. The module enforces one refusal
+//! Every surface (CLI, MCP server, and MPP store and service) acquires its
+//! per-profile keyed [`AuditWriter`] through this module. The module enforces one refusal
 //! classification, one wire-code mapping via [`audit_writer_refusal`], and one
 //! log wording per event across all surfaces. Log lines name only the profile
 //! and wire code, never a filesystem path or keyring coordinate.

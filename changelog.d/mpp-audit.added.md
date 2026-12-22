@@ -1,0 +1,1 @@
+- `stellar-agent-mpp` provides `service::commit_with_audit`, `service::write_receipt_row` and `service::write_settlement_row`. They book a charge and write the audit rows for which the CLI and the MCP server each had their own code.

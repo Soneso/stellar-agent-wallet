@@ -143,10 +143,7 @@ pub use signed_envelope::{
     reason = "an unreadable fixture fails the calling test"
 )]
 pub fn file_sha256(path: &std::path::Path) -> String {
-    use sha2::{Digest as _, Sha256};
-    signed_envelope::hex(&Sha256::digest(
-        std::fs::read(path).expect("fixture file is readable"),
-    ))
+    signed_envelope::sha256_hex(&std::fs::read(path).expect("fixture file is readable"))
 }
 
 const ACCEPTANCE_PROVIDERS_ENV: &str = "STELLAR_AGENT_ACCEPTANCE_PROVIDERS";

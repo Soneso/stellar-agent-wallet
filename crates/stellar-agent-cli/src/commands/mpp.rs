@@ -4,7 +4,6 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
@@ -15,11 +14,10 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
     audit_log::{
-        AuditEntry, NewToolInvocation, PolicyDecision, ValueLegRecord, verify::read_bounded,
+        AuditEntry, BindingCheck, NewToolInvocation, PolicyDecision, verify::read_bounded,
     },
     envelope::Envelope,
     error::WalletError,
-    observability::RedactedStrkey,
     policy::v1::ValueClass,
     policy::{Decision, McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind},
     profile::{
@@ -31,8 +29,9 @@ use stellar_agent_mpp::{
     ApprovalDisposition, ChallengeInput, MppAuthorizationStore, MppError, MppErrorCode,
     ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
     absent_state_approval_lookup_error, absent_state_lookup_error, authorization_status,
-    commit_authorization, mpp_value_effects, parse_receipt, persist_prepared_authorization,
-    prepare_sponsored, reconcile_transaction, select_and_validate, service::accounting_error,
+    mpp_value_effects, parse_receipt, persist_prepared_authorization, prepare_sponsored,
+    reconcile_transaction, select_and_validate,
+    service::{CommitError, commit_with_audit, write_receipt_row, write_settlement_row},
     verify_pending_approval,
 };
 use stellar_agent_network::{
@@ -480,12 +479,7 @@ async fn commit_cli(
         Err(error) => return render_error(&error),
     };
     let descriptor = policy_descriptor(context, "stellar_mpp_charge_commit");
-    // Policy and audit refusals retain their wallet code while the MPP
-    // service withholds the credential at its accounting or delivery gate.
-    let wallet_refusal: Arc<Mutex<Option<WalletError>>> = Arc::new(Mutex::new(None));
-    let delivery_refusal = Arc::clone(&wallet_refusal);
-    let accounting_refusal = Arc::clone(&wallet_refusal);
-    let result = commit_authorization(
+    match commit_with_audit(
         state,
         approvals.as_ref(),
         approval_key.as_deref(),
@@ -498,79 +492,14 @@ async fn commit_cli(
         context.network_passphrase(),
         &signer,
         &rpc,
-        |_record, _prepared, effects| {
-            stellar_agent_network::policy_state::record_authorized_window_state(
-                engine.as_ref(),
-                &descriptor,
-                profile,
-                profile_name,
-                &ValueClass::Value(effects.clone()),
-            )
-            .map_err(|error| accounting_error(error, &accounting_refusal))
-        },
-        |authorized| {
-            let entry = AuditEntry::new_mpp_charge_authorized(
-                "stellar_mpp_charge_commit",
-                context.chain_id.caip2_str(),
-                hex::encode(Sha256::digest(
-                    authorized.record.authorization_id().as_bytes(),
-                )),
-                hex::encode(authorized.record.fingerprint()),
-                authorized
-                    .value_effects
-                    .legs()
-                    .iter()
-                    .map(ValueLegRecord::from)
-                    .collect(),
-                RedactedStrkey::from_full(authorized.payer),
-                authorized.record.approval_nonce().is_some(),
-                PolicyDecision::Allow,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            audit_acquisition::write_strict(
-                profile,
-                profile_name,
-                stellar_agent_core::audit_log::BindingCheck::Enforce,
-                entry,
-            )
-            .map_err(|error| {
-                if let Ok(mut slot) = delivery_refusal.lock() {
-                    *slot = Some(error);
-                }
-                MppError::state_unavailable()
-            })
-        },
-        |withheld| {
-            let entry = AuditEntry::new_mpp_authorization_withheld(
-                hex::encode(Sha256::digest(
-                    withheld.record.authorization_id().as_bytes(),
-                )),
-                hex::encode(withheld.record.fingerprint()),
-                withheld.failure_stage,
-                withheld.key_access_began,
-                withheld.policy_budget_consumed,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            // The primary error is what the caller sees; a withheld row that
-            // cannot be written is logged and does not replace it.
-            if let Err(error) = audit_acquisition::write_strict(
-                profile,
-                profile_name,
-                stellar_agent_core::audit_log::BindingCheck::Enforce,
-                entry,
-            ) {
-                tracing::error!(
-                    event_kind = "mpp_authorization_withheld",
-                    failure_stage = withheld.failure_stage,
-                    code = %error.code(),
-                    error = %error,
-                    "mpp: the withheld-authorization audit row was not written"
-                );
-            }
-        },
+        engine.as_ref(),
+        &descriptor,
+        profile,
+        profile_name,
+        BindingCheck::Enforce,
     )
-    .await;
-    match result {
+    .await
+    {
         Ok(credential) => {
             print_success(json!({
                 "authorization_id": record.authorization_id(),
@@ -578,10 +507,8 @@ async fn commit_cli(
             }));
             0
         }
-        Err(error) => match wallet_refusal.lock().ok().and_then(|mut slot| slot.take()) {
-            Some(wallet_error) => render_wallet_error(&wallet_error),
-            None => render_error(&error),
-        },
+        Err(CommitError::Wallet(wallet_error)) => render_wallet_error(&wallet_error),
+        Err(CommitError::Mpp(error)) => render_error(&error),
     }
 }
 
@@ -668,22 +595,13 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         Ok(record) => record,
         Err(error) => return render_error(&error),
     };
-    let entry = AuditEntry::new_mpp_receipt_observed(
-        hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-        hex::encode(receipt.digest()),
-        stellar_agent_network::redact_tx_hash(receipt.reference()),
-        match args.transport {
-            ReceiptTransport::Http => "http",
-            ReceiptTransport::Mcp => "mcp",
-        },
-        receipt.status(),
-        uuid::Uuid::new_v4().to_string(),
-    );
-    if let Err(error) = audit_acquisition::write_strict(
+    if let Err(error) = write_receipt_row(
         &profile,
         &profile_name,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-        entry,
+        BindingCheck::Enforce,
+        &args.authorization_id,
+        &receipt,
+        &input,
     ) {
         return render_wallet_error(&error);
     }
@@ -739,19 +657,9 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
             Ok(result) => result,
             Err(error) => return render_error(&error),
         };
-    let entry = AuditEntry::new_mpp_settlement_reconciled(
-        hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-        result.transaction_reference_redacted.clone(),
-        result.ledger,
-        result.outcome.clone(),
-        uuid::Uuid::new_v4().to_string(),
-    );
-    if let Err(error) = audit_acquisition::write_strict(
-        &profile,
-        &profile_name,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-        entry,
-    ) {
+    if let Err(error) =
+        write_settlement_row(&profile, &profile_name, BindingCheck::Enforce, &result)
+    {
         return render_wallet_error(&error);
     }
     print_success(result);
@@ -1093,7 +1001,14 @@ pub(in crate::commands) mod tests {
         reason = "test fixtures use expect for concise setup"
     )]
 
+    use std::sync::{Arc, Mutex};
+
     use clap::Parser;
+    use stellar_agent_mpp::service::accounting_error;
+    use stellar_agent_test_support::signed_envelope::{
+        MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH, MPP_TX_HASH_REDACTED, mpp_server_envelope,
+        sha256_hex,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -1738,14 +1653,47 @@ pub(in crate::commands) mod tests {
             .collect()
     }
 
-    fn withheld(profile: &Profile) -> serde_json::Value {
+    /// The single row of `kind` in the log.
+    fn single_row(profile: &Profile, kind: &str) -> serde_json::Value {
         let rows = log_rows(profile);
-        let withheld: Vec<_> = rows
-            .iter()
-            .filter(|row| row["kind"] == "mpp_authorization_withheld")
-            .collect();
-        assert_eq!(withheld.len(), 1, "one withheld row: {rows:?}");
-        withheld[0].clone()
+        let matching: Vec<_> = rows.iter().filter(|row| row["kind"] == kind).collect();
+        assert_eq!(matching.len(), 1, "one {kind} row: {rows:?}");
+        matching[0].clone()
+    }
+
+    /// Asserts the withheld row of a charge that failed after its booking.
+    fn assert_withheld_after_booking(
+        profile: &Profile,
+        record: &stellar_agent_mpp::AuthorizationRecord,
+        stage: &str,
+        key_access_began: bool,
+    ) {
+        let row = single_row(profile, "mpp_authorization_withheld");
+        assert_eq!(row["failure_stage"], stage);
+        assert_eq!(row["key_access_began"], key_access_began);
+        assert_eq!(row["policy_budget_consumed"], true);
+        assert_eq!(
+            row["authorization_id_hash"],
+            sha256_hex(record.authorization_id().as_bytes())
+        );
+        assert_eq!(row["fingerprint_hash"], hex::encode(record.fingerprint()));
+    }
+
+    /// The last envelope the command rendered.
+    fn last_rendered() -> serde_json::Value {
+        RENDERED.with(|rendered| rendered.borrow().last().expect("command envelope").clone())
+    }
+
+    /// Commits `record` under the current clock and returns the exit code.
+    async fn commit(
+        profile: &Profile,
+        name: &str,
+        state: &MppAuthorizationStore,
+        record: &stellar_agent_mpp::AuthorizationRecord,
+    ) -> i32 {
+        let context = testnet_context(profile).ok().expect("context");
+        let now_ms = stellar_agent_network::clock::now_ms().expect("clock");
+        commit_cli(&context, name, profile, state, record, now_ms).await
     }
 
     struct StageCase {
@@ -1888,21 +1836,10 @@ pub(in crate::commands) mod tests {
     async fn cli_commit_failure_at_the_sign_call_records_signing() {
         let case = stage_case("cli-stage-signing", [0x61; 32], false, |_, _| {}).await;
         let (state, record) = prepare_charge(&case.profile, "cli-stage-signing", 1, None).await;
-        let context = testnet_context(&case.profile).ok().expect("context");
-        let code = commit_cli(
-            &context,
-            "cli-stage-signing",
-            &case.profile,
-            &state,
-            &record,
-            stellar_agent_network::clock::now_ms().expect("clock"),
-        )
-        .await;
+        let code = commit(&case.profile, "cli-stage-signing", &state, &record).await;
         assert_eq!(code, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let row = withheld(&case.profile);
-        assert_eq!(row["failure_stage"], "signing");
-        assert_eq!(row["key_access_began"], true);
+        assert_withheld_after_booking(&case.profile, &record, "signing", true);
     }
 
     #[tokio::test]
@@ -1913,21 +1850,10 @@ pub(in crate::commands) mod tests {
         })
         .await;
         let (state, record) = prepare_charge(&case.profile, "cli-stage-resim", 2, None).await;
-        let context = testnet_context(&case.profile).ok().expect("context");
-        let code = commit_cli(
-            &context,
-            "cli-stage-resim",
-            &case.profile,
-            &state,
-            &record,
-            stellar_agent_network::clock::now_ms().expect("clock"),
-        )
-        .await;
+        let code = commit(&case.profile, "cli-stage-resim", &state, &record).await;
         assert_eq!(code, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let row = withheld(&case.profile);
-        assert_eq!(row["failure_stage"], "resimulation");
-        assert_eq!(row["key_access_began"], true);
+        assert_withheld_after_booking(&case.profile, &record, "resimulation", true);
     }
 
     #[tokio::test]
@@ -1939,31 +1865,18 @@ pub(in crate::commands) mod tests {
         // the sign call.
         let mut other = case.profile.clone();
         other.mcp_signer_default.account = g_strkey([0x64; 32]);
-        let context = testnet_context(&other).ok().expect("context");
-        let code = commit_cli(
-            &context,
-            "cli-stage-pre",
-            &other,
-            &state,
-            &record,
-            stellar_agent_network::clock::now_ms().expect("clock"),
-        )
-        .await;
+        let code = commit(&other, "cli-stage-pre", &state, &record).await;
         assert_eq!(code, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let row = withheld(&case.profile);
-        assert_eq!(row["failure_stage"], "pre_signing");
-        assert_eq!(row["key_access_began"], false);
+        assert_withheld_after_booking(&case.profile, &record, "pre_signing", false);
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cli_withheld_row_write_failure_is_logged_and_the_primary_error_returned() {
-        use stellar_agent_test_support::CaptureWriter;
-
-        let case = stage_case("cli-stage-logged", [0x65; 32], true, |simulate, log| {
+    /// A case whose anchored audit log is cut off when the signed entry reaches
+    /// the RPC. `fail_signed` decides the answer to that entry.
+    async fn log_cut_off_at_the_send(name: &str, seed: [u8; 32], fail_signed: bool) -> StageCase {
+        let case = stage_case(name, seed, true, |simulate, log| {
             let log = log.to_path_buf();
-            simulate.fail_signed = true;
+            simulate.fail_signed = fail_signed;
             simulate.on_signed = Some(Arc::new(move || {
                 fs::write(&log, b"").expect("roll the audit log back");
             }));
@@ -1972,12 +1885,12 @@ pub(in crate::commands) mod tests {
         // A non-empty, anchored log, so the rollback is a mismatch.
         let access = stellar_agent_network::keyring::keyed_audit_access(
             &case.profile,
-            "cli-stage-logged",
+            name,
             stellar_agent_core::audit_log::BindingCheck::Enforce,
         )
         .expect("audit access");
         stellar_agent_core::audit_log::AuditWriterRegistry::get_or_open_keyed(
-            "cli-stage-logged",
+            name,
             &case.profile.audit_log_path,
             access,
         )
@@ -1992,8 +1905,16 @@ pub(in crate::commands) mod tests {
             "anchor-row",
         )))
         .expect("anchor row");
+        case
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_withheld_row_write_failure_is_logged_and_the_primary_error_returned() {
+        use stellar_agent_test_support::CaptureWriter;
+
+        let case = log_cut_off_at_the_send("cli-stage-logged", [0x65; 32], true).await;
         let (state, record) = prepare_charge(&case.profile, "cli-stage-logged", 4, None).await;
-        let context = testnet_context(&case.profile).ok().expect("context");
 
         let capture = CaptureWriter::new();
         let subscriber = tracing_subscriber::fmt()
@@ -2002,15 +1923,7 @@ pub(in crate::commands) mod tests {
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
-        let code = commit_cli(
-            &context,
-            "cli-stage-logged",
-            &case.profile,
-            &state,
-            &record,
-            stellar_agent_network::clock::now_ms().expect("clock"),
-        )
-        .await;
+        let code = commit(&case.profile, "cli-stage-logged", &state, &record).await;
         drop(guard);
 
         assert_eq!(code, 1, "the primary error is returned");
@@ -2022,6 +1935,22 @@ pub(in crate::commands) mod tests {
         assert!(line.contains("ERROR"), "{line}");
         assert!(line.contains("audit.tip_anchor_mismatch"), "{line}");
         assert!(line.contains("resimulation"), "{line}");
+    }
+
+    /// The strict authorized row withholds the credential, and the command
+    /// answers with the audit code instead of the uniform state refusal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_authorized_row_write_failure_withholds_the_credential() {
+        const NAME: &str = "cli-authorized-row";
+        let case = log_cut_off_at_the_send(NAME, [0x6b; 32], false).await;
+        let (state, record) = prepare_charge(&case.profile, NAME, 6, None).await;
+        assert_eq!(commit(&case.profile, NAME, &state, &record).await, 1);
+        assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            last_rendered()["error"]["code"],
+            "audit.tip_anchor_mismatch"
+        );
     }
 
     /// A consent row queued while this process held the writer is in the log
@@ -2098,23 +2027,189 @@ pub(in crate::commands) mod tests {
         .expect("approve");
         drop(approvals);
 
-        let context = testnet_context(&case.profile).ok().expect("context");
-        let code = commit_cli(
-            &context,
-            NAME,
-            &case.profile,
-            &state,
-            &record,
-            stellar_agent_network::clock::now_ms().expect("clock"),
-        )
-        .await;
+        let code = commit(&case.profile, NAME, &state, &record).await;
         assert_eq!(code, 0, "the commit succeeds");
         assert_eq!(
             *seen.lock().expect("seen"),
             vec![true],
             "the consent row must be in the log when the signed entry reaches the RPC"
         );
+        let authorized = single_row(&case.profile, "mpp_charge_authorized");
+        assert_eq!(authorized["tool"], "stellar_mpp_charge_commit");
+        assert_eq!(authorized["chain_id"], "stellar:testnet");
+        assert_eq!(
+            authorized["authorization_id_hash"],
+            sha256_hex(record.authorization_id().as_bytes())
+        );
+        assert_eq!(
+            authorized["fingerprint_hash"],
+            hex::encode(record.fingerprint())
+        );
+        assert_eq!(
+            authorized["legs"],
+            json!([{
+                "action": "mpp_charge",
+                "amount": "10000000",
+                "asset": CONTRACT,
+                "destination_redacted": stellar_agent_core::observability::RedactedStrkey::from_full(RECIPIENT).as_str(),
+            }])
+        );
+        assert_eq!(
+            authorized["payer_redacted"],
+            stellar_agent_core::observability::RedactedStrkey::from_full(
+                &case.profile.mcp_signer_default.account,
+            )
+            .as_str()
+        );
+        assert_eq!(authorized["approval_present"], true);
+        assert_eq!(authorized["policy_decision"], "allow");
     }
+
+    /// Commits one charge for a saved profile. The authorized row leaves an
+    /// anchored log, and the credential is the last rendered envelope.
+    async fn authorized_charge(
+        name: &str,
+        seed: [u8; 32],
+        round: u8,
+    ) -> (
+        StageCase,
+        MppAuthorizationStore,
+        stellar_agent_mpp::AuthorizationRecord,
+    ) {
+        let case = stage_case(name, seed, true, |_, _| {}).await;
+        stellar_agent_core::profile::loader::save(name, &case.profile).expect("save profile");
+        let (state, record) = prepare_charge(&case.profile, name, round, None).await;
+        assert_eq!(commit(&case.profile, name, &state, &record).await, 0);
+        (case, state, record)
+    }
+
+    /// Runs a command once while the audit log is cut off, then again with the
+    /// log restored, and returns the stored authorization as the refused run
+    /// left it.
+    async fn refused_then_repeated(
+        profile: &Profile,
+        state: &MppAuthorizationStore,
+        record: &stellar_agent_mpp::AuthorizationRecord,
+        run: impl AsyncFn() -> i32,
+    ) -> stellar_agent_mpp::AuthorizationRecord {
+        let anchored = fs::read(&profile.audit_log_path).expect("anchored log");
+        fs::write(&profile.audit_log_path, b"").expect("cut the audit log off");
+        assert_eq!(run().await, 1);
+        assert_eq!(
+            last_rendered()["error"]["code"],
+            "audit.tip_anchor_mismatch"
+        );
+        let refused = state.load(record.authorization_id()).expect("record");
+        fs::write(&profile.audit_log_path, anchored).expect("restore the audit log");
+        assert_eq!(run().await, 0);
+        refused
+    }
+
+    /// A receipt whose row cannot be written answers the audit code and stays
+    /// in the state; the repeated command writes the one row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_receipt_row_failure_is_answered_and_a_repeat_writes_one_row() {
+        const NAME: &str = "cli-receipt-row";
+        let (case, state, record) = authorized_charge(NAME, [0x6c; 32], 7).await;
+        let receipt_file = case._home.path().join("receipt.json");
+        fs::write(&receipt_file, MPP_RECEIPT).expect("write receipt");
+        let digest = sha256_hex(MPP_RECEIPT.as_bytes());
+        let args = MppReceiptArgs {
+            profile: Some(NAME.to_owned()),
+            authorization_id: record.authorization_id().to_owned(),
+            transport: ReceiptTransport::Mcp,
+            receipt_stdin: false,
+            receipt_file: Some(receipt_file),
+        };
+        let refused = refused_then_repeated(&case.profile, &state, &record, async || {
+            record_receipt(&args)
+        })
+        .await;
+        assert_eq!(
+            refused
+                .host_observation()
+                .map(|observed| hex::encode(observed.receipt_digest)),
+            Some(digest.clone())
+        );
+
+        let row = single_row(&case.profile, "mpp_receipt_observed");
+        assert_eq!(row["tool"], "stellar_mpp_record_receipt");
+        assert_eq!(row["chain_id"], "stellar:testnet");
+        assert_eq!(
+            row["authorization_id_hash"],
+            sha256_hex(record.authorization_id().as_bytes())
+        );
+        assert_eq!(row["receipt_digest"], digest);
+        assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+        assert_eq!(row["source_transport"], "mcp");
+        assert_eq!(row["claimed_status"], "success");
+    }
+
+    /// A settlement whose row cannot be written answers the audit code and
+    /// keeps its ledger outcome; the repeated command writes the one row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+        use stellar_agent_network::signing::{
+            SoftwareSigningKey, envelope_signing::attach_signature,
+        };
+
+        const NAME: &str = "cli-settlement-row";
+        let (case, state, record) = authorized_charge(NAME, [0x6d; 32], 8).await;
+        let rendered = last_rendered();
+        let authorization = rendered["data"]["credential"]["authorization"]
+            .as_str()
+            .expect("HTTP credential");
+        let signed = attach_signature(
+            &mpp_server_envelope(authorization),
+            &SoftwareSigningKey::new_from_bytes(MPP_SERVER_SEED),
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .await
+        .expect("server signature");
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"method": "getTransaction"}),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
+                "status": "SUCCESS",
+                "txHash": MPP_TX_HASH,
+                "ledger": 1_234,
+                "envelopeXdr": signed,
+            })))
+            .with_priority(1)
+            .mount(&case._mock)
+            .await;
+        let reference_file = case._home.path().join("reference.txt");
+        fs::write(&reference_file, MPP_TX_HASH).expect("write reference");
+        let refused = refused_then_repeated(&case.profile, &state, &record, async || {
+            reconcile(MppReconcileArgs {
+                profile: Some(NAME.to_owned()),
+                authorization_id: record.authorization_id().to_owned(),
+                reference_stdin: false,
+                reference_file: Some(reference_file.clone()),
+            })
+            .await
+        })
+        .await;
+        assert!(matches!(
+            refused.ledger_outcome(),
+            stellar_agent_mpp::state::LedgerOutcome::Settled { ledger: 1_234, .. }
+        ));
+
+        let row = single_row(&case.profile, "mpp_settlement_reconciled");
+        assert_eq!(row["tool"], "stellar_mpp_reconcile_transaction");
+        assert_eq!(row["chain_id"], "stellar:testnet");
+        assert_eq!(
+            row["authorization_id_hash"],
+            sha256_hex(record.authorization_id().as_bytes())
+        );
+        assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+        assert_eq!(row["ledger"], 1_234);
+        assert_eq!(row["verified_outcome"], "settled");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
