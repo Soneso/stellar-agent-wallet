@@ -128,10 +128,12 @@ A retry under a retained id succeeds with `status: "replayed"` and the stored
 `operation` instead of new work. Follow its `next`. `none` means the
 operation ended, and `wait` means it is in flight or of unknown outcome:
 reconcile with `stellar_transaction_status` or `stellar-agent tx status`.
-On mainnet a status read alone leaves an unknown outcome `pending` until its
-accounting horizon. Then the receipt becomes `ambiguous` with
-`submission.accounting_expired`, and the chain outcome stays unknown. Only a
-checked recovery decision of the primary endpoint and the oracle settles it.
+For mainnet and protected testnet exposures, a status read without a checked
+decision leaves a `pending` receipt unchanged until its accounting horizon.
+Then the receipt becomes `ambiguous` with `submission.accounting_expired`,
+and the chain outcome stays unknown. Only checked
+recovery with matching evidence from the primary and oracle settles it,
+and recovery runs only while the profile is protected.
 `approve` means it awaits approval, and `retry` means a further attempt may
 run.
 
@@ -583,7 +585,7 @@ On mainnet, an earlier signed send-by deadline ends the submit layer's budget fi
 A send timeout can leave a transaction that succeeds later.
 `--timeout-seconds 1` can return `submission.tx_timeout` even when the transaction succeeds.
 Check recovery with [`stellar-agent tx status <HASH>`](cli-reference.md#tx-status-hash-flags) or the MCP tool `stellar_transaction_status`.
-Mainnet recovery requires checked evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
+Checked recovery requires evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
 `secondary_rpc_url` names a separate endpoint role.
 A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
 
@@ -635,7 +637,8 @@ The endpoint-report cases below apply without a checked recovery decision.
 - A testnet operation or tombstone that opened with `mainnet-equivalent`
   protections reports from its cached results the same way: `UNKNOWN` without
   a checked decision and no primary lookup, whatever the profile's current
-  setting. Its paired recovery does not run in this release. The `On testnet`
+  setting. CLI checked recovery requires current protection and verified
+  enablement. MCP settles no protected testnet record. The `On testnet`
   answers in this list describe ordinary testnet records.
 - `record.status: "ambiguous"` with `record.release_code:
   "submission.accounting_expired"`: the accounting horizon has passed. The
@@ -648,7 +651,7 @@ The endpoint-report cases below apply without a checked recovery decision.
   ended with the outcome unknown, and no failed row is written. Accounting
   expiry grants no retry of an unknown operation. Continue recovery or use an
   eligible operator clear. New operations still face retained total-budget charges.
-- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted, on every network and whatever the endpoint reports, until checked recovery proves inclusion or the operator clears the receipt with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries stay counted, on every network and whatever the endpoint reports, until checked recovery proves inclusion or the operator clears the receipt with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
   Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
   Intents without an authenticated purpose or execution bound never close and count indefinitely.
 - On testnet, `chain_status: "NOT_FOUND"` with `record.status: "ambiguous"` and no
@@ -668,7 +671,8 @@ The endpoint-report cases below apply without a checked recovery decision.
   time-bounded reservation still ends at its accounting horizon. Once its
   execution bound has passed, `tx receipt clear --acknowledge` clears the
   receipt while the endpoint still reports `NOT_FOUND` below its retention
-  floor. On mainnet the oracle is asked as well and can refuse the clear. The
+  floor. For mainnet and protected testnet exposures, the clear requires verified
+  enablement and asks the bound oracle, which can refuse it. The
   bounded spend stays charged through the horizon. An untimed hold clears
   with `--acknowledge --acknowledge-unbounded`.
 
@@ -693,10 +697,12 @@ whether the submission settled.
 `tx receipt clear --acknowledge` reconciles before it clears. `--acknowledge`
 records the operator's decision; clearing establishes no chain outcome. It
 refuses with `submission.still_pending` while a sent or held transaction's time
-bound is open on this host's clock. On mainnet, the verb first requires the
-enablement to verify and refuses with `profile.mainnet_enablement_invalid`
-before any endpoint is asked when it does not, including on a profile without
-an enablement record. It then asks the oracle the enablement binds. An oracle
+bound is open on this host's clock. The open hold, latest accounting expiry
+or exposed classic attempt supplies the bound, in that order. Each counts as
+sent even if the receipt lacks the mark. For mainnet and protected testnet exposures,
+the verb requires verified enablement and refuses with
+`profile.mainnet_enablement_invalid` before any request if the record is
+missing or invalid. It then asks the oracle the enablement binds. An oracle
 that cannot be reached, or does not answer by
 the verb's deadline, refuses with `network.rpc_unreachable`, and the message
 names the cause: wait, or ask the operator to check the oracle. An oracle
@@ -719,13 +725,13 @@ clear row when it is run again with both flags, even after pruning. For a
 oracle and orphan-retention checks still run first and can refuse that re-run.
 A recovered record of `success` resumes its interrupted clear without
 them.
-On a mainnet profile a sent `pending`, `ambiguous` or `failed`
-record without a time bound and with no hold needs the same flag.
+For a protected exposure, a sent `pending`, `ambiguous` or `failed`
+record without a time bound needs the same flag when the window records no exposure.
 
-On mainnet, a successful clear also cancels a linked `sent_outcome_unknown`
-operation. An otherwise clearable receipt linked to an untimed unknown operation
-requires `--acknowledge-unbounded`, even without a hold and whatever time bound
-the receipt records; the prompt names that flag for it. Cancellation follows the receipt mark and commits an
+On either network, a successful clear also cancels a linked `sent_outcome_unknown`
+operation. When an exposed classic attempt supplies a zero bound, the prompt
+requires `--acknowledge-unbounded` in any operation state, whatever bound the
+receipt records. Cancellation follows the receipt mark and commits an
 `unknown` native release, timed at `max_time` or unconditional when untimed.
 The receipt remains as `cleared_by_operator`, and the operation record remains
 `cancelled` permanently without granting retry under its business id. Clearing
@@ -750,6 +756,8 @@ preflight with `submission.record_unavailable`. Cancellation requires the curren
 If cancellation fails after receipt clearing, rerun with the required flags.
 A cleared receipt with a retained clear row resumes cancellation without
 reconciliation and reports `reservation_released: false`.
+The resume refuses with `submission.still_pending` while the time bound of the
+operation's attempt is open; an untimed attempt needs `--acknowledge-unbounded`.
 The rerun performs no second accounting release or `submission_receipt_cleared` append.
 A failed window generation commit can leave an `operation_transition` row.
 A retry uses a fresh `CommitId`; the uncommitted row establishes no cancellation or release.

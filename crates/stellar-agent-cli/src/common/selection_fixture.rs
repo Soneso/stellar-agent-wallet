@@ -5,8 +5,8 @@
 //! Every record comes from the window store's own producers: an operation
 //! opens through [`OperationRecorder::open`], begins its attempt with a mint,
 //! is claimed as its signing boundary claims it, exposes its classic
-//! identity and reaches `sent_outcome_unknown`; a tombstone is the library's
-//! own compaction of a cancelled record. Nothing is signed or sent. The
+//! identity and reaches `sent_outcome_unknown`. Settled cancelled records
+//! compact to tombstones; unresolved protected pairs remain. Nothing is signed or sent. The
 //! profile's endpoint keeps its stored HTTPS identity and is routed to the
 //! mock on this thread.
 
@@ -353,7 +353,11 @@ impl TestnetFixture {
             }
         };
         let mint = MintRequest {
-            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+            pair_policy: if self.profile.protection_requirements().is_protected() {
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+            } else {
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+            },
             intent_digest: Some(tx_hash),
             predecessor: None,
             approval_operation: None,
@@ -456,9 +460,9 @@ impl TestnetFixture {
     }
 
     /// Seeds an exposed operation as [`Self::seed_exposed`] does, cancels it
-    /// with its transaction hash as its result, and lets the library compact
-    /// it to a tombstone past its terminal retention.
-    pub(crate) fn seed_tombstone(&self, business_id: &str, n: u8) -> Seeded {
+    /// with its transaction hash as its result, and runs pruning past terminal
+    /// retention. An unresolved protected pair keeps its record.
+    pub(crate) fn seed_cancelled(&self, business_id: &str, n: u8) -> Seeded {
         let seeded = self.seed_exposed(business_id, n, 0);
         let id = seeded.operation_id.expect("operation");
         let window = self.window();
@@ -487,7 +491,7 @@ impl TestnetFixture {
     }
 
     /// Runs one operation write past the terminal retention of every
-    /// record closed so far, so the library compacts them to tombstones.
+    /// record closed so far. The library compacts only settled records.
     pub(crate) fn compact(&self, n: u8) {
         let later = stellar_agent_core::timefmt::now_unix_ms().expect("clock")
             + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS

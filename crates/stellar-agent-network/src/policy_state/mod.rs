@@ -234,11 +234,12 @@ use recovery_run::{RecoveryRunSnapshot, WireRecoveryRun, normalize_recovery_run}
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,
-    RECONCILE_MIN_AGE_MS, ReconcileFailure, ReconcileFailureKind, ReconcileReport, ReportedAnswer,
-    ResetConsent, ResetError, ResetOutcome, ResetRecord, ScheduleTerminal, SettledSubmission,
-    SignedIntentLegView, SignedIntentView, StateDefect, SubmissionAnchor, SubmissionHold,
-    TotalUsage, TotalUsageError, UnrecordedAnswer, deliver_accounting_expiries,
-    deliver_accounting_expiry, drain_accounting_obligations, project_accounting_expiries,
+    RECONCILE_MIN_AGE_MS, ReconcileFailure, ReconcileFailureKind, ReconcileReport,
+    RecordedTransaction, ReportedAnswer, ResetConsent, ResetError, ResetOutcome, ResetRecord,
+    ScheduleTerminal, SettledSubmission, SignedIntentLegView, SignedIntentView, StateDefect,
+    SubmissionAnchor, SubmissionHold, TotalUsage, TotalUsageError, UnrecordedAnswer,
+    deliver_accounting_expiries, deliver_accounting_expiry, drain_accounting_obligations,
+    project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 

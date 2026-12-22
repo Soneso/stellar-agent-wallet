@@ -79,8 +79,9 @@ impl PersistedWindowStore {
     ///    to be ordinary. Current requirements must be standard, and stored
     ///    profile evidence must show no protection; an unreadable file is conservative.
     ///    No retained operation, tombstone or approval may have protected or
-    ///    invalid provenance. No authorization may lack an operation link. The exposure must
-    ///    also carry no witness anchor (`anchored`).
+    ///    invalid provenance. No authorization may lack an operation link. No stored
+    ///    recovery subject may name `tx_hash`; a subject of another transaction is no
+    ///    evidence. The exposure must also carry no witness anchor (`anchored`).
     /// 4. Every other exposure is ambiguous.
     pub(super) fn classify_exposure(
         &self,
@@ -90,9 +91,32 @@ impl PersistedWindowStore {
         envelope_hash: &str,
         anchored: bool,
     ) -> ExposureOrigin {
+        ExposureOrigin::classify(
+            wire,
+            profile,
+            self.stored_protection_evidence(profile),
+            tx_hash,
+            envelope_hash,
+            anchored,
+        )
+    }
+}
+
+impl ExposureOrigin {
+    /// Classifies authenticated exposure material, including the caller's
+    /// stored-profile evidence, for settlement and detached recovery.
+    pub(super) fn classify(
+        wire: Option<&WireFile>,
+        profile: &Profile,
+        stored_protection: bool,
+        tx_hash: &str,
+        envelope_hash: &str,
+        anchored: bool,
+    ) -> Self {
         let chain = profile.chain_id;
+        let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
         let linked = wire
-            .zip(stellar_agent_core::hex::decode_hex32(tx_hash).ok())
+            .zip(hash)
             .and_then(|(wire, hash)| linked_provenance(wire, &hash, envelope_hash));
         if let Some(stored) = linked {
             return match stored.requirements() {
@@ -106,13 +130,17 @@ impl PersistedWindowStore {
             return ExposureOrigin::Established(profile.protection_requirements());
         }
         let evidence = profile.protection_requirements().is_protected()
-            || self.stored_protection_evidence(profile)
+            || stored_protection
             || wire.is_some_and(|wire| {
                 retains_protected_provenance(wire)
                     || wire
                         .authorizations
                         .iter()
                         .any(|authorization| authorization.operation.is_none())
+                    || wire
+                        .detached_recovery
+                        .iter()
+                        .any(|subject| Some(subject.tx_hash) == hash)
             })
             || anchored;
         if evidence {

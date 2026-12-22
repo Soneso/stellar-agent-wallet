@@ -45,6 +45,7 @@ landed = [
   "process-hardening-shared",
   "protection-provisioning-ceremonies",
   "protection-requirements",
+  "recovery-settlement-core",
   "refusal-classification-core",
   "remote-consent-origin",
   "remote-origin-context",
@@ -1180,3 +1181,89 @@ retain = []
 delegates_to = "pending"
 reason = "Distinct business operations, not cross-surface duplicates."
 pending_expansion = "Unresolved: the retained adapters, with no symbol named; the owner names them and the network forks they delegate to."
+
+[[donor]]
+key = "retained-classic-recovery-selection"
+summary = "Classic retention and detached selection use authenticated provenance."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/policy_state/ledger.rs", "crates/stellar-agent-network/src/policy_state/operations.rs"]
+absent = ["if !auth.chain.is_mainnet()", "wire.chain_scope.filter(|scope| scope.chain().is_mainnet())"]
+single = "unresolved_classic"
+
+[[donor]]
+key = "retained-recovery-driver-selection"
+summary = "The recovery driver selects retained obligations on either chain."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/policy_state/recovery.rs"]
+absent = ["if profile.chain_id.is_mainnet()", "if !profile.chain_id.is_mainnet()", "&& profile.chain_id.is_mainnet()", "profile.chain_id.is_mainnet() &&"]
+single = "recover_reported"
+
+[[donor]]
+key = "retained-settlement-selection"
+summary = "Status, dispatch and expiry retain protected recovery requirements."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-network/src/submission_flow/selection.rs"]
+absent = ["if !scope.chain().is_mainnet()", "let writer = if profile.chain_id.is_mainnet()", "selection.recovery = mainnet && !stored"]
+single = "settlement_selection"
+
+[[donor]]
+key = "checked-pair-release-backfill"
+summary = "Reset and pruning share checked pair-release backfill."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/policy_state/store.rs", "crates/stellar-agent-network/src/policy_state/operations.rs"]
+absent = ["fn backfill_mainnet_pair_releases"]
+single = "backfill_pair_releases"
+
+[[donor]]
+key = "retained-recovery-endpoint-verification"
+summary = "Recovery verifies the actual chain with one request per endpoint."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/client.rs", "crates/stellar-agent-network/src/endpoint_identity.rs", "crates/stellar-agent-network/src/policy_state/recovery.rs"]
+absent = ["struct MainnetOracle", "fn recovery_identity", "self.primary.recovery_identity()"]
+single = "recovery_identity_for"
+
+[[donor]]
+key = "checked-chain-recovery-read-deadline"
+summary = "One deadline body serves either checked authorization in both builds."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "remove"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/policy_state/recovery.rs"]
+absent = ["let _ = authorization"]
+single = "bound_read_deadline"
+
+[[donor]]
+key = "recovery-exposure-origin-adapter"
+summary = "Detached recovery and settlement share exposure origin classification."
+owner = "recovery-settlement-core"
+deletes = "recovery-settlement-core"
+kind = "retain"
+symbols = []
+spans = []
+scope = ["crates/stellar-agent-network/src/policy_state/exposure_origin.rs"]
+single = "classify"
+retain = ["fn classify_exposure"]
+delegates_to = "ExposureOrigin::classify"
+reason = "The store adapter supplies stored-profile evidence to the shared exposure classifier used by settlement and detached recovery."

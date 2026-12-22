@@ -1854,13 +1854,11 @@ impl WalletServer {
             .map_or(&self.profile, |context| context.profile())
     }
 
-    /// Builds the settlement oracle through this server's network context for checked mainnet outcome recovery alongside the primary RPC.
+    /// Builds the settlement oracle through this server's network context for checked recovery alongside the primary RPC.
     ///
-    /// `None` for a testnet profile, whose reconciliation runs no paired
-    /// recovery and reads no oracle, and for a mainnet profile that names
-    /// none. A testnet target with protected opening provenance keeps its
-    /// evidence unavailable, never ordinary. A client that cannot be built is
-    /// logged and also yields `None`.
+    /// `None` without current protection, retained recovery obligations or a
+    /// configured oracle. The server settles no protected testnet target.
+    /// A client that cannot be built is logged and also yields `None`.
     /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     pub(crate) fn settlement_oracle(&self) -> Option<stellar_agent_network::StellarRpcClient> {
         stellar_agent_network::submission_flow::settlement_oracle(
@@ -1875,7 +1873,8 @@ impl WalletServer {
     /// dispatch gate uses; a status lookup of a selected target uses
     /// [`Self::settlement_allowed_for`].
     ///
-    /// Off mainnet the answer is `true`. On mainnet it is `true` only when
+    /// Off mainnet the answer is `true`; the write latch refuses a protected
+    /// testnet profile before dispatch. On mainnet it is `true` only when
     /// the startup mainnet write context, verified policy, enablement record,
     /// and profiles directory all exist and
     /// [`Self::verify_mainnet_freshness`] succeeds; the steps then use the

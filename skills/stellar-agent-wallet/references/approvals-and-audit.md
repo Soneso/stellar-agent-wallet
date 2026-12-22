@@ -308,10 +308,10 @@ before the intent is minted.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
 A reported ledger close time alone never backdates that horizon or releases spending.
-Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
 Intents without an authenticated purpose or execution bound never close and count indefinitely.
-Checked mainnet non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
+Checked non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 Checked success keeps the debit and call count as confirmed records, which age out of their recorded window.
 Operator overrides keep timed exposure through its horizon; neither clears nor accounting expiry release `total_budget` debits.
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear. Classic mainnet envelopes
@@ -1074,13 +1074,11 @@ The eleventh rotation deletes the oldest archive. Callers hold the writer guard
 during settlement and clear lookups. Accounting delivery retains it through
 append and acknowledgement. For an ordinary testnet target, `tx status` and
 `stellar_transaction_status` acquire the writer only to deliver an
-unacknowledged accounting event. On mainnet the recovery decision and the
-receipt repair take it as well, and for a testnet target whose operation
-opened with protected provenance the receipt repair does. A receipt projection that is owed alone
+unacknowledged accounting event. Checked recovery and receipt repair
+also take it for mainnet and protected testnet targets. A receipt projection that is owed alone
 completes without the writer. When the writer cannot be acquired or the
 retained history does not verify, both still render their answer. The refusal
-is logged at WARN, and the obligation stays owed. On mainnet no recovery
-decision runs then: an attempt without a checked decision answers
+is logged at WARN, and the obligation stays owed. No recovery decision runs then: an attempt without a checked decision answers
 `chain_status: UNKNOWN` and `record.reservation_open: true`, and
 `recovery.refusal.code` names the writer refusal, such as
 `audit.chain_key_unavailable` for a writer another process holds. Where the profile has an audit writer, `tx receipt clear` refuses with the verifier's

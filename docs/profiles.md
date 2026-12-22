@@ -601,9 +601,10 @@ Library witness producers enforce these protected URL and provider rules before 
 Endpoint validation and URL redaction apply.
 `providers.oracle` can name a keyring credential for the endpoint.
 
-Mainnet outcome recovery for authenticated classic attempts uses checked
-evidence from the primary RPC and settlement oracle through the committed
-recovery driver. The legacy reservation reconciliation pass sends no chain
+Checked recovery runs only while the profile is protected and requires
+matching evidence from the primary RPC and settlement oracle for mainnet
+attempts and testnet attempts opened under protection.
+The legacy reservation reconciliation pass sends no chain
 request on mainnet and keeps unexpired reservations pending. For a wallet-owned
 mainnet record without a checked decision, transaction status returns `UNKNOWN`
 without querying the primary; only an unrecorded hash queries the primary.
@@ -622,7 +623,7 @@ For each reservation the legacy pass examines, accounting expiry runs before any
 See [accounting horizons](concepts.md#accounting-horizons) for exposure expiry,
 untimed entries and signed-intent counting.
 Clear eligible untimed entries with `stellar-agent tx receipt clear --acknowledge --acknowledge-unbounded`.
-An eligible clear cancels a linked mainnet unknown
+An eligible clear cancels a linked unknown
 operation but leaves its total-budget debit and any pending value-action row.
 Its receipt and operation record remain, and approval is not restored.
 

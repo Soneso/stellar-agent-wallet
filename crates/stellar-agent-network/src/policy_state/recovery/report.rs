@@ -122,7 +122,7 @@ fn next_action_from_view(
     }
 }
 
-/// A wallet-owned mainnet recovery subject without a retained operation attempt.
+/// A wallet-owned recovery subject without a retained operation attempt.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecoverySubjectResult {

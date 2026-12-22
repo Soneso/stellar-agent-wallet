@@ -162,9 +162,11 @@ where
         }
     };
 
-    // ── Halt check ────────────────────────────────────────────────────────────
+    // ── Write admission ───────────────────────────────────────────────────────
     // Before the keyring store, the signer, and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    if let Err(e) =
+        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
+    {
         render_json(&Envelope::<()>::err(&e));
         return 1;
     }
@@ -470,7 +472,19 @@ mod tests {
 
     use super::*;
 
-    // ── mainnet refusal ahead of the keyring and the endpoint ────────────────
+    // ── entry refusals ahead of the keyring and the endpoint ─────────────────
+
+    fn swap_args(profile: &str) -> TradeArgs {
+        TradeArgs {
+            profile: Some(profile.to_owned()),
+            from: "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD".to_owned(),
+            amount_in: 1,
+            amount_out_min: 0,
+            path: vec!["native".to_owned(), "native".to_owned()],
+            deadline: None,
+            secondary_rpc_url: None,
+        }
+    }
 
     /// A mainnet profile is refused with exit 1 before the keyring
     /// initialiser, which panics if called, and before any request reaches
@@ -488,17 +502,8 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         crate::common::render::take_rendered_for_test();
         let rpc = wiremock::MockServer::start().await;
-        let args = TradeArgs {
-            profile: Some("trade-mainnet".to_owned()),
-            from: "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD".to_owned(),
-            amount_in: 1,
-            amount_out_min: 0,
-            path: vec!["native".to_owned(), "native".to_owned()],
-            deadline: None,
-            secondary_rpc_url: None,
-        };
         let code = run_with_dependencies(
-            &args,
+            &swap_args("trade-mainnet"),
             |name| {
                 Ok(
                     Profile::builder_mainnet_named(name, rpc.uri(), "s", "default", "n", "a")
@@ -519,6 +524,30 @@ mod tests {
             rendered[0]["error"]["code"],
             "network.mainnet_write_forbidden"
         );
+    }
+
+    /// A loaded protected profile refuses before the keyring initialiser and
+    /// any request, although the stored file reads standard by then.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn run_keeps_loaded_protection_over_a_downgraded_file() {
+        let mut fixture =
+            crate::common::selection_fixture::TestnetFixture::new("trade-downgraded", true).await;
+        let loaded = fixture.profile.clone();
+        fixture.set_protected(false);
+        let code = run_with_dependencies(
+            &swap_args(&fixture.name),
+            |_| Ok(loaded.clone()),
+            || panic!("a refused trade must not initialise the keyring"),
+        )
+        .await;
+        let envelope = crate::test_rpc::last_rendered();
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "profile.protected_writes_unavailable",
+            "{envelope}"
+        );
+        assert_eq!(fixture.requests().await, Vec::<String>::new());
     }
 
     // ── keyring store initialisation ordering ─────────────────────────────────

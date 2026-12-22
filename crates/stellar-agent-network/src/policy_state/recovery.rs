@@ -33,7 +33,8 @@ use super::recovery_run::{
 use super::recovery_scan::{self, RecoveryScan};
 use super::{PersistedWindowStore, WindowStoreError};
 use crate::operational::OperationalReport;
-use crate::{MainnetOracle, StellarRpcClient};
+use crate::{ReadOracle, StellarRpcClient};
+use stellar_agent_core::profile::ProtectionRequirements;
 
 mod report;
 pub use report::{
@@ -193,9 +194,9 @@ fn read_failure(error: &crate::client::RecoveryReadError) -> RecoveryReason {
 
 /// The primary endpoint and independent recovery oracle.
 ///
-/// The pair checks network and protocol identity, not hosts. On mainnet the
-/// caller passes clients whose hosts `verify_enablement` verified for the
-/// selected profile in the same process.
+/// The pair checks network and protocol identity, not hosts. The caller passes
+/// clients whose hosts `verify_enablement` verified for the protected profile
+/// in the same process.
 pub struct EndpointPair<'a> {
     primary: &'a StellarRpcClient,
     oracle: Option<&'a StellarRpcClient>,
@@ -221,17 +222,27 @@ impl<'a> EndpointPair<'a> {
         Self { primary, oracle }
     }
 
-    async fn verify(&self, budget: &mut Budget) -> Result<&'a StellarRpcClient, IdentityFailure> {
+    async fn verify(
+        &self,
+        requirements: ProtectionRequirements,
+        budget: &mut Budget,
+    ) -> Result<&'a StellarRpcClient, IdentityFailure> {
         let oracle = self.oracle.ok_or_else(|| {
             budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
             budget.failed(RecoveryReason::MissingField);
             IdentityFailure::Read
         })?;
         budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetNetwork, None);
-        budget.identity(self.primary.recovery_identity()).await?;
+        budget
+            .identity(self.primary.recovery_identity_for(requirements))
+            .await?;
         budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
         budget
-            .identity(MainnetOracle::verify_once(oracle, budget.deadline))
+            .identity(ReadOracle::verify_once(
+                oracle,
+                requirements,
+                budget.deadline,
+            ))
             .await?;
         Ok(oracle)
     }
@@ -338,6 +349,7 @@ fn identity_refusal(error: &WalletError) -> bool {
         error,
         WalletError::Network(
             NetworkError::EndpointNetworkMismatch { .. }
+                | NetworkError::MainnetWriteForbidden
                 | NetworkError::UnsupportedProtocolVersion { .. }
                 | NetworkError::WitnessUnavailable {
                     reason: WitnessUnavailableReason::IdentityNetworkMismatch { .. }
@@ -1165,7 +1177,10 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
 fn classify_outcome_identity(
     tx_hash: [u8; 32],
     signed: Option<[u8; 32]>,
-    claimed: Option<&super::ledger::DomainBinding>,
+    claimed: Option<(
+        stellar_agent_core::profile::caip2::Caip2,
+        &super::ledger::DomainBinding,
+    )>,
     answers: &[OutcomeAnswer; 2],
 ) -> OutcomeClass {
     use OutcomeClass as C;
@@ -1252,13 +1267,16 @@ fn classify_outcome_identity(
     ) else {
         return C::Disagreement(XDR_MALFORMED);
     };
-    if let Some(super::ledger::DomainBinding::Transaction {
-        unsigned_envelope_sha256,
-        source,
-        sequence,
-        max_time,
-        tx_hash: bound_hash,
-    }) = claimed
+    if let Some((
+        chain,
+        super::ledger::DomainBinding::Transaction {
+            unsigned_envelope_sha256,
+            source,
+            sequence,
+            max_time,
+            tx_hash: bound_hash,
+        },
+    )) = claimed
     {
         let Some((digest, included_source, included_sequence, included_bound)) =
             crate::operation_entry::recovered_unsigned_identity(&decoded)
@@ -1270,12 +1288,9 @@ fn classify_outcome_identity(
             || included_sequence != *sequence
             || max_time.is_none_or(|bound| bound != included_bound)
             || bound_hash != &tx_hash
-            || crate::submit::compute_local_tx_hash_hex(
-                &decoded,
-                stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
-            )
-            .ok()
-            .as_deref()
+            || crate::submit::compute_local_tx_hash_hex(&decoded, chain.network_passphrase())
+                .ok()
+                .as_deref()
                 != Some(local.as_str())
         {
             return C::Disagreement(ENVELOPE_MISMATCH);
@@ -1509,7 +1524,7 @@ pub struct RecoveryReport {
     /// The typed refusal, including whether state was unreadable.
     pub refusal: Option<RecoveryRefusal>,
     /// Verified chain result or missing-evidence advice for a wallet-owned
-    /// mainnet subject without a retained operation attempt.
+    /// subject without a retained operation attempt.
     pub(crate) subject: Option<RecoverySubjectResult>,
 }
 
@@ -1992,6 +2007,7 @@ fn contextual_stop(
 }
 
 struct Driver<'a> {
+    requirements: ProtectionRequirements,
     store: &'a PersistedWindowStore,
     profile: &'a Profile,
     writer: &'a Arc<Mutex<AuditWriter>>,
@@ -2153,7 +2169,7 @@ async fn collect_outcomes(
         missing: budget.failure,
         unreached: budget.failure,
     };
-    let oracle_client = match pair.verify(budget).await {
+    let oracle_client = match pair.verify(driver.requirements, budget).await {
         Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => return Err(RecoveryError::EndpointIdentity(error)),
         Err(IdentityFailure::Read) => return Ok(prefix(budget)),
@@ -2734,7 +2750,7 @@ pub async fn recover_outcomes(
 /// hash-selected attempt may start an explicit run; the untargeted
 /// selection reads only runnable attempts and ignores it.
 ///
-/// The driver binds no host. On mainnet the caller passes a `pair` whose
+/// The driver binds no host. Protected recovery requires a `pair` whose
 /// hosts the enablement verified in the same process.
 ///
 /// # Errors
@@ -2779,7 +2795,10 @@ async fn recover_reported(
 ) -> Result<RecoveryReport, RecoveryError> {
     let status = OperationStatus::new(store, profile);
     let now_ms = super::store::now_ms()?;
-    if profile.chain_id.is_mainnet() && status.has_exposed_sending(tx_hash)? {
+    let Some(requirements) = status.recovery_requirements(None)? else {
+        return Ok(RecoveryReport::default());
+    };
+    if status.has_exposed_sending(tx_hash)? {
         let mut guard = writer.lock().map_err(|_| WindowStoreError::Invalid {
             detail: "audit writer mutex is poisoned".to_owned(),
         })?;
@@ -2794,28 +2813,21 @@ async fn recover_reported(
         let _ = promoted;
     }
     let attempts = status.runnable_snapshot(tx_hash, now_ms)?;
-    if attempts.is_empty() && tx_hash.is_some() && profile.chain_id.is_mainnet() {
+    if attempts.is_empty() && tx_hash.is_some() {
         let (_, subjects) = status.detached_snapshot(tx_hash)?;
         if !subjects.is_empty() {
-            return recover_detached(store, profile, &pair, writer, tx_hash, retry).await;
+            return recover_detached(store, profile, &pair, writer, tx_hash, retry, requirements)
+                .await;
         }
     }
     // An untimed release needs the operator's clear, so it starts no pass.
-    let candidates: Vec<_> = if profile.chain_id.is_mainnet() {
-        status
-            .release_candidates(tx_hash)?
-            .into_iter()
-            .filter(|candidate| candidate.kind != ObligationKind::TerminalUntimed)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if !profile.chain_id.is_mainnet() || (attempts.is_empty() && candidates.is_empty()) {
-        return if profile.chain_id.is_mainnet() {
-            RecoveryReport::read(&status, tx_hash, now_ms).map_err(RecoveryError::from)
-        } else {
-            Ok(RecoveryReport::default())
-        };
+    let candidates: Vec<_> = status
+        .release_candidates(tx_hash)?
+        .into_iter()
+        .filter(|candidate| candidate.kind != ObligationKind::TerminalUntimed)
+        .collect();
+    if attempts.is_empty() && candidates.is_empty() {
+        return RecoveryReport::read(&status, tx_hash, now_ms).map_err(RecoveryError::from);
     }
     // A refused explicit request selects no attempt, so neither the due
     // advice nor a configuration reopening reaches a hash read or a write.
@@ -2840,6 +2852,7 @@ async fn recover_reported(
         Vec::new()
     } else {
         let driver = Driver {
+            requirements,
             store,
             profile,
             writer,
@@ -2962,6 +2975,7 @@ async fn recover_detached(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    requirements: ProtectionRequirements,
 ) -> Result<RecoveryReport, RecoveryError> {
     use super::recovery_run::RecoveryRunSnapshot;
     let status = OperationStatus::new(store, profile);
@@ -3054,7 +3068,7 @@ async fn recover_detached(
         }
         Ok(report)
     };
-    let oracle_client = match pair.verify(&mut budget).await {
+    let oracle_client = match pair.verify(requirements, &mut budget).await {
         Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => {
             let mut report =
@@ -3154,7 +3168,10 @@ async fn recover_detached(
         owned.tx_hash,
         owned.signed,
         if owned.signed.is_none() {
-            owned.binding.as_ref()
+            owned
+                .binding
+                .as_ref()
+                .map(|binding| (requirements.chain(), binding))
         } else {
             None
         },
@@ -3316,24 +3333,18 @@ pub async fn submission_observation(
 /// The read takes at most half of `authorization`'s remaining lifetime and at
 /// most the one-ledger read timeout, so a slow oracle leaves the
 /// authorization the rest of its lifetime for signing and the send.
-/// Without mainnet writes no mainnet authorization exists, so the read gets no time.
 #[must_use]
-pub fn bound_read_deadline(
-    authorization: &crate::mainnet::authorization::MainnetTxSignAuthorization,
+pub fn bound_read_deadline<C: crate::CheckedChain>(
+    authorization: &crate::mainnet::authorization::Authorization<
+        C,
+        crate::mainnet::authorization::Transaction,
+    >,
 ) -> Instant {
-    #[cfg(feature = "mainnet-write")]
-    {
-        let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
-            authorization.header.expires_at_ms.saturating_sub(now_ms)
-        });
-        let share = Duration::from_millis(remaining_ms / 2);
-        Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = authorization;
-        Instant::now()
-    }
+    let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
+        authorization.header.expires_at_ms.saturating_sub(now_ms)
+    });
+    let share = Duration::from_millis(remaining_ms / 2);
+    Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)
 }
 
 /// Reads the oracle's latest ledger, then one ledger from it.
@@ -3368,7 +3379,7 @@ async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> O
 /// # Errors
 /// Returns the store's refusal of any step, and a receipt-store failure or a
 /// receipt claim that records no new receipt as [`WindowStoreError::Invalid`].
-#[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
+#[cfg(feature = "test-helpers")]
 #[doc(hidden)]
 pub fn canonical_retry_fixture(
     store: &PersistedWindowStore,
@@ -4026,95 +4037,105 @@ mod tests {
 
     #[test]
     fn claimed_pair_inclusion_requires_unsigned_identity() {
+        use stellar_agent_core::profile::caip2::Caip2;
         use stellar_xdr::{ReadXdr, WriteXdr};
-        let unsigned = envelope_text(CAP);
-        let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
-            &unsigned,
-            stellar_xdr::Limits::none(),
-        )
-        .unwrap();
-        let (digest, source, sequence, max_time) =
-            crate::operation_entry::recovered_unsigned_identity(&envelope).unwrap();
-        let hash = crate::submit::compute_local_tx_hash_hex(
-            &envelope,
-            stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
-        )
-        .unwrap();
-        let tx_hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
-        if let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope {
-            tx.signatures = vec![stellar_xdr::DecoratedSignature {
-                hint: stellar_xdr::SignatureHint([1; 4]),
-                signature: stellar_xdr::Signature(vec![2; 64].try_into().unwrap()),
-            }]
-            .try_into()
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let unsigned = envelope_text(CAP);
+            let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+                &unsigned,
+                stellar_xdr::Limits::none(),
+            )
             .unwrap();
-        }
-        let signed = envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap();
-        let binding = super::super::ledger::DomainBinding::Transaction {
-            unsigned_envelope_sha256: digest,
-            tx_hash,
-            source,
-            sequence,
-            max_time: Some(max_time),
-        };
-        for success in [true, false] {
-            let mut answer = included(
-                if success { "SUCCESS" } else { "FAILED" },
-                result_text(success, 70),
-            );
-            answer.tx_hash = Some(hash.clone());
-            answer.envelope_xdr = Some(signed.clone());
-            let answers = [answer.clone(), answer];
-            assert!(matches!(
-                classify_outcome_identity(tx_hash, None, Some(&binding), &answers),
-                OutcomeClass::Decided(_)
-            ));
-            assert!(matches!(
-                classify_outcome_identity(tx_hash, None, None, &answers),
-                OutcomeClass::Pending(_)
-            ));
-            for coordinate in 0..6 {
-                let mut wrong = binding.clone();
-                let super::super::ledger::DomainBinding::Transaction {
-                    unsigned_envelope_sha256,
-                    tx_hash,
-                    source,
-                    sequence,
-                    max_time,
-                } = &mut wrong
-                else {
-                    unreachable!()
-                };
-                match coordinate {
-                    0 => *unsigned_envelope_sha256 = [9; 32],
-                    1 => *tx_hash = [9; 32],
-                    2 => *source = "another account".to_owned(),
-                    3 => *sequence += 1,
-                    4 => *max_time = Some(1),
-                    _ => *max_time = None,
-                }
-                assert!(
-                    matches!(
-                        classify_outcome_identity(
-                            stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
-                            None,
-                            Some(&wrong),
-                            &answers
-                        ),
-                        OutcomeClass::Disagreement(_)
-                    ),
-                    "coordinate {coordinate}"
-                );
+            let (digest, source, sequence, max_time) =
+                crate::operation_entry::recovered_unsigned_identity(&envelope).unwrap();
+            let hash =
+                crate::submit::compute_local_tx_hash_hex(&envelope, chain.network_passphrase())
+                    .unwrap();
+            let tx_hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
+            if let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope {
+                tx.signatures = vec![stellar_xdr::DecoratedSignature {
+                    hint: stellar_xdr::SignatureHint([1; 4]),
+                    signature: stellar_xdr::Signature(vec![2; 64].try_into().unwrap()),
+                }]
+                .try_into()
+                .unwrap();
             }
-            assert!(!matches!(
-                classify_outcome_identity(
-                    tx_hash,
-                    None,
-                    Some(&binding),
-                    &[answers[0].clone(), absent(1, 60)]
-                ),
-                OutcomeClass::Decided(_)
-            ));
+            let signed = envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap();
+            let binding = super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: digest,
+                tx_hash,
+                source,
+                sequence,
+                max_time: Some(max_time),
+            };
+            for success in [true, false] {
+                let mut answer = included(
+                    if success { "SUCCESS" } else { "FAILED" },
+                    result_text(success, 70),
+                );
+                answer.tx_hash = Some(hash.clone());
+                answer.envelope_xdr = Some(signed.clone());
+                let answers = [answer.clone(), answer];
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, Some((chain, &binding)), &answers),
+                    OutcomeClass::Decided(_)
+                ));
+                let other = if chain.is_mainnet() {
+                    Caip2::Testnet
+                } else {
+                    Caip2::Mainnet
+                };
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, Some((other, &binding)), &answers),
+                    OutcomeClass::Disagreement(_)
+                ));
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, None, &answers),
+                    OutcomeClass::Pending(_)
+                ));
+                for coordinate in 0..6 {
+                    let mut wrong = binding.clone();
+                    let super::super::ledger::DomainBinding::Transaction {
+                        unsigned_envelope_sha256,
+                        tx_hash,
+                        source,
+                        sequence,
+                        max_time,
+                    } = &mut wrong
+                    else {
+                        unreachable!()
+                    };
+                    match coordinate {
+                        0 => *unsigned_envelope_sha256 = [9; 32],
+                        1 => *tx_hash = [9; 32],
+                        2 => *source = "another account".to_owned(),
+                        3 => *sequence += 1,
+                        4 => *max_time = Some(1),
+                        _ => *max_time = None,
+                    }
+                    assert!(
+                        matches!(
+                            classify_outcome_identity(
+                                stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
+                                None,
+                                Some((chain, &wrong)),
+                                &answers
+                            ),
+                            OutcomeClass::Disagreement(_)
+                        ),
+                        "coordinate {coordinate}"
+                    );
+                }
+                assert!(!matches!(
+                    classify_outcome_identity(
+                        tx_hash,
+                        None,
+                        Some((chain, &binding)),
+                        &[answers[0].clone(), absent(1, 60)]
+                    ),
+                    OutcomeClass::Decided(_)
+                ));
+            }
         }
     }
 
@@ -7950,7 +7971,9 @@ mod tests {
         assert!(primary.received_requests().await.unwrap().is_empty());
         assert!(oracle.received_requests().await.unwrap().is_empty());
         let mut budget = Budget::new();
-        pair.verify(&mut budget).await.unwrap();
+        pair.verify(crate::endpoint_identity::MAINNET_REQUIREMENTS, &mut budget)
+            .await
+            .unwrap();
         assert_eq!(budget.used.shared, 2);
         assert_eq!(rpc_request_count(&primary, "getNetwork").await, 1);
         assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
@@ -7961,7 +7984,14 @@ mod tests {
         ] {
             oracle.reset().await;
             mount(&oracle, "getNetwork", identity).await;
-            assert!(pair.verify(&mut Budget::new()).await.is_err());
+            assert!(
+                pair.verify(
+                    crate::endpoint_identity::MAINNET_REQUIREMENTS,
+                    &mut Budget::new()
+                )
+                .await
+                .is_err()
+            );
             assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
         }
         oracle.reset().await;
@@ -7996,6 +8026,63 @@ mod tests {
         // A failed identity read reserves and releases nothing.
         assert!(evaluations.is_empty());
         assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
+
+        use stellar_agent_core::profile::{ProtectionSetting, caip2::TESTNET_PASSPHRASE};
+        let dir = tempfile::TempDir::new().unwrap();
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let build = |setting| {
+            Profile::builder_testnet_named("retained-pair", "s", "a", "n", "a")
+                .protections(setting)
+                .build()
+        };
+        let mut fx = Fx::with_profile(dir, build(ProtectionSetting::MainnetEquivalent), None);
+        unknown_named(&mut fx, 1);
+        fx.profile = build(ProtectionSetting::Standard);
+        let retained = OperationStatus::new(&fx.store, &fx.profile)
+            .recovery_requirements(None)
+            .unwrap()
+            .unwrap();
+        assert!(retained.is_protected());
+        assert!(!fx.profile.protection_requirements().is_protected());
+        for bad_primary in [false, true] {
+            for identity in [
+                json!({"passphrase":TESTNET_PASSPHRASE, "protocolVersion":1}),
+                json!({"passphrase":stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE, "protocolVersion":30}),
+            ] {
+                primary.reset().await;
+                oracle.reset().await;
+                let good = stellar_agent_test_support::signed_envelope::get_network_result(
+                    TESTNET_PASSPHRASE,
+                );
+                mount(
+                    &primary,
+                    "getNetwork",
+                    if bad_primary {
+                        identity.clone()
+                    } else {
+                        good.clone()
+                    },
+                )
+                .await;
+                mount(
+                    &oracle,
+                    "getNetwork",
+                    if bad_primary { good } else { identity },
+                )
+                .await;
+                let mut budget = Budget::new();
+                assert!(matches!(
+                    pair.verify(retained, &mut budget).await,
+                    Err(IdentityFailure::Refused(_))
+                ));
+                assert_eq!(budget.used.shared, if bad_primary { 1 } else { 2 });
+                assert_eq!(rpc_request_count(&primary, "getNetwork").await, 1);
+                assert_eq!(
+                    rpc_request_count(&oracle, "getNetwork").await,
+                    usize::from(!bad_primary)
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -8686,7 +8773,10 @@ mod tests {
             close_lag_seconds: 0,
         };
         let errors = [
-            client.recovery_identity().await.unwrap_err(),
+            client
+                .recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
+                .await
+                .unwrap_err(),
             client.recovery_health().await.unwrap_err(),
             client.recovery_transaction(&hash).await.unwrap_err(),
             crate::account::fetch_account_recovery(&client, &account, &report)

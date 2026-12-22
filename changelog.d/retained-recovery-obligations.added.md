@@ -1,0 +1,1 @@
+- `stellar_agent_network::policy_state::PersistedWindowStore::recorded_transaction` returns the transaction hash and time bound that an open hold, the latest accounting expiry or a classic operation attempt records for an envelope in the verified window state.

@@ -285,7 +285,7 @@ fn the_smart_account_write_entry_checks_the_halt_marker() {
         "pub(super) fn write_entry(",
         &[
             "load_profile_or_synthesize_testnet(",
-            HALT_CHECK,
+            "ensure_cli_write_admitted(",
             "network_context_for_command(",
             "mainnet_write_refusal(",
         ],

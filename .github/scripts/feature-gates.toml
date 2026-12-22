@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 104, negative = 6, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 19},
+  {name = "stellar-agent-network", positive = 102, negative = 5, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 16},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -83,6 +83,8 @@ owner = [
 
 # Kept gates and the gates the merged changes after the baseline added.
 retained = [
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/mod::mod fixtures", change = "recovery-settlement-core", reason = "Actual-mainnet authorization fixtures require the inhabited Mainnet marker; checked-Testnet recovery runs in both builds."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/mod::mod test_support", change = "recovery-settlement-core", reason = "Actual-mainnet fixture exports retain mainnet-write and test-helpers restrictions."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetTxSignAuthorization::fn for_crate_tests", change = "authorization-claim-consume-checks", reason = "Mainnet-only test-helper construction retains its existing feature and test restrictions."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetSorobanIntentAuthorization::fn for_crate_tests", change = "authorization-claim-consume-checks", reason = "Mainnet-only test-helper construction retains its existing feature and test restrictions."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::mod tests::fn mainnet_marker_remains_empty", change = "authorization-claim-consume-checks", reason = "The feature-off test proves the mandatory Mainnet marker and its authorizations remain uninhabited."},
@@ -303,6 +305,10 @@ ungated = [
   # the gated resolve_and_verify_counterparty_authorized and
   # resolve_and_verify_counterparty_authorized_at callers.
   {crate = "stellar-agent-x402-identity", identity = "stellar-agent-x402-identity:src/gate::fn run_authorized_gate", change = "x402-identity-gate"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/recovery::fn bound_read_deadline", change = "recovery-settlement-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/recovery::fn canonical_retry_fixture", change = "recovery-settlement-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:Cargo.toml::test recovery_transition_one", change = "recovery-settlement-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:Cargo.toml::test recovery_outcomes", change = "recovery-settlement-core"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

@@ -125,12 +125,12 @@ for an unresolved source and sequence carries only the blocking owner's
 and `earliest_retry_ms`, and sets `retry_time_unavailable: "MissingBound"`.
 This guidance grants no resubmission or successor permission.
 
-Status of a managed mainnet attempt returns `recovery` with each attempt's
-typed `result`, `class`, `earliest_retry_ms` and `next_action`. Call status
+Status of a managed mainnet or protected testnet attempt returns `recovery` with
+each attempt's typed `result`, `class`, `earliest_retry_ms` and `next_action`. Call status
 again at the reported time. After `next_action: "RetryRecovery"`, or to start
 a stopped attempt's run early, pass `retry_recovery: true` (CLI
 `--retry-recovery`). That request starts one bounded evidence run and never
-resubmits.
+resubmits. For a protected testnet attempt, only the CLI starts a run.
 
 ## Tool shapes
 

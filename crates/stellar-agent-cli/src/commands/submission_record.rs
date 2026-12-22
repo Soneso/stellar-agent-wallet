@@ -376,21 +376,17 @@ impl<'a> PreparedMainnetRecorder<'a> {
     }
 }
 
-/// Builds the profile's settlement oracle for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
+/// Builds the profile's settlement oracle for retained checked outcome recovery alongside the primary RPC.
 ///
 /// See [`settlement_oracle_in`].
 pub(super) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
     settlement_oracle_in(profile, &NetworkContext::from_profile(profile))
 }
 
-/// Builds the settlement oracle through `context` for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
+/// Builds the settlement oracle through `context` for retained checked outcome recovery alongside the primary RPC.
 ///
-/// `None` for a testnet profile, whose pass runs no paired recovery and reads
-/// no oracle, and for a mainnet profile that names none. A testnet target
-/// with protected opening provenance keeps its evidence unavailable, never
-/// ordinary. An oracle client that cannot be built is logged and also yields
-/// `None`.
-/// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+/// Recovery needs a currently protected profile and retained obligations.
+/// An absent oracle or a client construction refusal yields `None`.
 pub(super) fn settlement_oracle_in(
     profile: &Profile,
     context: &NetworkContext,
@@ -411,7 +407,7 @@ pub(super) fn settlement_oracle_in(
 /// reservation, accounting expiry runs before that reservation's endpoint
 /// reads.
 ///
-/// On mainnet the recovery stage checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
+/// Protected recovery checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
 /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 /// On testnet it keeps pending every hold whose exposure classification is
 /// protected or ambiguous, and asks the primary only about ordinary ones.
@@ -1062,11 +1058,10 @@ mod tests {
         );
     }
 
-    /// The verb's oracle builds the configured oracle for a mainnet profile
-    /// and none for a testnet profile with the same oracle configuration.
+    /// The verb's oracle follows retained obligations while the profile is protected.
     #[test]
     #[serial_test::serial]
-    fn settlement_oracle_in_follows_the_profile_chain() {
+    fn settlement_oracle_follows_current_protection() {
         use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1091,6 +1086,8 @@ mod tests {
         .build();
         let mut testnet = mainnet.clone();
         testnet.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        testnet.network_passphrase =
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.to_owned();
 
         let context = NetworkContext::from_profile(&mainnet);
         assert!(settlement_oracle_in(&mainnet, &context).is_some());
@@ -1098,6 +1095,38 @@ mod tests {
         let context = NetworkContext::from_profile(&testnet);
         assert!(settlement_oracle_in(&testnet, &context).is_none());
         assert!(settlement_oracle(&testnet).is_none());
+        use stellar_agent_network::policy_state::{
+            IntentSlot, OpenRequest, OperationKind, OperationRecorder, OperationTool,
+        };
+        let mut protected = Profile::builder_testnet_named("oracle-wrapper", "s", "a", "n", "a")
+            .rpc_url(mainnet.rpc_url.clone())
+            .oracle_provider_url(mainnet.oracle_provider_url.clone())
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        protected.providers = mainnet.providers.clone();
+        let window = PersistedWindowStore::for_profile("oracle-wrapper");
+        let mut writer = AuditWriter::open(dir.path().join("oracle-audit.jsonl"), None).unwrap();
+        OperationRecorder::new(&window, &protected, &mut writer, "oracle-test")
+            .open(&OpenRequest {
+                business_id: Some(
+                    stellar_agent_network::policy_state::BusinessId::parse("oracle-test").unwrap(),
+                ),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Canonical {
+                    intent_digest: [1; 32],
+                    intent: serde_json::json!({"fixture": "oracle"}),
+                },
+                envelope_xdr: None,
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap();
+        assert!(settlement_oracle_in(&testnet, &context).is_none());
+        assert!(settlement_oracle(&testnet).is_none());
+        let context = NetworkContext::from_profile(&protected);
+        assert!(settlement_oracle_in(&protected, &context).is_some());
+        assert!(settlement_oracle(&protected).is_some());
     }
 
     #[test]

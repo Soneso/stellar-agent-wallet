@@ -415,9 +415,11 @@ where
         }
     };
 
-    // ── Halt check ────────────────────────────────────────────────────────────
+    // ── Write admission ───────────────────────────────────────────────────────
     // Before the keyring store, the signer, and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    if let Err(e) =
+        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
+    {
         render_json(&Envelope::<()>::err(&e));
         return 1;
     }
@@ -817,10 +819,23 @@ mod tests {
         .build()
     }
 
-    // ── mainnet refusal ahead of the keyring and the endpoint ────────────────
+    // ── entry refusals ahead of the keyring and the endpoint ─────────────────
 
     const VAULT_C: &str = "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
     const FROM_C: &str = "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD";
+
+    fn deposit_args(profile: &str) -> VaultDepositCliArgs {
+        VaultDepositCliArgs {
+            profile: Some(profile.to_owned()),
+            vault: VAULT_C.to_owned(),
+            from: FROM_C.to_owned(),
+            amounts_desired: vec![1],
+            amounts_min: vec![0],
+            invest: false,
+            override_upgradable: false,
+            secondary_rpc_url: None,
+        }
+    }
 
     /// A mainnet profile is refused with exit 1 before the keyring
     /// initialiser, which panics if called, and before any request reaches
@@ -838,18 +853,8 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         crate::common::render::take_rendered_for_test();
         let rpc = wiremock::MockServer::start().await;
-        let args = VaultDepositCliArgs {
-            profile: Some("vault-mainnet".to_owned()),
-            vault: VAULT_C.to_owned(),
-            from: FROM_C.to_owned(),
-            amounts_desired: vec![1],
-            amounts_min: vec![0],
-            invest: false,
-            override_upgradable: false,
-            secondary_rpc_url: None,
-        };
         let code = run_deposit_with_dependencies(
-            &args,
+            &deposit_args("vault-mainnet"),
             |name| {
                 Ok(
                     Profile::builder_mainnet_named(name, rpc.uri(), "s", "default", "n", "a")
@@ -917,6 +922,30 @@ mod tests {
             rendered[0]["error"]["code"],
             "network.mainnet_write_forbidden"
         );
+    }
+
+    /// A loaded protected profile refuses before the keyring initialiser and
+    /// any request, although the stored file reads standard by then.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn run_keeps_loaded_protection_over_a_downgraded_file() {
+        let mut fixture =
+            crate::common::selection_fixture::TestnetFixture::new("vault-downgraded", true).await;
+        let loaded = fixture.profile.clone();
+        fixture.set_protected(false);
+        let code = run_deposit_with_dependencies(
+            &deposit_args(&fixture.name),
+            |_| Ok(loaded.clone()),
+            || panic!("a refused deposit must not initialise the keyring"),
+        )
+        .await;
+        let envelope = crate::test_rpc::last_rendered();
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "profile.protected_writes_unavailable",
+            "{envelope}"
+        );
+        assert_eq!(fixture.requests().await, Vec::<String>::new());
     }
 
     // ── keyring store initialisation ordering (deposit) ───────────────────────

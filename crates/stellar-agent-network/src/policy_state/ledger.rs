@@ -1015,17 +1015,25 @@ pub(super) fn prunable(auth: &WireAuthorization, cutoff: u64, now_ms: u64) -> bo
         || auth.settled_ms.is_some_and(|t| t >= cutoff))
 }
 
+fn unresolved_classic_ids(wire: &WireFile) -> Vec<AuthorizationId> {
+    wire.authorizations
+        .iter()
+        .filter(|auth| unresolved_classic(auth, wire))
+        .map(|auth| auth.id)
+        .collect()
+}
+
 /// Drops settled authorization history older than `cutoff` whose authority
 /// ends at or before `now_ms`: the approval's expiry, or a policy authority's
 /// governing end. Open and claimed records stay whatever their age, and so
-/// does an unresolved mainnet classic authorization, an authorization an
+/// does an unresolved protected classic authorization, an authorization an
 /// operation links, or one of a value-holding or fee-holding domain until it
 /// has a release row. The removal raises the window's admissible floors.
 pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
-    let releases = wire.pair_releases.clone();
+    let unresolved = unresolved_classic_ids(wire);
     operations::remove_authorizations(wire, |auth| {
         prunable(auth, cutoff, now_ms)
-            && !unresolved_classic(auth, &releases)
+            && !unresolved.contains(&auth.id)
             && !operations::unreleased_link(auth)
             && !operations::unreleased_native(auth)
     });
@@ -1034,7 +1042,7 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 /// The authorization records a window state reset keeps. It keeps every
 /// record whose authority can still be presented at `now_ms`, by the
 /// approval's expiry or a policy authority's governing end, every unresolved
-/// mainnet classic authorization, and every record
+/// protected classic authorization, and every record
 /// without a release row that an operation links. It keeps every
 /// value-holding or fee-holding record without a release row, except an
 /// unused one that no operation links and that was never claimed. The other
@@ -1048,7 +1056,7 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 /// A record linking a retained operation that has not ended stays as it is,
 /// since the reset keeps no operation audit.
 pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAuthorization> {
-    let releases = wire.pair_releases.clone();
+    let unresolved = unresolved_classic_ids(wire);
     let commit = CommitId::random();
     let exposed = operations::exposed_authorizations(wire);
     let live = operations::live_operations(wire);
@@ -1061,7 +1069,7 @@ pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAutho
     };
     operations::remove_authorizations(wire, |auth| {
         !serves_live(auth)
-            && !unresolved_classic(auth, &releases)
+            && !unresolved.contains(&auth.id)
             && auth.authority_end_ms() <= now_ms
             && !operations::unreleased_link(auth)
             && (unused(auth) || !operations::unreleased_native(auth))
@@ -2190,9 +2198,19 @@ impl stellar_agent_core::profile::receipt::SequenceReleases for PairReleases<'_>
     }
 }
 
-/// Claimed or exposed mainnet classic authority keeps recovery material until a checked outcome pair release is recorded.
-pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelease]) -> bool {
-    if !auth.chain.is_mainnet() {
+/// Claimed or exposed protected or ambiguous classic authority keeps recovery
+/// material until a checked outcome pair release is recorded.
+pub(super) fn unresolved_classic(auth: &WireAuthorization, wire: &WireFile) -> bool {
+    if !auth.pair_owned
+        && auth
+            .operation
+            .and_then(|link| operations::provenance::for_id(Some(wire), link.operation_id))
+            .is_some_and(|provenance| {
+                provenance
+                    .requirements()
+                    .is_ok_and(|requirements| !requirements.is_protected())
+            })
+    {
         return false;
     }
     let DomainBinding::Transaction {
@@ -2205,7 +2223,7 @@ pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelea
         return false;
     };
     (auth.claimed_ms.is_some() || auth.consumption.is_some())
-        && !releases.iter().any(|release| {
+        && !wire.pair_releases.iter().any(|release| {
             release.outcome_checked
                 && release.chain == super::store::ChainScope::for_chain(auth.chain)
                 && release.source == *source

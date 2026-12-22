@@ -494,6 +494,37 @@ async fn reconcile_receipt_missing_entry_returns_pending() {
         0,
         "no RPC calls for a missing entry"
     );
+
+    for pattern in ["mainnet.stellar", "horizon.stellar.org", "PUBNET"] {
+        let client = StellarRpcClient::new(&format!("{}/{pattern}", server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir, "mainnet-reconcile-refusal");
+        for state in ["missing", "success", "unreadable"] {
+            if state == "success" {
+                store
+                    .try_begin(FAKE_TX_HASH, FAKE_TX_HASH, "", 0, 0, RECORDED_AT_LEDGER)
+                    .unwrap();
+                store
+                    .finalize(FAKE_TX_HASH, ReceiptStatus::Success, None)
+                    .unwrap();
+            } else if state == "unreadable" {
+                std::fs::write(store.file_path().unwrap(), b"invalid receipt data").unwrap();
+            }
+            let before = std::fs::read(store.file_path().unwrap()).ok();
+            let result = reconcile_receipt(&client, &store, FAKE_TX_HASH).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(WalletError::Network(
+                        stellar_agent_core::error::NetworkError::MainnetWriteForbidden
+                    ))
+                ),
+                "{pattern}/{state}: {result:?}"
+            );
+            assert_eq!(std::fs::read(store.file_path().unwrap()).ok(), before);
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

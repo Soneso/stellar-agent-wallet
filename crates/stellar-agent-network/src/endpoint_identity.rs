@@ -347,7 +347,7 @@ impl<'a> ReadOracle<'a> {
     /// # Errors
     ///
     /// As [`Self::verify`].
-    async fn verify_once(
+    pub(crate) async fn verify_once(
         client: &'a crate::StellarRpcClient,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
         deadline: tokio::time::Instant,
@@ -400,51 +400,6 @@ impl std::fmt::Debug for ReadOracle<'_> {
     }
 }
 
-/// An oracle client whose endpoint reported the mainnet passphrase and a
-/// protocol version the protocol rule accepts for mainnet: the
-/// [`ReadOracle`] of mainnet requirements.
-///
-/// [`MainnetOracle::verify_once`] runs the single-request [`ReadOracle`] check
-/// under mainnet requirements, in both builds.
-/// Outcome recovery verifies both endpoint identities before collecting evidence for a committed recovery decision.
-/// The type proves the endpoint's chain only, not a signed oracle host or an
-/// independent provider. Authorized submission confirms a negative answer
-/// through a separate crate-private verifier bound to the authorization's
-/// signed oracle host, on Mainnet and protected Testnet.
-#[derive(Clone, Copy)]
-pub(crate) struct MainnetOracle<'a> {
-    client: &'a crate::StellarRpcClient,
-}
-
-impl<'a> MainnetOracle<'a> {
-    /// Checks that `client`'s endpoint serves mainnet with exactly one
-    /// `getNetwork` request and no retry, for a caller that charges every
-    /// request it sends against an allowance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::client::RecoveryReadError::Validation`] wrapping
-    /// `network.witness_unavailable` when the endpoint reports another network
-    /// or an unsupported protocol version; returns
-    /// [`crate::client::RecoveryReadError::Rpc`] on any transport or JSON-RPC
-    /// failure, HTTP 401 and 403 included, and when `deadline` elapses.
-    pub(crate) async fn verify_once(
-        client: &'a crate::StellarRpcClient,
-        deadline: tokio::time::Instant,
-    ) -> Result<Self, crate::client::RecoveryReadError> {
-        ReadOracle::verify_once(client, MAINNET_REQUIREMENTS, deadline).await?;
-        Ok(Self { client })
-    }
-}
-
-impl std::fmt::Debug for MainnetOracle<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetOracle")
-            .field("authority", &self.client.url.authority())
-            .finish()
-    }
-}
-
 /// The oracle client an authorized submission consults about a primary
 /// `FAILED` answer, admitted against the authorization's
 /// [`OracleScope`](crate::mainnet::authorization::OracleScope).
@@ -453,7 +408,7 @@ impl std::fmt::Debug for MainnetOracle<'_> {
 /// it sends no request and never refuses the submission: an oracle outside
 /// the scope leaves every negative answer unconfirmed. [`Self::transaction`]
 /// then reads through the same client, under the submission's remaining send
-/// deadline. The write-evidence probe applies here only; [`MainnetOracle`]
+/// deadline. The write-evidence probe applies here only; [`ReadOracle`]
 /// keeps its read semantics.
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitOracle<'a> {
@@ -635,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn oracle_verify_once_issues_one_identity_request() {
-        use super::MainnetOracle;
+        use super::{MAINNET_REQUIREMENTS, ReadOracle};
         for status in [200, 500] {
             let rpc = wiremock::MockServer::start().await;
             let mock = wiremock::Mock::given(wiremock::matchers::method("POST"));
@@ -647,8 +602,9 @@ mod tests {
                     .await;
             }
             let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
-            let result = MainnetOracle::verify_once(
+            let result = ReadOracle::verify_once(
                 &client,
+                MAINNET_REQUIREMENTS,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             )
             .await;
@@ -688,7 +644,7 @@ mod tests {
     /// another chain and an unsupported protocol, standard testnet refuses
     /// another chain and only warns on the protocol. The one-request form
     /// sends exactly one `getNetwork` and agrees with the retrying form.
-    /// `MainnetOracle` keeps its mainnet-only answer in both builds.
+    /// Both forms apply the same requirements in both builds.
     #[tokio::test]
     async fn read_oracle_binds_requested_chain() {
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
@@ -755,27 +711,6 @@ mod tests {
                 rpc.received_requests().await.unwrap().len(),
                 retried + 1,
                 "{label}: the one-request form sends one getNetwork"
-            );
-        }
-
-        // The mainnet wrapper keeps its single-request answer in both builds,
-        // whatever the build's write capability.
-        for (passphrase, accepted) in [(MAINNET_PASSPHRASE, true), (TESTNET_PASSPHRASE, false)] {
-            let rpc = identity_endpoint(passphrase, supported).await;
-            let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
-            let once = MainnetOracle::verify_once(&client, deadline()).await;
-            assert_eq!(once.is_ok(), accepted, "{passphrase}");
-            match (accepted, &once) {
-                (true, Ok(_)) => {}
-                (false, Err(crate::client::RecoveryReadError::Validation(error))) => {
-                    assert_eq!(identity_reason(error), "network", "{error}");
-                }
-                _ => panic!("{passphrase}: {once:?}"),
-            }
-            assert_eq!(
-                rpc.received_requests().await.unwrap().len(),
-                1,
-                "{passphrase}"
             );
         }
     }

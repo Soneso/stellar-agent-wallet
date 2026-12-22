@@ -63,7 +63,16 @@ pub(super) fn normalized(explicit: Option<OperationProvenance>) -> OperationProv
     explicit.unwrap_or(LEGACY_MAINNET)
 }
 
-pub(super) fn for_id(wire: Option<&WireFile>, id: OperationId) -> Option<OperationProvenance> {
+pub(super) fn is_protected(explicit: Option<OperationProvenance>) -> bool {
+    normalized(explicit)
+        .requirements()
+        .is_ok_and(|requirements| requirements.is_protected())
+}
+
+pub(in crate::policy_state) fn for_id(
+    wire: Option<&WireFile>,
+    id: OperationId,
+) -> Option<OperationProvenance> {
     let w = wire?;
     records(w)
         .iter()

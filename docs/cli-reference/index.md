@@ -83,7 +83,7 @@ For those four classic value verbs, `network.pre_send_timeout` means no transact
 A send timeout can leave a transaction that succeeds later.
 `--timeout-seconds 1` can return `submission.tx_timeout` even when the transaction succeeds.
 Check recovery with [`stellar-agent tx status <HASH>`](stellar-ops.md#stellar-agent-tx-status-hash-flags).
-Mainnet recovery requires checked evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
+Checked recovery requires evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
 `secondary_rpc_url` names a separate endpoint role.
 A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
 [Sequence release, confirmed outcome and budget release](stellar-ops.md#stellar-agent-tx-status-hash-flags)

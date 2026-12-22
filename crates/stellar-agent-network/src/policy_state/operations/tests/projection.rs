@@ -380,6 +380,10 @@ fn status_selects_retained_provenance() {
     let other_hash = [0x22; 32];
     let tomb_hash = [0x33; 32];
     let unowned_hash = [0x44; 32];
+    let detached_hash = [9 ^ 0x80; 32];
+    let mint = fx.mint_request(tx(9), fx.policy(), vec![]);
+    let minted = fx.store.mint_authorization(&fx.profile, &mint).unwrap();
+    fx.claim(&mint, &minted);
 
     fx.rewrite(|wire| {
         let section = wire.operations.as_mut().unwrap();
@@ -562,6 +566,12 @@ fn status_selects_retained_provenance() {
         );
     }
     let unowned = sel(Some(unowned_hash), None).unwrap();
+    let detached = sel(Some(detached_hash), None).unwrap();
+    assert!(detached.provenance.is_none());
+    assert_eq!(
+        crate::submission_flow::status_requirements(&standard, &fx.store, &detached).unwrap(),
+        protected_requirements
+    );
     assert_eq!(
         crate::submission_flow::status_requirements(&standard, &fx.store, &unowned).unwrap(),
         standard.protection_requirements()

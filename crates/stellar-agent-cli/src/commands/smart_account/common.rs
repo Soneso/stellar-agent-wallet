@@ -763,8 +763,8 @@ pub(super) struct WriteEntry {
     pub(super) context: NetworkContext,
 }
 
-/// Runs the entry of a smart-account write verb in order: profile load, halt
-/// check, network context, and the structural mainnet refusal, all before the
+/// Runs the entry of a smart-account write verb in order: profile load, write
+/// admission, network context, and the structural mainnet refusal, all before the
 /// keyring, the signer, and any RPC request.
 ///
 /// # Errors
@@ -778,7 +778,7 @@ pub(super) fn write_entry(
     let (profile, origin) =
         crate::common::profile_access::load_profile_or_synthesize_testnet(&resolved)
             .map_err(|error| map_access_error(&error))?;
-    stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)?;
+    crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)?;
     let context =
         crate::common::network::network_context_for_command(&profile, &resolved.name, flags)?;
     if let Some(refusal) = crate::common::network::mainnet_write_refusal(context.chain_id) {

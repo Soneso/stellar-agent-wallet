@@ -1621,10 +1621,11 @@ For endpoint reports without a checked recovery decision:
   time-bounded reservation still ends at its accounting horizon. Once its
   execution bound has passed, `tx receipt clear --acknowledge` clears the
   receipt while the endpoint still reports `NOT_FOUND` below its retention
-  floor. On mainnet the oracle is asked as well and can refuse the clear. The
+  floor. For mainnet and protected testnet exposures, the clear requires verified
+  enablement and asks the bound oracle, which can refuse it. The
   bounded spend stays charged through the horizon. An untimed hold clears
   with `--acknowledge --acknowledge-unbounded`.
-- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion.
+- Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion.
   Its window entries stay counted, on every network and whatever the endpoint reports, until checked recovery
   proves inclusion or the operator clears the receipt with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge
   --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
@@ -1632,7 +1633,7 @@ For endpoint reports without a checked recovery decision:
   Intents without an authenticated purpose or execution bound never close and count indefinitely. `--acknowledge` records the operator's decision; clearing
   establishes no chain outcome.
 
-Checked mainnet recovery keeps the operation record with its agreed decision.
+Checked recovery keeps the operation record with its agreed decision.
 Receipt repair projects `success` or `failed` for inclusion.
 Non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
 An existing `cleared_by_operator` receipt keeps that status with no ledger.

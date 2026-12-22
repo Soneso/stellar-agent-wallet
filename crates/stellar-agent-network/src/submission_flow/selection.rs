@@ -4,8 +4,8 @@
 //! Each caller names its subject. The selection reads the authenticated
 //! window: a selected target's normalized opening provenance, and for an
 //! exposure the [`ExposureOrigin`] classification. It never reads the current
-//! protection setting in place of stored provenance, a receipt field or the
-//! build, and it sends no request.
+//! protection setting in place of stored provenance. Current protection gates
+//! recovery; retained facts select its obligations. The selection sends no request.
 
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::caip2::Caip2;
@@ -21,13 +21,12 @@ use crate::policy_state::{
 pub(in crate::submission_flow) enum Subject<'a> {
     /// A status target the surfaces resolved, before settlement readiness.
     Target(&'a StatusTarget),
-    /// One status lookup's transaction hash; `recorded` when a receipt or a
-    /// hold records it.
+    /// One status lookup's transaction hash and its receipt or hold identity.
     Transaction {
         /// The validated transaction hash.
         tx_hash: &'a str,
-        /// Whether a receipt or an authenticated hold records the hash.
-        recorded: bool,
+        /// The envelope named by the receipt or authenticated hold, if present.
+        envelope_hash: Option<&'a str>,
     },
     /// The exposure an operator clear names by envelope.
     Exposure {
@@ -49,9 +48,8 @@ pub(in crate::submission_flow) struct Selection {
     /// The exposure's opening setting is unknown: neither settled nor
     /// cleared.
     ambiguous: bool,
-    /// The recovery driver runs: on mainnet, and for a dispatch pass only
-    /// when it replays no stored business id. The operation expiry edges
-    /// follow the profile's chain alone.
+    /// Retained protected or ambiguous obligations select checked recovery
+    /// while the profile is protected. A stored business id skips dispatch recovery.
     pub(in crate::submission_flow) recovery: bool,
     /// Only authenticated records answer for the hash: the cached recovery
     /// projection runs, and the primary endpoint is never asked.
@@ -79,19 +77,18 @@ pub fn settlement_selections_for_test() -> usize {
 
 /// Selects the settlement steps `subject` admits under `profile`.
 ///
-/// - A status target takes its normalized stored provenance; a hash no
-///   retained operation exposed takes the profile's chain, standard off
-///   mainnet.
+/// - A status target takes its normalized stored provenance or detached
+///   recovery requirements; an unrecorded hash takes the profile's chain.
 /// - A status hash on mainnet runs the recovery driver and is managed when a
 ///   receipt, a hold or authenticated wallet material records it. On testnet
 ///   it is managed when the operation or tombstone it selects opened under
-///   protected provenance; its paired recovery engine does not run, so only the
-///   cached projection runs.
+///   protected provenance, or detached material has protected or ambiguous
+///   origin. Those subjects reach checked recovery while the profile is protected.
 /// - An exposure takes its [`ExposureOrigin`]. An ambiguous exposure establishes
 ///   no opening requirements; the selection keeps the chain's default
 ///   requirements and sets `ambiguous`.
-/// - A dispatch pass runs the recovery stage on mainnet, unless its business
-///   id is already stored.
+/// - A dispatch pass recovers retained protected or ambiguous obligations,
+///   while the profile is protected, unless its business id is already stored.
 ///
 /// # Errors
 ///
@@ -114,16 +111,23 @@ pub(in crate::submission_flow) fn settlement_selection(
     let mut selection = Selection {
         requirements: chain_default,
         ambiguous: false,
-        recovery: mainnet,
+        recovery: false,
         managed: false,
-        cached: mainnet,
+        cached: false,
         tombstone: false,
     };
     match subject {
         Subject::Target(target) => {
-            selection.requirements = target_requirements(target, chain_default)?;
+            selection.requirements = target_requirements(
+                &OperationStatus::new(window, profile),
+                target,
+                chain_default,
+            )?;
         }
-        Subject::Transaction { tx_hash, recorded } => {
+        Subject::Transaction {
+            tx_hash,
+            envelope_hash,
+        } => {
             let status = OperationStatus::new(window, profile);
             let target = status
                 .select(&StatusSelectors {
@@ -132,23 +136,35 @@ pub(in crate::submission_flow) fn settlement_selection(
                 })?
                 .ok();
             let requirements = target.as_ref().map_or(Ok(chain_default), |target| {
-                target_requirements(target, chain_default)
+                target_requirements(&status, target, chain_default)
             })?;
             selection.requirements = requirements;
+            let unlinked = target
+                .as_ref()
+                .is_none_or(|target| target.provenance.is_none());
+            if unlinked && let Some(envelope) = envelope_hash {
+                match window.exposure_origin(profile, tx_hash, envelope)? {
+                    ExposureOrigin::Established(requirements) => {
+                        selection.requirements = requirements
+                    }
+                    ExposureOrigin::Ambiguous => selection.ambiguous = true,
+                }
+            }
             selection.tombstone = match target.as_ref().and_then(|t| t.operation_id) {
                 Some(id) => status.projection(&id)?.is_some_and(|p| p.compacted),
                 None => false,
             };
             selection.managed = if mainnet {
-                recorded
+                envelope_hash.is_some()
                     || match stellar_agent_core::hex::decode_hex32(tx_hash) {
                         Ok(hash) => status.owns_transaction(&hash)?,
                         Err(_) => false,
                     }
             } else {
-                requirements.is_protected()
+                selection.requirements.is_protected() || selection.ambiguous
             };
             selection.cached = mainnet || selection.managed;
+            selection.recovery = mainnet || selection.managed;
         }
         Subject::Exposure {
             tx_hash,
@@ -164,9 +180,13 @@ pub(in crate::submission_flow) fn settlement_selection(
                     .is_some(),
                 Some(Err(_)) | None => false,
             };
-            selection.recovery = mainnet && !stored;
+            selection.recovery = !stored
+                && OperationStatus::new(window, profile)
+                    .recovery_requirements(None)?
+                    .is_some();
         }
     }
+    selection.recovery &= profile.protection_requirements().is_protected();
     Ok(selection)
 }
 
@@ -177,27 +197,38 @@ const TESTNET_STANDARD: ProtectionRequirements =
         Err(_) => panic!("testnet derives standard requirements"),
     };
 
-/// The opening requirements of a selected target: its normalized stored
-/// provenance, or `chain_default` for a hash no retained operation exposed.
+/// The target's stored provenance or detached recovery requirements,
+/// falling back to `chain_default` for an unrecorded hash.
 fn target_requirements(
+    status: &OperationStatus<'_>,
     target: &StatusTarget,
     chain_default: ProtectionRequirements,
 ) -> Result<ProtectionRequirements, WindowStoreError> {
-    target
-        .provenance
-        .map_or(Ok(chain_default), |provenance| provenance.requirements())
+    if let Some(provenance) = target.provenance {
+        return provenance.requirements();
+    }
+    match target
+        .tx_hash
+        .as_deref()
+        .and_then(|hash| stellar_agent_core::hex::decode_hex32(hash).ok())
+    {
+        Some(hash) => Ok(status
+            .recovery_requirements(Some(&hash))?
+            .unwrap_or(chain_default)),
+        None => Ok(chain_default),
+    }
 }
 
 /// The opening requirements whose settlement readiness a selected status
 /// target needs before its lookup may settle: its normalized stored
-/// provenance, or the profile's chain for a hash no retained operation
-/// exposed. Protected requirements need the protected enablement; a target
-/// that opened protected keeps them after the profile is switched to
-/// standard. The answer reads no storage and sends no request.
+/// provenance or detached recovery requirements, or the profile's chain
+/// for an unrecorded hash. Protected requirements need the protected
+/// enablement; a target that opened protected keeps them after the profile is switched to
+/// standard. The answer reads authenticated storage and sends no request.
 ///
 /// # Errors
 ///
-/// [`WindowStoreError::Invalid`] for invalid stored provenance.
+/// Invalid stored provenance or an authenticated window read failure.
 pub fn status_requirements(
     profile: &Profile,
     window: &PersistedWindowStore,
