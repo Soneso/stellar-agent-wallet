@@ -32,7 +32,7 @@ use stellar_agent_test_support::webauthn::{
 
 use super::AssertionInput;
 use super::attest::{ConsentAudit, ConsentAuthorization, Surface, attest_and_persist};
-use super::attestation::AttestationBinding;
+use super::attestation::{AttestationBinding, AttestedApprover};
 use super::intent::{ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact};
 use super::presence::{
     PendingMainnetPresence, PresenceListener, VerifiedMainnetPresence,
@@ -915,35 +915,64 @@ impl MainnetConsentFixture {
         self.consent_with(entry, |policy| self.presence(entry, policy))
     }
 
-    /// Inserts `entry` into the fixture store and consents to it through the
-    /// production attester. `presence_for` verifies the presence under the
-    /// current policy. Returns the store and the surfaced attestation.
+    /// Inserts `entry` into the fixture store, consents to it through the
+    /// production attester with the standard authorization of `approver` on
+    /// `surface`, and returns the store and the surfaced attestation. The
+    /// consent carries no presence.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any step refuses, as it does on a mainnet fixture.
+    #[must_use]
+    pub fn standard_consent(
+        &self,
+        entry: &PendingApproval,
+        approver: &AttestedApprover,
+        surface: Surface,
+    ) -> (PendingApprovalStore, Option<String>) {
+        self.attest(entry, surface, ConsentAuthorization::Standard(approver))
+    }
+
+    /// Consents to `entry` with the presence that `presence_for` verifies
+    /// under the current policy.
     fn consent_with(
         &self,
         entry: &PendingApproval,
         presence_for: impl FnOnce(&VerifiedPolicy) -> VerifiedMainnetPresence,
     ) -> (PendingApprovalStore, Option<String>) {
+        let policy = self.current_policy();
+        let presence = presence_for(&policy);
+        let authorization = ConsentAuthorization::Mainnet {
+            presence,
+            policy: &policy,
+        };
+        self.attest(entry, Surface::Cli, authorization)
+    }
+
+    /// Inserts `entry` into the fixture store and consents to it through the
+    /// production attester. Returns the store and the surfaced attestation.
+    fn attest(
+        &self,
+        entry: &PendingApproval,
+        surface: Surface,
+        authorization: ConsentAuthorization<'_>,
+    ) -> (PendingApprovalStore, Option<String>) {
         let mut store = PendingApprovalStore::open(self.store_path()).expect("fixture store");
         store
             .insert(entry.clone(), crate::timefmt::now_unix_ms().expect("clock"))
             .expect("insert entry");
-        let policy = self.current_policy();
-        let presence = presence_for(&policy);
         let mut writer = self.audit_writer();
         let surfaced = attest_and_persist(
             &mut store,
             entry,
             &ATTESTATION_KEY,
             &self.binding(),
-            Surface::Cli,
+            surface,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
-                presence,
-                policy: &policy,
-            },
-            |_, _| Err("no toolset grant in a mainnet consent".to_owned()),
+            authorization,
+            |_, _| Err("no toolset grant in a fixture consent".to_owned()),
         )
-        .expect("mainnet consent");
+        .expect("fixture consent");
         (store, surfaced)
     }
 }

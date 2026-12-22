@@ -5,10 +5,9 @@
 //! [`CheckedWriteContext`]. The write latch keeps every verb from reaching it
 //! on protected testnet.
 //!
-//! A verb builds its unsigned envelope, evaluates the verified policy, checks
-//! the fee and obtains its witness in its own mainnet pipeline. It then hands
-//! the result to [`authorize_and_submit`], which runs the same order for all
-//! four verbs:
+//! The envelope arrives unsigned, with its fee checked, its policy evaluated
+//! and its witness obtained. [`authorize_and_submit`] then runs the same order
+//! for all four verbs:
 //!
 //! 1. the enrolled signer proof, which reads the identity record and never a
 //!    seed;
@@ -17,7 +16,8 @@
 //!    operational check, and a canonical record's shows its stored intent;
 //! 3. for a canonical record, the rebuild of its envelope from the stored
 //!    intent with a fresh sequence, fee, deadline and oracle check;
-//! 4. the consent drain, the audit readiness, and the recorder preparation;
+//! 4. the second read of the verb's own consent, the consent drain, the audit
+//!    readiness, and the recorder preparation;
 //! 5. the authorization mint and the operation attempt, committed as
 //!    `Sending` before any signature: a canonical record mints inside the
 //!    attempt's begin, an envelope record mints, then begins;
@@ -54,6 +54,7 @@ use stellar_agent_network::operation_entry::{
     next_attempt_link, preparation_intent, rebuild_canonical,
 };
 use stellar_agent_network::operational::OperationalReport;
+use stellar_agent_network::payment::ConsentRecheck;
 use stellar_agent_network::policy_state::{OperationHandle, PersistedWindowStore};
 use stellar_agent_network::submission_flow::{
     AuthorizedSubmissionRequest, sign_and_submit_authorized,
@@ -249,6 +250,8 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// confirmation. Without them the run signs `unsigned_xdr`, which the
     /// resolver refuses for a canonical record.
     pub(crate) rebuild: Option<RebuildInputs<'a>>,
+    /// Reads the verb's own consent again between the rebuild and the mint.
+    pub(crate) recheck: Option<&'a ConsentRecheck<'a>>,
 }
 
 /// A checked submission whose primary endpoint reported success.
@@ -461,6 +464,7 @@ where
         ledger,
         operation,
         rebuild,
+        recheck,
     } = req;
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(unsigned_xdr)
         .map_err(|e| Envelope::<()>::err(&e))?;
@@ -579,6 +583,10 @@ where
         None => (unsigned_xdr, cross_check_witness),
     };
 
+    if let Some(recheck) = recheck {
+        recheck(profile, &policy.verified)
+            .map_err(|envelope| render_mainnet_refusal(envelope, RenderStage::SignatureWithheld))?;
+    }
     drain_consent_rows_before_signing(profile, name)
         .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
     consent_delivered(
@@ -1103,6 +1111,7 @@ mod tests {
                 },
                 operation: &handle,
                 rebuild: None,
+                recheck: None,
             })
             .await;
             let Err(envelope) = result else {
@@ -1219,6 +1228,7 @@ mod tests {
             },
             operation: &handle,
             rebuild: None,
+            recheck: None,
         })
         .await;
         let Err(refusal) = result else {

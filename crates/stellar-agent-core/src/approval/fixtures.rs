@@ -483,6 +483,25 @@ pub fn payment_pending(
     .expect("fixture payment entry")
 }
 
+/// An unattested `TrustlineClawbackOptIn` entry of this process for the `USDC`
+/// of `issuer` on `network`, with the default lifetime.
+///
+/// # Panics
+///
+/// Panics when `network` or `issuer` is invalid, or the process UID or the
+/// clock cannot be read.
+#[must_use]
+pub fn clawback_opt_in_pending(network: &str, issuer: &str) -> PendingApproval {
+    PendingApproval::new_trustline_clawback_opt_in_pending(
+        network.to_owned(),
+        "USDC".to_owned(),
+        issuer.to_owned(),
+        super::process_uid_for_attestation().expect("process uid"),
+        super::store::DEFAULT_TTL_MS,
+    )
+    .expect("fixture opt-in entry")
+}
+
 /// A `TrustlineSimulated` entry over [`change_trust_envelope`].
 ///
 /// # Panics

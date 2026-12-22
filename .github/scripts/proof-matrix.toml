@@ -1633,8 +1633,9 @@ tests = [
 # The trustline and create cells each pin two acquisitions before the
 # signer: a writer held from the start refuses at the business id lookup
 # of classic_start, and a writer taken after that lookup, on a resumed
-# operation, refuses at the verb's own audit preflight
-# (commands/trustline.rs:1506, commands/accounts/create.rs:1638).
+# operation, refuses at the audit preflight before the witness
+# (`checked` in crates/stellar-agent-network/src/payment.rs for the
+# trustline, `run_mainnet_pipeline` in commands/accounts/create.rs).
 
 [[cell]]
 claim = "audit.writer_before_signer_mainnet"

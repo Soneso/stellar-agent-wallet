@@ -933,7 +933,11 @@ impl MainnetFixture {
 
         let mut document = format!(
             "version = {}\nscope = \"profile:{name}\"\n",
-            if spec.enable { 2 } else { 1 }
+            if spec.enable || spec.rules.iter().any(|r| r.contains("balance_floor")) {
+                2
+            } else {
+                1
+            }
         );
         for rule in &spec.rules {
             document.push('\n');

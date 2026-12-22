@@ -90,12 +90,12 @@ impl EngineLoadError {
     pub(super) fn code(&self) -> &'static str {
         self.code
     }
-    pub(super) fn code_or(&self, fallback: &'static str) -> &'static str {
+    /// Replaces the shared engine code with the verb's own `code`.
+    pub(super) fn or_code(mut self, code: &'static str) -> Self {
         if self.code == "policy.engine_unavailable" {
-            fallback
-        } else {
-            self.code
+            self.code = code;
         }
+        self
     }
 }
 
@@ -809,7 +809,20 @@ pub(super) async fn mainnet_floor_source(
     tool_name: &'static str,
     source: &str,
 ) -> Result<Option<FloorSource>, WalletError> {
-    mainnet_floor_source_requesting(context, client, policy, tool_name, source, &[]).await
+    classic_floor_source_requesting(
+        Some(&policy.engine()),
+        FloorRequest {
+            client,
+            profile: context.profile(),
+            profile_name: context.profile_name(),
+            chain_id: context.chain().caip2_str(),
+            tool_name,
+            source,
+            trustline_assets: &[],
+            write_admitted: true,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -849,36 +862,6 @@ pub(super) async fn classic_floor_source(
 pub(super) use stellar_agent_network::policy_state::{
     FloorRequest, read_floor_source as classic_floor_source_requesting,
 };
-
-/// [`mainnet_floor_source`] whose account read also requests the trustlines
-/// of `trustline_assets`.
-///
-/// # Errors
-///
-/// The errors of [`mainnet_floor_source`].
-pub(super) async fn mainnet_floor_source_requesting(
-    context: &MainnetWriteContext,
-    client: &stellar_agent_network::StellarRpcClient,
-    policy: &VerifiedPolicy,
-    tool_name: &'static str,
-    source: &str,
-    trustline_assets: &[stellar_agent_network::Asset],
-) -> Result<Option<FloorSource>, WalletError> {
-    classic_floor_source_requesting(
-        Some(&policy.engine()),
-        FloorRequest {
-            client,
-            profile: context.profile(),
-            profile_name: context.profile_name(),
-            chain_id: context.chain().caip2_str(),
-            tool_name,
-            source,
-            trustline_assets,
-            write_admitted: true,
-        },
-    )
-    .await
-}
 
 /// The refusal of a policy evaluation whose instant cannot be read.
 pub(crate) fn clock_refusal(error: &WalletLifecycleError) -> Envelope<()> {

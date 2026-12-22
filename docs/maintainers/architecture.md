@@ -171,7 +171,7 @@ The guards end before cleanup, completion or asynchronous work.
 
 `stellar-agent-network::policy_view::AccountViewAdapter` connects network account data to the policy engine's reserve and identity views.
 Keeping the adapter in `network` uses its existing dependency on `core`.
-MCP handlers and CLI `pay`, `claim`, `accounts create`, and `trustline` construct it directly.
+MCP handlers, CLI `accounts create`, and the payment workflow in `network` construct it directly.
 `stellar-agent-mcp::policy_adapter` re-exports the type.
 
 ### In-process state

@@ -926,24 +926,11 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
         ),
     ] {
         let admission = fixture.authority().admit().unwrap();
-        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        let mut writer = fixture.audit_writer();
         for entry in [
             fixture.payment(DEFAULT_TTL_MS),
             opt_in(fixture.binding().chain_id),
         ] {
-            store.insert(entry.clone(), now_ms()).unwrap();
-            let surfaced = attest_and_persist(
-                &mut store,
-                &entry,
-                &ATTESTATION_KEY,
-                &fixture.binding(),
-                surface,
-                ConsentAudit::Writer(&mut writer),
-                ConsentAuthorization::Standard(&approver),
-                |_, _| panic!("value consent"),
-            )
-            .unwrap();
+            let (store, surfaced) = fixture.standard_consent(&entry, &approver, surface);
             assert_eq!(
                 store
                     .get(&entry.approval_nonce)
@@ -1158,14 +1145,7 @@ fn payment() -> PendingApproval {
 }
 
 fn opt_in(network: &str) -> PendingApproval {
-    PendingApproval::new_trustline_clawback_opt_in_pending(
-        network.to_owned(),
-        "USDC".to_owned(),
-        ISSUER.to_owned(),
-        process_uid_for_attestation().unwrap(),
-        DEFAULT_TTL_MS,
-    )
-    .unwrap()
+    fixtures::clawback_opt_in_pending(network, ISSUER)
 }
 
 fn issue(entry: &PendingApproval, policy: &VerifiedPolicy) -> PendingMainnetPresence {

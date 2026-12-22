@@ -25,20 +25,15 @@
 
 /// The value verbs and the source that has to call the pass.
 ///
-/// Pay and claim share staged and checked reconciliation. Their full
-/// paths sample the clock at different points. `trustline` and sponsored
-/// `accounts create` two each (the full one and the mainnet one), which the
-/// occurrence count covers. `trade` and both vault calls share the DeFi gate.
+/// Pay, claim and trustline share the checked reconciliation, and pay and claim
+/// the staged one. Their full paths sample the clock at different points.
+/// Sponsored `accounts create` runs two (the full one and the mainnet one),
+/// which the occurrence count covers. `trade` and both vault calls share the DeFi gate.
 const VALUE_VERB_SOURCES: &[(&str, &str, usize)] = &[
     (
-        "pay",
+        "pay, claim and trustline",
         include_str!("../../../stellar-agent-network/src/payment.rs"),
         1,
-    ),
-    (
-        "trustline",
-        include_str!("../../src/commands/trustline.rs"),
-        2,
     ),
     (
         "accounts create",
@@ -88,11 +83,11 @@ fn every_value_verb_runs_the_bounded_reconciliation_pass() {
         // The Windows checkout is CRLF; the scan counts occurrences, so the
         // normalisation only keeps the reported source readable.
         let normalised = source.replace("\r\n", "\n");
-        if *verb == "pay" {
+        if *verb == "pay, claim and trustline" {
             assert_eq!(
                 normalised.matches(".reconcile(").count(),
-                4,
-                "full pay and claim, submit and checked execution"
+                5,
+                "full pay, claim and trustline, submit and checked execution"
             );
         }
         let found = normalised.matches(PASS_CALL).count();

@@ -787,13 +787,6 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
             &[][..],
         ),
         (
-            "commands/trustline.rs",
-            &["evaluate_value_moving_policy(", "evaluate_mainnet_policy("][..],
-            &["value_audit::require_value_audit_writer("][..],
-            &["enrolled_keyring_signer(", "authorize_and_submit("][..],
-            &["obtain_classic_witness("][..],
-        ),
-        (
             "commands/accounts/create.rs",
             &["evaluate_create_policy(", "evaluate_mainnet_policy("][..],
             &["audit_acquisition::for_origin("][..],

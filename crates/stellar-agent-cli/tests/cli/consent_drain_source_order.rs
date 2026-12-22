@@ -10,7 +10,7 @@
 #![allow(clippy::panic, clippy::unwrap_used, reason = "source scan assertions")]
 
 use stellar_agent_test_support::source_order::{
-    assert_called_between, function_body, production_half,
+    assert_called_between, assert_calls_in_order, function_body, production_half,
 };
 
 /// The shared mainnet steps, from the signer choice to the submit.
@@ -220,11 +220,6 @@ const MAINNET_VERBS: &[(&str, &str, &str)] = &[
         "async fn checked<",
     ),
     (
-        "commands/trustline.rs",
-        include_str!("../../src/commands/trustline.rs"),
-        MAINNET_PIPELINE,
-    ),
-    (
         "commands/accounts/create.rs",
         include_str!("../../src/commands/accounts/create.rs"),
         MAINNET_PIPELINE,
@@ -259,33 +254,81 @@ fn mpp_charge_authorize_acquires_the_writer_between_the_approval_read_and_the_si
     );
 }
 
-/// The trustline reads the clawback opt-in in its gate, which runs after the
-/// audit pre-flight and before the signing step, and the signing step drains
-/// the outbox after its witness and before the keyring signer loads.
+/// The clawback gate reads the opt-in after the audit log opened and before
+/// the witness. The ordinary path then opens the audit writer before the
+/// signer. The checked path hands the second read to the shared submission,
+/// which runs it between the rebuild and the drain that precedes the signer.
 #[test]
 fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
     const TRUSTLINE: &str = include_str!("../../src/commands/trustline.rs");
-    assert!(
-        item("commands/trustline.rs", TRUSTLINE, "fn clawback_gate(")
-            .contains("verify_attested_trustline_clawback_opt_in("),
-        "commands/trustline.rs: the clawback gate reads the opt-in"
-    );
-    assert_called_between(
-        "commands/trustline.rs",
-        TRUSTLINE,
-        "async fn run_non_mainnet<",
-        "require_value_audit_writer(",
-        "clawback_gate(",
-        "sign_and_submit(",
-    );
-    assert_called_between(
-        "commands/trustline.rs",
-        TRUSTLINE,
-        "async fn sign_and_submit<",
-        "obtain_classic_witness(",
-        "drain_consent_rows_before_signing(",
-        "enrolled_keyring_signer(",
-    );
+    const PAYMENT: &str = include_str!("../../../stellar-agent-network/src/payment.rs");
+    for (file, source, function, steps) in [
+        (
+            "commands/trustline.rs",
+            TRUSTLINE,
+            "fn opted_in(",
+            &[
+                "verify_mainnet_trustline_clawback_opt_in(",
+                "verify_attested_trustline_clawback_opt_in(",
+            ][..],
+        ),
+        (
+            "commands/trustline.rs",
+            TRUSTLINE,
+            "fn consent(",
+            &["require_value_audit_writer(", "self.opted_in("],
+        ),
+        (
+            "commands/trustline.rs",
+            TRUSTLINE,
+            "fn recheck_opt_in(",
+            &["self.opted_in("],
+        ),
+        (
+            "payment.rs",
+            PAYMENT,
+            "pub async fn run<",
+            &[
+                ".check_guards(",
+                ".witness(",
+                "audit_acquisition::for_origin(",
+                "signer().await",
+            ],
+        ),
+        (
+            "commands/pay.rs",
+            include_str!("../../src/commands/pay.rs"),
+            "async fn run_checked<",
+            &[
+                "Some(&*trustline.recheck)",
+                "authorize_and_submit(MainnetWriteRequest {",
+                " recheck,",
+            ],
+        ),
+        (
+            "payment.rs",
+            PAYMENT,
+            "async fn checked<",
+            &[
+                "check_classic_fee_cap_signed(",
+                "audit_acquisition::for_origin(",
+                "consent.await",
+                "obtain_classic_witness_bound(",
+            ],
+        ),
+        (
+            "common/mainnet_write.rs",
+            mainnet_write_pipeline(),
+            "async fn authorize_and_submit_inner<",
+            &[
+                "rebuild_canonical(",
+                "recheck(profile, &policy.verified)",
+                "drain_consent_rows_before_signing(",
+            ],
+        ),
+    ] {
+        assert_calls_in_order(file, source, function, steps);
+    }
 }
 
 #[test]
@@ -334,7 +377,6 @@ const MAINNET_CONFIRM: &str = include_str!("../../src/common/mainnet_confirm.rs"
 
 #[test]
 fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() {
-    use stellar_agent_test_support::source_order::assert_calls_in_order;
     assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
@@ -395,7 +437,7 @@ fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
 
 #[test]
 fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
-    stellar_agent_test_support::source_order::assert_calls_in_order(
+    assert_calls_in_order(
         "commands/pay.rs",
         include_str!("../../src/commands/pay.rs"),
         "async fn run_checked<",
@@ -475,17 +517,12 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
 #[test]
 fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
     for (file, source, pipeline) in MAINNET_VERBS {
-        let audit_call = if *file == "commands/trustline.rs" {
-            "require_value_audit_writer("
-        } else {
-            "audit_acquisition::for_origin("
-        };
         assert_called_between(
             file,
             source,
             pipeline,
             "check_classic_fee_cap_signed(",
-            audit_call,
+            "audit_acquisition::for_origin(",
             "obtain_classic_witness_bound(",
         );
     }

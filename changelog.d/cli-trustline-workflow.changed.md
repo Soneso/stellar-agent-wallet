@@ -1,0 +1,4 @@
+- `trustline` signs only with the key of the `--from` account. A profile whose keyring signer is an additional signer of that account is refused on standard testnet with `auth.signer_key_mismatch`. On Mainnet it is refused earlier, with `auth.enrolled_identity_unusable`.
+- `trustline` ends its issuer and account reads at the readiness deadline and then refuses with `network.endpoint_not_ready`.
+- On standard testnet, `trustline` stops before submission with `trustline.submit_failed` if the signed policy changes between evaluation and recording.
+- `trustline` treats a clawback opt-in as absent when the profile's attestation key has whitespace around it.

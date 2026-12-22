@@ -529,6 +529,18 @@ loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 
 unset. Cap refusals distinguish the profile fee from the built-in default.
 Only an absent issuer produces `trustline.gate_refused`; other issuer read
 errors retain their own codes and scrubbed messages.
+The issuer and source reads end at the readiness deadline and then refuse with
+`network.endpoint_not_ready`.
+On standard testnet, when policy supplies value effects, the command reloads the
+signed policy after signing. A changed policy digest refuses with
+`trustline.submit_failed` before reservation or submission.
+The profile's keyring signer must be the `--from` account. Any other key, such
+as an additional signer of the account, is refused: on standard testnet with
+`auth.signer_key_mismatch` when the signer loads, and on mainnet
+earlier with `auth.enrolled_identity_unusable`, before the confirmation.
+Mainnet reads the clawback opt-in again after the confirmation. When no valid
+opt-in is left, the command refuses with
+`trustline.clawback_opt_in_required` before it loads the signer.
 The JSON result includes `cross_check`; the pending row carries a passed
 witness.
 Witness, signing, and submission refusals carry `error.details.preview` after preview approval.

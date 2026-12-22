@@ -158,7 +158,9 @@ use stellar_agent_network::counterparty::CounterpartyCacheSnapshot;
 use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
 use stellar_agent_network::signing::Signer;
 
-use stellar_agent_network::{SubmissionSignerKind, init_platform_keyring_store};
+use stellar_agent_network::{
+    SubmissionSignerKind, enrolled_keyring_signer, init_platform_keyring_store,
+};
 
 use crate::commands::policy_engine::{
     evaluate_mainnet_policy, evaluate_opaque_signing_policy, evaluate_value_moving_policy,
@@ -166,6 +168,7 @@ use crate::commands::policy_engine::{
     reload_mainnet_policy_engine,
 };
 use crate::common::business_entry::print_replay;
+use crate::common::mainnet_confirm::ClassicCliConsumer;
 use crate::common::mainnet_write::{
     MainnetWriteRequest, SelectContext, authorize_and_submit, checked_context,
     mainnet_profiles_dir, mainnet_write_build_refusal, require_v1_engine,
@@ -628,7 +631,7 @@ pub(crate) async fn run_admitted(
 }
 
 impl PayArgs {
-    fn result(&self, mode: Mode<'_>, payment: PaymentResult) -> PayResult {
+    fn result(&self, mode: Mode<&str>, payment: PaymentResult) -> PayResult {
         PayResult {
             destinations: result_fields(&payment.envelope_xdr),
             envelope_xdr: payment.envelope_xdr,
@@ -662,9 +665,21 @@ pub(super) async fn run_payment(
         args.session(context, profile, name, origin).run(
             request,
             || init_keyring_for_origin(resolved, origin, &init_keyring),
-            || load_policy_engine(verb, &profile.policy.engine, profile, name),
+            || {
+                load_policy_engine(verb, &profile.policy.engine, profile, name)
+                    .map_err(|error| error.or_code(engine_code(request)))
+            },
             dispatch_pay_gate,
-            async || payment_signer(args, profile, name, request.signer_purpose()).await,
+            async || match request {
+                Request::Pay(_) => payment_signer(args, profile, name, "pay-commit").await,
+                Request::Claim(_) => payment_signer(args, profile, name, "claim-commit").await,
+                Request::Trustline(trustline) => {
+                    let signer =
+                        enrolled_keyring_signer(name, profile, trustline.source, None).await?;
+                    let signer: Box<dyn Signer + Send + Sync> = Box::new(signer);
+                    Ok((signer, SubmissionSignerKind::Keyring))
+                }
+            },
             async || {
                 if profile.chain_id.is_mainnet() {
                     run_checked(
@@ -691,6 +706,14 @@ pub(super) async fn run_payment(
         ),
     )
     .await
+}
+
+/// The code of a policy engine that cannot be built.
+fn engine_code(request: Request<'_>) -> &'static str {
+    match request {
+        Request::Pay(_) | Request::Claim(_) => "policy.engine_unavailable",
+        Request::Trustline(_) => "trustline.policy_engine_unavailable",
+    }
 }
 
 pub(super) fn payment_error(error: PaymentError, verb: &str) -> Envelope<()> {
@@ -961,9 +984,19 @@ where
     check_relayer_opt_in(args.use_oz_relayer)?;
     let verb = payment.verb();
     let tool = payment.tool();
-    let claim = matches!(payment, Request::Claim(_));
+    let engine_code = engine_code(payment);
+    let (consumer, source_flag, recheck) = match payment {
+        Request::Pay(_) => (ClassicCliConsumer::Pay, "--source", None),
+        Request::Claim(_) => (ClassicCliConsumer::Claim, "--source", None),
+        Request::Trustline(trustline) => (
+            ClassicCliConsumer::Trustline,
+            "--from",
+            Some(&*trustline.recheck),
+        ),
+    };
+    let pay = matches!(payment, Request::Pay(_));
     require_v1_engine(verb, &context)?;
-    if claim {
+    if !pay {
         init_keyring()?;
     }
     let profiles_dir = mainnet_profiles_dir()?;
@@ -972,20 +1005,18 @@ where
         payment.checked(
             &context,
             || {
-                if !claim {
+                if pay {
                     init_keyring()?;
                 }
                 Ok(load_mainnet_policy_engine(
                     verb,
-                    "policy.engine_unavailable",
+                    engine_code,
                     &context,
                     resolved.source,
                     &profiles_dir,
                 )?)
             },
-            |enabled| {
-                reload_mainnet_policy_engine(verb, "policy.engine_unavailable", &context, enabled)
-            },
+            |enabled| reload_mainnet_policy_engine(verb, engine_code, &context, enabled),
             |verified, facts, reserves, identity| {
                 evaluate_mainnet_policy(
                     verified,
@@ -1007,17 +1038,13 @@ where
                     profiles_dir: &profiles_dir,
                     verb,
                     tool,
-                    consumer: if claim {
-                        crate::common::mainnet_confirm::ClassicCliConsumer::Claim
-                    } else {
-                        crate::common::mainnet_confirm::ClassicCliConsumer::Pay
-                    },
+                    consumer,
                     unsigned_xdr: prepared.signing.stored(),
                     client: prepared.client,
                     probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
                     submit_timeout: submit_timeout(args.timeout_seconds, profile),
                     source: prepared.source,
-                    source_flag: "--source",
+                    source_flag,
                     signer,
                     policy: prepared.policy,
                     evaluation: prepared.evaluation,
@@ -1026,6 +1053,7 @@ where
                     ledger: prepared.ledger,
                     operation: prepared.signing.handle(),
                     rebuild: prepared.rebuild,
+                    recheck,
                 })
                 .await?;
                 let mut fee = prepared.fee;

@@ -50,8 +50,8 @@ const ALLOWED_NONE: &[(&str, usize, &str)] = &[
 ];
 
 /// The callee names of the submission seam: the submit layer's own entry
-/// point, and the injected submission step of the trustline verb, which
-/// production fills with that entry point and which takes the same six
+/// point, and the injected submission step of sponsored `accounts create`,
+/// which production fills with that entry point and which takes the same six
 /// arguments. The recorder is the last argument.
 const SEAM_CALLEES: &[&str] = &["submit_transaction_and_wait", "submit_and_wait"];
 
@@ -124,7 +124,6 @@ const REQUIRED_FILES: &[&str] = &[
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
     "crates/stellar-agent-network/src/payment.rs",
-    "crates/stellar-agent-cli/src/commands/trustline.rs",
     "crates/stellar-agent-cli/src/commands/accounts/create.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs",
@@ -1193,7 +1192,7 @@ fn every_value_submission_carries_a_recorder() {
     );
     let count: usize = found.values().map(Vec::len).sum();
     assert!(
-        count >= 28,
-        "expected at least 28 submission/recorder sites, found {count}"
+        count >= 27,
+        "expected at least 27 submission/recorder sites, found {count}"
     );
 }
