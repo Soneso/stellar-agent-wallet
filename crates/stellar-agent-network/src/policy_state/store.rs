@@ -884,6 +884,14 @@ fn accounting_expiry_decision_id(
 /// accounting-expiry decision identifier.
 const ACCOUNTING_EXPIRED_DISPOSITION: &str = "accounting_expired";
 
+impl WireFile {
+    fn latest_expiry_for(&self, envelope_hash: &str) -> Option<&AccountingExpiryRecord> {
+        self.accounting_expiries
+            .iter()
+            .rfind(|record| record.reservation_id == envelope_hash)
+    }
+}
+
 impl AccountingExpiryRecord {
     /// The `submission_accounting_expired` event this record owes, under a
     /// fresh request identifier.
@@ -1051,6 +1059,15 @@ impl WireRecord {
             authorization_id: None,
         }
     }
+}
+
+/// Transaction facts recorded together for an envelope in the verified window.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordedTransaction {
+    /// The transaction hash in hexadecimal.
+    pub tx_hash: String,
+    /// The execution bound in Unix seconds, or zero for no bound.
+    pub max_time: u64,
 }
 
 /// The identity of a submission whose pending records hold window headroom.
@@ -3578,19 +3595,7 @@ impl PersistedWindowStore {
         if let Some(section) = &wire.operations {
             for record in &section.records {
                 for attempt in &record.attempts {
-                    let matches_envelope = attempt.exposure.as_ref().is_some_and(|exposure| {
-                        matches!(
-                            &exposure.identity,
-                            super::operations::ExposureIdentity::Classic {
-                                envelope_sha256,
-                                receipt,
-                                ..
-                            } if receipt == envelope_hash
-                                || stellar_agent_core::hex::encode(envelope_sha256)
-                                    == envelope_hash
-                        )
-                    });
-                    if !matches_envelope {
+                    if attempt.transaction_for_envelope(envelope_hash).is_none() {
                         continue;
                     }
                     match attempt.outcome {
@@ -3639,7 +3644,7 @@ impl PersistedWindowStore {
     /// Endpoint failure and absence retain possible spending. Legacy anchors
     /// provide no independent provenance. Accounting expiry records an unknown
     /// outcome and owes no failed audit row.
-    /// This legacy pass retains untimed exposure. Checked mainnet recovery cannot
+    /// This legacy pass retains untimed exposure. Checked recovery cannot
     /// prove its non-inclusion: it stays counted until checked inclusion or an
     /// operator clear with `--acknowledge --acknowledge-unbounded`.
     /// After checked inclusion, confirmed debit or fee records age out of their
@@ -3665,8 +3670,8 @@ impl PersistedWindowStore {
         now_ms: u64,
         budget: usize,
     ) -> Result<ReconcileReport, WindowStoreError> {
-        // A mainnet reservation settles only through a committed recovery
-        // decision, so no pass reads the oracle here.
+        // Mainnet and protected testnet reservations need a committed recovery
+        // decision for settlement, so this pass never reads the oracle.
         let _ = oracle;
         self.require_chain_scope(profile, &ChainScope::for_chain(profile.chain_id))?;
         let Some(wire) = self.read_for_inspection(profile)? else {
@@ -3909,7 +3914,7 @@ impl PersistedWindowStore {
     /// successor keeps terminal operation records, tombstones, checked pair
     /// releases, detached recovery obligations, every unresolved pair-owning
     /// authorization, and every authorization without a release row that an
-    /// operation links. On mainnet, reset backfills verified legacy decisions
+    /// operation links. Reset backfills verified legacy decisions
     /// into checked pair releases before sweeping, and retains any settled
     /// authorization whose backfill fails. It keeps every value-holding or fee-holding
     /// authorization without a release row, except an unused one that no
@@ -4022,7 +4027,14 @@ impl PersistedWindowStore {
                 detached_recovery: snapshot
                     .original
                     .as_ref()
-                    .map(|wire| operations::detached_subjects(wire, None))
+                    .map(|wire| {
+                        operations::detached_subjects(
+                            wire,
+                            profile,
+                            self.stored_protection_evidence(profile),
+                            None,
+                        )
+                    })
                     .unwrap_or_default(),
                 pair_releases: snapshot.retained_pair_releases,
                 chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
@@ -4200,7 +4212,7 @@ impl PersistedWindowStore {
         if open > 0 {
             return Err(WindowStoreError::OpenAuthorizations { open });
         }
-        backfill_mainnet_pair_releases(&mut wire);
+        operations::backfill_pair_releases(&mut wire);
         let retained_pair_releases = wire.pair_releases.clone();
         ledger::sweep_expired(&mut wire, clock);
         let retained_authorizations = ledger::reset_survivors(&mut wire, clock);
@@ -4938,6 +4950,46 @@ impl PersistedWindowStore {
         write_generation(&generation_entry_ref(profile), &wire)
     }
 
+    /// Returns the transaction hash and time bound from one verified snapshot.
+    /// An open hold takes precedence over the latest accounting expiry, then
+    /// a classic operation attempt.
+    ///
+    /// # Errors
+    ///
+    /// See [`WindowStoreError`].
+    pub fn recorded_transaction(
+        &self,
+        profile: &Profile,
+        envelope_hash: &str,
+    ) -> Result<Option<RecordedTransaction>, WindowStoreError> {
+        let Some(wire) = self.read_for_inspection(profile)? else {
+            return Ok(None);
+        };
+        if let Some(hold) = collect_pending(&wire)?
+            .into_iter()
+            .find(|hold| hold.id == envelope_hash)
+        {
+            return Ok(Some(RecordedTransaction {
+                tx_hash: hold.tx_hash,
+                max_time: hold.max_time,
+            }));
+        }
+        if let Some(expiry) = wire.latest_expiry_for(envelope_hash) {
+            return Ok(Some(RecordedTransaction {
+                tx_hash: expiry.tx_hash.clone(),
+                max_time: expiry.max_time,
+            }));
+        }
+        Ok(super::operations::records(&wire)
+            .iter()
+            .flat_map(|record| &record.attempts)
+            .find_map(|attempt| attempt.transaction_for_envelope(envelope_hash))
+            .map(|(hash, max_time)| RecordedTransaction {
+                tx_hash: stellar_agent_core::hex::encode(hash),
+                max_time,
+            }))
+    }
+
     /// The decision identifier the verified window state holds for the
     /// accounting expiry of reservation `envelope_hash`, or `None`.
     ///
@@ -4950,11 +5002,8 @@ impl PersistedWindowStore {
         envelope_hash: &str,
     ) -> Result<Option<String>, WindowStoreError> {
         Ok(self.read_for_inspection(profile)?.and_then(|wire| {
-            wire.accounting_expiries
-                .into_iter()
-                .rev()
-                .find(|record| record.reservation_id == envelope_hash)
-                .map(|record| record.decision_id)
+            wire.latest_expiry_for(envelope_hash)
+                .map(|record| record.decision_id.clone())
         }))
     }
 
@@ -6505,27 +6554,17 @@ fn add_total_sum(
     Ok(())
 }
 
-/// Backfills verified legacy pair releases only on mainnet snapshots.
-fn backfill_mainnet_pair_releases(wire: &mut WireFile) {
-    if wire
-        .chain_scope
-        .is_some_and(|scope| scope.chain().is_mainnet())
-    {
-        operations::backfill_pair_releases(wire);
-    }
-}
-
 /// The lifecycle pruning of [`prune_stale`] without promotion or folding:
 /// what a read-only view applies to its in-memory copy.
 ///
 /// A counted total-budget row stays whatever its age. A released one ages
 /// out like any other row once its release is final. It is final when no
 /// retained attempt of its authorization owes the receipt projection of the
-/// decision that released it. On mainnet, verified legacy decisions backfill
+/// decision that released it. Verified legacy decisions backfill
 /// into checked pair releases before history pruning; any settled
 /// authorization whose backfill fails stays retained.
 pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
-    backfill_mainnet_pair_releases(wire);
+    operations::backfill_pair_releases(wire);
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
     let owed = operations::projection_owed(wire);
     for bucket in &mut wire.entries {
@@ -7190,7 +7229,7 @@ pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, Wi
 ///
 /// A confirmed record ages out at `now_ms - window_secs * 1000`.
 /// Pending exposure counts through its conservative accounting horizon.
-/// Untimed exposure has no horizon, and checked mainnet recovery cannot prove
+/// Untimed exposure has no horizon, and checked recovery cannot prove
 /// its non-inclusion. It stays counted until checked inclusion or an operator
 /// clear with `--acknowledge --acknowledge-unbounded`. After checked inclusion,
 /// confirmed debit or fee records age out of their recorded windows.
@@ -19237,6 +19276,50 @@ mod tests {
             vec![settled.decision_id.clone()]
         );
         assert_eq!(store.pending_reservations(&profile).unwrap(), vec![inside]);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn recorded_transaction_prefers_hold_then_expiry_then_attempt() {
+        use super::super::operations::tests::{
+            Fx, decided_attempt, envelope_id, expire_reservation,
+        };
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fx = Fx::new();
+        decided_attempt(&mut fx, 1);
+        let id = envelope_id(1);
+        let open = fx.wire().entries;
+        expire_reservation(&mut fx, 1, None);
+        let attempt_bound = fx.wire().accounting_expiries[0].max_time;
+        fx.rewrite(|wire| {
+            wire.accounting_expiries[0].tx_hash = "ab".repeat(32);
+            wire.accounting_expiries[0].max_time = attempt_bound - 1;
+            wire.entries = open;
+            for record in wire
+                .entries
+                .iter_mut()
+                .flat_map(|bucket| &mut bucket.records)
+            {
+                if record.id == id {
+                    record.tx_hash = "cd".repeat(32);
+                    record.max_time = attempt_bound + 1;
+                }
+            }
+        });
+        let lookup = |id| {
+            fx.store
+                .recorded_transaction(&fx.profile, id)
+                .unwrap()
+                .map(|tx| (tx.tx_hash, tx.max_time))
+        };
+        assert_eq!(lookup(&id), Some(("cd".repeat(32), attempt_bound + 1)));
+        fx.rewrite(|wire| wire.entries.clear());
+        assert_eq!(lookup(&id), Some(("ab".repeat(32), attempt_bound - 1)));
+        fx.rewrite(|wire| wire.accounting_expiries.clear());
+        assert_eq!(lookup(&id), Some(("81".repeat(32), attempt_bound)));
+        assert_eq!(lookup(&envelope_id(2)), None);
     }
 
     #[test]

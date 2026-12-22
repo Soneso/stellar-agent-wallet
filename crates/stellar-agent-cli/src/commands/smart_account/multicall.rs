@@ -297,8 +297,10 @@ pub(super) async fn run(args: &MulticallArgs) -> i32 {
             return 1;
         }
     };
-    // Halt check: before the policy engine, the keyring, the signer and any RPC request.
-    if let Err(error) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    // Write admission: before the policy engine, the keyring, the signer and any RPC request.
+    if let Err(error) =
+        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
+    {
         render_json(&Envelope::<()>::err(&error));
         return 1;
     }

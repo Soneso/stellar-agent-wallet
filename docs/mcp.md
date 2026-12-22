@@ -1260,12 +1260,12 @@ The server runs no settlement or paired recovery for protected testnet records, 
 Ordinary testnet hashes keep the primary lookup.
 
 See the [CLI status reference](cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags) for the shared recovery result schema and next steps.
-A retained operation's attempt appears under `recovery.attempts`; a wallet-owned mainnet transaction without a retained operation appears under `recovery.subject`.
+A retained operation's attempt appears under `recovery.attempts`; a wallet-owned mainnet or testnet transaction without a reportable exposed attempt appears under `recovery.subject`.
 Retry `class` distinguishes automatically recoverable stops from those requiring explicit intervention.
 `earliest_retry_ms` is the earliest automatic retry time in Unix milliseconds; `next_action` advises how to resolve `NeedsEvidence`.
 Decided attempts have null `class` and `earliest_retry_ms`.
 
-The optional `retry_recovery` argument, default `false`, requests one bounded evidence run under the CLI's eligibility rules.
+The optional `retry_recovery` argument, default `false`, requests one bounded evidence run for a mainnet attempt under the CLI's eligibility rules.
 It never resubmits or authorizes another transaction attempt.
 Shared unknown-submission errors carry [recovery guidance](agents.md): a validated retry time, or a reason why none is available.
 DEX trade and vault deposit or withdrawal errors omit that guidance; rule-create commit manager errors omit `details` entirely.

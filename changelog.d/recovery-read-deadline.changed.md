@@ -1,0 +1,1 @@
+- The authorization-bound recovery read deadline supports either checked chain and computes its bounded deadline in both feature builds.

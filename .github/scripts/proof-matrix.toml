@@ -360,14 +360,14 @@
 # Status, scheduling and receipt selection evidence, separate from the
 # value-row cells below. Public status and clear tests run through CLI run and
 # the MCP call on library-seeded retained records; public protected-Testnet
-# writes stay latched, and protected-Testnet paired recovery and settlement
-# stay deferred to recovery-settlement-core.
+# writes stay latched. Library recovery preserves retained protected obligations
+# on both chains; public settlement admission remains separately restricted.
 # Public, both builds:
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::status_target_precedes_settlement_readiness
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::retained_status_survives_disable_reenable
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::protected_status_never_uses_primary_receipt_reconciliation
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::both_status_adapters_use_one_security_selection
-# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::protected_tombstone_status_sends_no_primary_request
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::cancelled_status_preserves_protected_obligations
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::status_selector_matrix_testnet
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::retained_protected_clear_uses_authenticated_target
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::receipt_oracle_follows_retained_chain
@@ -391,7 +391,7 @@
 # stellar-agent-network / lib / submission_flow::tests::kept_holds_leave_the_budget_and_still_expire
 # stellar-agent-network / lib / submission_flow::tests::protected_testnet_status_reads_cached_results
 # stellar-agent-network / lib / submission_flow::tests::protected_testnet_committed_decisions_project_and_repair
-# stellar-agent-network / lib / submission_flow::tests::a_mainnet_hash_the_window_alone_owns_sends_no_primary_request
+# stellar-agent-network / lib / submission_flow::tests::a_window_owned_hash_uses_checked_recovery_only
 # stellar-agent-network / lib / policy_state::exposure_origin::tests::an_anchor_alone_makes_an_unlinked_testnet_exposure_ambiguous
 # stellar-agent-network / lib / policy_state::exposure_origin::tests::a_protected_current_profile_alone_makes_an_unlinked_testnet_exposure_ambiguous
 # stellar-agent-network / lib / policy_state::exposure_origin::tests::stored_profile_evidence_reads_the_profile_file
@@ -400,9 +400,21 @@
 # stellar-agent-network / lib / policy_state::operations::tests::check_transition_validates_without_writing
 # stellar-agent-network / lib / policy_state::operations::tests::linked_provenance_requires_matching_envelope
 # stellar-agent-mcp / lib / server::tests::settlement_and_current_policy_preserve_missing_evidence_fallbacks
-# Deferred to recovery-settlement-core: protected-Testnet paired recovery
-# and settlement, the retained-obligation read admission while disabled, and
-# the primary SUCCESS hash check. Maintainer-run targets cover ordinary live
+# Library retained recovery evidence, both builds:
+# stellar-agent-network / lib / policy_state::operations::tests::provenance::retained_classic_obligations_survive_pruning_and_reset
+# stellar-agent-network / lib / policy_state::operations::tests::provenance::retained_testnet_identity_reopens
+# stellar-agent-network / lib / policy_state::operations::tests::claimed_pair_recovery_preserves_holds_and_projection
+# stellar-agent-network / lib / policy_state::recovery::tests::claimed_pair_inclusion_requires_unsigned_identity
+# stellar-agent-network / lib / policy_state::recovery::tests::recovery_pair_construction_sends_nothing_and_verifies_each_identity_once
+# stellar-agent-network / lib / mainnet::authorization::tests::typed_header::authorization_testnet_accessors_share_header
+# stellar-agent-network / lib / submission_flow::tests::flow_batches_keep_retained_expiry_edges
+# stellar-agent-network / test:network / idempotent_submit_receipt_reconcile::reconcile_receipt_missing_entry_returns_pending
+# stellar-agent-network / test:network / window_reconcile::success_report_keeps_the_reservation_and_finalizes_the_receipt
+# Recovery targets recovery_transition_one and recovery_outcomes run in both builds.
+# The primary SUCCESS hash check remains open. Under a standard profile the CLI
+# runs no settlement step for a protected target; MCP refuses protected-Testnet
+# target settlement.
+# Maintainer-run targets cover ordinary live
 # status and clear plus fixture inspection only:
 # stellar-agent-cli / test:status_receipt_testnet_acceptance (testnet-acceptance)
 # stellar-agent-mcp / test:transaction_status_testnet_acceptance (testnet-acceptance)

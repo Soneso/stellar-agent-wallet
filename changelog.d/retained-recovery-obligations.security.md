@@ -1,0 +1,5 @@
+- Recovery preserves protected obligations through protection changes, expiry and reset, and checks endpoint identities and transaction hashes against their retained chain.
+- Legacy receipt reconciliation refuses recognized mainnet URLs before reading receipts or sending RPC requests.
+- `tx receipt clear` refuses a receipt whose transaction differs from the one recorded for its envelope by an open hold, accounting expiry or classic operation attempt.
+- A submission receipt file is refused when an entry's envelope hash differs from its key.
+- `tx receipt clear` takes the time bound of an exposed operation from the verified window state, never from the receipt.

@@ -58,9 +58,9 @@
 //! # Settlement readiness
 //!
 //! The selectors resolve first; settlement readiness is checked only for a
-//! selected transaction hash. A target with protected opening requirements,
-//! every mainnet target and a testnet target whose retained operation opened
-//! protected, runs the steps above only after the enablement verifies, with
+//! selected transaction hash. Every mainnet target, and a testnet target whose
+//! retained operation opened protected or that detached recovery material
+//! records, runs the steps above only after the enablement verifies, with
 //! clients built from the profile whose primary and oracle hosts the signed
 //! policy binds. When the signed policy has a `[mainnet]` table and the
 //! enablement does not verify, the verb refuses with
@@ -74,20 +74,17 @@
 //! testnet target under a profile whose current requirements are standard
 //! runs none of them either, without the check, and its stored provenance
 //! stays as it opened. Every wallet-owned mainnet transaction and every
-//! protected testnet target without a checked decision reports `UNKNOWN`
-//! with no primary fallback; any other hash uses the primary endpoint's
-//! lookup.
+//! protected or ambiguous testnet subject without a checked decision reports
+//! `UNKNOWN` with no primary fallback; any other hash uses the primary lookup.
 //!
 //! # Recovery results
 //!
-//! For a managed mainnet attempt, `recovery` carries each attempt's typed
+//! For a managed mainnet or protected testnet attempt, `recovery` carries its typed
 //! result (`Included`, `NeverApplicable` or `NeedsEvidence`), its retry
 //! class, earliest retry time and next action, plus any refusal code. A
-//! protected Testnet target with a retained attempt carries the same object
-//! from its cached results; a compacted tombstone carries no `recovery` object.
-//! Paired Testnet recovery stays deferred, so an attempt without a checked
-//! decision stays `NeedsEvidence` with its stored reason, and
-//! `--retry-recovery` starts no run.
+//! compacted tombstone carries no `recovery` object. Recovery requires current
+//! protection and verified enablement; otherwise the answer uses stored results
+//! and `--retry-recovery` starts no run. Ordinary testnet runs no recovery.
 //! Recovery runs from maxTime + 6 s, the reported earliest retry time;
 //! before it the verb sends no recovery request. An inclusion decision needs
 //! the primary and the oracle to report the same inclusion. It ends the hold
@@ -116,7 +113,7 @@
 //!
 //! # Concurrency
 //!
-//! Mainnet recovery, the checked receipt repair of a mainnet or protected
+//! Checked recovery, the checked receipt repair of a mainnet or protected
 //! testnet target, and the delivery of an unacknowledged accounting audit
 //! event each need the audit writer's exclusive lock, and the verb acquires
 //! the writer only for them. While another process, such as an MCP server,
@@ -177,10 +174,10 @@ pub(crate) struct StatusArgs {
     #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
     pub output: OutputFormat,
 
-    /// Start one new bounded recovery run for this hash's stopped mainnet
-    /// attempt, also before its retry time or after its runs are exhausted.
-    /// The run collects evidence only and never sends a transaction. It has
-    /// no effect on testnet.
+    /// Start one new bounded recovery run for this hash's stopped mainnet or
+    /// protected testnet attempt, also before its retry time or after its runs
+    /// are exhausted. Requires current protection and verified enablement.
+    /// The run collects evidence only and never sends a transaction.
     #[arg(long)]
     pub(crate) retry_recovery: bool,
 }
@@ -929,38 +926,39 @@ mod tests {
         (cli, mcp)
     }
 
-    /// A tombstone the library compacted from a protected testnet operation
-    /// answers `UNKNOWN` from its stored projection on both surfaces, by its
-    /// hash alone and with its business id, with no primary request and no
-    /// recovery object: under its protected profile, whose lookup runs
-    /// without an enablement, and after the profile is switched to standard.
+    /// An unresolved cancelled protected Testnet operation keeps its record
+    /// and answers `UNKNOWN` on both surfaces without a primary request, under
+    /// its protected profile without enablement and after a switch to standard.
     /// The control is a tombstone with stored standard provenance, which
     /// keeps one `getTransaction` per surface.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
-    async fn protected_tombstone_status_sends_no_primary_request() {
+    async fn cancelled_status_preserves_protected_obligations() {
         use crate::common::selection_fixture::TestnetFixture;
         for protected in [true, false] {
             let mut fixture =
-                TestnetFixture::new(&format!("tombstone-status-{protected}"), protected).await;
-            let tombstone = fixture.seed_tombstone("tombstone-order", 0x3c);
+                TestnetFixture::new(&format!("cancelled-status-{protected}"), protected).await;
+            let cancelled = fixture.seed_cancelled("cancelled-order", 0x3c);
             let switches: &[bool] = if protected { &[true, false] } else { &[false] };
             for &current in switches {
                 fixture.set_protected(current);
-                for business_id in [None, Some("tombstone-order")] {
+                for business_id in [None, Some("cancelled-order")] {
                     let before = fixture.requests().await;
                     let ((code, cli), (failed, mcp)) =
-                        testnet_surfaces(&fixture, Some(&tombstone.tx_hash), business_id).await;
+                        testnet_surfaces(&fixture, Some(&cancelled.tx_hash), business_id).await;
                     assert_eq!((code, failed), (0, false), "{cli} {mcp}");
                     let sent = fixture.requests().await[before.len()..].to_vec();
                     let lookups = sent.iter().filter(|m| *m == "getTransaction").count();
                     for view in [&cli["data"], &mcp["data"]] {
-                        assert_eq!(view["operation"]["compacted"], true, "{view}");
+                        assert_eq!(view["operation"]["compacted"], !protected, "{view}");
                         assert_eq!(view["operation"]["state"], "cancelled", "{view}");
                         if protected {
                             assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
                             assert!(view.get("ledger").is_none_or(Value::is_null), "{view}");
-                            assert!(view.get("recovery").is_none(), "{view}");
+                            assert_eq!(
+                                view["recovery"]["attempts"][0]["result"], "NeedsEvidence",
+                                "{view}"
+                            );
                         }
                     }
                     if protected {
@@ -1099,15 +1097,15 @@ mod tests {
         }
 
         /// [`Self::seed_exposed`] at source sequence `sequence`, so several
-        /// retained operations of one source can coexist; with `tombstone`
+        /// retained operations of one source can coexist; with `cancelled`
         /// the operation is cancelled with its hash as its result and
-        /// compacted by the library.
+        /// subjected to the library's terminal pruning.
         fn seed_at(
             &self,
             business_id: &str,
             n: u8,
             sequence: i64,
-            tombstone: bool,
+            cancelled: bool,
         ) -> crate::common::selection_fixture::Seeded {
             use crate::common::selection_fixture::{SOURCE, Seeded};
             use stellar_agent_core::policy::pin::{self, Pin, PinScope};
@@ -1159,7 +1157,11 @@ mod tests {
                 other => panic!("a fresh business id opens a new operation: {other:?}"),
             };
             let mint = MintRequest {
-                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                pair_policy: if self.profile.protection_requirements().is_protected() {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+                } else {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+                },
                 intent_digest: Some(tx_hash),
                 predecessor: None,
                 approval_operation: None,
@@ -1251,7 +1253,7 @@ mod tests {
                     &TransitionEvidence::default(),
                 )
                 .expect("unknown");
-            if tombstone {
+            if cancelled {
                 recorder
                     .transition(
                         handle.id(),
@@ -1274,7 +1276,7 @@ mod tests {
                 .expect("pin entry")
                 .delete_credential()
                 .expect("remove pin");
-            if tombstone {
+            if cancelled {
                 self.compact(n);
             }
             Seeded {
@@ -1332,7 +1334,7 @@ mod tests {
     /// protected testnet profile whose enablement nonce exists while its
     /// owner key does not load, so that readiness refuses: missing, malformed,
     /// unknown and mismatched selectors give their selector codes, and a
-    /// business id without an exposed hash, a live record or a tombstone,
+    /// business id without an exposed hash
     /// projects locally; none builds a client, sends a request or writes an
     /// audit row. A protected target with a hash then reaches readiness, whose
     /// refusal the CLI reports before any client while MCP defers its
@@ -1345,7 +1347,7 @@ mod tests {
         use crate::test_rpc::clients_built_by;
         let mut fixture = TestnetFixture::new("status-target-first", true).await;
         let exposed = fixture.seed_at("protected-order", 0x21, 101, false);
-        let tombstone = fixture.seed_at("compacted-order", 0x22, 102, true);
+        let cancelled = fixture.seed_at("cancelled-order", 0x22, 102, true);
         fixture.open_unexposed("prepared-order");
         fixture.break_enablement();
         let server = fixture.mcp_server().expect("server");
@@ -1374,11 +1376,10 @@ mod tests {
             ),
             (
                 Some(exposed.tx_hash.as_str()),
-                Some("compacted-order"),
+                Some("cancelled-order"),
                 Some("validation.usage_error"),
             ),
             (None, Some("prepared-order"), None),
-            (None, Some("compacted-order"), None),
         ] {
             let before = fixture.requests().await.len();
             let ((code, cli), built) =
@@ -1409,22 +1410,35 @@ mod tests {
                     assert!(mcp["data"]["chain_status"].is_null(), "{case}: {mcp}");
                     assert_eq!(cli["data"]["operation"], mcp["data"]["operation"], "{case}");
                     assert_eq!(
-                        cli["data"]["operation"]["compacted"],
-                        business_id == Some("compacted-order"),
+                        cli["data"]["operation"]["compacted"], false,
                         "{case}: {cli}"
                     );
                 }
             }
         }
         assert_eq!(fixture.audit_rows(), audit, "no audit row is written");
-        assert!(tombstone.operation_id.is_some());
+        assert!(cancelled.operation_id.is_some());
 
         // A protected target with a hash reaches readiness: the CLI refuses
         // with the load's code before any client; MCP defers settlement.
-        for (tx_hash, business_id) in [
-            (None, Some("protected-order")),
-            (Some(exposed.tx_hash.as_str()), None),
-            (Some(exposed.tx_hash.as_str()), Some("protected-order")),
+        for (tx_hash, business_id, expected_hash) in [
+            (None, Some("protected-order"), exposed.tx_hash.as_str()),
+            (
+                Some(exposed.tx_hash.as_str()),
+                None,
+                exposed.tx_hash.as_str(),
+            ),
+            (
+                Some(exposed.tx_hash.as_str()),
+                Some("protected-order"),
+                exposed.tx_hash.as_str(),
+            ),
+            (None, Some("cancelled-order"), cancelled.tx_hash.as_str()),
+            (
+                Some(cancelled.tx_hash.as_str()),
+                None,
+                cancelled.tx_hash.as_str(),
+            ),
         ] {
             let before = fixture.requests().await.len();
             let ((code, cli), built) =
@@ -1435,7 +1449,7 @@ mod tests {
                 .mcp_status(&server, tx_hash, business_id, false)
                 .await;
             assert!(!failed, "{mcp}");
-            assert_eq!(mcp["data"]["tx_hash"], exposed.tx_hash.as_str(), "{mcp}");
+            assert_eq!(mcp["data"]["tx_hash"], expected_hash, "{mcp}");
             assert_eq!(mcp["data"]["chain_status"], "UNKNOWN", "{mcp}");
             assert_eq!(fixture.requests().await.len(), before, "no request");
         }
@@ -1471,7 +1485,7 @@ mod tests {
     /// A retained operation keeps its stored opening provenance and its
     /// projection when the profile is switched protected -> standard ->
     /// protected, and standard -> protected -> standard. By business id,
-    /// hash and both, with and without a receipt, and for a tombstone, both
+    /// hash and both, with and without a receipt, and after cancellation, both
     /// surfaces report the same operation each time, the JSON carries no
     /// provenance, the stored provenance is unchanged and nothing is sent. A
     /// protected-origin hash answers UNKNOWN with no request in every state.
@@ -1484,7 +1498,7 @@ mod tests {
                 TestnetFixture::new(&format!("status-retained-{origin}"), origin).await;
             let with_receipt = fixture.seed_at("receipted-order", 0x31, 201, false);
             let without_receipt = fixture.seed_at("unreceipted-order", 0x32, 202, false);
-            let tombstone = fixture.seed_at("retained-tombstone", 0x33, 203, true);
+            let cancelled = fixture.seed_at("retained-cancelled", 0x33, 203, true);
             fixture.seed_receipt(&with_receipt);
             let provenance = fixture.stored_provenance();
             let mut projections: std::collections::BTreeMap<String, Value> =
@@ -1506,8 +1520,8 @@ mod tests {
                         "unreceipted-order",
                     ),
                     (None, Some("unreceipted-order"), "unreceipted-order"),
-                    (Some(tombstone.tx_hash.as_str()), None, "retained-tombstone"),
-                    (None, Some("retained-tombstone"), "retained-tombstone"),
+                    (Some(cancelled.tx_hash.as_str()), None, "retained-cancelled"),
+                    (None, Some("retained-cancelled"), "retained-cancelled"),
                 ] {
                     let before = fixture.requests().await.len();
                     let (code, cli) = fixture.cli_status(tx_hash, business_id, false).await;
@@ -2454,6 +2468,8 @@ mod tests {
         for phrase in [
             "--retry-recovery",
             "Start one new bounded recovery run",
+            "protected testnet",
+            "current protection and verified enablement",
             "never sends a transaction",
             "`recovery` reports the typed recovery result",
             "it never resubmits",

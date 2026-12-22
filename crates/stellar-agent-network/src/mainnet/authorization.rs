@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
         fn authorization_transaction_private_observations_body() {
             inputs(|context, store, request, minted, audit, present| {
                 let header = assemble(context, store, request, minted, audit, present).unwrap();
-                let auth = Authorization::<crate::Testnet, Transaction> {
+                let mut auth = Authorization::<crate::Testnet, Transaction> {
                     header,
                     payload: TxSignInner {
                         entries: request.holds.clone(),
@@ -2136,6 +2136,26 @@ pub(crate) mod tests {
                     },
                 };
                 assert_eq!(auth.entries(), request.holds);
+                let _clock = crate::clock::set_now_ms_for_test(1_000);
+                for (expiry, share) in [
+                    (1_500, std::time::Duration::from_millis(250)),
+                    (1_000_000, crate::operational::LEDGER_READ_TIMEOUT),
+                    (999, std::time::Duration::ZERO),
+                ] {
+                    auth.header.expires_at_ms = expiry;
+                    let before = tokio::time::Instant::now();
+                    let deadline = crate::policy_state::recovery::bound_read_deadline(&auth);
+                    let after = tokio::time::Instant::now();
+                    assert!(
+                        (before + share..=after + share).contains(&deadline),
+                        "expiry {expiry}"
+                    );
+                }
+                auth.header.expires_at_ms = 1_000_000;
+                let _failed = crate::clock::set_clock_error_for_test();
+                let before = tokio::time::Instant::now();
+                let deadline = crate::policy_state::recovery::bound_read_deadline(&auth);
+                assert!((before..=tokio::time::Instant::now()).contains(&deadline));
             });
         }
 

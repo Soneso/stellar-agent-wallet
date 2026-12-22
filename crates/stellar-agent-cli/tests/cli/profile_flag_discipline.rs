@@ -945,7 +945,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         &source,
         "pub(super) async fn run(",
         &[
-            "ensure_not_halted(",
+            "ensure_cli_write_admitted(",
             "network_context_for_command(",
             "validate_execute_inputs(",
             "open_audit_writer(",

@@ -138,7 +138,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
   A send timeout can leave a transaction that succeeds later.
   `--timeout-seconds 1` can return `submission.tx_timeout` even when the transaction succeeds.
   Check recovery with [`stellar-agent tx status <HASH>`](#stellar-agent-tx-status-hash-flags).
-  Mainnet recovery requires checked evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
+  Checked recovery requires evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
   `secondary_rpc_url` names a separate endpoint role.
   A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
 
@@ -794,7 +794,7 @@ Reconciles and clears recorded submissions. The shared submission recorder write
 spending-window reservation when the policy produced window entries for the
 submission. Unlinked window entries hold the operator's caps through their accounting horizon
 or, without a time bound, until an operator clears them.
-Checked mainnet recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`.
+Checked recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`.
 Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
 Intents without an authenticated purpose or execution bound never close and count indefinitely.
 On standard testnet a pending receipt holds the duplicate check. On mainnet every unresolved source and sequence remains excluded until authenticated checked evidence releases that exact envelope identity.
@@ -831,7 +831,7 @@ With a retained receipt, a submission that reserved no spending answers
 | `--business-id <ID>` | Business id of the retained operation to report, on either network; with `<HASH>`, both must name the same operation | one of `<HASH>` and `--business-id` | none |
 | `--profile <NAME>` | Profile whose submission records and spending window are reconciled | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
-| `--retry-recovery` | Start one new bounded evidence run for a stopped mainnet recovery attempt; no effect on testnet | optional | off |
+| `--retry-recovery` | Start one new bounded evidence run for a stopped mainnet or protected testnet attempt with current protection and verified enablement | optional | off |
 
 Neither selector refuses with `validation.usage_error`, a malformed hash with
 `validation.address_invalid`, and a malformed business id with
@@ -898,14 +898,14 @@ the profile's audit writer.
 
 A testnet operation opened with [mainnet-equivalent protections](../profiles.md#provision-a-protected-testnet-profile) uses cached recovery results, even if the profile later switches to standard testnet.
 This also applies after compaction replaces the full operation with a smaller retained record.
-Paired recovery does not run for these testnet records.
+Checked recovery runs while the profile is protected and its enablement verifies.
 Without a checked decision, an attempt reports `UNKNOWN` and `NeedsEvidence`; a compacted record reports `UNKNOWN` without `recovery`.
 Stored decisions report `Included` or `NeverApplicable`.
 A compacted record opened on standard testnet, or another ordinary testnet hash, keeps the primary lookup.
 
 Ordinary reconciliation leaves a testnet hold pending when stored records, profile settings, or attached oracle evidence indicate protection or cannot rule it out.
-A hash-only status lookup can still display the primary's answer for an ambiguous hold; that answer does not settle it.
-A timed hold still ends at its accounting horizon.
+A status lookup of a protected or ambiguous unlinked testnet hold never asks the primary and reports `UNKNOWN` without a checked decision.
+A dispatch pass still ends a timed hold at its accounting horizon.
 
 The selectors resolve before settlement readiness, so an unknown or
 mismatched selector and a selection without an exposed hash refuse or answer
@@ -927,8 +927,7 @@ and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mai
 protected testnet target under a profile whose current requirements are
 standard runs none of these steps either, without the enablement check. Without
 an enablement record the verb runs no recovery stage, so `--retry-recovery`
-has no effect. A testnet profile accepts `--retry-recovery`, and it has no
-effect there either: the verb runs its recovery stage only on mainnet.
+has no effect. Ordinary testnet runs no recovery.
 
 The `recovery` object contains `attempts`, `refusal` and, when present, a
 detached `subject`. It is absent only when `attempts` is empty and neither a
@@ -943,8 +942,7 @@ The `result` discriminator and its fields share the entry's level.
 `RetriesExhausted` means automatic runs have stopped; inspect `last_reason`, resolve its cause, then use `--retry-recovery` if eligible.
 `refusal` is null or an object containing `code` and `state_unavailable`.
 
-A detached `subject` identifies a wallet-owned mainnet transaction without a
-reportable exposed attempt.
+A detached `subject` identifies a wallet-owned mainnet or testnet transaction without a reportable exposed attempt.
 It carries `tx_hash`, its flattened result and `sequence_released`.
 It can appear even when the operation is retained.
 Its optional `settlement_commit_id`, `class` and `earliest_retry_ms` fields are
@@ -966,17 +964,19 @@ the stored stop time (or run start when no stop is stored) with `recovery.retry_
 If the preceding check for releasable reservations lacks evidence, `recovery.needs_evidence` takes precedence over the retry result.
 It reads evidence only and never resubmits.
 
-On mainnet, status for a terminal classic transaction also frees its native
-hold once both endpoints report a latest ledger that closed strictly after the
-envelope's `maxTime`. The reconciliation pass before each value verb does the
-same for every such transaction and for x402 payments whose signatures expired
+Status for a terminal classic transaction also frees its native hold once both
+endpoints report a latest ledger that closed strictly after the envelope's
+`maxTime`. This runs on mainnet, and for a protected testnet transaction while
+the profile is protected and its enablement verifies. On mainnet, the
+reconciliation pass before each value verb does the same for every such transaction and for x402 payments whose signatures expired
 on both endpoints, also when no classic recovery work exists. A release never
 uses the local clock. An untimed transaction keeps its hold until
 `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.
 A refused release keeps the status answer and reports its code as the
 `recovery` `refusal`.
 
-Once the accounting horizon passes, the verb commits the accounting expiry and
+Once the accounting horizon passes, a status lookup admitted to settle, or
+otherwise a later dispatch pass, commits the accounting expiry and
 projects it onto the receipt. A `pending` or `ambiguous` receipt becomes
 `ambiguous`, with `release_code` `submission.accounting_expired` and the
 decision identifier as `settlement_decision_id`. A missing receipt is restored
@@ -1013,7 +1013,7 @@ stored intent, such as a claimable balance whose amount changed, refuses with
 
 A reported failure or missing transaction alone does not release possible spending. See [accounting horizons](../concepts.md#accounting-horizons) for timed exposure's formula and expiry rules.
 
-A reported success time does not backdate accounting. Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries remain reserved after every endpoint report, including success, until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+A reported success time does not backdate accounting. Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries remain reserved after every endpoint report, including success, until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 An untimed operator clear releases the window capacity of unlinked untimed entries; every operator clear keeps `total_budget` debits charged. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely.
 
 Pending spending records retain their authenticated network. A profile whose
@@ -1029,7 +1029,7 @@ committed accounting decision and audit obligation intact. Sequence and time
 observations authorize no refund.
 
 A transaction outside endpoint retention remains reserved through its accounting horizon.
-Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with explicit acknowledgement: `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with explicit acknowledgement: `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 Classified bound signed-intent window legs retain their ledger-witness horizon after clear.
 Intents without an authenticated purpose or execution bound count indefinitely. This rule
 also covers immediate send refusals, malformed failure results, and timeouts.
@@ -1077,6 +1077,9 @@ receipt, the authenticated hold, and an operation in `sent_outcome_unknown`
 that an authenticated lookup ties to the receipt because its authenticated
 exposure names that receipt's envelope. An operation found by the receipt's
 transaction hash alone whose exposure names another envelope stays untouched.
+A receipt that disagrees with the transaction recorded for its envelope by
+an open hold, accounting expiry or classic operation attempt refuses with
+`submission.record_unavailable`.
 A window that cannot be read refuses with its submission code. With `--acknowledge`, cancellation preflight runs before
 audit writer acquisition, including on interrupted-clear resumes.
 A refused preflight leaves the audit log, queued rows, receipt and window unchanged.
@@ -1084,15 +1087,17 @@ State-transition refusals report `submission.record_unavailable`.
 Other window failures keep their submission codes.
 A `cleared_by_operator` receipt with a retained clear row resumes cancellation
 without reconciliation and reports `reservation_released: false`.
+The resume refuses with `submission.still_pending` while the time bound of the
+operation's attempt is open; an untimed attempt needs `--acknowledge-unbounded`.
 
 The selected exposure's opening protection decides the rest, from the same
 selection `tx status` uses. A linked operation gives its stored provenance;
 any other mainnet exposure is protected. Any other testnet exposure is
 standard only when nothing shows protection: the profile's current
 requirements and its stored profile file are standard, the window holds no
-operation record, tombstone or approval with protected provenance and no
-authorization record without an operation link, and the hold carries no
-witness anchor. Otherwise the exposure is ambiguous and refused with
+operation record, tombstone or approval with protected provenance, no
+authorization record without an operation link and no stored recovery subject
+of the transaction, and the hold carries no witness anchor. Otherwise the exposure is ambiguous and refused with
 `submission.not_clearable` before the enablement check, any client and any
 request, whatever acknowledgement flags the call carries; nothing changes. A
 re-run under `--acknowledge` whose authenticated audit history holds this
@@ -1120,7 +1125,11 @@ row's `evidence` records that answer: `submission.reported_success` or
 
 Outside that resume, the record state is evaluated first: a record
 recorded as `success`, `reorged` or `cleared_by_operator`, or as `failed`
-under a held reservation, is refused with `submission.not_clearable`. With `--acknowledge`, a terminal receipt
+under a held reservation, is refused with `submission.not_clearable`.
+With `--acknowledge`, a `cleared_by_operator` receipt, or an unheld `success` or
+`reorged` receipt, linked to a `sent_outcome_unknown` operation whose attempt's
+time bound is open refuses first with `submission.still_pending`.
+With `--acknowledge`, a terminal receipt
 without a hold passes any operation preflight before acquiring the audit writer
 to look for an interrupted clear. Acquisition can drain queued rows or return an audit error. Without
 a matching row a `success` or `reorged` receipt is refused without
@@ -1155,19 +1164,18 @@ profile or receipt does not migrate it.
 
 Without `--acknowledge` nothing is reconciled or written, and the verb exits 1
 with `submission.acknowledgement_required`. The message names the next step,
-computed from the record. An authenticated hold without a time bound requires
-`--acknowledge-unbounded` beside `--acknowledge` on every network, and so does,
-for a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time
-bound when no hold exists. This states that the transaction can still apply and
-its unlinked untimed window entries stop counting. The clear row records
-`unbounded_exposure: true`. Otherwise, while a sent `pending` receipt's time
-bound is still open, wait for it to pass or run `tx status`. Every other record
-takes `--acknowledge`.
+computed from the record. The clear takes the time bound from the open hold,
+then the latest accounting expiry, then the exposed classic attempt.
+Each counts as sent regardless of the receipt's submitted mark or the operation's state.
+Only when the verified window records none of these does the receipt supply the bound and sent mark.
 
-An authenticated untimed `sent_outcome_unknown` operation also requires
-`--acknowledge-unbounded` on either network, with or without a hold. The prompt names that flag
-for it, and the receipt's time bound never returns `submission.still_pending`
-for it. Its clear row records `unbounded_exposure: true`.
+On either network, a recorded zero bound requires `--acknowledge-unbounded` beside
+`--acknowledge`. Without a window record, a protected exposure needs both flags
+for a sent `pending`, `ambiguous` or `failed` receipt without a time bound.
+This states that the transaction can still apply and its unlinked untimed window entries stop counting.
+The clear row records `unbounded_exposure: true`. Otherwise, while a sent
+`pending` transaction's bound is still open, wait for it to pass or run `tx status`.
+Every other record takes `--acknowledge`.
 
 With `--acknowledge`, after any operation preflight, the verb takes the audit writer, restores a missing
 receipt from its reservation, reconciles the submission the way `tx status`
@@ -1181,10 +1189,10 @@ does, and decides:
 | An authenticated hold without a time bound, whatever its receipt records, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. Pass both acknowledgement flags to clear and record the exposure. |
 | An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records an outcome keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
 | Authenticated accounting expiry, identified by its decision identifier. | Accounting expiry leaves the chain outcome unknown. Its audit event uses the authenticated decision identifier. The expiry commits the accounting disposition before the clear, and the clear row records the acknowledgement. |
-| For a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time bound and with no held reservation, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. |
-| On either network, an otherwise clearable receipt links to an untimed `sent_outcome_unknown` operation, without `--acknowledge-unbounded`, even without a hold | Refused with `submission.unbounded_exposure`, whatever time bound the receipt records. |
-| `pending` or `ambiguous` with a held reservation or a sent receipt, or a sent `failed` receipt with no held reservation, and a time bound that has not passed on this host's clock | Refused with `submission.still_pending`, naming the time bound. Nothing changes. |
-| `ambiguous` without evidence (retention window closed), `ambiguous` with a `release_code` the spending window does not bear out, `failed` with no held reservation and either never sent or with a passed time bound or none, `pending` with a passed time bound or none, or `pending`, never sent and with no held reservation, each with the required acknowledgement flags | The receipt is cleared. A bounded hold keeps counting through its accounting horizon, so the output and the row carry `reservation_released: false`. |
+| For a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time bound and with no window record, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. |
+| On either network, an exposed classic attempt supplies a zero bound in any operation state, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`, whatever time bound the receipt records. |
+| A sent transaction whose bound remains open on this host's clock, with a `pending` or `ambiguous` receipt or an unheld `failed` receipt | Refused with `submission.still_pending`, naming the time bound. Nothing changes. If the window records the transaction while the clear runs, the clear refuses with the same code. |
+| `ambiguous` without evidence (retention window closed), `ambiguous` with a `release_code` the spending window does not bear out, `pending` or unheld `failed` with a passed time bound or none, or `pending` or `failed`, never sent and with no window record, each with the required acknowledgement flags | The receipt is cleared. A bounded hold keeps counting through its accounting horizon, so the output and the row carry `reservation_released: false`. |
 
 Every oracle read of the verb ends by one deadline: the profile's
 `submit_timeout_seconds`, counted from before the verb's first endpoint
@@ -1237,7 +1245,7 @@ A timed exposure uses `CloseTime(max_time * 1000)`; an untimed exposure uses `Al
 A timed native release needs an observation at or past that close-time bound
 before its reserved stroops stop counting.
 The operation record remains, and its business id grants no retry.
-Receipts without an unknown operation retain their existing clear behavior.
+A clear leaves operations in other states unchanged.
 A receipt for an older attempt of a currently unknown operation fails cancellation
 preflight with `submission.record_unavailable`. Cancellation requires the current attempt.
 
@@ -1280,7 +1288,7 @@ without a matching clear row, the call refuses with `submission.not_clearable`.
 | `<ENVELOPE_HASH>` (positional) | Envelope hash of the submission, 64 lowercase hex characters: `tx status` reports it as `record.envelope_hash` | yes | none |
 | `--profile <NAME>` | Profile whose record and spending window are cleared | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--acknowledge` | Record the operator's decision to clear, and reconcile before clearing; clearing establishes no chain outcome | yes | `false` |
-| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply after its unlinked untimed window entries stop counting against windowed limits. Bound signed-intent legs and total-budget debits stay charged | For untimed holds and untimed exposed unknown operations on every network. For a protected exposure, also for an unheld sent `pending`, `ambiguous` or `failed` receipt without a time bound. Also required to resume an untimed clear | `false` |
+| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply after its unlinked untimed window entries stop counting against windowed limits. Bound signed-intent legs and total-budget debits stay charged | For untimed holds and untimed exposed attempts in any operation state on every network. For a protected exposure without a window record, also for a sent `pending`, `ambiguous` or `failed` receipt without a time bound. Also required to resume an untimed clear | `false` |
 | `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
 
 `--acknowledge` is required because the wallet cannot establish what became of
@@ -1304,8 +1312,8 @@ reconcile them:
 2. Ask: `tx status <HASH>` reconciles one submission by name, with no waiting
    period.
 
-Unlinked bounded window entries count through their accounting horizon unless checked mainnet recovery settles them earlier.
-Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its entries count until checked recovery proves inclusion or the operator clears the receipt with
+Unlinked bounded window entries count through their accounting horizon unless checked recovery settles them earlier.
+Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its entries count until checked recovery proves inclusion or the operator clears the receipt with
 `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.
 After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 Classified bound signed-intent window legs retain their ledger-witness horizon after clear.

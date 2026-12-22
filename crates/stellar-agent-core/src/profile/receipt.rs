@@ -219,14 +219,14 @@ pub enum ReceiptStatus {
 
     /// An operator acknowledges a submission and clears its receipt.
     ///
-    /// Written by `tx receipt clear --acknowledge` after the command has
-    /// reconciled the submission against the chain: for an `Ambiguous`
-    /// receipt with an accounting disposition, an `Ambiguous` receipt without
-    /// one, a `Pending` receipt with no time bound, a `Pending` receipt that
-    /// was never sent, and an orphan recovered from its reservation. A
-    /// receipt in any other state whose authenticated hold has no execution
-    /// bound is cleared too, with `--acknowledge-unbounded`. A sent `Pending`
-    /// receipt whose time bound is still open is refused.
+    /// `tx receipt clear --acknowledge` reconciles the submission before
+    /// clearing a `Pending` or `Ambiguous` receipt, a recovered orphan or a
+    /// `Failed` receipt without a hold. The command uses the bound recorded
+    /// in the spending window even if the receipt lacks the sent mark.
+    /// Only when the window has no record do the receipt's own bound and
+    /// sent mark decide. The command refuses a clear while the bound is open.
+    /// With an untimed authenticated hold, both acknowledgement flags allow
+    /// the operator to clear any receipt that has not already been cleared.
     ///
     /// The receipt is marked, not removed, so the envelope keeps its
     /// idempotency anchor: a byte-identical resubmission still gets
@@ -969,12 +969,13 @@ pub enum ReceiptStoreError {
         source: io::Error,
     },
 
-    /// The JSON serialisation or deserialisation step failed.
+    /// JSON encoding or decoding failed, or the store holds a receipt
+    /// under a key other than its envelope hash.
     #[error("receipt store JSON error: the store {detail}")]
     Json {
         /// The file system path involved.
         path: PathBuf,
-        /// Category and position of the failure.
+        /// Description of the failure without receipt data.
         detail: String,
     },
 
@@ -1182,20 +1183,35 @@ impl ReceiptStoreLock {
 }
 
 /// Reads the store file into a map. A missing file is an empty store.
+/// A receipt under another envelope hash makes the whole store invalid.
 pub(crate) fn read_map(
     file_path: &Path,
 ) -> Result<HashMap<String, SubmissionReceipt>, ReceiptStoreError> {
-    match std::fs::read_to_string(file_path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| ReceiptStoreError::Json {
-            path: file_path.to_path_buf(),
-            detail: crate::redact::describe_json_error(&e),
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(e) => Err(ReceiptStoreError::Io {
-            path: file_path.to_path_buf(),
-            source: e,
-        }),
+    let raw = match std::fs::read_to_string(file_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            return Err(ReceiptStoreError::Io {
+                path: file_path.to_path_buf(),
+                source: e,
+            });
+        }
+    };
+    let invalid = |detail| ReceiptStoreError::Json {
+        path: file_path.to_path_buf(),
+        detail,
+    };
+    let map: HashMap<String, SubmissionReceipt> =
+        serde_json::from_str(&raw).map_err(|e| invalid(crate::redact::describe_json_error(&e)))?;
+    if map
+        .iter()
+        .any(|(key, receipt)| *key != receipt.envelope_hash)
+    {
+        return Err(invalid(
+            "holds a receipt under another envelope hash".to_owned(),
+        ));
     }
+    Ok(map)
 }
 
 /// A store operation in progress: the in-process guard, and the sidecar lock
@@ -1374,7 +1390,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::Io`] if the receipts directory cannot be created.
-    /// - [`ReceiptStoreError::Json`] if an existing file contains invalid JSON.
+    /// - [`ReceiptStoreError::Json`] if the file contains invalid JSON or a
+    ///   receipt stored under a key other than its envelope hash.
     pub fn open(profile_name: &str) -> Result<Self, ReceiptStoreError> {
         let dir = default_receipts_dir().map_err(|e| ReceiptStoreError::Io {
             path: PathBuf::from("<receipts-dir>"),
@@ -1391,7 +1408,8 @@ impl ReceiptStore {
     /// # Errors
     ///
     /// - [`ReceiptStoreError::Io`] if `dir` cannot be created.
-    /// - [`ReceiptStoreError::Json`] if an existing file contains invalid JSON.
+    /// - [`ReceiptStoreError::Json`] if the file contains invalid JSON or a
+    ///   receipt stored under a key other than its envelope hash.
     pub fn open_at(dir: &Path, profile_name: &str) -> Result<Self, ReceiptStoreError> {
         std::fs::create_dir_all(dir).map_err(|e| ReceiptStoreError::Io {
             path: dir.to_path_buf(),
@@ -3384,6 +3402,24 @@ mod tests {
                 .contains("the store has a missing field or a field of the wrong type or value"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn receipt_under_another_envelope_hash_refuses_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("receipts.json");
+        let receipts = HashMap::from([(HASH_B, test_receipt())]);
+        std::fs::write(&file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+
+        let error = read_map(&file).unwrap_err();
+        for hash in [HASH_A, HASH_B] {
+            stellar_agent_test_support::rejected_value::assert_no_marker(&error, hash);
+        }
+        assert!(matches!(
+            error,
+            ReceiptStoreError::Json { detail, .. }
+                if detail == "holds a receipt under another envelope hash"
+        ));
     }
 
     #[test]

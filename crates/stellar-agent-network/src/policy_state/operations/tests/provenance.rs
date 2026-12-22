@@ -517,7 +517,207 @@ fn retained_testnet_identity_reopens() {
         assert_eq!(tomb_result.operation_id, ended.id());
         assert_eq!(tomb_result.provenance, expected_prov);
         assert_eq!(tomb_result.result, Some(expected_result));
+
+        #[cfg(feature = "test-helpers")]
+        if expected_req.is_protected() {
+            let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
+                fx._dir.path(),
+                "retry-fixture",
+            )
+            .unwrap();
+            let retry = crate::policy_state::recovery::canonical_retry_fixture(
+                &fx.store,
+                &fx.profile,
+                &receipts,
+                "retry-fixture",
+                "retry-nonce",
+            )
+            .unwrap();
+            let record = fx.record(retry.id());
+            assert_eq!(record.state, OperationState::NotIncluded);
+            assert!(record.attempts[0].decision.as_ref().unwrap().projected);
+            let receipt = receipts.all().unwrap().pop().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert_eq!(receipt.approval_nonce.as_deref(), Some("retry-nonce"));
+        }
     }
+}
+
+/// Retained pair evidence survives legacy flags, disabled protection,
+/// pruning and reset; sequence evidence alone never closes the outcome.
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn retained_classic_obligations_survive_pruning_and_reset() {
+    let (_guard, _home) = homed();
+    let mut fx = testnet_fx(ProtectionSetting::MainnetEquivalent);
+    let (handle, _) = decided_attempt(&mut fx, 1);
+    let id = fx.record(handle.id()).attempts[0].authorization_id;
+    fx.recorder()
+        .transition(
+            handle.id(),
+            Some(1),
+            OperationState::Cancelled,
+            &TransitionEvidence {
+                clear: Some(ClearForm::Timed),
+                ..TransitionEvidence::default()
+            },
+        )
+        .unwrap();
+    fx.rewrite(|wire| {
+        wire.authorizations
+            .iter_mut()
+            .for_each(|auth| auth.pair_owned = false)
+    });
+    fx.profile = testnet_profile(&fx._dir, "ops", ProtectionSetting::Standard);
+    let wire = fx.wire();
+    assert!(super::super::super::ledger::unresolved_classic(
+        &fx.auth(id),
+        &wire
+    ));
+    assert!(
+        wire.pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked)
+    );
+    let mut detached = wire.clone();
+    detached.operations.as_mut().unwrap().records.clear();
+    assert_eq!(
+        detached_subjects(&detached, &fx.profile, false, None).len(),
+        1,
+        "a false legacy pair-owned flag cannot erase a claimed pair"
+    );
+    // A retained protected tombstone makes unlinked row provenance ambiguous.
+    detached
+        .operations
+        .as_mut()
+        .unwrap()
+        .tombstones
+        .push(fx.record(handle.id()).tombstone());
+    detached.authorizations.clear();
+    assert_eq!(
+        detached_subjects(&detached, &fx.profile, false, None).len(),
+        1,
+        "the row-only fallback keeps retained protection"
+    );
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.clock.set(T0 + APPROVAL_MS + TERMINAL_RETENTION_MS + 1);
+    fx.prune_now();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked),
+        "pruning backfills sequence evidence without an outcome"
+    );
+    assert_eq!(fx.auth(id).id, id);
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.store
+        .reset(
+            &fx.profile,
+            "ops",
+            fx.now(),
+            "repair",
+            REQUEST_ID,
+            |statement| Ok::<_, ()>(signed_by(11, statement)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(fx.auth(id).id, id);
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked),
+        "reset backfills sequence evidence"
+    );
+    for setting in [
+        ProtectionSetting::MainnetEquivalent,
+        ProtectionSetting::Standard,
+    ] {
+        fx.profile = testnet_profile(&fx._dir, "ops", setting);
+        assert_eq!(
+            OperationStatus::new(&fx.store, &fx.profile)
+                .outcome_snapshot(None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let attempt = OperationStatus::new(&fx.store, &fx.profile)
+        .outcome_snapshot(None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let commit = fx
+        .recorder()
+        .commit_decision(&decide(
+            &attempt,
+            DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+        ))
+        .unwrap();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| release.outcome_checked)
+    );
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.prune_now();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| release.outcome_checked),
+        "pruning backfills the checked outcome"
+    );
+    fx.recorder()
+        .acknowledge_projection(handle.id(), 1, commit)
+        .unwrap();
+
+    let mut ordinary = testnet_fx(ProtectionSetting::Standard);
+    let ordinary_handle = unknown_named(&mut ordinary, 2);
+    ordinary
+        .recorder()
+        .transition(
+            ordinary_handle.id(),
+            Some(1),
+            OperationState::Cancelled,
+            &TransitionEvidence {
+                clear: Some(ClearForm::Untimed),
+                ..TransitionEvidence::default()
+            },
+        )
+        .unwrap();
+    ordinary.rewrite(|wire| {
+        wire.authorizations
+            .iter_mut()
+            .for_each(|auth| auth.pair_owned = false)
+    });
+    ordinary.clock.set(T0 + APPROVAL_MS + 1);
+    ordinary
+        .store
+        .reset(
+            &ordinary.profile,
+            "ops",
+            ordinary.now(),
+            "repair",
+            REQUEST_ID,
+            |statement| Ok::<_, ()>(signed_by(11, statement)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert!(
+        ordinary.wire().detached_recovery.is_empty(),
+        "ordinary reset creates no recovery subjects"
+    );
+    assert!(
+        OperationStatus::new(&ordinary.store, &ordinary.profile)
+            .outcome_snapshot(None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Stored provenance survives profile setting toggles in both directions;

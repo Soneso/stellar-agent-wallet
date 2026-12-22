@@ -1462,6 +1462,8 @@ where
 /// # Errors
 ///
 /// A `getTransaction` failure returns [`NetworkError::RpcUnreachable`].
+/// Recognized mainnet URLs refuse before receipt access or RPC with
+/// [`NetworkError::MainnetWriteForbidden`].
 /// A `getHealth` failure returns `Ok(ReceiptStatus::Ambiguous)` without
 /// changing stored Success. Receipt-store failures return [`WalletError::Internal`].
 /// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
@@ -1490,7 +1492,7 @@ pub async fn reconcile_receipt(
     store: &ReceiptStore,
     envelope_hash: &str,
 ) -> Result<ReceiptStatus, WalletError> {
-    // Look up the receipt.
+    crate::submit::refuse_mainnet_write("", client.url.as_str()).map_err(WalletError::Network)?;
     let receipt = store.get(envelope_hash).map_err(|e| {
         WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
             detail: format!("receipt store get failed in reconcile_receipt: {e}"),

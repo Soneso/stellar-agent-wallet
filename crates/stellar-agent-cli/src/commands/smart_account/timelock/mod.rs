@@ -51,7 +51,7 @@ struct SigningEntry {
 }
 
 /// Runs the setup of a timelock write verb in order: [`write_entry`]
-/// (profile load, halt check, network context, mainnet refusal), the verb's
+/// (profile load, write admission, network context, mainnet refusal), the verb's
 /// own input check `validate`, the audit writer, the secondary endpoint
 /// check before signer-key access, the signer, and its `mlock` degradation
 /// row.

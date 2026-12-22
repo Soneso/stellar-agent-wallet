@@ -797,11 +797,6 @@ impl StellarRpcClient {
         ObservedHealth::from_json(&answer).ok_or(RecoveryReadError::Shape)
     }
 
-    pub(crate) async fn recovery_identity(&self) -> Result<EndpointIdentity, RecoveryReadError> {
-        self.recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
-            .await
-    }
-
     /// One `getNetwork` request, checked under `requirements` as
     /// [`Self::read_identity`] checks it.
     pub(crate) async fn recovery_identity_for(
@@ -1955,8 +1950,9 @@ mod tests {
     #[tokio::test]
     async fn recovery_identity_keeps_transport_failures_distinct_from_validation() {
         let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let result = crate::MainnetOracle::verify_once(
+        let result = crate::ReadOracle::verify_once(
             &client,
+            crate::endpoint_identity::MAINNET_REQUIREMENTS,
             Instant::now() + std::time::Duration::from_secs(1),
         )
         .await;

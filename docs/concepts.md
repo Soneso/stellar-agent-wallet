@@ -462,8 +462,8 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 <a id="accounting-horizons"></a>
 
 - Timed exposure's horizon starts with the later of its recorded execution bound and first local success observation. Add the longest window duration from the original admission, the stored accounting bucket, or the current policy query; keep any later horizon already stored. Expiry checks each affected stored window; every horizon must pass before it removes exposure from all windows. A longer query can extend counting while exposure remains open. Equality still counts. Accounting expiry leaves `total_budget` charged.
-- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
-- Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
+- Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- Checked non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 - Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
 - An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
 - A reported ledger close time alone never backdates the horizon or releases spending.

@@ -548,7 +548,7 @@ fn build_mainnet_engine(
     })
 }
 
-/// Verifies the enablement of a selected mainnet profile for a verb that
+/// Verifies the enablement of a protected profile for a verb that
 /// runs settlement steps outside a value write: `tx status` and
 /// `tx receipt clear`.
 ///

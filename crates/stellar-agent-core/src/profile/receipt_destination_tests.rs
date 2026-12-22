@@ -95,7 +95,7 @@ fn receipt_destinations_round_trip() {
     store.try_begin("a", "b", "", 1, 0, 7).unwrap();
     let mut receipt = store.get("a").unwrap().unwrap();
     assert_eq!(serde_json::to_string(&receipt).unwrap(), GOLDEN);
-    let legacy: SubmissionReceipt = serde_json::from_str(GOLDEN).unwrap();
+    let mut legacy: SubmissionReceipt = serde_json::from_str(GOLDEN).unwrap();
     assert_eq!(legacy.destinations, PaymentDestinations::None);
     let c = PaymentDestinations::Single(TEST_CONTRACT_DESTINATION.into());
     let (cdir, cstore) = open_temp_store();
@@ -133,6 +133,7 @@ fn receipt_destinations_round_trip() {
         list
     );
     let mut wire = serde_json::to_value(&receipt).unwrap();
+    legacy.envelope_hash = "other".to_owned();
     for case in 0..5 {
         let mut candidate = wire.clone();
         let expected = match case {

@@ -49,7 +49,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(max_time: u64) -> Self {
+    fn new(max_time: u64, chain: Caip2) -> Self {
         keyring_mock::install().unwrap();
         let clock = set_now_ms_for_test(NOW);
         let dir = tempfile::TempDir::new().unwrap();
@@ -62,7 +62,10 @@ impl Fixture {
             "nonce",
             "account",
         )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
         .build();
+        profile.chain_id = chain;
+        profile.network_passphrase = chain.network_passphrase().to_owned();
         profile.audit_log_path = dir.path().join("audit.jsonl");
         let window = PersistedWindowStore::at_path(dir.path().join("state.window"));
         let lock = WindowStoreLock::acquire_for(window.path(), &profile.policy_window_state_key_id)
@@ -105,7 +108,7 @@ impl Fixture {
             intent_digest: Some(handle.intent().intent_digest()),
             predecessor: None,
             approval_operation: None,
-            chain: Caip2::Mainnet,
+            chain: profile.chain_id,
             consumer: MainnetConsumer::CliPay,
             binding: DomainBinding::Transaction {
                 unsigned_envelope_sha256: [1; 32],
@@ -309,72 +312,86 @@ async fn recovery_two_post_expiry_ledgers_release_only_the_sequence() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    // Due at (max_time + 6) * 1000 = NOW - 4000.
-    let fx = Fixture::new(NOW / 1_000 - 10);
-    let endpoints = Endpoints::new(NOW / 1_000).await;
-    let before = fx.wire();
-    let receipt = fx.receipts.all().unwrap();
-    let report = fx.run(&endpoints).await;
-    // Two hashes, two singleton ledgers, then two unanswered account reads.
-    assert_eq!(
-        report.requests,
-        RecoveryRequests {
-            attempt: 6,
-            shared: 4
-        }
-    );
-    let record = fx.record();
-    let proof = record["attempts"][0]["sequence_released"].clone();
-    assert_eq!(proof["primary_ledger"], 12);
-    assert_eq!(proof["witness_ledger"], 12);
-    assert_eq!(proof["min_close_time_ms"], NOW);
-    assert_eq!(proof["released_at_ms"], NOW);
-    assert!(proof["commit_id"].as_str().is_some());
-    assert_eq!(record["state"], "sent_outcome_unknown");
-    assert_eq!(fx.wire()["holds"], before["holds"]);
-    assert_eq!(fx.wire()["authorizations"], before["authorizations"]);
-    assert_eq!(fx.receipts.all().unwrap(), receipt);
-    let log = std::fs::read_to_string(&fx.profile.audit_log_path).unwrap();
-    assert!(log.contains(proof["commit_id"].as_str().unwrap()));
-    let released: Vec<_> = log
-        .lines()
-        .filter_map(|line| {
-            let entry: stellar_agent_core::audit_log::AuditEntry =
-                serde_json::from_str(line).unwrap();
-            match entry.event_kind {
-                stellar_agent_core::audit_log::schema::EventKind::OperationEvidence {
-                    sequence_released: true,
-                    primary_ledger,
-                    witness_ledger,
-                    min_close_time_ms,
-                    commit_id,
-                    ..
-                } => Some((primary_ledger, witness_ledger, min_close_time_ms, commit_id)),
-                _ => None,
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        // Due at (max_time + 6) * 1000 = NOW - 4000.
+        let fx = Fixture::new(NOW / 1_000 - 10, chain);
+        let endpoints = Endpoints::new(NOW / 1_000).await;
+        if chain == Caip2::Testnet {
+            for endpoint in [&endpoints.primary, &endpoints.oracle] {
+                Mock::given(method("POST"))
+                    .and(body_partial_json(json!({"method":"getNetwork"})))
+                    .respond_with(EchoIdResponder::new(get_network_result(
+                        chain.network_passphrase(),
+                    )))
+                    .with_priority(1)
+                    .mount(endpoint)
+                    .await;
             }
-        })
-        .collect();
-    assert_eq!(
-        released,
-        vec![(
-            Some(12),
-            Some(12),
-            Some(NOW),
-            proof["commit_id"].as_str().unwrap().to_owned()
-        )]
-    );
-    assert!(log.contains("primary_ledger"));
-    assert!(log.contains("oracle_ledger"));
-    assert_eq!(fx.run(&endpoints).await.requests.attempt, 0);
-    assert_eq!(fx.record()["attempts"][0]["sequence_released"], proof);
-    assert_eq!(
-        OperationStatus::new(&fx.window, &fx.profile)
-            .view(&BusinessId::parse("recovery-1").unwrap())
-            .unwrap()
-            .unwrap()
-            .operation_id,
-        fx.id
-    );
+        }
+        let before = fx.wire();
+        let receipt = fx.receipts.all().unwrap();
+        let report = fx.run(&endpoints).await;
+        // Two hashes, two singleton ledgers, then two unanswered account reads.
+        assert_eq!(
+            report.requests,
+            RecoveryRequests {
+                attempt: 6,
+                shared: 4
+            }
+        );
+        let record = fx.record();
+        let proof = record["attempts"][0]["sequence_released"].clone();
+        assert_eq!(proof["primary_ledger"], 12);
+        assert_eq!(proof["witness_ledger"], 12);
+        assert_eq!(proof["min_close_time_ms"], NOW);
+        assert_eq!(proof["released_at_ms"], NOW);
+        assert!(proof["commit_id"].as_str().is_some());
+        assert_eq!(record["state"], "sent_outcome_unknown");
+        assert_eq!(fx.wire()["holds"], before["holds"]);
+        assert_eq!(fx.wire()["authorizations"], before["authorizations"]);
+        assert_eq!(fx.receipts.all().unwrap(), receipt);
+        let log = std::fs::read_to_string(&fx.profile.audit_log_path).unwrap();
+        assert!(log.contains(proof["commit_id"].as_str().unwrap()));
+        let released: Vec<_> = log
+            .lines()
+            .filter_map(|line| {
+                let entry: stellar_agent_core::audit_log::AuditEntry =
+                    serde_json::from_str(line).unwrap();
+                match entry.event_kind {
+                    stellar_agent_core::audit_log::schema::EventKind::OperationEvidence {
+                        sequence_released: true,
+                        primary_ledger,
+                        witness_ledger,
+                        min_close_time_ms,
+                        commit_id,
+                        ..
+                    } => Some((primary_ledger, witness_ledger, min_close_time_ms, commit_id)),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            released,
+            vec![(
+                Some(12),
+                Some(12),
+                Some(NOW),
+                proof["commit_id"].as_str().unwrap().to_owned()
+            )]
+        );
+        assert!(log.contains("primary_ledger"));
+        assert!(log.contains("oracle_ledger"));
+        assert_eq!(fx.run(&endpoints).await.requests.attempt, 0);
+        assert_eq!(fx.record()["attempts"][0]["sequence_released"], proof);
+        assert_eq!(
+            OperationStatus::new(&fx.window, &fx.profile)
+                .view(&BusinessId::parse("recovery-1").unwrap())
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            fx.id
+        );
+    }
 }
 
 #[tokio::test]
@@ -385,7 +402,7 @@ async fn recovery_single_endpoint_refuses() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     for primary_fails in [false, true] {
-        let fx = Fixture::new(NOW / 1_000 - 10);
+        let fx = Fixture::new(NOW / 1_000 - 10, Caip2::Mainnet);
         let endpoints = Endpoints::new(NOW / 1_000).await;
         if primary_fails {
             endpoints.primary_history.store(false, Ordering::SeqCst);
@@ -405,7 +422,7 @@ async fn recovery_two_not_found_without_coverage_keeps_hold() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(NOW / 1_000 + 20);
+    let fx = Fixture::new(NOW / 1_000 + 20, Caip2::Mainnet);
     let endpoints = Endpoints::new(NOW / 1_000).await;
     let before = fx.wire()["holds"].clone();
     fx.run(&endpoints).await;
@@ -428,7 +445,7 @@ async fn recovery_fresh_concurrence_does_not_accumulate_legacy_bounds() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(NOW / 1_000 - 10);
+    let fx = Fixture::new(NOW / 1_000 - 10, Caip2::Mainnet);
     let endpoints = Endpoints::new(NOW / 1_000).await;
     endpoints.oracle_history.store(false, Ordering::SeqCst);
     fx.run(&endpoints).await;
@@ -462,7 +479,7 @@ async fn recovery_receipt_claim_honors_sequence_release() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(NOW / 1_000 - 10);
+    let fx = Fixture::new(NOW / 1_000 - 10, Caip2::Mainnet);
     fx.run(&Endpoints::new(NOW / 1_000).await).await;
     let _lock =
         WindowStoreLock::acquire_for(fx.window.path(), &fx.profile.policy_window_state_key_id)

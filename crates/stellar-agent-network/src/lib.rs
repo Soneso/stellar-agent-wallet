@@ -106,7 +106,6 @@ pub use context::{
     CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
     NetworkContext, Testnet,
 };
-pub(crate) use endpoint_identity::MainnetOracle;
 pub use endpoint_identity::{
     EndpointIdentity, MuxedContractAdmission, ReadOracle, SUPPORTED_PROTOCOL_VERSIONS,
     SigningLedgerObservation,

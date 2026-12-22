@@ -354,25 +354,24 @@ pub fn submission_error_envelope(
     }
 }
 
-/// Builds the oracle client for mainnet outcome recovery, logging a construction refusal.
+/// Builds the oracle client for retained checked recovery, logging a construction refusal.
 ///
-/// Returns `None` off mainnet, when the window store cannot name the chain
-/// scope of `profile`, when the profile configures no oracle, and when the
+/// Returns `None` when the profile is not protected, when no retained obligations require recovery,
+/// when the window cannot be authenticated, when the profile configures no oracle, and when the
 /// oracle client cannot be built. The recovery driver requires checked
-/// evidence from both the primary and the oracle. On testnet the paired
-/// recovery engine does not run and the legacy pass reads no oracle, so an
-/// ordinary target settles on the primary alone, while a target with
-/// protected opening provenance keeps its evidence unavailable: its status is
-/// the cached result or `UNKNOWN`, never an ordinary primary answer.
+/// evidence from both the primary and the oracle. Ordinary Testnet targets
+/// retain primary-only settlement; protected and ambiguous targets require the pair.
 pub fn settlement_oracle(
     window: &PersistedWindowStore,
     profile: &Profile,
     context: &NetworkContext,
 ) -> Option<StellarRpcClient> {
-    let scope = window.chain_scope(profile).ok()?;
-    if !scope.chain().is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return None;
     }
+    crate::policy_state::OperationStatus::new(window, profile)
+        .recovery_requirements(None)
+        .ok()??;
     match context.oracle_client(profile) {
         Ok(oracle) => oracle,
         Err(error) => {
@@ -547,7 +546,7 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 
 /// Runs the bounded dispatch-time reconciliation pass.
 ///
-/// On a mainnet profile the pass first applies the operation store's expiry
+/// When retained obligations require recovery, the pass first applies the operation store's expiry
 /// edges once, through the writer `operations_writer` acquires. A record
 /// past its window ends before any work reads it. A failure there is logged
 /// and the pass continues.
@@ -556,15 +555,14 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 /// returns [`ReconcilePass::Completed`], or [`ReconcilePass::Failed`] on refusal.
 /// Earlier committed work remains committed.
 ///
-/// After a completed legacy stage on mainnet, the recovery stage runs the
+/// After a completed legacy stage, a currently protected profile's selected recovery runs the
 /// bounded recovery driver `recover_outcomes_committed` once,
 /// then repairs the receipt of every retained committed recovery decision
-/// when `receipts` and the writer are available. Idle passes repair too. On
-/// testnet the paired recovery engine does not run, so the pass returns the
-/// legacy stage's result. Accounting obligations drain in
+/// when `receipts` and the writer are available. Idle passes repair too.
+/// Ordinary Testnet keeps the legacy stage's result. Accounting obligations drain in
 /// [`finish_reconciliation`].
 ///
-/// The pass binds no host. On mainnet the caller passes clients whose hosts
+/// The pass binds no host. Protected recovery requires clients whose hosts
 /// the enablement verified in the same process.
 pub async fn reconcile_pass(
     profile: &Profile,
@@ -681,13 +679,12 @@ pub async fn reconcile_legacy_pass_committed(
 /// Runs the dispatch-time pass for an invocation naming `business_id`, with
 /// the stages the shared security selection admits.
 ///
-/// The full pass runs on mainnet when the business id is absent, unparsable
-/// or not stored. An invocation whose business id is already stored replays
+/// Retained protected or ambiguous obligations select the full pass while
+/// the profile is protected and the business id is absent, unparsable or not stored. A stored business id replays
 /// or conflicts before it builds anything, so its pass runs the legacy stage
 /// alone, as [`reconcile_legacy_pass`] does. When the stored-id read fails,
 /// the pass also runs the legacy stage alone and logs the read error once; it
-/// never fails the dispatch. On testnet the paired recovery engine does not
-/// run, so the pass is the legacy stage's. The stored-id read sends no
+/// never fails the dispatch. Ordinary Testnet keeps the legacy stage. The stored-id read sends no
 /// request, so the caller's request order stays as it is.
 #[allow(
     clippy::too_many_arguments,
@@ -751,7 +748,10 @@ async fn reconcile_stages(
         };
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("expire"));
-    let writer = if profile.chain_id.is_mainnet() {
+    let writer = if crate::policy_state::OperationStatus::new(window, profile)
+        .recovery_requirements(None)
+        .is_ok_and(|requirements| requirements.is_some())
+    {
         Some(expire_due_operations(
             profile,
             window,
@@ -975,7 +975,7 @@ pub struct StatusRequest<'a> {
     pub window: &'a PersistedWindowStore,
     /// The primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// The mainnet settlement oracle, when available; the testnet lookup reads none.
+    /// The checked recovery oracle, when available under a protected profile.
     pub oracle: Option<&'a StellarRpcClient>,
     /// Starts one fresh bounded evidence run for this hash's stopped attempt,
     /// before its retry time or after its runs are exhausted. The run resets
@@ -987,7 +987,7 @@ pub struct StatusRequest<'a> {
 /// The chain observation and the records after reconciliation and delivery.
 #[derive(Debug)]
 pub struct StatusOutcome {
-    /// Recovery results for authenticated mainnet classic attempts and
+    /// Recovery results for authenticated protected classic attempts and
     /// detached subjects, and the cached results of a protected testnet
     /// target.
     pub recovery: crate::policy_state::RecoveryReport,
@@ -1221,16 +1221,15 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
 ///
 /// One shared security selection decides the lookup's steps from the
 /// authenticated window. Wallet-owned mainnet hashes use checked recovery
-/// evidence or UNKNOWN without a primary lookup. A testnet hash that selects
-/// an operation or tombstone with protected opening provenance does the
-/// same from its cached results: its paired recovery engine does not run
-/// here, an attempt without a checked decision reports `NeedsEvidence` with
-/// its stored reason, and `retry_recovery` changes nothing. A selected
+/// evidence or UNKNOWN without a primary lookup. Protected or ambiguous
+/// Testnet subjects also use cached results, with checked recovery while the profile is protected. An attempt
+/// without a checked decision reports `NeedsEvidence` with its stored reason.
+/// A selected
 /// tombstone without a checked decision reports UNKNOWN with no recovery
 /// object. Every other hash, ordinary testnet included, retains the primary
 /// lookup, whose answer settles only an ordinary exposure.
 ///
-/// Mainnet recovery and accounting delivery use the caller's audit writer.
+/// Checked recovery and accounting delivery use the caller's audit writer.
 /// After reconciliation, recovery, the drain and receipt repair share one
 /// writer acquisition, made by the first of them that needs it.
 ///
@@ -1259,8 +1258,8 @@ pub async fn transaction_status(
 /// [`transaction_status`], appending the transitions its recovery driver
 /// commits to `committed`, also when a later step refuses the lookup.
 ///
-/// On mainnet the caller passes clients whose hosts the enablement verified
-/// in the same process.
+/// For checked recovery the caller passes clients whose hosts the protected
+/// profile's enablement verified in the same process.
 ///
 /// # Errors
 /// The errors of [`transaction_status`].
@@ -1332,27 +1331,27 @@ async fn status_lookup(
     let receipt = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
+    let envelope_hash = receipt
+        .as_ref()
+        .map(|r| r.envelope_hash.as_str())
+        .or_else(|| held.as_ref().map(|r| r.id.as_str()));
     let selection = settlement_selection(
         profile,
         window,
         Subject::Transaction {
             tx_hash,
-            recorded: receipt.is_some() || held.is_some(),
+            envelope_hash,
         },
     )
     .map_err(StatusFailure::WindowUnreadable)?;
     let wallet_owned = selection.managed;
-    let envelope_hash = receipt
-        .as_ref()
-        .map(|r| r.envelope_hash.as_str())
-        .or_else(|| held.as_ref().map(|r| r.id.as_str()));
     // The caller asked about this transaction by name, so the reservation and
     // the receipt reconcile together with no budget. A submission whose
     // receipt is missing reconciles from its authenticated reservation.
     // On mainnet, and for a testnet exposure the exposure classification
     // keeps, this legacy pass sends no chain request and keeps unexpired
-    // reservations pending. On mainnet the recovery stage below checks
-    // primary and oracle evidence for authenticated classic attempts.
+    // reservations pending. While the profile is protected, the recovery stage
+    // below checks primary and oracle evidence for retained obligations.
     if settle && let Some(envelope_hash) = envelope_hash {
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;
@@ -1393,8 +1392,7 @@ async fn status_lookup(
     };
     let mut sequences = "not run";
     let mut recovery_report = crate::policy_state::RecoveryReport::default();
-    // A protected testnet target reads its cached projection only: its paired
-    // recovery engine does not run, and no primary answer replaces it.
+    // Managed subjects retain the checked projection when recovery cannot proceed.
     if selection.cached
         && status_recovery_enabled()
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
@@ -1663,24 +1661,36 @@ mod tests {
         );
     }
 
-    /// Without `mainnet-write` the full and the legacy dispatch pass both
-    /// hand their expiry edge to the caller's batch.
+    /// Full and legacy passes retain Mainnet and disabled protected Testnet
+    /// expiry edges in both feature builds.
     #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn flow_batches_keep_expiry_edges_without_the_mainnet_feature() {
+    async fn flow_batches_keep_retained_expiry_edges() {
         use crate::operation_entry::tests::{StoreLinked, batch_edges};
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for legacy in [false, true] {
-            let linked = StoreLinked::new();
-            let attempt = linked.begin(&mut CommittedBatch::default()).unwrap();
+        for (testnet, legacy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (fx, handle, audit) = if testnet {
+                let mut fx = testnet_fx("retained-expiry", true);
+                let handle =
+                    crate::policy_state::operations::tests::invalidated_sending(&mut fx, 1);
+                switch(&mut fx, "retained-expiry", false);
+                let audit = Arc::new(Mutex::new(
+                    AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
+                ));
+                (fx, handle, audit)
+            } else {
+                let linked = StoreLinked::new();
+                linked.begin(&mut CommittedBatch::default()).unwrap();
+                (linked.fx, linked.handle, linked.writer)
+            };
             let later = crate::clock::now_ms().unwrap() + 120_001;
-            linked.fx.clock.set(later);
+            fx.clock.set(later);
             let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-            let writer = || Ok(Arc::clone(&linked.writer));
+            let writer = || Ok(Arc::clone(&audit));
             let mut committed = CommittedBatch::default();
-            let fx = &linked.fx;
             let pass = if legacy {
                 reconcile_legacy_pass_committed(
                     &fx.profile,
@@ -1707,7 +1717,7 @@ mod tests {
                 .await
             };
             assert!(
-                if legacy {
+                if legacy || testnet {
                     matches!(pass, ReconcilePass::Completed(_))
                 } else {
                     matches!(pass, ReconcilePass::Recovered { .. })
@@ -1717,11 +1727,11 @@ mod tests {
             assert_eq!(
                 batch_edges(&committed),
                 vec![(
-                    attempt.operation_id,
+                    handle.id(),
                     crate::policy_state::OperationState::NotSent,
-                    Some(attempt.attempt_index)
+                    Some(1)
                 )],
-                "legacy: {legacy}"
+                "testnet: {testnet}, legacy: {legacy}"
             );
         }
     }

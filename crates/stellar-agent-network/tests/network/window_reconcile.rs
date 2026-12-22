@@ -21,7 +21,7 @@
 //!   A queried window can lengthen counting only while exposure remains open.
 //!   Accounting expiry removes exposure from all windows once every affected
 //!   stored horizon has passed; total-budget debits stay charged.
-//! - Untimed exposure stays counted until checked mainnet recovery proves
+//! - Untimed exposure stays counted until checked recovery proves
 //!   inclusion or an operator clears it with `--acknowledge --acknowledge-unbounded`.
 //!   Checked recovery cannot prove its non-inclusion. After checked inclusion,
 //!   confirmed debit or fee records age out of their recorded windows.
@@ -50,6 +50,7 @@ use stellar_agent_core::policy::state_lock::window_lock_path;
 use stellar_agent_core::policy::v1::criteria::state_store::{
     PolicyStateStore, StateKey, WindowEntry, WindowLimit,
 };
+use stellar_agent_core::profile::ProtectionSetting;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, ReleaseEvidence};
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
@@ -84,8 +85,10 @@ fn due_since(now: u64) -> u64 {
     now - RECONCILE_MIN_AGE_MS
 }
 
-fn test_profile(name: &str) -> Profile {
-    let mut p = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+fn test_profile(name: &str, setting: ProtectionSetting) -> Profile {
+    let mut p = Profile::builder_testnet(name, "acct", "n-svc", "n-acct")
+        .protections(setting)
+        .build();
     p.policy_window_state_key_id = KeyringEntryRef::default_policy_window_state_key(name);
     p
 }
@@ -265,7 +268,7 @@ struct Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
-    fixture_for(name, test_profile(name))
+    fixture_for(name, test_profile(name, ProtectionSetting::Standard))
 }
 
 /// A fixture over a mainnet profile, whose legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
@@ -352,64 +355,117 @@ async fn success_report_keeps_the_reservation_and_finalizes_the_receipt() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let now = now_ms();
-    let fx = fixture("reconcile-success");
-    let source = account_id_for_seed([0x11; 32]);
-    let res = reservation(&"a".repeat(64), &source, 7, due_since(now));
-    fx.take_reservation(now, &res, 500);
+    for protected in [false, true] {
+        let name = "reconcile-success";
+        let profile = test_profile(
+            name,
+            if protected {
+                ProtectionSetting::MainnetEquivalent
+            } else {
+                ProtectionSetting::Standard
+            },
+        );
+        let mut fx = fixture_for(name, profile);
+        if protected {
+            use stellar_agent_network::policy_state::{
+                IntentSlot, OpenRequest, OperationKind, OperationRecorder, OperationTool,
+            };
+            let mut audit = stellar_agent_core::audit_log::AuditWriter::open(
+                fx._dir.path().join("audit.jsonl"),
+                None,
+            )
+            .unwrap();
+            OperationRecorder::new(&fx.window, &fx.profile, &mut audit, "protected-origin")
+                .open(&OpenRequest {
+                    business_id: Some(
+                        stellar_agent_network::policy_state::BusinessId::parse("retained").unwrap(),
+                    ),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Canonical {
+                        intent_digest: [1; 32],
+                        intent: json!({"fixture": "retained"}),
+                    },
+                    envelope_xdr: None,
+                    prepared_decision: None,
+                    rule_ttl_ms: None,
+                })
+                .unwrap();
+            fx.profile = test_profile(name, ProtectionSetting::Standard);
+        }
+        let source = account_id_for_seed([0x11; 32]);
+        let res = reservation(&"a".repeat(64), &source, 7, due_since(now));
+        fx.take_reservation(now, &res, 500);
 
-    let counts = MethodCounts::default();
-    let server = MockServer::start().await;
-    mount(
-        &server,
-        "getNetwork",
-        get_network_result(TESTNET_PASSPHRASE),
-        &counts,
-    )
-    .await;
-    mount(
-        &server,
-        "getTransaction",
-        get_transaction("SUCCESS"),
-        &counts,
-    )
-    .await;
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
-
-    let report = fx
-        .window
-        .reconcile_due(
-            &fx.profile,
-            &client,
-            None,
-            Some(&fx.receipts),
-            now,
-            RECONCILE_BUDGET,
+        let counts = MethodCounts::default();
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "getNetwork",
+            get_network_result(TESTNET_PASSPHRASE),
+            &counts,
         )
-        .await
-        .unwrap();
+        .await;
+        mount(
+            &server,
+            "getTransaction",
+            get_transaction("SUCCESS"),
+            &counts,
+        )
+        .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
 
-    assert_eq!(
-        report.confirmed, 1,
-        "a SUCCESS answer is counted as a report: {report:?}"
-    );
-    assert!(
-        report.settled.is_empty(),
-        "endpoint reports owe no authenticated chain fact"
-    );
-    assert!(
-        !fx.window
-            .pending_reservations(&fx.profile)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        fx.window_total(now),
-        (500, 1),
-        "confirmed spend keeps counting against the window"
-    );
-    let receipt = fx.receipts.get(&res.id).unwrap().unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Success);
-    assert_eq!(receipt.ledger, Some(1_500));
+        let report = fx
+            .window
+            .reconcile_due(
+                &fx.profile,
+                &client,
+                None,
+                Some(&fx.receipts),
+                now,
+                RECONCILE_BUDGET,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            report.confirmed,
+            usize::from(!protected),
+            "a SUCCESS answer is counted as a report: {report:?}"
+        );
+        assert!(
+            report.settled.is_empty(),
+            "endpoint reports owe no authenticated chain fact"
+        );
+        assert!(
+            !fx.window
+                .pending_reservations(&fx.profile)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fx.window_total(now),
+            (500, 1),
+            "confirmed spend keeps counting against the window"
+        );
+        let receipt = fx.receipts.get(&res.id).unwrap().unwrap();
+        assert_eq!(
+            receipt.status,
+            if protected {
+                ReceiptStatus::Pending
+            } else {
+                ReceiptStatus::Success
+            }
+        );
+        assert_eq!(receipt.ledger, if protected { None } else { Some(1_500) });
+        assert_eq!(counts.count("getTransaction"), usize::from(!protected));
+        if protected {
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "a primary-only outcome releases no retained protected obligation"
+            );
+        }
+    }
 }
 
 /// A `SUCCESS` answer whose result meta the wallet cannot decode (a
@@ -1258,136 +1314,142 @@ async fn the_automatic_pass_finishes_a_checkpointed_accounting_expiry() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let now = now_ms();
-    let fx = fixture("reconcile-release-checkpoint");
-    let source = account_id_for_seed([0x37; 32]);
-    let mut res = reservation(&"7c".repeat(32), &source, 1, due_since(now));
-    res.max_time = now / 1_000 - 86_401;
-    fx.take_reservation(now, &res, 500);
-    let held = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(window_lock_path(
-            &fx._dir.path().join(format!("{}.window", fx.profile_name)),
-            &fx.profile.policy_window_state_key_id,
-        ))
-        .unwrap();
-    held.try_lock().unwrap();
+    for setting in [
+        ProtectionSetting::Standard,
+        ProtectionSetting::MainnetEquivalent,
+    ] {
+        let name = "reconcile-release-checkpoint";
+        let fx = fixture_for(name, test_profile(name, setting));
+        let source = account_id_for_seed([0x37; 32]);
+        let mut res = reservation(&"7c".repeat(32), &source, 1, due_since(now));
+        res.max_time = now / 1_000 - 86_401;
+        fx.take_reservation(now, &res, 500);
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(window_lock_path(
+                &fx._dir.path().join(format!("{}.window", fx.profile_name)),
+                &fx.profile.policy_window_state_key_id,
+            ))
+            .unwrap();
+        held.try_lock().unwrap();
 
-    let counts = MethodCounts::default();
-    let server = MockServer::start().await;
-    mount(
-        &server,
-        "getTransaction",
-        get_transaction("NOT_FOUND"),
-        &counts,
-    )
-    .await;
-    mount(&server, "getHealth", health(1), &counts).await;
-    mount(&server, "getLedgers", ledgers(now / 1_000, 1), &counts).await;
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
-    assert!(matches!(
-        fx.window
-            .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
-            .await,
-        Err(stellar_agent_network::policy_state::WindowStoreError::WriterLocked)
-    ));
-    let checkpoint = fx.receipts.get(&res.id).unwrap().unwrap();
-    assert_eq!(checkpoint.status, ReceiptStatus::Pending);
-    assert_eq!(checkpoint.release_code, None, "no receipt checkpoint");
-    assert!(
-        fx.window
-            .owed_accounting_expiries(&fx.profile)
-            .unwrap()
-            .is_empty()
-    );
-    drop(held);
-
-    // The horizon has passed on the host clock, so the next pass expires the
-    // accounting without asking the endpoint.
-    counts.calls.lock().unwrap().clear();
-    server.reset().await;
-    mount(
-        &server,
-        "getTransaction",
-        get_transaction("NOT_FOUND"),
-        &counts,
-    )
-    .await;
-    mount(&server, "getHealth", health(1), &counts).await;
-    mount(&server, "getLedgers", ledgers(now / 1_000, 1), &counts).await;
-    mount_send_guard(&server, &counts).await;
-    // The expiry commits even while the receipt writer is busy.
-    let held_receipt = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(fx.receipts.lock_file_path().unwrap())
-        .unwrap();
-    held_receipt.try_lock().unwrap();
-    let report = fx
-        .window
-        .reconcile_due(
-            &fx.profile,
-            &client,
-            None,
-            Some(&fx.receipts),
-            now,
-            RECONCILE_BUDGET,
+        let counts = MethodCounts::default();
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "getTransaction",
+            get_transaction("NOT_FOUND"),
+            &counts,
         )
-        .await
-        .unwrap();
-    assert_eq!(report.examined, 1);
-    assert_eq!(report.released, 1);
-    assert_eq!(report.receipt_write_failed, 1);
-    assert_eq!(report.settled.len(), 1);
-    let decision_id = report.settled[0].decision_id.clone();
-    assert_eq!(fx.receipts.get(&res.id).unwrap().unwrap(), checkpoint);
-    assert!(
-        fx.window
-            .pending_reservations(&fx.profile)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(fx.window_total(now), (0, 0));
-    let owed = fx.window.owed_accounting_expiries(&fx.profile).unwrap();
-    assert_eq!(owed.unacknowledged, vec![decision_id.clone()]);
-    assert_eq!(owed.unprojected, vec![decision_id.clone()]);
-    drop(held_receipt);
+        .await;
+        mount(&server, "getHealth", health(1), &counts).await;
+        mount(&server, "getLedgers", ledgers(now / 1_000, 1), &counts).await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        assert!(matches!(
+            fx.window
+                .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+                .await,
+            Err(stellar_agent_network::policy_state::WindowStoreError::WriterLocked)
+        ));
+        let checkpoint = fx.receipts.get(&res.id).unwrap().unwrap();
+        assert_eq!(checkpoint.status, ReceiptStatus::Pending);
+        assert_eq!(checkpoint.release_code, None, "no receipt checkpoint");
+        assert!(
+            fx.window
+                .owed_accounting_expiries(&fx.profile)
+                .unwrap()
+                .is_empty()
+        );
+        drop(held);
 
-    let projected = stellar_agent_network::policy_state::project_accounting_expiries(
-        &fx.window,
-        &fx.profile,
-        Some(&fx.receipts),
-    )
-    .unwrap();
-    assert_eq!(projected.projected, 1);
-    let rebuilt = fx.receipts.get(&res.id).unwrap().unwrap();
-    assert_eq!(rebuilt.status, ReceiptStatus::Ambiguous);
-    assert_eq!(
-        rebuilt.release_code,
-        Some(ReleaseEvidence::AccountingExpired)
-    );
-    assert_eq!(
-        rebuilt.settlement_decision_id.as_deref(),
-        Some(decision_id.as_str())
-    );
-    assert_eq!(
-        fx.window
-            .owed_accounting_expiries(&fx.profile)
-            .unwrap()
-            .unacknowledged,
-        vec![decision_id],
-        "the audit event stays owed"
-    );
-    assert_eq!(
-        counts.count("getTransaction"),
-        0,
-        "local accounting expiry needs no endpoint evidence"
-    );
-    assert_eq!(report.rpc_calls, counts.calls.lock().unwrap().len());
-    assert_eq!(report.rpc_calls, 0);
-    assert_eq!(counts.count("sendTransaction"), 0);
+        // The horizon has passed on the host clock, so the next pass expires the
+        // accounting without asking the endpoint.
+        counts.calls.lock().unwrap().clear();
+        server.reset().await;
+        mount(
+            &server,
+            "getTransaction",
+            get_transaction("NOT_FOUND"),
+            &counts,
+        )
+        .await;
+        mount(&server, "getHealth", health(1), &counts).await;
+        mount(&server, "getLedgers", ledgers(now / 1_000, 1), &counts).await;
+        mount_send_guard(&server, &counts).await;
+        // The expiry commits even while the receipt writer is busy.
+        let held_receipt = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(fx.receipts.lock_file_path().unwrap())
+            .unwrap();
+        held_receipt.try_lock().unwrap();
+        let report = fx
+            .window
+            .reconcile_due(
+                &fx.profile,
+                &client,
+                None,
+                Some(&fx.receipts),
+                now,
+                RECONCILE_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.examined, 1);
+        assert_eq!(report.released, 1);
+        assert_eq!(report.receipt_write_failed, 1);
+        assert_eq!(report.settled.len(), 1);
+        let decision_id = report.settled[0].decision_id.clone();
+        assert_eq!(fx.receipts.get(&res.id).unwrap().unwrap(), checkpoint);
+        assert!(
+            fx.window
+                .pending_reservations(&fx.profile)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fx.window_total(now), (0, 0));
+        let owed = fx.window.owed_accounting_expiries(&fx.profile).unwrap();
+        assert_eq!(owed.unacknowledged, vec![decision_id.clone()]);
+        assert_eq!(owed.unprojected, vec![decision_id.clone()]);
+        drop(held_receipt);
+
+        let projected = stellar_agent_network::policy_state::project_accounting_expiries(
+            &fx.window,
+            &fx.profile,
+            Some(&fx.receipts),
+        )
+        .unwrap();
+        assert_eq!(projected.projected, 1);
+        let rebuilt = fx.receipts.get(&res.id).unwrap().unwrap();
+        assert_eq!(rebuilt.status, ReceiptStatus::Ambiguous);
+        assert_eq!(
+            rebuilt.release_code,
+            Some(ReleaseEvidence::AccountingExpired)
+        );
+        assert_eq!(
+            rebuilt.settlement_decision_id.as_deref(),
+            Some(decision_id.as_str())
+        );
+        assert_eq!(
+            fx.window
+                .owed_accounting_expiries(&fx.profile)
+                .unwrap()
+                .unacknowledged,
+            vec![decision_id],
+            "the audit event stays owed"
+        );
+        assert_eq!(
+            counts.count("getTransaction"),
+            0,
+            "local accounting expiry needs no endpoint evidence"
+        );
+        assert_eq!(report.rpc_calls, counts.calls.lock().unwrap().len());
+        assert_eq!(report.rpc_calls, 0);
+        assert_eq!(counts.count("sendTransaction"), 0);
+    }
 }
 
 /// Release evidence a receipt recorded does not release a reservation whose
@@ -3195,39 +3257,49 @@ async fn a_mainnet_success_answer_is_not_read_by_legacy_reconciliation() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let now = now_ms();
-    let fx = mainnet_fixture("reconcile-mainnet-oracle-success");
-    let source = account_id_for_seed([0x41; 32]);
-    let res = reservation(&"b1".repeat(32), &source, 7, due_since(now));
-    fx.take_reservation(now, &res, 500);
+    for testnet in [false, true] {
+        let name = "reconcile-mainnet-oracle-success";
+        let fx = if testnet {
+            fixture_for(
+                name,
+                test_profile(name, ProtectionSetting::MainnetEquivalent),
+            )
+        } else {
+            mainnet_fixture(name)
+        };
+        let source = account_id_for_seed([0x41; 32]);
+        let res = reservation(&"b1".repeat(32), &source, 7, due_since(now));
+        fx.take_reservation(now, &res, 500);
 
-    let endpoints = Endpoints::start().await;
-    endpoints
-        .primary_answers("getTransaction", get_transaction_failed())
-        .await;
-    endpoints
-        .oracle_answers("getTransaction", get_transaction("SUCCESS"))
-        .await;
-    let (primary, oracle) = endpoints.clients();
+        let endpoints = Endpoints::start().await;
+        endpoints
+            .primary_answers("getTransaction", get_transaction_failed())
+            .await;
+        endpoints
+            .oracle_answers("getTransaction", get_transaction("SUCCESS"))
+            .await;
+        let (primary, oracle) = endpoints.clients();
 
-    let report = fx
-        .window
-        .reconcile_due(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            now,
-            RECONCILE_BUDGET,
-        )
-        .await
-        .unwrap();
+        let report = fx
+            .window
+            .reconcile_due(
+                &fx.profile,
+                &primary,
+                Some(&oracle),
+                Some(&fx.receipts),
+                now,
+                RECONCILE_BUDGET,
+            )
+            .await
+            .unwrap();
 
-    assert_no_legacy_settlement(&report, &endpoints).await;
-    assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
-    assert_eq!(
-        fx.receipts.get(&res.id).unwrap().unwrap().status,
-        ReceiptStatus::Pending
-    );
+        assert_no_legacy_settlement(&report, &endpoints).await;
+        assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
+        assert_eq!(
+            fx.receipts.get(&res.id).unwrap().unwrap().status,
+            ReceiptStatus::Pending
+        );
+    }
 }
 
 /// The oracle's own `FAILED`, behind the primary's, retains the reservation:

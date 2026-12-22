@@ -29,10 +29,11 @@
 //! clears with `--acknowledge --acknowledge-unbounded`. No step sends the
 //! transaction again.
 //!
-//! For a managed mainnet attempt, `recovery` carries the same typed results
-//! as `stellar-agent tx status`. `retry_recovery`, default false, starts one
-//! new bounded evidence run for a stopped mainnet attempt and resets its run
-//! count to one. It never resubmits and authorizes no successor.
+//! As in `stellar-agent tx status`, `recovery` reports managed mainnet and
+//! protected testnet attempts and includes `subject` for retained transactions
+//! without an operation on either network. `retry_recovery`, default false,
+//! starts one new bounded evidence run for a stopped mainnet attempt and
+//! resets its run count to one. It never resubmits and authorizes no successor.
 //!
 //! On mainnet the lookup reconciles, recovers and releases only when the
 //! startup mainnet write context has a verified policy, enablement record,
@@ -142,17 +143,18 @@ impl WalletServer {
                        endpoint answer resolves it. A time-bounded hold still ends at its \
                        accounting horizon; otherwise only the operator's tx receipt clear \
                        resolves it, with --acknowledge-unbounded as well for an untimed hold. \
-                       For a managed mainnet attempt, recovery carries each attempt's typed \
-                       result (Included, NeverApplicable or NeedsEvidence), retry class, \
-                       earliest_retry_ms and next_action. retry_recovery (default false) starts \
-                       one new bounded evidence run for a stopped attempt, also before its retry \
-                       time or after RetriesExhausted; it never resubmits and authorizes no \
-                       successor. \
+                       For managed mainnet and protected testnet attempts, recovery carries \
+                       each attempt's typed result (Included, NeverApplicable or NeedsEvidence), \
+                       retry class, earliest_retry_ms and next_action. retry_recovery (default \
+                       false) starts one new bounded evidence run for a stopped mainnet \
+                       attempt, also before its retry time or after RetriesExhausted; it \
+                       never resubmits and authorizes no successor. \
                        Select by tx_hash, business_id, or both naming one operation; neither \
                        gives validation.usage_error. On either network an unknown business_id \
-                       gives operation.unknown, and operation carries the stored state, \
-                       attempts, last transition, hold and result, or null for an unrecorded \
-                       hash. A business_id without an exposed hash reads no network. A testnet \
+                       gives operation.unknown, operation carries the stored state, attempts, \
+                       last transition, hold and result (null for an unrecorded hash), and \
+                       recovery.subject identifies retained transactions without an operation. \
+                       A business_id without an exposed hash reads no network. A testnet \
                        operation that opened with mainnet-equivalent protections answers from \
                        its cached results with no primary lookup; its settlement here is \
                        deferred. \
