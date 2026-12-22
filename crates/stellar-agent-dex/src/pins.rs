@@ -70,8 +70,8 @@ pub const SOROSWAP_ROUTER_WASM_HASH_TESTNET: [u8; 32] =
 
 /// Soroswap router WASM hash on pubnet.
 ///
-/// All-zeros `TBD` sentinel: `verify_soroswap_router_wasm` refuses any pubnet
-/// swap with [`DexPinError::PinNotSet`] until this is set to the on-chain
+/// All-zeros `TBD` sentinel: `verify_soroswap_router_wasm` refuses pubnet
+/// with [`DexPinError::PinNotSet`] until this is set to the on-chain
 /// verified hash.  Pubnet verification requires a mainnet RPC call; the
 /// on-chain acceptance test targets testnet.
 const SOROSWAP_ROUTER_WASM_HASH_PUBNET: [u8; 32] = [0u8; 32];
@@ -293,9 +293,9 @@ pub fn pinned_router_for_network(network: &str) -> Result<(&'static str, [u8; 32
 /// Accepts the same identifiers as [`pinned_router_for_network`].  The passphrase
 /// values are the canonical constants from `stellar-agent-core`.
 ///
-/// SAC canonicalisation derives contract ids from the network PASSPHRASE, so the
-/// preview path uses this to map its CAIP-2 chain id to the passphrase when no
-/// submit-context passphrase is supplied.
+/// SAC canonicalisation derives contract ids from the network PASSPHRASE. The
+/// adapter calls this function to map its CAIP-2 chain id to the passphrase when
+/// the context supplies none.
 ///
 /// # Errors
 ///

@@ -118,7 +118,7 @@ pub(super) fn encode_vault_withdraw_args(
 ///
 /// Returns [`VaultScValError::InvalidAddress`] if `strkey` is not a valid
 /// `C`-prefixed contract strkey.
-fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
+pub(super) fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
     let sc_addr =
         contract_strkey_to_sc_address(strkey).map_err(|e| VaultScValError::InvalidAddress {
             reason: format!("{e}"),

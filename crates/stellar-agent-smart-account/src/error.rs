@@ -23,6 +23,7 @@ use thiserror::Error;
 use stellar_agent_core::audit_log::schema::{ContractKind, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::SignerSetView;
 pub use stellar_agent_core::error::AuthMismatchReason;
+use stellar_agent_core::error::DefiAdapterError;
 use stellar_agent_core::observability::RedactedStrkey;
 
 /// Storage key or instance shape that prevents establishing immutability.
@@ -3156,6 +3157,53 @@ impl SaError {
     }
 }
 
+/// Converts a `submit_signed_invoke` failure into the error of the DeFi adapters.
+///
+/// A submission whose outcome is unknown keeps its own wire code and its
+/// identifiers, so the caller reconciles a transaction hash instead of
+/// rebuilding and re-submitting. A policy refusal keeps the criterion's own
+/// code, so the caller reads a refused cap rather than an endpoint failure.
+/// A mainnet refusal keeps the canonical `network.mainnet_write_forbidden`
+/// code. Total-budget epoch, intent, and ledger witness refusals keep their
+/// own wire codes, and no transaction was sent. Every other failure becomes
+/// [`DefiAdapterError::Network`], which means that nothing moved.
+impl From<&SaError> for DefiAdapterError {
+    fn from(error: &SaError) -> Self {
+        match error {
+            SaError::MainnetWriteForbidden => Self::MainnetWriteForbidden,
+            SaError::PolicyDenied { reason } => Self::PolicyDenied {
+                reason: reason.clone(),
+            },
+            SaError::SubmissionUnresolved {
+                kind,
+                message,
+                tx_hash,
+                envelope_hash,
+                timeout_seconds,
+            } => Self::SubmissionUnresolved {
+                wire_code: kind.wire_code(),
+                message: message.clone(),
+                tx_hash: tx_hash.clone(),
+                envelope_hash: envelope_hash.clone(),
+                timeout_seconds: *timeout_seconds,
+            },
+            refusal @ (SaError::TotalEpochUnavailable { .. }
+            | SaError::TotalEpochStale
+            | SaError::TotalEpochRetired
+            | SaError::IntentRecordUnavailable { .. }
+            | SaError::IntentBindingMismatch { .. }
+            | SaError::LedgerWitnessUnavailable { .. }
+            | SaError::LedgerWitnessMismatch { .. }) => Self::SigningRefusal {
+                wire_code: refusal.wire_code(),
+                message: refusal.to_string(),
+            },
+            other => Self::Network {
+                reason: format!("submit_signed_invoke failed: {other}"),
+            },
+        }
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -3175,6 +3223,106 @@ mod tests {
     use stellar_agent_core::audit_log::verify::VerifyError;
 
     use super::*;
+
+    /// Every class a failed submission reaches the DeFi surface under: an
+    /// unknown outcome keeps its code and identifiers, a decision of the wallet
+    /// keeps its code, and everything else moved nothing.
+    #[test]
+    fn a_failed_submission_keeps_its_class_on_the_defi_surface() {
+        for (kind, timeout) in [
+            (SubmissionUnresolvedKind::Timeout, Some(60)),
+            (SubmissionUnresolvedKind::AlreadySubmitted, None),
+            (SubmissionUnresolvedKind::HashMismatch, None),
+            (SubmissionUnresolvedKind::RecordUnavailable, None),
+        ] {
+            let mapped = DefiAdapterError::from(&SaError::SubmissionUnresolved {
+                kind,
+                message: "outcome unknown".to_owned(),
+                tx_hash: Some("ab".repeat(32)),
+                envelope_hash: Some("cd".repeat(32)),
+                timeout_seconds: timeout,
+            });
+            assert!(
+                matches!(&mapped, DefiAdapterError::SubmissionUnresolved {
+                    wire_code, message, tx_hash: Some(tx), envelope_hash: Some(envelope),
+                    timeout_seconds,
+                } if *wire_code == kind.wire_code()
+                    && message == "outcome unknown"
+                    && *tx == "ab".repeat(32)
+                    && *envelope == "cd".repeat(32)
+                    && *timeout_seconds == timeout),
+                "{mapped:?}"
+            );
+        }
+
+        for (error, code) in [
+            (
+                SaError::IntentBindingMismatch { field: "signers" },
+                "submission.intent_binding_mismatch",
+            ),
+            (
+                SaError::IntentRecordUnavailable {
+                    class: "missing_recorder",
+                },
+                "submission.intent_record_unavailable",
+            ),
+            (
+                SaError::LedgerWitnessUnavailable { reason: "fixed" },
+                "smart_account.ledger_witness_unavailable",
+            ),
+            (
+                SaError::LedgerWitnessMismatch { reason: "fixed" },
+                "simulation.divergence.ledger_skew",
+            ),
+            (
+                SaError::TotalEpochUnavailable {
+                    detail: "missing state".to_owned(),
+                },
+                "policy.total_epoch_unavailable",
+            ),
+            (SaError::TotalEpochStale, "policy.total_epoch_stale"),
+            (SaError::TotalEpochRetired, "policy.total_epoch_retired"),
+        ] {
+            let mapped = DefiAdapterError::from(&error);
+            assert!(
+                matches!(&mapped, DefiAdapterError::SigningRefusal { wire_code, message }
+                    if *wire_code == code && *message == error.to_string()),
+                "{mapped:?}"
+            );
+        }
+
+        let mapped = DefiAdapterError::from(&SaError::PolicyDenied {
+            reason: Box::new(
+                stellar_agent_core::policy::DenyReason::PerPeriodCapExceeded {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                    attempted_stroops: 600,
+                    period_used_stroops: 600,
+                },
+            ),
+        });
+        assert!(
+            matches!(&mapped, DefiAdapterError::PolicyDenied { reason }
+                if reason.wire_code() == "policy.deny.per_period_cap_exceeded"),
+            "{mapped:?}"
+        );
+        let mapped = DefiAdapterError::from(&SaError::MainnetWriteForbidden);
+        assert!(
+            matches!(mapped, DefiAdapterError::MainnetWriteForbidden),
+            "{mapped:?}"
+        );
+        let mapped = DefiAdapterError::from(&SaError::DeploymentFailed {
+            phase: "submit",
+            redacted_reason: "endpoint refused the bytes".to_owned(),
+        });
+        assert!(
+            matches!(&mapped, DefiAdapterError::Network { reason }
+                if reason.starts_with("submit_signed_invoke failed: ")
+                    && reason.contains("endpoint refused the bytes")),
+            "{mapped:?}"
+        );
+    }
 
     #[test]
     fn core_webauthn_errors_preserve_wire_code_and_message() {
