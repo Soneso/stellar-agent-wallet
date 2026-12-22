@@ -64,35 +64,39 @@ fn audit_verify_bare_filename_uses_current_directory() -> Result<(), Box<dyn std
     let home = dir.path();
     std::fs::write(home.join("default.jsonl"), [])?;
 
-    let verify = |name: &str| -> std::process::Output {
-        stellar_agent_test_support::cli_child::cli_command(exe, home)
-            .expect("isolated executable and marked sandbox")
-            .current_dir(home)
-            .args(["audit", "verify"])
-            .arg(name)
-            .output()
-            .expect("verify child runs")
+    let verify = |name: &str| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(
+            stellar_agent_test_support::cli_child::cli_command(exe, home)?
+                .current_dir(home)
+                .args(["audit", "verify"])
+                .arg(name)
+                .output()?,
+        )
     };
 
-    let bare = verify("default.jsonl");
+    let bare = verify("default.jsonl")?;
     assert_eq!(bare.status.code(), Some(0), "{bare:?}");
     let env: JsonValue = serde_json::from_slice(&bare.stdout)?;
     assert_eq!(env["ok"], true, "{env:?}");
-    let entries = env["data"]["entries_verified"].as_u64().unwrap();
+    let entries = env["data"]["entries_verified"]
+        .as_u64()
+        .ok_or("entries_verified missing")?;
 
-    let dot_slash = verify("./default.jsonl");
+    let dot_slash = verify("./default.jsonl")?;
     assert_eq!(dot_slash.status.code(), Some(0), "{dot_slash:?}");
     let env: JsonValue = serde_json::from_slice(&dot_slash.stdout)?;
     assert_eq!(env["ok"], true, "{env:?}");
     assert_eq!(
-        env["data"]["entries_verified"].as_u64().unwrap(),
+        env["data"]["entries_verified"]
+            .as_u64()
+            .ok_or("entries_verified missing")?,
         entries,
         "{env:?}"
     );
 
     // A missing bare log reaches audit.log_not_found and creates nothing.
     std::fs::remove_file(home.join("default.jsonl"))?;
-    let missing = verify("default.jsonl");
+    let missing = verify("default.jsonl")?;
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
     let env: JsonValue = serde_json::from_slice(&missing.stdout)?;
     assert_eq!(env["error"]["code"], "audit.log_not_found", "{env:?}");
