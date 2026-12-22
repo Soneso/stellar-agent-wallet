@@ -368,11 +368,13 @@ mod tests {
         reason = "test fixtures use concise assertions"
     )]
 
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use stellar_agent_network::signing::{SoftwareSigningKey, envelope_signing::attach_signature};
+    use stellar_agent_test_support::signed_envelope::{
+        MPP_SERVER_SEED, MPP_TX_HASH as HASH, mpp_server_envelope,
+    };
     use stellar_xdr::{
-        DecoratedSignature, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
-        ReadXdr, ScBytes, ScMap, ScVec, SequenceNumber, Signature as XdrSignature, SignatureHint,
+        FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt, ReadXdr, ScBytes,
+        ScMap, ScVec,
     };
     use tempfile::TempDir;
 
@@ -383,7 +385,6 @@ mod tests {
     };
 
     const NOW: i64 = 1_700_000_000;
-    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     #[derive(Clone)]
     struct StaticRpc(TransactionObservation);
@@ -446,46 +447,16 @@ mod tests {
         let CredentialOutput::Http { authorization } = credential else {
             panic!("fixture must be HTTP")
         };
-        let bytes = URL_SAFE_NO_PAD
-            .decode(authorization.strip_prefix("Payment ").expect("scheme"))
-            .expect("credential base64");
-        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("credential JSON");
-        let transaction = value["payload"]["transaction"]
-            .as_str()
-            .expect("transaction");
-        let envelope = TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
-            .expect("transaction XDR");
-        (
-            directory,
-            state,
-            preview.authorization_id,
-            sign_as_observed(envelope),
+        let signed = attach_signature(
+            &mpp_server_envelope(&authorization),
+            &SoftwareSigningKey::new_from_bytes(MPP_SERVER_SEED),
+            TESTNET_PASSPHRASE,
         )
-    }
-
-    fn sign_as_observed(mut envelope: TransactionEnvelope) -> TransactionEnvelope {
-        let TransactionEnvelope::Tx(inner) = &mut envelope else {
-            panic!("fixture must be v1")
-        };
-        let signing_key = SigningKey::from_bytes(&[3; 32]);
-        let public_key = signing_key.verifying_key().to_bytes();
-        inner.tx.source_account = MuxedAccount::Ed25519(Uint256(public_key));
-        inner.tx.seq_num = SequenceNumber(2);
-        let payload = TransactionSignaturePayload {
-            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
-            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(inner.tx.clone()),
-        }
-        .to_xdr(Limits::none())
-        .expect("signature payload");
-        let digest: [u8; 32] = Sha256::digest(payload).into();
-        let signature = signing_key.sign(&digest).to_bytes();
-        inner.signatures = vec![DecoratedSignature {
-            hint: SignatureHint(public_key[28..].try_into().expect("signature hint")),
-            signature: XdrSignature(signature.to_vec().try_into().expect("signature bytes")),
-        }]
-        .try_into()
-        .expect("bounded signatures");
-        envelope
+        .await
+        .expect("server signature");
+        let envelope =
+            TransactionEnvelope::from_xdr_base64(signed, Limits::none()).expect("transaction XDR");
+        (directory, state, preview.authorization_id, envelope)
     }
 
     fn observation(status: TransactionStatus, envelope: TransactionEnvelope) -> StaticRpc {

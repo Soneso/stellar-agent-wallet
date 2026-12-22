@@ -41,7 +41,7 @@ bash .github/scripts/test-publish-crates-check.sh
 | `credential` | HTTP `Payment` or native MCP credential encoding. |
 | `state` | Authorization fingerprint, record invariants, lifecycle graph. |
 | `store` | Per-profile HMAC file, locking, atomic replace, replay lookup, and retention. |
-| `service` | Shared CLI/MCP prepare, approval, commit, and delivery gates. |
+| `service` | Shared CLI/MCP prepare, approval, commit, and delivery gates; policy-window booking and the charge, receipt, and settlement audit rows. |
 | `receipt` | Strict trusted-host receipt parsing and digesting. |
 | `reconcile` | Final RPC lookup and independent direct/fee-bump envelope and signature verification. |
 | `error` | Stable, redacted error codes for the CLI and MCP adapters. |

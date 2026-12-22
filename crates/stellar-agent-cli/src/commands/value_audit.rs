@@ -3,7 +3,7 @@
 //! Acquisition, refusal mapping, and strict row delivery live in
 //! [`stellar_agent_network::audit_acquisition`]. Every helper here except
 //! [`write_row_logged`] delegates directly to that owner so the CLI, MCP
-//! server, and MPP store share one wire mapping and refusal order.
+//! server, and MPP store and service share one wire mapping and refusal order.
 //!
 //! Value verbs (pay, claim, create-account, trustline, trade) write their
 //! hash-chained, HMAC-signed `ValueActionPending` row through the submission

@@ -3,7 +3,8 @@
 //! Acquisition, refusal mapping, and strict row delivery live in
 //! [`stellar_agent_network::audit_acquisition`]. Every helper here except
 //! [`emit_value_audit_row_with_writer`] delegates directly to that owner so the
-//! MCP server, CLI, and MPP store share one wire mapping and refusal order.
+//! MCP server, CLI, and MPP store and service share one wire mapping and
+//! refusal order.
 //!
 //! Value verbs (pay, create_account, claim, trustline, the DeFi adapters, and
 //! the opaque sep43 submit) write their hash-chained, HMAC-signed
@@ -15,10 +16,11 @@
 //! the tool result or exit path.
 //!
 //! The MPP commit writes its authorization row through
-//! [`emit_value_audit_row_strict`] before the credential is released. The x402
-//! transmit gate writes its row through [`emit_anchored_value_audit_row_strict`]
-//! before the signed authorization leaves the wallet, with a current tip anchor
-//! required before and after the row. A failure in either withholds it.
+//! [`stellar_agent_mpp::service::commit_with_audit`] before the credential is
+//! released. The x402 transmit gate writes its row through
+//! [`emit_anchored_value_audit_row_strict`] before the signed authorization
+//! leaves the wallet, with a current tip anchor required before and after the
+//! row. A failure in either withholds it.
 //!
 //! The legs carried in a row are the SAME `ValueEffects` the policy gate sized
 //! (single-derivation invariant); this module only serializes what the caller
@@ -41,7 +43,8 @@
 //! reads the approval and before it loads the signing key, so the consent row
 //! is in the log before the key is touched. `stellar_mpp_charge_commit` makes
 //! that acquisition after `verify_pending_approval`, and its delivery gate
-//! writes through [`emit_value_audit_row_strict`].
+//! writes through [`audit_acquisition::write_strict`] inside
+//! [`stellar_agent_mpp::service::commit_with_audit`].
 
 use std::sync::{Arc, Mutex};
 

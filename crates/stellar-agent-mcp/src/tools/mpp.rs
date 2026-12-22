@@ -1,18 +1,13 @@
 //! Testnet-only sponsored MPP charge tools.
 
-use std::sync::{Arc, Mutex};
-
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Content},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
     approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
-    audit_log::{AuditEntry, PolicyDecision, ValueLegRecord},
-    error::WalletError,
     policy::{Decision, v1::ValueClass},
     profile::caip2::TESTNET_PASSPHRASE,
 };
@@ -20,9 +15,11 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_mpp::{
     ApprovalDisposition, AuthorizationRecord, ChallengeInput, MppAuthorizationStore, MppError,
     MppErrorCode, ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
-    authorization_status, commit_authorization, mpp_value_effects, parse_receipt,
-    persist_prepared_authorization, prepare_sponsored, reconcile_transaction, select_and_validate,
-    service::{accounting_error, unix_secs_to_ms},
+    authorization_status, mpp_value_effects, parse_receipt, persist_prepared_authorization,
+    prepare_sponsored, reconcile_transaction, select_and_validate,
+    service::{
+        CommitError, commit_with_audit, unix_secs_to_ms, write_receipt_row, write_settlement_row,
+    },
     verify_pending_approval,
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
@@ -30,13 +27,10 @@ use stellar_agent_nonce::Nonce;
 
 use crate::{
     server::WalletServer,
-    tools::{
-        common::{
-            DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-            commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key,
-            policy_denial_error_result,
-        },
-        value_audit::emit_value_audit_row_strict,
+    tools::common::{
+        DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
+        commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key,
+        policy_denial_error_result,
     },
 };
 
@@ -407,20 +401,7 @@ impl WalletServer {
             Some(descriptor) => descriptor,
             None => return Ok(mpp_state_error()),
         };
-        let profile = self.profile.clone();
-        let engine = self.policy_engine.clone();
-        let accounting_profile_name = profile_name.clone();
-        let audit_profile = self.profile.clone();
-        let audit_profile_name = profile_name.clone();
-        let withheld_audit_profile = self.profile.clone();
-        let withheld_audit_profile_name = profile_name.clone();
-        let audit_binding = self.audit_binding;
-        // Policy and audit refusals retain their wallet code while the MPP
-        // service withholds the credential at its accounting or delivery gate.
-        let wallet_refusal: Arc<Mutex<Option<WalletError>>> = Arc::new(Mutex::new(None));
-        let delivery_refusal = Arc::clone(&wallet_refusal);
-        let accounting_refusal = Arc::clone(&wallet_refusal);
-        let credential = commit_authorization(
+        match commit_with_audit(
             &state,
             approval_store.as_ref(),
             approval_key.as_deref(),
@@ -430,92 +411,22 @@ impl WalletServer {
             self.context.network_passphrase(),
             &signer,
             &rpc,
-            move |_record, _prepared, exact_effects| {
-                stellar_agent_network::policy_state::record_authorized_window_state(
-                    engine.as_ref(),
-                    &descriptor,
-                    &profile,
-                    &accounting_profile_name,
-                    &ValueClass::Value(exact_effects.clone()),
-                )
-                .map_err(|error| accounting_error(error, &accounting_refusal))
-            },
-            move |authorized| {
-                let legs = authorized
-                    .value_effects
-                    .legs()
-                    .iter()
-                    .map(ValueLegRecord::from)
-                    .collect();
-                let id_hash = hex::encode(Sha256::digest(
-                    authorized.record.authorization_id().as_bytes(),
-                ));
-                let entry = AuditEntry::new_mpp_charge_authorized(
-                    "stellar_mpp_charge_commit",
-                    "stellar:testnet",
-                    id_hash,
-                    hex::encode(authorized.record.fingerprint()),
-                    legs,
-                    stellar_agent_core::observability::RedactedStrkey::from_full(authorized.payer),
-                    authorized.record.approval_nonce().is_some(),
-                    PolicyDecision::Allow,
-                    uuid::Uuid::new_v4().to_string(),
-                );
-                emit_value_audit_row_strict(
-                    &audit_profile,
-                    &audit_profile_name,
-                    audit_binding,
-                    entry,
-                )
-                .map_err(|error| {
-                    if let Ok(mut slot) = delivery_refusal.lock() {
-                        *slot = Some(error);
-                    }
-                    MppError::state_unavailable()
-                })
-            },
-            move |withheld| {
-                let entry = AuditEntry::new_mpp_authorization_withheld(
-                    hex::encode(Sha256::digest(
-                        withheld.record.authorization_id().as_bytes(),
-                    )),
-                    hex::encode(withheld.record.fingerprint()),
-                    withheld.failure_stage,
-                    withheld.key_access_began,
-                    withheld.policy_budget_consumed,
-                    uuid::Uuid::new_v4().to_string(),
-                );
-                // The primary error is what the caller sees; a withheld row that
-                // cannot be written is logged and does not replace it.
-                if let Err(error) = emit_value_audit_row_strict(
-                    &withheld_audit_profile,
-                    &withheld_audit_profile_name,
-                    audit_binding,
-                    entry,
-                ) {
-                    tracing::error!(
-                        event_kind = "mpp_authorization_withheld",
-                        failure_stage = withheld.failure_stage,
-                        code = %error.code(),
-                        error = %error,
-                        "mpp: the withheld-authorization audit row was not written"
-                    );
-                }
-            },
+            self.policy_engine.as_ref(),
+            &descriptor,
+            &self.profile,
+            &profile_name,
+            self.audit_binding,
         )
-        .await;
-        match credential {
+        .await
+        {
             Ok(credential) => Ok(success(json!({
                 "authorization_id": args.authorization_id,
                 "credential": credential,
             }))),
-            Err(error) => match wallet_refusal.lock().ok().and_then(|mut slot| slot.take()) {
-                Some(wallet_error) => Ok(crate::tools::submission_record::submission_error_result(
-                    &wallet_error,
-                    "",
-                )),
-                None => Ok(mpp_error_result(&error)),
-            },
+            Err(CommitError::Wallet(wallet_error)) => Ok(
+                crate::tools::submission_record::submission_error_result(&wallet_error, ""),
+            ),
+            Err(CommitError::Mpp(error)) => Ok(mpp_error_result(&error)),
         }
     }
 
@@ -561,21 +472,14 @@ impl WalletServer {
             Ok(record) => record,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let source = match args.receipt {
-            ReceiptInput::Http { .. } => "http",
-            ReceiptInput::Mcp { .. } => "mcp",
-        };
-        let entry = AuditEntry::new_mpp_receipt_observed(
-            hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-            hex::encode(receipt.digest()),
-            stellar_agent_network::redact_tx_hash(receipt.reference()),
-            source,
-            receipt.status(),
-            uuid::Uuid::new_v4().to_string(),
-        );
-        if let Err(error) =
-            emit_value_audit_row_strict(&self.profile, &profile_name, self.audit_binding, entry)
-        {
+        if let Err(error) = write_receipt_row(
+            &self.profile,
+            &profile_name,
+            self.audit_binding,
+            &args.authorization_id,
+            &receipt,
+            &args.receipt,
+        ) {
             return Ok(business_error_result(error.code(), error.message()));
         }
         Ok(success(json!({
@@ -636,15 +540,8 @@ impl WalletServer {
             Ok(result) => result,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let entry = AuditEntry::new_mpp_settlement_reconciled(
-            hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-            result.transaction_reference_redacted.clone(),
-            result.ledger,
-            result.outcome.clone(),
-            uuid::Uuid::new_v4().to_string(),
-        );
         if let Err(error) =
-            emit_value_audit_row_strict(&self.profile, &profile_name, self.audit_binding, entry)
+            write_settlement_row(&self.profile, &profile_name, self.audit_binding, &result)
         {
             return Ok(business_error_result(error.code(), error.message()));
         }
@@ -800,6 +697,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
+    use sha2::{Digest as _, Sha256};
     use stellar_agent_core::{policy::ToolValueKind, profile::schema::Profile};
     use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
