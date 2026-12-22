@@ -5,8 +5,8 @@
 //! helpers here build the canonical intent of a classic request and the record
 //! slot that binds it, look the record up and open it, and render the answer a
 //! retry of a retained operation receives. Standard testnet echoes supplied
-//! ids. Behind the protected testnet write latch, the classic MCP tools and
-//! both x402 payment tools also retain operations on testnet.
+//! ids. Behind the protected testnet write latch, CLI `pay`, the classic MCP
+//! tools and both x402 payment tools also retain operations on testnet.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ mod approval_reuse;
 pub use approval_reuse::{
     ApprovalAttempt, ApprovalProducer, ApprovalWinnerError, ProducerWait, validate_approval_winner,
 };
-mod preparation;
+pub mod preparation;
 pub(crate) use preparation::intent_for_consent;
 pub use preparation::{
     Preparation, approval_producer_lock, lookup_canonical, preparation_intent,

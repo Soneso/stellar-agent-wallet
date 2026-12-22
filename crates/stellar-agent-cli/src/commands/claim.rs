@@ -180,7 +180,8 @@ use crate::common::network::{
     mainnet_mode_refusal, network_context_for_command, submit_timeout,
 };
 use crate::common::profile_access::{
-    ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
+    ProfileOrigin, init_keyring_for_origin, injected_profile_load,
+    load_profile_or_synthesize_testnet_with,
 };
 use crate::common::render::{
     WithPreview, exit_code_after_output, sanitize_for_table, with_preview_detail, write_envelope,
@@ -695,8 +696,8 @@ where
     {
         return ClaimOutcome::failed(Envelope::<()>::err(&e));
     }
-    if let Err(envelope) = init_keyring_for_origin(resolved, origin, init_keyring) {
-        return ClaimOutcome::failed(envelope);
+    if let Err(error) = init_keyring_for_origin(resolved, origin, init_keyring) {
+        return ClaimOutcome::failed(Envelope::err(&error));
     }
     let gate =
         match evaluate_staged_claim_policy(None, context, unsigned_xdr, profile, &resolved.name)
@@ -764,8 +765,8 @@ where
     {
         return ClaimOutcome::failed(Envelope::<()>::err(&e));
     }
-    if let Err(envelope) = init_keyring_for_origin(resolved, origin, init_keyring) {
-        return ClaimOutcome::failed(envelope);
+    if let Err(error) = init_keyring_for_origin(resolved, origin, init_keyring) {
+        return ClaimOutcome::failed(Envelope::err(&error));
     }
 
     // Establish which network `--rpc-url` actually serves before anything
@@ -892,57 +893,6 @@ where
         ),
         Err(e) => ClaimOutcome::failed(Envelope::<()>::err(&e)),
     }
-}
-
-/// Attempts to initialise the platform keyring store, whatever the policy
-/// engine, and decides by the profile's origin whether a failure is fatal.
-///
-/// The attempt is unconditional, not gated on `profile.policy.engine`. The
-/// stages calling this helper (`--sign-only`, `--submit-only`, the full
-/// pipeline) next run the policy loader (which checks enrolled-owner state
-/// even under `Noop`) and an origin-aware audit pre-flight that reads the
-/// profile's audit chain-root HMAC key from the platform keyring regardless of
-/// the policy engine.
-///
-/// The outcome of a failed initialisation attempt is origin-aware:
-/// [`ProfileOrigin::Persisted`] treats it as fatal, because an operator who
-/// authored a profile file is expected to have a working platform keyring for
-/// both the fail-closed audit pre-flight and the keyring-backed owner-key read.
-/// [`ProfileOrigin::Synthesized`] (the zero-config quickstart, with no profile
-/// file and no keyring ceremony the operator opted into) logs a
-/// `tracing::warn!` and continues: the origin-aware audit pre-flight run next
-/// already tolerates the SAME acquisition failure for a synthesized profile
-/// (see [`stellar_agent_network::audit_acquisition::for_origin`]),
-/// so a host with no platform keyring store (e.g. a container without a
-/// Secret Service) never blocks the documented no-setup quickstart.
-///
-/// # Errors
-///
-/// Returns the refusal envelope when initialization fails for a persisted
-/// profile.
-fn init_keyring_for_origin<InitKeyring>(
-    resolved: &ResolvedProfileName,
-    origin: ProfileOrigin,
-    init_keyring: InitKeyring,
-) -> Result<(), Envelope<()>>
-where
-    InitKeyring: Fn() -> Result<(), WalletError>,
-{
-    if let Err(e) = init_keyring() {
-        match origin {
-            ProfileOrigin::Persisted => return Err(Envelope::<()>::err(&e)),
-            ProfileOrigin::Synthesized => {
-                tracing::warn!(
-                    profile = %resolved.name,
-                    error = %e,
-                    "platform keyring store unavailable for the synthesized zero-config \
-                     profile; continuing warn-only — the audit pre-flight below already \
-                     tolerates this for a synthesized profile"
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Gates a staged (`--sign-only` / `--submit-only`) envelope before it is
@@ -1160,9 +1110,8 @@ async fn witness_staged_claim(
 /// Pure post-decode dispatch for the staged `claim` gate: no network or
 /// keyring access, so it is exercised directly by tests with a hand-built
 /// [`PolicyEngineV1`](stellar_agent_core::policy::v1::PolicyEngineV1) and a
-/// real (or absent) decode outcome. See `pay::dispatch_staged_pay_gate` for
-/// the full mechanism description; `claim` supplies `identity_view: None`
-/// unconditionally (no destination concept).
+/// real (or absent) decode outcome. Unlike `pay::dispatch_pay_gate`, this
+/// gate always passes `identity_view: None` because a claim has no destination.
 ///
 /// # Errors
 ///
@@ -1221,8 +1170,8 @@ where
     // profile. A failed attempt is fatal for a persisted profile and warn-only
     // for the synthesized zero-config profile, matching the audit pre-flight's
     // fail-open posture for that origin.
-    if let Err(envelope) = init_keyring_for_origin(resolved, origin, init_keyring) {
-        return ClaimOutcome::failed(envelope);
+    if let Err(error) = init_keyring_for_origin(resolved, origin, init_keyring) {
+        return ClaimOutcome::failed(Envelope::err(&error));
     }
 
     // The balance id and the source need no request, so they are checked
@@ -3561,9 +3510,9 @@ pub(crate) mod tests {
             }))
         });
         match result {
-            Err(envelope) => assert_eq!(
-                envelope.error.as_ref().map(|e| e.code.as_str()),
-                Some("auth.keyring_not_found"),
+            Err(error) => assert_eq!(
+                error.code(),
+                "auth.keyring_not_found",
                 "a persisted profile must refuse with the keyring error when the platform \
                  keyring store cannot be initialised"
             ),
@@ -5815,9 +5764,11 @@ pub(crate) mod tests {
         #[test]
         #[serial_test::serial]
         fn cli_claim_concurrent_different_digest_keeps_business_id_conflict() {
-            use crate::common::business_entry::{ClassicStart, bind_envelope, classic_start};
             use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
             use stellar_agent_network::fees::ClassicFeeChoice;
+            use stellar_agent_network::operation_entry::preparation::{
+                ClassicStart, bind_envelope, classic_start,
+            };
             use stellar_agent_network::operation_entry::{
                 IdentityFacts, IntentBaseFacts, classic_intent, intent_envelope,
             };
@@ -5905,7 +5856,7 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(store.path()).unwrap(), before);
             assert!(matches!(
                 winner,
-                crate::common::business_entry::BoundEnvelope::Sign(_)
+                stellar_agent_network::operation_entry::preparation::BoundEnvelope::Sign(_)
             ));
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
@@ -6317,7 +6268,8 @@ pub(crate) mod tests {
             use stellar_agent_network::policy_state::{
                 BusinessId, OperationRecorder, PersistedWindowStore,
             };
-            let calls = crate::common::business_entry::BIND_CALLS.with(Arc::clone);
+            let calls =
+                stellar_agent_network::operation_entry::preparation::BIND_CALLS.with(Arc::clone);
             let before = calls.load(Ordering::SeqCst);
             let observations = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&observations);
@@ -6418,7 +6370,7 @@ pub(crate) mod tests {
                 );
                 assert!(observed.is_empty());
                 assert_eq!(
-                    crate::common::business_entry::BIND_CALLS
+                    stellar_agent_network::operation_entry::preparation::BIND_CALLS
                         .with(|calls| calls.load(Ordering::SeqCst)),
                     before
                 );

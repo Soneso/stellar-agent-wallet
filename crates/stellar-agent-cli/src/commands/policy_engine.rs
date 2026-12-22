@@ -50,21 +50,19 @@ use std::sync::Arc;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{WalletError, WalletStateError};
 use stellar_agent_core::mainnet::decision::{
-    EvaluationScope, MainnetDecision, MainnetEvaluationRequest, MainnetRefusal, evaluate_mainnet,
+    EvaluationScope, MainnetEvaluationRequest, MainnetRefusal, evaluate_mainnet,
 };
 use stellar_agent_core::policy::v1::{
     AccountIdentityView, AccountReservesView, CounterpartyCacheView, PolicyEngineV1,
 };
-use stellar_agent_core::policy::{
-    Decision, McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind, policy_now_ms,
-};
+use stellar_agent_core::policy::{Decision, PolicyEngine, ToolValueKind, policy_now_ms};
 use stellar_agent_core::wallet::WalletLifecycleError;
 // `OWNER_KEY_SERVICE_PREFIX` and the strip that inverts it are owned by
 // `stellar-agent-core`, beside `KeyringEntryRef::default_owner_key`, which is
 // the only writer of the coordinate. Both binaries import them, so the
 // construction and its inverse cannot drift apart.
 use stellar_agent_core::mainnet::enablement::EnablementRecord;
-use stellar_agent_core::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
+use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
     OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
@@ -74,9 +72,7 @@ use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_pol
 use stellar_agent_network::policy_engine::{
     BuiltPolicyEngine, PolicyEngineBuildError, ProfileSelection, build_policy_engine,
 };
-use stellar_agent_network::policy_state::{
-    ClassicFloorRequest, FloorSource, read_classic_floor, refuse_uncovered_floor,
-};
+use stellar_agent_network::policy_state::{FloorSource, refuse_uncovered_floor};
 use stellar_agent_network::{
     CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot, MainnetWriteContext,
 };
@@ -100,6 +96,12 @@ impl EngineLoadError {
         } else {
             self.code
         }
+    }
+}
+
+impl From<EngineLoadError> for Envelope<()> {
+    fn from(error: EngineLoadError) -> Self {
+        Self::err_raw(error.code, error.message)
     }
 }
 
@@ -149,10 +151,9 @@ pub(super) fn build_v1_policy_engine(
     load_policy_engine(verb, kind, profile, requested_profile_name).map(|loaded| loaded.engine)
 }
 
-pub(super) struct LoadedPolicyEngine {
-    pub(super) engine: Arc<dyn PolicyEngine>,
-    pub(super) v1: Option<Arc<PolicyEngineV1>>,
-}
+pub(super) use stellar_agent_network::policy_view::{
+    LoadedPolicyEngine, tool_descriptor, with_total_fee,
+};
 
 /// Classifies build error codes shared across policy-engine loaders,
 /// returning `fallback` for all other variants.
@@ -426,17 +427,9 @@ fn build_error_message(
     }
 }
 
-/// The engine, the verified signed policy and the installation's enablement
-/// a protected write is evaluated and authorized under.
-pub(crate) struct MainnetPolicy {
-    /// The verified signed policy, which has a `[protections]` or
-    /// `[mainnet]` table.
-    pub(crate) verified: VerifiedPolicy,
-    /// The verified policy's `[protections]` or `[mainnet]` table.
-    pub(super) body: MainnetBody,
-    /// The enablement bound to the verified policy and the explicit selection.
-    pub(crate) enablement: EnablementRecord,
-}
+pub(crate) use stellar_agent_network::policy_view::{
+    MainnetEvaluation, MainnetPolicy, MainnetVerdict,
+};
 
 /// Loads the verified V1 policy of the context's stored profile, with the
 /// installation's enablement bound to the operator's explicit selection.
@@ -693,21 +686,6 @@ fn mainnet_policy_from(
 /// The wire code of a refused mainnet write.
 const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 
-/// Returns `args` with `"total_fee_stroops"` set to `fee` as a JSON number.
-///
-/// The full-mode argument maps, and those of `pay --build-only` and
-/// `claim --build-only`, carry the unsigned envelope's total fee, the value
-/// `minimum_reserve` adds to the debit. The decoder of a staged
-/// envelope writes the same key with the same type.
-#[must_use]
-pub(super) fn with_total_fee(
-    mut args: serde_json::Map<String, serde_json::Value>,
-    fee: u32,
-) -> serde_json::Value {
-    args.insert("total_fee_stroops".to_owned(), serde_json::Value::from(fee));
-    serde_json::Value::Object(args)
-}
-
 /// The total fee of an unsigned version 1 transaction envelope, `tx.fee`.
 ///
 /// # Errors
@@ -741,43 +719,6 @@ pub(super) fn envelope_total_fee(
 ///
 /// [`check_classic_fee_cap_signed`]: stellar_agent_network::fees::check_classic_fee_cap_signed
 pub(crate) use stellar_agent_network::fees::effective_classic_fee_cap;
-
-/// A mainnet policy verdict: the decisions a mainnet write proceeds under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MainnetVerdict {
-    /// The policy allows the write without a confirmation ceremony.
-    Allow,
-    /// The policy requires approval; the confirmation lives `ttl_ms`.
-    RequireApproval {
-        /// The approval lifetime the evaluated rule permits, in milliseconds.
-        ttl_ms: u64,
-    },
-}
-
-impl MainnetVerdict {
-    /// The policy decision the submission's audit rows carry.
-    ///
-    /// The arms are those of the MCP server's dispatch outcome: an allow
-    /// records `Allow`, an approval requirement records `RequireApproval`.
-    #[must_use]
-    pub(crate) fn audit_decision(self) -> stellar_agent_core::audit_log::PolicyDecision {
-        match self {
-            Self::Allow => stellar_agent_core::audit_log::PolicyDecision::Allow,
-            Self::RequireApproval { .. } => {
-                stellar_agent_core::audit_log::PolicyDecision::RequireApproval
-            }
-        }
-    }
-}
-
-/// What a mainnet policy evaluation decided and sized.
-pub(crate) struct MainnetEvaluation {
-    /// The decision the write proceeds under.
-    pub(crate) verdict: MainnetVerdict,
-    /// The provenance-bearing decision; its value effects are the
-    /// recorder's legs.
-    pub(crate) decision: MainnetDecision,
-}
 
 /// Evaluates operator policy for a mainnet write, with the inputs of
 /// [`evaluate_value_moving_policy`].
@@ -871,45 +812,9 @@ pub(super) async fn mainnet_floor_source(
     mainnet_floor_source_requesting(context, client, policy, tool_name, source, &[]).await
 }
 
-pub(super) struct FloorRequest<'a> {
-    pub(super) client: &'a stellar_agent_network::StellarRpcClient,
-    pub(super) profile: &'a Profile,
-    pub(super) profile_name: &'a str,
-    pub(super) chain_id: &'a str,
-    pub(super) tool_name: &'static str,
-    pub(super) source: &'a str,
-    pub(super) trustline_assets: &'a [stellar_agent_network::Asset],
-}
-
 #[cfg(test)]
 #[path = "../../../stellar-agent-network/tests/support/classic_floor_cases.rs"]
 mod classic_floor_cases;
-
-async fn read_floor_source(
-    engine: &PolicyEngineV1,
-    request: FloorRequest<'_>,
-) -> Result<Option<FloorSource>, WalletError> {
-    let tool = tool_descriptor(
-        request.tool_name,
-        ToolValueKind::MovesValue,
-        request.chain_id,
-    );
-    let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
-        request.profile_name,
-    );
-    read_classic_floor(ClassicFloorRequest {
-        client: request.client,
-        source: request.source,
-        trustline_assets: request.trustline_assets,
-        store: &store,
-        profile: request.profile,
-        engine,
-        tools: &[tool],
-        deadline: stellar_agent_network::operational::readiness_deadline(),
-    })
-    .await
-    .map_err(WalletError::from)
-}
 
 pub(super) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
     crate::commands::submission_record::policy_denial_envelope(err, verb)
@@ -940,15 +845,9 @@ pub(super) async fn classic_floor_source(
     .await
 }
 
-pub(super) async fn classic_floor_source_requesting(
-    engine: Option<&PolicyEngineV1>,
-    request: FloorRequest<'_>,
-) -> Result<Option<FloorSource>, WalletError> {
-    let Some(engine) = engine else {
-        return Ok(None);
-    };
-    read_floor_source(engine, request).await
-}
+pub(super) use stellar_agent_network::policy_state::{
+    FloorRequest, read_floor_source as classic_floor_source_requesting,
+};
 
 /// [`mainnet_floor_source`] whose account read also requests the trustlines
 /// of `trustline_assets`.
@@ -964,8 +863,8 @@ pub(super) async fn mainnet_floor_source_requesting(
     source: &str,
     trustline_assets: &[stellar_agent_network::Asset],
 ) -> Result<Option<FloorSource>, WalletError> {
-    read_floor_source(
-        &policy.engine(),
+    classic_floor_source_requesting(
+        Some(&policy.engine()),
         FloorRequest {
             client,
             profile: context.profile(),
@@ -997,24 +896,6 @@ fn unexpected_decision() -> Envelope<()> {
         "policy.unexpected_decision",
         "unexpected policy decision; operation refused (fail-closed)",
     )
-}
-
-/// The descriptor of a CLI tool gated or accounted on `chain_id`.
-pub(super) fn tool_descriptor(
-    tool_name: &'static str,
-    value_kind: ToolValueKind,
-    chain_id: &str,
-) -> ToolDescriptor {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
-    tool_descriptor
 }
 
 /// Resolves the operator's owner **PUBLIC** key, as stored, for
@@ -1104,26 +985,8 @@ fn args_object<const N: usize>(
         .collect()
 }
 
-/// Builds the `stellar_pay` policy args the dispatch gate derives the value
-/// descriptor from.
-///
-/// Single source of truth shared by the `pay` verb call site and its parity
-/// tests, byte-identical to the `stellar_pay` MCP twin's dispatch args: the
-/// resolved amount as a decimal stroop string, the raw (unreformatted)
-/// caller-supplied asset string (`derive_value_class` normalises it), and the
-/// destination.
-#[must_use]
-pub(crate) fn pay_policy_args(
-    amount_stroops: i64,
-    asset_raw: &str,
-    destination: &str,
-) -> serde_json::Map<String, serde_json::Value> {
-    args_object([
-        ("amount_stroops", amount_stroops.to_string().into()),
-        ("asset", asset_raw.into()),
-        ("destination", destination.into()),
-    ])
-}
+#[cfg(test)]
+pub(crate) use stellar_agent_network::policy_view::pay_policy_args;
 
 /// Builds the `stellar_create_account` policy args for sponsored `create`.
 ///
@@ -1209,7 +1072,7 @@ fn evaluation_to_result(
 /// Evaluates operator policy for `pay`, `claim`, sponsored `accounts create`,
 /// and `trustline` through [`PolicyEngine::evaluate_full`].
 ///
-/// Constructs the [`ToolDescriptor`] from `tool_name`, `value_kind`, and
+/// Constructs the [`stellar_agent_core::policy::ToolDescriptor`] from `tool_name`, `value_kind`, and
 /// `chain_id`, then evaluates `policy_args` against `profile`.
 /// On [`Decision::Allow`], returns `Ok(value_effects)` with the value descriptor
 /// derived from `policy_args`. A value-moving allow carries `Some`; a
@@ -1279,7 +1142,7 @@ pub(super) fn evaluate_value_moving_policy(
 /// descriptor, matching the MCP DeFi tools'
 /// `WalletServer::dispatch_gate_with_value` mechanism.
 ///
-/// Constructs the same [`ToolDescriptor`] shape as
+/// Constructs the same [`stellar_agent_core::policy::ToolDescriptor`] shape as
 /// [`evaluate_value_moving_policy`], with `ToolValueKind::MovesValue` and the
 /// selected `chain_id`. Evaluates through [`PolicyEngine::evaluate_with_value_full`]
 /// using the caller-supplied `value_class`. The CLI derives this descriptor
@@ -1340,7 +1203,7 @@ pub(super) fn evaluate_value_moving_policy_with_value(
 /// `--submit-only` XDR the decoder does not recognise).
 ///
 /// Mirrors the MCP `stellar_sep43_sign_transaction` / `stellar_sep43_sign_auth_entry`
-/// opaque-signing posture exactly: builds a [`ToolDescriptor`] with
+/// opaque-signing posture exactly: builds a [`stellar_agent_core::policy::ToolDescriptor`] with
 /// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue`, because
 /// [`PolicyEngineV1`]'s population guard debug-asserts a `MovesValue`
 /// descriptor always carries a resolved [`stellar_agent_core::policy::v1::ValueClass::Value`],
@@ -1749,7 +1612,7 @@ mod tests {
     // `engine_derives_descriptor_and_denies_over_cap_pay`), rather than through
     // `build_v1_policy_engine`'s keyring/file-backed loader. The `policy_args`
     // literals below MUST stay byte-for-byte in sync with the shapes built by
-    // `crate::commands::pay::evaluate_pay_policy`,
+    // `stellar_agent_network::policy_view::pay_policy_args`,
     // `crate::commands::claim::evaluate_claim_policy`, and
     // `crate::commands::accounts::create::evaluate_create_policy` — that
     // identity is exactly what proves the CLI verb gates like its MCP twin.
@@ -1996,7 +1859,6 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_pay", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        // Mirrors `crate::commands::pay::evaluate_pay_policy`'s policy_args shape.
         let policy_args =
             serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
@@ -4304,9 +4166,9 @@ decision = "allow"
     #[test]
     fn classic_floor_adapters_delegate_to_one_observed_owner() {
         let body = stellar_agent_test_support::source_order::function_body(
-            "policy_engine.rs",
-            include_str!("policy_engine.rs"),
-            "async fn read_floor_source(",
+            "accounting.rs",
+            include_str!("../../../stellar-agent-network/src/policy_state/accounting.rs"),
+            "pub async fn read_floor_source(",
         );
         assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
         assert!(!body.contains("floor_rule_matches("));
@@ -4538,8 +4400,8 @@ decision = "allow"
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let f = Fixture::new("covered").await;
-        let floor = read_floor_source(
-            &f.engine,
+        let floor = classic_floor_source_requesting(
+            Some(&f.engine),
             FloorRequest {
                 client: &f.client,
                 profile: &f.profile,

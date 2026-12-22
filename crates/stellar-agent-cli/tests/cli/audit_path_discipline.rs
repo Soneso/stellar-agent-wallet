@@ -776,17 +776,13 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
 
     for (file, policy_calls, preflight_calls, sign_calls, witness_calls) in [
         (
-            "commands/pay.rs",
-            &[
-                "evaluate_pay_policy(",
-                "evaluate_staged_pay_policy(",
-                "evaluate_mainnet_policy(",
-            ][..],
+            "../../stellar-agent-network/src/payment.rs",
+            &["evaluate(", ".supplied("][..],
             &["audit_acquisition::for_origin("][..],
             &[
-                "sign_envelope(",
-                "submit_envelope(",
-                "authorize_and_submit(",
+                "attach_signature(",
+                "submit_transaction_and_wait(",
+                "execute(",
             ][..],
             &[][..],
         ),
@@ -822,6 +818,17 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
     ] {
         let source = std::fs::read_to_string(src.join(file)).expect("read source");
         let production = production_half(&source);
+        if file == "../../stellar-agent-network/src/payment.rs" {
+            let staged = stellar_agent_test_support::source_order::function_body(
+                file,
+                production,
+                "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
+            );
+            assert!(
+                staged.contains(".supplied("),
+                "Sign and Submit must check the supplied envelope"
+            );
+        }
         let policies = call_indices(production, policy_calls);
         let preflights = call_indices(production, preflight_calls);
         let signs = call_indices(production, sign_calls);
@@ -892,9 +899,9 @@ fn the_tx_verbs_acquire_the_audit_writer_by_profile_origin() {
             .expect("read source")
             .replace("\r\n", "\n")
     };
-    let delivery = read("commands/submission_record.rs");
+    let delivery = read("../../stellar-agent-network/src/submission_flow.rs");
     let delivery_writer = delivery
-        .split("pub(crate) fn accounting_audit_writer(")
+        .split("pub fn accounting_audit_writer(")
         .nth(1)
         .and_then(|body| body.split("\n}\n").next())
         .expect("the accounting delivery writer");

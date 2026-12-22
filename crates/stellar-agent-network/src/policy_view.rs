@@ -14,12 +14,128 @@
 //! returns that error for an absent reserve view only after its provisional
 //! evaluation and value-classification checks allow evaluation to reach the lookup.
 
+use std::sync::Arc;
 use stellar_agent_core::policy::v1::asset_equivalence::assets_equivalent;
 use stellar_agent_core::policy::v1::{
     AccountIdentityView, AccountReserveLookupError, AccountReservesView,
 };
+use stellar_agent_core::policy::{
+    McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind, v1::PolicyEngineV1,
+};
 
 use crate::{AccountView, AssetView};
+use stellar_agent_core::mainnet::{
+    decision::MainnetDecision,
+    enablement::EnablementRecord,
+    verified_policy::{MainnetBody, VerifiedPolicy},
+};
+
+/// The engine, the verified signed policy and the installation's enablement
+/// a protected write is evaluated and authorized under.
+pub struct MainnetPolicy {
+    /// The verified signed policy, which has a `[protections]` or
+    /// `[mainnet]` table.
+    pub verified: VerifiedPolicy,
+    /// The verified policy's `[protections]` or `[mainnet]` table.
+    pub body: MainnetBody,
+    /// The enablement bound to the verified policy and the explicit selection.
+    pub enablement: EnablementRecord,
+}
+
+/// The decisions under which a protected write proceeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetVerdict {
+    /// The policy allows the write without a confirmation ceremony.
+    Allow,
+    /// The policy requires approval; the confirmation lives `ttl_ms`.
+    RequireApproval {
+        /// The approval lifetime the evaluated rule permits, in milliseconds.
+        ttl_ms: u64,
+    },
+}
+
+impl MainnetVerdict {
+    /// The policy decision the submission's audit rows carry.
+    ///
+    /// The arms are those of the MCP server's dispatch outcome: an allow
+    /// records `Allow`, an approval requirement records `RequireApproval`.
+    #[must_use]
+    pub fn audit_decision(self) -> stellar_agent_core::audit_log::PolicyDecision {
+        match self {
+            Self::Allow => stellar_agent_core::audit_log::PolicyDecision::Allow,
+            Self::RequireApproval { .. } => {
+                stellar_agent_core::audit_log::PolicyDecision::RequireApproval
+            }
+        }
+    }
+}
+
+/// What a protected policy evaluation decided and sized.
+pub struct MainnetEvaluation {
+    /// The decision the write proceeds under.
+    pub verdict: MainnetVerdict,
+    /// The provenance-bearing decision; its value effects are the
+    /// recorder's legs.
+    pub decision: MainnetDecision,
+}
+
+/// A hydrated evaluator and its V1 rule view when present.
+pub struct LoadedPolicyEngine {
+    /// Evaluator for the selected policy.
+    pub engine: Arc<dyn PolicyEngine>,
+    /// The same engine for floor and digest checks.
+    pub v1: Option<Arc<PolicyEngineV1>>,
+}
+
+/// The descriptor of a CLI tool gated or accounted on `chain_id`.
+pub fn tool_descriptor(
+    tool_name: &'static str,
+    value_kind: ToolValueKind,
+    chain_id: &str,
+) -> ToolDescriptor {
+    let reg = McpToolRegistration {
+        name: tool_name,
+        destructive_hint: true,
+        read_only_hint: false,
+        chain_id_required: true,
+        value_kind,
+    };
+    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
+    tool_descriptor.chain_id = chain_id.to_owned();
+    tool_descriptor
+}
+
+/// Returns `args` with `"total_fee_stroops"` set to `fee` as a JSON number.
+///
+/// The full-mode argument maps, and those of `pay --build-only` and
+/// `claim --build-only`, carry the unsigned envelope's total fee, the value
+/// `minimum_reserve` adds to the debit. The decoder of a staged
+/// envelope writes the same key with the same type.
+#[must_use]
+pub fn with_total_fee(
+    mut args: serde_json::Map<String, serde_json::Value>,
+    fee: u32,
+) -> serde_json::Value {
+    args.insert("total_fee_stroops".to_owned(), serde_json::Value::from(fee));
+    serde_json::Value::Object(args)
+}
+
+/// Uses the original asset spelling, complete destination and resolved base units.
+#[must_use]
+pub fn pay_policy_args(
+    amount_stroops: i64,
+    asset_raw: &str,
+    destination: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([
+        (
+            "amount_stroops".to_owned(),
+            amount_stroops.to_string().into(),
+        ),
+        ("asset".to_owned(), asset_raw.into()),
+        ("destination".to_owned(), destination.into()),
+    ])
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AccountViewAdapter

@@ -216,10 +216,10 @@ entry refusal with the prerequisite named. Resolver refusal uses
 keyring initializes.
 Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Standard testnet is unaffected.
 
-CLI messages distinguish the withheld result:
+For `network.mainnet_authorization_refused`, the CLI identifies the stage that refused the write.
 
-- Signature: `the mainnet write was refused; the signature was withheld and nothing was sent`.
-- Submission: `the mainnet write was refused; the submission was refused after signing and nothing was sent`.
+- At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
+- At the submission stage, it reports `the protected write was refused; the submission was refused after signing and nothing was sent`.
 
 Other signature-stage errors append `The signature was withheld and nothing was sent.`
 Other post-signing errors retain their own outcome semantics. A signer can run
@@ -258,7 +258,7 @@ Authorized signing and submission independently check sealed authorization.
 
 `stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. After applicable structural, build, and endpoint refusals, every halted verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the reconciled profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
-Read-only commands, `pay --build-only` on standard testnet, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`, and refuses the staged `pay` modes with that code before it.
+Read-only commands, `pay --build-only` on standard testnet, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. On protected testnet (`protections = "mainnet-equivalent"`), the listed verbs that sign or submit refuse after the halt check with `profile.protected_writes_unavailable`. Staged `pay` refuses **before the halt check** on either protected profile. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`.
 
 ## Endpoint identity before the first read
 

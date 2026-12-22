@@ -209,10 +209,10 @@ instead identifies its prerequisite.
 
 The core and classic MCP message is
 `the mainnet write was refused before submission; nothing was sent`.
-CLI messages distinguish these boundaries:
+For `network.mainnet_authorization_refused`, the CLI identifies the stage that refused the write.
 
-- Signature: `the mainnet write was refused; the signature was withheld and nothing was sent`.
-- Submission: `the mainnet write was refused; the submission was refused after signing and nothing was sent`.
+- At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
+- At the submission stage, it reports `the protected write was refused; the submission was refused after signing and nothing was sent`.
 
 Other signature-stage errors append `The signature was withheld and nothing was sent.`
 Other post-signing errors retain their outcome semantics. A signer can run

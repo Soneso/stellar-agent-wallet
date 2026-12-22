@@ -1,7 +1,18 @@
 //! Staged preparation of lasting classic intent.
 
 use super::*;
+use crate::{
+    CheckedChain, CheckedWriteContext,
+    cross_check::ClassicInputs,
+    fees::{classic_fee_source, default_classic_fee},
+    policy_state::OperationTool,
+    policy_view::MainnetVerdict,
+    submission_flow::accounting_audit_writer,
+};
 use stellar_agent_core::audit_log::PolicyDecision;
+use stellar_agent_core::{
+    cross_check::ThresholdSet, error::FeeSource, profile::loader::ProfileOrigin,
+};
 
 /// Serializes inbox orphan cleanup and durable record opening across producers.
 /// The guard precedes the inbox, audit writer and window locks. Consent paths
@@ -353,4 +364,409 @@ pub(crate) fn intent_for_consent(
         return Err(invalid());
     }
     Ok(Some(intent))
+}
+
+/// The verb's inputs to [`super::rebuild_canonical`] besides the stored intent.
+pub struct RebuildInputs<'a> {
+    /// The caller's fee choice.
+    pub fee_choice: ClassicFeeChoice,
+    /// The fee per operation a profile-default choice gives.
+    pub default_fee_per_op_stroops: u32,
+    /// Where `default_fee_per_op_stroops` comes from, which the rebuild's
+    /// fee-cap refusal names.
+    pub default_fee_source: FeeSource,
+    /// The oracle observations of the operation; the rebuild's fresh source
+    /// read replaces their source observation.
+    pub witness_inputs: ClassicInputs,
+    /// The cross-check thresholds.
+    pub thresholds: &'a ThresholdSet<'a>,
+}
+
+/// The business id a protected value run enters with, which it requires.
+///
+/// # Errors
+///
+/// `validation.business_id_required` without an id and
+/// `validation.business_id_invalid` for a malformed one.
+pub fn mainnet_business_id(raw: Option<&str>) -> Result<BusinessId, WalletError> {
+    BusinessId::parse(raw.unwrap_or_default())
+}
+
+/// A classic protected run under its business id.
+#[derive(Debug)]
+pub struct ClassicOperation {
+    business_id: BusinessId,
+    base: StagedBase,
+    resume: Option<OperationHandle>,
+}
+
+impl ClassicOperation {
+    /// Only envelope records keep their transaction for the witness and signing.
+    pub fn stored_envelope(&self) -> Option<&str> {
+        self.resume
+            .as_ref()
+            .filter(|handle| handle.intent().kind() == SlotKind::Envelope)
+            .and_then(OperationHandle::envelope_xdr)
+    }
+
+    /// The fee and its source for policy and the cap before confirmation.
+    /// Each classic verb builds one operation, so the total is also the per-op fee.
+    ///
+    /// # Errors
+    /// Returns a decode error if the selected envelope has no usable fee.
+    pub fn selected_fee(
+        &self,
+        built: &str,
+        profile: &Profile,
+    ) -> Result<(u32, FeeSource), WalletError> {
+        let (envelope, source) = match self.stored_envelope() {
+            Some(stored) => (stored, FeeSource::Envelope),
+            None => (
+                built,
+                classic_fee_source(self.base.fee_choice, default_classic_fee(profile).1),
+            ),
+        };
+        Ok((envelope_facts(envelope)?.total_fee_stroops, source))
+    }
+}
+
+/// What a classic protected run binds under its record.
+pub struct Staging<'a> {
+    /// The verified policy the intent names.
+    pub policy: &'a VerifiedPolicy,
+    /// The operation's tool.
+    pub tool: OperationTool,
+    /// The operation's kind.
+    pub kind: OperationKind,
+    /// The envelope the run just built from its fresh reads.
+    pub built: &'a str,
+    /// The intent payload of the request.
+    pub payload: IntentPayload,
+    /// The policy's verdict on the candidate envelope.
+    pub verdict: MainnetVerdict,
+}
+
+/// The envelopes a classic protected run continues with under its record.
+#[derive(Debug)]
+pub struct Signing {
+    handle: OperationHandle,
+    built: String,
+    fee_per_op_stroops: u32,
+}
+
+impl Signing {
+    /// The operation record the run signs under.
+    pub fn handle(&self) -> &OperationHandle {
+        &self.handle
+    }
+
+    /// The record's stored envelope: the confirmation's challenge, and the
+    /// envelope an envelope record signs.
+    pub fn stored(&self) -> &str {
+        self.handle.envelope_xdr().unwrap_or_default()
+    }
+
+    /// The fee per operation of the stored envelope.
+    pub fn fee_per_op_stroops(&self) -> u32 {
+        self.fee_per_op_stroops
+    }
+
+    /// The envelope the verb's oracle check before the confirmation binds.
+    /// A canonical record binds the envelope the run just built, whose
+    /// sequence is that of the account read it was built from; a resumed
+    /// record's stored envelope may name a sequence the account has passed.
+    /// An envelope record binds its stored envelope, the one it signs.
+    pub fn checked(&self) -> &str {
+        if self.is_canonical() {
+            &self.built
+        } else {
+            self.stored()
+        }
+    }
+
+    fn is_canonical(&self) -> bool {
+        self.handle.intent().kind() == SlotKind::Canonical
+    }
+
+    /// The inputs that rebuild a canonical record's envelope after the
+    /// confirmation; `None` for an envelope record, which signs its stored
+    /// envelope. `default_fee_source` names where
+    /// `default_fee_per_op_stroops` comes from.
+    pub fn rebuild<'a>(
+        &self,
+        fee_choice: ClassicFeeChoice,
+        (default_fee_per_op_stroops, default_fee_source): (u32, FeeSource),
+        witness_inputs: impl Into<ClassicInputs>,
+        thresholds: &'a ThresholdSet<'a>,
+    ) -> Option<RebuildInputs<'a>> {
+        self.is_canonical().then(|| RebuildInputs {
+            fee_choice,
+            default_fee_per_op_stroops,
+            default_fee_source,
+            witness_inputs: witness_inputs.into(),
+            thresholds,
+        })
+    }
+}
+
+/// How a bound classic protected run proceeds.
+#[derive(Debug)]
+pub enum Bound {
+    /// Sign under the record.
+    Sign(Signing),
+    /// The operation needs no further work; the run prints its stored state.
+    Replay(OperationView),
+}
+
+/// Binds `operation` with [`bind_envelope`] and reads the envelope the
+/// record holds.
+///
+/// # Errors
+///
+/// The refusals of [`bind_envelope`], and `internal.unexpected_state` for a
+/// record without an envelope or with a malformed one.
+pub fn bind_signing(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    operation: ClassicOperation,
+    staging: Staging<'_>,
+) -> Result<Bound, WalletError> {
+    #[cfg(feature = "test-hooks")]
+    BIND_CALLS.with(|calls| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let handle = match bind_envelope(
+        context,
+        staging.policy,
+        operation,
+        staging.tool,
+        staging.kind,
+        staging.built,
+        staging.payload,
+        staging.verdict,
+    )? {
+        BoundEnvelope::Sign(handle) => handle,
+        BoundEnvelope::Replay(view) => return Ok(Bound::Replay(view)),
+    };
+    let fee_per_op_stroops = signing_envelope(&handle)?.1;
+    Ok(Bound::Sign(Signing {
+        handle,
+        built: staging.built.to_owned(),
+        fee_per_op_stroops,
+    }))
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// Number of bindings reached on the test thread.
+    pub static BIND_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+}
+
+/// The request facts of a classic run's intent besides its payload.
+#[derive(Debug, Clone)]
+struct StagedBase {
+    source: String,
+    fee_choice: ClassicFeeChoice,
+    memo: MemoFact,
+}
+
+impl StagedBase {
+    fn facts<'a>(&'a self, profile: &Profile, policy: &VerifiedPolicy) -> IntentBaseFacts<'a> {
+        IntentBaseFacts::new(
+            profile,
+            &self.source,
+            policy,
+            self.fee_choice,
+            self.memo.clone(),
+        )
+    }
+}
+
+/// How a classic protected run proceeds under its business id.
+#[derive(Debug)]
+pub enum ClassicStart {
+    /// Build or resume the operation.
+    Proceed(ClassicOperation),
+    /// The operation needs no further work; the run prints its stored state.
+    Replay(OperationView),
+}
+
+/// The record a classic protected run signs under.
+#[derive(Debug)]
+pub enum BoundEnvelope {
+    /// Sign the record's envelope; its next attempt follows.
+    Sign(OperationHandle),
+    /// The operation needs no further work; the run prints its stored state.
+    Replay(OperationView),
+}
+
+/// The unsigned envelope `handle`'s record binds, which the run signs, and
+/// its fee per operation.
+///
+/// # Errors
+///
+/// `internal.unexpected_state` for a record without an envelope or with a
+/// malformed one.
+fn signing_envelope(handle: &OperationHandle) -> Result<(&str, u32), WalletError> {
+    let xdr = handle.envelope_xdr().ok_or_else(|| {
+        WalletError::Internal(InternalError::UnexpectedState {
+            detail: "a classic operation record holds no envelope".to_owned(),
+        })
+    })?;
+    let facts = envelope_facts(xdr)?;
+    Ok((xdr, facts.fee_per_op_stroops))
+}
+
+/// Runs `step` with an operation recorder over the profile's window store
+/// and its accounting audit writer, the writer lock taken first.
+///
+/// # Errors
+/// Returns audit writer acquisition and locking failures or the error from `step`.
+pub fn operation_step<T>(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    step: impl FnOnce(&mut OperationRecorder<'_>) -> Result<T, WalletError>,
+) -> Result<T, WalletError> {
+    with_accounting_audit(context, |store, audit, request_id| {
+        step(&mut OperationRecorder::new(
+            store,
+            context.profile(),
+            audit,
+            request_id,
+        ))
+    })
+}
+
+/// Runs `step` with an approval recorder over the profile's window store
+/// and its accounting audit writer, the writer lock taken first.
+///
+/// The caller holds no inbox store across the step, so the window commit
+/// never waits on the inbox while it holds the window lock.
+///
+/// # Errors
+/// Returns audit writer acquisition and locking failures or the error from `step`.
+pub fn approval_step<T>(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
+) -> Result<T, WalletError> {
+    with_accounting_audit(context, |store, audit, request_id| {
+        step(&mut ApprovalRecorder::new(
+            store,
+            context.profile(),
+            audit,
+            request_id,
+        ))
+    })
+}
+
+fn with_accounting_audit<T>(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    step: impl FnOnce(&PersistedWindowStore, &mut dyn OperationAudit, String) -> Result<T, WalletError>,
+) -> Result<T, WalletError> {
+    let profile = context.profile();
+    let name = context.profile_name();
+    let writer = accounting_audit_writer(profile, name, ProfileOrigin::Persisted)?;
+    let mut guard = writer.lock().map_err(|_| {
+        WalletError::Submission(
+            stellar_agent_core::error::SubmissionError::RecordUnavailable {
+                detail: "the audit writer mutex is poisoned, so the operation cannot be recorded"
+                    .to_owned(),
+            },
+        )
+    })?;
+    let store = PersistedWindowStore::for_profile(name);
+    step(&store, &mut *guard, uuid::Uuid::new_v4().to_string())
+}
+
+/// Looks `business_id` up before a classic protected run does any network
+/// work.
+///
+/// The lookup is [`lookup_canonical`] of `facts` under the
+/// verified `policy`, so a claim answers from its balance and
+/// claimant alone. A record prepared with its exact envelope continues with
+/// that envelope and is never rebuilt.
+///
+/// # Errors
+///
+/// `operation.business_id_conflict` for an id bound to another intent,
+/// `validation.mainnet_fee_cap_required` when no fee bound exists, and the
+/// store's refusals.
+pub fn classic_start(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    policy: &VerifiedPolicy,
+    business_id: BusinessId,
+    source: &str,
+    fee_choice: ClassicFeeChoice,
+    memo: &stellar_xdr::Memo,
+    facts: IdentityFacts,
+) -> Result<ClassicStart, WalletError> {
+    let base = StagedBase {
+        source: source.to_owned(),
+        fee_choice,
+        memo: memo_fact(memo),
+    };
+    let entry = operation_step(context, |recorder| {
+        lookup_canonical(
+            recorder,
+            &business_id,
+            base.facts(context.profile(), policy),
+            facts,
+        )
+    })?;
+    let resume = match entry {
+        ClassicEntry::Build => None,
+        ClassicEntry::Resume(handle) => Some(handle),
+        ClassicEntry::Replay(view) => return Ok(ClassicStart::Replay(view)),
+    };
+    Ok(ClassicStart::Proceed(ClassicOperation {
+        business_id,
+        base,
+        resume,
+    }))
+}
+
+/// Binds the envelope a classic protected run signs under `operation`.
+///
+/// A waiting record continues with its stored envelope. Otherwise
+/// `candidate`, the envelope the run just built, opens a canonical record for
+/// the intent of `payload` and the request facts under `policy`, with the
+/// decision and the rule lifetime of `verdict`. A record another run opened
+/// between the lookup and this open answers as the lookup would have.
+///
+/// # Errors
+///
+/// `operation.business_id_conflict`, `operation.capacity`, the decode
+/// refusal of a malformed envelope, the intent's refusals, and the store's
+/// refusals.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the record binds the intent, the decision and the envelope together"
+)]
+pub fn bind_envelope(
+    context: &CheckedWriteContext<impl CheckedChain>,
+    policy: &VerifiedPolicy,
+    operation: ClassicOperation,
+    tool: OperationTool,
+    kind: OperationKind,
+    candidate: &str,
+    payload: IntentPayload,
+    verdict: MainnetVerdict,
+) -> Result<BoundEnvelope, WalletError> {
+    if let Some(handle) = operation.resume {
+        return Ok(BoundEnvelope::Sign(handle));
+    }
+    let intent = classic_intent(operation.base.facts(context.profile(), policy), payload)?;
+    let preparation = Preparation::Canonical {
+        intent: Box::new(intent),
+        decision: verdict.audit_decision(),
+        rule_ttl_ms: match verdict {
+            MainnetVerdict::RequireApproval { ttl_ms } => Some(ttl_ms),
+            MainnetVerdict::Allow => None,
+        },
+    };
+    Ok(
+        match operation_step(context, |recorder| {
+            preparation.open(recorder, operation.business_id, tool, kind, candidate)
+        })? {
+            OpenedEntry::Resume(handle) => BoundEnvelope::Sign(handle),
+            OpenedEntry::Replay(view) => BoundEnvelope::Replay(view),
+        },
+    )
 }

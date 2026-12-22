@@ -123,7 +123,7 @@ const REQUIRED_FILES: &[&str] = &[
     "crates/stellar-agent-network/src/submission_flow.rs",
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
-    "crates/stellar-agent-cli/src/commands/pay.rs",
+    "crates/stellar-agent-network/src/payment.rs",
     "crates/stellar-agent-cli/src/commands/claim.rs",
     "crates/stellar-agent-cli/src/commands/trustline.rs",
     "crates/stellar-agent-cli/src/commands/accounts/create.rs",

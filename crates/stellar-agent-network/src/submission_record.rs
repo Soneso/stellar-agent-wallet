@@ -2577,7 +2577,8 @@ fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>,
     })
 }
 
-fn record_unavailable(detail: impl Into<String>) -> WalletError {
+/// Refuses a submission that cannot be recorded durably.
+pub fn record_unavailable(detail: impl Into<String>) -> WalletError {
     WalletError::Submission(SubmissionError::RecordUnavailable {
         detail: detail.into(),
     })

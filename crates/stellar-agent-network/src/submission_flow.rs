@@ -47,6 +47,268 @@ use crate::{
     envelope_hash_hex, submit_authorized_transaction_and_wait,
 };
 
+use crate::submission_record::record_unavailable;
+use stellar_agent_core::{
+    policy::{
+        ToolValueKind,
+        v1::{ValueClass, ValueEffects},
+    },
+    profile::loader::ProfileOrigin,
+};
+
+/// Observes retained intents before the caller constructs its policy engine.
+pub async fn observe_intents(profile: &Profile, profile_name: &str) {
+    PersistedWindowStore::for_profile(profile_name)
+        .observe_before_policy(profile)
+        .await;
+}
+
+/// Observes and replaces the state of an existing policy engine.
+///
+/// # Errors
+/// Refuses a state clear or verified refresh failure.
+pub async fn observe_and_refresh_intents(
+    profile: &Profile,
+    profile_name: &str,
+    engine: &dyn stellar_agent_core::policy::PolicyEngine,
+) -> Result<(), crate::policy_state::WindowStoreError> {
+    let Some(state) = engine.window_state_store() else {
+        return Ok(());
+    };
+    let window = PersistedWindowStore::for_profile(profile_name);
+    window.observe_before_policy(profile).await;
+    state
+        .clear()
+        .map_err(|error| crate::policy_state::WindowStoreError::Invalid {
+            detail: error.to_string(),
+        })?;
+    window.load_into(profile_name, profile, state)
+}
+
+/// Everything a value verb knows about the submission it is about to make.
+pub struct SubmitRecord<'a> {
+    /// The profile the submission is made under.
+    pub profile: &'a Profile,
+    /// The operator's resolved profile name.
+    pub profile_name: String,
+    /// The verb whose policy engine is rebuilt to size the action, as it
+    /// appears in `policy.toml` diagnostics.
+    pub verb: &'static str,
+    /// The registered tool name, as it appears in the audit log.
+    pub tool: &'static str,
+    /// The policy decision that admitted this submission.
+    pub policy_decision: stellar_agent_core::audit_log::PolicyDecision,
+    /// CAIP-2 chain identifier for the audit rows.
+    pub chain_id: &'a str,
+    /// The authenticated value effects the policy gate sizes.
+    /// Without effects, `unvalued` supplies checked count sizing when present.
+    pub effects: Option<&'a ValueEffects>,
+    /// The reason a contract call has no measurable value effects.
+    pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
+    /// The audit writer the origin-aware pre-flight acquired.
+    /// A synthesized profile attempts a keyed open and can return `None`
+    /// when the key or writer is unavailable; a changed audit binding refuses.
+    pub audit: Option<Arc<Mutex<AuditWriter>>>,
+    /// The caller's clock in unix milliseconds.
+    pub now_ms: u64,
+}
+
+/// The audit legs of `effects` for a submission of `tool`.
+///
+/// A destination-bearing leg of `stellar_pay` or `stellar_pay_commit`
+/// takes [`ValueLegRecord::from_payment_leg`], which records the SHA-256 of
+/// the complete destination. Every other leg takes the generic conversion.
+///
+/// # Errors
+///
+/// `validation.address_invalid` when such a payment destination is not a
+/// canonical G or M address.
+pub fn audit_legs(
+    tool: &str,
+    effects: Option<&ValueEffects>,
+) -> Result<Vec<ValueLegRecord>, WalletError> {
+    let pay = matches!(tool, "stellar_pay" | "stellar_pay_commit");
+    effects
+        .map_or(&[][..], ValueEffects::legs)
+        .iter()
+        .map(|leg| {
+            if pay && leg.destination.is_some() {
+                ValueLegRecord::from_payment_leg(leg)
+            } else {
+                Ok(leg.into())
+            }
+        })
+        .collect()
+}
+
+/// Opens receipts before sizing the effects under a fresh engine.
+///
+/// # Errors
+/// Refuses unavailable receipts, invalid audit legs or failed policy accounting.
+pub fn build_recorder<'a>(
+    record: SubmitRecord<'a>,
+    engine: impl FnOnce(
+        &SubmitRecord<'_>,
+    ) -> Result<Arc<dyn stellar_agent_core::policy::PolicyEngine>, WalletError>,
+) -> Result<WalletSubmissionRecorder<'a>, WalletError> {
+    let receipts = open_receipts(&record.profile_name)?;
+
+    let legs = audit_legs(record.tool, record.effects)?;
+
+    let sizing = match (record.effects, record.unvalued) {
+        (Some(effects), _) => Some(engine(&record)?.record_confirmed_checked(
+            &crate::policy_view::tool_descriptor(
+                record.tool,
+                ToolValueKind::MovesValue,
+                record.chain_id,
+            ),
+            record.profile,
+            &ValueClass::Value(effects.clone()),
+        )),
+        (None, Some(reason)) => Some(engine(&record)?.size_unvalued_call(
+            &crate::policy_view::tool_descriptor(
+                record.tool,
+                ToolValueKind::OpaqueSign,
+                record.chain_id,
+            ),
+            record.profile,
+            reason,
+            record.now_ms,
+        )),
+        (None, None) => None,
+    }
+    .map(|outcome| {
+        let outcome = outcome.map_err(|error| {
+            record_unavailable(format!(
+                "the policy engine cannot account for this action: {error}"
+            ))
+        })?;
+        checked_sizing(outcome, || record_unavailable("unsupported sizing outcome"))
+    })
+    .transpose()?;
+    Ok(assemble_recorder(
+        RecorderInputs {
+            profile: record.profile,
+            profile_name: record.profile_name,
+            tool: record.tool,
+            chain_id: record.chain_id.to_owned(),
+            policy_decision: record.policy_decision,
+            legs,
+            audit: record.audit,
+            nonce_id: None,
+            now_ms: record.now_ms,
+            provenance: None,
+            pre_exposure_ledger: None,
+            observation: None,
+        },
+        receipts,
+        sizing,
+    ))
+}
+
+/// Builds the stored oracle for checked recovery.
+/// Recovery needs a currently protected profile and retained obligations.
+/// An absent oracle or a client construction refusal yields `None`.
+pub fn settlement_oracle_in(
+    profile: &Profile,
+    context: &NetworkContext,
+) -> Option<StellarRpcClient> {
+    let name = stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)?;
+    settlement_oracle(&PersistedWindowStore::for_profile(name), profile, context)
+}
+
+/// Settles the reservations that have stood long enough to be settleable,
+/// before the policy gate counts them.
+///
+/// A reservation counts against the operator's caps while it stands, so a
+/// verb that is about to be gated asks the chain about the oldest few first.
+/// Reconciliation is not a gate of its own. A pass that cannot reach the
+/// endpoint leaves every reservation standing and the verb continues, because
+/// counting a reservation that may still apply is the safe direction. The
+/// exception is a reservation past its accounting horizon. For each selected
+/// reservation, accounting expiry runs before that reservation's endpoint
+/// reads.
+///
+/// Protected recovery checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
+/// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+/// On testnet it keeps pending every hold whose exposure classification is
+/// protected or ambiguous, and asks the primary only about ordinary ones.
+///
+/// Every owed accounting obligation is then drained under the audit binding
+/// check of `origin`, so a synthesized profile records no binding. The drain
+/// runs whatever the pass reported, also after a refused pass, so obligations
+/// of earlier passes are delivered too.
+///
+/// A run passes the `business_id` it names, before its business-id lookup.
+/// [`reconcile_dispatch`] selects the stages: a run whose id
+/// is already stored replays or conflicts before it builds anything, so its
+/// pass runs the legacy stage alone and no recovery stage, and so does a run
+/// whose stored-id read fails, which is logged once. The stored-id read is
+/// local and sends no request.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the reconciliation arguments plus the run's business id"
+)]
+pub async fn reconcile_open_reservations(
+    profile: &Profile,
+    profile_name: &str,
+    origin: ProfileOrigin,
+    client: &StellarRpcClient,
+    oracle: Option<&StellarRpcClient>,
+    now_ms: u64,
+    business_id: Option<&str>,
+) {
+    let receipts = match open_receipts(profile_name) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::debug!(
+                profile = %profile_name,
+                error = %e,
+                "window reconcile: receipt store unavailable; receipts are not updated by this pass"
+            );
+            None
+        }
+    };
+    let window = PersistedWindowStore::for_profile(profile_name);
+    let pass = reconcile_dispatch(
+        profile,
+        &window,
+        client,
+        oracle,
+        receipts.as_ref(),
+        now_ms,
+        business_id,
+        || accounting_audit_writer(profile, profile_name, origin),
+    )
+    .await;
+    let _ = finish_reconciliation(
+        profile,
+        profile_name,
+        &window,
+        receipts.as_ref(),
+        &pass,
+        || accounting_audit_writer(profile, profile_name, origin),
+    );
+}
+
+/// The writer accounting delivery appends through, acquired under the audit
+/// binding check of `origin`, for a caller that holds none.
+///
+/// # Errors
+///
+/// The acquisition refusal of
+/// [`crate::audit_acquisition::for_origin`],
+/// and `submission.record_unavailable` for a synthesized profile whose writer
+/// cannot be acquired. The obligations then stay owed.
+pub fn accounting_audit_writer(
+    profile: &Profile,
+    profile_name: &str,
+    origin: ProfileOrigin,
+) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
+    crate::audit_acquisition::for_origin(profile, profile_name, origin)?
+        .ok_or_else(|| record_unavailable("no audit writer is available for accounting delivery"))
+}
+
 /// Opens the submission receipt store for a profile.
 ///
 /// # Errors

@@ -175,9 +175,9 @@
 mod accounting;
 pub(crate) use accounting::uncovered_floor_use;
 pub use accounting::{
-    CheckedFloor, ClassicFloorRequest, FloorSource, FloorSourceError, PayerView,
-    floor_rule_matches, floor_rule_minimum, read_classic_floor, refuse_uncovered_floor,
-    reserve_rule_matches,
+    CheckedFloor, ClassicFloorRequest, FloorRequest, FloorSource, FloorSourceError, PayerView,
+    floor_rule_matches, floor_rule_minimum, read_classic_floor, read_floor_source,
+    refuse_uncovered_floor, reserve_rule_matches,
 };
 pub mod approvals;
 mod exposure_origin;

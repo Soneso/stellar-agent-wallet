@@ -222,10 +222,10 @@ entry refusal with the prerequisite named. Resolver refusal uses
 keyring initializes.
 Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Standard testnet is unaffected.
 
-CLI messages distinguish the withheld result:
+For `network.mainnet_authorization_refused`, the CLI identifies the stage that refused the write.
 
-- Signature: `the mainnet write was refused; the signature was withheld and nothing was sent`.
-- Submission: `the mainnet write was refused; the submission was refused after signing and nothing was sent`.
+- At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
+- At the submission stage, it reports `the protected write was refused; the submission was refused after signing and nothing was sent`.
 
 Other signature-stage errors append `The signature was withheld and nothing was sent.`
 Other post-signing errors retain their own outcome semantics. A signer can run
@@ -378,7 +378,7 @@ unset DEPLOYER_SK
 
 ## pay
 
-`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits atomically. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on protected profiles. `--use-oz-relayer` is not implemented and declines.
+`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits in one invocation. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on protected profiles. `--use-oz-relayer` is not implemented and declines.
 
 Staged pipeline (mutually exclusive): `--build-only` emits unsigned envelope XDR and exits; `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope.
 
@@ -437,6 +437,8 @@ memo refuses with `validation.memo_required` before the envelope is built.
 `--submit-only` read the destination's SEP-29 flag when the decoded transaction
 carries no memo and pays a plain G account. A destination that requires a memo
 refuses with `validation.memo_required` before signing or sending.
+
+On standard testnet, when policy supplies value effects, `pay` reloads the signed policy before recording a full or `--submit-only` payment. A changed policy digest stops the payment with `submission.record_unavailable` before reservation or submission. The full command has already signed. Review the current policy before retrying.
 
 Before the transaction is sent, `pay` records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On mainnet, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome (the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send) exits 1 with `submission.tx_timeout`, keeps that record, and carries the full transaction hash in `error.details`. The transaction may still apply. Resolve it with `tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes the spending window already holds. On mainnet, an unresolved owner at that source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. The same applies to `claim`, `accounts create`, `trustline`, `trade` and `vault`.
 

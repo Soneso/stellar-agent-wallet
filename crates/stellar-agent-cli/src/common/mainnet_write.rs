@@ -33,18 +33,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use stellar_agent_core::approval::witness::ApprovalWitness;
-use stellar_agent_core::cross_check::ThresholdSet;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{
-    AuthError, FeeSource, InternalError, ValidationError, WalletError,
-};
+use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::mainnet::oracle::require_mainnet_oracle;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::name::ResolvedProfileName;
+use stellar_agent_network::cross_check::CrossCheckOutcome;
 use stellar_agent_network::cross_check::CrossCheckWitness;
-use stellar_agent_network::cross_check::{ClassicInputs, CrossCheckOutcome};
-use stellar_agent_network::fees::ClassicFeeChoice;
 use stellar_agent_network::keyring::{EnrolledRole, enrolled_signer};
 use stellar_agent_network::mainnet::audit_readiness::audit_readiness;
 use stellar_agent_network::mainnet::resolve::{
@@ -52,6 +48,7 @@ use stellar_agent_network::mainnet::resolve::{
     resolve_tx_sign,
 };
 use stellar_agent_network::mainnet::{AuthorizationId, MainnetAuthorizationError};
+use stellar_agent_network::operation_entry::preparation::RebuildInputs;
 use stellar_agent_network::operation_entry::{
     CanonicalRebuild, CanonicalRebuildRequest, begin_canonical_attempt, begin_classic_attempt,
     next_attempt_link, preparation_intent, rebuild_canonical,
@@ -82,12 +79,11 @@ use crate::common::signer_ceremony::{MainnetSignerChoice, mainnet_signer};
 /// The message of `network.mainnet_authorization_refused` when the signature
 /// was withheld.
 const WITHHELD_TEXT: &str =
-    "the mainnet write was refused; the signature was withheld and nothing was sent";
+    "the protected write was refused; the signature was withheld and nothing was sent";
 
 /// The message of `network.mainnet_authorization_refused` when the submission
 /// was refused after signing.
-const AFTER_SIGNING_TEXT: &str =
-    "the mainnet write was refused; the submission was refused after signing and nothing was sent";
+const AFTER_SIGNING_TEXT: &str = "the protected write was refused; the submission was refused after signing and nothing was sent";
 
 /// The sentence a refusal under [`RenderStage::SignatureWithheld`] gains.
 const WITHHELD_SENTENCE: &str = "The signature was withheld and nothing was sent.";
@@ -145,7 +141,7 @@ pub(crate) fn mainnet_write_build_refusal(chain: Caip2) -> Option<WalletError> {
 }
 
 /// The constructor of a chain's checked context.
-type SelectContext<C> = fn(
+pub(crate) type SelectContext<C> = fn(
     &Profile,
     &ResolvedProfileName,
     &Path,
@@ -198,7 +194,7 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
     Err(Envelope::<()>::err_raw(
         "network.mainnet_write_forbidden",
         format!(
-            "{verb} on mainnet requires the v1 policy engine; the profile's engine is {kind:?}; \
+            "{verb} on a protected profile requires the v1 policy engine; the profile's engine is {kind:?}; \
              set policy.engine to v1, then run profile sign-policy and profile enable-mainnet"
         ),
     ))
@@ -253,22 +249,6 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// confirmation. Without them the run signs `unsigned_xdr`, which the
     /// resolver refuses for a canonical record.
     pub(crate) rebuild: Option<RebuildInputs<'a>>,
-}
-
-/// The verb's inputs to [`rebuild_canonical`] besides the stored intent.
-pub(crate) struct RebuildInputs<'a> {
-    /// The caller's fee choice.
-    pub(super) fee_choice: ClassicFeeChoice,
-    /// The fee per operation a profile-default choice gives.
-    pub(super) default_fee_per_op_stroops: u32,
-    /// Where `default_fee_per_op_stroops` comes from, which the rebuild's
-    /// fee-cap refusal names.
-    pub(super) default_fee_source: FeeSource,
-    /// The oracle observations of the operation; the rebuild's fresh source
-    /// read replaces their source observation.
-    pub(super) witness_inputs: ClassicInputs,
-    /// The cross-check thresholds.
-    pub(super) thresholds: &'a ThresholdSet<'a>,
 }
 
 /// A checked submission whose primary endpoint reported success.
@@ -762,7 +742,7 @@ where
 
 fn emit_observation_guidance(tx_hash: &str) {
     let line = format!(
-        "Primary endpoint reported SUCCESS for {tx_hash}. The mainnet receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
     );
     record_observation_guidance(&line);
     #[allow(
@@ -1303,7 +1283,7 @@ mod tests {
             rendered(&err, RenderStage::SignatureWithheld, ""),
             (
                 "network.mainnet_authorization_refused".to_owned(),
-                "the mainnet write was refused; the signature was withheld and nothing was sent"
+                "the protected write was refused; the signature was withheld and nothing was sent"
                     .to_owned()
             )
         );
@@ -1311,7 +1291,7 @@ mod tests {
             rendered(&err, RenderStage::AfterSigning, "AAAA"),
             (
                 "network.mainnet_authorization_refused".to_owned(),
-                "the mainnet write was refused; the submission was refused after signing and \
+                "the protected write was refused; the submission was refused after signing and \
                  nothing was sent"
                     .to_owned()
             )
@@ -1809,33 +1789,31 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn protected_testnet_signs_and_submits_through_the_checked_body() {
-        use crate::commands::policy_engine::{MainnetVerdict, load_mainnet_policy_engine};
-        use crate::common::mainnet_confirm::tests::prepared_operation;
+        use crate::commands::pay;
         use crate::common::mainnet_presence::driver;
+        use crate::common::profile_access::ProfileOrigin;
         use stellar_agent_core::approval::mainnet_fixtures::{
             ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
         };
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
-        use stellar_agent_core::policy::{ApprovalRequest, Decision};
-        use stellar_agent_core::profile::name::ProfileNameSource;
+        use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
         const SEED: [u8; 32] = [8; 32];
-        for approval in [false, true] {
-            let now_ms = stellar_agent_network::clock::now_ms().unwrap();
+        for (approval, timeout) in [(false, false), (true, false), (false, true)] {
             let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(SEED)
-                .unsigned()
-                .sequence(2)
-                .amount_stroops(17)
                 .muxed_destination_id(7)
-                .time_bounds(0, now_ms / 1000 + 120)
+                .time_bounds(
+                    0,
+                    stellar_agent_network::clock::now_ms().unwrap() / 1000 + 120,
+                )
                 .build();
             let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
-            let name = format!("cli-testnet-write-{approval}");
+            let name = format!("cli-testnet-write-{approval}-{timeout}");
             let fixture =
                 MainnetConsentFixture::with_chain_profile(&name, Caip2::Testnet, |profile| {
                     profile.mcp_signer_default.account = envelope.source().to_owned();
                     // No oracle witness is due below the threshold for a
                     // destination that names its recipient.
                     profile.cross_check_threshold_stroops = 1_000;
+                    profile.submit_timeout_seconds = Some(17);
                 });
             let mut body = fixture
                 .policy_body(
@@ -1857,83 +1835,113 @@ mod tests {
             )
             .unwrap();
             fixture.enroll_agent(SEED);
-            let rpc = crate::test_rpc::ClassicRpc::testnet(&[envelope.source()])
-                .serve()
-                .await;
+            let rpc = crate::test_rpc::ClassicRpc::testnet(&[envelope.source()]);
+            if timeout {
+                rpc.stall_after("getTransaction", 0, std::time::Duration::from_secs(3));
+            }
+            let rpc = rpc.serve().await;
             let _routes =
                 set_test_routes(&[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())]);
-            let profiles = mainnet_profiles_dir().unwrap();
+            let _presence = driver::install(driver::fixture_credential());
+            let (capture, _capture) = WarningCapture::capture(Some("stellar_agent"));
+            let mut args = pay::tests::try_parse_pay(&[
+                "pay",
+                envelope.destination(),
+                "0.0000017 XLM",
+                "--profile",
+                &name,
+                "--source",
+                envelope.source(),
+                "--business-id",
+                &name,
+                "--fee",
+                "100",
+                "--timeout-seconds",
+                if timeout { "1" } else { "17" },
+                "--output",
+                "json",
+            ])
+            .unwrap();
+            let network = NetworkContext::from_profile(profile);
+            let resolved = ResolvedProfileName::from_flag(&name);
+            let run = async |args: &pay::PayArgs| {
+                pay::run_admitted(
+                    args,
+                    &resolved,
+                    profile,
+                    ProfileOrigin::Persisted,
+                    &network,
+                    || Ok(()),
+                )
+                .await
+            };
+            let code = run(&args).await;
+            let response = crate::test_rpc::last_rendered();
+            if timeout {
+                assert_eq!(
+                    response["error"]["details"]["timeout_seconds"], 1,
+                    "{response}"
+                );
+                assert_eq!(code, 1);
+                continue;
+            }
+            assert_eq!(
+                code,
+                0,
+                "approval {approval}: {response} {:?}",
+                capture.seen()
+            );
+            let data = &response["data"];
+            let signed = TransactionEnvelope::from_xdr_base64(
+                data["envelope_xdr"].as_str().unwrap(),
+                Limits::none(),
+            )
+            .unwrap();
+            assert_eq!(
+                data["tx_hash"],
+                stellar_agent_network::submit::compute_local_tx_hash_hex(
+                    &signed,
+                    network.network_passphrase()
+                )
+                .unwrap()
+            );
+            let TransactionEnvelope::Tx(tx) = &signed else {
+                panic!("expected a V1 transaction")
+            };
+            let stellar_xdr::OperationBody::Payment(op) = &tx.tx.operations[0].body else {
+                panic!("expected a payment")
+            };
+            assert_eq!((op.amount, tx.tx.fee), (17, 100));
+            assert_eq!(data["destination"], envelope.destination());
+
+            // A legacy record with a different request identity must stop at
+            // lookup, before the next readiness check and account reads.
             let context = checked_context(
                 NetworkContext::testnet_write,
                 profile,
-                &ResolvedProfileName::from_flag(&name),
+                &resolved,
                 MainnetEndpointFlags::default(),
             )
             .unwrap();
-            let policy = load_mainnet_policy_engine(
-                "pay",
-                "policy.engine_unavailable",
+            let id = "foreign-payment";
+            crate::common::mainnet_confirm::tests::prepared_operation(
                 &context,
-                ProfileNameSource::Flag,
-                &profiles,
-            )
-            .unwrap();
-            let ttl_ms = 300_000;
-            let (verdict, decision) = if approval {
-                (
-                    MainnetVerdict::RequireApproval { ttl_ms },
-                    Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
-                )
-            } else {
-                (MainnetVerdict::Allow, Decision::Allow)
-            };
-            let evaluation = MainnetEvaluation {
-                verdict,
-                decision: MainnetDecision::for_test(
-                    decision,
-                    None,
-                    policy.verified.digest(),
-                    policy.verified.sequence(),
-                    0,
-                    &name,
-                    context.chain().caip2_str(),
-                    now_ms,
-                    ttl_ms,
-                    AuthorityScope::Classic,
-                ),
-            };
-            let _presence = driver::install(driver::fixture_credential());
-            let (capture, _capture) = WarningCapture::capture(Some("stellar_agent"));
-            let submitted = authorize_and_submit(MainnetWriteRequest {
-                context: &context,
-                profiles_dir: &profiles,
-                verb: "pay",
-                tool: "stellar_pay",
-                consumer: ClassicCliConsumer::Pay,
-                unsigned_xdr: envelope.envelope_xdr(),
-                client: &context.primary_client().unwrap(),
-                probe_deadline: Duration::from_secs(2),
-                submit_timeout: Duration::from_secs(2),
-                source: envelope.source(),
-                source_flag: "--source",
-                signer: MainnetSignerChoice::Keyring,
-                policy: &policy,
-                evaluation: &evaluation,
-                effective_cap: 500,
-                witness: None,
-                ledger: OperationalReport {
-                    latest_ledger: 2000,
-                    close_time_unix: now_ms / 1000,
-                    close_lag_seconds: 0,
-                },
-                operation: &prepared_operation(&context, &name, envelope.envelope_xdr()),
-                rebuild: None,
-            })
-            .await
-            .unwrap_or_else(|refusal| {
-                panic!("approval {approval}: {refusal:?} {:?}", capture.seen())
-            });
-            assert_eq!(submitted.result.tx_hash, envelope.tx_hash_hex());
+                id,
+                envelope.envelope_xdr(),
+            );
+            args.business_id = Some(id.into());
+            let start = crate::test_rpc::methods(&rpc).await.len();
+            assert_eq!(run(&args).await, 1);
+            let error = crate::test_rpc::last_rendered();
+            assert_eq!(
+                error["error"]["code"], "operation.business_id_conflict",
+                "{error}"
+            );
+            assert!(
+                !crate::test_rpc::methods(&rpc).await[start..]
+                    .iter()
+                    .any(|m| m == "getLedgerEntries")
+            );
             assert_eq!(driver::ceremonies().len(), usize::from(approval));
             let sends = crate::test_rpc::methods(&rpc)
                 .await
