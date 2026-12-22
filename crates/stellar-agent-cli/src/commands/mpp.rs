@@ -288,15 +288,15 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         };
         return commit_cli(&context, &profile_name, &profile, &state, &record, now_unix).await;
     }
-    // First-use key material is created only after validation and successful simulation.
-    prepare_and_authorize_without_state(&context, &args, &profile_name, profile, now_unix).await
+    // First-use key material is created only after validation, successful simulation, and the prepare and commit rules.
+    prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_unix).await
 }
 
 async fn prepare_and_authorize_without_state(
     context: &NetworkContext,
     args: &MppAuthorizeArgs,
     profile_name: &str,
-    profile: Profile,
+    profile: &Profile,
     now_unix: i64,
 ) -> i32 {
     let input = match read_authorize_input(args) {
@@ -322,25 +322,7 @@ async fn prepare_and_authorize_without_state(
         Ok(prepared) => prepared,
         Err(error) => return render_error(&error),
     };
-    let state = match MppAuthorizationStore::open_for_prepare(
-        profile_name,
-        &profile,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-    ) {
-        Ok(state) => state,
-        Err(error) => return render_error(&error),
-    };
-    persist_and_maybe_commit(context, profile_name, &profile, &state, prepared, now_unix).await
-}
-
-async fn persist_and_maybe_commit(
-    context: &NetworkContext,
-    profile_name: &str,
-    profile: &Profile,
-    state: &MppAuthorizationStore,
-    prepared: stellar_agent_mpp::PreparedSponsoredCharge,
-    now_unix: i64,
-) -> i32 {
+    crate::commands::submission_record::observe_intents(profile, profile_name).await;
     let engine =
         match build_v1_policy_engine("mpp charge", &profile.policy.engine, profile, profile_name) {
             Ok(engine) => engine,
@@ -350,10 +332,18 @@ async fn persist_and_maybe_commit(
         context,
         engine.as_ref(),
         profile,
-        "stellar_mpp_charge_prepare",
+        &["stellar_mpp_charge_prepare", "stellar_mpp_charge_commit"],
         &mpp_value_effects(prepared.selected()),
     ) {
         Ok(disposition) => disposition,
+        Err(error) => return render_error(&error),
+    };
+    let state = match MppAuthorizationStore::open_for_prepare(
+        profile_name,
+        profile,
+        stellar_agent_core::audit_log::BindingCheck::Enforce,
+    ) {
+        Ok(state) => state,
         Err(error) => return render_error(&error),
     };
     let mut approvals = if disposition == ApprovalDisposition::RequireApproval {
@@ -375,7 +365,7 @@ async fn persist_and_maybe_commit(
         disposition,
         &uid,
         now_unix,
-        state,
+        &state,
         approvals.as_mut(),
     ) {
         Ok(preview) => preview,
@@ -400,7 +390,7 @@ async fn persist_and_maybe_commit(
         Ok(record) => record,
         Err(error) => return render_error(&error),
     };
-    commit_cli(context, profile_name, profile, state, &record, now_unix).await
+    commit_cli(context, profile_name, profile, &state, &record, now_unix).await
 }
 
 async fn commit_cli(
@@ -425,7 +415,7 @@ async fn commit_cli(
         context,
         engine.as_ref(),
         profile,
-        "stellar_mpp_charge_commit",
+        &["stellar_mpp_charge_commit"],
         &mpp_value_effects(prepared.selected()),
     ) {
         Ok(disposition) => disposition,
@@ -811,35 +801,41 @@ fn evaluate_policy(
     context: &NetworkContext,
     engine: &dyn PolicyEngine,
     profile: &Profile,
-    tool_name: &'static str,
+    tool_names: &[&'static str],
     effects: &stellar_agent_core::policy::v1::ValueEffects,
 ) -> Result<ApprovalDisposition, MppError> {
-    let descriptor = policy_descriptor(context, tool_name);
     let now_ms =
         stellar_agent_core::policy::policy_now_ms().map_err(|_| MppError::state_unavailable())?;
-    let evaluation = engine
-        .evaluate_with_value_full(
-            &descriptor,
-            &json!({}),
-            profile,
-            ValueClass::Value(effects.clone()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            now_ms,
-        )
-        .map_err(|_| MppError::state_unavailable())?;
-    match evaluation.decision {
-        Decision::Allow => Ok(ApprovalDisposition::Allow),
-        Decision::RequireApproval(_) => Ok(ApprovalDisposition::RequireApproval),
-        Decision::Deny(_) => Err(MppError::new(
-            MppErrorCode::ApprovalInvalid,
-            "MPP authorization was denied by operator policy",
-        )),
-        _ => Err(MppError::state_unavailable()),
+    let mut disposition = ApprovalDisposition::Allow;
+    for &tool_name in tool_names {
+        let descriptor = policy_descriptor(context, tool_name);
+        let evaluation = engine
+            .evaluate_with_value_full(
+                &descriptor,
+                &json!({}),
+                profile,
+                ValueClass::Value(effects.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                now_ms,
+            )
+            .map_err(|_| MppError::state_unavailable())?;
+        match evaluation.decision {
+            Decision::Allow => {}
+            Decision::RequireApproval(_) => disposition = ApprovalDisposition::RequireApproval,
+            Decision::Deny(_) => {
+                return Err(MppError::new(
+                    MppErrorCode::ApprovalInvalid,
+                    "MPP authorization was denied by operator policy",
+                ));
+            }
+            _ => return Err(MppError::state_unavailable()),
+        }
     }
+    Ok(disposition)
 }
 
 fn policy_descriptor(context: &NetworkContext, tool_name: &'static str) -> ToolDescriptor {
@@ -1094,6 +1090,17 @@ pub(in crate::commands) mod tests {
 
     use super::*;
 
+    fn challenge_args(home: &Path, input: &ChallengeInput) -> MppAuthorizeArgs {
+        let path = home.join("challenge.json");
+        fs::write(&path, serde_json::to_vec(input).expect("input")).expect("write");
+        MppAuthorizeArgs {
+            profile: None,
+            input_stdin: false,
+            input_file: Some(path),
+            approval_id: None,
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn muxed_contract_challenge_refuses_before_state() {
@@ -1137,14 +1144,7 @@ pub(in crate::commands) mod tests {
         let now = i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1000)
             .expect("time");
         stellar_agent_mpp::select_and_validate(&ordinary, now).expect("valid ordinary challenge");
-        let path = home.path().join("challenge.json");
-        fs::write(&path, serde_json::to_vec(&input).expect("input")).expect("write");
-        let args = MppAuthorizeArgs {
-            profile: None,
-            input_stdin: false,
-            input_file: Some(path),
-            approval_id: None,
-        };
+        let args = challenge_args(home.path(), &input);
         let payer = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
         let profile =
             Profile::builder_testnet("svc", payer.as_str(), "nonce-svc", "nonce-acct").build();
@@ -1159,7 +1159,7 @@ pub(in crate::commands) mod tests {
                 &context,
                 &args,
                 "operator",
-                profile,
+                &profile,
                 i64::try_from(now).expect("time")
             )
             .await,
@@ -2067,48 +2067,65 @@ pub(in crate::commands) mod tests {
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::IntentGateState;
-        let name = "intent-mpp";
-        let mut case = stage_case(name, [0x67; 32], false, |_, _| {}).await;
-        let (authorization, record) = prepare_charge(&case.profile, name, 12, None).await;
-        let state = IntentGateState::seed(name, &mut case.profile).await;
-        let audit_key = &case.profile.audit_log_hash_chain_key_id;
-        keyring_core::Entry::new(&audit_key.service, &audit_key.account)
-            .expect("fixture")
-            .delete_credential()
-            .expect("fixture");
-        let context = testnet_context(&case.profile).ok().expect("fixture");
-        for after in [false, false, true] {
-            if after {
-                state.after_retention();
-            }
-            let before = state.bytes();
-            RENDERED.with(|rendered| rendered.borrow_mut().clear());
-            assert_eq!(
-                commit_cli(
-                    &context,
-                    name,
-                    &case.profile,
-                    &authorization,
-                    &record,
-                    now_unix()
-                )
-                .await,
-                1
-            );
-            assert_eq!(
-                RENDERED.with(|rendered| {
-                    rendered.borrow().last().expect("command envelope")["error"]["code"].clone()
-                }),
+        for (name, fresh) in [("intent-mpp-fresh", true), ("intent-mpp", false)] {
+            let mut case = stage_case(name, [0x67; 32], false, |_, _| {}).await;
+            let (stored, attempts): (_, &[bool]) = if fresh {
+                (None, &[false, true])
+            } else {
+                let charge = prepare_charge(&case.profile, name, 12, None).await;
+                (Some(charge), &[false, false, true])
+            };
+            let context = testnet_context(&case.profile).ok().expect("fixture");
+            let descriptor = policy_descriptor(&context, "stellar_mpp_charge_commit");
+            let state = IntentGateState::seed_for_tool(name, &mut case.profile, &descriptor).await;
+            let audit_key = &case.profile.audit_log_hash_chain_key_id;
+            keyring_core::Entry::new(&audit_key.service, &audit_key.account)
+                .expect("fixture")
+                .delete_credential()
+                .expect("fixture");
+            for &after in attempts {
                 if after {
-                    "audit.chain_key_unavailable"
-                } else {
-                    "mpp.approval_invalid"
+                    state.after_retention();
                 }
-            );
-            state.assert_closed(&case.profile, u32::from(!after)).await;
-            assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
-            if after {
-                assert_eq!(state.bytes(), before);
+                let before = state.bytes();
+                RENDERED.with(|rendered| rendered.borrow_mut().clear());
+                let code = if let Some((authorization, record)) = &stored {
+                    commit_cli(
+                        &context,
+                        name,
+                        &case.profile,
+                        authorization,
+                        record,
+                        now_unix(),
+                    )
+                    .await
+                } else {
+                    let args = challenge_args(case._home.path(), &sponsored_challenge(12));
+                    prepare_and_authorize_without_state(
+                        &context,
+                        &args,
+                        name,
+                        &case.profile,
+                        now_unix(),
+                    )
+                    .await
+                };
+                assert_eq!(code, 1);
+                assert_eq!(
+                    RENDERED.with(|rendered| {
+                        rendered.borrow().last().expect("command envelope")["error"]["code"].clone()
+                    }),
+                    if after {
+                        "audit.chain_key_unavailable"
+                    } else {
+                        "mpp.approval_invalid"
+                    }
+                );
+                state.assert_closed(&case.profile, u32::from(!after)).await;
+                assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
+                if after {
+                    assert_eq!(state.bytes(), before);
+                }
             }
         }
     }

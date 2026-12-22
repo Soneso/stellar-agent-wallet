@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serial_test::serial;
+use stellar_agent_core::profile::ownership::mpp_state_absent;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mpp::{ChallengeInput, HttpRequestContext};
@@ -1401,6 +1402,65 @@ async fn split_mpp_approval_prepare_records_commit_request() {
     fixture
         .server
         .set_approval_dir_for_test(approvals.path().to_owned());
+    use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
+    for (prepare, commit, expected) in [
+        ("deny", "allow", "policy.deny.no_matching_rule"),
+        ("deny", "error", "policy.deny.no_matching_rule"),
+        ("error", "allow", "policy.engine_required"),
+        ("allow", "deny", "policy.deny.no_matching_rule"),
+        ("review", "deny", "policy.deny.no_matching_rule"),
+        ("allow", "error", "policy.engine_required"),
+        ("review", "error", "policy.engine_required"),
+    ] {
+        let rules = [
+            ("stellar_mpp_charge_prepare", prepare),
+            ("stellar_mpp_charge_commit", commit),
+        ]
+        .into_iter()
+        .filter(|(_, action)| *action != "deny")
+        .map(|(tool, action)| PolicyRule {
+            r#match: RuleMatch {
+                tool: tool.into(),
+                chain: "*".into(),
+            },
+            criteria: if action == "error" {
+                vec![Box::new(MinimumReserveCriterion::new(0))]
+            } else {
+                vec![]
+            },
+            decision: if action == "review" {
+                Decision::RequireApproval(ApprovalRequest::new("review".into(), 600))
+            } else {
+                Decision::Allow
+            },
+            allow_opaque_signing: false,
+        })
+        .collect();
+        fixture
+            .server
+            .set_policy_engine_for_test(std::sync::Arc::new(PolicyEngineV1::new(
+                PolicyDocument {
+                    version: 1,
+                    scope: ScopeId::AllProfiles,
+                    signature: None,
+                    rules,
+                },
+                NAME.into(),
+            )));
+        let result = fixture
+            .server
+            .call_stellar_mpp_charge_prepare(NAME.into(), challenge(29))
+            .await
+            .unwrap();
+        let case = format!("{prepare}/{commit}");
+        let (code, _, text) = crate::common::assert_business_envelope_for(&result, &case);
+        assert_eq!(code, expected, "{case}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(body.get("data").is_none(), "{case}: {body}");
+        assert!(body.get("nonce").is_none(), "{case}: {body}");
+        assert!(mpp_state_absent(fixture._home.path(), NAME));
+        assert_eq!(approvals.path().read_dir().unwrap().count(), 0);
+    }
     let document = PolicyDocument {
         version: 1,
         scope: ScopeId::AllProfiles,
@@ -1430,12 +1490,13 @@ async fn split_mpp_approval_prepare_records_commit_request() {
             },
         ],
     };
-    fixture
-        .server
-        .set_policy_engine_for_test(std::sync::Arc::new(PolicyEngineV1::new(
-            document,
-            NAME.into(),
-        )));
+    let commit_review = std::sync::Arc::new(PolicyEngineV1::new(document, NAME.into()));
+    let prepare_review =
+        std::sync::Arc::new(super::toolset_payment_context::PerToolEngine::default());
+    prepare_review.decide(
+        "stellar_mpp_charge_prepare",
+        Decision::RequireApproval(ApprovalRequest::new("review".into(), 600)),
+    );
     let key = [0x5a; 32];
     keyring_core::Entry::new(
         &fixture.profile.attestation_key_id.service,
@@ -1445,7 +1506,7 @@ async fn split_mpp_approval_prepare_records_commit_request() {
     .set_password(&URL_SAFE_NO_PAD.encode(key))
     .unwrap();
     // An earlier keyed call caches the writer in this process, so the row the
-    // third attempt queues waits beside a live keyed writer that enrolled the log.
+    // last attempt queues waits beside a live keyed writer that enrolled the log.
     let access = stellar_agent_network::keyring::keyed_audit_access(
         &fixture.profile,
         NAME,
@@ -1455,7 +1516,12 @@ async fn split_mpp_approval_prepare_records_commit_request() {
     let _cached =
         AuditWriterRegistry::get_or_open_keyed(NAME, &fixture.profile.audit_log_path, access)
             .expect("writer cached");
-    for attempt in 0..3 {
+    for attempt in 0..4 {
+        fixture.server.set_policy_engine_for_test(if attempt == 0 {
+            prepare_review.clone()
+        } else {
+            commit_review.clone()
+        });
         let cache_reads = cache.reads();
         let result = fixture
             .server
@@ -1470,9 +1536,18 @@ async fn split_mpp_approval_prepare_records_commit_request() {
         );
         assert_eq!(prepared["ok"], true, "{prepared}");
         let data = &prepared["data"];
+        assert_eq!(data["authorization"]["status"], "approval_pending");
+        assert!(data.get("credential").is_none());
+        let authorization_id = data["authorization"]["authorization_id"].as_str().unwrap();
+        if attempt == 0 {
+            assert_eq!(
+                prepare_review.arguments_for("stellar_mpp_charge_commit"),
+                [serde_json::json!({"authorization_id": authorization_id})]
+            );
+        }
         let approval_id = data["authorization"]["approval_id"]
             .as_str()
-            .expect("commit policy requests approval during prepare");
+            .expect("pending authorization carries an approval ID");
         let mut store =
             PendingApprovalStore::open(approvals.path().join(format!("{NAME}.toml"))).unwrap();
         let entry = store.get(approval_id).unwrap().clone();
@@ -1481,7 +1556,7 @@ async fn split_mpp_approval_prepare_records_commit_request() {
             entry.expires_at_unix_ms
                 <= data["authorization"]["expires_at_unix"].as_u64().unwrap() * 1_000
         );
-        if attempt == 1 {
+        if attempt == 2 {
             store
                 .record_attestation(
                     approval_id,
@@ -1489,7 +1564,7 @@ async fn split_mpp_approval_prepare_records_commit_request() {
                     stellar_agent_core::approval::AttestedApprover::Local,
                 )
                 .unwrap();
-        } else if attempt == 2 {
+        } else if attempt == 3 {
             let outbox = AuditOutbox::for_log(
                 &fixture.profile.audit_log_path,
                 stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
@@ -1515,17 +1590,15 @@ async fn split_mpp_approval_prepare_records_commit_request() {
         let result = fixture
             .server
             .call_stellar_mpp_charge_commit(
-                data["authorization"]["authorization_id"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
+                authorization_id.into(),
                 data["nonce"].as_str().unwrap().into(),
                 data["nonce_expires_at_unix_ms"].as_u64().unwrap(),
             )
             .await
             .unwrap();
         let result = result_json(&result);
-        if attempt < 2 {
+        if attempt < 3 {
+            assert!(result["data"].get("credential").is_none(), "{result}");
             assert_eq!(result["error"]["code"], "mpp.approval_invalid", "{result}");
         } else {
             assert_eq!(result["ok"], true, "{result}");

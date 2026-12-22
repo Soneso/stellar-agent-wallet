@@ -313,9 +313,9 @@ See [x402](mcp.md#x402) for the approval rules.
 ## Sponsored MPP charges
 
 For an MPP Payment challenge, call `stellar_mpp_charge_prepare` with the exact
-HTTP or MCP request context. Prepare records a pending approval when policy
-requires approval for either `stellar_mpp_charge_prepare` or
-`stellar_mpp_charge_commit`. Review the returned preview and nonce. If approval
+HTTP or MCP request context. Prepare checks its own policy and then
+the commit policy. A denial or error stops preparation. Otherwise, either
+rule can require a pending approval. Review the returned preview and nonce. If approval
 is required, wait for the operator; then call `stellar_mpp_charge_commit` once
 with only the authorization ID and returned nonce fields. Deliver the resulting
 credential only through the trusted host to the exact bound request.
@@ -483,7 +483,7 @@ also blocks in every mode.
 
 A bounded invocation charge closes when a later policy check or admission witnesses both profile endpoints above every authorization and envelope bound.
 
-An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
+An unavailable observation leaves retained charges unchanged while the policy check continues. Read-only tools and preparation requests do not acquire charge closure witnesses. The preparation of an MPP charge does, before its policy check.
 
 Call `stellar_signed_intents_list` to see open and retained charges and the reset requirements. [Retained smart-account charges](concepts.md#retained-smart-account-charges) gives the closure and reset rules. [The profile reference](profiles.md#retained-smart-account-charges) names the endpoints that authorize closure.
 

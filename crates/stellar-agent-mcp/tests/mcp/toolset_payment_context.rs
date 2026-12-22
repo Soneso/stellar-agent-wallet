@@ -97,7 +97,7 @@ impl PerToolEngine {
         self.decisions.lock().unwrap().insert(tool, decision);
     }
 
-    fn arguments_for(&self, tool: &str) -> Vec<serde_json::Value> {
+    pub(super) fn arguments_for(&self, tool: &str) -> Vec<serde_json::Value> {
         self.evaluated
             .lock()
             .unwrap()

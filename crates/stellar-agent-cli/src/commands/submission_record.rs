@@ -2352,6 +2352,16 @@ pub(crate) mod intent_gate_fixture {
 
     impl IntentGateState {
         pub(crate) async fn seed(name: &str, profile: &mut Profile) -> Self {
+            let descriptor =
+                crate::commands::policy_engine::tool_descriptor("*", ToolValueKind::ReadOnly, "");
+            Self::seed_for_tool(name, profile, &descriptor).await
+        }
+
+        pub(crate) async fn seed_for_tool(
+            name: &str,
+            profile: &mut Profile,
+            descriptor: &stellar_agent_core::policy::ToolDescriptor,
+        ) -> Self {
             let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let query_clock =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
@@ -2383,9 +2393,13 @@ pub(crate) mod intent_gate_fixture {
                     &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
                 )
                 .unwrap();
-            let policy = format!(
-                "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{{ kind = \"rate_limit\", window = \"1w\", max_calls = 1 }}]\ndecision = \"allow\"\n"
+            let mut policy = format!(
+                "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = {:?}, chain = \"*\" }}\ncriteria = [{{ kind = \"rate_limit\", window = \"1w\", max_calls = 1 }}]\ndecision = \"allow\"\n",
+                descriptor.name
             );
+            if descriptor.name != "*" {
+                policy.push_str("[[rules]]\nmatch = { tool = \"*\", chain = \"*\" }\ncriteria = []\ndecision = \"allow\"\n");
+            }
             let canonical =
                 stellar_agent_core::policy::v1::canonical::canonical_bytes(&policy).unwrap();
             let digest = stellar_agent_core::policy::v1::signature::digest(&canonical);
@@ -2406,12 +2420,7 @@ pub(crate) mod intent_gate_fixture {
                 name,
             )
             .unwrap();
-            let descriptor = crate::commands::policy_engine::tool_descriptor(
-                "fixture",
-                ToolValueKind::ReadOnly,
-                "",
-            );
-            let sizing = engine.size_no_value(&descriptor, profile, 1000).unwrap();
+            let sizing = engine.size_no_value(descriptor, profile, 1000).unwrap();
             assert_eq!(sizing.entries().len(), 1);
             let key = sizing.entries()[0].key().clone();
             let (fixture, envelope) =

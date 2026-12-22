@@ -45,11 +45,11 @@ Rule creation also has an MCP proposal-and-commit pair requiring operator approv
 DeFi actions have MCP tools; SEP signing and x402 authorization are MCP-only
 signing surfaces. MPP has both CLI and MCP flows.
 
-CLI MPP authorization creates pending approval when its prepare policy requires
-it, returning `mpp.approval_required`. After operator approval, it resumes the
-stored authorization and verifies consent before signing. When only the commit
-rule requires approval, CLI MPP refuses with `mpp.approval_invalid` and creates
-no pending approval entry. MCP prepare records pending approval for either rule.
+CLI and MCP check prepare and commit policy before opening MPP state.
+A denial or error stops preparation. Otherwise, if either rule requires
+consent, the wallet records a pending approval. The CLI returns
+`mpp.approval_required`. After operator approval, it resumes the stored
+authorization and verifies consent before signing.
 CLI trustline clawback opt-in creates separate pending consent after policy
 allows the action.
 Passkey registration creates a pending ceremony entry too.
@@ -468,12 +468,11 @@ resolve `--profile`, then `STELLAR_AGENT_PROFILE`, then `default`.
 The stdin forms are `--input-stdin`, `--receipt-stdin`, `--reference-stdin`,
 and `--reason-stdin`. `receipt record` also requires `--transport <http|mcp>`.
 Each input operation requires exactly one stdin/file source; files must be
-bounded regular non-symlinks. `authorize` returns `mpp.approval_required` when
-its prepare rule requires approval. The operator approves the returned ID
-through an approval surface. Resume the stored authorization with `--approval-id`;
-no challenge may be supplied on resume. Approval is verified before signing.
-A commit-only approval requirement refuses with `mpp.approval_invalid` and
-creates no pending approval entry.
+bounded regular non-symlinks. If prepare and commit policy both
+succeed and either requires consent, `authorize` returns
+`mpp.approval_required`. The operator approves the returned ID through an
+approval surface. Resume the stored authorization with `--approval-id`.
+Omit the challenge on resume. Approval is verified before signing.
 Credential output is one-shot and sensitive. Agents use the paired MPP tools
 described in [MCP tools](mcp-tools.md).
 

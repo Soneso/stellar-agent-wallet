@@ -1155,8 +1155,8 @@ impl MppAuthorizationStore {
     /// Takes the exclusive store lock, establishing the store directory first.
     ///
     /// Reads lock too, so the directory has to exist on a read as well: a key
-    /// is minted before the first record is written, and a prepare that is
-    /// denied after minting leaves exactly that state. Refusing a read there
+    /// is minted before the first record is written, and an interruption
+    /// after minting can leave exactly that state. Refusing a read there
     /// would report a profile with nothing stored as a store that cannot be
     /// used, which is the distinction this store owes its callers.
     fn acquire_lock(&self) -> Result<StoreLock, MppError> {
@@ -2185,8 +2185,8 @@ pub(crate) mod tests {
     }
 
     /// A minted key and initial counter with no file is the legitimate
-    /// post-mint, pre-first-write state. A prepare denied after minting leaves
-    /// this state, so reading must remain empty and a first prepare must work.
+    /// post-mint, pre-first-write state. An interruption after minting can
+    /// leave this state. Reads must stay empty and a first prepare must work.
     #[tokio::test]
     #[serial_test::serial]
     async fn open_for_read_opens_a_minted_store_before_its_first_write() {

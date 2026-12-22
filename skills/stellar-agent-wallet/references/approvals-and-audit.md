@@ -30,8 +30,9 @@ context, reads a wallet-controlled summary, and consents. The command records an
 It binds the profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
 Mainnet attestations also bind the passkey presence receipt. The agent presents that blob to
 the matching `*_commit` tool, which constant-time-verifies it before executing.
-MPP prepare records a request when policy requires approval for prepare or
-`stellar_mpp_charge_commit`, and its preview returns the nonce as
+MPP prepare stops on a denial or error. Otherwise it records a request
+if approval is required for prepare or `stellar_mpp_charge_commit`.
+Its preview returns the nonce as
 `authorization.approval_id`. After the operator approves that nonce, charge
 commit reads the recorded attestation from the store; the agent passes none.
 Transaction submissions, signed authorizations, approvals, and explicit
@@ -849,12 +850,10 @@ the transport, authority, and target against the prepared request
 approval`. A mismatch, or an entry without binding digests, makes the entry
 inconsistent; prepare the charge again. The `approve list` output and the
 local and remote inbox pages redact payer and recipient. The `approve --id`
-prompt prints both in full, with the token contract. MCP prepare records the
-request when policy requires approval for prepare or charge commit. CLI
-`mpp charge authorize` records one only when the prepare rule requires
-approval. When only the commit rule requires it, the CLI refuses with
-`mpp.approval_invalid` and records none. Commit
-re-evaluates its own tool name against current state and requires the matching
+prompt prints both in full, with the token contract. CLI and MCP record
+a pending request when prepare and commit policy both succeed and either
+requires consent.
+Commit re-evaluates its own tool name against current state and requires the matching
 attestation. An exhausted cap returns `policy.deny.per_period_cap_exceeded`.
 The loaded policy document stays fixed for the server's lifetime.
 

@@ -1,0 +1,2 @@
+- A refused MPP preparation leaves no MPP state. The CLI and the MCP server ask the prepare rule and the commit rule before they create the directory, the state key and the generation counter.
+- `stellar_mpp_charge_prepare` refuses when the commit rule denies the charge or cannot be evaluated. It previously ignored both and returned an authorization that the commit then refused.

@@ -13,7 +13,7 @@ use stellar_agent_core::{
     approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
     audit_log::{AuditEntry, PolicyDecision, ValueLegRecord},
     error::WalletError,
-    policy::v1::ValueClass,
+    policy::{Decision, v1::ValueClass},
     profile::caip2::TESTNET_PASSPHRASE,
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
@@ -32,7 +32,7 @@ use crate::{
     tools::{
         common::{
             DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-            commit_envelope_and_verify_nonce, load_attestation_key,
+            commit_envelope_and_verify_nonce, load_attestation_key, policy_denial_error_result,
         },
         value_audit::emit_value_audit_row_strict,
     },
@@ -141,61 +141,48 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
-        let mut disposition = match &gate {
-            DispatchOutcome::Allow(_) => ApprovalDisposition::Allow,
-            DispatchOutcome::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+        let record = match AuthorizationRecord::new(
+            &args.profile,
+            self.context.network_passphrase(),
+            &prepared,
+            now_unix,
+        ) {
+            Ok(record) => record,
+            Err(error) => return Ok(mpp_error_result(&error)),
         };
-
-        // As in `paired_commit_outcome`, only a commit RequireApproval parks a request.
-        if disposition == ApprovalDisposition::Allow {
-            match AuthorizationRecord::new(
-                &args.profile,
-                self.context.network_passphrase(),
-                &prepared,
-                now_unix,
-            ) {
-                Ok(record) => match gate.snapshot() {
-                    Ok(snapshot) => match self
-                        .evaluate_policy_in_snapshot(
-                            "stellar_mpp_charge_commit",
-                            &json!({"authorization_id": record.authorization_id()}),
-                            "stellar:testnet",
-                            Some(ValueClass::Value(effects)),
-                            None,
-                            None,
-                            snapshot,
-                        )
-                        .await
-                    {
-                        Ok(evaluation) => {
-                            if matches!(
-                                evaluation.decision,
-                                stellar_agent_core::policy::Decision::RequireApproval(_)
-                            ) {
-                                disposition = ApprovalDisposition::RequireApproval;
-                            }
-                        }
-                        Err(error) => tracing::debug!(
-                            tool = "stellar_mpp_charge_commit",
-                            error_code = %error.code(),
-                            "stellar_mpp_charge_prepare: commit policy evaluation failed; disposition unchanged"
-                        ),
-                    },
-                    Err(error) => tracing::debug!(
-                        tool = "stellar_mpp_charge_commit",
-                        error_code = %error.code(),
-                        "stellar_mpp_charge_prepare: policy frame unavailable; disposition unchanged"
-                    ),
-                },
-                Err(error) => tracing::debug!(
-                    tool = "stellar_mpp_charge_commit",
-                    error_code = error.code(),
-                    "stellar_mpp_charge_prepare: authorization record not derivable; disposition unchanged"
-                ),
+        let snapshot = match gate.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error.into_result(),
+        };
+        let commit = match self
+            .evaluate_policy_in_snapshot(
+                "stellar_mpp_charge_commit",
+                &json!({"authorization_id": record.authorization_id()}),
+                "stellar:testnet",
+                Some(ValueClass::Value(effects)),
+                None,
+                None,
+                snapshot,
+            )
+            .await
+        {
+            Ok(evaluation) => evaluation.decision,
+            Err(error) => return error.into_result(),
+        };
+        let disposition = match commit {
+            Decision::Allow => match gate {
+                DispatchOutcome::Allow(_) => ApprovalDisposition::Allow,
+                DispatchOutcome::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+            },
+            Decision::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+            Decision::Deny(reason) => return Ok(policy_denial_error_result(&reason)),
+            _ => {
+                return Ok(business_error_result(
+                    "policy.unexpected_decision",
+                    "unrecognized paired policy decision",
+                ));
             }
-        }
-
-        // Successful simulation precedes lazy MPP key creation.
+        };
         let state = match MppAuthorizationStore::open_for_prepare(
             &args.profile,
             &self.profile,
