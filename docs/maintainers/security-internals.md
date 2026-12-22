@@ -1804,6 +1804,7 @@ Value-consent admission reads normalized recovery provenance without reserving e
 On standard profiles it also inspects authenticated durable origin; protected profiles use their durable admission and completion checks.
 On approve, requester authentication precedes consent-origin inspection and protected remote refusal.
 Retained protection, passkey/publication evidence, v5/v6 layout or an intent subject prevents ordinary consent after protection is disabled.
+On standard profiles it also reads the stored profile file and refuses with `approval.presence_required` once that file selects protection.
 Read errors and unavailable origin inspection refuse before key acquisition, consent rows or stored-blob responses.
 Unattested standard clawback retains its existing compatibility path.
 Protected decisions delegate persistence and completion to the shared consent owners before returning an attestation.

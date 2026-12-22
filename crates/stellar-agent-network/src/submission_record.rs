@@ -7383,12 +7383,6 @@ mod tests {
 
         #[cfg(feature = "test-hooks")]
         {
-            struct ResetMark;
-            impl Drop for ResetMark {
-                fn drop(&mut self) {
-                    FAIL_MARK_SUBMITTED.store(false, std::sync::atomic::Ordering::Release);
-                }
-            }
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut profile = Profile::builder_testnet("exposed-mark-fail", "s", "n", "a").build();
@@ -7467,8 +7461,7 @@ mod tests {
                 send_by_ms: None,
                 destinations: PaymentDestinations::None,
             };
-            let _reset = ResetMark;
-            FAIL_MARK_SUBMITTED.store(true, std::sync::atomic::Ordering::Release);
+            let _reset = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
             let err = recorder
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await
@@ -9439,25 +9432,6 @@ mod tests {
             assert!(fx.audit_kinds().is_empty());
         }
 
-        /// Holds the `test-hooks` toggle `flag` set while it lives.
-        #[cfg(feature = "test-hooks")]
-        struct Toggle(&'static std::sync::atomic::AtomicBool);
-
-        #[cfg(feature = "test-hooks")]
-        impl Toggle {
-            fn set(flag: &'static std::sync::atomic::AtomicBool) -> Self {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-                Self(flag)
-            }
-        }
-
-        #[cfg(feature = "test-hooks")]
-        impl Drop for Toggle {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -9836,9 +9810,11 @@ mod tests {
 
             for (fact, precondition) in [
                 ("id", "binding_mismatch"),
+                ("no id", "binding_mismatch"),
                 ("operation", "binding_mismatch"),
                 ("attempt index", "binding_mismatch"),
                 ("no attempt", "binding_mismatch"),
+                ("unlinked authorization", "binding_mismatch"),
                 ("store", "store_mismatch"),
                 ("recorder profile name", "profile_mismatch"),
                 ("context profile name", "profile_mismatch"),
@@ -9860,11 +9836,13 @@ mod tests {
                     authorized_recorder(&fx, &authorization).with_operation(Some(attempt));
                 match fact {
                     "id" => recorder.authorization = Some(other_authorization.id()),
+                    "no id" => recorder.authorization = None,
                     "operation" => recorder.operation = Some(other_attempt),
                     "attempt index" => {
                         recorder.operation.as_mut().unwrap().attempt_index += 1;
                     }
                     "no attempt" => recorder.operation = None,
+                    "unlinked authorization" => authorization.header.operation = None,
                     "store" => recorder.window = other.window.clone(),
                     "recorder profile name" => recorder.profile_name = other.name.clone(),
                     "context profile name" => context = other.context(),
@@ -10167,7 +10145,8 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
             let second = authorization.id();
             #[cfg(feature = "test-hooks")]
-            let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
+            let _settlement =
+                stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
             let error = wallet_refusal(
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization)),
@@ -10218,8 +10197,9 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
             let second = authorization.id();
             let result = {
-                let _skip = Toggle::set(&SKIP_WINDOW_PRECHECK);
-                let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
+                let _skip = stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_WINDOW_PRECHECK);
+                let _settlement =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -10262,8 +10242,11 @@ mod tests {
                 fx.seed_legacy_v21_grant(sub.binding.clone(), &second_entries, None, None);
             let second = authorization.id();
             let result = {
-                let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
-                let _skip = skip_precheck.then(|| Toggle::set(&SKIP_WINDOW_PRECHECK));
+                let _settlement =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
+                let _skip = skip_precheck.then(|| {
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_WINDOW_PRECHECK)
+                });
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -10392,7 +10375,9 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &[], None, None);
             let second = authorization.id();
             let result = {
-                let _uncovered = uncovered_tip.then(|| Toggle::set(&UNCOVERED_AUTHORIZED_TIP));
+                let _uncovered = uncovered_tip.then(|| {
+                    stellar_agent_test_support::AtomicBoolGuard::set(&UNCOVERED_AUTHORIZED_TIP)
+                });
                 if tip_error {
                     fx.anchors.fail_next_writes(64);
                 }
@@ -10804,7 +10789,8 @@ mod tests {
             let sub = submission();
             let (id, authorization) = grant(&fx, &sub, &[], "approval-1");
             let result = {
-                let _uncovered = Toggle::set(&UNCOVERED_AUTHORIZED_TIP);
+                let _uncovered =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&UNCOVERED_AUTHORIZED_TIP);
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -10834,7 +10820,7 @@ mod tests {
             let (id, authorization) = grant(&fx, &sub, &holds, "approval-1");
 
             let result = {
-                let _fail = Toggle::set(&FAIL_MARK_SUBMITTED);
+                let _fail = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -11150,7 +11136,7 @@ mod tests {
             let (id, authorization) = grant(&fx, &sub, &holds, "approval-1");
 
             let result = {
-                let _fail = Toggle::set(&FAIL_MARK_SUBMITTED);
+                let _fail = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -11533,7 +11519,8 @@ mod tests {
             let recorder = fx.recorder(holds, Some(Arc::clone(&fx.writer)));
 
             let error = {
-                let _fail = Toggle::set(&FAIL_PENDING_ROW_APPEND);
+                let _fail =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_PENDING_ROW_APPEND);
                 wallet_refusal(
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization)),

@@ -175,7 +175,8 @@ impl Respond for RpcReply {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let result = match body["method"].as_str().unwrap() {
+        let method = body["method"].as_str().unwrap();
+        let result = match method {
             "getNetwork" => {
                 json!({"passphrase":if self.failure=="chain" {Caip2::Mainnet.network_passphrase()}else{Caip2::Testnet.network_passphrase()},"protocolVersion":if self.failure=="protocol" {28}else{29},"friendbotUrl":""})
             }
@@ -189,7 +190,9 @@ impl Respond for RpcReply {
         };
         let response = ResponseTemplate::new(200)
             .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}));
-        if self.failure == "timeout" {
+        if self.failure == "timeout"
+            || (self.failure == "ledgers_timeout" && method == "getLedgers")
+        {
             response.set_delay(std::time::Duration::from_secs(30))
         } else {
             response
@@ -2040,10 +2043,8 @@ async fn platform_readiness_checks_tls_and_one_deadline() {
     );
     server.reset().await;
     Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(|request: &Request| {
-            RpcReply { failure: "" }
-                .respond(request)
-                .set_delay(std::time::Duration::from_millis(100))
+        .respond_with(RpcReply {
+            failure: "ledgers_timeout",
         })
         .mount(&server)
         .await;
@@ -2055,7 +2056,7 @@ async fn platform_readiness_checks_tls_and_one_deadline() {
         .primary_client()
         .unwrap();
     let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-        std::time::Duration::from_millis(250),
+        std::time::Duration::from_millis(1_500),
     );
     assert_eq!(
         platform::readiness(fixture.profile(), fixture.name(), &client)

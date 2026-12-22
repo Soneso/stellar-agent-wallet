@@ -4178,6 +4178,57 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn a_stored_protected_profile_refuses_ordinary_consent_without_a_row() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "approve-protected";
+        let profile = consent_profile(name, &dir, true);
+        let protected = Profile::builder_testnet_named(name, "svc", TEST_G, "n-svc", "n-acct")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .with_noop_engine()
+            .build();
+        stellar_agent_core::profile::loader::save(name, &protected).unwrap();
+
+        let (mut store, payment) = pending_store(&dir);
+        let err = approve_in_process(name, &profile, &mut store, &payment).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &payment.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+
+        let grant = PendingApproval::new_toolset_first_invoke_gate_pending(
+            "my-toolset".to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "1.0.0".to_owned(),
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            "sign-payment".to_owned(),
+            TEST_G.to_owned(),
+            "XLM".to_owned(),
+            0,
+            1_000_000,
+            process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        store
+            .insert(grant.clone(), timefmt::now_unix_ms().unwrap())
+            .unwrap();
+        let err = approve_in_process(name, &profile, &mut store, &grant).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &grant.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+        assert!(
+            !stellar_agent_core::approval::default_toolset_grants_path(name)
+                .unwrap()
+                .exists(),
+            "refused toolset gate stores no grant"
+        );
+    }
+
+    #[test]
     fn the_success_envelope_names_where_the_row_went() {
         for (outcome, wire) in [
             (ConsentRowOutcome::Written, "written"),

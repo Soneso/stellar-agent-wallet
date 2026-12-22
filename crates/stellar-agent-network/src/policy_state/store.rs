@@ -2216,9 +2216,10 @@ impl PersistedWindowStore {
         else {
             return false;
         };
-        match stellar_agent_core::profile::loader::read_protections_on_disk(name, &directory) {
-            Ok(requirements) => requirements.is_protected(),
-            Err(stellar_agent_core::profile::loader::ProfileLoadError::NotFound) => false,
+        match stellar_agent_core::profile::loader::read_stored_protections_on_disk(name, &directory)
+        {
+            Ok(Some(requirements)) => requirements.is_protected(),
+            Ok(None) => false,
             Err(_) => true,
         }
     }

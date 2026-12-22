@@ -13005,22 +13005,6 @@ pub(crate) mod tests {
                 .unwrap()
         }
 
-        /// Sets a network test hook while it lives.
-        struct Armed(&'static std::sync::atomic::AtomicBool);
-
-        impl Armed {
-            fn new(flag: &'static std::sync::atomic::AtomicBool) -> Self {
-                flag.store(true, Ordering::SeqCst);
-                Self(flag)
-            }
-        }
-
-        impl Drop for Armed {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-
         /// Makes a directory read-only while it lives, so nothing can be
         /// created or replaced in it.
         ///
@@ -19865,8 +19849,9 @@ pub(crate) mod tests {
         async fn mainnet_classic_pre_send_failure_keeps_the_primary_error_and_the_claim() {
             for tool in Tool::ALL {
                 let run = ClassicRun::new(tool).await;
-                let armed =
-                    Armed::new(&stellar_agent_network::submission_record::FAIL_PENDING_ROW_APPEND);
+                let armed = stellar_agent_test_support::AtomicBoolGuard::set(
+                    &stellar_agent_network::submission_record::FAIL_PENDING_ROW_APPEND,
+                );
                 let (capture, _subscriber) =
                     stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
                 let holds = HoldsAtSigning::install(&run.f);
@@ -20049,8 +20034,9 @@ pub(crate) mod tests {
                 let run = ClassicRun::new(tool).await;
                 let (capture, _guard) =
                     stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
-                let armed =
-                    Armed::new(&stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED);
+                let armed = stellar_agent_test_support::AtomicBoolGuard::set(
+                    &stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED,
+                );
                 let result = run.commit().await;
                 drop(armed);
                 assert_eq!(result["ok"], false, "{tool:?}: {result}");

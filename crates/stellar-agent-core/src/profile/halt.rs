@@ -434,9 +434,9 @@ pub fn halt_state(name: &str) -> HaltState {
 ///   directory entry that cannot be looked up, read, or validated.
 pub fn ensure_not_halted_in(data_root: &Path, name: &str) -> Result<(), WalletError> {
     refusal_for_state(name, halt_state_in(data_root, name))?;
-    match super::loader::read_protections_on_disk(name, &data_root.join("profiles")) {
-        Ok(requirements) => super::protections::runtime_write_latch(name, requirements),
-        Err(super::loader::ProfileLoadError::NotFound) => Ok(()),
+    match super::loader::read_stored_protections_on_disk(name, &data_root.join("profiles")) {
+        Ok(Some(requirements)) => super::protections::runtime_write_latch(name, requirements),
+        Ok(None) => Ok(()),
         Err(error) => Err(WalletError::Validation(error.to_validation_error())),
     }
 }

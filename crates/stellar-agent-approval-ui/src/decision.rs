@@ -412,9 +412,13 @@ pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
 
 /// Refuses ordinary consent when retained evidence requires protected handling.
 /// Evidence is a denial signal, never authority to approve.
+/// On a standard context it also reads the stored profile and refuses with
+/// `approval.presence_required` once that file selects protection. Without a
+/// stored file the context decides.
 ///
 /// # Errors
-/// Refuses scope disagreement, unavailable origin inspection and retained protection.
+/// Refuses scope disagreement, stored or retained protection, an unreadable or
+/// invalid stored profile, and unavailable origin inspection.
 pub fn check_consent_origin(
     context: &stellar_agent_core::approval::ApprovalContext,
     store: &PendingApprovalStore,
@@ -440,6 +444,22 @@ pub fn check_consent_origin(
             && (durable || has_protected_consent_evidence(entry)))
     {
         return Err(unavailable());
+    }
+    if !context.requirements().is_protected() {
+        let stored = stellar_agent_core::profile::loader::default_profile_dir()
+            .map_err(stellar_agent_core::profile::loader::ProfileLoadError::NoStateDir)
+            .and_then(|dir| {
+                stellar_agent_core::profile::loader::read_stored_protections_on_disk(
+                    &context.profile_name,
+                    &dir,
+                )
+            })
+            .map_err(|error| WalletError::Validation(error.to_validation_error()))?;
+        if stored.is_some_and(stellar_agent_core::profile::ProtectionRequirements::is_protected) {
+            return Err(WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceRequired,
+            ));
+        }
     }
     Ok(())
 }
@@ -1851,6 +1871,7 @@ mod tests {
         DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, decode_sha256_hex, fixtures,
         process_uid_for_attestation,
     };
+    use stellar_agent_core::profile::{Profile, ProtectionSetting};
     use tempfile::TempDir;
 
     const SOURCE_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
@@ -1867,6 +1888,12 @@ mod tests {
         let entry = KeyringEntry::new(service, "default").unwrap();
         entry.set_password(&URL_SAFE_NO_PAD.encode(key)).unwrap();
         key
+    }
+
+    fn testnet_profile(setting: ProtectionSetting) -> Profile {
+        Profile::builder_testnet("svc", "default", "nonce", "default")
+            .protections(setting)
+            .build()
     }
 
     fn fixture(tag: &str) -> Fixture {
@@ -1977,6 +2004,8 @@ mod tests {
                     };
                     entry = store.get(&entry.approval_nonce).unwrap().clone();
                     f.ctx.store_path = core.store_path();
+                    let standard = testnet_profile(ProtectionSetting::Standard);
+                    stellar_agent_core::profile::loader::save(core.name(), &standard).unwrap();
                 }
                 "missing-probe" => f.ctx.consent = None,
                 "unavailable-probe" => {
@@ -2057,12 +2086,11 @@ mod tests {
             .mainnet_presence
             .clone();
         drop(store);
+        let policy = core.current_policy();
         let path = core.home().join("marker-probe.toml");
         let mut store = PendingApprovalStore::open(path).unwrap();
-        let standard = stellar_agent_core::profile::Profile::builder_testnet(
-            "svc", "default", "nonce", "default",
-        )
-        .build();
+        let standard = testnet_profile(ProtectionSetting::Standard);
+        stellar_agent_core::profile::loader::save(core.name(), &standard).unwrap();
         let context = ApprovalContext::from_profile(core.name(), &standard);
         let recorder = crate::tests::RecordingConsent::default();
         for &marker in markers {
@@ -2109,7 +2137,6 @@ mod tests {
             "protected admission skips origin lookup"
         );
         assert!(check_consent_origin(&protected, &store, &ordinary, None).is_ok());
-        let policy = core.current_policy();
         let recovered = store
             .bind_payment(
                 stellar_agent_core::approval::store::PaymentRecoveryContext {
@@ -2137,6 +2164,36 @@ mod tests {
     #[test]
     #[serial]
     fn retained_origin_scope() {
+        {
+            let core = MainnetConsentFixture::on_chain("stored-protections", Caip2::Testnet);
+            let entry = core.payment(DEFAULT_TTL_MS);
+            let store = PendingApprovalStore::open(core.home().join("stored-probe.toml")).unwrap();
+            let standard = testnet_profile(ProtectionSetting::Standard);
+            let context =
+                stellar_agent_core::approval::ApprovalContext::from_profile(core.name(), &standard);
+            let recorder = crate::tests::RecordingConsent::default();
+
+            assert_eq!(
+                check_consent_origin(&context, &store, &entry, Some(&recorder))
+                    .unwrap_err()
+                    .code(),
+                "approval.presence_required"
+            );
+
+            let profile_path = stellar_agent_core::profile::loader::default_profile_dir()
+                .unwrap()
+                .join(format!("{}.toml", core.name()));
+            std::fs::write(&profile_path, "not valid toml [").unwrap();
+            assert_eq!(
+                check_consent_origin(&context, &store, &entry, Some(&recorder))
+                    .unwrap_err()
+                    .code(),
+                "validation.config_invalid"
+            );
+
+            std::fs::remove_file(&profile_path).unwrap();
+            assert!(check_consent_origin(&context, &store, &entry, Some(&recorder)).is_ok());
+        }
         retained_marker_case(&["ordinary", "clawback"]);
     }
 
@@ -2177,11 +2234,7 @@ mod tests {
                     )
                     .build()
                 } else {
-                    stellar_agent_core::profile::Profile::builder_testnet(
-                        "svc", "default", "nonce", "default",
-                    )
-                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-                    .build()
+                    testnet_profile(ProtectionSetting::MainnetEquivalent)
                 };
                 f.ctx.context = stellar_agent_core::approval::ApprovalContext::from_profile(
                     "ui-test", &profile,
@@ -4174,6 +4227,75 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn protecting_the_profile_during_the_key_wait_attests_nothing() {
+        assert_profile_switch_refuses(|_, protect| wait_hook::install(protect));
+    }
+
+    #[test]
+    #[serial]
+    fn protecting_the_profile_during_the_final_origin_read_attests_nothing() {
+        assert_profile_switch_refuses(|fx, protect| {
+            fx.ctx.consent = Some(Arc::new(crate::tests::RecordingConsent {
+                on_origin_read: Some(Box::new(move |read| {
+                    // Admission, after the key wait, then under the audit writer.
+                    if read == 3 {
+                        protect();
+                    }
+                })),
+                ..Default::default()
+            }));
+        });
+    }
+
+    fn assert_profile_switch_refuses(
+        install: impl FnOnce(&mut Fixture, Box<dyn Fn() + Send + Sync>),
+    ) {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fx = fixture("profile-switch");
+        let standard = testnet_profile(ProtectionSetting::Standard);
+        stellar_agent_core::profile::loader::save(&fx.ctx.context.profile_name, &standard).unwrap();
+        let shown_entry = payment_entry(DEFAULT_TTL_MS);
+        let nonce = insert(&fx.ctx, shown_entry.clone());
+        let profile_name = fx.ctx.context.profile_name.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        install(
+            &mut fx,
+            Box::new(move || {
+                let protected = testnet_profile(ProtectionSetting::MainnetEquivalent);
+                stellar_agent_core::profile::loader::save(&profile_name, &protected).unwrap();
+                hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let outcome = apply_decision(
+            &fx.ctx,
+            approve_shown(&fx.ctx, nonce.clone()),
+            RequestIdentity::Local,
+        );
+        assert_eq!(
+            outcome,
+            presence_refusal(&WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceRequired,
+            ))
+            .unwrap()
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the profile switch ran"
+        );
+        let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+        let stored = store.get(&nonce).unwrap();
+        assert_eq!(stored.kind, shown_entry.kind);
+        assert!(stored.attestation_blob_b64.is_none());
+        drop(store);
+        assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
     }
 
     #[test]

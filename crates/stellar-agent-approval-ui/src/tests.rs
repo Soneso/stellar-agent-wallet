@@ -245,6 +245,7 @@ pub(crate) struct RecordingConsent {
     pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
     pub(crate) origin_protected: std::sync::atomic::AtomicBool,
     pub(crate) origin_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) on_origin_read: Option<Box<dyn Fn(usize) + Send + Sync>>,
     pub(crate) publish: std::sync::atomic::AtomicBool,
     pub(crate) published: StdMutex<Vec<bool>>,
 }
@@ -268,8 +269,13 @@ impl crate::decision::ConsentRecording for RecordingConsent {
         Ok(())
     }
     fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
-        self.origin_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let read = self
+            .origin_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(on_read) = &self.on_origin_read {
+            on_read(read);
+        }
         if self
             .origin_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
